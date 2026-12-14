@@ -1,0 +1,4151 @@
+{
+  "binaries": {
+    "baseline": {
+      "name": "holon",
+      "profile_hint": "release",
+      "sha256": "8e5aa84893c17e501facb79f24b2ce63c0d1b77f094b41804cbcc0dc5e3c682a",
+      "size_bytes": 184999672,
+      "version": "holon 0.64.0 (2e87bbc35)"
+    }
+  },
+  "build_args": "CARGO_BUILD_JOBS=8 RUSTFLAGS=\"-D warnings\" cargo build --release --bin holon -j 8",
+  "cells": [
+    {
+      "binaries": {
+        "baseline": {
+          "rounds": [
+            {
+              "db_counts": {
+                "agent_deletion_jobs_completed": 0,
+                "agent_deletion_jobs_incomplete": 0,
+                "agent_identities_active": 25,
+                "agent_identities_deleted": 0,
+                "agent_identities_deleting": 0,
+                "agent_identities_total": 25,
+                "agent_identity_reservations_active": 25,
+                "agent_identity_reservations_retired": 0,
+                "db_size_bytes": 18513920,
+                "dispatch_memory_checkpoints_done": 100,
+                "dispatch_memory_checkpoints_total": 100,
+                "dispatch_memory_checkpoints_unfinished": 0,
+                "events_recovery": 0,
+                "events_total": 3625,
+                "execution_attempts_open": 0,
+                "messages_total": 100,
+                "queue_entries_dequeued": 0,
+                "queue_entries_interrupted": 0,
+                "queue_entries_processed": 100,
+                "queue_entries_queued": 0,
+                "queue_entries_total": 100,
+                "tasks_active": 0,
+                "tasks_total": 0,
+                "timers_active": 25,
+                "turn_records_open": 0,
+                "turn_records_total": 100,
+                "wait_conditions_active": 25,
+                "work_items_open": 25
+              },
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 102.713,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "starting"
+              },
+              "first_probeable_ms": 102.713,
+              "healthy_ready_ms": 1289.794,
+              "is_first_run": true,
+              "peak_rss_kib": 239472,
+              "peak_rss_mib": 233.86,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {
+                  "activation": {
+                    "count": 25,
+                    "max_ms": 218,
+                    "median_ms": 129.0,
+                    "sum_ms": 3272
+                  },
+                  "bootstrap_wait": {
+                    "count": 25,
+                    "max_ms": 60,
+                    "median_ms": 33.0,
+                    "sum_ms": 819
+                  },
+                  "candidate_inspection": {
+                    "count": 25,
+                    "max_ms": 12,
+                    "median_ms": 0.0,
+                    "sum_ms": 24
+                  },
+                  "runtime.bootstrap": {
+                    "count": 25,
+                    "max_ms": 4,
+                    "median_ms": 1.0,
+                    "sum_ms": 25
+                  },
+                  "runtime.bootstrap.retained_claims": {
+                    "count": 25,
+                    "max_ms": 3,
+                    "median_ms": 0.0,
+                    "sum_ms": 4
+                  },
+                  "runtime.bootstrap.scheduler": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.tasks": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.timers": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.wake_hint": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.onboarding_gate": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "storage_constructor": {
+                    "count": 25,
+                    "max_ms": 59,
+                    "median_ms": 34.0,
+                    "sum_ms": 1028
+                  }
+                },
+                "agent_recovery_summary": {
+                  "candidates": 25,
+                  "completed": 25,
+                  "failed": 0,
+                  "outcome": "ok",
+                  "pending": 0,
+                  "quarantined": 0,
+                  "skipped": 0
+                },
+                "candidates_discovered": {
+                  "candidates": 25,
+                  "duplicates_removed": 0,
+                  "executions": 0,
+                  "queue": 0,
+                  "recovered_queue": 0,
+                  "tasks": 0,
+                  "timers": 25,
+                  "waits": 0
+                },
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 3,
+                  "stale_wait_commit": 15,
+                  "stale_wait_scan": 22,
+                  "startup_checkpoint_settlement": 5,
+                  "startup_recovery_tx": 13,
+                  "startup_scope_selection": 13,
+                  "task_stop_sweep": 0
+                },
+                "extra_startup_events": [],
+                "phase_counters": {
+                  "durable_reconcile": {
+                    "attributed_ms": 73,
+                    "batches": 0,
+                    "bytes_decoded": 0,
+                    "candidates": 50,
+                    "elapsed_ms": 79,
+                    "failed": 0,
+                    "max_write_tx_ms": 15,
+                    "rows_decoded": 0,
+                    "rows_scanned": 50,
+                    "skipped": 0,
+                    "transactions": 2,
+                    "unattributed_ms": 6,
+                    "write_tx_count": 2
+                  }
+                },
+                "phase_outcomes": {
+                  "agent_list_publication": "ok",
+                  "agent_recovery": "ok",
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "bootstrap_sweep": "ok",
+                  "candidate_discovery": "ok",
+                  "control_obligations": "ok",
+                  "default_activation": "ok",
+                  "durable_reconcile": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "serve_startup": "ok",
+                  "serving_ready": "ok",
+                  "stale_wait_commit": "ok",
+                  "stale_wait_scan": "ok",
+                  "startup_checkpoint_settlement": "ok",
+                  "startup_recovery_tx": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok",
+                  "task_stop_sweep": "ok"
+                },
+                "reconciliation_summary": {
+                  "daemon_restart_turns": 0,
+                  "interrupted_execution_attempts": 0,
+                  "interrupted_turns": 0,
+                  "invariant_violations": 0,
+                  "orphaned_claim_turns": 0,
+                  "queue_entries_changed": 0,
+                  "stale_waits_cancelled": 0,
+                  "superseded_turns": 0,
+                  "work_item_source_revisions_reconciled": 0
+                },
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": 6,
+                  "agent_recovery": 1166,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": 3,
+                  "candidate_discovery": 4,
+                  "default_activation": 0,
+                  "durable_reconcile": 79,
+                  "host_init": 30,
+                  "router": 1,
+                  "serve_startup": 1254,
+                  "serving_ready": 0,
+                  "storage_prepare": 41
+                }
+              },
+              "provider_hits": 0,
+              "reconciling_observations": 57,
+              "round": 1,
+              "status": "ok",
+              "verification_failures": [],
+              "verification_ok": true
+            },
+            {
+              "db_counts": {
+                "agent_deletion_jobs_completed": 0,
+                "agent_deletion_jobs_incomplete": 0,
+                "agent_identities_active": 25,
+                "agent_identities_deleted": 0,
+                "agent_identities_deleting": 0,
+                "agent_identities_total": 25,
+                "agent_identity_reservations_active": 25,
+                "agent_identity_reservations_retired": 0,
+                "db_size_bytes": 18513920,
+                "dispatch_memory_checkpoints_done": 100,
+                "dispatch_memory_checkpoints_total": 100,
+                "dispatch_memory_checkpoints_unfinished": 0,
+                "events_recovery": 0,
+                "events_total": 3625,
+                "execution_attempts_open": 0,
+                "messages_total": 100,
+                "queue_entries_dequeued": 0,
+                "queue_entries_interrupted": 0,
+                "queue_entries_processed": 100,
+                "queue_entries_queued": 0,
+                "queue_entries_total": 100,
+                "tasks_active": 0,
+                "tasks_total": 0,
+                "timers_active": 25,
+                "turn_records_open": 0,
+                "turn_records_total": 100,
+                "wait_conditions_active": 25,
+                "work_items_open": 25
+              },
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 102.69,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "starting"
+              },
+              "first_probeable_ms": 102.69,
+              "healthy_ready_ms": 1414.097,
+              "is_first_run": false,
+              "peak_rss_kib": 240992,
+              "peak_rss_mib": 235.34,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {
+                  "activation": {
+                    "count": 25,
+                    "max_ms": 241,
+                    "median_ms": 148.0,
+                    "sum_ms": 3771
+                  },
+                  "bootstrap_wait": {
+                    "count": 25,
+                    "max_ms": 60,
+                    "median_ms": 33.0,
+                    "sum_ms": 790
+                  },
+                  "candidate_inspection": {
+                    "count": 25,
+                    "max_ms": 9,
+                    "median_ms": 0.0,
+                    "sum_ms": 15
+                  },
+                  "runtime.bootstrap": {
+                    "count": 25,
+                    "max_ms": 2,
+                    "median_ms": 1.0,
+                    "sum_ms": 26
+                  },
+                  "runtime.bootstrap.retained_claims": {
+                    "count": 25,
+                    "max_ms": 1,
+                    "median_ms": 0.0,
+                    "sum_ms": 1
+                  },
+                  "runtime.bootstrap.scheduler": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.tasks": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.timers": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.wake_hint": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.onboarding_gate": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "storage_constructor": {
+                    "count": 25,
+                    "max_ms": 60,
+                    "median_ms": 49.0,
+                    "sum_ms": 1145
+                  }
+                },
+                "agent_recovery_summary": {
+                  "candidates": 25,
+                  "completed": 25,
+                  "failed": 0,
+                  "outcome": "ok",
+                  "pending": 0,
+                  "quarantined": 0,
+                  "skipped": 0
+                },
+                "candidates_discovered": {
+                  "candidates": 25,
+                  "duplicates_removed": 0,
+                  "executions": 0,
+                  "queue": 0,
+                  "recovered_queue": 0,
+                  "tasks": 0,
+                  "timers": 25,
+                  "waits": 0
+                },
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 3,
+                  "stale_wait_commit": 16,
+                  "stale_wait_scan": 23,
+                  "startup_checkpoint_settlement": 6,
+                  "startup_recovery_tx": 16,
+                  "startup_scope_selection": 14,
+                  "task_stop_sweep": 0
+                },
+                "extra_startup_events": [],
+                "phase_counters": {
+                  "durable_reconcile": {
+                    "attributed_ms": 79,
+                    "batches": 0,
+                    "bytes_decoded": 0,
+                    "candidates": 50,
+                    "elapsed_ms": 87,
+                    "failed": 0,
+                    "max_write_tx_ms": 16,
+                    "rows_decoded": 0,
+                    "rows_scanned": 50,
+                    "skipped": 0,
+                    "transactions": 2,
+                    "unattributed_ms": 8,
+                    "write_tx_count": 2
+                  }
+                },
+                "phase_outcomes": {
+                  "agent_list_publication": "ok",
+                  "agent_recovery": "ok",
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "bootstrap_sweep": "ok",
+                  "candidate_discovery": "ok",
+                  "control_obligations": "ok",
+                  "default_activation": "ok",
+                  "durable_reconcile": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "serve_startup": "ok",
+                  "serving_ready": "ok",
+                  "stale_wait_commit": "ok",
+                  "stale_wait_scan": "ok",
+                  "startup_checkpoint_settlement": "ok",
+                  "startup_recovery_tx": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok",
+                  "task_stop_sweep": "ok"
+                },
+                "reconciliation_summary": {
+                  "daemon_restart_turns": 0,
+                  "interrupted_execution_attempts": 0,
+                  "interrupted_turns": 0,
+                  "invariant_violations": 0,
+                  "orphaned_claim_turns": 0,
+                  "queue_entries_changed": 0,
+                  "stale_waits_cancelled": 0,
+                  "superseded_turns": 0,
+                  "work_item_source_revisions_reconciled": 0
+                },
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": 7,
+                  "agent_recovery": 1293,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": 3,
+                  "candidate_discovery": 4,
+                  "default_activation": 0,
+                  "durable_reconcile": 87,
+                  "host_init": 28,
+                  "router": 1,
+                  "serve_startup": 1377,
+                  "serving_ready": 0,
+                  "storage_prepare": 40
+                }
+              },
+              "provider_hits": 0,
+              "reconciling_observations": 63,
+              "round": 2,
+              "status": "ok",
+              "verification_failures": [],
+              "verification_ok": true
+            },
+            {
+              "db_counts": {
+                "agent_deletion_jobs_completed": 0,
+                "agent_deletion_jobs_incomplete": 0,
+                "agent_identities_active": 25,
+                "agent_identities_deleted": 0,
+                "agent_identities_deleting": 0,
+                "agent_identities_total": 25,
+                "agent_identity_reservations_active": 25,
+                "agent_identity_reservations_retired": 0,
+                "db_size_bytes": 18513920,
+                "dispatch_memory_checkpoints_done": 100,
+                "dispatch_memory_checkpoints_total": 100,
+                "dispatch_memory_checkpoints_unfinished": 0,
+                "events_recovery": 0,
+                "events_total": 3625,
+                "execution_attempts_open": 0,
+                "messages_total": 100,
+                "queue_entries_dequeued": 0,
+                "queue_entries_interrupted": 0,
+                "queue_entries_processed": 100,
+                "queue_entries_queued": 0,
+                "queue_entries_total": 100,
+                "tasks_active": 0,
+                "tasks_total": 0,
+                "timers_active": 25,
+                "turn_records_open": 0,
+                "turn_records_total": 100,
+                "wait_conditions_active": 25,
+                "work_items_open": 25
+              },
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 122.531,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 122.531,
+              "healthy_ready_ms": 1526.583,
+              "is_first_run": false,
+              "peak_rss_kib": 246332,
+              "peak_rss_mib": 240.56,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {
+                  "activation": {
+                    "count": 25,
+                    "max_ms": 262,
+                    "median_ms": 158.0,
+                    "sum_ms": 3870
+                  },
+                  "bootstrap_wait": {
+                    "count": 25,
+                    "max_ms": 63,
+                    "median_ms": 50.0,
+                    "sum_ms": 985
+                  },
+                  "candidate_inspection": {
+                    "count": 25,
+                    "max_ms": 4,
+                    "median_ms": 0.0,
+                    "sum_ms": 6
+                  },
+                  "runtime.bootstrap": {
+                    "count": 25,
+                    "max_ms": 7,
+                    "median_ms": 1.0,
+                    "sum_ms": 38
+                  },
+                  "runtime.bootstrap.retained_claims": {
+                    "count": 25,
+                    "max_ms": 6,
+                    "median_ms": 0.0,
+                    "sum_ms": 12
+                  },
+                  "runtime.bootstrap.scheduler": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.tasks": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.timers": {
+                    "count": 25,
+                    "max_ms": 2,
+                    "median_ms": 0.0,
+                    "sum_ms": 2
+                  },
+                  "runtime.bootstrap.wake_hint": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.onboarding_gate": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "storage_constructor": {
+                    "count": 25,
+                    "max_ms": 63,
+                    "median_ms": 55.0,
+                    "sum_ms": 1228
+                  }
+                },
+                "agent_recovery_summary": {
+                  "candidates": 25,
+                  "completed": 25,
+                  "failed": 0,
+                  "outcome": "ok",
+                  "pending": 0,
+                  "quarantined": 0,
+                  "skipped": 0
+                },
+                "candidates_discovered": {
+                  "candidates": 25,
+                  "duplicates_removed": 0,
+                  "executions": 0,
+                  "queue": 0,
+                  "recovered_queue": 0,
+                  "tasks": 0,
+                  "timers": 25,
+                  "waits": 0
+                },
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 5,
+                  "stale_wait_commit": 8,
+                  "stale_wait_scan": 15,
+                  "startup_checkpoint_settlement": 8,
+                  "startup_recovery_tx": 24,
+                  "startup_scope_selection": 26,
+                  "task_stop_sweep": 0
+                },
+                "extra_startup_events": [],
+                "phase_counters": {
+                  "durable_reconcile": {
+                    "attributed_ms": 89,
+                    "batches": 0,
+                    "bytes_decoded": 0,
+                    "candidates": 50,
+                    "elapsed_ms": 97,
+                    "failed": 0,
+                    "max_write_tx_ms": 24,
+                    "rows_decoded": 0,
+                    "rows_scanned": 50,
+                    "skipped": 0,
+                    "transactions": 2,
+                    "unattributed_ms": 8,
+                    "write_tx_count": 2
+                  }
+                },
+                "phase_outcomes": {
+                  "agent_list_publication": "ok",
+                  "agent_recovery": "ok",
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "bootstrap_sweep": "ok",
+                  "candidate_discovery": "ok",
+                  "control_obligations": "ok",
+                  "default_activation": "ok",
+                  "durable_reconcile": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "serve_startup": "ok",
+                  "serving_ready": "ok",
+                  "stale_wait_commit": "ok",
+                  "stale_wait_scan": "ok",
+                  "startup_checkpoint_settlement": "ok",
+                  "startup_recovery_tx": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok",
+                  "task_stop_sweep": "ok"
+                },
+                "reconciliation_summary": {
+                  "daemon_restart_turns": 0,
+                  "interrupted_execution_attempts": 0,
+                  "interrupted_turns": 0,
+                  "invariant_violations": 0,
+                  "orphaned_claim_turns": 0,
+                  "queue_entries_changed": 0,
+                  "stale_waits_cancelled": 0,
+                  "superseded_turns": 0,
+                  "work_item_source_revisions_reconciled": 0
+                },
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": 3,
+                  "agent_recovery": 1385,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": 3,
+                  "candidate_discovery": 2,
+                  "default_activation": 0,
+                  "durable_reconcile": 97,
+                  "host_init": 29,
+                  "router": 1,
+                  "serve_startup": 1474,
+                  "serving_ready": 0,
+                  "storage_prepare": 44
+                }
+              },
+              "provider_hits": 0,
+              "reconciling_observations": 67,
+              "round": 3,
+              "status": "ok",
+              "verification_failures": [],
+              "verification_ok": true
+            }
+          ],
+          "second_boot_idempotency": {
+            "agent_recovery_summary": {
+              "candidates": 25,
+              "completed": 25,
+              "failed": 0,
+              "outcome": "ok",
+              "pending": 0,
+              "quarantined": 0,
+              "skipped": 0
+            },
+            "events_total_delta": 0,
+            "failures": [],
+            "first_probeable_ms": 103.363,
+            "healthy_ready_ms": 1460.361,
+            "ok": true,
+            "peak_rss_kib": 240244,
+            "reconciliation_summary": {
+              "daemon_restart_turns": 0,
+              "interrupted_execution_attempts": 0,
+              "interrupted_turns": 0,
+              "invariant_violations": 0,
+              "orphaned_claim_turns": 0,
+              "queue_entries_changed": 0,
+              "stale_waits_cancelled": 0,
+              "superseded_turns": 0,
+              "work_item_source_revisions_reconciled": 0
+            },
+            "recovery_event_delta": 0
+          },
+          "summary": {
+            "all_ok_median": {
+              "additional_phases_ms_median": {},
+              "agent_activation_median": {
+                "activation": {
+                  "max_ms_median": 241.0,
+                  "sum_ms_median": 3771.0
+                },
+                "bootstrap_wait": {
+                  "max_ms_median": 60.0,
+                  "sum_ms_median": 819.0
+                },
+                "candidate_inspection": {
+                  "max_ms_median": 9.0,
+                  "sum_ms_median": 15.0
+                },
+                "runtime.bootstrap": {
+                  "max_ms_median": 4.0,
+                  "sum_ms_median": 26.0
+                },
+                "runtime.bootstrap.retained_claims": {
+                  "max_ms_median": 3.0,
+                  "sum_ms_median": 4.0
+                },
+                "runtime.bootstrap.scheduler": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.tasks": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.timers": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.wake_hint": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.onboarding_gate": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "storage_constructor": {
+                  "max_ms_median": 60.0,
+                  "sum_ms_median": 1145.0
+                }
+              },
+              "durable_reconcile_counters_median": {
+                "attributed_ms": 79.0,
+                "batches": 0.0,
+                "bytes_decoded": 0.0,
+                "candidates": 50.0,
+                "elapsed_ms": 87.0,
+                "failed": 0.0,
+                "max_write_tx_ms": 16.0,
+                "rows_decoded": 0.0,
+                "rows_scanned": 50.0,
+                "skipped": 0.0,
+                "transactions": 2.0,
+                "unattributed_ms": 8.0,
+                "write_tx_count": 2.0
+              },
+              "durable_reconcile_subphases_ms_median": {
+                "control_obligations": 3.0,
+                "stale_wait_commit": 15.0,
+                "stale_wait_scan": 22.0,
+                "startup_checkpoint_settlement": 6.0,
+                "startup_recovery_tx": 16.0,
+                "startup_scope_selection": 14.0,
+                "task_stop_sweep": 0.0
+              },
+              "first_probeable_ms_median": 102.713,
+              "healthy_ready_ms_median": 1414.097,
+              "peak_rss_kib_median": 240992.0,
+              "peak_rss_mib_median": 235.34,
+              "sample_count": 3,
+              "top_level_ms_median": {
+                "agent_list_publication": 6.0,
+                "agent_recovery": 1293.0,
+                "candidate_discovery": 4.0,
+                "default_activation": 0.0,
+                "durable_reconcile": 87.0,
+                "host_init": 29.0,
+                "serve_startup": 1377.0,
+                "serving_ready": 0.0,
+                "storage_prepare": 41.0
+              }
+            },
+            "anomalies": {
+              "errors": [],
+              "isolated": [],
+              "missing_rounds": [],
+              "timeouts": []
+            },
+            "first_run": {
+              "first_probeable_ms": 102.713,
+              "healthy_ready_ms": 1289.794,
+              "peak_rss_kib": 239472,
+              "present": true
+            },
+            "ok_rounds": 3,
+            "planned_rounds": 3,
+            "repeated_ok_median": {
+              "additional_phases_ms_median": {},
+              "agent_activation_median": {
+                "activation": {
+                  "max_ms_median": 251.5,
+                  "sum_ms_median": 3820.5
+                },
+                "bootstrap_wait": {
+                  "max_ms_median": 61.5,
+                  "sum_ms_median": 887.5
+                },
+                "candidate_inspection": {
+                  "max_ms_median": 6.5,
+                  "sum_ms_median": 10.5
+                },
+                "runtime.bootstrap": {
+                  "max_ms_median": 4.5,
+                  "sum_ms_median": 32.0
+                },
+                "runtime.bootstrap.retained_claims": {
+                  "max_ms_median": 3.5,
+                  "sum_ms_median": 6.5
+                },
+                "runtime.bootstrap.scheduler": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.tasks": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.timers": {
+                  "max_ms_median": 1.0,
+                  "sum_ms_median": 1.0
+                },
+                "runtime.bootstrap.wake_hint": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.onboarding_gate": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "storage_constructor": {
+                  "max_ms_median": 61.5,
+                  "sum_ms_median": 1186.5
+                }
+              },
+              "durable_reconcile_counters_median": {
+                "attributed_ms": 84.0,
+                "batches": 0.0,
+                "bytes_decoded": 0.0,
+                "candidates": 50.0,
+                "elapsed_ms": 92.0,
+                "failed": 0.0,
+                "max_write_tx_ms": 20.0,
+                "rows_decoded": 0.0,
+                "rows_scanned": 50.0,
+                "skipped": 0.0,
+                "transactions": 2.0,
+                "unattributed_ms": 8.0,
+                "write_tx_count": 2.0
+              },
+              "durable_reconcile_subphases_ms_median": {
+                "control_obligations": 4.0,
+                "stale_wait_commit": 12.0,
+                "stale_wait_scan": 19.0,
+                "startup_checkpoint_settlement": 7.0,
+                "startup_recovery_tx": 20.0,
+                "startup_scope_selection": 20.0,
+                "task_stop_sweep": 0.0
+              },
+              "first_probeable_ms_median": 112.611,
+              "healthy_ready_ms_median": 1470.34,
+              "peak_rss_kib_median": 243662.0,
+              "peak_rss_mib_median": 237.95,
+              "sample_count": 2,
+              "top_level_ms_median": {
+                "agent_list_publication": 5.0,
+                "agent_recovery": 1339.0,
+                "candidate_discovery": 3.0,
+                "default_activation": 0.0,
+                "durable_reconcile": 92.0,
+                "host_init": 28.5,
+                "serve_startup": 1425.5,
+                "serving_ready": 0.0,
+                "storage_prepare": 42.0
+              }
+            }
+          }
+        }
+      },
+      "description": "25 active obligated agents, 0 deleted identities, 0 interrupted turns, 0 extra history",
+      "fixture": {
+        "parameters": {
+          "active_agents": 25,
+          "deleted_identities": 0,
+          "extra_history_turns": 0,
+          "interrupted_turns": 0
+        },
+        "seed": 5317,
+        "validation": {
+          "checks": {
+            "active_identities_match": true,
+            "active_reservations_match": true,
+            "active_timers_match": true,
+            "active_waits_match": true,
+            "daemon_validate_startup_ok": true,
+            "deleted_completed_jobs_match": true,
+            "deleted_identities_match": true,
+            "deleted_retired_reservations_match": true,
+            "deleted_zero_obligations": true,
+            "dequeued_queue_match": true,
+            "done_checkpoints_sufficient": true,
+            "open_turns_match": true,
+            "open_work_items_match": true,
+            "unfinished_checkpoints_match": true
+          },
+          "ok": true,
+          "row_counts": {
+            "agent_deletion_jobs_completed": 0,
+            "agent_deletion_jobs_incomplete": 0,
+            "agent_identities_active": 25,
+            "agent_identities_deleted": 0,
+            "agent_identities_deleting": 0,
+            "agent_identities_total": 25,
+            "agent_identity_reservations_active": 25,
+            "agent_identity_reservations_retired": 0,
+            "db_size_bytes": 18513920,
+            "dispatch_memory_checkpoints_done": 100,
+            "dispatch_memory_checkpoints_total": 100,
+            "dispatch_memory_checkpoints_unfinished": 0,
+            "events_recovery": 0,
+            "events_total": 3625,
+            "execution_attempts_open": 0,
+            "messages_total": 100,
+            "queue_entries_dequeued": 0,
+            "queue_entries_interrupted": 0,
+            "queue_entries_processed": 100,
+            "queue_entries_queued": 0,
+            "queue_entries_total": 100,
+            "tasks_active": 0,
+            "tasks_total": 0,
+            "timers_active": 25,
+            "turn_records_open": 0,
+            "turn_records_total": 100,
+            "wait_conditions_active": 25,
+            "work_items_open": 25
+          },
+          "validate_startup_status": "ok"
+        }
+      },
+      "id": "active25-del0-int0-hist0",
+      "parameters": {
+        "active_agents": 25,
+        "deleted_identities": 0,
+        "extra_history_turns": 0,
+        "interrupted_turns": 0
+      }
+    },
+    {
+      "binaries": {
+        "baseline": {
+          "rounds": [
+            {
+              "db_counts": {
+                "agent_deletion_jobs_completed": 1000,
+                "agent_deletion_jobs_incomplete": 0,
+                "agent_identities_active": 25,
+                "agent_identities_deleted": 1000,
+                "agent_identities_deleting": 0,
+                "agent_identities_total": 1025,
+                "agent_identity_reservations_active": 25,
+                "agent_identity_reservations_retired": 1000,
+                "db_size_bytes": 20033536,
+                "dispatch_memory_checkpoints_done": 100,
+                "dispatch_memory_checkpoints_total": 100,
+                "dispatch_memory_checkpoints_unfinished": 0,
+                "events_recovery": 0,
+                "events_total": 3623,
+                "execution_attempts_open": 0,
+                "messages_total": 100,
+                "queue_entries_dequeued": 0,
+                "queue_entries_interrupted": 0,
+                "queue_entries_processed": 100,
+                "queue_entries_queued": 0,
+                "queue_entries_total": 100,
+                "tasks_active": 0,
+                "tasks_total": 0,
+                "timers_active": 25,
+                "turn_records_open": 0,
+                "turn_records_total": 100,
+                "wait_conditions_active": 25,
+                "work_items_open": 25
+              },
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 125.136,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 125.136,
+              "healthy_ready_ms": 4538.505,
+              "is_first_run": true,
+              "peak_rss_kib": 247632,
+              "peak_rss_mib": 241.83,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {
+                  "activation": {
+                    "count": 25,
+                    "max_ms": 246,
+                    "median_ms": 150.0,
+                    "sum_ms": 3726
+                  },
+                  "bootstrap_wait": {
+                    "count": 25,
+                    "max_ms": 64,
+                    "median_ms": 55.0,
+                    "sum_ms": 1135
+                  },
+                  "candidate_inspection": {
+                    "count": 25,
+                    "max_ms": 5,
+                    "median_ms": 0.0,
+                    "sum_ms": 8
+                  },
+                  "runtime.bootstrap": {
+                    "count": 25,
+                    "max_ms": 7,
+                    "median_ms": 1.0,
+                    "sum_ms": 32
+                  },
+                  "runtime.bootstrap.retained_claims": {
+                    "count": 25,
+                    "max_ms": 3,
+                    "median_ms": 0.0,
+                    "sum_ms": 4
+                  },
+                  "runtime.bootstrap.scheduler": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.tasks": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.timers": {
+                    "count": 25,
+                    "max_ms": 4,
+                    "median_ms": 0.0,
+                    "sum_ms": 4
+                  },
+                  "runtime.bootstrap.wake_hint": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.onboarding_gate": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "storage_constructor": {
+                    "count": 25,
+                    "max_ms": 63,
+                    "median_ms": 57.0,
+                    "sum_ms": 1232
+                  }
+                },
+                "agent_recovery_summary": {
+                  "candidates": 25,
+                  "completed": 25,
+                  "failed": 0,
+                  "outcome": "ok",
+                  "pending": 0,
+                  "quarantined": 0,
+                  "skipped": 0
+                },
+                "candidates_discovered": {
+                  "candidates": 25,
+                  "duplicates_removed": 0,
+                  "executions": 0,
+                  "queue": 0,
+                  "recovered_queue": 0,
+                  "tasks": 0,
+                  "timers": 25,
+                  "waits": 0
+                },
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 3,
+                  "stale_wait_commit": 938,
+                  "stale_wait_scan": 167,
+                  "startup_checkpoint_settlement": 315,
+                  "startup_recovery_tx": 910,
+                  "startup_scope_selection": 169,
+                  "task_stop_sweep": 0
+                },
+                "extra_startup_events": [],
+                "phase_counters": {
+                  "durable_reconcile": {
+                    "attributed_ms": 2505,
+                    "batches": 0,
+                    "bytes_decoded": 0,
+                    "candidates": 2050,
+                    "elapsed_ms": 3125,
+                    "failed": 0,
+                    "max_write_tx_ms": 938,
+                    "rows_decoded": 0,
+                    "rows_scanned": 2050,
+                    "skipped": 0,
+                    "transactions": 2,
+                    "unattributed_ms": 620,
+                    "write_tx_count": 2
+                  }
+                },
+                "phase_outcomes": {
+                  "agent_list_publication": "ok",
+                  "agent_recovery": "ok",
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "bootstrap_sweep": "ok",
+                  "candidate_discovery": "ok",
+                  "control_obligations": "ok",
+                  "default_activation": "ok",
+                  "durable_reconcile": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "serve_startup": "ok",
+                  "serving_ready": "ok",
+                  "stale_wait_commit": "ok",
+                  "stale_wait_scan": "ok",
+                  "startup_checkpoint_settlement": "ok",
+                  "startup_recovery_tx": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok",
+                  "task_stop_sweep": "ok"
+                },
+                "reconciliation_summary": {
+                  "daemon_restart_turns": 0,
+                  "interrupted_execution_attempts": 0,
+                  "interrupted_turns": 0,
+                  "invariant_violations": 0,
+                  "orphaned_claim_turns": 0,
+                  "queue_entries_changed": 0,
+                  "stale_waits_cancelled": 0,
+                  "superseded_turns": 0,
+                  "work_item_source_revisions_reconciled": 0
+                },
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": 3,
+                  "agent_recovery": 4402,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": 3,
+                  "candidate_discovery": 2,
+                  "default_activation": 0,
+                  "durable_reconcile": 3125,
+                  "host_init": 35,
+                  "router": 1,
+                  "serve_startup": 4506,
+                  "serving_ready": 0,
+                  "storage_prepare": 52
+                }
+              },
+              "provider_hits": 0,
+              "reconciling_observations": 213,
+              "round": 1,
+              "status": "ok",
+              "verification_failures": [],
+              "verification_ok": true
+            },
+            {
+              "db_counts": {
+                "agent_deletion_jobs_completed": 1000,
+                "agent_deletion_jobs_incomplete": 0,
+                "agent_identities_active": 25,
+                "agent_identities_deleted": 1000,
+                "agent_identities_deleting": 0,
+                "agent_identities_total": 1025,
+                "agent_identity_reservations_active": 25,
+                "agent_identity_reservations_retired": 1000,
+                "db_size_bytes": 20033536,
+                "dispatch_memory_checkpoints_done": 100,
+                "dispatch_memory_checkpoints_total": 100,
+                "dispatch_memory_checkpoints_unfinished": 0,
+                "events_recovery": 0,
+                "events_total": 3623,
+                "execution_attempts_open": 0,
+                "messages_total": 100,
+                "queue_entries_dequeued": 0,
+                "queue_entries_interrupted": 0,
+                "queue_entries_processed": 100,
+                "queue_entries_queued": 0,
+                "queue_entries_total": 100,
+                "tasks_active": 0,
+                "tasks_total": 0,
+                "timers_active": 25,
+                "turn_records_open": 0,
+                "turn_records_total": 100,
+                "wait_conditions_active": 25,
+                "work_items_open": 25
+              },
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 123.076,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 123.076,
+              "healthy_ready_ms": 4687.011,
+              "is_first_run": false,
+              "peak_rss_kib": 257576,
+              "peak_rss_mib": 251.54,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {
+                  "activation": {
+                    "count": 25,
+                    "max_ms": 346,
+                    "median_ms": 175.0,
+                    "sum_ms": 4244
+                  },
+                  "bootstrap_wait": {
+                    "count": 25,
+                    "max_ms": 63,
+                    "median_ms": 55.0,
+                    "sum_ms": 1005
+                  },
+                  "candidate_inspection": {
+                    "count": 25,
+                    "max_ms": 8,
+                    "median_ms": 0.0,
+                    "sum_ms": 16
+                  },
+                  "runtime.bootstrap": {
+                    "count": 25,
+                    "max_ms": 2,
+                    "median_ms": 1.0,
+                    "sum_ms": 26
+                  },
+                  "runtime.bootstrap.retained_claims": {
+                    "count": 25,
+                    "max_ms": 1,
+                    "median_ms": 0.0,
+                    "sum_ms": 1
+                  },
+                  "runtime.bootstrap.scheduler": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.tasks": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.timers": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.wake_hint": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.onboarding_gate": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "storage_constructor": {
+                    "count": 25,
+                    "max_ms": 62,
+                    "median_ms": 56.0,
+                    "sum_ms": 1327
+                  }
+                },
+                "agent_recovery_summary": {
+                  "candidates": 25,
+                  "completed": 25,
+                  "failed": 0,
+                  "outcome": "ok",
+                  "pending": 0,
+                  "quarantined": 0,
+                  "skipped": 0
+                },
+                "candidates_discovered": {
+                  "candidates": 25,
+                  "duplicates_removed": 0,
+                  "executions": 0,
+                  "queue": 0,
+                  "recovered_queue": 0,
+                  "tasks": 0,
+                  "timers": 25,
+                  "waits": 0
+                },
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 3,
+                  "stale_wait_commit": 938,
+                  "stale_wait_scan": 169,
+                  "startup_checkpoint_settlement": 314,
+                  "startup_recovery_tx": 922,
+                  "startup_scope_selection": 165,
+                  "task_stop_sweep": 0
+                },
+                "extra_startup_events": [],
+                "phase_counters": {
+                  "durable_reconcile": {
+                    "attributed_ms": 2512,
+                    "batches": 0,
+                    "bytes_decoded": 0,
+                    "candidates": 2050,
+                    "elapsed_ms": 3140,
+                    "failed": 0,
+                    "max_write_tx_ms": 938,
+                    "rows_decoded": 0,
+                    "rows_scanned": 2050,
+                    "skipped": 0,
+                    "transactions": 2,
+                    "unattributed_ms": 628,
+                    "write_tx_count": 2
+                  }
+                },
+                "phase_outcomes": {
+                  "agent_list_publication": "ok",
+                  "agent_recovery": "ok",
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "bootstrap_sweep": "ok",
+                  "candidate_discovery": "ok",
+                  "control_obligations": "ok",
+                  "default_activation": "ok",
+                  "durable_reconcile": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "serve_startup": "ok",
+                  "serving_ready": "ok",
+                  "stale_wait_commit": "ok",
+                  "stale_wait_scan": "ok",
+                  "startup_checkpoint_settlement": "ok",
+                  "startup_recovery_tx": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok",
+                  "task_stop_sweep": "ok"
+                },
+                "reconciliation_summary": {
+                  "daemon_restart_turns": 0,
+                  "interrupted_execution_attempts": 0,
+                  "interrupted_turns": 0,
+                  "invariant_violations": 0,
+                  "orphaned_claim_turns": 0,
+                  "queue_entries_changed": 0,
+                  "stale_waits_cancelled": 0,
+                  "superseded_turns": 0,
+                  "work_item_source_revisions_reconciled": 0
+                },
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": 4,
+                  "agent_recovery": 4526,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": 3,
+                  "candidate_discovery": 2,
+                  "default_activation": 0,
+                  "durable_reconcile": 3140,
+                  "host_init": 35,
+                  "router": 1,
+                  "serve_startup": 4632,
+                  "serving_ready": 0,
+                  "storage_prepare": 47
+                }
+              },
+              "provider_hits": 0,
+              "reconciling_observations": 219,
+              "round": 2,
+              "status": "ok",
+              "verification_failures": [],
+              "verification_ok": true
+            },
+            {
+              "db_counts": {
+                "agent_deletion_jobs_completed": 1000,
+                "agent_deletion_jobs_incomplete": 0,
+                "agent_identities_active": 25,
+                "agent_identities_deleted": 1000,
+                "agent_identities_deleting": 0,
+                "agent_identities_total": 1025,
+                "agent_identity_reservations_active": 25,
+                "agent_identity_reservations_retired": 1000,
+                "db_size_bytes": 20033536,
+                "dispatch_memory_checkpoints_done": 100,
+                "dispatch_memory_checkpoints_total": 100,
+                "dispatch_memory_checkpoints_unfinished": 0,
+                "events_recovery": 0,
+                "events_total": 3623,
+                "execution_attempts_open": 0,
+                "messages_total": 100,
+                "queue_entries_dequeued": 0,
+                "queue_entries_interrupted": 0,
+                "queue_entries_processed": 100,
+                "queue_entries_queued": 0,
+                "queue_entries_total": 100,
+                "tasks_active": 0,
+                "tasks_total": 0,
+                "timers_active": 25,
+                "turn_records_open": 0,
+                "turn_records_total": 100,
+                "wait_conditions_active": 25,
+                "work_items_open": 25
+              },
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 122.898,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 122.898,
+              "healthy_ready_ms": 4641.326,
+              "is_first_run": false,
+              "peak_rss_kib": 253856,
+              "peak_rss_mib": 247.91,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {
+                  "activation": {
+                    "count": 25,
+                    "max_ms": 293,
+                    "median_ms": 173.0,
+                    "sum_ms": 4203
+                  },
+                  "bootstrap_wait": {
+                    "count": 25,
+                    "max_ms": 64,
+                    "median_ms": 52.0,
+                    "sum_ms": 989
+                  },
+                  "candidate_inspection": {
+                    "count": 25,
+                    "max_ms": 3,
+                    "median_ms": 0.0,
+                    "sum_ms": 6
+                  },
+                  "runtime.bootstrap": {
+                    "count": 25,
+                    "max_ms": 7,
+                    "median_ms": 1.0,
+                    "sum_ms": 34
+                  },
+                  "runtime.bootstrap.retained_claims": {
+                    "count": 25,
+                    "max_ms": 3,
+                    "median_ms": 0.0,
+                    "sum_ms": 4
+                  },
+                  "runtime.bootstrap.scheduler": {
+                    "count": 25,
+                    "max_ms": 5,
+                    "median_ms": 0.0,
+                    "sum_ms": 5
+                  },
+                  "runtime.bootstrap.tasks": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.timers": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.wake_hint": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.onboarding_gate": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "storage_constructor": {
+                    "count": 25,
+                    "max_ms": 64,
+                    "median_ms": 56.0,
+                    "sum_ms": 1321
+                  }
+                },
+                "agent_recovery_summary": {
+                  "candidates": 25,
+                  "completed": 25,
+                  "failed": 0,
+                  "outcome": "ok",
+                  "pending": 0,
+                  "quarantined": 0,
+                  "skipped": 0
+                },
+                "candidates_discovered": {
+                  "candidates": 25,
+                  "duplicates_removed": 0,
+                  "executions": 0,
+                  "queue": 0,
+                  "recovered_queue": 0,
+                  "tasks": 0,
+                  "timers": 25,
+                  "waits": 0
+                },
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 4,
+                  "stale_wait_commit": 931,
+                  "stale_wait_scan": 165,
+                  "startup_checkpoint_settlement": 312,
+                  "startup_recovery_tx": 899,
+                  "startup_scope_selection": 186,
+                  "task_stop_sweep": 0
+                },
+                "extra_startup_events": [],
+                "phase_counters": {
+                  "durable_reconcile": {
+                    "attributed_ms": 2500,
+                    "batches": 0,
+                    "bytes_decoded": 0,
+                    "candidates": 2050,
+                    "elapsed_ms": 3118,
+                    "failed": 0,
+                    "max_write_tx_ms": 931,
+                    "rows_decoded": 0,
+                    "rows_scanned": 2050,
+                    "skipped": 0,
+                    "transactions": 2,
+                    "unattributed_ms": 618,
+                    "write_tx_count": 2
+                  }
+                },
+                "phase_outcomes": {
+                  "agent_list_publication": "ok",
+                  "agent_recovery": "ok",
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "bootstrap_sweep": "ok",
+                  "candidate_discovery": "ok",
+                  "control_obligations": "ok",
+                  "default_activation": "ok",
+                  "durable_reconcile": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "serve_startup": "ok",
+                  "serving_ready": "ok",
+                  "stale_wait_commit": "ok",
+                  "stale_wait_scan": "ok",
+                  "startup_checkpoint_settlement": "ok",
+                  "startup_recovery_tx": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok",
+                  "task_stop_sweep": "ok"
+                },
+                "reconciliation_summary": {
+                  "daemon_restart_turns": 0,
+                  "interrupted_execution_attempts": 0,
+                  "interrupted_turns": 0,
+                  "invariant_violations": 0,
+                  "orphaned_claim_turns": 0,
+                  "queue_entries_changed": 0,
+                  "stale_waits_cancelled": 0,
+                  "superseded_turns": 0,
+                  "work_item_source_revisions_reconciled": 0
+                },
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": 3,
+                  "agent_recovery": 4496,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": 3,
+                  "candidate_discovery": 2,
+                  "default_activation": 0,
+                  "durable_reconcile": 3118,
+                  "host_init": 35,
+                  "router": 1,
+                  "serve_startup": 4602,
+                  "serving_ready": 0,
+                  "storage_prepare": 48
+                }
+              },
+              "provider_hits": 0,
+              "reconciling_observations": 219,
+              "round": 3,
+              "status": "ok",
+              "verification_failures": [],
+              "verification_ok": true
+            }
+          ],
+          "second_boot_idempotency": {
+            "agent_recovery_summary": {
+              "candidates": 25,
+              "completed": 25,
+              "failed": 0,
+              "outcome": "ok",
+              "pending": 0,
+              "quarantined": 0,
+              "skipped": 0
+            },
+            "events_total_delta": 0,
+            "failures": [],
+            "first_probeable_ms": 123.431,
+            "healthy_ready_ms": 4389.343,
+            "ok": true,
+            "peak_rss_kib": 248040,
+            "reconciliation_summary": {
+              "daemon_restart_turns": 0,
+              "interrupted_execution_attempts": 0,
+              "interrupted_turns": 0,
+              "invariant_violations": 0,
+              "orphaned_claim_turns": 0,
+              "queue_entries_changed": 0,
+              "stale_waits_cancelled": 0,
+              "superseded_turns": 0,
+              "work_item_source_revisions_reconciled": 0
+            },
+            "recovery_event_delta": 0
+          },
+          "summary": {
+            "all_ok_median": {
+              "additional_phases_ms_median": {},
+              "agent_activation_median": {
+                "activation": {
+                  "max_ms_median": 293.0,
+                  "sum_ms_median": 4203.0
+                },
+                "bootstrap_wait": {
+                  "max_ms_median": 64.0,
+                  "sum_ms_median": 1005.0
+                },
+                "candidate_inspection": {
+                  "max_ms_median": 5.0,
+                  "sum_ms_median": 8.0
+                },
+                "runtime.bootstrap": {
+                  "max_ms_median": 7.0,
+                  "sum_ms_median": 32.0
+                },
+                "runtime.bootstrap.retained_claims": {
+                  "max_ms_median": 3.0,
+                  "sum_ms_median": 4.0
+                },
+                "runtime.bootstrap.scheduler": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.tasks": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.timers": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.wake_hint": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.onboarding_gate": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "storage_constructor": {
+                  "max_ms_median": 63.0,
+                  "sum_ms_median": 1321.0
+                }
+              },
+              "durable_reconcile_counters_median": {
+                "attributed_ms": 2505.0,
+                "batches": 0.0,
+                "bytes_decoded": 0.0,
+                "candidates": 2050.0,
+                "elapsed_ms": 3125.0,
+                "failed": 0.0,
+                "max_write_tx_ms": 938.0,
+                "rows_decoded": 0.0,
+                "rows_scanned": 2050.0,
+                "skipped": 0.0,
+                "transactions": 2.0,
+                "unattributed_ms": 620.0,
+                "write_tx_count": 2.0
+              },
+              "durable_reconcile_subphases_ms_median": {
+                "control_obligations": 3.0,
+                "stale_wait_commit": 938.0,
+                "stale_wait_scan": 167.0,
+                "startup_checkpoint_settlement": 314.0,
+                "startup_recovery_tx": 910.0,
+                "startup_scope_selection": 169.0,
+                "task_stop_sweep": 0.0
+              },
+              "first_probeable_ms_median": 123.076,
+              "healthy_ready_ms_median": 4641.326,
+              "peak_rss_kib_median": 253856.0,
+              "peak_rss_mib_median": 247.91,
+              "sample_count": 3,
+              "top_level_ms_median": {
+                "agent_list_publication": 3.0,
+                "agent_recovery": 4496.0,
+                "candidate_discovery": 2.0,
+                "default_activation": 0.0,
+                "durable_reconcile": 3125.0,
+                "host_init": 35.0,
+                "serve_startup": 4602.0,
+                "serving_ready": 0.0,
+                "storage_prepare": 48.0
+              }
+            },
+            "anomalies": {
+              "errors": [],
+              "isolated": [],
+              "missing_rounds": [],
+              "timeouts": []
+            },
+            "first_run": {
+              "first_probeable_ms": 125.136,
+              "healthy_ready_ms": 4538.505,
+              "peak_rss_kib": 247632,
+              "present": true
+            },
+            "ok_rounds": 3,
+            "planned_rounds": 3,
+            "repeated_ok_median": {
+              "additional_phases_ms_median": {},
+              "agent_activation_median": {
+                "activation": {
+                  "max_ms_median": 319.5,
+                  "sum_ms_median": 4223.5
+                },
+                "bootstrap_wait": {
+                  "max_ms_median": 63.5,
+                  "sum_ms_median": 997.0
+                },
+                "candidate_inspection": {
+                  "max_ms_median": 5.5,
+                  "sum_ms_median": 11.0
+                },
+                "runtime.bootstrap": {
+                  "max_ms_median": 4.5,
+                  "sum_ms_median": 30.0
+                },
+                "runtime.bootstrap.retained_claims": {
+                  "max_ms_median": 2.0,
+                  "sum_ms_median": 2.5
+                },
+                "runtime.bootstrap.scheduler": {
+                  "max_ms_median": 2.5,
+                  "sum_ms_median": 2.5
+                },
+                "runtime.bootstrap.tasks": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.timers": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.wake_hint": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.onboarding_gate": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "storage_constructor": {
+                  "max_ms_median": 63.0,
+                  "sum_ms_median": 1324.0
+                }
+              },
+              "durable_reconcile_counters_median": {
+                "attributed_ms": 2506.0,
+                "batches": 0.0,
+                "bytes_decoded": 0.0,
+                "candidates": 2050.0,
+                "elapsed_ms": 3129.0,
+                "failed": 0.0,
+                "max_write_tx_ms": 934.5,
+                "rows_decoded": 0.0,
+                "rows_scanned": 2050.0,
+                "skipped": 0.0,
+                "transactions": 2.0,
+                "unattributed_ms": 623.0,
+                "write_tx_count": 2.0
+              },
+              "durable_reconcile_subphases_ms_median": {
+                "control_obligations": 3.5,
+                "stale_wait_commit": 934.5,
+                "stale_wait_scan": 167.0,
+                "startup_checkpoint_settlement": 313.0,
+                "startup_recovery_tx": 910.5,
+                "startup_scope_selection": 175.5,
+                "task_stop_sweep": 0.0
+              },
+              "first_probeable_ms_median": 122.987,
+              "healthy_ready_ms_median": 4664.168,
+              "peak_rss_kib_median": 255716.0,
+              "peak_rss_mib_median": 249.725,
+              "sample_count": 2,
+              "top_level_ms_median": {
+                "agent_list_publication": 3.5,
+                "agent_recovery": 4511.0,
+                "candidate_discovery": 2.0,
+                "default_activation": 0.0,
+                "durable_reconcile": 3129.0,
+                "host_init": 35.0,
+                "serve_startup": 4617.0,
+                "serving_ready": 0.0,
+                "storage_prepare": 47.5
+              }
+            }
+          }
+        }
+      },
+      "description": "25 active obligated agents, 1,000 deleted identities, 0 interrupted turns, 0 extra history",
+      "fixture": {
+        "parameters": {
+          "active_agents": 25,
+          "deleted_identities": 1000,
+          "extra_history_turns": 0,
+          "interrupted_turns": 0
+        },
+        "seed": 5317,
+        "validation": {
+          "checks": {
+            "active_identities_match": true,
+            "active_reservations_match": true,
+            "active_timers_match": true,
+            "active_waits_match": true,
+            "daemon_validate_startup_ok": true,
+            "deleted_completed_jobs_match": true,
+            "deleted_identities_match": true,
+            "deleted_retired_reservations_match": true,
+            "deleted_zero_obligations": true,
+            "dequeued_queue_match": true,
+            "done_checkpoints_sufficient": true,
+            "open_turns_match": true,
+            "open_work_items_match": true,
+            "unfinished_checkpoints_match": true
+          },
+          "ok": true,
+          "row_counts": {
+            "agent_deletion_jobs_completed": 1000,
+            "agent_deletion_jobs_incomplete": 0,
+            "agent_identities_active": 25,
+            "agent_identities_deleted": 1000,
+            "agent_identities_deleting": 0,
+            "agent_identities_total": 1025,
+            "agent_identity_reservations_active": 25,
+            "agent_identity_reservations_retired": 1000,
+            "db_size_bytes": 20033536,
+            "dispatch_memory_checkpoints_done": 100,
+            "dispatch_memory_checkpoints_total": 100,
+            "dispatch_memory_checkpoints_unfinished": 0,
+            "events_recovery": 0,
+            "events_total": 3623,
+            "execution_attempts_open": 0,
+            "messages_total": 100,
+            "queue_entries_dequeued": 0,
+            "queue_entries_interrupted": 0,
+            "queue_entries_processed": 100,
+            "queue_entries_queued": 0,
+            "queue_entries_total": 100,
+            "tasks_active": 0,
+            "tasks_total": 0,
+            "timers_active": 25,
+            "turn_records_open": 0,
+            "turn_records_total": 100,
+            "wait_conditions_active": 25,
+            "work_items_open": 25
+          },
+          "validate_startup_status": "ok"
+        }
+      },
+      "id": "active25-del1000-int0-hist0",
+      "parameters": {
+        "active_agents": 25,
+        "deleted_identities": 1000,
+        "extra_history_turns": 0,
+        "interrupted_turns": 0
+      }
+    },
+    {
+      "binaries": {
+        "baseline": {
+          "rounds": [
+            {
+              "error": "daemon did not reach healthy+ready within 180.0s (last_error=<urlopen error [Errno 111] Connection refused>)",
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 266.127,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 266.127,
+              "is_first_run": true,
+              "peak_rss_kib": 150064,
+              "peak_rss_mib": 146.55,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {},
+                "agent_recovery_summary": null,
+                "candidates_discovered": null,
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 4,
+                  "startup_scope_selection": 1379
+                },
+                "extra_startup_events": [],
+                "phase_counters": {},
+                "phase_outcomes": {
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "control_obligations": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok"
+                },
+                "reconciliation_summary": null,
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": null,
+                  "agent_recovery": null,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": null,
+                  "candidate_discovery": null,
+                  "default_activation": null,
+                  "durable_reconcile": null,
+                  "host_init": 109,
+                  "router": 1,
+                  "serve_startup": null,
+                  "serving_ready": null,
+                  "storage_prepare": 111
+                }
+              },
+              "reconciling_observations": 8668,
+              "round": 1,
+              "status": "timeout",
+              "verification_failures": [],
+              "verification_ok": false
+            },
+            {
+              "error": "daemon did not reach healthy+ready within 180.0s (last_error=<urlopen error [Errno 111] Connection refused>)",
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 245.044,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 245.044,
+              "is_first_run": false,
+              "peak_rss_kib": 145032,
+              "peak_rss_mib": 141.63,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {},
+                "agent_recovery_summary": null,
+                "candidates_discovered": null,
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 4,
+                  "startup_scope_selection": 1358
+                },
+                "extra_startup_events": [],
+                "phase_counters": {},
+                "phase_outcomes": {
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "control_obligations": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok"
+                },
+                "reconciliation_summary": null,
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": null,
+                  "agent_recovery": null,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": null,
+                  "candidate_discovery": null,
+                  "default_activation": null,
+                  "durable_reconcile": null,
+                  "host_init": 99,
+                  "router": 1,
+                  "serve_startup": null,
+                  "serving_ready": null,
+                  "storage_prepare": 114
+                }
+              },
+              "reconciling_observations": 8686,
+              "round": 2,
+              "status": "timeout",
+              "verification_failures": [],
+              "verification_ok": false
+            },
+            {
+              "error": "daemon did not reach healthy+ready within 180.0s (last_error=<urlopen error [Errno 111] Connection refused>)",
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 265.509,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 265.509,
+              "is_first_run": false,
+              "peak_rss_kib": 147380,
+              "peak_rss_mib": 143.93,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {},
+                "agent_recovery_summary": null,
+                "candidates_discovered": null,
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 5,
+                  "startup_scope_selection": 1393
+                },
+                "extra_startup_events": [],
+                "phase_counters": {},
+                "phase_outcomes": {
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "control_obligations": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok"
+                },
+                "reconciliation_summary": null,
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": null,
+                  "agent_recovery": null,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": null,
+                  "candidate_discovery": null,
+                  "default_activation": null,
+                  "durable_reconcile": null,
+                  "host_init": 107,
+                  "router": 1,
+                  "serve_startup": null,
+                  "serving_ready": null,
+                  "storage_prepare": 117
+                }
+              },
+              "reconciling_observations": 8659,
+              "round": 3,
+              "status": "timeout",
+              "verification_failures": [],
+              "verification_ok": false
+            }
+          ],
+          "second_boot_idempotency": {
+            "ok": false,
+            "skipped_reason": "round 1 status was timeout"
+          },
+          "summary": {
+            "all_ok_median": {
+              "additional_phases_ms_median": {},
+              "agent_activation_median": {},
+              "durable_reconcile_counters_median": {},
+              "durable_reconcile_subphases_ms_median": {},
+              "first_probeable_ms_median": null,
+              "healthy_ready_ms_median": null,
+              "peak_rss_kib_median": null,
+              "peak_rss_mib_median": null,
+              "sample_count": 0,
+              "top_level_ms_median": {
+                "agent_list_publication": null,
+                "agent_recovery": null,
+                "candidate_discovery": null,
+                "default_activation": null,
+                "durable_reconcile": null,
+                "host_init": null,
+                "serve_startup": null,
+                "serving_ready": null,
+                "storage_prepare": null
+              }
+            },
+            "anomalies": {
+              "errors": [],
+              "isolated": [],
+              "missing_rounds": [],
+              "timeouts": [
+                {
+                  "error": "daemon did not reach healthy+ready within 180.0s (last_error=<urlopen error [Errno 111] Connection refused>)",
+                  "round": 1
+                },
+                {
+                  "error": "daemon did not reach healthy+ready within 180.0s (last_error=<urlopen error [Errno 111] Connection refused>)",
+                  "round": 2
+                },
+                {
+                  "error": "daemon did not reach healthy+ready within 180.0s (last_error=<urlopen error [Errno 111] Connection refused>)",
+                  "round": 3
+                }
+              ]
+            },
+            "first_run": {
+              "first_probeable_ms": null,
+              "healthy_ready_ms": null,
+              "peak_rss_kib": null,
+              "present": false
+            },
+            "ok_rounds": 0,
+            "planned_rounds": 3,
+            "repeated_ok_median": {
+              "additional_phases_ms_median": {},
+              "agent_activation_median": {},
+              "durable_reconcile_counters_median": {},
+              "durable_reconcile_subphases_ms_median": {},
+              "first_probeable_ms_median": null,
+              "healthy_ready_ms_median": null,
+              "peak_rss_kib_median": null,
+              "peak_rss_mib_median": null,
+              "sample_count": 0,
+              "top_level_ms_median": {
+                "agent_list_publication": null,
+                "agent_recovery": null,
+                "candidate_discovery": null,
+                "default_activation": null,
+                "durable_reconcile": null,
+                "host_init": null,
+                "serve_startup": null,
+                "serving_ready": null,
+                "storage_prepare": null
+              }
+            }
+          }
+        }
+      },
+      "description": "25 active obligated agents, 10,000 deleted identities, 0 interrupted turns, 0 extra history",
+      "fixture": {
+        "parameters": {
+          "active_agents": 25,
+          "deleted_identities": 10000,
+          "extra_history_turns": 0,
+          "interrupted_turns": 0
+        },
+        "seed": 5317,
+        "validation": {
+          "checks": {
+            "active_identities_match": true,
+            "active_reservations_match": true,
+            "active_timers_match": true,
+            "active_waits_match": true,
+            "daemon_validate_startup_ok": true,
+            "deleted_completed_jobs_match": true,
+            "deleted_identities_match": true,
+            "deleted_retired_reservations_match": true,
+            "deleted_zero_obligations": true,
+            "dequeued_queue_match": true,
+            "done_checkpoints_sufficient": true,
+            "open_turns_match": true,
+            "open_work_items_match": true,
+            "unfinished_checkpoints_match": true
+          },
+          "ok": true,
+          "row_counts": {
+            "agent_deletion_jobs_completed": 10000,
+            "agent_deletion_jobs_incomplete": 0,
+            "agent_identities_active": 25,
+            "agent_identities_deleted": 10000,
+            "agent_identities_deleting": 0,
+            "agent_identities_total": 10025,
+            "agent_identity_reservations_active": 25,
+            "agent_identity_reservations_retired": 10000,
+            "db_size_bytes": 33677312,
+            "dispatch_memory_checkpoints_done": 100,
+            "dispatch_memory_checkpoints_total": 100,
+            "dispatch_memory_checkpoints_unfinished": 0,
+            "events_recovery": 0,
+            "events_total": 3622,
+            "execution_attempts_open": 0,
+            "messages_total": 100,
+            "queue_entries_dequeued": 0,
+            "queue_entries_interrupted": 0,
+            "queue_entries_processed": 100,
+            "queue_entries_queued": 0,
+            "queue_entries_total": 100,
+            "tasks_active": 0,
+            "tasks_total": 0,
+            "timers_active": 25,
+            "turn_records_open": 0,
+            "turn_records_total": 100,
+            "wait_conditions_active": 25,
+            "work_items_open": 25
+          },
+          "validate_startup_status": "ok"
+        }
+      },
+      "id": "active25-del10000-int0-hist0",
+      "parameters": {
+        "active_agents": 25,
+        "deleted_identities": 10000,
+        "extra_history_turns": 0,
+        "interrupted_turns": 0
+      }
+    },
+    {
+      "binaries": {
+        "baseline": {
+          "rounds": [
+            {
+              "db_counts": {
+                "agent_deletion_jobs_completed": 1000,
+                "agent_deletion_jobs_incomplete": 0,
+                "agent_identities_active": 25,
+                "agent_identities_deleted": 1000,
+                "agent_identities_deleting": 0,
+                "agent_identities_total": 1025,
+                "agent_identity_reservations_active": 25,
+                "agent_identity_reservations_retired": 1000,
+                "db_size_bytes": 22863872,
+                "dispatch_memory_checkpoints_done": 121,
+                "dispatch_memory_checkpoints_total": 121,
+                "dispatch_memory_checkpoints_unfinished": 0,
+                "events_recovery": 0,
+                "events_total": 4304,
+                "execution_attempts_open": 0,
+                "messages_total": 114,
+                "queue_entries_dequeued": 0,
+                "queue_entries_interrupted": 0,
+                "queue_entries_processed": 114,
+                "queue_entries_queued": 0,
+                "queue_entries_total": 114,
+                "tasks_active": 0,
+                "tasks_total": 0,
+                "timers_active": 25,
+                "turn_records_open": 0,
+                "turn_records_total": 121,
+                "wait_conditions_active": 25,
+                "work_items_open": 25
+              },
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 122.487,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 122.487,
+              "healthy_ready_ms": 4546.699,
+              "is_first_run": true,
+              "peak_rss_kib": 328396,
+              "peak_rss_mib": 320.7,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {
+                  "activation": {
+                    "count": 25,
+                    "max_ms": 245,
+                    "median_ms": 148.0,
+                    "sum_ms": 3714
+                  },
+                  "bootstrap_wait": {
+                    "count": 25,
+                    "max_ms": 62,
+                    "median_ms": 34.0,
+                    "sum_ms": 813
+                  },
+                  "candidate_inspection": {
+                    "count": 25,
+                    "max_ms": 4,
+                    "median_ms": 0.0,
+                    "sum_ms": 6
+                  },
+                  "runtime.bootstrap": {
+                    "count": 25,
+                    "max_ms": 5,
+                    "median_ms": 1.0,
+                    "sum_ms": 30
+                  },
+                  "runtime.bootstrap.retained_claims": {
+                    "count": 25,
+                    "max_ms": 2,
+                    "median_ms": 0.0,
+                    "sum_ms": 3
+                  },
+                  "runtime.bootstrap.scheduler": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.tasks": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.timers": {
+                    "count": 25,
+                    "max_ms": 3,
+                    "median_ms": 0.0,
+                    "sum_ms": 3
+                  },
+                  "runtime.bootstrap.wake_hint": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.onboarding_gate": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "storage_constructor": {
+                    "count": 25,
+                    "max_ms": 62,
+                    "median_ms": 45.0,
+                    "sum_ms": 1154
+                  }
+                },
+                "agent_recovery_summary": {
+                  "candidates": 25,
+                  "completed": 25,
+                  "failed": 0,
+                  "outcome": "ok",
+                  "pending": 0,
+                  "quarantined": 0,
+                  "skipped": 0
+                },
+                "candidates_discovered": {
+                  "candidates": 25,
+                  "duplicates_removed": 21,
+                  "executions": 7,
+                  "queue": 7,
+                  "recovered_queue": 7,
+                  "tasks": 0,
+                  "timers": 25,
+                  "waits": 0
+                },
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 2,
+                  "stale_wait_commit": 941,
+                  "stale_wait_scan": 166,
+                  "startup_checkpoint_settlement": 403,
+                  "startup_recovery_tx": 937,
+                  "startup_scope_selection": 143,
+                  "task_stop_sweep": 0
+                },
+                "extra_startup_events": [],
+                "phase_counters": {
+                  "durable_reconcile": {
+                    "attributed_ms": 2596,
+                    "batches": 14,
+                    "bytes_decoded": 0,
+                    "candidates": 2050,
+                    "elapsed_ms": 3192,
+                    "failed": 0,
+                    "max_write_tx_ms": 941,
+                    "rows_decoded": 14,
+                    "rows_scanned": 2050,
+                    "skipped": 0,
+                    "transactions": 9,
+                    "unattributed_ms": 596,
+                    "write_tx_count": 9
+                  }
+                },
+                "phase_outcomes": {
+                  "agent_list_publication": "ok",
+                  "agent_recovery": "ok",
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "bootstrap_sweep": "ok",
+                  "candidate_discovery": "ok",
+                  "control_obligations": "ok",
+                  "default_activation": "ok",
+                  "durable_reconcile": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "serve_startup": "ok",
+                  "serving_ready": "ok",
+                  "stale_wait_commit": "ok",
+                  "stale_wait_scan": "ok",
+                  "startup_checkpoint_settlement": "ok",
+                  "startup_recovery_tx": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok",
+                  "task_stop_sweep": "ok"
+                },
+                "reconciliation_summary": {
+                  "daemon_restart_turns": 7,
+                  "interrupted_execution_attempts": 7,
+                  "interrupted_turns": 7,
+                  "invariant_violations": 0,
+                  "orphaned_claim_turns": 0,
+                  "queue_entries_changed": 7,
+                  "stale_waits_cancelled": 0,
+                  "superseded_turns": 0,
+                  "work_item_source_revisions_reconciled": 0
+                },
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": 4,
+                  "agent_recovery": 4402,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": 3,
+                  "candidate_discovery": 2,
+                  "default_activation": 0,
+                  "durable_reconcile": 3192,
+                  "host_init": 35,
+                  "router": 1,
+                  "serve_startup": 4513,
+                  "serving_ready": 0,
+                  "storage_prepare": 51
+                }
+              },
+              "provider_hits": 14,
+              "reconciling_observations": 214,
+              "round": 1,
+              "status": "ok",
+              "verification_failures": [],
+              "verification_ok": true
+            },
+            {
+              "db_counts": {
+                "agent_deletion_jobs_completed": 1000,
+                "agent_deletion_jobs_incomplete": 0,
+                "agent_identities_active": 25,
+                "agent_identities_deleted": 1000,
+                "agent_identities_deleting": 0,
+                "agent_identities_total": 1025,
+                "agent_identity_reservations_active": 25,
+                "agent_identity_reservations_retired": 1000,
+                "db_size_bytes": 25743360,
+                "dispatch_memory_checkpoints_done": 139,
+                "dispatch_memory_checkpoints_total": 139,
+                "dispatch_memory_checkpoints_unfinished": 0,
+                "events_recovery": 0,
+                "events_total": 5078,
+                "execution_attempts_open": 0,
+                "messages_total": 132,
+                "queue_entries_dequeued": 0,
+                "queue_entries_interrupted": 0,
+                "queue_entries_processed": 132,
+                "queue_entries_queued": 0,
+                "queue_entries_total": 132,
+                "tasks_active": 0,
+                "tasks_total": 0,
+                "timers_active": 25,
+                "turn_records_open": 0,
+                "turn_records_total": 139,
+                "wait_conditions_active": 25,
+                "work_items_open": 25
+              },
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 122.401,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 122.401,
+              "healthy_ready_ms": 4535.783,
+              "is_first_run": false,
+              "peak_rss_kib": 353520,
+              "peak_rss_mib": 345.23,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {
+                  "activation": {
+                    "count": 25,
+                    "max_ms": 267,
+                    "median_ms": 153.0,
+                    "sum_ms": 3685
+                  },
+                  "bootstrap_wait": {
+                    "count": 25,
+                    "max_ms": 63,
+                    "median_ms": 34.0,
+                    "sum_ms": 869
+                  },
+                  "candidate_inspection": {
+                    "count": 25,
+                    "max_ms": 13,
+                    "median_ms": 0.0,
+                    "sum_ms": 27
+                  },
+                  "runtime.bootstrap": {
+                    "count": 25,
+                    "max_ms": 4,
+                    "median_ms": 1.0,
+                    "sum_ms": 26
+                  },
+                  "runtime.bootstrap.retained_claims": {
+                    "count": 25,
+                    "max_ms": 1,
+                    "median_ms": 0.0,
+                    "sum_ms": 2
+                  },
+                  "runtime.bootstrap.scheduler": {
+                    "count": 25,
+                    "max_ms": 2,
+                    "median_ms": 0.0,
+                    "sum_ms": 2
+                  },
+                  "runtime.bootstrap.tasks": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.timers": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.wake_hint": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.onboarding_gate": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "storage_constructor": {
+                    "count": 25,
+                    "max_ms": 62,
+                    "median_ms": 48.0,
+                    "sum_ms": 1137
+                  }
+                },
+                "agent_recovery_summary": {
+                  "candidates": 25,
+                  "completed": 25,
+                  "failed": 0,
+                  "outcome": "ok",
+                  "pending": 0,
+                  "quarantined": 0,
+                  "skipped": 0
+                },
+                "candidates_discovered": {
+                  "candidates": 25,
+                  "duplicates_removed": 21,
+                  "executions": 7,
+                  "queue": 7,
+                  "recovered_queue": 7,
+                  "tasks": 0,
+                  "timers": 25,
+                  "waits": 0
+                },
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 5,
+                  "stale_wait_commit": 926,
+                  "stale_wait_scan": 166,
+                  "startup_checkpoint_settlement": 397,
+                  "startup_recovery_tx": 929,
+                  "startup_scope_selection": 162,
+                  "task_stop_sweep": 0
+                },
+                "extra_startup_events": [],
+                "phase_counters": {
+                  "durable_reconcile": {
+                    "attributed_ms": 2587,
+                    "batches": 14,
+                    "bytes_decoded": 0,
+                    "candidates": 2050,
+                    "elapsed_ms": 3217,
+                    "failed": 0,
+                    "max_write_tx_ms": 929,
+                    "rows_decoded": 14,
+                    "rows_scanned": 2050,
+                    "skipped": 0,
+                    "transactions": 9,
+                    "unattributed_ms": 630,
+                    "write_tx_count": 9
+                  }
+                },
+                "phase_outcomes": {
+                  "agent_list_publication": "ok",
+                  "agent_recovery": "ok",
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "bootstrap_sweep": "ok",
+                  "candidate_discovery": "ok",
+                  "control_obligations": "ok",
+                  "default_activation": "ok",
+                  "durable_reconcile": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "serve_startup": "ok",
+                  "serving_ready": "ok",
+                  "stale_wait_commit": "ok",
+                  "stale_wait_scan": "ok",
+                  "startup_checkpoint_settlement": "ok",
+                  "startup_recovery_tx": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok",
+                  "task_stop_sweep": "ok"
+                },
+                "reconciliation_summary": {
+                  "daemon_restart_turns": 7,
+                  "interrupted_execution_attempts": 7,
+                  "interrupted_turns": 7,
+                  "invariant_violations": 0,
+                  "orphaned_claim_turns": 0,
+                  "queue_entries_changed": 7,
+                  "stale_waits_cancelled": 0,
+                  "superseded_turns": 0,
+                  "work_item_source_revisions_reconciled": 0
+                },
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": 4,
+                  "agent_recovery": 4406,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": 3,
+                  "candidate_discovery": 2,
+                  "default_activation": 0,
+                  "durable_reconcile": 3217,
+                  "host_init": 33,
+                  "router": 1,
+                  "serve_startup": 4502,
+                  "serving_ready": 0,
+                  "storage_prepare": 47
+                }
+              },
+              "provider_hits": 32,
+              "reconciling_observations": 213,
+              "round": 2,
+              "status": "ok",
+              "verification_failures": [],
+              "verification_ok": true
+            },
+            {
+              "db_counts": {
+                "agent_deletion_jobs_completed": 1000,
+                "agent_deletion_jobs_incomplete": 0,
+                "agent_identities_active": 25,
+                "agent_identities_deleted": 1000,
+                "agent_identities_deleting": 0,
+                "agent_identities_total": 1025,
+                "agent_identity_reservations_active": 25,
+                "agent_identity_reservations_retired": 1000,
+                "db_size_bytes": 25878528,
+                "dispatch_memory_checkpoints_done": 139,
+                "dispatch_memory_checkpoints_total": 139,
+                "dispatch_memory_checkpoints_unfinished": 0,
+                "events_recovery": 0,
+                "events_total": 5078,
+                "execution_attempts_open": 0,
+                "messages_total": 132,
+                "queue_entries_dequeued": 0,
+                "queue_entries_interrupted": 0,
+                "queue_entries_processed": 132,
+                "queue_entries_queued": 0,
+                "queue_entries_total": 132,
+                "tasks_active": 0,
+                "tasks_total": 0,
+                "timers_active": 25,
+                "turn_records_open": 0,
+                "turn_records_total": 139,
+                "wait_conditions_active": 25,
+                "work_items_open": 25
+              },
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 122.511,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 122.511,
+              "healthy_ready_ms": 4516.289,
+              "is_first_run": false,
+              "peak_rss_kib": 393076,
+              "peak_rss_mib": 383.86,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {
+                  "activation": {
+                    "count": 25,
+                    "max_ms": 199,
+                    "median_ms": 151.0,
+                    "sum_ms": 3554
+                  },
+                  "bootstrap_wait": {
+                    "count": 25,
+                    "max_ms": 61,
+                    "median_ms": 32.0,
+                    "sum_ms": 746
+                  },
+                  "candidate_inspection": {
+                    "count": 25,
+                    "max_ms": 5,
+                    "median_ms": 0.0,
+                    "sum_ms": 5
+                  },
+                  "runtime.bootstrap": {
+                    "count": 25,
+                    "max_ms": 4,
+                    "median_ms": 1.0,
+                    "sum_ms": 28
+                  },
+                  "runtime.bootstrap.retained_claims": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.scheduler": {
+                    "count": 25,
+                    "max_ms": 2,
+                    "median_ms": 0.0,
+                    "sum_ms": 2
+                  },
+                  "runtime.bootstrap.tasks": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.timers": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.wake_hint": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.onboarding_gate": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "storage_constructor": {
+                    "count": 25,
+                    "max_ms": 60,
+                    "median_ms": 34.0,
+                    "sum_ms": 1096
+                  }
+                },
+                "agent_recovery_summary": {
+                  "candidates": 25,
+                  "completed": 25,
+                  "failed": 0,
+                  "outcome": "ok",
+                  "pending": 0,
+                  "quarantined": 0,
+                  "skipped": 0
+                },
+                "candidates_discovered": {
+                  "candidates": 25,
+                  "duplicates_removed": 21,
+                  "executions": 7,
+                  "queue": 7,
+                  "recovered_queue": 7,
+                  "tasks": 0,
+                  "timers": 25,
+                  "waits": 0
+                },
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 5,
+                  "stale_wait_commit": 934,
+                  "stale_wait_scan": 164,
+                  "startup_checkpoint_settlement": 392,
+                  "startup_recovery_tx": 921,
+                  "startup_scope_selection": 184,
+                  "task_stop_sweep": 0
+                },
+                "extra_startup_events": [],
+                "phase_counters": {
+                  "durable_reconcile": {
+                    "attributed_ms": 2604,
+                    "batches": 14,
+                    "bytes_decoded": 0,
+                    "candidates": 2050,
+                    "elapsed_ms": 3219,
+                    "failed": 0,
+                    "max_write_tx_ms": 934,
+                    "rows_decoded": 14,
+                    "rows_scanned": 2050,
+                    "skipped": 0,
+                    "transactions": 9,
+                    "unattributed_ms": 615,
+                    "write_tx_count": 9
+                  }
+                },
+                "phase_outcomes": {
+                  "agent_list_publication": "ok",
+                  "agent_recovery": "ok",
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "bootstrap_sweep": "ok",
+                  "candidate_discovery": "ok",
+                  "control_obligations": "ok",
+                  "default_activation": "ok",
+                  "durable_reconcile": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "serve_startup": "ok",
+                  "serving_ready": "ok",
+                  "stale_wait_commit": "ok",
+                  "stale_wait_scan": "ok",
+                  "startup_checkpoint_settlement": "ok",
+                  "startup_recovery_tx": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok",
+                  "task_stop_sweep": "ok"
+                },
+                "reconciliation_summary": {
+                  "daemon_restart_turns": 7,
+                  "interrupted_execution_attempts": 7,
+                  "interrupted_turns": 7,
+                  "invariant_violations": 0,
+                  "orphaned_claim_turns": 0,
+                  "queue_entries_changed": 7,
+                  "stale_waits_cancelled": 0,
+                  "superseded_turns": 0,
+                  "work_item_source_revisions_reconciled": 0
+                },
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": 4,
+                  "agent_recovery": 4372,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": 3,
+                  "candidate_discovery": 2,
+                  "default_activation": 0,
+                  "durable_reconcile": 3219,
+                  "host_init": 34,
+                  "router": 1,
+                  "serve_startup": 4475,
+                  "serving_ready": 0,
+                  "storage_prepare": 47
+                }
+              },
+              "provider_hits": 32,
+              "reconciling_observations": 213,
+              "round": 3,
+              "status": "ok",
+              "verification_failures": [],
+              "verification_ok": true
+            }
+          ],
+          "second_boot_idempotency": {
+            "agent_recovery_summary": {
+              "candidates": 25,
+              "completed": 25,
+              "failed": 0,
+              "outcome": "ok",
+              "pending": 0,
+              "quarantined": 0,
+              "skipped": 0
+            },
+            "events_total_delta": 0,
+            "failures": [],
+            "first_probeable_ms": 123.183,
+            "healthy_ready_ms": 4469.573,
+            "ok": true,
+            "peak_rss_kib": 252760,
+            "reconciliation_summary": {
+              "daemon_restart_turns": 0,
+              "interrupted_execution_attempts": 0,
+              "interrupted_turns": 0,
+              "invariant_violations": 0,
+              "orphaned_claim_turns": 0,
+              "queue_entries_changed": 0,
+              "stale_waits_cancelled": 0,
+              "superseded_turns": 0,
+              "work_item_source_revisions_reconciled": 0
+            },
+            "recovery_event_delta": 0
+          },
+          "summary": {
+            "all_ok_median": {
+              "additional_phases_ms_median": {},
+              "agent_activation_median": {
+                "activation": {
+                  "max_ms_median": 245.0,
+                  "sum_ms_median": 3685.0
+                },
+                "bootstrap_wait": {
+                  "max_ms_median": 62.0,
+                  "sum_ms_median": 813.0
+                },
+                "candidate_inspection": {
+                  "max_ms_median": 5.0,
+                  "sum_ms_median": 6.0
+                },
+                "runtime.bootstrap": {
+                  "max_ms_median": 4.0,
+                  "sum_ms_median": 28.0
+                },
+                "runtime.bootstrap.retained_claims": {
+                  "max_ms_median": 1.0,
+                  "sum_ms_median": 2.0
+                },
+                "runtime.bootstrap.scheduler": {
+                  "max_ms_median": 2.0,
+                  "sum_ms_median": 2.0
+                },
+                "runtime.bootstrap.tasks": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.timers": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.wake_hint": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.onboarding_gate": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "storage_constructor": {
+                  "max_ms_median": 62.0,
+                  "sum_ms_median": 1137.0
+                }
+              },
+              "durable_reconcile_counters_median": {
+                "attributed_ms": 2596.0,
+                "batches": 14.0,
+                "bytes_decoded": 0.0,
+                "candidates": 2050.0,
+                "elapsed_ms": 3217.0,
+                "failed": 0.0,
+                "max_write_tx_ms": 934.0,
+                "rows_decoded": 14.0,
+                "rows_scanned": 2050.0,
+                "skipped": 0.0,
+                "transactions": 9.0,
+                "unattributed_ms": 615.0,
+                "write_tx_count": 9.0
+              },
+              "durable_reconcile_subphases_ms_median": {
+                "control_obligations": 5.0,
+                "stale_wait_commit": 934.0,
+                "stale_wait_scan": 166.0,
+                "startup_checkpoint_settlement": 397.0,
+                "startup_recovery_tx": 929.0,
+                "startup_scope_selection": 162.0,
+                "task_stop_sweep": 0.0
+              },
+              "first_probeable_ms_median": 122.487,
+              "healthy_ready_ms_median": 4535.783,
+              "peak_rss_kib_median": 353520.0,
+              "peak_rss_mib_median": 345.23,
+              "sample_count": 3,
+              "top_level_ms_median": {
+                "agent_list_publication": 4.0,
+                "agent_recovery": 4402.0,
+                "candidate_discovery": 2.0,
+                "default_activation": 0.0,
+                "durable_reconcile": 3217.0,
+                "host_init": 34.0,
+                "serve_startup": 4502.0,
+                "serving_ready": 0.0,
+                "storage_prepare": 47.0
+              }
+            },
+            "anomalies": {
+              "errors": [],
+              "isolated": [],
+              "missing_rounds": [],
+              "timeouts": []
+            },
+            "first_run": {
+              "first_probeable_ms": 122.487,
+              "healthy_ready_ms": 4546.699,
+              "peak_rss_kib": 328396,
+              "present": true
+            },
+            "ok_rounds": 3,
+            "planned_rounds": 3,
+            "repeated_ok_median": {
+              "additional_phases_ms_median": {},
+              "agent_activation_median": {
+                "activation": {
+                  "max_ms_median": 233.0,
+                  "sum_ms_median": 3619.5
+                },
+                "bootstrap_wait": {
+                  "max_ms_median": 62.0,
+                  "sum_ms_median": 807.5
+                },
+                "candidate_inspection": {
+                  "max_ms_median": 9.0,
+                  "sum_ms_median": 16.0
+                },
+                "runtime.bootstrap": {
+                  "max_ms_median": 4.0,
+                  "sum_ms_median": 27.0
+                },
+                "runtime.bootstrap.retained_claims": {
+                  "max_ms_median": 0.5,
+                  "sum_ms_median": 1.0
+                },
+                "runtime.bootstrap.scheduler": {
+                  "max_ms_median": 2.0,
+                  "sum_ms_median": 2.0
+                },
+                "runtime.bootstrap.tasks": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.timers": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.wake_hint": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.onboarding_gate": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "storage_constructor": {
+                  "max_ms_median": 61.0,
+                  "sum_ms_median": 1116.5
+                }
+              },
+              "durable_reconcile_counters_median": {
+                "attributed_ms": 2595.5,
+                "batches": 14.0,
+                "bytes_decoded": 0.0,
+                "candidates": 2050.0,
+                "elapsed_ms": 3218.0,
+                "failed": 0.0,
+                "max_write_tx_ms": 931.5,
+                "rows_decoded": 14.0,
+                "rows_scanned": 2050.0,
+                "skipped": 0.0,
+                "transactions": 9.0,
+                "unattributed_ms": 622.5,
+                "write_tx_count": 9.0
+              },
+              "durable_reconcile_subphases_ms_median": {
+                "control_obligations": 5.0,
+                "stale_wait_commit": 930.0,
+                "stale_wait_scan": 165.0,
+                "startup_checkpoint_settlement": 394.5,
+                "startup_recovery_tx": 925.0,
+                "startup_scope_selection": 173.0,
+                "task_stop_sweep": 0.0
+              },
+              "first_probeable_ms_median": 122.456,
+              "healthy_ready_ms_median": 4526.036,
+              "peak_rss_kib_median": 373298.0,
+              "peak_rss_mib_median": 364.545,
+              "sample_count": 2,
+              "top_level_ms_median": {
+                "agent_list_publication": 4.0,
+                "agent_recovery": 4389.0,
+                "candidate_discovery": 2.0,
+                "default_activation": 0.0,
+                "durable_reconcile": 3218.0,
+                "host_init": 33.5,
+                "serve_startup": 4488.5,
+                "serving_ready": 0.0,
+                "storage_prepare": 47.0
+              }
+            }
+          }
+        }
+      },
+      "description": "25 active obligated agents, 1,000 deleted identities, 7 interrupted turns pending checkpoint settlement",
+      "fixture": {
+        "parameters": {
+          "active_agents": 25,
+          "deleted_identities": 1000,
+          "extra_history_turns": 0,
+          "interrupted_turns": 7
+        },
+        "seed": 5317,
+        "validation": {
+          "checks": {
+            "active_identities_match": true,
+            "active_reservations_match": true,
+            "active_timers_match": true,
+            "active_waits_match": true,
+            "daemon_validate_startup_ok": true,
+            "deleted_completed_jobs_match": true,
+            "deleted_identities_match": true,
+            "deleted_retired_reservations_match": true,
+            "deleted_zero_obligations": true,
+            "dequeued_queue_match": true,
+            "done_checkpoints_sufficient": true,
+            "open_turns_match": true,
+            "open_work_items_match": true,
+            "unfinished_checkpoints_match": true
+          },
+          "ok": true,
+          "row_counts": {
+            "agent_deletion_jobs_completed": 1000,
+            "agent_deletion_jobs_incomplete": 0,
+            "agent_identities_active": 25,
+            "agent_identities_deleted": 1000,
+            "agent_identities_deleting": 0,
+            "agent_identities_total": 1025,
+            "agent_identity_reservations_active": 25,
+            "agent_identity_reservations_retired": 1000,
+            "db_size_bytes": 20570112,
+            "dispatch_memory_checkpoints_done": 100,
+            "dispatch_memory_checkpoints_total": 107,
+            "dispatch_memory_checkpoints_unfinished": 7,
+            "events_recovery": 0,
+            "events_total": 3744,
+            "execution_attempts_open": 7,
+            "messages_total": 107,
+            "queue_entries_dequeued": 7,
+            "queue_entries_interrupted": 0,
+            "queue_entries_processed": 100,
+            "queue_entries_queued": 0,
+            "queue_entries_total": 107,
+            "tasks_active": 0,
+            "tasks_total": 0,
+            "timers_active": 25,
+            "turn_records_open": 7,
+            "turn_records_total": 107,
+            "wait_conditions_active": 25,
+            "work_items_open": 25
+          },
+          "validate_startup_status": "ok"
+        }
+      },
+      "id": "active25-del1000-int7-hist0",
+      "parameters": {
+        "active_agents": 25,
+        "deleted_identities": 1000,
+        "extra_history_turns": 0,
+        "interrupted_turns": 7
+      }
+    },
+    {
+      "binaries": {
+        "baseline": {
+          "rounds": [
+            {
+              "db_counts": {
+                "agent_deletion_jobs_completed": 1000,
+                "agent_deletion_jobs_incomplete": 0,
+                "agent_identities_active": 25,
+                "agent_identities_deleted": 1000,
+                "agent_identities_deleting": 0,
+                "agent_identities_total": 1025,
+                "agent_identity_reservations_active": 25,
+                "agent_identity_reservations_retired": 1000,
+                "db_size_bytes": 28254208,
+                "dispatch_memory_checkpoints_done": 2598,
+                "dispatch_memory_checkpoints_total": 2598,
+                "dispatch_memory_checkpoints_unfinished": 0,
+                "events_recovery": 0,
+                "events_total": 3547,
+                "execution_attempts_open": 0,
+                "messages_total": 2598,
+                "queue_entries_dequeued": 0,
+                "queue_entries_interrupted": 0,
+                "queue_entries_processed": 98,
+                "queue_entries_queued": 0,
+                "queue_entries_total": 98,
+                "tasks_active": 0,
+                "tasks_total": 0,
+                "timers_active": 25,
+                "turn_records_open": 0,
+                "turn_records_total": 2598,
+                "wait_conditions_active": 25,
+                "work_items_open": 25
+              },
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 163.173,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 163.173,
+              "healthy_ready_ms": 4703.63,
+              "is_first_run": true,
+              "peak_rss_kib": 263952,
+              "peak_rss_mib": 257.77,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {
+                  "activation": {
+                    "count": 25,
+                    "max_ms": 347,
+                    "median_ms": 179.0,
+                    "sum_ms": 4199
+                  },
+                  "bootstrap_wait": {
+                    "count": 25,
+                    "max_ms": 67,
+                    "median_ms": 58.0,
+                    "sum_ms": 1044
+                  },
+                  "candidate_inspection": {
+                    "count": 25,
+                    "max_ms": 3,
+                    "median_ms": 0.0,
+                    "sum_ms": 5
+                  },
+                  "runtime.bootstrap": {
+                    "count": 25,
+                    "max_ms": 5,
+                    "median_ms": 1.0,
+                    "sum_ms": 33
+                  },
+                  "runtime.bootstrap.retained_claims": {
+                    "count": 25,
+                    "max_ms": 4,
+                    "median_ms": 0.0,
+                    "sum_ms": 10
+                  },
+                  "runtime.bootstrap.scheduler": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.tasks": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.timers": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.wake_hint": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.onboarding_gate": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "storage_constructor": {
+                    "count": 25,
+                    "max_ms": 67,
+                    "median_ms": 58.0,
+                    "sum_ms": 1324
+                  }
+                },
+                "agent_recovery_summary": {
+                  "candidates": 25,
+                  "completed": 25,
+                  "failed": 0,
+                  "outcome": "ok",
+                  "pending": 0,
+                  "quarantined": 0,
+                  "skipped": 0
+                },
+                "candidates_discovered": {
+                  "candidates": 25,
+                  "duplicates_removed": 0,
+                  "executions": 0,
+                  "queue": 0,
+                  "recovered_queue": 0,
+                  "tasks": 0,
+                  "timers": 25,
+                  "waits": 0
+                },
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 2,
+                  "stale_wait_commit": 936,
+                  "stale_wait_scan": 179,
+                  "startup_checkpoint_settlement": 315,
+                  "startup_recovery_tx": 915,
+                  "startup_scope_selection": 179,
+                  "task_stop_sweep": 0
+                },
+                "extra_startup_events": [],
+                "phase_counters": {
+                  "durable_reconcile": {
+                    "attributed_ms": 2529,
+                    "batches": 0,
+                    "bytes_decoded": 0,
+                    "candidates": 2050,
+                    "elapsed_ms": 3150,
+                    "failed": 0,
+                    "max_write_tx_ms": 936,
+                    "rows_decoded": 0,
+                    "rows_scanned": 2050,
+                    "skipped": 0,
+                    "transactions": 2,
+                    "unattributed_ms": 621,
+                    "write_tx_count": 2
+                  }
+                },
+                "phase_outcomes": {
+                  "agent_list_publication": "ok",
+                  "agent_recovery": "ok",
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "bootstrap_sweep": "ok",
+                  "candidate_discovery": "ok",
+                  "control_obligations": "ok",
+                  "default_activation": "ok",
+                  "durable_reconcile": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "serve_startup": "ok",
+                  "serving_ready": "ok",
+                  "stale_wait_commit": "ok",
+                  "stale_wait_scan": "ok",
+                  "startup_checkpoint_settlement": "ok",
+                  "startup_recovery_tx": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok",
+                  "task_stop_sweep": "ok"
+                },
+                "reconciliation_summary": {
+                  "daemon_restart_turns": 0,
+                  "interrupted_execution_attempts": 0,
+                  "interrupted_turns": 0,
+                  "invariant_violations": 0,
+                  "orphaned_claim_turns": 0,
+                  "queue_entries_changed": 0,
+                  "stale_waits_cancelled": 0,
+                  "superseded_turns": 0,
+                  "work_item_source_revisions_reconciled": 0
+                },
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": 4,
+                  "agent_recovery": 4530,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": 3,
+                  "candidate_discovery": 2,
+                  "default_activation": 0,
+                  "durable_reconcile": 3150,
+                  "host_init": 58,
+                  "router": 1,
+                  "serve_startup": 4673,
+                  "serving_ready": 0,
+                  "storage_prepare": 69
+                }
+              },
+              "provider_hits": 0,
+              "reconciling_observations": 220,
+              "round": 1,
+              "status": "ok",
+              "verification_failures": [],
+              "verification_ok": true
+            },
+            {
+              "db_counts": {
+                "agent_deletion_jobs_completed": 1000,
+                "agent_deletion_jobs_incomplete": 0,
+                "agent_identities_active": 25,
+                "agent_identities_deleted": 1000,
+                "agent_identities_deleting": 0,
+                "agent_identities_total": 1025,
+                "agent_identity_reservations_active": 25,
+                "agent_identity_reservations_retired": 1000,
+                "db_size_bytes": 28254208,
+                "dispatch_memory_checkpoints_done": 2598,
+                "dispatch_memory_checkpoints_total": 2598,
+                "dispatch_memory_checkpoints_unfinished": 0,
+                "events_recovery": 0,
+                "events_total": 3547,
+                "execution_attempts_open": 0,
+                "messages_total": 2598,
+                "queue_entries_dequeued": 0,
+                "queue_entries_interrupted": 0,
+                "queue_entries_processed": 98,
+                "queue_entries_queued": 0,
+                "queue_entries_total": 98,
+                "tasks_active": 0,
+                "tasks_total": 0,
+                "timers_active": 25,
+                "turn_records_open": 0,
+                "turn_records_total": 2598,
+                "wait_conditions_active": 25,
+                "work_items_open": 25
+              },
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 165.292,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 165.292,
+              "healthy_ready_ms": 4746.225,
+              "is_first_run": false,
+              "peak_rss_kib": 276004,
+              "peak_rss_mib": 269.54,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {
+                  "activation": {
+                    "count": 25,
+                    "max_ms": 268,
+                    "median_ms": 163.0,
+                    "sum_ms": 4201
+                  },
+                  "bootstrap_wait": {
+                    "count": 25,
+                    "max_ms": 68,
+                    "median_ms": 43.0,
+                    "sum_ms": 1024
+                  },
+                  "candidate_inspection": {
+                    "count": 25,
+                    "max_ms": 6,
+                    "median_ms": 0.0,
+                    "sum_ms": 6
+                  },
+                  "runtime.bootstrap": {
+                    "count": 25,
+                    "max_ms": 6,
+                    "median_ms": 1.0,
+                    "sum_ms": 37
+                  },
+                  "runtime.bootstrap.retained_claims": {
+                    "count": 25,
+                    "max_ms": 5,
+                    "median_ms": 0.0,
+                    "sum_ms": 13
+                  },
+                  "runtime.bootstrap.scheduler": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.tasks": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.timers": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.wake_hint": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.onboarding_gate": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "storage_constructor": {
+                    "count": 25,
+                    "max_ms": 68,
+                    "median_ms": 59.0,
+                    "sum_ms": 1326
+                  }
+                },
+                "agent_recovery_summary": {
+                  "candidates": 25,
+                  "completed": 25,
+                  "failed": 0,
+                  "outcome": "ok",
+                  "pending": 0,
+                  "quarantined": 0,
+                  "skipped": 0
+                },
+                "candidates_discovered": {
+                  "candidates": 25,
+                  "duplicates_removed": 0,
+                  "executions": 0,
+                  "queue": 0,
+                  "recovered_queue": 0,
+                  "tasks": 0,
+                  "timers": 25,
+                  "waits": 0
+                },
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 6,
+                  "stale_wait_commit": 940,
+                  "stale_wait_scan": 179,
+                  "startup_checkpoint_settlement": 316,
+                  "startup_recovery_tx": 913,
+                  "startup_scope_selection": 201,
+                  "task_stop_sweep": 0
+                },
+                "extra_startup_events": [],
+                "phase_counters": {
+                  "durable_reconcile": {
+                    "attributed_ms": 2557,
+                    "batches": 0,
+                    "bytes_decoded": 0,
+                    "candidates": 2050,
+                    "elapsed_ms": 3176,
+                    "failed": 0,
+                    "max_write_tx_ms": 940,
+                    "rows_decoded": 0,
+                    "rows_scanned": 2050,
+                    "skipped": 0,
+                    "transactions": 2,
+                    "unattributed_ms": 619,
+                    "write_tx_count": 2
+                  }
+                },
+                "phase_outcomes": {
+                  "agent_list_publication": "ok",
+                  "agent_recovery": "ok",
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "bootstrap_sweep": "ok",
+                  "candidate_discovery": "ok",
+                  "control_obligations": "ok",
+                  "default_activation": "ok",
+                  "durable_reconcile": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "serve_startup": "ok",
+                  "serving_ready": "ok",
+                  "stale_wait_commit": "ok",
+                  "stale_wait_scan": "ok",
+                  "startup_checkpoint_settlement": "ok",
+                  "startup_recovery_tx": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok",
+                  "task_stop_sweep": "ok"
+                },
+                "reconciliation_summary": {
+                  "daemon_restart_turns": 0,
+                  "interrupted_execution_attempts": 0,
+                  "interrupted_turns": 0,
+                  "invariant_violations": 0,
+                  "orphaned_claim_turns": 0,
+                  "queue_entries_changed": 0,
+                  "stale_waits_cancelled": 0,
+                  "superseded_turns": 0,
+                  "work_item_source_revisions_reconciled": 0
+                },
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": 4,
+                  "agent_recovery": 4563,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": 3,
+                  "candidate_discovery": 2,
+                  "default_activation": 0,
+                  "durable_reconcile": 3176,
+                  "host_init": 56,
+                  "router": 1,
+                  "serve_startup": 4711,
+                  "serving_ready": 0,
+                  "storage_prepare": 74
+                }
+              },
+              "provider_hits": 0,
+              "reconciling_observations": 219,
+              "round": 2,
+              "status": "ok",
+              "verification_failures": [],
+              "verification_ok": true
+            },
+            {
+              "db_counts": {
+                "agent_deletion_jobs_completed": 1000,
+                "agent_deletion_jobs_incomplete": 0,
+                "agent_identities_active": 25,
+                "agent_identities_deleted": 1000,
+                "agent_identities_deleting": 0,
+                "agent_identities_total": 1025,
+                "agent_identity_reservations_active": 25,
+                "agent_identity_reservations_retired": 1000,
+                "db_size_bytes": 28254208,
+                "dispatch_memory_checkpoints_done": 2598,
+                "dispatch_memory_checkpoints_total": 2598,
+                "dispatch_memory_checkpoints_unfinished": 0,
+                "events_recovery": 0,
+                "events_total": 3547,
+                "execution_attempts_open": 0,
+                "messages_total": 2598,
+                "queue_entries_dequeued": 0,
+                "queue_entries_interrupted": 0,
+                "queue_entries_processed": 98,
+                "queue_entries_queued": 0,
+                "queue_entries_total": 98,
+                "tasks_active": 0,
+                "tasks_total": 0,
+                "timers_active": 25,
+                "turn_records_open": 0,
+                "turn_records_total": 2598,
+                "wait_conditions_active": 25,
+                "work_items_open": 25
+              },
+              "execution_order_index": 1,
+              "first_probe": {
+                "elapsed_ms": 166.461,
+                "healthy": false,
+                "http_status": 200,
+                "phase": "reconciling"
+              },
+              "first_probeable_ms": 166.461,
+              "healthy_ready_ms": 4797.816,
+              "is_first_run": false,
+              "peak_rss_kib": 268604,
+              "peak_rss_mib": 262.31,
+              "phases": {
+                "additional_phases_ms": {},
+                "agent_activation": {
+                  "activation": {
+                    "count": 25,
+                    "max_ms": 304,
+                    "median_ms": 187.0,
+                    "sum_ms": 4441
+                  },
+                  "bootstrap_wait": {
+                    "count": 25,
+                    "max_ms": 67,
+                    "median_ms": 56.0,
+                    "sum_ms": 1078
+                  },
+                  "candidate_inspection": {
+                    "count": 25,
+                    "max_ms": 3,
+                    "median_ms": 0.0,
+                    "sum_ms": 4
+                  },
+                  "runtime.bootstrap": {
+                    "count": 25,
+                    "max_ms": 6,
+                    "median_ms": 1.0,
+                    "sum_ms": 35
+                  },
+                  "runtime.bootstrap.retained_claims": {
+                    "count": 25,
+                    "max_ms": 6,
+                    "median_ms": 0.0,
+                    "sum_ms": 11
+                  },
+                  "runtime.bootstrap.scheduler": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.tasks": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.timers": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.bootstrap.wake_hint": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "runtime.onboarding_gate": {
+                    "count": 25,
+                    "max_ms": 0,
+                    "median_ms": 0.0,
+                    "sum_ms": 0
+                  },
+                  "storage_constructor": {
+                    "count": 25,
+                    "max_ms": 67,
+                    "median_ms": 61.0,
+                    "sum_ms": 1388
+                  }
+                },
+                "agent_recovery_summary": {
+                  "candidates": 25,
+                  "completed": 25,
+                  "failed": 0,
+                  "outcome": "ok",
+                  "pending": 0,
+                  "quarantined": 0,
+                  "skipped": 0
+                },
+                "candidates_discovered": {
+                  "candidates": 25,
+                  "duplicates_removed": 0,
+                  "executions": 0,
+                  "queue": 0,
+                  "recovered_queue": 0,
+                  "tasks": 0,
+                  "timers": 25,
+                  "waits": 0
+                },
+                "durable_reconcile_subphases_ms": {
+                  "control_obligations": 3,
+                  "stale_wait_commit": 943,
+                  "stale_wait_scan": 179,
+                  "startup_checkpoint_settlement": 316,
+                  "startup_recovery_tx": 916,
+                  "startup_scope_selection": 180,
+                  "task_stop_sweep": 0
+                },
+                "extra_startup_events": [],
+                "phase_counters": {
+                  "durable_reconcile": {
+                    "attributed_ms": 2539,
+                    "batches": 0,
+                    "bytes_decoded": 0,
+                    "candidates": 2050,
+                    "elapsed_ms": 3136,
+                    "failed": 0,
+                    "max_write_tx_ms": 943,
+                    "rows_decoded": 0,
+                    "rows_scanned": 2050,
+                    "skipped": 0,
+                    "transactions": 2,
+                    "unattributed_ms": 597,
+                    "write_tx_count": 2
+                  }
+                },
+                "phase_outcomes": {
+                  "agent_list_publication": "ok",
+                  "agent_recovery": "ok",
+                  "bind": "ok",
+                  "bind_unix": "ok",
+                  "bootstrap_sweep": "ok",
+                  "candidate_discovery": "ok",
+                  "control_obligations": "ok",
+                  "default_activation": "ok",
+                  "durable_reconcile": "ok",
+                  "host_init": "ok",
+                  "router": "ok",
+                  "serve_startup": "ok",
+                  "serving_ready": "ok",
+                  "stale_wait_commit": "ok",
+                  "stale_wait_scan": "ok",
+                  "startup_checkpoint_settlement": "ok",
+                  "startup_recovery_tx": "ok",
+                  "startup_scope_selection": "ok",
+                  "storage_prepare": "ok",
+                  "task_stop_sweep": "ok"
+                },
+                "reconciliation_summary": {
+                  "daemon_restart_turns": 0,
+                  "interrupted_execution_attempts": 0,
+                  "interrupted_turns": 0,
+                  "invariant_violations": 0,
+                  "orphaned_claim_turns": 0,
+                  "queue_entries_changed": 0,
+                  "stale_waits_cancelled": 0,
+                  "superseded_turns": 0,
+                  "work_item_source_revisions_reconciled": 0
+                },
+                "startup_id_present": true,
+                "top_level_ms": {
+                  "agent_list_publication": 4,
+                  "agent_recovery": 4586,
+                  "bind": 0,
+                  "bind_unix": 0,
+                  "bootstrap_sweep": 3,
+                  "candidate_discovery": 2,
+                  "default_activation": 0,
+                  "durable_reconcile": 3136,
+                  "host_init": 58,
+                  "router": 1,
+                  "serve_startup": 4744,
+                  "serving_ready": 0,
+                  "storage_prepare": 76
+                }
+              },
+              "provider_hits": 0,
+              "reconciling_observations": 222,
+              "round": 3,
+              "status": "ok",
+              "verification_failures": [],
+              "verification_ok": true
+            }
+          ],
+          "second_boot_idempotency": {
+            "agent_recovery_summary": {
+              "candidates": 25,
+              "completed": 25,
+              "failed": 0,
+              "outcome": "ok",
+              "pending": 0,
+              "quarantined": 0,
+              "skipped": 0
+            },
+            "events_total_delta": 0,
+            "failures": [],
+            "first_probeable_ms": 164.055,
+            "healthy_ready_ms": 4713.624,
+            "ok": true,
+            "peak_rss_kib": 261596,
+            "reconciliation_summary": {
+              "daemon_restart_turns": 0,
+              "interrupted_execution_attempts": 0,
+              "interrupted_turns": 0,
+              "invariant_violations": 0,
+              "orphaned_claim_turns": 0,
+              "queue_entries_changed": 0,
+              "stale_waits_cancelled": 0,
+              "superseded_turns": 0,
+              "work_item_source_revisions_reconciled": 0
+            },
+            "recovery_event_delta": 0
+          },
+          "summary": {
+            "all_ok_median": {
+              "additional_phases_ms_median": {},
+              "agent_activation_median": {
+                "activation": {
+                  "max_ms_median": 304.0,
+                  "sum_ms_median": 4201.0
+                },
+                "bootstrap_wait": {
+                  "max_ms_median": 67.0,
+                  "sum_ms_median": 1044.0
+                },
+                "candidate_inspection": {
+                  "max_ms_median": 3.0,
+                  "sum_ms_median": 5.0
+                },
+                "runtime.bootstrap": {
+                  "max_ms_median": 6.0,
+                  "sum_ms_median": 35.0
+                },
+                "runtime.bootstrap.retained_claims": {
+                  "max_ms_median": 5.0,
+                  "sum_ms_median": 11.0
+                },
+                "runtime.bootstrap.scheduler": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.tasks": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.timers": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.wake_hint": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.onboarding_gate": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "storage_constructor": {
+                  "max_ms_median": 67.0,
+                  "sum_ms_median": 1326.0
+                }
+              },
+              "durable_reconcile_counters_median": {
+                "attributed_ms": 2539.0,
+                "batches": 0.0,
+                "bytes_decoded": 0.0,
+                "candidates": 2050.0,
+                "elapsed_ms": 3150.0,
+                "failed": 0.0,
+                "max_write_tx_ms": 940.0,
+                "rows_decoded": 0.0,
+                "rows_scanned": 2050.0,
+                "skipped": 0.0,
+                "transactions": 2.0,
+                "unattributed_ms": 619.0,
+                "write_tx_count": 2.0
+              },
+              "durable_reconcile_subphases_ms_median": {
+                "control_obligations": 3.0,
+                "stale_wait_commit": 940.0,
+                "stale_wait_scan": 179.0,
+                "startup_checkpoint_settlement": 316.0,
+                "startup_recovery_tx": 915.0,
+                "startup_scope_selection": 180.0,
+                "task_stop_sweep": 0.0
+              },
+              "first_probeable_ms_median": 165.292,
+              "healthy_ready_ms_median": 4746.225,
+              "peak_rss_kib_median": 268604.0,
+              "peak_rss_mib_median": 262.31,
+              "sample_count": 3,
+              "top_level_ms_median": {
+                "agent_list_publication": 4.0,
+                "agent_recovery": 4563.0,
+                "candidate_discovery": 2.0,
+                "default_activation": 0.0,
+                "durable_reconcile": 3150.0,
+                "host_init": 58.0,
+                "serve_startup": 4711.0,
+                "serving_ready": 0.0,
+                "storage_prepare": 74.0
+              }
+            },
+            "anomalies": {
+              "errors": [],
+              "isolated": [],
+              "missing_rounds": [],
+              "timeouts": []
+            },
+            "first_run": {
+              "first_probeable_ms": 163.173,
+              "healthy_ready_ms": 4703.63,
+              "peak_rss_kib": 263952,
+              "present": true
+            },
+            "ok_rounds": 3,
+            "planned_rounds": 3,
+            "repeated_ok_median": {
+              "additional_phases_ms_median": {},
+              "agent_activation_median": {
+                "activation": {
+                  "max_ms_median": 286.0,
+                  "sum_ms_median": 4321.0
+                },
+                "bootstrap_wait": {
+                  "max_ms_median": 67.5,
+                  "sum_ms_median": 1051.0
+                },
+                "candidate_inspection": {
+                  "max_ms_median": 4.5,
+                  "sum_ms_median": 5.0
+                },
+                "runtime.bootstrap": {
+                  "max_ms_median": 6.0,
+                  "sum_ms_median": 36.0
+                },
+                "runtime.bootstrap.retained_claims": {
+                  "max_ms_median": 5.5,
+                  "sum_ms_median": 12.0
+                },
+                "runtime.bootstrap.scheduler": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.tasks": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.timers": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.bootstrap.wake_hint": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "runtime.onboarding_gate": {
+                  "max_ms_median": 0.0,
+                  "sum_ms_median": 0.0
+                },
+                "storage_constructor": {
+                  "max_ms_median": 67.5,
+                  "sum_ms_median": 1357.0
+                }
+              },
+              "durable_reconcile_counters_median": {
+                "attributed_ms": 2548.0,
+                "batches": 0.0,
+                "bytes_decoded": 0.0,
+                "candidates": 2050.0,
+                "elapsed_ms": 3156.0,
+                "failed": 0.0,
+                "max_write_tx_ms": 941.5,
+                "rows_decoded": 0.0,
+                "rows_scanned": 2050.0,
+                "skipped": 0.0,
+                "transactions": 2.0,
+                "unattributed_ms": 608.0,
+                "write_tx_count": 2.0
+              },
+              "durable_reconcile_subphases_ms_median": {
+                "control_obligations": 4.5,
+                "stale_wait_commit": 941.5,
+                "stale_wait_scan": 179.0,
+                "startup_checkpoint_settlement": 316.0,
+                "startup_recovery_tx": 914.5,
+                "startup_scope_selection": 190.5,
+                "task_stop_sweep": 0.0
+              },
+              "first_probeable_ms_median": 165.877,
+              "healthy_ready_ms_median": 4772.021,
+              "peak_rss_kib_median": 272304.0,
+              "peak_rss_mib_median": 265.925,
+              "sample_count": 2,
+              "top_level_ms_median": {
+                "agent_list_publication": 4.0,
+                "agent_recovery": 4574.5,
+                "candidate_discovery": 2.0,
+                "default_activation": 0.0,
+                "durable_reconcile": 3156.0,
+                "host_init": 57.0,
+                "serve_startup": 4727.5,
+                "serving_ready": 0.0,
+                "storage_prepare": 75.0
+              }
+            }
+          }
+        }
+      },
+      "description": "25 active obligated agents, 1,000 deleted identities, 0 interrupted turns, 2,500 completed historical turns & done checkpoints",
+      "fixture": {
+        "parameters": {
+          "active_agents": 25,
+          "deleted_identities": 1000,
+          "extra_history_turns": 2500,
+          "interrupted_turns": 0
+        },
+        "seed": 5317,
+        "validation": {
+          "checks": {
+            "active_identities_match": true,
+            "active_reservations_match": true,
+            "active_timers_match": true,
+            "active_waits_match": true,
+            "daemon_validate_startup_ok": true,
+            "deleted_completed_jobs_match": true,
+            "deleted_identities_match": true,
+            "deleted_retired_reservations_match": true,
+            "deleted_zero_obligations": true,
+            "dequeued_queue_match": true,
+            "done_checkpoints_sufficient": true,
+            "open_turns_match": true,
+            "open_work_items_match": true,
+            "unfinished_checkpoints_match": true
+          },
+          "ok": true,
+          "row_counts": {
+            "agent_deletion_jobs_completed": 1000,
+            "agent_deletion_jobs_incomplete": 0,
+            "agent_identities_active": 25,
+            "agent_identities_deleted": 1000,
+            "agent_identities_deleting": 0,
+            "agent_identities_total": 1025,
+            "agent_identity_reservations_active": 25,
+            "agent_identity_reservations_retired": 1000,
+            "db_size_bytes": 28254208,
+            "dispatch_memory_checkpoints_done": 2598,
+            "dispatch_memory_checkpoints_total": 2598,
+            "dispatch_memory_checkpoints_unfinished": 0,
+            "events_recovery": 0,
+            "events_total": 3547,
+            "execution_attempts_open": 0,
+            "messages_total": 2598,
+            "queue_entries_dequeued": 0,
+            "queue_entries_interrupted": 0,
+            "queue_entries_processed": 98,
+            "queue_entries_queued": 0,
+            "queue_entries_total": 98,
+            "tasks_active": 0,
+            "tasks_total": 0,
+            "timers_active": 25,
+            "turn_records_open": 0,
+            "turn_records_total": 2598,
+            "wait_conditions_active": 25,
+            "work_items_open": 25
+          },
+          "validate_startup_status": "ok"
+        }
+      },
+      "id": "active25-del1000-int0-hist2500",
+      "parameters": {
+        "active_agents": 25,
+        "deleted_identities": 1000,
+        "extra_history_turns": 2500,
+        "interrupted_turns": 0
+      }
+    }
+  ],
+  "comparison": [],
+  "environment": {
+    "cache_policy": {
+      "first_vs_repeated_separated": true,
+      "fixture_restoration": "fresh independent copy from unconsumed template per measured round",
+      "os_page_cache": "unknown (not dropped; host-wide cache clearing is forbidden)"
+    },
+    "cpu_count": 64,
+    "disk_filesystem_type": "ext4",
+    "git_dirty": true,
+    "git_sha": "2e87bbc35255084c3d6f074ac84627b98544f3f2",
+    "isolation": {
+      "desktop_integration_disabled": true,
+      "local_mock_provider_only": true,
+      "loopback_only": true,
+      "real_workspace_or_channels_touched": false,
+      "temp_holon_home_only": true
+    },
+    "machine": "x86_64",
+    "os": "Linux",
+    "python_sqlite_version": "3.40.0",
+    "python_version": "3.9.12",
+    "recorded_at_utc": "2026-12-14T10:24:36Z",
+    "rustc_version": "rustc 1.91.1 (ed61e7d7e 2025-11-07)"
+  },
+  "overall_ok": false,
+  "profile": "matrix",
+  "rounds": 3,
+  "schema": "holon.startup-readiness.v1",
+  "seed": 5317
+}

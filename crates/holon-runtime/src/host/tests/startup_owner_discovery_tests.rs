@@ -2149,3 +2149,724 @@ async fn control_startup_proof_cannot_be_reused_after_activation_and_unload() {
     );
     host.shutdown().await.unwrap();
 }
+
+#[cfg(holon_lib_test_shard = "d")]
+fn seed_legally_deleted_historical_identities(
+    host: &RuntimeHost,
+    count: usize,
+    at: chrono::DateTime<Utc>,
+) {
+    use holon_domain::{
+        AgentDeletionJob, AgentDeletionMode, AgentDeletionPhase, AgentDeletionStatus,
+    };
+
+    let db = host.runtime_db();
+    for idx in 0..count {
+        let agent_id = format!("deleted-history-{idx:04}");
+        let mut identity = AgentIdentityRecord::new(
+            &agent_id,
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        identity.status = AgentRegistryStatus::Deleted;
+        identity.created_at = at;
+        identity.updated_at = at;
+        identity.deleted_at = Some(at);
+        db.agent_identities().upsert(&identity).unwrap();
+
+        let job = AgentDeletionJob {
+            deletion_id: format!("del-history-{idx:04}"),
+            agent_id: agent_id.clone(),
+            mode: AgentDeletionMode::Delete,
+            status: AgentDeletionStatus::Completed,
+            phase: AgentDeletionPhase::Finalize,
+            requested_by: "operator".into(),
+            expected_identity_revision: 1,
+            cascade_supervised_children: false,
+            archive_path: None,
+            attempts: 1,
+            last_error: None,
+            failure_kind: None,
+            required_input: None,
+            abandon_cleanup: None,
+            next_attempt_at: None,
+            created_at: at,
+            updated_at: at,
+            completed_at: Some(at),
+            residue_verified_at: Some(at),
+        };
+        let payload = serde_json::to_string(&job).unwrap();
+        let ts = at.to_rfc3339();
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO agent_deletion_jobs
+                 (deletion_id, agent_id, status, phase, created_at, updated_at, completed_at, payload_json)
+                 VALUES (?1, ?2, 'completed', 'finalize', ?3, ?3, ?3, ?4)",
+                rusqlite::params![job.deletion_id, job.agent_id, ts, payload],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+fn assert_deleted_identity_and_reservation_contract(host: &RuntimeHost, expected_deleted: usize) {
+    let db = host.runtime_db();
+    let conn = db.connection().unwrap();
+    let deleted_rows: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM agent_identities
+             WHERE status = 'deleted'
+               AND json_extract(payload_json, '$.status') = 'deleted'
+               AND archived_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(deleted_rows, expected_deleted);
+
+    let retired_reservations: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM agent_identities i
+             JOIN agent_identity_reservations r ON r.agent_id = i.agent_id
+             WHERE i.status = 'deleted'
+               AND r.reservation_state = 'retired'
+               AND r.retired_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retired_reservations, expected_deleted);
+
+    let completed_jobs: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM agent_identities i
+             JOIN agent_deletion_jobs j ON j.agent_id = i.agent_id
+             WHERE i.status = 'deleted'
+               AND j.status = 'completed'
+               AND j.phase = 'finalize'
+               AND j.completed_at IS NOT NULL
+               AND json_extract(j.payload_json, '$.residue_verified_at') IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(completed_jobs, expected_deleted);
+
+    // Deleted identities must carry zero active obligations.
+    for sql in [
+        "SELECT COUNT(*) FROM queue_entries q JOIN agent_identities i ON i.agent_id = q.agent_id
+         WHERE i.status = 'deleted' AND q.status IN ('queued', 'dequeued', 'interrupted', 'interjected')",
+        "SELECT COUNT(*) FROM tasks t JOIN agent_identities i ON i.agent_id = t.owner_agent_id
+         WHERE i.status = 'deleted' AND t.status IN ('queued', 'running', 'cancelling')",
+        "SELECT COUNT(*) FROM timers t JOIN agent_identities i ON i.agent_id = t.agent_id
+         WHERE i.status = 'deleted' AND t.status IN ('active', 'scheduled', 'paused')",
+        "SELECT COUNT(*) FROM wait_conditions w JOIN agent_identities i ON i.agent_id = w.agent_id
+         WHERE i.status = 'deleted' AND w.status IN ('active', 'triggered')",
+        "SELECT COUNT(*) FROM dispatch_memory_checkpoints c JOIN agent_identities i ON i.agent_id = c.agent_id
+         WHERE i.status = 'deleted' AND c.state != 'done'",
+    ] {
+        let count: usize = conn.query_row(sql, [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0, "deleted identity leaked obligation for query: {sql}");
+    }
+
+    if expected_deleted > 0 {
+        let revived = AgentIdentityRecord::new(
+            "deleted-history-0000",
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        let err = db
+            .agent_identities()
+            .upsert(&revived)
+            .expect_err("retired deleted identity must never be reusable");
+        assert!(err.to_string().contains("never reused"), "{err:#}");
+    }
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+fn seed_active_work_and_wait_for_owner(
+    host: &RuntimeHost,
+    agent_id: &str,
+    work_id: &str,
+    wait_id: &str,
+    at: chrono::DateTime<Utc>,
+) {
+    let mut work_item = WorkItemRecord::new(agent_id, format!("work {work_id}"), WorkItemState::Open);
+    work_item.id = work_id.into();
+    work_item.created_at = at;
+    work_item.updated_at = at;
+    let wait = WaitConditionRecord {
+        id: wait_id.into(),
+        agent_id: agent_id.into(),
+        work_item_id: Some(work_item.id.clone()),
+        status: WaitConditionStatus::Active,
+        kind: WaitConditionKind::Timer,
+        source: Some("timer".into()),
+        subject_ref: Some(format!("timer-{agent_id}")),
+        waiting_for: "obligated timer".into(),
+        wake_sources: vec![WakeSource::Timer {
+            wake_at: Utc::now() + chrono::Duration::hours(1),
+        }],
+        continuation: None,
+        created_at: at,
+        updated_at: at,
+        expires_at: None,
+        resolved_at: None,
+        cancelled_at: None,
+        turn_id: None,
+        trigger_message_id: None,
+        triggered_at: None,
+    };
+    let limits = host.inner.input_evidence_budget.limits();
+    host.runtime_db()
+        .transaction(|tx| {
+            let identity =
+                crate::runtime_db::context_inputs::ContextDurableRead::new(tx, agent_id)
+                    .scope_facts()?
+                    .identity
+                    .expect("active identity");
+            let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+                agent_id: agent_id.into(),
+                identity_incarnation: identity.incarnation,
+            };
+            let work_keys = [
+                crate::runtime::resident_work::WorkKey::new(
+                    crate::runtime::resident_work::WorkFamily::Work,
+                    &work_item.id,
+                ),
+                crate::runtime::resident_work::WorkKey::new(
+                    crate::runtime::resident_work::WorkFamily::Wait,
+                    &wait.id,
+                ),
+            ]
+            .into_iter()
+            .collect();
+            let work_proof =
+                crate::runtime_db::work_snapshot::prepare_work_write_tx(tx, &scope, &work_keys)?;
+            assert!(crate::runtime_db::repositories::insert_new_work_item_tx(
+                tx, &work_item,
+            )?);
+            let writes =
+                crate::runtime_db::repositories::upsert_wait_condition_with_writes_tx(tx, &wait)?;
+            assert!(writes.primary_applied);
+            let mut state = crate::runtime_db::context_inputs::ContextDurableRead::new(tx, agent_id)
+                .scope_facts()?
+                .into_owned_state()?
+                .unwrap_or_else(|| AgentState::new(agent_id));
+            state.current_work_item_id = Some(work_item.id.clone());
+            crate::runtime_db::evidence::upsert_agent_state_tx(tx, &state)?;
+            crate::runtime_db::work_snapshot::register_work_writes_tx(
+                tx,
+                &work_proof,
+                &work_keys,
+                &Default::default(),
+                &state,
+                &crate::runtime_db::work_snapshot::WorkDomainLoadRequest {
+                    capture: crate::runtime::resident_work::WorkCaptureRequest::current(),
+                    record_limit: usize::try_from(limits.record_limit)?,
+                    byte_limit: usize::try_from(
+                        limits
+                            .history_per_agent_bytes
+                            .checked_add(limits.pending_per_agent_bytes)
+                            .unwrap(),
+                    )?,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+fn seed_dispatch_memory_turn_fixture(
+    host: &RuntimeHost,
+    agent_id: &str,
+    turn_id: &str,
+    message_id: &str,
+    turn_index: u64,
+    completed: bool,
+    at: chrono::DateTime<Utc>,
+) {
+    use crate::domain::execution_protocol::{
+        AdmitExecution, AdmittedFences, ExecutionAttempt, ExecutionAttemptState, ExecutionBinding,
+        ExecutionOrigin, ExecutionPriority, ExecutionProtocolCommand, ExecutionProtocolState,
+        ExecutionProvenance, ExecutionSource, ExecutionSourceIdentity, ExecutionTrust,
+    };
+    use crate::memory::episode_transition::{
+        plan_episode_memory, EpisodeMemoryPlanInput, FrozenEpisodeMemoryValues,
+    };
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+    use crate::runtime_db::{
+        dispatch_memory::{
+            mark_dispatch_memory_done_tx, DispatchMemoryIntent, DispatchMemoryStart,
+        },
+        episode_memory::{self, EpisodeMemoryInvocation, EpisodeMemoryKey},
+        evidence::{append_message_tx, upsert_agent_state_tx},
+        input_evidence_snapshot::{register_committed_input_evidence_tx, CanonicalInputEvidence},
+        repositories::{committed_turn_record_tx, upsert_queue_entry_tx, upsert_turn_record_tx},
+        transitions::{
+            execution_protocol_repository as protocol, AgentPostureTransitionCommand,
+            AgentStateMutation, PreparedInputTransition,
+        },
+    };
+    use crate::types::{
+        ClosureDecision, ClosureOutcome, RuntimePosture, TurnRecord, TurnTerminalKind,
+        TurnTerminalSummary, TurnTriggerSummary, WorkItemExecutionBinding,
+    };
+
+    let identity = host
+        .runtime_db()
+        .agent_identities()
+        .latest(agent_id)
+        .unwrap()
+        .expect("active identity");
+    let scope = InputEvidenceScope {
+        agent_id: agent_id.into(),
+        identity_incarnation: identity.incarnation,
+    };
+    let (start, source, turn) = host
+        .runtime_db()
+        .transaction(|tx| {
+            let mut source = MessageEnvelope::new(
+                agent_id,
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: format!("fixture prompt {message_id}"),
+                },
+            );
+            source.id = message_id.into();
+            source.created_at = at;
+            let (source, inserted) = append_message_tx(tx, &source)?;
+            assert!(inserted);
+            let mut turn = TurnRecord::new(agent_id, turn_id, turn_index);
+            turn.run_id = Some(format!("run-{turn_id}"));
+            turn.created_at = at;
+            turn.input_message_ids = vec![source.id.clone()];
+            turn.trigger = Some(TurnTriggerSummary::from_message(&source));
+            upsert_turn_record_tx(tx, &turn)?;
+            let turn = committed_turn_record_tx(tx, agent_id, &turn.turn_id)?.record;
+            let mut state = crate::runtime_db::context_inputs::ContextDurableRead::new(tx, agent_id)
+                .scope_facts()?
+                .into_owned_state()?
+                .unwrap_or_else(|| AgentState::new(agent_id));
+            state.status = AgentStatus::AwakeRunning;
+            state.turn_index = turn_index;
+            state.current_turn_id = Some(turn.turn_id.clone());
+            state.current_run_id = turn.run_id.clone();
+            state.current_execution_binding = Some(WorkItemExecutionBinding {
+                activation_id: None,
+                admission_provenance: None,
+                source_message_id: source.id.clone(),
+                turn_id: turn.turn_id.clone(),
+                owner: None,
+                work_item_id: None,
+                claimed_work_revision: None,
+            });
+            upsert_agent_state_tx(tx, &state)?;
+            upsert_queue_entry_tx(
+                tx,
+                &QueueEntryRecord {
+                    message_id: source.id.clone(),
+                    agent_id: agent_id.into(),
+                    priority: source.priority.clone(),
+                    status: if completed {
+                        QueueEntryStatus::Processed
+                    } else {
+                        QueueEntryStatus::Dequeued
+                    },
+                    created_at: at,
+                    updated_at: at,
+                },
+            )?;
+            register_committed_input_evidence_tx(
+                tx,
+                &scope,
+                &[
+                    CanonicalInputEvidence::Message(source.clone()),
+                    CanonicalInputEvidence::Turn(turn.clone()),
+                ],
+            )?;
+            let start = DispatchMemoryStart::new(
+                EpisodeMemoryKey {
+                    agent_id: agent_id.into(),
+                    identity_incarnation: scope.identity_incarnation,
+                    actual_dispatch_turn_id: turn.turn_id.clone(),
+                },
+                EpisodeMemoryInvocation {
+                    message_id: source.id.clone(),
+                    turn_index,
+                },
+                &source,
+                ClosureDecision {
+                    outcome: ClosureOutcome::Completed,
+                    waiting_reason: None,
+                    work_signal: None,
+                    runtime_posture: RuntimePosture::Awake,
+                    evidence: vec![],
+                },
+                state.working_memory,
+            )?;
+            Ok((start, source, turn))
+        })
+        .unwrap();
+
+    let state = host
+        .runtime_db()
+        .agent_states()
+        .latest(agent_id)
+        .unwrap()
+        .unwrap();
+    let prepared = PreparedInputTransition::posture(
+        scope.clone(),
+        format!("nonce-start-{turn_id}"),
+        at,
+        AgentPostureTransitionCommand {
+            agent_id: agent_id.into(),
+            expected_incarnation: Some(scope.identity_incarnation),
+            agent_state: AgentStateMutation {
+                expected: Some(Box::new(state.clone())),
+                record: Box::new(state),
+            },
+            audit_events: vec![],
+            fault: None,
+        },
+        Some(turn.clone()),
+    )
+    .unwrap()
+    .with_dispatch_memory(DispatchMemoryIntent::Started {
+        start: Box::new(start.clone()),
+    })
+    .unwrap();
+    host.runtime_db()
+        .transitions_in_scope(&scope)
+        .commit_prepared_transition(&prepared)
+        .unwrap();
+
+    if completed {
+        host.runtime_db()
+            .transaction(|tx| {
+                let mut finished_turn = turn.clone();
+                finished_turn.terminal = Some(TurnTerminalSummary {
+                    kind: TurnTerminalKind::Completed,
+                    reason: None,
+                    no_brief_reason: None,
+                    completed_at: at,
+                    duration_ms: 10,
+                });
+                upsert_turn_record_tx(tx, &finished_turn)?;
+                let mut state =
+                    crate::runtime_db::context_inputs::ContextDurableRead::new(tx, agent_id)
+                        .scope_facts()?
+                        .into_owned_state()?
+                        .unwrap();
+                let previous = state.working_memory.current_working_memory.clone();
+                let idle = ClosureDecision {
+                    outcome: ClosureOutcome::Completed,
+                    waiting_reason: None,
+                    work_signal: None,
+                    runtime_posture: RuntimePosture::Awake,
+                    evidence: vec![],
+                };
+                let plan = plan_episode_memory(
+                    EpisodeMemoryPlanInput {
+                        agent: &state,
+                        actual_dispatch_turn_id: &start.key().actual_dispatch_turn_id,
+                        trigger: &source,
+                        prior_closure: start.prior_closure(),
+                        current_closure: &idle,
+                        previous_snapshot: &previous,
+                        current_snapshot: &previous,
+                    },
+                    &FrozenEpisodeMemoryValues {
+                        timestamp: at,
+                        initial_builder_id: format!("ep-init-{turn_id}"),
+                        fallback_builder_id: format!("ep-fb-{turn_id}"),
+                        next_builder_id: format!("ep-next-{turn_id}"),
+                        audit_event_id: format!("ev-mem-{turn_id}"),
+                    },
+                );
+                let command = episode_memory::EpisodeMemoryTransitionCommand::new(
+                    start.key().clone(),
+                    start.invocation().clone(),
+                    state.clone(),
+                    plan,
+                    at,
+                )?;
+                episode_memory::commit_episode_memory_tx(tx, &command)?;
+                mark_dispatch_memory_done_tx(tx, start.key(), start.invocation())?;
+                state.status = AgentStatus::AwakeIdle;
+                state.current_run_id = None;
+                state.current_turn_id = None;
+                state.current_execution_binding = None;
+                upsert_agent_state_tx(tx, &state)?;
+                Ok(())
+            })
+            .unwrap();
+    } else {
+        host.runtime_db()
+            .transaction(|tx| {
+                let authority = protocol::authority_fences_tx(tx, agent_id)?;
+                let sequence = source.message_seq.unwrap();
+                let attempt = ExecutionAttempt {
+                    input_projection: None,
+                    attempt_id: format!("activation:message:{}", source.id),
+                    agent_id: agent_id.into(),
+                    source_message_id: Some(source.id.clone()),
+                    source: ExecutionSource {
+                        identity: ExecutionSourceIdentity::QueueMessage {
+                            message_id: source.id.clone(),
+                        },
+                        generation: sequence,
+                    },
+                    binding: ExecutionBinding::AgentLifecycle {
+                        agent_id: agent_id.into(),
+                    },
+                    provenance: ExecutionProvenance {
+                        origin: ExecutionOrigin::Operator,
+                        trust: ExecutionTrust::OperatorInstruction,
+                        priority: ExecutionPriority::Normal,
+                        correlation_id: None,
+                        causation_id: None,
+                    },
+                    admitted_fences: AdmittedFences {
+                        source_revision: sequence,
+                        work_item_source_revision: None,
+                        work_item_generation: None,
+                        rejoin: None,
+                        agent_control_revision: authority.agent_control_revision,
+                        host_registry_revision: authority.host_registry_revision,
+                    },
+                    state: ExecutionAttemptState::Open,
+                    run_id: Some(format!("run-{turn_id}")),
+                    turn_id: Some(turn_id.into()),
+                    recovery_of_attempt_id: None,
+                    terminal_outcome_id: None,
+                    admitted_at: at.to_rfc3339(),
+                    terminal_at: None,
+                };
+                let existing = host
+                    .runtime_db()
+                    .transitions()
+                    .load_execution_protocol_state_if_initialized(agent_id)?
+                    .unwrap_or_else(|| ExecutionProtocolState::empty(agent_id));
+                let commands = [ExecutionProtocolCommand::Admit(Box::new(AdmitExecution {
+                    attempt,
+                }))];
+                let prepared = protocol::validate_execution_commands_tx(
+                    tx,
+                    agent_id,
+                    Some(&existing),
+                    &commands,
+                    &[],
+                    &[],
+                    &[],
+                )?;
+                let (_, actual) =
+                    protocol::persist_execution_commands_with_touched_facts_tx(tx, prepared)?;
+                register_committed_input_evidence_tx(tx, &scope, &actual)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn startup_regression_small_matrix_preserves_counts_and_second_boot_idempotency() {
+    let at: chrono::DateTime<Utc> = "2026-12-14T00:00:00Z".parse().unwrap();
+    let active_agents = ["active-00", "active-01", "active-02", "active-03"];
+
+    for (case_name, deleted_count, interrupted_count, history_per_active) in [
+        ("fixed-active-only", 0usize, 0usize, 0usize),
+        ("deleted-and-completed-history-growth", 16usize, 0usize, 3usize),
+        ("deleted-history-and-interrupted-turns", 16usize, 2usize, 3usize),
+    ] {
+        let (_home, host) = canonical_test_host();
+        for (idx, agent_id) in active_agents.iter().enumerate() {
+            seed_observed_startup_owner(&host, agent_id).await;
+            seed_active_work_and_wait_for_owner(
+                &host,
+                agent_id,
+                &format!("work-{agent_id}"),
+                &format!("wait-{agent_id}"),
+                at,
+            );
+            for hist in 0..history_per_active {
+                let turn_index = (hist + 1) as u64;
+                seed_dispatch_memory_turn_fixture(
+                    &host,
+                    agent_id,
+                    &format!("turn-hist-{agent_id}-{hist}"),
+                    &format!("msg-hist-{agent_id}-{hist}"),
+                    turn_index,
+                    true,
+                    at,
+                );
+            }
+            if idx < interrupted_count {
+                let turn_index = (history_per_active + 1) as u64;
+                seed_dispatch_memory_turn_fixture(
+                    &host,
+                    agent_id,
+                    &format!("turn-int-{agent_id}"),
+                    &format!("msg-int-{agent_id}"),
+                    turn_index,
+                    false,
+                    at,
+                );
+            }
+        }
+        seed_legally_deleted_historical_identities(&host, deleted_count, at);
+        assert_deleted_identity_and_reservation_contract(&host, deleted_count);
+
+        let host = restart_fixture_host(host).await;
+        let conn = host.runtime_db().connection().unwrap();
+        let unfinished_before: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dispatch_memory_checkpoints WHERE state != 'done'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unfinished_before, interrupted_count, "{case_name}");
+        drop(conn);
+
+        let (first_report, _first_summary) = host
+            .durable_reconcile_for_fixture_observed()
+            .await
+            .expect("first durable reconcile");
+        assert_eq!(
+            first_report.interrupted_turns, interrupted_count,
+            "{case_name}: interrupted turns mismatch"
+        );
+        assert_eq!(
+            first_report.interrupted_execution_attempts, interrupted_count,
+            "{case_name}: interrupted attempts mismatch"
+        );
+        assert_eq!(
+            first_report.queue_entries_changed, interrupted_count,
+            "{case_name}: queue_entries_changed mismatch"
+        );
+        assert!(
+            first_report.invariant_violations.is_empty(),
+            "{case_name}: invariant violations: {:?}",
+            first_report.invariant_violations
+        );
+        assert!(
+            first_report
+                .recovered_queue_agent_ids
+                .iter()
+                .all(|id| !id.starts_with("deleted-history-")),
+            "{case_name}: deleted identities must never enter recovered_queue_agent_ids"
+        );
+
+        let expected_done_checkpoints = active_agents.len() * history_per_active + interrupted_count;
+        let snapshot_counts = || {
+            let conn = host.runtime_db().connection().unwrap();
+            let q = |sql: &str| -> usize { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+            let mut stmt = conn
+                .prepare("SELECT message_id, status FROM queue_entries ORDER BY message_id")
+                .unwrap();
+            let queue_statuses: Vec<(String, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            (
+                q("SELECT COUNT(*) FROM dispatch_memory_checkpoints WHERE state != 'done'"),
+                q("SELECT COUNT(*) FROM dispatch_memory_checkpoints WHERE state = 'done'"),
+                q("SELECT COUNT(*) FROM queue_entries WHERE status = 'dequeued'"),
+                q("SELECT COUNT(*) FROM queue_entries WHERE status = 'processed'"),
+                q("SELECT COUNT(*) FROM tasks WHERE status = 'running'"),
+                q("SELECT COUNT(*) FROM timers WHERE status = 'active'"),
+                q("SELECT COUNT(*) FROM wait_conditions WHERE status = 'active'"),
+                q("SELECT COUNT(*) FROM audit_events"),
+                queue_statuses,
+            )
+        };
+        let (
+            unfinished_after,
+            done_after,
+            dequeued_queue,
+            processed_queue,
+            running_tasks,
+            active_timers,
+            active_waits,
+            events_after_first,
+            queue_statuses_after_first,
+        ) = snapshot_counts();
+        assert_eq!(unfinished_after, 0, "{case_name}: unfinished checkpoints left");
+        assert_eq!(done_after, expected_done_checkpoints, "{case_name}: done checkpoints");
+        assert_eq!(dequeued_queue, 0, "{case_name}: dequeued queue left");
+        assert_eq!(
+            processed_queue,
+            active_agents.len() * history_per_active,
+            "{case_name}: processed historical queue entries"
+        );
+        assert_eq!(running_tasks, active_agents.len(), "{case_name}: active tasks");
+        assert_eq!(active_timers, active_agents.len(), "{case_name}: active timers");
+        assert_eq!(active_waits, active_agents.len(), "{case_name}: active waits");
+        for idx in 0..interrupted_count {
+            let msg_id = format!("msg-int-{}", active_agents[idx]);
+            let status = queue_statuses_after_first
+                .iter()
+                .find(|(id, _)| id == &msg_id)
+                .map(|(_, s)| s.as_str())
+                .expect("interrupted queue entry present");
+            assert_ne!(
+                status, "dequeued",
+                "{case_name}: {msg_id} must leave dequeued state"
+            );
+        }
+
+        // Second reconciliation on the settled state must be strictly idempotent.
+        let (second_report, _second_summary) = host
+            .durable_reconcile_for_fixture_observed()
+            .await
+            .expect("second durable reconcile");
+        assert_eq!(second_report.interrupted_turns, 0, "{case_name}: 2nd boot interrupted_turns");
+        assert_eq!(
+            second_report.queue_entries_changed, 0,
+            "{case_name}: 2nd boot queue_entries_changed"
+        );
+        assert_eq!(
+            second_report.interrupted_execution_attempts, 0,
+            "{case_name}: 2nd boot interrupted_execution_attempts"
+        );
+        assert!(
+            second_report.recovered_queue_agent_ids.is_empty(),
+            "{case_name}: 2nd boot recovered_queue_agent_ids"
+        );
+        assert!(
+            second_report.recovered_execution_agent_ids.is_empty(),
+            "{case_name}: 2nd boot recovered_execution_agent_ids"
+        );
+        let after_second = snapshot_counts();
+        assert_eq!(
+            after_second.7, events_after_first,
+            "{case_name}: 2nd boot must not emit duplicate recovery events"
+        );
+        assert_eq!(
+            after_second.8, queue_statuses_after_first,
+            "{case_name}: 2nd boot must keep queue statuses identical"
+        );
+        assert_deleted_identity_and_reservation_contract(&host, deleted_count);
+        host.shutdown().await.unwrap();
+    }
+}
