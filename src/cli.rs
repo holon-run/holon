@@ -290,6 +290,28 @@ pub enum ConnectorCommands {
         #[arg(long)]
         agent: Option<String>,
     },
+    /// List active pooled MCP sessions for a connector
+    Sessions {
+        connector_id: String,
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Manage an individual connector MCP session
+    Session {
+        #[command(subcommand)]
+        command: ConnectorSessionCommands,
+    },
+    /// Evict pooled MCP sessions and restart active subscription workers for a connector
+    RestartSessions { connector_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConnectorSessionCommands {
+    /// Terminate one active pooled MCP session by session key
+    Kill {
+        connector_id: String,
+        session_key: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

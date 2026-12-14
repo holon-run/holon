@@ -572,6 +572,22 @@ fn component_schemas() -> Map<String, Value> {
             "McpToolCallResponse".into(),
             component_schema::<crate::http::mcp::McpToolCallResponse>(),
         ),
+        (
+            "McpConnectorSessionListResponse".into(),
+            component_schema::<crate::http::mcp::McpConnectorSessionListResponse>(),
+        ),
+        (
+            "McpConnectorSessionKillRequest".into(),
+            component_schema::<crate::http::mcp::McpConnectorSessionKillRequest>(),
+        ),
+        (
+            "McpConnectorSessionKillResponse".into(),
+            component_schema::<crate::http::mcp::McpConnectorSessionKillResponse>(),
+        ),
+        (
+            "McpConnectorSessionRestartResponse".into(),
+            component_schema::<crate::http::mcp::McpConnectorSessionRestartResponse>(),
+        ),
     ]);
     schemas.insert(
         "ExternalTriggerEnsureResponse".into(),

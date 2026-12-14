@@ -7,10 +7,12 @@
 
 use super::{
     credentials::{build_connect_options, build_connect_options_with_fingerprint},
-    http_catalog, load_effective_mcp_config, schema, McpHostError, McpInstallationListResult,
+    http_catalog, load_effective_mcp_config, schema, McpConnectorSessionKillResult,
+    McpConnectorSessionListResult, McpHostError, McpInstallationListResult, McpSessionInfo,
     McpToolCallOutcome, McpToolListResult, McpToolSummary,
 };
 use crate::host::RuntimeHost;
+use chrono::{TimeDelta, Utc};
 use holon_config::{
     ConnectorConfigFile, ConnectorInstanceConfigFile, McpBindingError, McpSessionScope,
 };
@@ -67,14 +69,177 @@ fn build_session_policy(installation: &ConnectorInstanceConfigFile) -> McpSessio
     }
 }
 
-async fn evict_installation_sessions(host: &RuntimeHost, installation_id: &str) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedSessionKey {
+    pub scope: McpSessionScope,
+    pub agent_id: Option<String>,
+    pub connector_id: String,
+}
+
+pub(crate) fn parse_session_key(session_key: &str) -> Option<ParsedSessionKey> {
+    let (prefix, fp) = session_key.rsplit_once("|fp:")?;
+    if fp.is_empty() {
+        return None;
+    }
+    let (scope_part, connector_id) = prefix.split_once("|inst:")?;
+    if connector_id.is_empty() {
+        return None;
+    }
+    if scope_part == "shared" {
+        return Some(ParsedSessionKey {
+            scope: McpSessionScope::Shared,
+            agent_id: None,
+            connector_id: connector_id.to_string(),
+        });
+    }
+    let agent_id = scope_part.strip_prefix("agent:")?;
+    if agent_id.is_empty() {
+        return None;
+    }
+    Some(ParsedSessionKey {
+        scope: McpSessionScope::PerAgent,
+        agent_id: Some(agent_id.to_string()),
+        connector_id: connector_id.to_string(),
+    })
+}
+
+pub(crate) fn validate_connector_id(connector_id: &str) -> Result<&str, McpHostError> {
+    let trimmed = connector_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || matches!(trimmed, "." | "..")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(McpHostError::InvalidArguments(
+            "invalid connector ID".to_string(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) async fn evict_installation_sessions(
+    host: &RuntimeHost,
+    installation_id: &str,
+) -> usize {
     let marker = installation_key_marker(installation_id.trim());
-    let _ = host
-        .inner
+    host.inner
         .mcp_host
         .session_pool
         .evict_matching(|key| key.contains(&marker))
-        .await;
+        .await
+}
+
+pub(crate) async fn list_connector_sessions(
+    host: &RuntimeHost,
+    connector_id: &str,
+    agent_id: Option<&str>,
+) -> Result<McpConnectorSessionListResult, McpHostError> {
+    let connector_id = validate_connector_id(connector_id)?;
+    let agent_filter = match agent_id {
+        Some(agent) => {
+            crate::ids::validate_agent_id_format(agent)
+                .map_err(|error| McpHostError::InvalidArguments(error.to_string()))?;
+            Some(agent)
+        }
+        None => None,
+    };
+    let cfg = load_effective_mcp_config(host)?;
+    if !cfg.instances.contains_key(connector_id) {
+        return Err(McpHostError::SourceUnavailable(format!(
+            "unknown connector '{connector_id}'"
+        )));
+    }
+
+    let now = Utc::now();
+    let snapshots = host.inner.mcp_host.session_pool.list_sessions().await;
+    let items = snapshots
+        .into_iter()
+        .filter_map(|snap| {
+            let parsed = parse_session_key(&snap.session_key)?;
+            if parsed.connector_id != connector_id {
+                return None;
+            }
+            if let Some(target_agent) = agent_filter {
+                if parsed.agent_id.as_deref() != Some(target_agent) {
+                    return None;
+                }
+            }
+            let idle_delta =
+                TimeDelta::seconds(i64::try_from(snap.idle_for_secs).unwrap_or(i64::MAX));
+            Some(McpSessionInfo {
+                session_key: snap.session_key,
+                connector_id: parsed.connector_id,
+                scope: parsed.scope.as_str().to_string(),
+                agent_id: parsed.agent_id,
+                transport: snap.transport,
+                child_pid: snap.child_pid,
+                idle: !snap.in_flight,
+                in_flight: snap.in_flight,
+                idle_ttl_secs: snap.idle_ttl_secs,
+                idle_for_secs: snap.idle_for_secs,
+                last_activity_at: now - idle_delta,
+                exclusive_keys: snap.exclusive_keys,
+                reuse_count: snap.reuse_count,
+            })
+        })
+        .collect();
+
+    Ok(McpConnectorSessionListResult {
+        connector_id: connector_id.to_string(),
+        agent_id: agent_filter.map(str::to_string),
+        items,
+    })
+}
+
+pub(crate) async fn kill_connector_session(
+    host: &RuntimeHost,
+    connector_id: &str,
+    session_key: &str,
+) -> Result<McpConnectorSessionKillResult, McpHostError> {
+    let connector_id = validate_connector_id(connector_id)?;
+    let session_key = session_key.trim();
+    if session_key.is_empty() {
+        return Err(McpHostError::InvalidArguments(
+            "session_key must not be empty".to_string(),
+        ));
+    }
+    let cfg = load_effective_mcp_config(host)?;
+    if !cfg.instances.contains_key(connector_id) {
+        return Err(McpHostError::SourceUnavailable(format!(
+            "unknown connector '{connector_id}'"
+        )));
+    }
+    let matches_connector =
+        parse_session_key(session_key).is_some_and(|parsed| parsed.connector_id == connector_id);
+    if !matches_connector {
+        return Err(McpHostError::SessionNotFound(format!(
+            "active session '{session_key}' not found for connector '{connector_id}'"
+        )));
+    }
+
+    let child_pid = host
+        .inner
+        .mcp_host
+        .session_pool
+        .list_sessions()
+        .await
+        .into_iter()
+        .find(|snap| snap.session_key == session_key)
+        .and_then(|snap| snap.child_pid);
+
+    let killed = host.inner.mcp_host.session_pool.evict(session_key).await;
+    if !killed {
+        return Err(McpHostError::SessionNotFound(format!(
+            "active session '{session_key}' not found for connector '{connector_id}'"
+        )));
+    }
+
+    Ok(McpConnectorSessionKillResult {
+        connector_id: connector_id.to_string(),
+        session_key: session_key.to_string(),
+        child_pid,
+        killed: true,
+    })
 }
 
 /// Evict pooled sessions that are no longer authorized after a grant resolution failure.
@@ -563,5 +728,44 @@ mod tests {
 
         // Session key never contains raw secret strings.
         assert!(!fp_base.contains("cred-hash-1"));
+    }
+
+    #[test]
+    fn parse_session_key_extracts_scope_agent_and_connector() {
+        let per_agent = parse_session_key("agent:agent-a|inst:github-inbox|fp:abcdef0123")
+            .expect("valid per_agent key");
+        assert_eq!(
+            per_agent,
+            ParsedSessionKey {
+                scope: McpSessionScope::PerAgent,
+                agent_id: Some("agent-a".into()),
+                connector_id: "github-inbox".into(),
+            }
+        );
+
+        let shared =
+            parse_session_key("shared|inst:github-inbox|fp:abcdef0123").expect("valid shared key");
+        assert_eq!(
+            shared,
+            ParsedSessionKey {
+                scope: McpSessionScope::Shared,
+                agent_id: None,
+                connector_id: "github-inbox".into(),
+            }
+        );
+
+        for invalid in [
+            "",
+            "agent:|inst:github-inbox|fp:abc",
+            "agent:a|inst:|fp:abc",
+            "agent:a|inst:github-inbox|fp:",
+            "other|inst:github-inbox|fp:abc",
+            "shared|fp:abc",
+        ] {
+            assert!(
+                parse_session_key(invalid).is_none(),
+                "expected invalid key: {invalid}"
+            );
+        }
     }
 }

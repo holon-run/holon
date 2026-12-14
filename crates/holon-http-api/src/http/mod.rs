@@ -794,6 +794,18 @@ pub fn router(state: AppState) -> Router {
             put(connectors::definition_set_enabled),
         )
         .route(
+            "/control/connectors/{connector_id}/sessions",
+            get(mcp::connector_sessions_list),
+        )
+        .route(
+            "/control/connectors/{connector_id}/sessions/kill",
+            post(mcp::connector_session_kill),
+        )
+        .route(
+            "/control/connectors/{connector_id}/sessions/restart",
+            post(mcp::connector_sessions_restart),
+        )
+        .route(
             "/control/agents/{agent_id}/external-triggers",
             get(control::list_external_triggers),
         )
