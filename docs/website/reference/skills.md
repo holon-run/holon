@@ -27,21 +27,23 @@ skills/<skill-name>/SKILL.md
 ```
 
 Holon uses the agent's current execution root, including its active worktree.
-If any of the first three directories yields a discoverable skill, all three
-remain eligible, but a separate `skills/` directory becomes an install source
-only. The scan checks direct subdirectories for readable `SKILL.md` files;
-empty directories, README files, and broken links do not trigger the rule.
-The rule does not apply when AgentHome is the current execution root.
+Workspace discovery reads only the three hidden directories; a separate bare
+`skills/` directory is a distribution library — an install source only that
+never enters the prompt on its own, whether or not the hidden roots yield
+valid entries. The scan checks direct subdirectories for readable `SKILL.md`
+files. The rule does not apply when AgentHome is the current execution root.
 A curated root linked to `skills/` counts as the same root. A link to just one
 skill selects only that skill from `skills/`.
 
 Run `holon skills list --agent <id>` to see the effective list. Both this
 command and `GET /agents/{agent_id}/skills` report
-`catalog_only_roots: [{"path":"skills/","reason":"curated_roots_present"}]`
-when the rule applies, and an empty array otherwise. No skills are added to the
-Skill Library automatically. To opt in to a product skill, run
-`holon skills add ./skills/foo` from the repository, then
-`holon skills enable foo --agent <id>`.
+`catalog_only_roots: [{"path":"skills/","reason":"distribution_library"}]`
+when a bare `skills/` distribution library exists, and an empty array
+otherwise. No skills are added to the Skill Library automatically. To opt in
+to a product skill, run `holon skills add ./skills/foo` from the repository,
+then `holon skills enable foo --agent <id>`. Repositories that relied on the
+older implicit fallback should move or link the skills they want discovered
+into `.agents/skills/`.
 
 Example skills in this repository include:
 

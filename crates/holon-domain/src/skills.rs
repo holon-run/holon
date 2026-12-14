@@ -92,7 +92,9 @@ pub struct CatalogOnlySkillRoot {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogOnlySkillRootReason {
-    CuratedRootsPresent,
+    /// The bare workspace `skills/` root is the distribution library: it is
+    /// install-only by policy and never contributes discoverable skills.
+    DistributionLibrary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

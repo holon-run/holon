@@ -393,7 +393,7 @@ impl SkillsRegistry {
         &self,
         roots: &[SkillRootRegistration],
     ) -> super::EffectiveSkillCatalog {
-        let catalog_only = super::workspace_catalog_only_root(roots, &self.entries);
+        let catalog_only = super::workspace_catalog_only_root(roots);
         let entries = self.catalog_from_entries(
             self.entries.iter().filter(|entry| {
                 if entry.scope == SkillScope::Workspace {

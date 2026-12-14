@@ -25,18 +25,19 @@ skills/<skill-name>/SKILL.md
 ```
 
 Holon 以 agent 当前的执行根为准，包括当前 worktree。前三个协作目录中只要
-有一个产出可发现的 skill，三个目录仍都参与选择，但独立的 `skills/` 只作
-安装来源，不进入提示。扫描只检查直接子目录中可读的 `SKILL.md`；空目录、
-README 和断链都不触发这条规则。协作目录若整根链接到 `skills/`，两者视为
-同一个根；若只链接到其中一个 skill，则只选入这一项。
+产出有效条目与否，都不会进入提示——独立的 `skills/` 是分发库
+（distribution library），仅作安装来源。工作区发现只读取前三个协作目录。
+扫描只检查直接子目录中可读的 `SKILL.md`。协作目录若整根链接到
+`skills/`，两者视为同一个根；若只链接到其中一个 skill，则只选入这一项。
 当前执行根为 AgentHome 时，不应用此规则。
 
 用 `holon skills list --agent <id>` 查看实际可见项。此命令与
-`GET /agents/{agent_id}/skills` 在规则生效时都返回
-`catalog_only_roots: [{"path":"skills/","reason":"curated_roots_present"}]`，
+`GET /agents/{agent_id}/skills` 在存在独立的 `skills/` 分发库时都返回
+`catalog_only_roots: [{"path":"skills/","reason":"distribution_library"}]`，
 否则返回空数组。规则不会自动把 skill 加入 Skill Library。如需选入某个
 产品 skill，在仓库内执行 `holon skills add ./skills/foo`，再执行
-`holon skills enable foo --agent <id>`。
+`holon skills enable foo --agent <id>`。依赖旧的隐式回退的仓库，应把需要
+发现的 skill 移入或链接到 `.agents/skills/`。
 
 本仓库中的示例 skill 有：
 

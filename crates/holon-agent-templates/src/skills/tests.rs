@@ -595,7 +595,7 @@ fn workspace_skill_discovery_preserves_agent_home_as_execution_root() {
 }
 
 #[test]
-fn workspace_skill_discovery_prefers_nonempty_curated_roots() {
+fn workspace_skill_discovery_ignores_bare_skills_distribution_root() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     let agent_home = dir.path().join("agent");
@@ -623,8 +623,17 @@ fn workspace_skill_discovery_prefers_nonempty_curated_roots() {
             .collect::<BTreeSet<_>>()
     };
 
-    let product = write("skills/product-a/SKILL.md", "product");
-    assert_eq!(paths(&view()), BTreeSet::from([product.clone()]));
+    let distribution_only = || {
+        view().catalog_only_roots
+            == vec![CatalogOnlySkillRoot {
+                path: "skills/".to_string(),
+                reason: CatalogOnlySkillRootReason::DistributionLibrary,
+            }]
+    };
+    write("skills/product-a/SKILL.md", "product");
+    // Hidden roots missing: the distribution library stays install-only.
+    assert!(paths(&view()).is_empty());
+    assert!(distribution_only());
     fs::create_dir_all(workspace.join(".agents/skills/empty")).unwrap();
     write(".codex/skills/README.md", "not a skill");
     #[cfg(unix)]
@@ -633,8 +642,9 @@ fn workspace_skill_discovery_prefers_nonempty_curated_roots() {
         &workspace.join(".codex/skills/broken"),
     )
     .unwrap();
-    assert_eq!(paths(&view()), BTreeSet::from([product.clone()]));
-    assert!(view().catalog_only_roots.is_empty());
+    // Hidden roots present but empty or holding only invalid entries.
+    assert!(paths(&view()).is_empty());
+    assert!(distribution_only());
 
     for root in COMPAT_SKILL_ROOT_SUFFIXES {
         let curated = write(
@@ -646,14 +656,18 @@ fn workspace_skill_discovery_prefers_nonempty_curated_roots() {
         assert_eq!(selected.catalog_only_roots[0].path, "skills/");
         assert_eq!(selected.discoverable_skills, selected.attached_skills);
         fs::remove_file(curated).unwrap();
+        // Removing the last valid entry must not reintroduce the
+        // distribution library.
+        assert!(paths(&view()).is_empty());
+        assert!(distribution_only());
     }
-    assert_eq!(paths(&view()), BTreeSet::from([product]));
     let curated = COMPAT_SKILL_ROOT_SUFFIXES
         .iter()
         .enumerate()
         .map(|(i, root)| write(&format!("{root}/curated-{i}/SKILL.md"), "curated"))
         .collect();
     assert_eq!(paths(&view()), curated);
+    assert!(distribution_only());
 }
 
 #[cfg(unix)]
@@ -704,15 +718,25 @@ fn workspace_skill_discovery_respects_whole_root_and_single_skill_links() {
         )
         .unwrap()
     };
+    // Without an alias the bare root is the install-only distribution library.
     let initial = view();
+    assert!(initial.discoverable_skills.is_empty());
+    assert_eq!(initial.catalog_only_roots[0].path, "skills/");
     let alias = root.join(".codex/skills");
     fs::create_dir_all(alias.parent().unwrap()).unwrap();
     create_symlink(Path::new("../skills"), &alias).unwrap();
     let aliased = view();
-    assert_eq!(initial.discoverable_skills.len(), 2);
-    assert_eq!(aliased.discoverable_skills, initial.discoverable_skills);
+    assert_eq!(aliased.discoverable_skills.len(), 2);
+    let mut aliased_names = aliased
+        .discoverable_skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect::<Vec<_>>();
+    aliased_names.sort();
+    assert_eq!(aliased_names, vec!["included", "other"]);
     assert!(aliased.catalog_only_roots.is_empty());
     fs::remove_file(&alias).unwrap();
+    assert!(view().discoverable_skills.is_empty());
 
     fs::create_dir(&alias).unwrap();
     create_symlink(Path::new("../../skills/included"), &alias.join("included")).unwrap();
@@ -723,6 +747,102 @@ fn workspace_skill_discovery_respects_whole_root_and_single_skill_links() {
         alias.join("included/SKILL.md")
     );
     assert_eq!(selected.catalog_only_roots[0].path, "skills/");
+}
+
+#[test]
+fn workspace_distribution_library_does_not_shadow_same_name_skill_before_install() {
+    let dir = tempdir().unwrap();
+    let user_home = dir.path().join("user");
+    let agent_home = dir.path().join("agent");
+    let workspace = dir.path().join("workspace");
+    let user_skill = user_home.join(".agents/skills/demo");
+    fs::create_dir_all(&user_skill).unwrap();
+    fs::write(
+        user_skill.join(SKILL_ENTRYPOINT),
+        "---\nname: demo\ndescription: global demo\n---\nbody",
+    )
+    .unwrap();
+    let distribution_skill = workspace.join("skills/demo");
+    fs::create_dir_all(&distribution_skill).unwrap();
+    fs::write(
+        distribution_skill.join(SKILL_ENTRYPOINT),
+        "---\nname: demo\ndescription: distribution demo\n---\nbody",
+    )
+    .unwrap();
+
+    let view = load_skills_runtime_view(
+        &crate::TestIo,
+        SkillVisibility::DefaultAgent,
+        Some(&user_home),
+        &agent_home,
+        Some(&workspace),
+        &[],
+    )
+    .unwrap();
+
+    // Before install the distribution copy does not shadow the user-global skill.
+    assert_eq!(view.discoverable_skills.len(), 1);
+    assert_eq!(view.discoverable_skills[0].description, "global demo");
+    assert!(view.discoverable_skills[0]
+        .skill_id
+        .starts_with("user_global:"));
+    assert_eq!(
+        view.catalog_only_roots,
+        vec![CatalogOnlySkillRoot {
+            path: "skills/".to_string(),
+            reason: CatalogOnlySkillRootReason::DistributionLibrary,
+        }]
+    );
+}
+
+#[test]
+fn installing_distribution_library_skill_discovers_agent_home_skill() {
+    let dir = tempdir().unwrap();
+    let agent_home = dir.path().join("agent");
+    let workspace = dir.path().join("workspace");
+    let distribution_skill = workspace.join("skills/demo");
+    fs::create_dir_all(&distribution_skill).unwrap();
+    fs::write(
+        distribution_skill.join(SKILL_ENTRYPOINT),
+        "---\nname: demo\ndescription: distribution demo\n---\nbody",
+    )
+    .unwrap();
+    let view = || {
+        load_skills_runtime_view(
+            &crate::TestIo,
+            SkillVisibility::NonDefaultAgent,
+            None,
+            &agent_home,
+            Some(&workspace),
+            &[],
+        )
+        .unwrap()
+    };
+
+    assert!(view().discoverable_skills.is_empty());
+
+    // Explicit install from the distribution library into AgentHome.
+    let installed = install_skill(
+        &crate::TestIo,
+        &agent_home,
+        &holon_domain::SkillInstallKind::Local {
+            path: distribution_skill.clone(),
+            mode: SkillInstallMode::Linked,
+        },
+    )
+    .unwrap();
+    assert_eq!(installed, "demo");
+
+    let after = view();
+    assert_eq!(after.discoverable_skills.len(), 1);
+    assert_eq!(after.discoverable_skills[0].name, "demo");
+    assert_eq!(
+        after.discoverable_skills[0].path,
+        agent_home.join("skills/demo").join(SKILL_ENTRYPOINT)
+    );
+    assert!(after.discoverable_skills[0]
+        .skill_id
+        .starts_with("agent_home:"));
 }
 
 #[test]
