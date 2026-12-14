@@ -2160,6 +2160,11 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
       await postJson<unknown>(fetchImpl, baseUrl, `/control/agents/${encodeURIComponent(agentId)}/acp-model`,
         request, requestHeaders, { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS });
     },
+    async refreshAgentAcpModels(agentId: string): Promise<void> {
+      if (!baseUrl) throw new Error("Holon API base URL is not configured.");
+      await postJson<unknown>(fetchImpl, baseUrl, `/control/agents/${encodeURIComponent(agentId)}/acp-model/refresh`,
+        {}, requestHeaders, { timeoutMs: 25_000 });
+    },
     async setAgentModel(agentId: string, model: string, reasoningEffort?: string, serviceTier?: string): Promise<AgentModelStateDto | undefined> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");

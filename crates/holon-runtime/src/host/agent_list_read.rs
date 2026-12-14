@@ -239,22 +239,34 @@ impl RuntimeHost {
             }
             let loaded = runtime.is_some();
             let acp_model = if !projection.execution_driver().is_native() {
-                let request =
-                    db.acp_model_request_scoped(&identity.agent_id, identity.incarnation)?;
+                let acp_config = &self.config().stored_config.runtime.acp;
+                let cache_key = crate::runtime::acp_model::resolve_acp_model_cache_key(
+                    projection.execution_driver(),
+                    acp_config,
+                    None,
+                    None,
+                );
+                let (request, cached_choices) = db.acp_model_request_and_cache_scoped(
+                    &identity.agent_id,
+                    identity.incarnation,
+                    cache_key.as_ref(),
+                )?;
                 let last_confirmed = projection.acp_last_confirmed_model().map(str::to_owned);
                 Some(if let Some(runtime) = runtime.as_ref() {
                     runtime.live_acp_model_view(
                         projection.execution_driver(),
                         last_confirmed,
                         request,
+                        cached_choices,
                     )
                 } else {
                     crate::runtime::acp_model::build_model_view(
                         projection.execution_driver(),
                         last_confirmed,
-                        &self.config().stored_config.runtime.acp,
+                        acp_config,
                         request,
                         None,
+                        cached_choices,
                     )
                 })
             } else {

@@ -94,6 +94,7 @@ interface AgentPageProps {
   navigationPending?: boolean;
   onRefreshModels: () => Promise<void>;
   onSetAcpModel?: (modelId: string | null) => Promise<void>;
+  onRefreshAcpModels?: () => Promise<void>;
   onSetModel: (model: string, reasoningEffort?: string, serviceTier?: string) => Promise<void>;
   onClearModel: () => Promise<void>;
   onRetrySync: () => void;
@@ -248,6 +249,7 @@ export function AgentPage({
   navigationPending = false,
   onRefreshModels,
   onSetAcpModel,
+  onRefreshAcpModels,
   onSetModel,
   onClearModel,
   onRetrySync,
@@ -267,6 +269,8 @@ export function AgentPage({
   const [changingModel, setChangingModel] = useState<string | null>(null);
   const [acpModelSaving, setAcpModelSaving] = useState(false);
   const [acpModelSaveError, setAcpModelSaveError] = useState(false);
+  const [acpModelRefreshing, setAcpModelRefreshing] = useState(false);
+  const [acpModelRefreshError, setAcpModelRefreshError] = useState<string | null>(null);
   const [acpSavedSelection, setAcpSavedSelection] = useState<{ previous: string; id: string | null }>();
   const [selectedReasoningEffort, setSelectedReasoningEffort] = useState("auto");
   const [optionPopover, setOptionPopover] = useState<"speed" | "thinking" | null>(null);
@@ -405,6 +409,7 @@ export function AgentPage({
   useEffect(() => {
     setModelPickerOpen(false);
     setOptionPopover(null);
+    setAcpModelRefreshError(null);
     setSelectedReasoningEffort(activeAgent.modelReasoningEffort ?? "auto");
   }, [activeAgent.id, activeAgent.modelReasoningEffort]);
 
@@ -869,6 +874,23 @@ export function AgentPage({
     modelPickerRef.current?.querySelector<HTMLButtonElement>(".model-button")?.focus();
   }
 
+  async function handleRefreshAcpModels() {
+    if (!onRefreshAcpModels || acpModelRefreshing) return;
+    setAcpModelRefreshError(null);
+    setAcpModelRefreshing(true);
+    try {
+      await onRefreshAcpModels();
+    } catch (error) {
+      setAcpModelRefreshError(
+        error instanceof Error && error.message.trim()
+          ? error.message
+          : t("modelUi.acpRefreshFailed"),
+      );
+    } finally {
+      setAcpModelRefreshing(false);
+    }
+  }
+
   async function handleSelectAcpModel(id: string | null) {
     if (!onSetAcpModel || acpModelSaving) return;
     if (id !== null && !acpModel?.choices.some((choice) => choice.id === id)) return;
@@ -1242,12 +1264,17 @@ export function AgentPage({
                       {isAcpDriver ? (
                         <AcpModelOptions
                           choices={acpModel?.choices ?? []}
+                          choicesSource={acpModel?.choices_source ?? undefined}
                           override={Boolean(acpOverride)}
                           selectedId={acpSelectedId}
                           defaultModelLabel={acpDefaultLabel}
                           running={Boolean(activeAgent.currentRunId)}
                           disabled={!onSetAcpModel || acpModelSaving}
                           saveError={acpModelSaveError}
+                          canRefresh={Boolean(acpModel?.can_refresh_choices && onRefreshAcpModels)}
+                          refreshing={acpModelRefreshing}
+                          refreshError={acpModelRefreshError}
+                          onRefresh={() => void handleRefreshAcpModels()}
                           onSelect={(id) => void handleSelectAcpModel(id)}
                         />
                       ) : (

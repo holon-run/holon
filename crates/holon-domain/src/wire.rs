@@ -41,6 +41,13 @@ pub enum AcpModelAttempt {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpModelChoicesSource {
+    Live,
+    Cached,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AcpModelView {
     pub requested_model: Option<String>,
@@ -48,6 +55,10 @@ pub struct AcpModelView {
     pub attempt: Option<AcpModelAttempt>,
     pub failure: Option<String>,
     pub choices: Vec<AcpModelChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices_source: Option<AcpModelChoicesSource>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_refresh_choices: bool,
     pub current_model: Option<String>,
     pub last_confirmed_model: Option<String>,
 }
@@ -60,6 +71,8 @@ impl AcpModelView {
             attempt: None,
             failure: None,
             choices: Vec::new(),
+            choices_source: None,
+            can_refresh_choices: false,
             current_model: None,
             last_confirmed_model: None,
         }

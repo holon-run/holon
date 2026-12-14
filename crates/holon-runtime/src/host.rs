@@ -442,6 +442,7 @@ pub(crate) struct HostInner {
     skills_registry: Arc<RwLock<SkillsRegistry>>,
     context_resources: Arc<context_resources::ContextResources>,
     static_provider: Mutex<Option<Arc<dyn AgentProvider>>>,
+    acp_model_refresh: crate::runtime::acp_model::AcpModelRefreshCoordinator,
     // The smoke probe spans multiple turns even when the host reclaims and
     // replaces the agent's runtime between them.
     #[cfg(all(test, holon_lib_test_shard = "a"))]

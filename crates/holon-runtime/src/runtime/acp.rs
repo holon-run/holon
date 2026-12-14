@@ -2146,6 +2146,7 @@ async fn reap_process(
     process: &Arc<tokio::sync::Mutex<Box<dyn RunningProcess>>>,
     group: Option<&Arc<dyn RegisteredProcessGroupProbe>>,
 ) {
+    let _ = process.lock().await.try_status().await;
     if process_group_is_empty(group) {
         return;
     }
@@ -2154,18 +2155,23 @@ async fn reap_process(
         let _ = process.stop(StopSignal::Graceful).await;
     }
     let graceful_deadline = tokio::time::Instant::now() + GRACEFUL_STOP_TIMEOUT;
-    while !process_group_is_empty(group) && tokio::time::Instant::now() < graceful_deadline {
+    while tokio::time::Instant::now() < graceful_deadline {
+        let _ = process.lock().await.try_status().await;
+        if process_group_is_empty(group) {
+            return;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    if process_group_is_empty(group) {
-        return;
     }
     {
         let mut process = process.lock().await;
         let _ = process.stop(StopSignal::Force).await;
     }
     let deadline = tokio::time::Instant::now() + PROCESS_GROUP_QUIESCENCE_TIMEOUT;
-    while !process_group_is_empty(group) && tokio::time::Instant::now() < deadline {
+    while tokio::time::Instant::now() < deadline {
+        let _ = process.lock().await.try_status().await;
+        if process_group_is_empty(group) {
+            return;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -2463,6 +2469,177 @@ async fn spawn_harness(
     })
 }
 
+struct AcpProbeClientHandler;
+
+#[async_trait::async_trait]
+impl AcpClientHandler for AcpProbeClientHandler {
+    async fn request_permission(&self, _request: PermissionRequest) -> PermissionOutcome {
+        PermissionOutcome::Cancelled
+    }
+
+    async fn create_elicitation(
+        &self,
+        _request: ElicitationRequest,
+    ) -> Result<holon_acp::ElicitationResponse, holon_acp::AcpError> {
+        Err(holon_acp::AcpError::UnsupportedCapability {
+            capability: "elicitation".to_string(),
+        })
+    }
+}
+
+/// Probe an ACP harness profile in an isolated, read-only child process to
+/// discover its advertised model choices without activating the target agent
+/// or mutating its session state.
+pub(crate) async fn probe_acp_profile_models(
+    config: &crate::config::AcpConfigFile,
+    binding: &AcpDriverBinding,
+    execution: &EffectiveExecution,
+    cancel: tokio_util::sync::CancellationToken,
+    timeout: Duration,
+) -> Result<Vec<holon_domain::AcpModelChoice>> {
+    let mut profile = resolve_profile(config, binding, execution)?;
+    // Probe is strictly read-only and never executes prompts or tools.
+    profile.dangerously_skip_permissions = false;
+    profile.permission_mode = AcpPermissionMode::Unattended;
+    profile.role = None;
+    profile.session_options = holon_acp::harness::SessionOptions::default();
+
+    let (request, mut env) = launch_request(&profile, execution)?;
+    let launch = profile.spec.build_launch(&request);
+    ensure_permission_gate_preserved(&launch, &profile)?;
+    env.retain(|(name, _)| !is_holon_env_key(name));
+    #[cfg(windows)]
+    {
+        for key in WINDOWS_SYSTEM_ENV {
+            if env.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) {
+                continue;
+            }
+            if let Ok(value) = std::env::var(key) {
+                env.push((key.to_string(), value));
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(anyhow!("ACP model refresh cancelled"));
+    }
+
+    let execution_root = execution.workspace.execution_root();
+    let probe_cwd = if execution_root.is_dir() {
+        execution_root.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    };
+
+    let system = crate::system::LocalSystem::new();
+    let mut process = system
+        .spawn(
+            execution,
+            ProcessRequest {
+                program: ProgramInvocation::Argv {
+                    program: launch.program.clone(),
+                    args: launch.args.iter().map(OsString::from).collect(),
+                },
+                cwd: Some(probe_cwd),
+                env,
+                env_policy: ProcessEnvPolicy::Exclusive,
+                stdin: StdioSpec::Piped,
+                tty: false,
+                capture: CaptureSpec::BOTH,
+                timeout: None,
+                purpose: ProcessPurpose::CommandTask,
+            },
+        )
+        .await
+        .map_err(|error| anyhow!("failed to spawn ACP probe `{}`: {error:#}", launch.program))?;
+    let group = process.registered_group_probe();
+    let stdout = match process.take_stdout() {
+        Some(stdout) => stdout,
+        None => {
+            let process = Arc::new(tokio::sync::Mutex::new(process));
+            reap_process(&process, group.as_ref()).await;
+            return Err(anyhow!("ACP probe harness stdout is not available"));
+        }
+    };
+    let stdin = match process.take_stdin() {
+        Some(stdin) => stdin,
+        None => {
+            let process = Arc::new(tokio::sync::Mutex::new(process));
+            reap_process(&process, group.as_ref()).await;
+            return Err(anyhow!("ACP probe harness stdin is not available"));
+        }
+    };
+    let stderr_tail = BoundedStderrTail::default();
+    if let Some(stderr) = process.take_stderr() {
+        let tail = stderr_tail.clone();
+        tokio::spawn(async move {
+            let mut stderr = stderr;
+            let mut buffer = [0u8; 1024];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut stderr, &mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => tail.push(&buffer[..read]),
+                }
+            }
+            tail.mark_eof();
+        });
+    } else {
+        stderr_tail.mark_eof();
+    }
+    let process = Arc::new(tokio::sync::Mutex::new(process));
+    let client = Arc::new(AcpClient::from_split(
+        stdout,
+        stdin,
+        Arc::new(AcpProbeClientHandler) as Arc<dyn AcpClientHandler>,
+    ));
+
+    let probe_result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(anyhow!("ACP model refresh cancelled")),
+        outcome = tokio::time::timeout(timeout, async {
+            let handshake = client
+                .initialize(InitializeParams::new(ClientCapabilities::default()))
+                .await
+                .map_err(|error| {
+                    acp_session_error(
+                        &profile,
+                        "ACP handshake failed",
+                        error,
+                        stderr_tail.snapshot(),
+                    )
+                })?;
+            let new_params = session_new_params(execution, &profile, &handshake);
+            let session = client.new_session(new_params).await.map_err(|error| {
+                acp_session_error(
+                    &profile,
+                    "ACP session creation failed",
+                    error,
+                    stderr_tail.snapshot(),
+                )
+            })?;
+            Ok::<_, anyhow::Error>(
+                session
+                    .model_choices()
+                    .into_iter()
+                    .map(|choice| holon_domain::AcpModelChoice {
+                        id: choice.id,
+                        name: choice.name,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }) => match outcome {
+            Ok(inner) => inner,
+            Err(_) => Err(anyhow!(
+                "ACP model refresh timed out after {}ms",
+                timeout.as_millis()
+            )),
+        },
+    };
+    drop(client);
+    reap_process(&process, group.as_ref()).await;
+    probe_result
+}
+
 /// A harness substituted by a test, standing in for a spawned process.
 ///
 /// The seam keeps the continuation protocol under test without needing a real
@@ -2522,6 +2699,9 @@ pub(crate) struct AcpResidentSession {
     /// process environment; changes to authority class or default trigger URL
     /// force a rebuild before the next turn.
     bound_control_env: AcpControlEnv,
+    /// Profile cache key for persisting observed model choices across restarts
+    /// and idle retirement (#5366).
+    bound_cache_key: Option<super::acp_model::AcpModelCacheKey>,
     stderr_tail: BoundedStderrTail,
     model_info: holon_acp::SessionInfo,
     accepted_model: Option<String>,
@@ -3353,6 +3533,16 @@ impl super::RuntimeHandle {
         let bound_sandbox = profile.sandbox;
         let bound_log_file = profile.log_file.clone();
         let bound_control_env = control_env.clone();
+        let bound_cache_key = super::acp_model::resolve_acp_model_cache_key(
+            &crate::types::AgentExecutionDriver {
+                kind: crate::types::AgentExecutionDriverKind::Acp,
+                harness_profile: Some(binding.profile.clone()),
+                role: binding.role.clone(),
+            },
+            &self.inner.config_snapshot.load().acp,
+            Some(execution.workspace.execution_root()),
+            execution.workspace.access_mode(),
+        );
         Ok(AcpSessionAcquire {
             session: AcpResidentSession {
                 client,
@@ -3374,6 +3564,7 @@ impl super::RuntimeHandle {
                 bound_sandbox,
                 bound_log_file,
                 bound_control_env,
+                bound_cache_key,
                 stderr_tail,
                 model_info: session,
                 accepted_model: None,
@@ -3484,6 +3675,30 @@ impl super::RuntimeHandle {
 
     async fn record_live_acp_model(&self, session: &AcpResidentSession) -> Result<()> {
         self.publish_live_acp_model(session);
+        if let Some(cache_key) = session.bound_cache_key.clone() {
+            let choices: Vec<holon_domain::AcpModelChoice> = session
+                .model_info
+                .model_choices()
+                .into_iter()
+                .map(|choice| holon_domain::AcpModelChoice {
+                    id: choice.id,
+                    name: choice.name,
+                })
+                .collect();
+            if !choices.is_empty() || session.model_info.has_model_advertisement() {
+                if let Err(error) = self
+                    .runtime_db()
+                    .save_acp_profile_model_choices(cache_key, choices)
+                    .await
+                {
+                    tracing::warn!(
+                        profile = %session.profile,
+                        %error,
+                        "failed to persist ACP profile model choices cache"
+                    );
+                }
+            }
+        }
         if let Some(model) = session.model_info.current_model_id().map(str::to_owned) {
             let session_id = &session.session_id;
             self.update_agent_state(|state| {

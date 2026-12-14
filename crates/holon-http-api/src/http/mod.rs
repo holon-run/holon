@@ -843,6 +843,10 @@ pub fn router(state: AppState) -> Router {
             post(control::set_agent_acp_model),
         )
         .route(
+            "/control/agents/{agent_id}/acp-model/refresh",
+            post(control::refresh_agent_acp_models),
+        )
+        .route(
             "/control/agents/{agent_id}/timezone",
             get(control::get_agent_timezone).post(control::set_agent_timezone),
         )

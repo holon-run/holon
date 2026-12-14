@@ -299,3 +299,245 @@ async fn rejected_or_unsupported_model_never_prompts_the_harness() {
         assert_eq!(peer.method_count("session/new"), 1);
     }
 }
+
+#[test]
+fn profile_model_cache_fingerprint_isolates_config_auth_and_sandbox_boundaries() {
+    use crate::runtime::acp_model::compute_acp_model_cache_key_with_env;
+    use crate::system::WorkspaceAccessMode;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    let driver = crate::types::AgentExecutionDriver {
+        kind: crate::types::AgentExecutionDriverKind::Acp,
+        harness_profile: Some(holon_acp::antigravity::NAME.into()),
+        role: None,
+    };
+    let base_config = crate::config::AcpConfigFile::default();
+    let mut env_a = BTreeMap::from([
+        ("HOME".to_string(), "/home/alice".to_string()),
+        ("GEMINI_API_KEY".to_string(), "secret-key-alpha".to_string()),
+        ("TERM".to_string(), "xterm-256color".to_string()),
+    ]);
+
+    let key_ws1 = compute_acp_model_cache_key_with_env(
+        &driver,
+        &base_config,
+        Some(Path::new("/tmp/ws-1")),
+        Some(WorkspaceAccessMode::ExclusiveWrite),
+        &env_a,
+    )
+    .expect("cache key for full_access ws-1");
+    let key_ws2 = compute_acp_model_cache_key_with_env(
+        &driver,
+        &base_config,
+        Some(Path::new("/tmp/ws-2")),
+        Some(WorkspaceAccessMode::ExclusiveWrite),
+        &env_a,
+    )
+    .expect("cache key for full_access ws-2");
+    assert_eq!(
+        key_ws1, key_ws2,
+        "unrestricted antigravity agents with same config/auth share cache"
+    );
+    assert_eq!(key_ws1.config_fingerprint.len(), 64);
+    assert!(!key_ws1.config_fingerprint.contains("secret-key-alpha"));
+
+    // Harmless non-identity host env (TERM) does not bust the fingerprint.
+    env_a.insert("TERM".to_string(), "dumb".to_string());
+    let key_term = compute_acp_model_cache_key_with_env(
+        &driver,
+        &base_config,
+        Some(Path::new("/tmp/ws-1")),
+        Some(WorkspaceAccessMode::ExclusiveWrite),
+        &env_a,
+    )
+    .unwrap();
+    assert_eq!(key_ws1, key_term);
+
+    // Changing credentials or account home isolates the cache key.
+    let mut env_other_key = env_a.clone();
+    env_other_key.insert("GEMINI_API_KEY".to_string(), "secret-key-beta".to_string());
+    let key_other_auth = compute_acp_model_cache_key_with_env(
+        &driver,
+        &base_config,
+        Some(Path::new("/tmp/ws-1")),
+        Some(WorkspaceAccessMode::ExclusiveWrite),
+        &env_other_key,
+    )
+    .unwrap();
+    assert_ne!(key_ws1, key_other_auth);
+
+    // Changing profile program/args/env isolates the cache key.
+    let mut cfg_program = crate::config::AcpConfigFile::default();
+    cfg_program.profiles.insert(
+        holon_acp::antigravity::NAME.into(),
+        crate::config::AcpHarnessProfileConfigFile {
+            program: Some("/custom/agy".into()),
+            ..Default::default()
+        },
+    );
+    let key_program = compute_acp_model_cache_key_with_env(
+        &driver,
+        &cfg_program,
+        Some(Path::new("/tmp/ws-1")),
+        Some(WorkspaceAccessMode::ExclusiveWrite),
+        &env_a,
+    )
+    .unwrap();
+    assert_ne!(key_ws1, key_program);
+
+    // Restricted sandbox isolates cache per execution root.
+    let mut cfg_sandbox = crate::config::AcpConfigFile::default();
+    cfg_sandbox.profiles.insert(
+        holon_acp::antigravity::NAME.into(),
+        crate::config::AcpHarnessProfileConfigFile {
+            sandbox: Some("workspace_write".into()),
+            ..Default::default()
+        },
+    );
+    let key_sb1 = compute_acp_model_cache_key_with_env(
+        &driver,
+        &cfg_sandbox,
+        Some(Path::new("/tmp/ws-1")),
+        Some(WorkspaceAccessMode::ExclusiveWrite),
+        &env_a,
+    )
+    .unwrap();
+    let key_sb2 = compute_acp_model_cache_key_with_env(
+        &driver,
+        &cfg_sandbox,
+        Some(Path::new("/tmp/ws-2")),
+        Some(WorkspaceAccessMode::ExclusiveWrite),
+        &env_a,
+    )
+    .unwrap();
+    assert_ne!(key_sb1, key_sb2);
+    assert!(compute_acp_model_cache_key_with_env(
+        &driver,
+        &cfg_sandbox,
+        None,
+        Some(WorkspaceAccessMode::ExclusiveWrite),
+        &env_a,
+    )
+    .is_none());
+}
+
+#[tokio::test]
+async fn profile_model_cache_survives_idle_retirement_and_respects_live_empty_list() {
+    use holon_domain::{AcpModelChoice, AcpModelChoicesSource};
+
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    let exec = execution(workspace.path(), true);
+    let _peer = install_test_peer(&runtime, peer_config(TestPeerModelBehavior::Modern)).await;
+
+    turn(&runtime, &exec, "populate live and cached choices").await;
+    let live_view = model_view(&runtime).await;
+    assert_eq!(live_view.choices_source, Some(AcpModelChoicesSource::Live));
+    assert!(live_view.can_refresh_choices);
+    assert!(!live_view.choices.is_empty());
+    let expected_choices = live_view.choices.clone();
+
+    // Idle retirement clears in-memory live state, but projection falls back
+    // to persisted profile cache.
+    runtime.retire_acp_session("idle").await;
+    let cached_view = model_view(&runtime).await;
+    assert_eq!(
+        cached_view.choices_source,
+        Some(AcpModelChoicesSource::Cached)
+    );
+    assert_eq!(cached_view.choices, expected_choices);
+    assert_eq!(cached_view.current_model, None);
+
+    // When a live session explicitly reports an empty choice list, projection
+    // must NOT resurrect cached choices.
+    *runtime.inner.acp_model_live.lock().unwrap() = Some(crate::runtime::acp_model::LiveAcpModel {
+        choices: Vec::new(),
+        current_model: None,
+        attempt: None,
+    });
+    let live_empty_view = model_view(&runtime).await;
+    assert!(live_empty_view.choices.is_empty());
+    assert_eq!(live_empty_view.choices_source, None);
+
+    // Clearing the cache explicitly also prevents resurrection after retirement.
+    let mut state = runtime.agent_state().await.unwrap();
+    state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+    state.execution_driver.harness_profile = Some(holon_acp::antigravity::NAME.into());
+    let cache_key = runtime
+        .acp_model_cache_key_for_state(&state)
+        .expect("cache key");
+    runtime
+        .runtime_db()
+        .save_acp_profile_model_choices(cache_key.clone(), Vec::<AcpModelChoice>::new())
+        .await
+        .unwrap();
+    *runtime.inner.acp_model_live.lock().unwrap() = None;
+    let after_clear = model_view(&runtime).await;
+    assert!(after_clear.choices.is_empty());
+    assert_eq!(after_clear.choices_source, None);
+}
+
+#[tokio::test]
+async fn stale_cached_model_request_is_rejected_authoritatively_on_turn() {
+    use holon_domain::{AcpModelAttempt, AcpModelChoice, AcpModelChoicesSource};
+
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    let exec = execution(workspace.path(), true);
+
+    // Seed cache with a stale model id before any live turn.
+    let mut state = runtime.agent_state().await.unwrap();
+    state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+    state.execution_driver.harness_profile = Some(holon_acp::antigravity::NAME.into());
+    let cache_key = runtime
+        .acp_model_cache_key_for_state(&state)
+        .expect("cache key");
+    runtime
+        .runtime_db()
+        .save_acp_profile_model_choices(
+            cache_key,
+            vec![AcpModelChoice {
+                id: "mismatch-model".into(),
+                name: "Stale Cached Model".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    save_request(&runtime, Some("mismatch-model"));
+
+    let before_turn = model_view(&runtime).await;
+    assert_eq!(
+        before_turn.choices_source,
+        Some(AcpModelChoicesSource::Cached)
+    );
+    assert_eq!(before_turn.attempt, Some(AcpModelAttempt::Pending));
+
+    let peer = install_test_peer(&runtime, peer_config(TestPeerModelBehavior::Modern)).await;
+    let metadata = AcpTurnMetadata::resolve(
+        Some("turn-acp-stale-cache"),
+        0,
+        None,
+        None,
+        None,
+        crate::types::AuthorityClass::OperatorInstruction,
+    )
+    .unwrap();
+    let error = runtime
+        .run_acp_turn(
+            "default",
+            "must fail stale cached selection",
+            &[],
+            &exec,
+            &antigravity_binding(),
+            &metadata,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("stale cached selection must fail authoritatively");
+    assert!(error.to_string().contains("mismatch-model"), "{error}");
+    assert_eq!(peer.method_count("session/prompt"), 0);
+    assert_eq!(
+        model_view(&runtime).await.attempt,
+        Some(AcpModelAttempt::Failed)
+    );
+}

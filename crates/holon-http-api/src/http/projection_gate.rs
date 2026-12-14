@@ -301,6 +301,18 @@ impl ProjectionGate {
             false
         });
     }
+
+    /// Profile-wide ACP model refreshes can update cached choices for any agent
+    /// sharing that harness profile, so drop cached projections across agents.
+    pub(crate) fn invalidate_all(&self) {
+        let mut state = self.state.lock().expect("projection gate lock poisoned");
+        state.stale.clear();
+        for (_, entry) in state.entries.drain() {
+            if let Entry::InFlight { flight, .. } = entry {
+                let _ = close_flight(&flight, Err(ProjectionFailure::leader_cancelled().into()));
+            }
+        }
+    }
 }
 
 impl GateState {

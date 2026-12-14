@@ -76,3 +76,53 @@ test("ACP model menu escapes the composer, scrolls only results, and fits a narr
   await expect(dialog).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Model: Other Model 10" })).toBeVisible();
 });
+
+test("ACP model picker refreshes choices on demand and preserves cached choices when refresh fails", async ({ page, context }, info) => {
+  await context.addCookies([{ name: "holon_e2e_session", value: sessionFor(info, "acp-refresh"), domain: "127.0.0.1", path: "/" }]);
+  let choices: Array<{ id: string; name: string }> = [];
+  let choicesSource: "live" | "cached" | undefined;
+  let refreshCount = 0;
+
+  await page.route("**/api/agents/bootstrap-agent/state", async (route) => {
+    await fetchJsonRoute(route, (state) => {
+      state.agent.execution_driver = { kind: "acp", harness_profile: "antigravity" };
+      state.agent.agent.acp_model = {
+        choices,
+        choices_source: choicesSource,
+        can_refresh_choices: true,
+        source: "harness",
+      };
+      return state;
+    }, "none");
+  });
+  await page.route("**/api/control/agents/bootstrap-agent/acp-model/refresh", async (route) => {
+    refreshCount += 1;
+    if (refreshCount === 1) {
+      choices = [
+        { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+        { id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+      ];
+      choicesSource = "cached";
+      await route.fulfill({ json: { ok: true, agent_id: "bootstrap-agent", profile: "antigravity", choices } });
+    } else {
+      await route.fulfill({ status: 502, json: { error: "probe timed out" } });
+    }
+  });
+
+  await page.goto("/agents/bootstrap-agent/conversation");
+  await page.getByRole("button", { name: "Model: Default" }).click();
+  const dialog = page.getByRole("dialog", { name: "Switch agent model" });
+  expect(refreshCount).toBe(0);
+  await expect(dialog.getByText("click Refresh")).toBeVisible();
+
+  await dialog.getByRole("button", { name: "Refresh" }).click();
+  expect(refreshCount).toBe(1);
+  await expect(dialog.getByText("Cached from a previous session")).toBeVisible();
+  await expect(dialog.locator("button[data-model-choice]", { hasText: "Gemini 4 Neon" })).toBeVisible();
+
+  // Second refresh fails: alert appears while cached choices remain visible.
+  await dialog.getByRole("button", { name: "Refresh" }).click();
+  expect(refreshCount).toBe(2);
+  await expect(dialog.getByRole("alert")).toContainText("probe timed out");
+  await expect(dialog.locator("button[data-model-choice]", { hasText: "Gemini 4 Carbon" })).toBeVisible();
+});

@@ -31,10 +31,15 @@ impl RuntimeHost {
                 .map_err(PublicAgentError::Runtime)?;
             let agent = &mut projection.agent.agent;
             if !agent.execution_driver.is_native() {
-                let request = db
-                    .acp_model_request_scoped(agent_id, runtime.instance_incarnation())
+                let cache_key = runtime.acp_model_cache_key_for_state(agent);
+                let (request, cached_choices) = db
+                    .acp_model_request_and_cache_scoped(
+                        agent_id,
+                        runtime.instance_incarnation(),
+                        cache_key.as_ref(),
+                    )
                     .map_err(PublicAgentError::Runtime)?;
-                runtime.project_acp_model_with_request(agent, request);
+                runtime.project_acp_model_with_request(agent, request, cached_choices);
             }
             return Ok(projection);
         }
@@ -64,14 +69,20 @@ impl RuntimeHost {
         let agent_started = std::time::Instant::now();
         let mut agent_state = state.unwrap_or_else(|| stopped_unloaded_agent(agent_id));
         if !agent_state.execution_driver.is_native() {
-            let request = db
-                .acp_model_request_scoped(agent_id, identity.incarnation)
+            let cache_key = self.acp_model_cache_key_for_state(agent_id, &agent_state);
+            let (request, cached_choices) = db
+                .acp_model_request_and_cache_scoped(
+                    agent_id,
+                    identity.incarnation,
+                    cache_key.as_ref(),
+                )
                 .map_err(PublicAgentError::Runtime)?;
             crate::runtime::acp_model::project_model(
                 &mut agent_state,
                 &self.config().stored_config.runtime.acp,
                 request,
                 None,
+                cached_choices,
             );
         }
         let work_queue = self

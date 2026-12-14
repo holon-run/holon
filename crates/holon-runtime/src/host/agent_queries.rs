@@ -554,9 +554,10 @@ impl RuntimeHost {
             .map_err(PublicAgentError::Runtime)?;
         let mut agent = state.unwrap_or_else(|| stopped_unloaded_agent(agent_id));
         if !agent.execution_driver.is_native() {
-            let request = self
+            let cache_key = self.acp_model_cache_key_for_state(agent_id, &agent);
+            let (request, cached_choices) = self
                 .runtime_db()
-                .acp_model_request(agent_id, identity.incarnation)
+                .acp_model_request_and_cache(agent_id, identity.incarnation, cache_key)
                 .await
                 .map_err(PublicAgentError::Runtime)?;
             crate::runtime::acp_model::project_model(
@@ -564,6 +565,7 @@ impl RuntimeHost {
                 &self.config().stored_config.runtime.acp,
                 request,
                 None,
+                cached_choices,
             );
         }
         let work_queue = self
@@ -752,6 +754,24 @@ impl RuntimeHost {
         .map_err(PublicAgentError::Runtime)
     }
 
+    pub(crate) fn acp_model_cache_key_for_state(
+        &self,
+        agent_id: &str,
+        state: &AgentState,
+    ) -> Option<crate::runtime::acp_model::AcpModelCacheKey> {
+        let agent_home = self.agent_data_dir(agent_id);
+        let (root, access) = crate::runtime::acp_model::state_execution_root_and_access(
+            state,
+            Some(agent_home.as_path()),
+        );
+        crate::runtime::acp_model::resolve_acp_model_cache_key(
+            &state.execution_driver,
+            &self.config().stored_config.runtime.acp,
+            root,
+            access,
+        )
+    }
+
     pub async fn set_operator_acp_model_request(
         &self,
         agent_id: &str,
@@ -762,6 +782,115 @@ impl RuntimeHost {
             .set_acp_model_request(identity, model_id)
             .await
             .map_err(PublicAgentError::Runtime)
+    }
+
+    pub async fn refresh_operator_acp_model_choices(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<
+        crate::runtime::acp_model::AcpModelRefreshOutcome,
+        crate::runtime::acp_model::AcpModelRefreshError,
+    > {
+        self.refresh_operator_acp_model_choices_with_timeout(
+            agent_id,
+            crate::runtime::acp_model::ACP_MODEL_REFRESH_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn refresh_operator_acp_model_choices_with_timeout(
+        &self,
+        agent_id: &str,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<
+        crate::runtime::acp_model::AcpModelRefreshOutcome,
+        crate::runtime::acp_model::AcpModelRefreshError,
+    > {
+        use crate::runtime::acp_model::{AcpModelRefreshError, AcpModelRefreshOutcome};
+        let identity = self
+            .active_agent_identity(agent_id)
+            .map_err(|err| match err {
+                PublicAgentError::NotFound { agent_id } => {
+                    AcpModelRefreshError::NotFound { agent_id }
+                }
+                other => AcpModelRefreshError::Runtime(other.to_string()),
+            })?;
+        let state = self
+            .runtime_db()
+            .agent_states()
+            .latest(&identity.agent_id)
+            .map_err(|err| AcpModelRefreshError::Runtime(err.to_string()))?
+            .ok_or_else(|| AcpModelRefreshError::NotFound {
+                agent_id: identity.agent_id.clone(),
+            })?;
+        if state.execution_driver.is_native() {
+            return Err(AcpModelRefreshError::NotAcpAgent {
+                agent_id: identity.agent_id,
+            });
+        }
+        let acp_config = self.config().stored_config.runtime.acp.clone();
+        let profile_name = state
+            .execution_driver
+            .harness_profile
+            .clone()
+            .or_else(|| acp_config.default_harness_profile.clone())
+            .ok_or_else(|| AcpModelRefreshError::ProbeFailed {
+                message: "ACP agent has no configured harness profile".to_string(),
+            })?;
+        let binding = crate::runtime::AcpDriverBinding {
+            profile: profile_name.clone(),
+            role: state.execution_driver.role.clone(),
+        };
+        let storage = self
+            .agent_storage_read_only(&identity.agent_id)
+            .map_err(|err| AcpModelRefreshError::Runtime(err.to_string()))?;
+        let workspace = crate::runtime::workspace::workspace_view_from_state(
+            &state,
+            storage.data_dir().to_path_buf(),
+        )
+        .map_err(|err| AcpModelRefreshError::Runtime(err.to_string()))?;
+        let execution = crate::runtime::workspace::build_effective_execution(
+            &storage,
+            crate::system::ExecutionScopeKind::AgentTurn,
+            state.execution_profile.clone(),
+            workspace,
+            &state.attached_workspaces,
+        );
+        let cache_key = crate::runtime::acp_model::resolve_acp_model_cache_key(
+            &state.execution_driver,
+            &acp_config,
+            Some(execution.workspace.execution_root()),
+            execution.workspace.access_mode(),
+        )
+        .ok_or_else(|| AcpModelRefreshError::ProbeFailed {
+            message: format!("unknown or invalid ACP harness profile `{profile_name}`"),
+        })?;
+        let runtime_db = self.runtime_db().clone();
+        let probe_key = cache_key.clone();
+        let choices = self
+            .inner
+            .acp_model_refresh
+            .run_single_flight(cache_key, move |cancel| async move {
+                let choices = crate::runtime::probe_acp_profile_models(
+                    &acp_config,
+                    &binding,
+                    &execution,
+                    cancel,
+                    timeout,
+                )
+                .await?;
+                runtime_db
+                    .save_acp_profile_model_choices(probe_key, choices.clone())
+                    .await?;
+                Ok(choices)
+            })
+            .await
+            .map_err(|message| AcpModelRefreshError::ProbeFailed { message })?;
+        Ok(AcpModelRefreshOutcome {
+            agent_id: identity.agent_id,
+            profile: profile_name,
+            choices,
+        })
     }
 
     pub fn public_agent_detail(
@@ -835,9 +964,13 @@ impl RuntimeHost {
             .map(|state| state.execution_driver.clone());
         let runtime_model = match agent_state.as_ref() {
             Some(state) if !state.execution_driver.is_native() => {
-                let request = self
-                    .runtime_db()
-                    .acp_model_request_scoped(&identity.agent_id, identity.incarnation)?;
+                let cache_key = self.acp_model_cache_key_for_state(&identity.agent_id, state);
+                let (request, cached_choices) =
+                    self.runtime_db().acp_model_request_and_cache_scoped(
+                        &identity.agent_id,
+                        identity.incarnation,
+                        cache_key.as_ref(),
+                    )?;
                 let last_confirmed = state
                     .acp_session_state
                     .as_ref()
@@ -850,7 +983,12 @@ impl RuntimeHost {
                         .map(|entry| entry.runtime.clone())
                 });
                 let acp_model = if let Some(runtime) = loaded_runtime {
-                    runtime.live_acp_model_view(&state.execution_driver, last_confirmed, request)
+                    runtime.live_acp_model_view(
+                        &state.execution_driver,
+                        last_confirmed,
+                        request,
+                        cached_choices,
+                    )
                 } else {
                     crate::runtime::acp_model::build_model_view(
                         &state.execution_driver,
@@ -858,6 +996,7 @@ impl RuntimeHost {
                         &self.config().stored_config.runtime.acp,
                         request,
                         None,
+                        cached_choices,
                     )
                 };
                 Some(holon_domain::RuntimeModelView::acp(acp_model))

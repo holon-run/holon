@@ -255,9 +255,14 @@ impl RuntimeHost {
             .agent_secondary_workspace_list_entries(&agent);
         let list_model: crate::types::AgentListModelSummary = (&model).into();
         let acp_model = if !agent.execution_driver.is_native() {
-            let request = self
+            let cache_key = self.acp_model_cache_key_for_state(&identity.agent_id, &agent);
+            let (request, cached_choices) = self
                 .runtime_db()
-                .acp_model_request_scoped(&identity.agent_id, identity.incarnation)
+                .acp_model_request_and_cache_scoped(
+                    &identity.agent_id,
+                    identity.incarnation,
+                    cache_key.as_ref(),
+                )
                 .unwrap_or_default();
             let last_confirmed = agent
                 .acp_session_state
@@ -269,6 +274,7 @@ impl RuntimeHost {
                 &self.config().stored_config.runtime.acp,
                 request,
                 None,
+                cached_choices,
             ))
         } else {
             None
@@ -344,9 +350,12 @@ impl RuntimeHost {
             .runtime_db
             .agent_secondary_workspace_list_entries(&agent);
         let acp_model = if !agent.execution_driver.is_native() {
-            let request = self
-                .runtime_db()
-                .acp_model_request_scoped(&identity.agent_id, identity.incarnation)?;
+            let cache_key = self.acp_model_cache_key_for_state(&identity.agent_id, &agent);
+            let (request, cached_choices) = self.runtime_db().acp_model_request_and_cache_scoped(
+                &identity.agent_id,
+                identity.incarnation,
+                cache_key.as_ref(),
+            )?;
             let last_confirmed = agent
                 .acp_session_state
                 .as_ref()
@@ -357,6 +366,7 @@ impl RuntimeHost {
                 &self.config().stored_config.runtime.acp,
                 request,
                 None,
+                cached_choices,
             ))
         } else {
             None
@@ -446,6 +456,12 @@ impl RuntimeHost {
                         &member.identity.agent_id,
                         member.identity.incarnation,
                     )?;
+                    let cache_key = self
+                        .acp_model_cache_key_for_state(&member.identity.agent_id, &member.state);
+                    let cached_choices = match cache_key.as_ref() {
+                        Some(key) => crate::runtime::acp_model::read_cached_choices(tx, key)?,
+                        None => None,
+                    };
                     let last_confirmed = member
                         .state
                         .acp_session_state
@@ -463,6 +479,7 @@ impl RuntimeHost {
                             &member.state.execution_driver,
                             last_confirmed,
                             request,
+                            cached_choices,
                         )
                     } else {
                         crate::runtime::acp_model::build_model_view(
@@ -471,6 +488,7 @@ impl RuntimeHost {
                             &config.stored_config.runtime.acp,
                             request,
                             None,
+                            cached_choices,
                         )
                     })
                 } else {
@@ -781,7 +799,12 @@ impl RuntimeHost {
         let scheduling_posture = read_models.agent_posture_for_snapshot(&agent)?;
         let attached_workspaces = db.agent_secondary_workspace_list_entries(&agent);
         let acp_model = if !agent.execution_driver.is_native() {
-            let request = db.acp_model_request_scoped(&identity.agent_id, identity.incarnation)?;
+            let cache_key = self.acp_model_cache_key_for_state(&identity.agent_id, &agent);
+            let (request, cached_choices) = db.acp_model_request_and_cache_scoped(
+                &identity.agent_id,
+                identity.incarnation,
+                cache_key.as_ref(),
+            )?;
             let last_confirmed = agent
                 .acp_session_state
                 .as_ref()
@@ -792,6 +815,7 @@ impl RuntimeHost {
                 &self.config().stored_config.runtime.acp,
                 request,
                 None,
+                cached_choices,
             ))
         } else {
             None

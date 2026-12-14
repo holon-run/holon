@@ -4847,6 +4847,22 @@ CREATE TABLE task_worktree_settlements (
 DROP INDEX IF EXISTS idx_agent_identities_name_unique;
 "#,
     },
+    Migration {
+        version: 139,
+        name: "acp_profile_model_choices",
+        // Persist last-observed ACP model choices keyed by (profile_name,
+        // config_fingerprint) so ACP agents can pre-select models before their
+        // first turn, after idle retirement, or after daemon restart (#5366).
+        sql: r#"
+CREATE TABLE acp_profile_model_choices (
+    profile_name TEXT NOT NULL,
+    config_fingerprint TEXT NOT NULL,
+    choices_json TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY (profile_name, config_fingerprint)
+) WITHOUT ROWID;
+"#,
+    },
 ];
 
 // Snapshot ordering hints at admission, while the Message is still available.
