@@ -399,6 +399,7 @@ fn controlled_clock_tracks_nested_scopes_aggregated_stages_and_unattributed_time
         .collect::<Vec<_>>();
     assert_eq!(select_counters.len(), 1, "{output}");
     assert!(select_counters[0].contains("elapsed_ms=15"), "{output}");
+    assert!(select_counters[0].contains("candidates=3"), "{output}");
     assert!(select_counters[0].contains("max_item_ms=8"), "{output}");
     assert!(select_counters[0].contains("skipped=1"), "{output}");
 
@@ -411,6 +412,7 @@ fn controlled_clock_tracks_nested_scopes_aggregated_stages_and_unattributed_time
         .collect::<Vec<_>>();
     assert_eq!(finish_counters.len(), 1, "{output}");
     assert!(finish_counters[0].contains("elapsed_ms=15"), "{output}");
+    assert!(finish_counters[0].contains("candidates=2"), "{output}");
     assert!(finish_counters[0].contains("max_item_ms=11"), "{output}");
     assert!(finish_counters[0].contains("settled=2"), "{output}");
     assert!(finish_counters[0].contains("checkpoints=2"), "{output}");

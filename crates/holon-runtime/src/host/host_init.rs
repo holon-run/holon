@@ -108,8 +108,8 @@ impl RuntimeHost {
                     "deferred to default_activation"
                 );
                 if let Some(span) = default_agent_span {
-                    span.counters().add_skipped(1);
-                    span.finish(&Ok::<(), anyhow::Error>(()));
+                    span.counters().add_failed(1);
+                    span.finish(&result);
                 }
                 return Ok(());
             }
@@ -351,6 +351,8 @@ impl RuntimeHost {
                 external_mutation_tasks: Mutex::new(Vec::new()),
                 #[cfg(test)]
                 external_publication_fault: AtomicBool::new(false),
+                #[cfg(test)]
+                startup_cold_publication_error: AtomicBool::new(false),
                 runtime_recovery_tx,
                 runtime_recovery_rx: Mutex::new(Some(runtime_recovery_rx)),
                 runtime_recovery_token: CancellationToken::new(),
@@ -917,6 +919,232 @@ mod startup_observation_tests {
                 find_line(&logs, "storage_prepare", "counters").expect("storage_prepare counters");
             assert!(parent_counters.contains("failed=1"), "{parent_counters}");
         }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn storage_prepare_deferrable_default_agent_failure_records_child_error_and_allows_activation(
+    ) -> Result<()> {
+        use crate::runtime::resident_input_evidence::InputEvidenceScope;
+        use crate::runtime_db::{
+            evidence::append_message_tx,
+            input_evidence_snapshot::{
+                register_committed_input_evidence_tx, CanonicalInputEvidence,
+            },
+            repositories::upsert_turn_record_tx,
+        };
+        use crate::types::{
+            AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
+            TurnRecord, TurnTerminalKind, TurnTerminalSummary, TurnTriggerSummary,
+        };
+
+        let home = tempfile::tempdir()?;
+        let config = test_config(&home)?;
+        let default_agent = config.default_agent_id.clone();
+
+        // Seed a healthy peer and a default agent whose committed turn references a deleted input
+        // message (a certified deferrable StrictInputEvidenceReferenceMissing failure).
+        let incarnation = {
+            let db = RuntimeDb::open_and_migrate(
+                config.runtime_db_path(),
+                config.runtime_db_lock_path(),
+            )?;
+            for agent_id in ["a-healthy", default_agent.as_str()] {
+                let identity = AgentIdentityRecord::new(
+                    agent_id,
+                    AgentKind::Named,
+                    AgentVisibility::Public,
+                    AgentOwnership::SelfOwned,
+                    AgentProfilePreset::PublicNamed,
+                    None,
+                    None,
+                );
+                db.agent_identities()
+                    .create_with_relations(&identity, &Default::default())?;
+            }
+            let incarnation = db
+                .agent_identities()
+                .latest(&default_agent)?
+                .expect("default agent identity")
+                .incarnation;
+            let scope = InputEvidenceScope {
+                agent_id: default_agent.clone(),
+                identity_incarnation: incarnation,
+            };
+            let source = MessageEnvelope::new(
+                default_agent.clone(),
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: "original input".into(),
+                },
+            );
+            db.transaction(|tx| {
+                let (source, _) = append_message_tx(tx, &source)?;
+                let mut turn = TurnRecord::new(&default_agent, "turn-deferrable-default", 1);
+                turn.trigger = Some(TurnTriggerSummary::from_message(&source));
+                turn.input_message_ids = vec![source.id.clone()];
+                turn.terminal = Some(TurnTerminalSummary {
+                    kind: TurnTerminalKind::Completed,
+                    reason: None,
+                    no_brief_reason: None,
+                    completed_at: chrono::Utc::now(),
+                    duration_ms: 1,
+                });
+                upsert_turn_record_tx(tx, &turn)?;
+                register_committed_input_evidence_tx(
+                    tx,
+                    &scope,
+                    &[
+                        CanonicalInputEvidence::Message(source.clone()),
+                        CanonicalInputEvidence::Turn(turn),
+                    ],
+                )?;
+                Ok(())
+            })?;
+            db.connection()?.execute(
+                "DELETE FROM messages WHERE agent_id = ?1 AND evidence_id = ?2",
+                rusqlite::params![default_agent, source.id],
+            )?;
+            incarnation
+        };
+
+        let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+        let clock = ManualStartupClock::new();
+        let listener_clock = clock.clone();
+        let startup = StartupObservation::with_id("startup-defer-default".into())
+            .with_clock(clock)
+            .with_phase_listener(Arc::new(move |phase, state| {
+                if state == "started" {
+                    let delta = match phase {
+                        "storage_prepare.db_open_lock" => 3,
+                        "storage_prepare.schema_migrate" => 5,
+                        "storage_prepare.default_agent_prepare" => 17,
+                        _ => 0,
+                    };
+                    listener_clock.advance_ms(delta);
+                }
+            }));
+
+        let (res, logs) = capture_tracing(|| {
+            prepare_runtime_before_server_observed_with_maintenance_lease(&config, &startup, &lease)
+        });
+        res?;
+
+        assert!(
+            logs.contains("deferred to default_activation"),
+            "deferrable failure must still defer to default_activation:\n{logs}"
+        );
+        let child_finished = find_line(&logs, "storage_prepare.default_agent_prepare", "finished")
+            .expect("default_agent_prepare finished");
+        assert!(
+            child_finished.contains("outcome=\"error\"")
+                && child_finished.contains("error_class=\"storage_prepare.default_agent_prepare\"")
+                && child_finished.contains("elapsed_ms=17"),
+            "deferrable child failure must not be recorded as ok:\n{child_finished}"
+        );
+        let parent_finished =
+            find_line(&logs, "storage_prepare", "finished").expect("storage_prepare finished");
+        assert!(
+            parent_finished.contains("outcome=\"ok\""),
+            "parent storage_prepare must remain ok when failure is deferred:\n{parent_finished}"
+        );
+        let parent_counters =
+            find_line(&logs, "storage_prepare", "counters").expect("storage_prepare counters");
+        assert!(
+            parent_counters.contains("failed=1")
+                && parent_counters.contains("skipped=1")
+                && parent_counters.contains("attributed_ms=25"),
+            "parent counters must count the child failure once without counting it as skipped:\n{parent_counters}"
+        );
+
+        // Subsequent host_init and default_activation must still take over cleanly: isolate the
+        // broken default agent and keep healthy peers serving.
+        drop(lease);
+        let (host, _host_summary) = RuntimeHost::new_with_provider_for_daemon_startup(
+            config,
+            Arc::new(StubProvider::new("done")),
+            &startup,
+        )?;
+        host.begin_quarantine_report(&startup).await;
+        let (_, dispatch) = host.recover_startup_deferred_observed(&startup).await?;
+        host.prepare_default_runtime_for_serve_observed(&startup)
+            .await?;
+        assert!(host.try_get_loaded_runtime(&default_agent).await.is_none());
+        assert!(host.agent_is_quarantined(&default_agent, incarnation).await);
+        // The host remains healthy and able to activate peer agents.
+        host.activate_agent("a-healthy", RuntimeActivationReason::AgentLifecycle)
+            .await?;
+        assert!(host.try_get_loaded_runtime("a-healthy").await.is_some());
+        dispatch.release();
+        host.shutdown().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn storage_prepare_missing_intermediate_migration_at_current_head_is_not_reported_skipped(
+    ) -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let config = test_config(&home)?;
+        // Seed a DB at the highest migration version, then remove intermediate migration v92
+        // (and its tables) while leaving the highest ledger version intact.
+        {
+            let db = RuntimeDb::open_and_migrate(
+                config.runtime_db_path(),
+                config.runtime_db_lock_path(),
+            )?;
+            let conn = db.connection()?;
+            conn.execute_batch(
+                "DROP TABLE source_revision_repair_block_publications;
+                 DROP TABLE source_revision_repair_block_sources;
+                 DROP TABLE source_revision_repair_blocks;
+                 DELETE FROM schema_migrations WHERE version = 92;",
+            )?;
+            let max_ver: i64 =
+                conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(
+                max_ver,
+                holon_storage::migrations::max_known_migration_version()
+            );
+        }
+
+        let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+        let clock = ManualStartupClock::new();
+        let listener_clock = clock.clone();
+        let startup = StartupObservation::with_id("startup-gap-migration".into())
+            .with_clock(clock)
+            .with_phase_listener(Arc::new(move |phase, state| {
+                if state == "started" && phase == "storage_prepare.schema_migrate" {
+                    listener_clock.advance_ms(14);
+                }
+            }));
+
+        let (res, logs) = capture_tracing(|| {
+            prepare_runtime_before_server_observed_with_maintenance_lease(&config, &startup, &lease)
+        });
+        res?;
+
+        assert!(
+            logs.contains("finished runtime database migration")
+                && logs.contains("migration_version=92"),
+            "missing intermediate migration v92 must actually be applied:\n{logs}"
+        );
+        let schema_counters = find_line(&logs, "storage_prepare.schema_migrate", "counters")
+            .expect("schema_migrate counters");
+        assert!(
+            schema_counters.contains("elapsed_ms=14")
+                && schema_counters.contains("candidates=1")
+                && schema_counters.contains("skipped=0")
+                && schema_counters.contains("failed=0"),
+            "missing intermediate migration must not be misreported as skipped:\n{schema_counters}"
+        );
         Ok(())
     }
 }

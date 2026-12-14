@@ -5444,6 +5444,14 @@ pub fn apply_migration(
     migration: &Migration,
     runtime_backfill: impl FnOnce(&Transaction<'_>, RuntimeBackfill<'_>) -> Result<()>,
 ) -> Result<()> {
+    apply_migration_observed(connection, migration, runtime_backfill).map(|_| ())
+}
+
+fn apply_migration_observed(
+    connection: &mut Connection,
+    migration: &Migration,
+    runtime_backfill: impl FnOnce(&Transaction<'_>, RuntimeBackfill<'_>) -> Result<()>,
+) -> Result<bool> {
     let existing_name: Option<String> = connection
         .query_row(
             "SELECT name FROM schema_migrations WHERE version = ?1",
@@ -5460,7 +5468,7 @@ pub fn apply_migration(
                 existing_name
             );
         }
-        return Ok(());
+        return Ok(false);
     }
     let started = Instant::now();
     tracing::info!(
@@ -5469,7 +5477,8 @@ pub fn apply_migration(
         "starting runtime database migration"
     );
     if migration.name == RETIRE_SHADOW_QUALIFICATION_TABLES_NAME {
-        return shadow_retirement::apply(connection, migration, runtime_backfill, started);
+        return shadow_retirement::apply(connection, migration, runtime_backfill, started)
+            .map(|()| true);
     }
     let result = (|| {
         if migration.name == "scheduler_lifecycle_owners" {
@@ -5525,7 +5534,7 @@ pub fn apply_migration(
             "runtime database migration failed"
         ),
     }
-    result
+    result.map(|()| true)
 }
 
 fn apply_migration_transaction(
@@ -10032,11 +10041,27 @@ pub fn timestamp(value: chrono::DateTime<Utc>) -> String {
     value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Observation-only count of migrations applied during a `migrate` run,
+/// derived from the migrator's existing ledger checks without extra queries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MigrationRunSummary {
+    pub applied: u64,
+}
+
 /// Apply the published schema and reconcile known feature migration histories.
 pub fn migrate(
     connection: &mut Connection,
-    mut runtime_backfill: impl FnMut(&Transaction<'_>, RuntimeBackfill<'_>) -> Result<()>,
+    runtime_backfill: impl FnMut(&Transaction<'_>, RuntimeBackfill<'_>) -> Result<()>,
 ) -> Result<()> {
+    migrate_observed(connection, runtime_backfill).map(|_| ())
+}
+
+/// Apply the published schema and return the number of migrations actually
+/// applied (including those covered by the release baseline path).
+pub fn migrate_observed(
+    connection: &mut Connection,
+    mut runtime_backfill: impl FnMut(&Transaction<'_>, RuntimeBackfill<'_>) -> Result<()>,
+) -> Result<MigrationRunSummary> {
     ensure_migration_table(connection)?;
     let current_version = current_schema_version(connection)?;
     let max_known_version = max_known_migration_version();
@@ -10049,24 +10074,38 @@ pub fn migrate(
     }
     history::reconcile_feature_history(connection)?;
     let current_version = current_schema_version(connection)?;
+    let mut applied = 0u64;
     if current_version <= PUBLISHED_MIGRATION_FLOOR && max_known_version >= RELEASE_BASELINE_TARGET
     {
         for migration in MIGRATIONS
             .iter()
             .filter(|migration| migration.version <= PUBLISHED_MIGRATION_FLOOR)
         {
-            apply_migration(connection, migration, &mut runtime_backfill)?;
+            if apply_migration_observed(connection, migration, &mut runtime_backfill)? {
+                applied += 1;
+            }
         }
         apply_release_baseline(connection)?;
+        applied += MIGRATIONS
+            .iter()
+            .filter(|migration| {
+                migration.version > PUBLISHED_MIGRATION_FLOOR
+                    && migration.version <= RELEASE_BASELINE_TARGET
+            })
+            .count() as u64;
         for migration in MIGRATIONS
             .iter()
             .filter(|migration| migration.version > RELEASE_BASELINE_TARGET)
         {
-            apply_migration(connection, migration, &mut runtime_backfill)?;
+            if apply_migration_observed(connection, migration, &mut runtime_backfill)? {
+                applied += 1;
+            }
         }
     } else {
         for migration in MIGRATIONS {
-            apply_migration(connection, migration, &mut runtime_backfill)?;
+            if apply_migration_observed(connection, migration, &mut runtime_backfill)? {
+                applied += 1;
+            }
         }
     }
     if current_schema_version(connection)? >= STORAGE_DOMAINS_RETIREMENT_VERSION
@@ -10077,7 +10116,7 @@ pub fn migrate(
              but retired storage_domains table is still present"
         );
     }
-    Ok(())
+    Ok(MigrationRunSummary { applied })
 }
 
 fn table_exists_tx_on_connection(connection: &Connection, table: &str) -> Result<bool> {

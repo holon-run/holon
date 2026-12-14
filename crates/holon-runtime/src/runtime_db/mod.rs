@@ -410,11 +410,6 @@ impl RuntimeDbStartupCallSite {
     }
 }
 
-struct CrossVersionBackupCheck {
-    current_version: i64,
-    max_known: i64,
-}
-
 impl RuntimeDb {
     pub fn open_and_migrate(
         path: impl Into<PathBuf>,
@@ -1468,16 +1463,15 @@ impl RuntimeDb {
         let schema_span = scope
             .zip(call_site)
             .map(|(scope, site)| scope.child_counted(site.schema_migrate()));
-        let schema_result = (|| -> Result<CrossVersionBackupCheck> {
-            let check = self.backup_before_cross_version_upgrade(&connection)?;
-            migrations::migrate(&mut connection)?;
-            Ok(check)
+        let schema_result = (|| -> Result<holon_storage::migrations::MigrationRunSummary> {
+            self.backup_before_cross_version_upgrade(&connection)?;
+            migrations::migrate_observed(&mut connection)
         })();
         if let Some(span) = schema_span {
             if let Some(counters) = span.counters() {
                 match &schema_result {
-                    Ok(check) if check.current_version < check.max_known => {
-                        counters.add_candidates((check.max_known - check.current_version) as u64);
+                    Ok(summary) if summary.applied > 0 => {
+                        counters.add_candidates(summary.applied);
                     }
                     Ok(_) => {
                         counters.add_skipped(1);
@@ -1540,17 +1534,11 @@ impl RuntimeDb {
     /// real cross-version upgrade pays for it. A backup failure aborts the
     /// migration: without a verified rollback snapshot, `holon.prev` would
     /// be the only recovery path.
-    fn backup_before_cross_version_upgrade(
-        &self,
-        connection: &Connection,
-    ) -> Result<CrossVersionBackupCheck> {
+    fn backup_before_cross_version_upgrade(&self, connection: &Connection) -> Result<()> {
         let current_version = current_schema_version(connection)?;
         let max_known = max_known_migration_version();
         if current_version == 0 || current_version >= max_known {
-            return Ok(CrossVersionBackupCheck {
-                current_version,
-                max_known,
-            });
+            return Ok(());
         }
         let backup_path = self.create_verified_backup(SCHEMA_UPGRADE_BACKUP_LABEL)?;
         let pruned = holon_storage::maintenance::prune_verified_backups(
@@ -1565,10 +1553,7 @@ impl RuntimeDb {
             pruned_backups = pruned.len(),
             "created verified runtime database backup before schema upgrade"
         );
-        Ok(CrossVersionBackupCheck {
-            current_version,
-            max_known,
-        })
+        Ok(())
     }
 
     pub fn event_log_epoch(&self) -> Result<String> {

@@ -239,12 +239,19 @@ impl EvidencePass {
     }
 }
 
+#[cfg(test)]
 pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
+    migrate_observed(connection).map(|_| ())
+}
+
+pub(super) fn migrate_observed(
+    connection: &mut Connection,
+) -> Result<migrations::MigrationRunSummary> {
     let mut pass = EvidencePass {
         consolidate: true,
         ..Default::default()
     };
-    migrations::migrate(connection, |tx, step| {
+    migrations::migrate_observed(connection, |tx, step| {
         apply_runtime_backfill(tx, step, &mut pass)
     })
 }
