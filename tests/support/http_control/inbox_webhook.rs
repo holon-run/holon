@@ -455,9 +455,10 @@ pub async fn inbox_webhook_uses_mounted_payload_limit() -> Result<()> {
             .and_then(|mut segments| segments.next_back())
             .expect("webhook token")
             .to_owned();
+        let store_token = token.clone();
         host.with_inbox(move |store| {
             let resolved = store
-                .resolve_active_webhook_by_token(&token)?
+                .resolve_active_webhook_by_token(&store_token)?
                 .expect("mounted binding");
             let binding = resolved.binding;
             let mut ingest = |size| {
@@ -495,17 +496,43 @@ pub async fn inbox_webhook_uses_mounted_payload_limit() -> Result<()> {
         })
         .await?;
 
-        const CALLBACK_LIMIT: usize = 256 * 1024;
-        for callback in ["enqueue", "wake"] {
-            let url = format!("{base}/api/callbacks/{callback}/not-a-real-token");
-            for (size, expected) in [
-                (CALLBACK_LIMIT, StatusCode::FORBIDDEN),
-                (CALLBACK_LIMIT + 1, StatusCode::PAYLOAD_TOO_LARGE),
-            ] {
-                let response = client.post(&url).body(vec![b'x'; size]).send().await?;
-                assert_eq!(response.status(), expected, "{callback} at {size} bytes");
-            }
-        }
+        // Retired enqueue callback route is unmounted; wake alias enforces the mounted inbox limit.
+        let retired = client
+            .post(format!("{base}/api/callbacks/enqueue/not-a-real-token"))
+            .body(vec![b'x'; 16])
+            .send()
+            .await?;
+        assert_eq!(retired.status(), StatusCode::NOT_FOUND);
+
+        let invalid_wake = client
+            .post(format!("{base}/api/callbacks/wake/not-a-real-token"))
+            .body(vec![b'x'; 16])
+            .send()
+            .await?;
+        assert_eq!(invalid_wake.status(), StatusCode::FORBIDDEN);
+
+        let wake_alias_url = format!("{base}/api/callbacks/wake/{token}");
+        let wake_at_limit = client
+            .post(&wake_alias_url)
+            .header("x-holon-wake-class", "record_only")
+            .body(vec![b'x'; LIMIT])
+            .send()
+            .await?;
+        assert_eq!(wake_at_limit.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            wake_at_limit
+                .headers()
+                .get("deprecation")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        let wake_oversized = client
+            .post(&wake_alias_url)
+            .header("x-holon-wake-class", "record_only")
+            .body(vec![b'x'; LIMIT + 1])
+            .send()
+            .await?;
+        assert_eq!(wake_oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         // The existing config CLI uses this route when connected to the daemon.
         let key = "runtime.inbox_max_payload_bytes";

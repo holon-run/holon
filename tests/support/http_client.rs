@@ -316,7 +316,7 @@ pub async fn http_success_response_shapes_follow_route_class_policy() -> Result<
             None,
         )
         .await?;
-    let callback: serde_json::Value = client
+    let callback_response = client
         .post(format!(
             "{}{}",
             base,
@@ -324,14 +324,23 @@ pub async fn http_success_response_shapes_follow_route_class_policy() -> Result<
         ))
         .json(&serde_json::json!({ "event": "success_shape" }))
         .send()
-        .await?
-        .json()
         .await?;
+    assert_eq!(callback_response.status(), reqwest::StatusCode::ACCEPTED);
+    assert_eq!(
+        callback_response
+            .headers()
+            .get("deprecation")
+            .and_then(|value| value.to_str().ok()),
+        Some("true")
+    );
+    let callback: serde_json::Value = callback_response.json().await?;
     assert_eq!(
         callback["ok"], true,
         "capability callbacks should use ok envelope"
     );
-    assert_eq!(callback["delivery_mode"], "wake_hint");
+    assert_eq!(callback["disposition"], "inserted");
+    assert!(callback["binding_id"].is_string());
+    assert!(callback["entry_id"].is_string());
 
     let stream_response = client
         .get(format!("{base}/api/agents/default/events/stream"))

@@ -55,7 +55,7 @@ result/capture 服务仍保留。边界详见[任务契约](../spec/tasks.md)。
 | `Web` | 公共 Web 访问 | WebFetch, WebSearch |
 | `AgentCreation` | agent 创建与受监督调用 | CreateAgent, InvokeAgent |
 | `AuthorityExpanding` | 改变工作区权威或销毁已注册产物的工具 | AttachWorkspace, DetachWorkspace, RemoveWorktree |
-| `ExternalTrigger` | 外部事件入口 | CreateExternalTrigger, CancelExternalTrigger |
+| `ExternalTrigger` | 外部事件入口能力门控（旧版 `CreateExternalTrigger` / `CancelExternalTrigger` 工具已退役，请改用 Event Inbox Webhook 与订阅） | — |
 
 ## 稳定性级别
 

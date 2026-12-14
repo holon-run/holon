@@ -58,7 +58,7 @@ families in `src/types.rs` (`ToolCapabilityFamily`):
 | `Web` | Public web access | WebFetch, WebSearch |
 | `AgentCreation` | Agent creation and supervised invocation | CreateAgent, InvokeAgent |
 | `AuthorityExpanding` | Tools that change workspace authority or destroy registered artifacts | AttachWorkspace, DetachWorkspace, RemoveWorktree |
-| `ExternalTrigger` | External event ingress | CreateExternalTrigger, CancelExternalTrigger |
+| `ExternalTrigger` | External event ingress capability gate (legacy `CreateExternalTrigger` / `CancelExternalTrigger` tools retired; use Event Inbox webhooks and subscriptions) | — |
 
 ## Stability levels
 

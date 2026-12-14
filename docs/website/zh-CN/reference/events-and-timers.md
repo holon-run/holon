@@ -8,50 +8,10 @@ order: 39
 
 关于具体配置与验证步骤，请参阅[连接外部事件](../guides/connect-external-events.md)或[调度 Agent 工作](../guides/schedule-agent-work.md)。本页记录这些工作流背后的权威契约。
 
-## 回调端点（Callback endpoints）
-
-| 方法与路由 | 交付模式 |
-|---|---|
-| `POST /api/callbacks/wake/:callback_token` | `wake_hint`：唤醒 Agent 检查外部状态 |
-| `POST /api/callbacks/enqueue/:callback_token` | `enqueue_message`：将外部回调内容作为消息入队 |
-| `POST /api/control/agents/:agent_id/external-triggers/ensure` | 认证控制操作：返回活跃的默认 `wake_hint` 能力凭据，若尚不存在则按需创建（返回 `created`、`trigger_url`，带 `Cache-Control: no-store`） |
-| `POST /api/control/agents/:agent_id/external-triggers/revoke` | 认证控制操作：吊销活跃的默认凭据或指定的 `external_trigger_id` |
-| `POST /api/control/agents/:agent_id/reset-callback` | 认证控制操作：吊销当前默认凭据并颁发新凭据（作为轮换的兼容路由保留） |
-| `GET /api/control/agents/:agent_id/external-triggers` | 只读诊断接口：列出保留的活跃及已吊销触发器及 `callback_base_url_is_loopback`（仅返回元数据与 `token_fingerprint`；支持 `limit`、`cursor` 与 16 位十六进制 `fingerprint`） |
-| `POST /api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | 读取单个活跃触发器存储的 token 与 `trigger_url`；与 `ensure` 使用相同的控制面准入规则（带 `Cache-Control: no-store`） |
-
-每个回调对应一种交付模式和一个 `trigger_url`。回调 Token 是解析到有效触发器与目标 Agent 的能力凭据（Capability secret）。无效的 Token、未处于活跃状态的身份以及不匹配的交付模式均会被系统拒绝。回调被成功接收并不能证明底层业务已顺利完成。
-
-回调端点支持可选的请求体。对于唤醒模式（wake hint），空的 POST 请求即可完成触发；对于入队通知模式（enqueue message），JSON 请求体可包含 `text` 字段：
-
-```json
-{ "text": "登记的 CI 构建状态发生变更，请核实当前状态。" }
-```
-
-回调载荷始终属于外部证据。持有回调 URL 的发送方并不会因此获得操作者指令权威。回调端点的请求体限制为 256 KB；请传递稳定的来源标识，避免发送庞大的日志全文。
-
-`ensure` 和 `reset-callback` 返回 `ok`、`agent_id`、`external_trigger_id`、`trigger_url`、`delivery_mode` 和 `status`（`ensure` 还会附带 `created`）。应将返回的 URL 视同机密并直接使用，切勿打印到对话记录、粘贴到 Issue 或提交进版本控制。`revoke` 接受可选请求体 `{"external_trigger_id": "..."}`，返回 `ok`、`agent_id` 和 `revoked` 元数据。
-
-排查已有集成时，`GET /api/control/agents/:agent_id/external-triggers` 仅暴露触发器元数据与 16 位十六进制 token 指纹。若需回读活跃触发器的明文凭据，通过普通控制面准入后调用 `POST .../reveal`；已吊销的触发器返回 `409 trigger_not_active`，无可用可校验 token 时返回 `409 token_unavailable`。
-
-## 默认接入凭据与吊销
-
-Holon 按需为 Agent 创建默认的 `wake_hint` 接入凭据，不在初始化时预先分配，也不会将回调 URL 注入模型上下文。常规集成只需复用这一个以 Agent 为范围的凭据，无需为每次运行或工作项重复创建触发器。
-
-使用 `holon agent trigger` 或上方的 HTTP 控制路由管理默认入口：
-
-- `holon agent trigger status [--agent ID]`：读取脱敏状态（`enabled`、`status`、`external_trigger_id`、`delivery_mode`、`token_fingerprint`、`created_at`、`callback_base_url_is_loopback`），不会触发创建。
-- `holon agent trigger url [--agent ID]`：获取当前有效的默认唤醒 URL，若不存在则按需创建，不轮换现有密钥。
-- `holon agent trigger rotate [--agent ID]`：吊销当前默认凭据并颁发新凭据（`holon agent reset-callback` 仍作为兼容命令保留）。
-- `holon agent trigger revoke [--agent ID] [--id TRIGGER_ID]`：吊销当前默认触发器或指定触发器，不生成新凭据。
-
-`holon agent trigger` 默认选择调用方，显式目标优先。控制路由（`ensure`、`revoke`、`reset-callback` 与列表查询）始终要求目标 Agent 具备 `ExternalTrigger` 能力。停止 Agent 会自动吊销其所有外部触发器；重新启动后不要假定历史密钥仍然有效。
-
 ## 收件箱 Webhook 与消费契约
 
-上面的 `ExternalTrigger` 回调适合无状态、不保留载荷的纯 `wake_hint` 信号。当外部发送方
-存在突发潮汐、携带投递 ID 需要去重，或需要持久化缓冲载荷并按静默窗口合并唤醒时，请使用
-Agent 内置的**收件箱 Webhook**（Inbox Webhook），并从收件箱读取与确认条目：
+请使用 Agent 内置的**收件箱 Webhook**（`POST /api/inbox/webhooks/:webhook_token`）
+接收外部 Webhook，以获得投递去重、载荷持久化、静默窗口合并唤醒以及标准的收件箱读取与确认流程：
 
 | 方法与路由 | 契约 |
 |---|---|
@@ -65,6 +25,8 @@ Agent 内置的**收件箱 Webhook**（Inbox Webhook），并从收件箱读取�
 | `POST /api/control/agents/:agent_id/inbox/webhooks/rotate` | 轮换命名 Webhook token 并返回新 URL（`Cache-Control: no-store`） |
 | `POST /api/control/agents/:agent_id/inbox/webhooks/revoke` | 吊销命名 Webhook 绑定 |
 
+使用 `holon inbox webhook`（`list`、`url`、`rotate`、`revoke`）或上述控制面 HTTP 路由管理收件箱 Webhook。返回的 Webhook URL 包含能力凭据机密，切勿打印到对话记录、粘贴到 Issue 或提交进版本控制。
+
 收件箱 Webhook 入口会按以下规则映射常见请求头：
 
 - **去重 ID**：依次取 `Idempotency-Key`、`Webhook-Id`、`X-GitHub-Delivery` 或 `X-Request-Id` 中的首个非空值。
@@ -72,8 +34,23 @@ Agent 内置的**收件箱 Webhook**（Inbox Webhook），并从收件箱读取�
 - **唤醒级别**：`X-Holon-Wake-Class`（`immediate`、`windowed` 或 `record_only`）；未传时，若 `quiet_window_ms > 0` 则默认 `windowed`，否则默认 `immediate`。
 
 入站载荷仍属于非受信任外部证据；写入过程中不会同步冷启动处于休眠状态的 Agent，唤醒由异步
-唤醒桥按策略调度。HTTP 入口对请求体限制为 256 KB（超限返回 `413 payload_too_large`），
+唤醒桥按策略调度。HTTP 入口执行已挂载的收件箱载荷上限（默认 256 KB，超限返回 `413 payload_too_large`），
 单个 Agent 的未读上限为 10,000 条或 64 MiB（达到上限返回 `429 inbox_backpressure`）。
+
+## 已废弃的回调兼容路由
+
+`POST /api/callbacks/wake/:callback_token` 作为**已废弃**的兼容别名保留（返回 `Deprecation: true` 与 `202 Accepted`），并统一经由 Event Inbox 账本与 `inbox_wake_bridge` 投递：它可直接接受 inbox webhook token，也可回退解析活跃的旧版 `external_triggers`（`wake_hint`）记录并写入独立的 create-if-absent 兼容绑定（`legacy-callback:{agent_id}`）。由于 `inbox_wake_bridge` 仅做 agent 级唤醒，该别名不再自动解开 `WaitFor(wake="external")` 等待条件，被唤醒的 agent 需检查收件箱事件并显式调用 `PickWorkItem(clear_blocker=true, reason=...)` 恢复等待中的 WorkItem。旧版 `POST /api/callbacks/enqueue/:callback_token` 与 `POST /api/webhooks/generic/:agent_id` 已下线移除。
+
+| 方法与路由 | 状态 / 行为 |
+|---|---|
+| `POST /api/callbacks/wake/:callback_token` | **已废弃**的兼容别名，经由 Event Inbox 投递（`202 Accepted`、`Deprecation: true`）；新集成请改用 `POST /api/inbox/webhooks/:webhook_token` |
+| `POST /api/control/agents/:agent_id/external-triggers/ensure` | 旧版兼容控制路由；请改用 `POST /api/control/agents/:agent_id/inbox/webhooks/ensure` |
+| `POST /api/control/agents/:agent_id/external-triggers/revoke` | 旧版兼容控制路由；请改用 `POST /api/control/agents/:agent_id/inbox/webhooks/revoke` |
+| `POST /api/control/agents/:agent_id/reset-callback` | 旧版兼容轮换路由；请改用 `POST /api/control/agents/:agent_id/inbox/webhooks/rotate` |
+| `GET /api/control/agents/:agent_id/external-triggers` | 只读诊断接口：列出保留的活跃及已吊销旧版触发器（仅返回元数据与 `token_fingerprint`；支持 `limit`、`cursor` 与 16 位十六进制 `fingerprint`） |
+| `POST /api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | 读取单个活跃旧版触发器存储的 token 与 `trigger_url`（`Cache-Control: no-store`；不可用时返回 `409 trigger_not_active` 或 `409 token_unavailable`） |
+
+CLI 命令 `holon agent trigger`（`status`、`url`、`rotate`、`revoke`）与 `holon agent reset-callback` 均已标记为**废弃**并会在 stderr 输出迁移提示；新集成请统一使用 `holon inbox webhook`。停止 Agent 仍会吊销其旧版外部触发器。
 
 ### MCP 事件订阅
 

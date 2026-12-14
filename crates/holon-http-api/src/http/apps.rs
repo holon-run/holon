@@ -135,7 +135,6 @@ async fn app_request(
                 event_type: Some("app_request".into()),
             }),
         },
-        state::EnqueueIngress::Public,
         trace_context_from_headers(&headers)?,
     )
     .await?;

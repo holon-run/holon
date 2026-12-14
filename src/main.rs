@@ -592,6 +592,7 @@ fn trigger_status_json(response: &serde_json::Value) -> serde_json::Value {
 }
 
 async fn handle_agent_trigger(config: &AppConfig, command: AgentTriggerCommands) -> Result<()> {
+    eprintln!("warning: `holon agent trigger` is deprecated; use `holon inbox webhook` instead.");
     let caller = control_caller()?;
     let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
     match command {
@@ -7721,6 +7722,9 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
         }
         Some(AgentCommands::Trigger { command }) => handle_agent_trigger(config, command).await,
         Some(AgentCommands::ResetCallback { agent }) => {
+            eprintln!(
+                "warning: `holon agent reset-callback` is deprecated; use `holon inbox webhook rotate` instead."
+            );
             // Keep the legacy configured target for context-free invocations.
             let agent = match cli_invocation_context()? {
                 None => Some(agent.unwrap_or_else(|| config.default_agent_id.clone())),

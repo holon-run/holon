@@ -313,7 +313,6 @@ fn test_all_registered_tool_families_emit_non_empty_sections() {
         "CreateAgent",
         "GetAgent",
         "Enqueue",
-        "CreateExternalTrigger",
         "CreateWorkItem",
         "GetWorkItem",
         "TaskStatus",

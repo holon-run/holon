@@ -5,7 +5,6 @@ tests/support/http_callback.rs	2	Explicit-path HTTP helper still returns AppConf
 tests/support/http_client.rs	5	Tests exercise external cwd/worktree paths and legacy explicit-path server helpers.
 tests/support/http_control.rs	12	Legacy explicit-path HTTP configs cross restart and control-plane test boundaries.
 tests/support/http_events.rs	6	Explicit-path HTTP configs cross restart and event-delivery boundaries; S2 capability-gating test reopens the same data_dir to verify durable verification state.
-tests/support/http_ingress.rs	2	Legacy explicit-path HTTP config is passed into the server helper.
 tests/support/http_operator_ingress.rs	2	Legacy explicit-path HTTP config is passed into the server helper.
 tests/support/http_workspace.rs	1	Test intentionally removes a stale directory before the HTTP request.
 tests/support/mod.rs	2	Named build_retained compatibility path for legacy helpers; no default builder leak.
