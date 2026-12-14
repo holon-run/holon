@@ -5378,6 +5378,18 @@ impl RuntimeHandle {
                         }
                     }
                     Err(err) => {
+                        if err.is::<crate::runtime::command_task::ForegroundCommandPanic>() {
+                            let pending = tool_execution_context
+                                .external_command_attempt
+                                .as_ref()
+                                .and_then(|attempt| attempt.submitted.get())
+                                .expect("foreground exit follows durable command registration");
+                            return Err(crate::runtime::command_task::ForegroundCommandExit {
+                                binding: execution_binding,
+                                pending: pending.clone(),
+                            }
+                            .into());
+                        }
                         if let Some(aborted) = err.downcast_ref::<CurrentRunAborted>() {
                             runtime
                                 .persist_turn_aborted_record(
