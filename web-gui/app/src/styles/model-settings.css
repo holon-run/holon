@@ -15,6 +15,7 @@
 .model-browser-results section { margin: 0; padding: 0; }
 .model-browser-results h3 { font-size: 11px; font-weight: 600; color: var(--muted); margin: 12px 8px 5px; }
 .model-browser-row { display: grid; grid-template-columns: minmax(0, 1fr) 30px 30px; align-items: center; border-radius: 7px; padding: 2px 4px; }
+.model-browser-row--single { grid-template-columns: minmax(0, 1fr); }
 .model-browser-row:hover, .model-browser-row.is-selected { background: var(--surface-soft); }
 .model-browser-choice, .model-browser-icon, .model-browser-more, .provider-directory-row, .model-select-trigger { font: inherit; color: var(--text); background: transparent; cursor: pointer; border: 0; }
 .model-browser-choice { min-width: 0; text-align: left; padding: 8px 6px; display: grid; gap: 3px; }

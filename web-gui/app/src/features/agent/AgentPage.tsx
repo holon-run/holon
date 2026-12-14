@@ -357,10 +357,19 @@ export function AgentPage({
     model: acpModelName(acpModel, acpDisplayId) ?? t("modelUi.acpDefault"),
   });
   const acpSwitchFailed = acpModel?.attempt === "failed" && !acpLocalSelection;
+  const acpDefaultLabel = !acpOverride
+    ? acpModelName(acpModel, acpModel?.source === "profile" ? acpModel.requested_model : acpModel?.current_model)
+    : undefined;
   const acpMenuVisible = isAcpDriver && modelPickerOpen && modelMenuStyle !== null;
 
   useLayoutEffect(() => {
-    if (acpMenuVisible) modelMenuRef.current?.focus();
+    if (!acpMenuVisible) return;
+    const searchInput = modelMenuRef.current?.querySelector<HTMLInputElement>("input");
+    if (searchInput) {
+      searchInput.focus();
+    } else {
+      modelMenuRef.current?.focus();
+    }
   }, [acpMenuVisible]);
 
   useEffect(() => {
@@ -1235,6 +1244,7 @@ export function AgentPage({
                           choices={acpModel?.choices ?? []}
                           override={Boolean(acpOverride)}
                           selectedId={acpSelectedId}
+                          defaultModelLabel={acpDefaultLabel}
                           running={Boolean(activeAgent.currentRunId)}
                           disabled={!onSetAcpModel || acpModelSaving}
                           saveError={acpModelSaveError}
