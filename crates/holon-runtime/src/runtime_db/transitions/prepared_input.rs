@@ -123,6 +123,31 @@ impl TerminalSettlementFence {
         Ok(fence)
     }
 
+    pub(crate) fn has_command_abort(&self) -> bool {
+        self.pending_command.is_some() && self.abort_intent.is_some()
+    }
+
+    // An abort can win after capture. Only attach its intent; never refresh
+    // the queue, Turn, open attempt or pending command from a new baseline.
+    pub(crate) fn bind_command_abort(&mut self, runtime_db: &RuntimeDb) -> Result<()> {
+        anyhow::ensure!(
+            self.pending_command.is_some(),
+            "operator abort won the terminal settlement fence"
+        );
+        let attempt = self.attempt.as_ref().context("missing command attempt")?;
+        if self.abort_intent.is_none() {
+            self.abort_intent = Some(runtime_db.read_for_preparation(|tx| {
+                crate::runtime_db::current_run_abort::exact_abort_intent_tx(
+                    tx,
+                    &self.turn,
+                    &self.queue.message_id,
+                    Some(&attempt.attempt_id),
+                )
+            })?);
+        }
+        Ok(())
+    }
+
     fn read_tx(
         tx: &Transaction<'_>,
         record: &QueueEntryRecord,
@@ -182,9 +207,9 @@ impl TerminalSettlementFence {
                 }),
             "terminal settlement recovery requires no attempt or the exact open attempt"
         );
-        let abort_intent = if let Some(retry) = abort_retry {
+        if let Some(retry) = abort_retry {
             anyhow::ensure!(
-                attempt.is_none()
+                (attempt.is_none() || command_id.is_some())
                     && record.status == QueueEntryStatus::Aborted
                     && retry.agent_id == turn.agent_id
                     && retry.turn_id == turn.turn_id
@@ -195,22 +220,24 @@ impl TerminalSettlementFence {
                     }),
                 "terminal settlement requires the original operator abort"
             );
-            Some(
-                crate::runtime_db::current_run_abort::zero_attempt_abort_intent_tx(
-                    tx,
-                    &turn,
-                    &record.message_id,
-                )?,
-            )
-        } else {
+        }
+        let abort_intent = if abort_retry.is_some()
+            || crate::runtime_db::current_run_abort::input_aborted_tx(
+                tx,
+                &record.agent_id,
+                &record.message_id,
+            )? {
             anyhow::ensure!(
-                !crate::runtime_db::current_run_abort::input_aborted_tx(
-                    tx,
-                    &record.agent_id,
-                    &record.message_id
-                )?,
+                abort_retry.is_some() || (command_id.is_some() && attempt.is_some()),
                 "operator-aborted input fenced terminal settlement"
             );
+            Some(crate::runtime_db::current_run_abort::exact_abort_intent_tx(
+                tx,
+                &turn,
+                &record.message_id,
+                attempt.map(|attempt| attempt.attempt_id.as_str()),
+            )?)
+        } else {
             None
         };
         Ok(Self {

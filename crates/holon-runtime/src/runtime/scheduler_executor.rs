@@ -886,6 +886,16 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         guard.persist_state(&self.runtime.inner.storage).await
     }
 
+    pub(super) fn unsettled_turn_id(state: &AgentState) -> Option<&str> {
+        // Idle projections retain the last Turn ID after terminal settlement.
+        state.current_turn_id.as_deref().filter(|id| {
+            !state
+                .last_turn_terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.turn_id == *id)
+        })
+    }
+
     pub(super) async fn reconcile_stale_run_projection(
         &self,
         boundary: StaleRunProjectionBoundary,
@@ -896,7 +906,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 guard.state.status != AgentStatus::Stopped
                     && (guard.state.status == AgentStatus::AwakeRunning
                         || guard.state.current_run_id.is_some()
-                        || guard.state.current_turn_id.is_some())
+                        || Self::unsettled_turn_id(&guard.state).is_some())
                     && !guard
                         .state
                         .current_run_id
@@ -936,7 +946,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         // A missing cancellation handle does not prove that the foreground
         // writer exited. Preserve the dispatch, even if already projected idle.
         if handle.is_none() {
-            if let Some(turn_id) = guard.state.current_turn_id.clone() {
+            if let Some(turn_id) = Self::unsettled_turn_id(&guard.state).map(str::to_owned) {
                 if let Some(pending) = self
                     .runtime
                     .storage()

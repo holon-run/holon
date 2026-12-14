@@ -6383,10 +6383,10 @@ impl RuntimeHandle {
                     .runtime_db
                     .operator_aborted_input(&record.agent_id, &record.message_id)?
             {
-                anyhow::ensure!(
-                    terminal_settlement_fence.is_none(),
-                    "operator abort won the terminal settlement fence"
-                );
+                let mut abort_fence = terminal_settlement_fence;
+                if let Some(fence) = abort_fence.as_mut() {
+                    fence.bind_command_abort(&self.inner.runtime_db)?;
+                }
                 let mut terminal = terminal_transition
                     .context("cancelled producer settlement requires its Turn")?
                     .terminal
@@ -6408,29 +6408,29 @@ impl RuntimeHandle {
                     provider_recovery_message: None,
                     terminal_tool_executions: Vec::new(),
                 };
-                return self
-                    .commit_queue_terminal_settlement_with_evidence(
-                        QueueEntryRecord {
-                            status: QueueEntryStatus::Aborted,
-                            updated_at: self.now(),
-                            ..record
-                        },
-                        vec![AuditEvent::legacy(
-                            "message_processing_aborted",
-                            serde_json::json!({
-                                "message_id": cancelled.turn_record.trigger.as_ref()
-                                    .and_then(|trigger| trigger.message_id.as_deref()),
-                                "reason": "operator_aborted",
-                            }),
-                        )],
-                        notify_scheduler,
-                        Some(&cancelled),
-                        None,
-                        Vec::new(),
-                        Vec::new(),
-                        None,
-                    )
-                    .await;
+                return Box::pin(self.commit_queue_terminal_settlement_with_evidence_inner(
+                    QueueEntryRecord {
+                        status: QueueEntryStatus::Aborted,
+                        updated_at: self.now(),
+                        ..record
+                    },
+                    vec![AuditEvent::legacy(
+                        "message_processing_aborted",
+                        serde_json::json!({
+                            "message_id": cancelled.turn_record.trigger.as_ref()
+                                .and_then(|trigger| trigger.message_id.as_deref()),
+                            "reason": "operator_aborted",
+                        }),
+                    )],
+                    notify_scheduler,
+                    Some(&cancelled),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    abort_fence,
+                ))
+                .await;
             }
             let mut stopped_provider_pause = false;
             if let crate::runtime_db::transitions::QueueMutation::ParkProviderDispatch {
@@ -7784,11 +7784,20 @@ impl RuntimeHandle {
             }
             Err(err) => {
                 if let Some(exit) = err.downcast_ref::<command_task::ForegroundCommandExit>() {
-                    self.settle_foreground_exit(message, original_run_id, processing_started, exit)
-                        .await.with_context(|| format!(
+                    if let Err(error) = self
+                        .settle_foreground_exit(message, original_run_id, processing_started, exit)
+                        .await
+                    {
+                        if self
+                            .original_run_was_settled_by_control_stop(message, original_run_id)?
+                        {
+                            return Ok(());
+                        }
+                        return Err(error).with_context(|| format!(
                             "foreground_command_exit_blocked: agent={} run={} turn={:?} tool={}; verify ownership, then use quiescent startup recovery; do not rerun the command",
                             message.agent_id, original_run_id, exit.pending.turn_id, exit.pending.id
-                        ))?;
+                        ));
+                    }
                     return self.finish_interrupted_dispatch(original_run_id).await;
                 }
                 let aborted = err.downcast_ref::<CurrentRunAborted>().cloned();
@@ -8140,7 +8149,6 @@ impl RuntimeHandle {
         anyhow::ensure!(
             binding.source_message_id == message.id
                 && state.current_execution_binding.as_ref() == Some(binding)
-                && state.current_run_id.as_deref() == Some(run_id)
                 && pending.turn_id.as_ref() == Some(&binding.turn_id)
                 && pending.agent_id == message.agent_id
                 && pending
@@ -8166,6 +8174,11 @@ impl RuntimeHandle {
             attempt_id,
             pending,
         )?;
+        anyhow::ensure!(
+            state.current_run_id.as_deref() == Some(run_id)
+                || (state.current_run_id.is_none() && fence.has_command_abort()),
+            "foreground command run changed before settlement"
+        );
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let terminal = self
             .build_turn_interrupted_record("foreground_command_exit", None, duration_ms)
