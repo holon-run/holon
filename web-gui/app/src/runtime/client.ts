@@ -2214,7 +2214,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
       );
     },
-    async deleteAgent(agentId: string, cascadePrivateChildren = false): Promise<AgentDeletionResult> {
+    async deleteAgent(agentId: string, cascadeSupervisedChildren = true): Promise<AgentDeletionResult> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
       }
@@ -2222,7 +2222,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         fetchImpl,
         baseUrl,
         `/control/agents/${encodeURIComponent(agentId)}`,
-        { cascade_private_children: cascadePrivateChildren },
+        { cascade_supervised_children: cascadeSupervisedChildren },
         requestHeaders,
       );
       return projectDeletionResult(response);

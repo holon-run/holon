@@ -936,6 +936,13 @@ export function App() {
     );
   };
 
+  const canManageSelectedAgent = Boolean(
+    selectedAgent
+    && (agentAccess.status === "available" || rosterAgent?.id === selectedAgent.id)
+    && agentAccess.historyRead === undefined
+    && selectedAgent.lifecycle.toLowerCase() !== "deleted",
+  );
+
   return (
     <div
       className="app-shell"
@@ -1624,9 +1631,9 @@ export function App() {
           width={panelLayout.width}
           onResize={panelLayout.resizePanel}
           agent={selectedAgent}
-          onControlAgent={rosterAgent?.id === selectedAgent.id ? async (action) => { await controlAgent(selectedAgent.id, action); } : undefined}
-          onDeleteAgent={rosterAgent?.id === selectedAgent.id ? async (cascade) => {
-            await deleteAgent(selectedAgent.id, cascade);
+          onControlAgent={canManageSelectedAgent ? async (action) => { await controlAgent(selectedAgent.id, action); } : undefined}
+          onDeleteAgent={canManageSelectedAgent ? async () => {
+            await deleteAgent(selectedAgent.id, true);
             pushBrowserRoute("dashboard");
           } : undefined}
           onRenameAgent={isAgentRenameable(selectedAgent) ? async (name) => { await renameAgentAction(selectedAgent.id, name); } : undefined}
