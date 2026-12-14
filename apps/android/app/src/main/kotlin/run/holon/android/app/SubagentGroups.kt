@@ -61,29 +61,25 @@ private fun AgentSummary.matches(query: String) = displayName.contains(query, tr
 
 // Keep the regular roster authoritative when an idle child becomes active between requests.
 internal fun HolonUiState.agentGroups(): List<AgentGroup> {
-    val sorted = recentAgents
-    val ids = sorted.mapTo(mutableSetOf()) { it.id }
-    val roots = sorted.filter { it.lifecycleAttachment != "supervision_attached" }.mapTo(mutableSetOf()) { it.id }
-    val byRoot = sorted.groupBy { it.supervisor?.takeIf(roots::contains) }
+    val ids = agents.mapTo(mutableSetOf()) { it.id }
+    val roots = agents.filter { it.lifecycleAttachment != "supervision_attached" }.mapTo(mutableSetOf()) { it.id }
+    val byRoot = rankedAgents().groupBy { it.agent.supervisor?.takeIf(roots::contains) }
     val query = search.trim()
-    return byRoot[null].orEmpty().mapNotNull { root ->
+    val order = rosterOrder()
+    return byRoot[null].orEmpty().mapNotNull { rankedRoot ->
+        val root = rankedRoot.agent
         val window = agentsState.subagents[root.id] ?: SubagentWindow()
-        val active = byRoot[root.id].orEmpty()
+        val rankedChildren = byRoot[root.id].orEmpty()
+        val active = rankedChildren.map { it.agent }
         val folded = window.page?.agents.orEmpty().filterNot { it.id in ids }
-        val all = (active + folded).sortedByDescending {
-            when {
-                it.requiresReply() -> 2
-                it.operatorAttentionKind != null -> 1
-                else -> 0
-            }
-        }
+        val all = active + folded
         val matches = if (query.isEmpty()) emptyList() else all.filter { it.matches(query) }
         if (matches.isEmpty() && !root.matches(query)) return@mapNotNull null
         val expanded = window.expanded || matches.isNotEmpty()
         val morePages = window.page?.let { it.nextCursor != null } ?: (root.foldedSubagentCount > 0)
         val normalWindow = expanded && matches.isEmpty()
         val needsPage = normalWindow && morePages && all.size < window.limit
-        AgentGroup(
+        rankedRoot.withChildren(rankedChildren) to AgentGroup(
             root = root,
             children = when {
                 !expanded -> emptyList()
@@ -100,11 +96,5 @@ internal fun HolonUiState.agentGroups(): List<AgentGroup> {
             loadPage = needsPage,
             window = window,
         )
-    }.sortedByDescending {
-        when {
-            it.replies > 0 || it.root.requiresReply() -> 2
-            it.attention > 0 || it.root.operatorAttentionKind != null -> 1
-            else -> 0
-        }
-    }
+    }.sortedWith(compareBy(order) { it.first }).map { it.second }
 }

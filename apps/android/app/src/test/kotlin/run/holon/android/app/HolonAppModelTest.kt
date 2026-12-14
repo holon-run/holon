@@ -105,7 +105,7 @@ class HolonAppModelTest {
     }
 
     @Test
-    fun `recent conversations prioritize operator attention before recency`() {
+    fun `reply alone does not outrank a newer brief`() {
         val ready = agent("ready", "2026-09-24T11:00:00Z")
         val olderAttention =
             agent("attention", "2026-09-23T11:00:00Z").copy(
@@ -114,13 +114,13 @@ class HolonAppModelTest {
             )
 
         assertEquals(
-            listOf("attention", "ready"),
+            listOf("ready", "attention"),
             HolonUiState(agents = listOf(ready, olderAttention)).recentAgents.map { it.id },
         )
     }
 
     @Test
-    fun `unread result ranks ahead of older read result without hiding attention`() {
+    fun `read state and reply badges do not override activity order`() {
         val read = agent("read", "2026-09-25T10:00:00Z")
         val unread = agent("unread", "2026-09-24T10:00:00Z")
         val attention = agent("attention", "2026-09-23T10:00:00Z").copy(schedulingPosture = "waiting_for_operator")
@@ -136,13 +136,13 @@ class HolonAppModelTest {
             readBriefsLoaded = true,
         )
 
-        assertEquals(listOf("attention", "unread", "read"), state.recentAgents.map { it.id })
+        assertEquals(listOf("read", "unread", "attention"), state.recentAgents.map { it.id })
         assertEquals(false, read.hasUnreadBrief(state.readBriefIds))
         assertEquals(true, unread.hasUnreadBrief(state.readBriefIds))
     }
 
     @Test
-    fun `legacy unread result ranks ahead of older read result`() {
+    fun `legacy unread indicators do not override activity order`() {
         val read = agent("read", "2026-09-25T10:00:00Z")
         val unread = agent("unread", "2026-09-24T10:00:00Z")
         val state =
@@ -152,7 +152,36 @@ class HolonAppModelTest {
                 readBriefsLoaded = true,
             )
 
-        assertEquals(listOf("unread", "read"), state.recentAgents.map { it.id })
+        assertEquals(listOf("read", "unread"), state.recentAgents.map { it.id })
+    }
+
+    @Test
+    fun `roster ranks by status then latest activity then normalized name and id`() {
+        val old = "2026-09-20T10:00:00Z"
+        val stopped = agent("stopped", "2026-09-28T10:00:00Z").copy(runtimeStatus = "stopped")
+        val blocked = agent("blocked", old).copy(
+            runtimeStatus = "stopped",
+            operatorAttentionKind = "blocked",
+            operatorAttentionSince = "2026-09-26T10:00:00Z",
+        )
+        val agents = listOf(
+            stopped, blocked, agent("boot", old).copy(runtimeStatus = "booting"),
+            agent("worker", "2026-09-21T10:00:00Z").copy(schedulingPosture = "active_turn"),
+            agent("a", old).copy(displayName = "Zulu"),
+            agent("c", old).copy(displayName = " alpha "),
+            agent("b", old).copy(displayName = "ALPHA"),
+            agent("input", "invalid"), agent("brief", "2026-09-27T10:00:00Z"),
+        )
+        val state = HolonUiState(
+            agents = agents,
+            operatorPreviews = mapOf(
+                "input" to OperatorPreview("hello", "2026-09-25T10:00:00Z"),
+                "brief" to OperatorPreview("earlier", old),
+            ),
+        )
+        val expected = listOf("worker", "boot", "brief", "blocked", "input", "b", "c", "a", "stopped")
+        assertEquals(expected, state.recentAgents.map { it.id })
+        assertEquals(expected, state.agentGroups().map { it.root.id })
     }
 
     @Test

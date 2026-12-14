@@ -473,19 +473,7 @@ internal data class HolonUiState(
     )
 
     val recentAgents: List<AgentSummary>
-        get() =
-            agents.sortedWith(
-                compareByDescending<AgentSummary> { it.needsReply() }
-                    .thenByDescending {
-                        if (briefReadStatesLoaded) {
-                            it.unreadCount(briefReadStates) > 0
-                        } else {
-                            readBriefsLoaded && it.hasUnreadBrief(readBriefIds)
-                        }
-                    }
-                    .thenByDescending { listOfNotNull(activityTime(it.latestBrief?.createdAt), activityTime(operatorPreviews[it.id]?.createdAt)).maxOrNull() }
-                    .thenBy { it.displayName.lowercase() },
-            )
+        get() = rankedAgents().map { it.agent }
 
     val filteredAgents: List<AgentSummary>
         get() =

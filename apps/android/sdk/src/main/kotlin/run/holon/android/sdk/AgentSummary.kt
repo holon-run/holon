@@ -30,6 +30,7 @@ public data class AgentSummary(
     val rootSupervisorAgentId: String? = null,
     val foldedSubagentCount: Int = 0,
     val operatorAttentionKind: String? = null,
+    val operatorAttentionSince: String? = null,
 )
 
 internal fun AgentListEntry.toAgentSummary(): AgentSummary =
@@ -59,6 +60,7 @@ internal fun AgentListEntry.toAgentSummary(): AgentSummary =
         rootSupervisorAgentId = rootSupervisorAgentId,
         foldedSubagentCount = foldedSubagentCount ?: 0,
         operatorAttentionKind = operatorAttention?.kind?.value,
+        operatorAttentionSince = operatorAttention?.since,
     )
 
 public data class FoldedSubagentPage(
