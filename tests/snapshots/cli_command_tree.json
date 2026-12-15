@@ -660,6 +660,13 @@
         "required": false
       },
       {
+        "long": "package",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "poll-scope",
         "short": null,
         "default_value": null,
@@ -762,6 +769,20 @@
     "aliases": []
   },
   {
+    "path": "config.connector.catalog",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "config.connector.disable",
     "positionals": [
       {
@@ -788,6 +809,33 @@
     "aliases": []
   },
   {
+    "path": "config.connector.install",
+    "positionals": [
+      {
+        "name": "id",
+        "value_name": "ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.installed",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
     "path": "config.connector.list",
     "positionals": [],
     "flags": [],
@@ -804,6 +852,65 @@
       }
     ],
     "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.rollback",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "allow-operation",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "confirm-auth",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-target",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "credential",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "to",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
     "aliases": []
   },
   {
@@ -872,6 +979,106 @@
       },
       {
         "long": "tool",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.uninstall",
+    "positionals": [
+      {
+        "name": "id",
+        "value_name": "ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "source",
+        "short": null,
+        "default_value": "official",
+        "possible_values": [
+          "official",
+          "custom"
+        ],
+        "required": false
+      },
+      {
+        "long": "version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.upgrade",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "allow-operation",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "confirm-auth",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-target",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "credential",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "latest",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "to",
         "short": null,
         "default_value": null,
         "possible_values": null,

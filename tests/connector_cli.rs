@@ -2,6 +2,7 @@ mod support;
 
 use anyhow::{ensure, Context, Result};
 use axum::{
+    body::Bytes,
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, StatusCode},
     routing::{get, post},
@@ -11,6 +12,7 @@ use holon::config::{
     credential_store_path, set_credential_profile_at, ControlAuthMode, CredentialKind,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
@@ -949,5 +951,136 @@ fn check_no_credential_material(text: &str) -> Result<()> {
             .all(|marker| !text.contains(marker)),
         "catalog or CLI output contains credential material"
     );
+    Ok(())
+}
+
+/// Stage-2 package fixture: the pinned Billing OpenAPI package.
+const BILLING_OPENAPI_V1: &str = "openapi: 3.0.3\ninfo:\n  title: Billing\n  version: 1.0.0\nservers:\n  - url: https://billing.example.com\npaths:\n  /invoices:\n    get:\n      operationId: listInvoices\n      responses:\n        '200':\n          description: ok\n";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// Serve the stage-1 catalog contract for one pinned Billing version.
+/// Returns the origin URL, a request counter, and the server task.
+async fn serve_billing_catalog() -> Result<(String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)>
+{
+    let schema = BILLING_OPENAPI_V1.as_bytes();
+    let index = json!({
+        "schema": 1,
+        "basePath": "/connectors/",
+        "source": {"repo": "holon-run/holon", "ref": "main", "sha": "0".repeat(40)},
+        "connectors": [{
+            "id": "billing",
+            "name": "Billing",
+            "summary": "Example billing service.",
+            "versions": [{
+                "version": "1.0.0",
+                "protocol": "openapi3",
+                "baseUrl": "https://billing.example.com",
+                "auth": {"type": "bearer"},
+                "requires": {"capabilities": ["http", "openapi3"]},
+                "files": [{
+                    "path": "billing/1.0.0/openapi.yaml",
+                    "bytes": schema.len(),
+                    "sha256": sha256_hex(schema),
+                }],
+                "operations": [{
+                    "method": "GET",
+                    "path": "/invoices",
+                    "operationId": "listInvoices",
+                }],
+            }],
+        }],
+    });
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_for_index = counter.clone();
+    let counter_for_schema = counter.clone();
+    let index = Arc::new(index);
+    let schema = Arc::new(schema.to_vec());
+    let router = Router::new()
+        .route(
+            "/connectors/index.json",
+            get(move || {
+                let counter = counter_for_index.clone();
+                let index = index.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json((*index).clone())
+                }
+            }),
+        )
+        .route(
+            "/connectors/billing/1.0.0/openapi.yaml",
+            get(move || {
+                let counter = counter_for_schema.clone();
+                let schema = schema.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Bytes::from(schema.as_ref().clone())
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok((origin, counter, server))
+}
+
+/// Acceptance: the same Billing package is installed, configured, and bound
+/// through `holon config connector`.
+#[tokio::test]
+async fn config_connector_package_install_configure_and_bind_from_cli() -> Result<()> {
+    let (origin, counter, catalog) = serve_billing_catalog().await?;
+    std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", &origin);
+
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+
+    let installed = edit(home, &base, &["install", "billing", "--version", "1.0.0"]).await?;
+    assert_eq!(installed["id"], "billing");
+    assert_eq!(installed["version"], "1.0.0");
+    assert_eq!(installed["outcome"], "installed");
+    let fetched = counter.load(Ordering::SeqCst);
+    assert!(fetched >= 2, "install did not fetch the catalog package");
+
+    // The verified copy and its lock live in the package store.
+    let package_dir = home.join("connector-packages/official/billing/1.0.0");
+    assert!(package_dir.join("openapi.yaml").exists());
+    assert!(package_dir.join("package-lock.json").exists());
+
+    // Listing installed packages stays local.
+    let listed = edit(home, &base, &["installed"]).await?;
+    assert_eq!(listed["packages"][0]["id"], "billing");
+    assert_eq!(listed["packages"][0]["version"], "1.0.0");
+    assert_eq!(counter.load(Ordering::SeqCst), fetched);
+
+    // Configure an instance from the installed package.
+    let added = edit(
+        home,
+        &base,
+        &["add", "billing", "--package", "billing@1.0.0"],
+    )
+    .await?;
+    assert_eq!(added["connector_id"], "billing");
+    assert_eq!(added["transport"], "package");
+
+    // Bind the instance to one agent explicitly.
+    let bound = edit(
+        home,
+        &base,
+        &["bind", "--agent", "demo-agent", "--connector", "billing"],
+    )
+    .await?;
+    assert_eq!(bound["agent_id"], "demo-agent");
+    assert_eq!(bound["bound"], true);
+
+    std::env::remove_var("HOLON_CONNECTOR_CATALOG_ORIGIN");
+    catalog.abort();
     Ok(())
 }

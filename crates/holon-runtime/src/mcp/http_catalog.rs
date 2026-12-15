@@ -53,6 +53,25 @@ pub(super) async fn discover(
             .await?;
             (client, Some(snapshot), Some(document))
         }
+        ConnectorTransportConfigFile::Package {
+            source,
+            id: package_id,
+            version,
+        } => {
+            // Package instances read only the locked local definition; a
+            // missing or corrupted package is an explicit error and the
+            // runtime never falls back to the catalog origin.
+            let package = super::packages::load_package(home, *source, package_id, version)?;
+            let document = package_openapi_document(&package).await?;
+            let (client, snapshot) = snapshot_client(
+                id,
+                UxcClientOptions::new(ClientProtocol::OpenApi, package.lock.base_url.as_str())
+                    .with_timeout(timeout),
+                &document,
+            )
+            .await?;
+            (client, Some(snapshot), Some(document))
+        }
         ConnectorTransportConfigFile::Jsonrpc { url, schema_url } => {
             let (client, snapshot) =
                 anonymous_openrpc_catalog(id, url, schema_url.as_deref(), timeout).await?;
@@ -132,6 +151,22 @@ pub(super) async fn invoke(
             let (client, snapshot) = snapshot_client(id, options, &document).await?;
             (client, Some(snapshot))
         }
+        ConnectorTransportConfigFile::Package {
+            source,
+            id: package_id,
+            version,
+        } => {
+            openapi_operation_parts(tool).map_err(McpHostError::InvalidArguments)?;
+            let package = super::packages::load_package(home, *source, package_id, version)?;
+            let document = package_openapi_document(&package).await?;
+            validate_openapi_operation(&document, tool).map_err(McpHostError::InvalidArguments)?;
+            let options =
+                UxcClientOptions::new(ClientProtocol::OpenApi, package.lock.base_url.as_str())
+                    .with_timeout(timeout)
+                    .with_auth(auth);
+            let (client, snapshot) = snapshot_client(id, options, &document).await?;
+            (client, Some(snapshot))
+        }
         ConnectorTransportConfigFile::Jsonrpc { url, schema_url } => {
             let schema = checked_openrpc_document(url, schema_url.as_deref(), timeout).await?;
             let options = UxcClientOptions::new(ClientProtocol::JsonRpc, url)
@@ -203,6 +238,22 @@ async fn anonymous_openrpc_catalog(
         &schema,
     )
     .await
+}
+
+/// Load the OpenAPI document of an installed package through a local file
+/// locator. Offline by construction: neither the catalog origin nor the
+/// target service is contacted.
+async fn package_openapi_document(
+    package: &super::packages::VerifiedPackage,
+) -> Result<Value, McpHostError> {
+    super::packages::load_package_document(package)
+        .await
+        .map_err(|error| {
+            McpHostError::SourceUnavailable(format!(
+                "package {}/{} schema is unreadable: {error}",
+                package.lock.id, package.lock.version
+            ))
+        })
 }
 
 async fn checked_openrpc_document(

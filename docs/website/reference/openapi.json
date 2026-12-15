@@ -8800,6 +8800,102 @@
         "title": "ConnectorBindingWriteResponse",
         "type": "object"
       },
+      "ConnectorCatalogListResponse": {
+        "properties": {
+          "connectors": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "latest_version": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "versions": {
+                  "items": {
+                    "properties": {
+                      "auth_type": {
+                        "type": "string"
+                      },
+                      "base_url": {
+                        "type": "string"
+                      },
+                      "capabilities": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "operations": {
+                        "items": {
+                          "properties": {
+                            "method": {
+                              "type": "string"
+                            },
+                            "operation_id": {
+                              "type": "string"
+                            },
+                            "path": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "method",
+                            "path",
+                            "operation_id"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "protocol": {
+                        "type": "string"
+                      },
+                      "version": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "protocol",
+                      "base_url",
+                      "auth_type",
+                      "capabilities",
+                      "operations"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "summary",
+                "latest_version",
+                "versions"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "origin": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "origin",
+          "connectors"
+        ],
+        "title": "CatalogListResponse",
+        "type": "object"
+      },
       "ConnectorDefinitionListResponse": {
         "properties": {
           "instances": {
@@ -9174,6 +9270,38 @@
                 "required": [
                   "transport",
                   "url"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "OpenAPI connector driven by an installed catalog package under\n `$HOLON_HOME/connector-packages/{official,custom}/<id>/<version>/`\n (stage 2 of #5351). Target address, schema, and auth type come from\n the locally locked package definition; the runtime never falls back\n to the catalog origin for a package-backed instance.",
+                "properties": {
+                  "id": {
+                    "description": "Connector package id from the catalog.",
+                    "type": "string"
+                  },
+                  "source": {
+                    "description": "Origin of an installed connector package under\n `$HOLON_HOME/connector-packages/`. The install path decides the source;\n a manifest never declares its own origin (stage 2 of #5351).",
+                    "enum": [
+                      "official",
+                      "custom"
+                    ],
+                    "type": "string"
+                  },
+                  "transport": {
+                    "const": "package",
+                    "type": "string"
+                  },
+                  "version": {
+                    "description": "Exact locked package version; upgrades and rollbacks switch this\n only through an explicit, confirmed configuration transaction.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "transport",
+                  "source",
+                  "id",
+                  "version"
                 ],
                 "type": "object"
               }
@@ -9605,6 +9733,38 @@
               "url"
             ],
             "type": "object"
+          },
+          {
+            "description": "OpenAPI connector driven by an installed catalog package under\n `$HOLON_HOME/connector-packages/{official,custom}/<id>/<version>/`\n (stage 2 of #5351). Target address, schema, and auth type come from\n the locally locked package definition; the runtime never falls back\n to the catalog origin for a package-backed instance.",
+            "properties": {
+              "id": {
+                "description": "Connector package id from the catalog.",
+                "type": "string"
+              },
+              "source": {
+                "description": "Origin of an installed connector package under\n `$HOLON_HOME/connector-packages/`. The install path decides the source;\n a manifest never declares its own origin (stage 2 of #5351).",
+                "enum": [
+                  "official",
+                  "custom"
+                ],
+                "type": "string"
+              },
+              "transport": {
+                "const": "package",
+                "type": "string"
+              },
+              "version": {
+                "description": "Exact locked package version; upgrades and rollbacks switch this\n only through an explicit, confirmed configuration transaction.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "transport",
+              "source",
+              "id",
+              "version"
+            ],
+            "type": "object"
           }
         ],
         "properties": {
@@ -9706,6 +9866,473 @@
           }
         },
         "title": "ConnectorInstanceConfigFile",
+        "type": "object"
+      },
+      "ConnectorPackageInstallRequest": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "version": {
+            "description": "Exact version; defaults to the latest catalog version.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "PackageInstallRequest",
+        "type": "object"
+      },
+      "ConnectorPackageInstallResponse": {
+        "description": "Summary row for `list installed` responses.",
+        "properties": {
+          "auth_type": {
+            "type": "string"
+          },
+          "base_url": {
+            "type": "string"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "files": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "installed_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lock_error": {
+            "description": "Present when the directory exists but its lock is unreadable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`installed` or `already_present` (same digests; idempotent).",
+            "type": "string"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "id",
+          "version",
+          "name",
+          "summary",
+          "protocol",
+          "base_url",
+          "auth_type",
+          "capabilities",
+          "files",
+          "outcome"
+        ],
+        "title": "PackageInstallResponse",
+        "type": "object"
+      },
+      "ConnectorPackageListResponse": {
+        "properties": {
+          "packages": {
+            "items": {
+              "description": "Summary row for `list installed` responses.",
+              "properties": {
+                "auth_type": {
+                  "type": "string"
+                },
+                "base_url": {
+                  "type": "string"
+                },
+                "capabilities": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "files": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "installed_at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "lock_error": {
+                  "description": "Present when the directory exists but its lock is unreadable.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "protocol": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "source",
+                "id",
+                "version",
+                "name",
+                "summary",
+                "protocol",
+                "base_url",
+                "auth_type",
+                "capabilities",
+                "files"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "packages"
+        ],
+        "title": "PackageListResponse",
+        "type": "object"
+      },
+      "ConnectorPackageSwitchRequest": {
+        "properties": {
+          "allow_operations": {
+            "default": [],
+            "description": "Item-by-item confirmation of new operations an existing binding\n would cover after the switch (wildcard or pre-issued exact grants).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "confirm": {
+            "default": false,
+            "description": "Without `confirm` the request is a plan: it stages and verifies the\n target and returns the diff plus required confirmations, changing\n nothing. With `confirm` it commits the switch atomically.",
+            "type": "boolean"
+          },
+          "confirm_auth": {
+            "description": "Required when the auth type changes; must equal the new auth type.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "confirm_target": {
+            "description": "Required when the target address changes; must equal the new base URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "credential": {
+            "description": "Credential profile to use when the new package requires bearer auth\n and the instance has no profile yet (or to replace the profile).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest": {
+            "default": false,
+            "description": "Upgrade only: switch to the latest catalog version.",
+            "type": "boolean"
+          },
+          "to": {
+            "description": "Target version. Upgrade: optional when `latest` is true. Rollback:\n required; the target must already be installed locally.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "PackageSwitchRequest",
+        "type": "object"
+      },
+      "ConnectorPackageSwitchResponse": {
+        "description": "Difference between the current and target package of one connector\n instance, including the effect on effective bindings.",
+        "properties": {
+          "auth_change": {
+            "description": "Auth type change, if any.",
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "bindings": {
+            "description": "Bindings that reference this instance (agent id and grant summary).",
+            "items": {
+              "properties": {
+                "agent_id": {
+                  "type": "string"
+                },
+                "tools": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "wildcard": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "agent_id",
+                "tools",
+                "wildcard"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "committed": {
+            "description": "False for a plan (nothing changed); true for a committed switch.",
+            "type": "boolean"
+          },
+          "confirmations_required": {
+            "description": "Present on plans: what a follow-up confirmed request must carry.",
+            "properties": {
+              "allow_operations": {
+                "description": "Enumerate exactly these operation ids in `allow_operations`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "auth": {
+                "description": "Pass `confirm_auth` equal to the new auth type.",
+                "type": "boolean"
+              },
+              "credential": {
+                "description": "Pass `credential` with a compatible profile id.",
+                "type": "boolean"
+              },
+              "target": {
+                "description": "Pass `confirm_target` equal to the new base URL.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "target",
+              "auth",
+              "credential",
+              "allow_operations"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "connector_id": {
+            "type": "string"
+          },
+          "from_version": {
+            "type": "string"
+          },
+          "grants_becoming_inert": {
+            "description": "Currently granted operation ids that no longer exist in the target.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "newly_covered_operations": {
+            "description": "New operations that an existing binding would already cover after\n the switch: wildcard grants, or exact grants issued earlier for the\n same operation id. Each must be confirmed item by item.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "operations_added": {
+            "items": {
+              "description": "Facts describing one OpenAPI operation.",
+              "properties": {
+                "method": {
+                  "type": "string"
+                },
+                "parameters": {
+                  "description": "`parameters` array (or null) for change detection."
+                },
+                "path": {
+                  "type": "string"
+                },
+                "request_body": {
+                  "description": "`requestBody` object (or null) for change detection."
+                }
+              },
+              "required": [
+                "method",
+                "path",
+                "parameters",
+                "request_body"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "operations_changed": {
+            "items": {
+              "properties": {
+                "fields": {
+                  "description": "Fields whose JSON value differs: `method`, `path`, `parameters`,\n `request_body`.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "operation_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "operation_id",
+                "fields"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "operations_removed": {
+            "items": {
+              "description": "Facts describing one OpenAPI operation.",
+              "properties": {
+                "method": {
+                  "type": "string"
+                },
+                "parameters": {
+                  "description": "`parameters` array (or null) for change detection."
+                },
+                "path": {
+                  "type": "string"
+                },
+                "request_body": {
+                  "description": "`requestBody` object (or null) for change detection."
+                }
+              },
+              "required": [
+                "method",
+                "path",
+                "parameters",
+                "request_body"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "target_change": {
+            "description": "Target address change, if any.",
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "to_version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "committed",
+          "connector_id",
+          "from_version",
+          "to_version",
+          "operations_added",
+          "operations_removed",
+          "operations_changed",
+          "newly_covered_operations",
+          "grants_becoming_inert",
+          "bindings"
+        ],
+        "title": "PackageSwitchResponse",
+        "type": "object"
+      },
+      "ConnectorPackageUninstallResponse": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "removed": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "id",
+          "version",
+          "removed"
+        ],
+        "title": "PackageUninstallResponse",
         "type": "object"
       },
       "ConnectorSyncRequest": {
@@ -39639,6 +40266,208 @@
         ]
       }
     },
+    "/api/control/connector-packages": {
+      "get": {
+        "description": "List packages in the local connector package store with their locked source, version, target, and auth type. Served from the local store only; no catalog access.",
+        "operationId": "listConnectorPackages",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List installed connector packages",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connector-packages/catalog": {
+      "get": {
+        "description": "Discover connector packages from the built-in catalog origin. Read-only discovery of ids, versions, targets, auth, capabilities, and operations; nothing is installed and no credentials are involved.",
+        "operationId": "listConnectorCatalog",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorCatalogListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List the connector catalog",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connector-packages/install": {
+      "post": {
+        "description": "Download one catalog version into $HOLON_HOME/connector-packages after verifying every file against the index digests and checking client compatibility. Installing a package grants no tool permissions; instances, credential profiles, and agent bindings are separate explicit steps.",
+        "operationId": "installConnectorPackage",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorPackageInstallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageInstallResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Install a connector package",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connector-packages/{source}/{id}/{version}": {
+      "delete": {
+        "description": "Remove one installed package. Blocked with 409 package_in_use while any connector instance still references the exact version; credential profiles and other packages are never touched.",
+        "operationId": "uninstallConnectorPackage",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageUninstallResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Uninstall a connector package",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/control/connectors": {
       "get": {
         "description": "List registered connector instances with sanitized registration metadata only; raw URLs and credential values are never returned and credential profiles are reported by reference.",
@@ -39991,6 +40820,74 @@
         ]
       }
     },
+    "/api/control/connectors/{connector_id}/rollback": {
+      "post": {
+        "description": "Switch a package-backed instance back to an already installed older version. The target is read from the local package store with no catalog access; the same diff and confirmation rules as upgrade apply before the atomic configuration switch.",
+        "operationId": "rollbackConnectorPackage",
+        "parameters": [
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorPackageSwitchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageSwitchResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Roll back a package-backed connector instance",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/control/connectors/{connector_id}/sessions": {
       "get": {
         "description": "List active pooled MCP tool sessions for an explicit connector instance across all agents, or filter by an explicit agent_id query parameter. Declared caller context is for audit tracing only and never restricts visibility to self.",
@@ -40179,6 +41076,74 @@
           }
         ],
         "summary": "Restart all connector MCP sessions",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connectors/{connector_id}/upgrade": {
+      "post": {
+        "description": "Switch a package-backed instance to a newer catalog version. Without confirm this stages and verifies the target and returns the diff plus required confirmations; with confirm it installs the target package and commits the switch in one audited configuration transaction, keeping the old package for rollback. Target or auth changes and new operations covered by existing bindings require explicit item-by-item confirmation.",
+        "operationId": "upgradeConnectorPackage",
+        "parameters": [
+          {
+            "description": "Connector ID.",
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorPackageSwitchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageSwitchResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Upgrade a package-backed connector instance",
         "tags": [
           "control"
         ]

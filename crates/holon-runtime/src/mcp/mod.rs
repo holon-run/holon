@@ -14,6 +14,7 @@ pub mod credentials;
 mod diagnosis;
 mod http_catalog;
 mod images;
+pub mod packages;
 mod prompt;
 pub use prompt::invalidate_scoped_indexes;
 pub mod schema;
