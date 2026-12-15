@@ -334,16 +334,10 @@ impl WorkItemRepository<'_> {
     }
 }
 
-impl AgentStateRepository<'_> {
-    /// Includes orphan rows whose agent identity has not been materialized.
-    pub(crate) fn startup_mutation_agent_ids(&self) -> Result<Vec<String>> {
-        let connection = self.db.connection()?;
-        // Retained closed history grants no startup recovery authority. Keep
-        // explicit fixed seeds and live obligations, including orphan owners.
-        let mut statement = connection.prepare(
-            "SELECT agent_id FROM agent_identities
-             UNION SELECT agent_id FROM agent_states
-             UNION SELECT agent_id FROM episode_continuity_seeds
+// These obligations independently require discovery, including for retired
+// or missing owners. Never restrict them to a current identity/incarnation.
+const STARTUP_OBLIGATIONS: &str =
+            "SELECT agent_id FROM agent_states
              UNION SELECT agent_id FROM queue_entries WHERE status IN ('queued', 'dequeued', 'interrupted', 'interjected')
              UNION SELECT agent_id FROM turn_records WHERE json_extract(payload_json, '$.terminal') IS NULL
              UNION SELECT agent_id FROM execution_protocol_attempts WHERE lifecycle_state = 'open'
@@ -355,10 +349,46 @@ impl AgentStateRepository<'_> {
              UNION SELECT owner_agent_id FROM tasks WHERE status IN ('queued', 'running', 'cancelling')
              UNION SELECT agent_id FROM timers WHERE status IN ('active', 'scheduled', 'paused')
              UNION SELECT t.agent_id FROM timer_wakes w JOIN timers t ON t.timer_id=w.timer_id WHERE w.status='pending'
-             UNION SELECT target_agent_id FROM external_triggers WHERE status='active'
+             UNION SELECT target_agent_id FROM external_triggers WHERE status='active'";
+
+impl AgentStateRepository<'_> {
+    /// Full layout inventory for the file cutover guard, including orphan seeds.
+    pub(crate) fn startup_mutation_agent_ids(&self) -> Result<Vec<String>> {
+        self.startup_inventory(&format!(
+            "SELECT agent_id FROM agent_identities
+             UNION SELECT agent_id FROM episode_continuity_seeds
              UNION SELECT agent_id FROM dispatch_memory_checkpoints WHERE state != 'done'
-             ORDER BY 1",
-        )?;
+             UNION {STARTUP_OBLIGATIONS} ORDER BY 1"
+        ))
+    }
+
+    /// Only subtract finalized tombstones from the identity/seed inventory.
+    /// Use durable projections, not JSON scans of identity or deletion history.
+    /// A disposition covers exactly one original checkpoint, not its siblings.
+    pub(crate) fn startup_recovery_agent_ids(&self) -> Result<Vec<String>> {
+        self.startup_inventory(&format!(
+            "SELECT agent_id FROM agent_identities
+             UNION SELECT agent_id FROM episode_continuity_seeds
+             EXCEPT SELECT i.agent_id FROM agent_identities i
+               JOIN agent_identity_reservations r USING(agent_id)
+               JOIN agent_deletion_jobs j USING(agent_id)
+               WHERE i.status='deleted' AND i.archived_at IS NOT NULL
+                 AND r.reservation_state='retired' AND r.retired_at IS NOT NULL
+                 AND j.status='completed' AND j.phase='finalize' AND j.completed_at IS NOT NULL
+             UNION SELECT c.agent_id FROM dispatch_memory_checkpoints c
+               WHERE c.state != 'done' AND NOT EXISTS (
+                 SELECT 1 FROM dispatch_memory_retired_handoffs h
+                 WHERE h.agent_id=c.agent_id AND h.identity_incarnation=c.identity_incarnation
+                   AND h.turn_id=c.turn_id AND h.source_message_id=c.source_message_id
+                   AND h.turn_index=c.turn_index AND h.seed_digest=c.seed_digest
+                   AND h.checkpoint_digest=c.record_digest)
+             UNION {STARTUP_OBLIGATIONS} ORDER BY 1"
+        ))
+    }
+
+    fn startup_inventory(&self, sql: &str) -> Result<Vec<String>> {
+        let connection = self.db.connection()?;
+        let mut statement = connection.prepare(sql)?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)

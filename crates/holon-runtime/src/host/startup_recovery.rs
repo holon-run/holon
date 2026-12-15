@@ -644,11 +644,11 @@ impl RuntimeHost {
     }
 
     fn startup_mutation_scopes(&self) -> Result<Vec<(String, u64)>> {
-        // The layout inventory includes unbound owners for the file cutover
-        // guard. Only canonical positive identities can authorize recovery.
+        // Discovery is not authority: only canonical positive identities can
+        // authorize recovery. Scheduling still checks global State/Wait coverage.
         let mut scopes = Vec::new();
         let db = self.runtime_db();
-        for agent_id in db.agent_states().startup_mutation_agent_ids()? {
+        for agent_id in db.agent_states().startup_recovery_agent_ids()? {
             if let Some(identity) = db.agent_identities().latest(&agent_id)? {
                 if identity.incarnation > 0 {
                     scopes.push((agent_id, identity.incarnation));
