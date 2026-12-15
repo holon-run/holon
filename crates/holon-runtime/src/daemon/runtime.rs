@@ -9,7 +9,7 @@ use tracing::info;
 use crate::{
     client::ConnectionConfig,
     config::{AppConfig, ControlAuthMode, ControlTransportKind},
-    host::RuntimeHost,
+    host::{PreparedRuntimeStorage, RuntimeHost},
     runtime_db::{RuntimeDb, RuntimeDbLock, RuntimeDbRetryableError},
     startup::StartupObservation,
     storage::AppStorage,
@@ -38,14 +38,14 @@ fn prepare_runtime_before_server_hooks(
 const PRE_SERVER_BUSY_RETRY_ATTEMPTS: u32 = 3;
 const PRE_SERVER_BUSY_RETRY_DELAYS_MS: [u64; 2] = [100, 300];
 
-fn prepare_with_bounded_busy_retry(
+fn prepare_with_bounded_busy_retry<T>(
     runtime_db_path: &Path,
-    mut prepare: impl FnMut() -> Result<()>,
-) -> Result<()> {
+    mut prepare: impl FnMut() -> Result<T>,
+) -> Result<T> {
     let mut attempt = 1;
     loop {
         match prepare() {
-            Ok(()) => return Ok(()),
+            Ok(value) => return Ok(value),
             Err(error) if is_retryable_db_error(&error) => {
                 if attempt >= PRE_SERVER_BUSY_RETRY_ATTEMPTS {
                     let message = error.to_string();
@@ -144,6 +144,63 @@ pub fn prepare_runtime_before_server_observed_with_maintenance_lease(
     })();
     scope.finish(&result);
     result
+}
+
+/// Prepare pre-server storage under the caller's held maintenance lease and
+/// return a one-shot [`PreparedRuntimeStorage`] carrying both the opened
+/// `RuntimeDb` and ownership of the original lease for direct `serve` handoff.
+pub fn prepare_runtime_before_server_for_handoff_observed(
+    config: &AppConfig,
+    startup: &crate::startup::StartupObservation,
+    lease: RuntimeDbLock,
+) -> Result<PreparedRuntimeStorage> {
+    anyhow::ensure!(
+        lease.path() == config.runtime_db_maintenance_lock_path(),
+        "runtime maintenance lease path mismatch"
+    );
+    let scope = startup.scope("storage_prepare");
+    let result = (|| {
+        info!(
+            target: "holon::daemon::lifecycle",
+            startup_id = %startup.startup_id,
+            home_dir = %config.home_dir.display(),
+            "starting pre-server runtime preparation"
+        );
+        let prepared = prepare_with_bounded_busy_retry(&config.runtime_db_path(), || {
+            #[cfg(test)]
+            let hook = prepare_runtime_before_server_hooks()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&config.home_dir)
+                .cloned();
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook(config).with_context(|| {
+                    "pre-server runtime preparation failed; fix the reported storage domain error and retry"
+                })?;
+            }
+            RuntimeHost::prepare_runtime_storage_for_handoff_in_scope(
+                config, &lease, startup, &scope,
+            )
+            .with_context(|| {
+                "pre-server runtime preparation failed; fix the reported storage domain error and retry"
+            })
+        })?;
+        info!(
+            target: "holon::daemon::lifecycle",
+            startup_id = %startup.startup_id,
+            home_dir = %config.home_dir.display(),
+            "finished pre-server runtime preparation"
+        );
+        Ok(prepared)
+    })();
+    scope.finish(&result);
+    let (runtime_db, reader_config) = result?;
+    Ok(PreparedRuntimeStorage::new(
+        runtime_db,
+        lease,
+        reader_config,
+    ))
 }
 
 #[cfg(all(test, any(holon_lib_test_shard = "c", holon_lib_test_shard = "core-a")))]

@@ -368,6 +368,10 @@ impl RuntimeDbWriter {
         self.state.protection_status()
     }
 
+    pub fn ensure_protected(&self) -> Result<()> {
+        self.state.ensure_protected()
+    }
+
     pub fn state(&self) -> &Arc<RuntimeDbWriterState> {
         &self.state
     }

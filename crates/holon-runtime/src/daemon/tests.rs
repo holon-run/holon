@@ -654,6 +654,117 @@ fn prepare_hook_is_isolated_to_target_home_dir() {
 }
 
 #[test]
+fn prepare_runtime_before_server_for_handoff_retries_busy_and_releases_lease_on_failure() {
+    use crate::runtime_db::RuntimeDbLock;
+
+    // 1. Retryable busy error on attempt 1, succeeds on attempt 2: returns real PreparedRuntimeStorage
+    // while keeping the original maintenance lease continuously held.
+    {
+        let config = test_config();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let hook_attempts = attempts.clone();
+        let lease_path = config.runtime_db_maintenance_lock_path();
+        let hook_lease_path = lease_path.clone();
+        let _hook_guard = set_prepare_hook(&config.home_dir, move |_config| {
+            // Lease must remain held across retries without releasing between attempts.
+            assert!(
+                RuntimeDbLock::try_lock(&hook_lease_path).is_err(),
+                "maintenance lease must stay held across busy retry attempts"
+            );
+            if hook_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(busy_retryable_preparation_error())
+            } else {
+                Ok(())
+            }
+        });
+        let lease = RuntimeDbLock::try_lock(&lease_path).unwrap();
+        let startup = crate::startup::StartupObservation::with_id("startup-handoff-busy-ok".into());
+        let prepared =
+            super::prepare_runtime_before_server_for_handoff_observed(&config, &startup, lease)
+                .expect("busy retry should succeed on second attempt");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(prepared.runtime_db_path(), config.runtime_db_path());
+        assert_eq!(prepared.maintenance_lease_path(), lease_path);
+        assert!(
+            RuntimeDbLock::try_lock(&lease_path).is_err(),
+            "PreparedRuntimeStorage must keep holding the original maintenance lease"
+        );
+        drop(prepared);
+        assert!(
+            RuntimeDbLock::try_lock(&lease_path).is_ok(),
+            "dropping PreparedRuntimeStorage must release the maintenance lease"
+        );
+    }
+
+    // 2. Exhausted busy retries release the maintenance lease and surface runtime_db_busy.
+    {
+        let config = test_config();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let hook_attempts = attempts.clone();
+        let _hook_guard = set_prepare_hook(&config.home_dir, move |_config| {
+            hook_attempts.fetch_add(1, Ordering::SeqCst);
+            Err(busy_retryable_preparation_error())
+        });
+        let lease_path = config.runtime_db_maintenance_lock_path();
+        let lease = RuntimeDbLock::try_lock(&lease_path).unwrap();
+        let startup =
+            crate::startup::StartupObservation::with_id("startup-handoff-busy-exhaust".into());
+        let error =
+            super::prepare_runtime_before_server_for_handoff_observed(&config, &startup, lease)
+                .unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        let descriptor = crate::runtime_error::describe_runtime_error(&error);
+        assert_eq!(descriptor.code, "runtime_db_busy");
+        assert!(descriptor.retryable);
+        assert!(
+            RuntimeDbLock::try_lock(&lease_path).is_ok(),
+            "exhausted busy failure must release the maintenance lease"
+        );
+    }
+
+    // 3. Non-busy failure does not retry and immediately releases the lease.
+    {
+        let config = test_config();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let hook_attempts = attempts.clone();
+        let _hook_guard = set_prepare_hook(&config.home_dir, move |_config| {
+            hook_attempts.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("non-retryable storage failure")
+        });
+        let lease_path = config.runtime_db_maintenance_lock_path();
+        let lease = RuntimeDbLock::try_lock(&lease_path).unwrap();
+        let startup =
+            crate::startup::StartupObservation::with_id("startup-handoff-non-busy".into());
+        let error =
+            super::prepare_runtime_before_server_for_handoff_observed(&config, &startup, lease)
+                .unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_ne!(
+            crate::runtime_error::describe_runtime_error(&error).code,
+            "runtime_db_busy"
+        );
+        assert!(RuntimeDbLock::try_lock(&lease_path).is_ok());
+    }
+
+    // 4. Mismatched lease path fails immediately and releases the passed lease.
+    {
+        let config_a = test_config();
+        let config_b = test_config();
+        let lease_b_path = config_b.runtime_db_maintenance_lock_path();
+        let lease_b = RuntimeDbLock::try_lock(&lease_b_path).unwrap();
+        let startup =
+            crate::startup::StartupObservation::with_id("startup-handoff-lease-mismatch".into());
+        let error =
+            super::prepare_runtime_before_server_for_handoff_observed(&config_a, &startup, lease_b)
+                .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("runtime maintenance lease path mismatch"));
+        assert!(RuntimeDbLock::try_lock(&lease_b_path).is_ok());
+    }
+}
+
+#[test]
 fn runtime_config_surface_hides_unconfigured_protocol_sub_endpoints() {
     let mut config = test_config();
     config.providers =

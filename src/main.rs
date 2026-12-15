@@ -33,14 +33,14 @@ use holon::{
     config::{AgentTemplateRemoteSourceConfigFile, AgentTemplatesConfigFile},
     daemon::{
         daemon_launch_with_profile, daemon_logs, daemon_prepare_update, daemon_status, daemon_stop,
-        prepare_runtime_before_server_observed_with_maintenance_lease, prepare_serve_with_profile,
+        prepare_runtime_before_server_for_handoff_observed, prepare_serve_with_profile,
         DaemonServeProfile, ResolvedDaemonServePlan, RuntimeControlAuthMode, RuntimeServiceHandle,
         RuntimeStartupPhase, ServeProfileAccess, ServeProfileAuthentication, DAEMON_SERVE_ARGS_ENV,
         DAEMON_SERVE_RESOLUTION_ENV, PRE_SERVER_PREPARED_ENV,
     },
     diagnostics_store::DiagnosticsWriter,
     fd_limit::{apply_nofile_limit_policy, DEFAULT_NOFILE_TARGET},
-    host::RuntimeHost,
+    host::{PreparedRuntimeStorage, RuntimeHost},
     http::{
         self, AppState, CompleteWorkItemRequest, ControlRequest, CreateCommandTaskRequest,
         CreateWorkItemRequest, PickWorkItemRequest, TaskInputRequest, TaskStopRequest,
@@ -1593,13 +1593,21 @@ async fn serve(
                 maintenance_lease.path() == config.runtime_db_maintenance_lock_path(),
                 "runtime maintenance lease path mismatch"
             );
-            if std::env::var_os(PRE_SERVER_PREPARED_ENV).is_none() {
-                prepare_runtime_before_server_observed_with_maintenance_lease(
-                    &config,
-                    &startup,
-                    &maintenance_lease,
-                )?;
+            enum ServeStorageHandoff {
+                InProcessPrepared(PreparedRuntimeStorage),
+                CrossProcessPrepared(RuntimeDbLock),
             }
+            let storage_handoff = if std::env::var_os(PRE_SERVER_PREPARED_ENV).is_none() {
+                ServeStorageHandoff::InProcessPrepared(
+                    prepare_runtime_before_server_for_handoff_observed(
+                        &config,
+                        &startup,
+                        maintenance_lease,
+                    )?,
+                )
+            } else {
+                ServeStorageHandoff::CrossProcessPrepared(maintenance_lease)
+            };
             if std::env::var_os(DAEMON_SERVE_ARGS_ENV).is_none() {
                 std::env::set_var(
                     DAEMON_SERVE_ARGS_ENV,
@@ -1607,10 +1615,24 @@ async fn serve(
                 );
             }
 
-            let host = RuntimeHost::new_for_daemon_startup(config.clone(), &startup)?;
-            host.mount_inbox().await?;
-            host.adopt_runtime_db_maintenance_lease(maintenance_lease)
-                .await?;
+            let host = match storage_handoff {
+                ServeStorageHandoff::InProcessPrepared(prepared) => {
+                    let host = RuntimeHost::new_for_daemon_startup_with_prepared_storage(
+                        config.clone(),
+                        &startup,
+                        prepared,
+                    )?;
+                    host.mount_inbox().await?;
+                    host
+                }
+                ServeStorageHandoff::CrossProcessPrepared(maintenance_lease) => {
+                    let host = RuntimeHost::new_for_daemon_startup(config.clone(), &startup)?;
+                    host.mount_inbox().await?;
+                    host.adopt_runtime_db_maintenance_lease(maintenance_lease)
+                        .await?;
+                    host
+                }
+            };
             let diagnostics_writer = DiagnosticsWriter::start(
                 config.diagnostics_db_path(),
                 config.diagnostics_writer_config()?,

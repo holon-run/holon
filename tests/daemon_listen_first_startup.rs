@@ -837,12 +837,6 @@ fn listen_first_small_fixture_reconciles_independently_and_second_boot_is_idempo
         "storage_prepare.observer_verify",
         "storage_prepare.protection_init",
         "host_init",
-        "host_init.db_open_lock",
-        "host_init.schema_migrate",
-        "host_init.legacy_dispatch_backfill",
-        "host_init.metadata_compat",
-        "host_init.observer_verify",
-        "host_init.protection_init",
         "durable_reconcile",
         "startup_checkpoint_settlement",
         "startup_checkpoint_discovery",
@@ -853,6 +847,37 @@ fn listen_first_small_fixture_reconciles_independently_and_second_boot_is_idempo
         assert!(
             first_logs.contains(marker),
             "first boot logs missing {marker:?}:\n{first_logs}"
+        );
+    }
+    for forbidden in [
+        "host_init.db_open_lock",
+        "host_init.schema_migrate",
+        "host_init.legacy_dispatch_backfill",
+        "host_init.metadata_compat",
+        "host_init.observer_verify",
+        "host_init.protection_init",
+    ] {
+        assert!(
+            !first_logs.contains(forbidden),
+            "direct serve must reuse prepared RuntimeDb instead of running {forbidden:?}:\n{first_logs}"
+        );
+    }
+    assert_eq!(
+        first_logs
+            .matches("runtime db reader pool limits initialized")
+            .count(),
+        1,
+        "direct serve must initialize reader pools once:\n{first_logs}"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let (status_code, status_body) = run
+            .probe_json("/api/control/runtime/status", true)
+            .expect("control runtime status");
+        assert_eq!(status_code, 200, "{status_body}");
+        assert_eq!(
+            status_body["runtime_db_protection"]["state"], "protected",
+            "Linux direct serve must stay protected after handoff: {status_body}"
         );
     }
     stop_serve_gracefully(&mut run);
@@ -895,5 +920,318 @@ fn listen_first_small_fixture_reconciles_independently_and_second_boot_is_idempo
     assert_eq!(
         counts_after_second, counts_after_first,
         "second boot must preserve counts without duplicate recovery events"
+    );
+}
+
+#[test]
+fn direct_serve_reuses_prepared_db_and_preserves_cross_process_handoff_and_cli_boundaries() {
+    use rusqlite::Connection;
+
+    fn count_phase_finished_ok(logs: &str, phase: &str) -> usize {
+        logs.lines()
+            .filter(|line| {
+                line.contains(&format!("phase=\"{phase}\""))
+                    && line.contains("state=\"finished\"")
+                    && line.contains("outcome=\"ok\"")
+            })
+            .count()
+    }
+
+    fn assert_direct_serve_single_open(logs: &str) {
+        for phase in [
+            "storage_prepare",
+            "storage_prepare.db_open_lock",
+            "storage_prepare.schema_migrate",
+            "storage_prepare.legacy_dispatch_backfill",
+            "storage_prepare.metadata_compat",
+            "storage_prepare.observer_verify",
+            "storage_prepare.protection_init",
+            "host_init",
+        ] {
+            assert_eq!(
+                count_phase_finished_ok(logs, phase),
+                1,
+                "expected {phase} ok once:\n{logs}"
+            );
+        }
+        for phase in [
+            "host_init.db_open_lock",
+            "host_init.schema_migrate",
+            "host_init.legacy_dispatch_backfill",
+            "host_init.metadata_compat",
+            "host_init.observer_verify",
+            "host_init.protection_init",
+        ] {
+            assert_eq!(
+                count_phase_finished_ok(logs, phase),
+                0,
+                "direct serve must not execute {phase}:\n{logs}"
+            );
+        }
+        assert_eq!(
+            logs.matches("runtime db reader pool limits initialized")
+                .count(),
+            1,
+            "direct serve must initialize reader pools once:\n{logs}"
+        );
+    }
+
+    let _lock = server_lock();
+    let provider = MockProvider::start(Duration::ZERO);
+    let mut fixture = Fixture::new(&provider);
+
+    // 1. Fresh DB direct serve: single open, no backup, protected on Linux, excludes second serve & offline migrate,
+    // while read-only CLI validate-startup still succeeds.
+    fixture.spawn_serve();
+    let ready = wait_healthy_ready(&mut fixture, &provider);
+    assert_eq!(ready["healthy"], true, "{ready}");
+    assert_eq!(ready["startup"]["phase"], "ready", "{ready}");
+    #[cfg(target_os = "linux")]
+    {
+        let (status_code, status_body) = fixture
+            .probe_json("/api/control/runtime/status", true)
+            .expect("runtime status");
+        assert_eq!(status_code, 200, "{status_body}");
+        assert_eq!(
+            status_body["runtime_db_protection"]["state"], "protected",
+            "{status_body}"
+        );
+    }
+
+    // Second `serve` and offline `--migrate` must be rejected while maintenance lease is held.
+    let second_serve = Command::new(holon_bin())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", fixture.home.path())
+        .env("HOLON_HOME", fixture.home.path())
+        .env("HOLON_WORKSPACE_DIR", fixture.home.path())
+        .env("HOLON_SOCKET_PATH", fixture.path("run/control.sock"))
+        .envs(fixture.provider_env.iter().cloned())
+        .current_dir(fixture.home.path())
+        .args([
+            "serve",
+            "--listen",
+            &free_address(),
+            "--token-file",
+            "control.token",
+            "--desktop-integration=false",
+        ])
+        .output()
+        .expect("spawn competing serve");
+    assert!(
+        !second_serve.status.success(),
+        "second serve must be rejected while first serve holds the maintenance lease"
+    );
+
+    let offline_migrate = Command::new(holon_bin())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", fixture.home.path())
+        .env("HOLON_HOME", fixture.home.path())
+        .env("HOLON_WORKSPACE_DIR", fixture.home.path())
+        .env("HOLON_SOCKET_PATH", fixture.path("run/control.sock"))
+        .envs(fixture.provider_env.iter().cloned())
+        .current_dir(fixture.home.path())
+        .args(["daemon", "validate-startup", "--migrate"])
+        .output()
+        .expect("run competing offline migrate");
+    assert!(
+        !offline_migrate.status.success(),
+        "offline maintenance must be rejected while serve holds the maintenance lease"
+    );
+
+    let readonly_validate = Command::new(holon_bin())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", fixture.home.path())
+        .env("HOLON_HOME", fixture.home.path())
+        .env("HOLON_WORKSPACE_DIR", fixture.home.path())
+        .env("HOLON_SOCKET_PATH", fixture.path("run/control.sock"))
+        .envs(fixture.provider_env.iter().cloned())
+        .current_dir(fixture.home.path())
+        .args(["daemon", "validate-startup", "--json"])
+        .output()
+        .expect("run read-only validate-startup");
+    assert!(
+        readonly_validate.status.success(),
+        "ordinary read-only CLI validate-startup must keep working while serve runs: stderr={}",
+        String::from_utf8_lossy(&readonly_validate.stderr)
+    );
+
+    stop_serve_gracefully(&mut fixture);
+    let fresh_logs = fixture.diagnostics();
+    assert_direct_serve_single_open(&fresh_logs);
+    assert_eq!(
+        fresh_logs.matches("runtime schema backup timings").count(),
+        0
+    );
+
+    // 2. Current-schema direct serve: single open, 0 backups, 0 migrations.
+    fixture.spawn_serve();
+    wait_healthy_ready(&mut fixture, &provider);
+    stop_serve_gracefully(&mut fixture);
+    let current_logs = fixture.diagnostics();
+    assert_direct_serve_single_open(&current_logs);
+    assert_eq!(
+        current_logs
+            .matches("runtime schema backup timings")
+            .count(),
+        0
+    );
+    assert_eq!(
+        current_logs
+            .matches("finished runtime database migration")
+            .count(),
+        0
+    );
+
+    // 3. Cross-version upgrade direct serve: rewind v139 -> 1 backup, 1 migration, 1 open.
+    {
+        let conn = Connection::open(fixture.path("state/runtime.sqlite")).unwrap();
+        conn.execute_batch(
+            "DROP TABLE acp_profile_model_choices;
+             DELETE FROM schema_migrations WHERE version = 139;",
+        )
+        .unwrap();
+    }
+    fixture.spawn_serve();
+    wait_healthy_ready(&mut fixture, &provider);
+    stop_serve_gracefully(&mut fixture);
+    let upgrade_logs = fixture.diagnostics();
+    assert_direct_serve_single_open(&upgrade_logs);
+    assert_eq!(
+        upgrade_logs
+            .matches("runtime schema backup timings")
+            .count(),
+        1,
+        "upgrade must verify one backup:\n{upgrade_logs}"
+    );
+    assert_eq!(
+        upgrade_logs
+            .matches("finished runtime database migration")
+            .count(),
+        1,
+        "upgrade must run migration v139 once:\n{upgrade_logs}"
+    );
+
+    // 4. Cross-process handoff (`holon daemon start` -> child `holon serve`):
+    // parent runs storage_prepare once; child runs host_init full DB open once.
+    let daemon_addr = free_address();
+    let parent = Command::new(holon_bin())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", fixture.home.path())
+        .env("HOLON_HOME", fixture.home.path())
+        .env("HOLON_WORKSPACE_DIR", fixture.home.path())
+        .env("HOLON_SOCKET_PATH", fixture.path("run/control.sock"))
+        .env("HOLON_CONTROL_TOKEN", TOKEN)
+        .env("RUST_LOG", "info")
+        .envs(fixture.provider_env.iter().cloned())
+        .current_dir(fixture.home.path())
+        .args([
+            "daemon",
+            "start",
+            "--listen",
+            &daemon_addr,
+            "--desktop-integration=false",
+        ])
+        .output()
+        .expect("run daemon start");
+    assert!(
+        parent.status.success(),
+        "daemon start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&parent.stdout),
+        String::from_utf8_lossy(&parent.stderr)
+    );
+    let parent_stderr = String::from_utf8_lossy(&parent.stderr).to_string();
+    let child_log = fs::read_to_string(fixture.path("run/daemon.log")).unwrap_or_default();
+    let stop = Command::new(holon_bin())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", fixture.home.path())
+        .env("HOLON_HOME", fixture.home.path())
+        .env("HOLON_WORKSPACE_DIR", fixture.home.path())
+        .env("HOLON_SOCKET_PATH", fixture.path("run/control.sock"))
+        .envs(fixture.provider_env.iter().cloned())
+        .current_dir(fixture.home.path())
+        .args(["daemon", "stop"])
+        .output()
+        .expect("run daemon stop");
+    assert!(stop.status.success(), "daemon stop failed");
+
+    assert_eq!(
+        count_phase_finished_ok(&parent_stderr, "storage_prepare.db_open_lock"),
+        1,
+        "parent must prepare storage once:\n{parent_stderr}"
+    );
+    assert_eq!(
+        count_phase_finished_ok(&parent_stderr, "host_init.db_open_lock"),
+        0,
+        "parent must not run host_init:\n{parent_stderr}"
+    );
+    assert_eq!(
+        count_phase_finished_ok(&child_log, "storage_prepare.db_open_lock"),
+        0,
+        "cross-process child must not re-run storage_prepare:\n{child_log}"
+    );
+    assert_eq!(
+        count_phase_finished_ok(&child_log, "host_init.db_open_lock"),
+        1,
+        "cross-process child must run full host_init DB open:\n{child_log}"
+    );
+    assert_eq!(
+        count_phase_finished_ok(&child_log, "host_init.protection_init"),
+        1,
+        "cross-process child must activate protection in host_init:\n{child_log}"
+    );
+
+    // 5. Env marker alone (`HOLON_PRE_SERVER_RUNTIME_PREPARED=1`) must NOT skip validation/migration
+    // when starting `holon serve` directly on a fresh/unprepared home.
+    let mut env_spoof = Fixture::new(&provider);
+    let spoof_addr = free_address();
+    env_spoof.stdout = env_spoof.path("spoof.stdout");
+    env_spoof.stderr = env_spoof.path("spoof.stderr");
+    env_spoof.address = spoof_addr.clone();
+    let child = Command::new(holon_bin())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", env_spoof.home.path())
+        .env("HOLON_HOME", env_spoof.home.path())
+        .env("HOLON_WORKSPACE_DIR", env_spoof.home.path())
+        .env("HOLON_SOCKET_PATH", env_spoof.path("run/control.sock"))
+        .env("HOLON_PRE_SERVER_RUNTIME_PREPARED", "1")
+        .env("RUST_LOG", "info")
+        .envs(env_spoof.provider_env.iter().cloned())
+        .current_dir(env_spoof.home.path())
+        .stdin(Stdio::null())
+        .process_group(0)
+        .args([
+            "serve",
+            "--listen",
+            &spoof_addr,
+            "--token-file",
+            "control.token",
+            "--web-dist",
+            "ui",
+            "--desktop-integration=false",
+        ])
+        .stdout(Stdio::from(File::create(&env_spoof.stdout).unwrap()))
+        .stderr(Stdio::from(File::create(&env_spoof.stderr).unwrap()))
+        .spawn()
+        .expect("spawn serve with PRE_SERVER_PREPARED_ENV");
+    env_spoof.child = Some(child);
+    let spoof_ready = wait_healthy_ready(&mut env_spoof, &provider);
+    assert_eq!(spoof_ready["healthy"], true, "{spoof_ready}");
+    stop_serve_gracefully(&mut env_spoof);
+    let spoof_logs = env_spoof.diagnostics();
+    assert_eq!(
+        count_phase_finished_ok(&spoof_logs, "host_init.db_open_lock"),
+        1,
+        "env marker alone must never skip full host_init DB open & migrate:\n{spoof_logs}"
+    );
+    assert_eq!(
+        count_phase_finished_ok(&spoof_logs, "host_init.schema_migrate"),
+        1,
+        "{spoof_logs}"
     );
 }
