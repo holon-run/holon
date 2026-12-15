@@ -36,9 +36,12 @@ const DEADLINE: Duration = Duration::from_secs(180);
 /// The listen-first contract: a bound listener must answer `/health` within
 /// seconds of process start, even while startup recovery is still running.
 const STARTUP_PROBE_BUDGET: Duration = Duration::from_secs(30);
+const PROBE_JSON_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded wall-clock budget for retrying the read-only status probe when a
 /// child observer publication is transiently busy after readiness.
+#[cfg(target_os = "linux")]
 const TRANSIENT_STATUS_BUSY_DEADLINE: Duration = Duration::from_secs(30);
+#[cfg(target_os = "linux")]
 const TRANSIENT_STATUS_BUSY_BACKOFF: Duration = Duration::from_millis(100);
 const RUNTIME_STATUS_PROBE_PATH: &str = "/api/control/runtime/status";
 
@@ -202,7 +205,7 @@ impl Fixture {
         fs::write(home.path().join("ui/index.html"), "listen-first-ui").unwrap();
         fs::write(home.path().join("control.token"), TOKEN).unwrap();
         let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(10))
+            .timeout(PROBE_JSON_TIMEOUT)
             .build()
             .expect("blocking HTTP client");
         Self {
@@ -289,7 +292,19 @@ impl Fixture {
     }
 
     fn probe_json(&self, path: &str, bearer: bool) -> Result<(u16, Value), String> {
-        let mut request = self.client.get(format!("http://{}{path}", self.address));
+        self.probe_json_with_timeout(path, bearer, PROBE_JSON_TIMEOUT)
+    }
+
+    fn probe_json_with_timeout(
+        &self,
+        path: &str,
+        bearer: bool,
+        timeout: Duration,
+    ) -> Result<(u16, Value), String> {
+        let mut request = self
+            .client
+            .get(format!("http://{}{path}", self.address))
+            .timeout(timeout);
         if bearer {
             request = request.bearer_auth(TOKEN);
         }
@@ -355,9 +370,14 @@ fn is_transient_publication_busy(status_code: u16, body: &Value) -> bool {
 }
 
 /// Probe a status path with a bounded wall-clock retry for transient observer
-/// publication busy. Non-retryable responses are returned unchanged, while an
-/// exhausted budget returns the last status code and response body in the
-/// error instead of collapsing to a bare assertion failure.
+/// publication busy.
+///
+/// Each attempt receives the remaining wall-clock budget, so the caller can
+/// cap its request timeout and a slow response cannot extend the budget. No
+/// new attempt starts once the deadline has passed. Non-retryable responses
+/// are returned unchanged, while an exhausted budget returns the last
+/// transient-busy status code and response body in the error instead of
+/// collapsing to a bare assertion failure.
 fn probe_json_retrying_transient_busy<F>(
     path: &str,
     budget: Duration,
@@ -365,34 +385,98 @@ fn probe_json_retrying_transient_busy<F>(
     mut probe: F,
 ) -> Result<(u16, Value), String>
 where
-    F: FnMut() -> Result<(u16, Value), String>,
+    F: FnMut(Duration) -> Result<(u16, Value), String>,
 {
     let started = Instant::now();
     let deadline = started + budget;
     let mut attempts = 0usize;
+    let mut last_busy: Option<(u16, Value)> = None;
     loop {
-        let (status_code, body) = probe()?;
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(match last_busy {
+                Some((status_code, body)) => transient_busy_exhausted_error(
+                    path,
+                    status_code,
+                    &body,
+                    attempts,
+                    now.duration_since(started),
+                    budget,
+                    None,
+                ),
+                None => format!("{path}: probe budget {budget:?} exhausted before any attempt"),
+            });
+        }
+        let result = probe(remaining);
+        let now = Instant::now();
+        let (status_code, body) = match result {
+            Ok(response) => response,
+            Err(error) => {
+                return Err(match last_busy {
+                    Some((status_code, body)) if now >= deadline => transient_busy_exhausted_error(
+                        path,
+                        status_code,
+                        &body,
+                        attempts,
+                        now.duration_since(started),
+                        budget,
+                        Some(&error),
+                    ),
+                    Some((status_code, body)) => format!(
+                        "{path}: HTTP {status_code} transient publication busy after \
+                         {attempts} attempt(s), then retry probe failed: {error}; \
+                         last response: {body}"
+                    ),
+                    None => error,
+                });
+            }
+        };
         attempts += 1;
         if !is_transient_publication_busy(status_code, &body) {
             return Ok((status_code, body));
         }
-        let now = Instant::now();
+        last_busy = Some((status_code, body));
         if now >= deadline {
-            return Err(format!(
-                "{path}: HTTP {status_code} transient publication busy persisted after \
-                 {attempts} attempt(s) and {:?} (budget {:?}): {body}",
+            let (status_code, body) = last_busy.as_ref().expect("just recorded");
+            return Err(transient_busy_exhausted_error(
+                path,
+                *status_code,
+                body,
+                attempts,
                 now.duration_since(started),
                 budget,
+                None,
             ));
         }
+        let (status_code, body) = last_busy.as_ref().expect("just recorded");
+        let sleep_for = backoff.min(deadline.saturating_duration_since(now));
         eprintln!(
             "{path}: transient publication busy on attempt {attempts} (HTTP {status_code}, \
              operation={}); retrying after {}ms",
             body["context"]["operation"].as_str().unwrap_or("<missing>"),
-            backoff.as_millis(),
+            sleep_for.as_millis(),
         );
-        thread::sleep(backoff.min(deadline.saturating_duration_since(now)));
+        thread::sleep(sleep_for);
     }
+}
+
+fn transient_busy_exhausted_error(
+    path: &str,
+    status_code: u16,
+    body: &Value,
+    attempts: usize,
+    waited: Duration,
+    budget: Duration,
+    probe_error: Option<&str>,
+) -> String {
+    let probe_suffix = probe_error
+        .map(|error| format!(" (last retry probe error: {error})"))
+        .unwrap_or_default();
+    format!(
+        "{path}: HTTP {status_code} transient publication busy persisted after \
+         {attempts} attempt(s) and {waited:?} (budget {budget:?}): {body}{probe_suffix}"
+    )
 }
 
 // Minimal process-group kill without an extra dependency: SIGKILL the child.
@@ -934,7 +1018,13 @@ fn listen_first_small_fixture_reconciles_independently_and_second_boot_is_idempo
             RUNTIME_STATUS_PROBE_PATH,
             TRANSIENT_STATUS_BUSY_DEADLINE,
             TRANSIENT_STATUS_BUSY_BACKOFF,
-            || run.probe_json(RUNTIME_STATUS_PROBE_PATH, true),
+            |remaining| {
+                run.probe_json_with_timeout(
+                    RUNTIME_STATUS_PROBE_PATH,
+                    true,
+                    remaining.min(PROBE_JSON_TIMEOUT),
+                )
+            },
         )
         .expect("control runtime status");
         assert_eq!(status_code, 200, "{status_body}");
@@ -1323,7 +1413,7 @@ fn transient_publication_busy_probe_retries_until_success() {
         RUNTIME_STATUS_PROBE_PATH,
         Duration::from_secs(2),
         Duration::from_millis(1),
-        || {
+        |_remaining| {
             let response = responses
                 .get(calls)
                 .cloned()
@@ -1347,7 +1437,7 @@ fn persistent_publication_busy_probe_exhausts_budget_with_original_response() {
         RUNTIME_STATUS_PROBE_PATH,
         Duration::from_millis(30),
         Duration::from_millis(5),
-        || {
+        |_remaining| {
             calls += 1;
             Ok((503, busy_body.clone()))
         },
@@ -1416,7 +1506,7 @@ fn non_retryable_status_responses_fail_immediately_without_mask() {
             RUNTIME_STATUS_PROBE_PATH,
             Duration::from_secs(1),
             Duration::from_millis(1),
-            || {
+            |_remaining| {
                 calls += 1;
                 Ok((expected_status, expected_body.clone()))
             },
@@ -1432,7 +1522,7 @@ fn non_retryable_status_responses_fail_immediately_without_mask() {
         RUNTIME_STATUS_PROBE_PATH,
         Duration::from_secs(1),
         Duration::from_millis(1),
-        || {
+        |_remaining| {
             calls += 1;
             Err("connection reset".to_string())
         },
@@ -1440,4 +1530,59 @@ fn non_retryable_status_responses_fail_immediately_without_mask() {
     .expect_err("transport errors must propagate immediately");
     assert_eq!(calls, 1);
     assert_eq!(error, "connection reset");
+}
+
+#[test]
+fn backoff_covering_remaining_budget_does_not_retry_probe() {
+    let busy_body = transient_busy_body("child observer publication", true);
+    let mut calls = 0usize;
+    let error = probe_json_retrying_transient_busy(
+        RUNTIME_STATUS_PROBE_PATH,
+        Duration::from_millis(25),
+        Duration::from_secs(1),
+        |_remaining| {
+            calls += 1;
+            Ok((503, busy_body.clone()))
+        },
+    )
+    .expect_err("expired budget must not start another probe");
+    assert_eq!(
+        calls, 1,
+        "backoff exceeding remaining budget must not send a second probe"
+    );
+    assert!(error.contains("HTTP 503"), "{error}");
+    assert!(error.contains("runtime_db_busy"), "{error}");
+    assert!(error.contains("child observer publication"), "{error}");
+}
+
+#[test]
+fn retry_probe_timeout_is_bounded_by_remaining_budget() {
+    let busy_body = transient_busy_body("child observer publication", true);
+    let budget = Duration::from_millis(200);
+    let mut observed = Vec::new();
+    let error = probe_json_retrying_transient_busy(
+        RUNTIME_STATUS_PROBE_PATH,
+        budget,
+        Duration::from_millis(1),
+        |remaining| {
+            observed.push(remaining);
+            if observed.len() == 1 {
+                Ok((503, busy_body.clone()))
+            } else {
+                thread::sleep(remaining);
+                Err("request timed out".to_string())
+            }
+        },
+    )
+    .expect_err("retry consuming its remaining budget must fail");
+    assert_eq!(observed.len(), 2);
+    assert!(observed[0] <= budget && !observed[0].is_zero());
+    assert!(
+        observed[1] <= observed[0] && !observed[1].is_zero(),
+        "retry timeout must be bounded by remaining budget: {observed:?}"
+    );
+    assert!(error.contains("HTTP 503"), "{error}");
+    assert!(error.contains("runtime_db_busy"), "{error}");
+    assert!(error.contains("child observer publication"), "{error}");
+    assert!(error.contains("request timed out"), "{error}");
 }
