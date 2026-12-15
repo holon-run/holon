@@ -1,7 +1,7 @@
 //! Host-owned MCP credential provider backed exclusively by
 //! `$HOLON_HOME/credentials.json` (never reading or writing `~/.uxc/`).
 
-use super::{temp_dir, McpHostError};
+use super::{packages::VerifiedPackage, temp_dir, McpHostError};
 use async_trait::async_trait;
 use chrono::Utc;
 use holon_config::{
@@ -45,6 +45,7 @@ enum ProfilePurpose {
     Mcp,
     InspectHttp,
     LegacyHttp,
+    Package(Arc<VerifiedPackage>),
 }
 
 impl HolonMcpCredentialProvider {
@@ -74,6 +75,13 @@ impl HolonMcpCredentialProvider {
         let path = self.store_path.clone();
         let profile_id = self.profile_id.clone();
         let profile = if let Some((_, active)) = pending.get(&profile_id) {
+            // A package can already point at a new on-disk target. Its lock
+            // cannot authorize reuse of the previous generation's credentials.
+            if matches!(self.purpose, ProfilePurpose::Package(_)) {
+                return Err(CredentialError::Message(
+                    "package credential update pending reload".into(),
+                ));
+            }
             active.clone()
         } else {
             let store = tokio::task::spawn_blocking(move || load_credential_store_at(&path))
@@ -91,7 +99,10 @@ impl HolonMcpCredentialProvider {
                     "credential profile '{profile_id}' is not configured in Holon"
                 ))
             })?;
-        let incompatible = match self.purpose {
+        let incompatible = match &self.purpose {
+            ProfilePurpose::Package(package) => {
+                package.lock.validate_credential(Some(&profile)).is_err()
+            }
             ProfilePurpose::Mcp => profile.http_binding.is_some(),
             ProfilePurpose::InspectHttp => false,
             ProfilePurpose::LegacyHttp => {
@@ -247,6 +258,44 @@ pub(super) fn unsupported_connector_credential_headers(id: &str) -> McpHostError
 }
 
 pub(super) async fn schema_http_auth(
+    home: &Path,
+    id: &str,
+    installation: &ConnectorInstanceConfigFile,
+    lock: CredentialLock,
+) -> Result<(uxc_client::ClientAuth, Option<Arc<VerifiedPackage>>), McpHostError> {
+    // Keep the endpoint, document and lazy provider on one verified snapshot.
+    if let ConnectorTransportConfigFile::Package {
+        source,
+        id,
+        version,
+    } = &installation.transport
+    {
+        let package = Arc::new(super::packages::load_package(home, *source, id, version)?);
+        let auth = if let Some(profile_id) = &installation.credential_profile {
+            let mut provider = HolonMcpCredentialProvider::new(home, profile_id.clone(), lock)?;
+            provider.purpose = ProfilePurpose::Package(package.clone());
+            // Discovery validates now; the provider checks again on every read.
+            let pending = provider.lock.lock().await;
+            provider
+                .load_profile(&pending)
+                .await
+                .map_err(|_| uxc_mcp::McpError::Authentication)?;
+            drop(pending);
+            uxc_client::ClientAuth::Managed(ManagedCredentials::default().with_provider(provider))
+        } else {
+            package
+                .lock
+                .validate_credential(None)
+                .map_err(|_| uxc_mcp::McpError::Authentication)?;
+            uxc_client::ClientAuth::Anonymous
+        };
+        return Ok((auth, Some(package)));
+    }
+    let auth = manual_http_auth(home, id, installation, lock).await?;
+    Ok((auth, None))
+}
+
+async fn manual_http_auth(
     home: &Path,
     id: &str,
     installation: &ConnectorInstanceConfigFile,

@@ -1060,11 +1060,34 @@ async fn config_connector_package_install_configure_and_bind_from_cli() -> Resul
     assert_eq!(listed["packages"][0]["version"], "1.0.0");
     assert_eq!(counter.load(Ordering::SeqCst), fetched);
 
-    // Configure an instance from the installed package.
+    // Installation is independent of credentials; configuring bearer auth is not.
+    let missing = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "add",
+            "billing",
+            "--package",
+            "billing@1.0.0",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("bearer"));
+
     let added = edit(
         home,
         &base,
-        &["add", "billing", "--package", "billing@1.0.0"],
+        &[
+            "add",
+            "billing",
+            "--package",
+            "billing@1.0.0",
+            "--credential",
+            PROFILE,
+        ],
     )
     .await?;
     assert_eq!(added["connector_id"], "billing");

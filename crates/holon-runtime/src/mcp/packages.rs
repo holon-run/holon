@@ -20,7 +20,9 @@
 use super::McpHostError;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
-use holon_config::{ConnectorBindingConfigFile, ConnectorPackageSource};
+use holon_config::{
+    ConnectorBindingConfigFile, ConnectorPackageSource, CredentialKind, CredentialProfileFile,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -513,6 +515,32 @@ pub struct LockFileEntry {
 }
 
 impl PackageLock {
+    /// Validate the actual profile against the verified target. None means
+    /// no reference, not a missing entry in the credential store.
+    pub fn validate_credential(&self, profile: Option<&CredentialProfileFile>) -> Result<()> {
+        match (self.auth_type.as_str(), profile) {
+            ("none", None) => Ok(()),
+            ("none", Some(_)) => bail!("anonymous package cannot have a credential profile"),
+            ("bearer", Some(profile))
+                if profile.kind == CredentialKind::BearerToken
+                    && !profile.material.is_empty()
+                    && profile.material.bytes().all(|byte| byte.is_ascii_graphic())
+                    && profile.username.is_none()
+                    && profile.password.is_none()
+                    && profile.fields.is_empty()
+                    && profile.headers.is_empty()
+                    && profile.http_binding.is_none()
+                    && profile.oauth.is_none() =>
+            {
+                Ok(())
+            }
+            ("bearer", _) => bail!(
+                "package requires a bearer token profile without other credentials or mappings"
+            ),
+            _ => bail!("unsupported package authentication type"),
+        }
+    }
+
     /// Version-local relative path of a catalog file entry.
     pub fn local_relative_path(&self, entry: &LockFileEntry) -> Result<String> {
         let prefix = format!("{}/{}/", self.id, self.version);
