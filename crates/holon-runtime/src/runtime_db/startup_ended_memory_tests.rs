@@ -511,6 +511,67 @@ impl Fixture {
 }
 
 #[test]
+fn interruption_budget_counts_foreign_recovery_without_scanning_unrelated_audits() -> Result<()> {
+    let f = Fixture::new()?;
+    f.admit_original_command()?;
+    f.db.transaction(|tx| {
+        let query = interruption_material_query(INTERRUPTION_AUDIT_MATERIAL);
+        let inspect = || -> Result<_> {
+            let mut statement = tx.prepare(&query)?;
+            let material = statement.query_row(
+                params![
+                    f.source.agent_id,
+                    f.source.id,
+                    f.binding.key().actual_dispatch_turn_id
+                ],
+                |row| Ok((row.get::<_, usize>(0)?, row.get::<_, usize>(1)?)),
+            )?;
+            Ok((
+                material,
+                statement.get_status(rusqlite::StatementStatus::FullscanStep),
+            ))
+        };
+        let (original, _) = inspect()?;
+        tx.execute(
+            "INSERT INTO audit_events(audit_event_id,agent_id,kind,created_at,data_json)
+             VALUES ('foreign', 'other', 'scheduler_execution_recovered', ?1,
+                     json_object('data',json_object('activation_id',?2)))",
+            params![
+                f.at.to_rfc3339(),
+                format!("activation:message:{}", f.source.id)
+            ],
+        )?;
+        let (foreign, steps) = inspect()?;
+        assert_eq!(foreign.0, original.0 + 1);
+        assert!(foreign.1 > original.1);
+        // Sizing hints aren't rejection thresholds. Count the full payload;
+        // only arithmetic overflow fails the proof-material preflight.
+        let small = startup_interruption_proof_material_tx(tx, &f.binding)?;
+        tx.execute(
+            "UPDATE audit_events SET data_json=json_set(data_json,'$.padding',?1)
+             WHERE audit_event_id='foreign'",
+            ["x".repeat(65_537)],
+        )?;
+        let large = startup_interruption_proof_material_tx(tx, &f.binding)?;
+        assert_eq!(
+            large,
+            (small.0 + 65_537 + r#","padding":"""#.len(), small.1)
+        );
+        assert!(add_proof_material(&mut (usize::MAX, 0), large.0, large.1).is_err());
+        assert!(add_proof_material(&mut (0, usize::MAX), large.0, large.1).is_err());
+        let (padded, _) = inspect()?;
+        tx.execute(
+            "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<512)
+             INSERT INTO audit_events(audit_event_id,agent_id,kind,created_at,data_json)
+             SELECT 'noise:'||i, ?1, 'scheduler_diagnostic', ?2, '{}' FROM seq",
+            params![f.source.agent_id, f.at.to_rfc3339()],
+        )?;
+        assert_eq!(inspect()?, (padded, steps));
+        Ok(())
+    })
+}
+
+#[test]
 fn offline_presettled_attempt_with_scheduler_audit_authorizes_startup_interruption() -> Result<()> {
     let f = Fixture::with_source_turn_at(false, None, Utc::now() - chrono::Duration::hours(1))?;
     f.admit_original_command()?;
@@ -697,6 +758,20 @@ fn exclusive_startup_interrupt_authorization_survives_posture_tx_but_not_session
         .is_err());
     f.clear_original_posture()?;
     f.db.transaction(|tx| token.validate_tx(tx, f.binding.key(), f.binding.invocation()))?;
+    // The posture commit is not authority for Finish. Simulate a change
+    // between selection and the writer's validation, then restore the fixture.
+    for sql in [
+        "DELETE FROM audit_events WHERE audit_event_id='audit:startup-interrupted-turn:'||?1",
+        "UPDATE dispatch_memory_checkpoints SET seed_digest=lower(hex(zeroblob(32))) WHERE turn_id=?1",
+        "UPDATE agent_identities SET payload_json=json_set(payload_json,'$.incarnation',2)
+         WHERE agent_id=(SELECT agent_id FROM turn_records WHERE turn_id=?1)",
+    ] {
+        let mut connection = f.db.connection()?;
+        let tx = connection.transaction()?;
+        assert_eq!(tx.execute(sql, [&f.binding.key().actual_dispatch_turn_id])?, 1);
+        assert!(token.validate_tx(&tx, f.binding.key(), f.binding.invocation()).is_err(), "{sql}");
+        tx.rollback()?;
+    }
     let serialized = serde_json::to_value(&token)?;
     assert!(serialized.get("activity").is_none());
     let other = Fixture::new()?;

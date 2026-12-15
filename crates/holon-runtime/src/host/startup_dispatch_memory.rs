@@ -2391,6 +2391,15 @@ mod tests {
     #[tokio::test]
     async fn startup_finish_lost_ack_recovers_after_session_drop_without_erasing_global_report(
     ) -> Result<()> {
+        interrupt_checkpoint(false).await
+    }
+
+    #[tokio::test]
+    async fn startup_restart_after_posture_only_finishes_the_original_checkpoint() -> Result<()> {
+        interrupt_checkpoint(true).await
+    }
+
+    async fn interrupt_checkpoint(stop_after_posture: bool) -> Result<()> {
         let (_home, host) = host()?;
         let binding = seed_started_dispatch(&host)?;
         let mut published = host.subscribe_events();
@@ -2471,6 +2480,41 @@ mod tests {
             let actual = host
                 .commit_startup_phase(&mut reservations, &posture, &selected.identity, &request)?
                 .unwrap();
+            if stop_after_posture {
+                drop(session);
+                drop(lease);
+                drop(handoff);
+                drop(reservations);
+                let config = host.config().as_ref().clone();
+                drop(host);
+                let restarted =
+                    RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
+                let admission = AcceptedStartupRecovery {
+                    host: Arc::downgrade(&restarted.inner),
+                };
+                let connection = restarted.runtime_db().connection()?;
+                let counts = || {
+                    connection.query_row(
+                        "SELECT (SELECT count(*) FROM input_mutation_receipts),
+                         (SELECT count(*) FROM episode_memory_results WHERE agent_id=?1),
+                         (SELECT state FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND turn_id=?2)",
+                        params![scope.agent_id, binding.key().actual_dispatch_turn_id],
+                        |r| Ok((r.get::<_,usize>(0)?, r.get::<_,usize>(1)?, r.get::<_,String>(2)?)),
+                    )
+                };
+                let (before, results, checkpoint) = counts()?;
+                assert_eq!(results, 0);
+                assert_ne!(checkpoint, "done");
+                for _ in 0..2 {
+                    let report = restarted
+                        .recover_startup_dispatch_memory_inner(&admission, None)
+                        .await?;
+                    assert_eq!(report.interrupted_execution_attempts, 0);
+                    assert_eq!(counts()?, (before + 1, 1, "done".into()));
+                    restarted.finish_startup_recovery_report();
+                }
+                return Ok(());
+            }
             let frozen = frozen_memory();
             let audit_event_id = frozen.audit_event_id.clone();
             let finish = PreparedInputTransition::terminal(
@@ -2698,6 +2742,20 @@ mod tests {
             )
             .await?;
         assert!(reservations[0].recovery()?.is_none());
+        drop(reservations);
+        let replay = host
+            .runtime_db()
+            .transitions_in_scope(&scope)
+            .commit_prepared_transition(&prepared)?;
+        assert!(matches!(replay, InputMutationExecution::Replayed { .. }));
+        for event in &receipt.outcome.scopes[0].audit_events {
+            let count: usize = host.runtime_db().connection()?.query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE audit_event_id=?1",
+                [&event.id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 1);
+        }
         assert!(published.try_recv().is_err());
         assert!(tokio::time::timeout(
             std::time::Duration::from_millis(10),

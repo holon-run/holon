@@ -903,7 +903,7 @@ mod startup_observation_tests {
     ) -> Result<()> {
         let home = tempfile::tempdir()?;
         let config = test_config(&home)?;
-        // Seed a current DB, then rewind the latest migration (v140) so
+        // Seed a current DB, then rewind the latest migration (v141) so
         // reopening triggers a real cross-version backup + migration.
         {
             let db = RuntimeDb::open_and_migrate(
@@ -911,8 +911,8 @@ mod startup_observation_tests {
                 config.runtime_db_lock_path(),
             )?;
             db.connection()?.execute_batch(
-                "DROP INDEX idx_startup_tombstone_exceptions;
-                 DELETE FROM schema_migrations WHERE version = 140;",
+                "DROP INDEX idx_audit_events_execution_recovered;
+                 DELETE FROM schema_migrations WHERE version = 141;",
             )?;
         }
 
@@ -948,7 +948,7 @@ mod startup_observation_tests {
         );
         assert!(
             logs.contains("finished runtime database migration")
-                && logs.contains("migration_version=140"),
+                && logs.contains("migration_version=141"),
             "cross-version upgrade must emit existing migration timing log:\n{logs}"
         );
         let schema_counters = find_line(&logs, "storage_prepare.schema_migrate", "counters")
@@ -1528,7 +1528,7 @@ mod startup_observation_tests {
             host.shutdown().await?;
         }
 
-        // 3. Cross-version upgrade needed: rewind v140 -> exactly 1 backup + 1 migration during storage_prepare, 0 host_init opens.
+        // 3. Cross-version upgrade needed: rewind v141 -> exactly 1 backup + 1 migration during storage_prepare, 0 host_init opens.
         {
             {
                 let db = RuntimeDb::open_and_migrate(
@@ -1537,8 +1537,8 @@ mod startup_observation_tests {
                 )?;
                 let conn = db.connection()?;
                 conn.execute_batch(
-                    "DROP INDEX idx_startup_tombstone_exceptions;
-                     DELETE FROM schema_migrations WHERE version = 140;",
+                    "DROP INDEX idx_audit_events_execution_recovered;
+                     DELETE FROM schema_migrations WHERE version = 141;",
                 )?;
             }
             let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
@@ -1557,7 +1557,7 @@ mod startup_observation_tests {
                     .matches("finished runtime database migration")
                     .count(),
                 1,
-                "cross-version upgrade must apply migration v140 exactly once:\n{prep_logs}"
+                "cross-version upgrade must apply migration v141 exactly once:\n{prep_logs}"
             );
             assert_eq!(
                 prep_logs
@@ -1808,8 +1808,8 @@ mod startup_observation_tests {
                     config.runtime_db_lock_path(),
                 )?;
                 db.connection()?.execute_batch(
-                    "DROP INDEX idx_startup_tombstone_exceptions;
-                     DELETE FROM schema_migrations WHERE version = 140;",
+                    "DROP INDEX idx_audit_events_execution_recovered;
+                     DELETE FROM schema_migrations WHERE version = 141;",
                 )?;
             }
 
@@ -1845,7 +1845,7 @@ mod startup_observation_tests {
                 RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path()).is_ok(),
                 "failed preparation must release maintenance lease"
             );
-            // Verify schema remained at v139 and the index was not created.
+            // Verify schema remained at v140 and index was not created.
             {
                 let conn = rusqlite::Connection::open_with_flags(
                     config.runtime_db_path(),
@@ -1855,9 +1855,9 @@ mod startup_observation_tests {
                     conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                         r.get(0)
                     })?;
-                assert_eq!(max_ver, 139);
+                assert_eq!(max_ver, 140);
                 let index_exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_startup_tombstone_exceptions')",
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_audit_events_execution_recovered')",
                     [],
                     |r| r.get(0),
                 )?;

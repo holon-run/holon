@@ -18,6 +18,39 @@ fn extended_code(error: &rusqlite::Error) -> Option<i32> {
 }
 
 #[test]
+fn recovered_execution_index_upgrades_and_reopens_without_parsing_audits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("runtime.sqlite");
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.name == "startup_recovered_execution_audit_index")
+        .unwrap();
+    let mut db = file_connection(&path)?;
+    ensure_migration_table(&db)?;
+    db.execute_batch(
+        "CREATE TABLE audit_events(audit_event_id TEXT PRIMARY KEY, kind TEXT, data_json TEXT);
+         INSERT INTO audit_events VALUES ('old','scheduler_execution_recovered','{');",
+    )?;
+    apply_migration(&mut db, migration, unexpected_runtime_backfill)?;
+    drop(db);
+
+    let mut db = file_connection(&path)?;
+    apply_migration(&mut db, migration, unexpected_runtime_backfill)?;
+    db.execute(
+        "INSERT INTO audit_events VALUES ('new','scheduler_execution_recovered','{')",
+        [],
+    )?;
+    let count: usize = db.query_row(
+        "SELECT COUNT(*) FROM audit_events INDEXED BY idx_audit_events_execution_recovered
+         WHERE kind='scheduler_execution_recovered' AND data_json='{'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 2);
+    Ok(())
+}
+
+#[test]
 fn deferred_read_then_concurrent_write_observes_busy_snapshot() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("runtime.sqlite");
