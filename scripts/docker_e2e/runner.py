@@ -44,6 +44,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MANIFEST = ROOT / "tests/e2e/docker/manifest.json"
 OPENAI_STUB_ROOT = ROOT / "tests/e2e/docker/openai_stub"
 OPENAI_STUB_IMAGE = "holon-openai-responses-stub:local"
+UPGRADE_SNAPSHOT_READER = ROOT / "scripts/docker_e2e/upgrade_snapshot.py"
 DEFAULT_MODEL = "deepseek/deepseek-v4-flash"
 OFFLINE_MODEL_CREDENTIAL_ENV = "DEEPSEEK_API_KEY"
 OFFLINE_MODEL_CREDENTIAL = "docker-e2e-offline-provider-unused"
@@ -2762,6 +2763,11 @@ class CaseHarness:
             revision = connection.execute(
                 "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"
             ).fetchone()[0]
+            migrations = sqlite_rows(
+                connection,
+                "SELECT version, name, applied_at FROM schema_migrations "
+                "ORDER BY version",
+            )
         finally:
             connection.close()
         require(
@@ -2770,86 +2776,79 @@ class CaseHarness:
         )
         write_json(
             self.evidence / f"{label}-fresh-schema-revision.json",
-            {"schema_revision": revision},
+            {
+                "schema_revision": revision,
+                "schema_migrations": migrations,
+                "database_path": str(database),
+                "volume": volume,
+                "image": image,
+                "read_mode": "sqlite-read-only-at-rest",
+            },
         )
         return revision
 
+    def ensure_snapshot_reader_image(self) -> None:
+        """Guarantee the Python helper image used for consistent DB reads."""
+        result = self.docker("inspect", OPENAI_STUB_IMAGE, check=False)
+        if result.returncode == 0:
+            return
+        run(
+            ["docker", "build", "--tag", OPENAI_STUB_IMAGE, str(OPENAI_STUB_ROOT)],
+            capture=False,
+        )
+
     def upgrade_db_snapshot(self, label: str, marker: str) -> dict[str, Any]:
+        """Sample upgrade validation items from the live volume consistently.
+
+        A helper container mounts the runtime volume read-only and reads every
+        validation item inside one SQLite read-only transaction, so a WAL
+        commit landing between item queries cannot split the view. The online
+        database is never copied out file by file, no checkpoint is forced,
+        and collection failures fail closed instead of falling back to stale
+        file copies.
+        """
         snapshot_dir = self.evidence / f"{label}-runtime-state"
         if snapshot_dir.exists():
             shutil.rmtree(snapshot_dir)
         snapshot_dir.mkdir(parents=True)
-        for name in ("runtime.sqlite", "runtime.sqlite-wal", "runtime.sqlite-shm"):
-            self.docker(
-                "cp",
-                f"{self.container}:/var/lib/holon/state/{name}",
-                str(snapshot_dir / name),
-                check=name == "runtime.sqlite",
-                timeout=RUNTIME_DB_COPY_TIMEOUT_SECONDS,
-            )
-        self.publish_snapshot_readable(snapshot_dir)
-        connection = sqlite3.connect(
-            f"file:{snapshot_dir / 'runtime.sqlite'}?mode=ro", uri=True
+        self.ensure_snapshot_reader_image()
+        output = snapshot_dir / "upgrade-db.json"
+        result = self.docker(
+            "run",
+            "--rm",
+            *host_user_args(),
+            "--volume",
+            f"{self.volume}:/var/lib/holon:ro",
+            "--volume",
+            f"{snapshot_dir.resolve()}:/snapshot",
+            "--volume",
+            f"{UPGRADE_SNAPSHOT_READER}:/reader/upgrade_snapshot.py:ro",
+            "--entrypoint",
+            "python3",
+            OPENAI_STUB_IMAGE,
+            "/reader/upgrade_snapshot.py",
+            marker,
+            "/snapshot/upgrade-db.json",
+            timeout=RUNTIME_DB_COPY_TIMEOUT_SECONDS,
         )
-        connection.row_factory = sqlite3.Row
-        try:
-            has_baseline = connection.execute(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master "
-                "WHERE type = 'table' AND name = 'schema_migration_baselines')"
-            ).fetchone()[0]
-            has_canonical_relations = connection.execute(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master "
-                "WHERE type = 'table' AND name = 'agent_durability_records')"
-            ).fetchone()[0]
-            snapshot = {
-                "integrity_check": connection.execute(
-                    "PRAGMA integrity_check"
-                ).fetchone()[0],
-                "schema_revision": connection.execute(
-                    "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"
-                ).fetchone()[0],
-                "agent_ids": [
-                    row[0]
-                    for row in connection.execute(
-                        "SELECT agent_id FROM agent_states ORDER BY agent_id"
-                    )
-                ],
-                "canonical_relation_agents": (
-                    [
-                        row[0]
-                        for row in connection.execute(
-                            "SELECT DISTINCT agent_id FROM agent_durability_records "
-                            "ORDER BY agent_id"
-                        )
-                    ]
-                    if has_canonical_relations
-                    else []
-                ),
-                "messages": sqlite_rows(
-                    connection,
-                    "SELECT evidence_id, message_id, turn_id, payload_json "
-                    "FROM messages WHERE payload_json LIKE ? ORDER BY created_at",
-                    (f"%{marker}%",),
-                ),
-                "briefs": sqlite_rows(
-                    connection,
-                    "SELECT evidence_id, message_id, turn_id, payload_json "
-                    "FROM briefs WHERE payload_json LIKE ? ORDER BY created_at",
-                    (f"%{marker}%",),
-                ),
-                "baseline": (
-                    sqlite_rows(
-                        connection,
-                        "SELECT baseline_id, source_version, target_version, "
-                        "covered_versions_json, schema_fingerprint "
-                        "FROM schema_migration_baselines",
-                    )
-                    if has_baseline
-                    else []
-                ),
-            }
-        finally:
-            connection.close()
+        require(
+            result.returncode == 0,
+            f"upgrade database snapshot collection failed for {label}: "
+            + (result.stderr or result.stdout or "docker helper produced no output").strip(),
+        )
+        require(
+            output.is_file(),
+            f"upgrade database snapshot helper produced no report for {label}",
+        )
+        snapshot = json.loads(output.read_text())
+        snapshot["container"] = self.container
+        snapshot["volume"] = self.volume
+        snapshot["image"] = self.image
+        snapshot["reader_image"] = OPENAI_STUB_IMAGE
+        require(
+            snapshot.get("status") == "ok",
+            f"upgrade database snapshot collection failed for {label}: {snapshot}",
+        )
         write_json(self.evidence / f"{label}-upgrade-db.json", snapshot)
         return snapshot
 
@@ -2864,6 +2863,7 @@ def sqlite_rows(
     query: str,
     parameters: tuple[Any, ...] = (),
 ) -> list[dict[str, Any]]:
+    connection.row_factory = sqlite3.Row
     return [dict(row) for row in connection.execute(query, parameters).fetchall()]
 
 
@@ -3867,6 +3867,67 @@ def require_previous_schema_revision(snapshot: dict[str, Any]) -> int:
     return revision
 
 
+def upgrade_schema_mismatch_report(
+    migrated: dict[str, Any], fresh_evidence: dict[str, Any]
+) -> dict[str, Any]:
+    """Diagnose a trusted-view revision mismatch without guessing causes.
+
+    ``migrated`` is the consistent-read snapshot of the upgraded volume and
+    ``fresh_evidence`` is the same candidate image's own fresh-volume
+    migration record. The report names the last committed migration, the
+    first fresh migration missing from the upgraded volume, and the known
+    migration errors (recorded as ``"unknown"`` when no source exists).
+    """
+    migrated_versions = {
+        row.get("version") for row in migrated.get("schema_migrations") or []
+    }
+    fresh_migrations = fresh_evidence.get("schema_migrations") or []
+    missing = [
+        row
+        for row in fresh_migrations
+        if row.get("version") not in migrated_versions
+    ]
+    return {
+        "last_committed_version": migrated.get("schema_revision"),
+        "expected_fresh_revision": fresh_evidence.get("schema_revision"),
+        "first_missing_migration": missing[0] if missing else None,
+        "missing_migration_count": len(missing),
+        "migration_errors": "unknown",
+        "migrated_sampled_via": migrated.get("read_mode"),
+    }
+
+
+def require_upgrade_schema_revision(
+    harness: "CaseHarness",
+    label: str,
+    migrated: dict[str, Any],
+    fresh_revision: int,
+    fresh_evidence_path: Path | None = None,
+) -> None:
+    """Fail with a classified mismatch report when the trusted view is stale.
+
+    ``fresh_evidence_path`` carries the same candidate image's fresh-volume
+    migration record when it exists; callers without recorded evidence still
+    get revision-level mismatch classification.
+    """
+    fresh_evidence: dict[str, Any] = {"schema_revision": fresh_revision}
+    if fresh_evidence_path is not None and fresh_evidence_path.is_file():
+        fresh_evidence = json.loads(fresh_evidence_path.read_text())
+    if migrated.get("schema_revision") == fresh_revision:
+        return
+    report = upgrade_schema_mismatch_report(migrated, fresh_evidence)
+    write_json(
+        harness.evidence / f"{label}-version-mismatch.json",
+        report,
+    )
+    require(
+        False,
+        f"candidate did not migrate the upgraded database to its own schema "
+        f"revision {fresh_evidence.get('schema_revision')} "
+        f"(trusted view sampled via {migrated.get('read_mode')}): {report}",
+    )
+
+
 def run_runtime_agent_lifecycle_case(
     harness: CaseHarness, case: dict[str, Any]
 ) -> None:
@@ -4198,10 +4259,12 @@ def run_runtime_upgrade_previous_release_case(
         migrated["integrity_check"] == "ok",
         f"migrated database is invalid: {migrated}",
     )
-    require(
-        migrated["schema_revision"] == candidate_schema_revision,
-        "candidate did not migrate the upgraded database to its own schema "
-        f"revision {candidate_schema_revision}: {migrated}",
+    require_upgrade_schema_revision(
+        harness,
+        "upgrade-v030-migrated",
+        migrated,
+        candidate_schema_revision,
+        harness.evidence / "upgrade-v030-candidate-fresh-fresh-schema-revision.json",
     )
     require(
         candidate_schema_revision >= old_schema_revision,
