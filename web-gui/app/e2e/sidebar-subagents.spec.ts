@@ -460,7 +460,9 @@ test("sidebar activity ordering, inline attention, unified 1-level subagent list
   });
   await expect(sub2Entry).toHaveCount(1);
   await expect(sub2Entry).toHaveAttribute("data-attention-tone", "attention");
-  await expect(sub2Entry.locator(".agent-row-meta.is-attention.tone-attention")).toContainText("Approve deploy");
+  await expect(sub2Entry.locator(".agent-row-status-dot")).toHaveAttribute("data-tone", "attention");
+  await expect(sub2Entry.locator(".agent-row-meta")).toContainText("Approve deploy");
+  await expect(sub2Entry.locator(".agent-row-meta.is-attention")).toHaveCount(0);
   await expect(sub2Entry).toContainText("via pr/5182:lead");
   await expect(sub2Entry.locator(".needs-you-badge")).toHaveCount(0);
 

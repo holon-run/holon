@@ -10001,14 +10001,6 @@ code {
   box-shadow: none;
 }
 
-.agent-row-meta.is-attention.tone-attention {
-  color: color-mix(in srgb, var(--warning, #b45309) 92%, var(--text));
-}
-
-.agent-row-meta.is-attention.tone-danger {
-  color: var(--danger);
-}
-
 .agent-avatar-wrap {
   position: relative;
   display: inline-flex;
