@@ -1,6 +1,7 @@
 -- 1. Per-agent O(1) monotonic watermarks, quota counters, and wake gate state.
 CREATE TABLE inbox_agent_state (
     owner_agent_id           TEXT PRIMARY KEY,
+    wake_instance            TEXT NOT NULL DEFAULT '',
     head_position            INTEGER NOT NULL DEFAULT 0,
     retained_floor_position  INTEGER NOT NULL DEFAULT 0,
     -- Highest position whose wake_class permits waking (`windowed` or `immediate`).
@@ -74,6 +75,7 @@ CREATE TABLE inbox_entries (
     group_key           TEXT,
     wake_class          TEXT NOT NULL DEFAULT 'immediate', -- 'immediate' | 'windowed' | 'record_only'
     wake_filter_suppressed INTEGER NOT NULL DEFAULT 0,
+    wake_eligible       INTEGER NOT NULL DEFAULT 0,
     summary             TEXT NOT NULL,
     payload_size        INTEGER NOT NULL DEFAULT 0,
     provenance_json     TEXT NOT NULL,

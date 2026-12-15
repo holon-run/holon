@@ -135,7 +135,7 @@ fn runtime_state_blocker_tx(
             | crate::types::AgentStatus::Stopped
     ) || state.current_run_id.is_some()
         || state.sleeping_until.is_some()
-        || state.pending_wake_hint.is_some()
+        || state.has_pending_wake()
     {
         return Ok(Some(CleanupBlocker::RuntimeExecutionOrWake));
     }

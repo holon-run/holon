@@ -306,6 +306,8 @@ pub struct AgentState {
     pub acp_model: Option<Box<crate::wire::AcpModelView>>,
     #[serde(default)]
     pub pending_wake_hint: Option<PendingWakeHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_wake: Option<Box<InboxWakeBatch>>,
     #[serde(default)]
     pub attached_workspaces: Vec<String>,
     #[serde(default)]
@@ -593,6 +595,16 @@ pub struct AgentTokenUsageSummary {
 }
 
 impl AgentState {
+    pub fn pending_inbox_wake(&self) -> Option<&InboxWakeBatch> {
+        self.inbox_wake
+            .as_deref()
+            .filter(|batch| batch.after < batch.through)
+    }
+
+    pub fn has_pending_wake(&self) -> bool {
+        self.pending_wake_hint.is_some() || self.pending_inbox_wake().is_some()
+    }
+
     pub fn set_timezone(&mut self, timezone: Option<&str>) -> anyhow::Result<()> {
         if let Some(timezone) = timezone {
             crate::timezone::parse_timezone(timezone)?;
@@ -622,6 +634,7 @@ impl AgentState {
             acp_session_state: None,
             acp_model: None,
             pending_wake_hint: None,
+            inbox_wake: None,
             attached_workspaces: Vec::new(),
             active_workspace_entry: None,
             worktree_session: None,
@@ -699,6 +712,26 @@ pub struct AgentExecutionDriver {
 impl AgentExecutionDriver {
     pub fn is_native(&self) -> bool {
         self.kind == AgentExecutionDriverKind::Native
+    }
+}
+
+/// One agent-local cursor. `(after, through]` is owed; after settlement
+/// retain the empty range so a failed bridge discharge cannot replay it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxWakeBatch {
+    pub instance: String,
+    pub after: u64,
+    pub through: u64,
+    pub accepted_at: DateTime<Utc>,
+    pub attempts: u64,
+    pub retry_at: Option<DateTime<Utc>>,
+}
+
+impl InboxWakeBatch {
+    pub fn settle(&mut self) {
+        self.after = self.through;
+        self.retry_at = None;
+        self.attempts = 0;
     }
 }
 

@@ -18,6 +18,8 @@ mod issue4800_write_lock_history;
 #[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod message_dispatch;
 // Shared startup fixtures stay visible even when their own tests are not built.
+#[cfg(holon_lib_test_shard = "a")]
+mod inbox_wake_batches;
 mod runtime_state;
 #[cfg(holon_lib_test_shard = "a")]
 mod runtime_time;

@@ -116,6 +116,7 @@ pub(crate) use scheduling_output::{
 };
 pub(crate) use state_mutation::{derive_scheduler_read, ColdSchedulerFacts, SchedulerReadDomains};
 pub(crate) use task_reads::scheduler_task_request;
+mod inbox_wake;
 pub(crate) mod resident_state;
 #[doc(hidden)]
 pub mod resident_task;
@@ -5651,6 +5652,18 @@ impl RuntimeHandle {
                 if !waiting.is_current(&guard)? || waiting.has_eligible_input(&guard) {
                     return Ok(TransitionCommit::default());
                 }
+                if let Some(batch) = waiting.inbox.as_deref() {
+                    if guard.state.pending_inbox_wake() != Some(batch)
+                        || guard.state.current_run_id.is_some()
+                        || guard.state.projection_recovery_pause.is_some()
+                        || !matches!(
+                            guard.state.status,
+                            AgentStatus::Booting | AgentStatus::AwakeIdle | AgentStatus::Asleep
+                        )
+                    {
+                        return Ok(TransitionCommit::default());
+                    }
+                }
             }
             anyhow::ensure!(
                 !self.inner.shutdown_requested.load(Ordering::SeqCst),
@@ -5689,6 +5702,22 @@ impl RuntimeHandle {
                 .is_none();
             let expected_persisted_state = guard.committed_state().clone();
             let mut committed_state = guard.state.clone();
+            if let Some(batch) = idle_replies.and_then(|waiting| waiting.inbox.as_deref()) {
+                // Commit the fulfilled watermark, message and evidence together.
+                committed_state
+                    .inbox_wake
+                    .as_mut()
+                    .expect("checked above")
+                    .settle();
+                audit_events.push(AuditEvent::legacy(
+                    "system_tick_emitted",
+                    serde_json::json!({
+                        "subsystem": "wake_hint",
+                        "wake_hint": message.metadata.as_ref().and_then(|m| m.get("wake_hint")),
+                        "inbox_batch": batch,
+                    }),
+                ));
+            }
             let discard_due_to_stop = committed_state.status == AgentStatus::Stopped;
             if matches!(&message.origin, MessageOrigin::System { subsystem } if subsystem == "subagent_reclamation")
             {
@@ -6569,6 +6598,7 @@ impl RuntimeHandle {
                         guard.state.clone()
                     };
                     state.pending_wake_hint = guard.state.pending_wake_hint.clone();
+                    state.inbox_wake = guard.state.inbox_wake.clone();
                     if prepared.delivery == crate::tool::tools::wait_for::WaitForDeliveryArg::Final
                     {
                         if let Some(brief) = prepared
@@ -7677,6 +7707,16 @@ impl RuntimeHandle {
                             .runtime_db
                             .next_provider_queue_recheck_at(&idle_read.state.id)?,
                         idle_read.work.next_wait_recheck_at()?,
+                        idle_read
+                            .state
+                            .pending_inbox_wake()
+                            // A deadline can expire while preparing this read.
+                            // Keep it so the loop immediately retries in that case.
+                            .filter(|_| {
+                                idle_read.state.projection_recovery_pause.is_none()
+                                    && idle_read.state.current_run_id.is_none()
+                            })
+                            .and_then(|batch| batch.retry_at),
                         self.next_queued_available_retry_at(
                             idle_read.projection.queued_runnable_work_items.iter(),
                         )?,

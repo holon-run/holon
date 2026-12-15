@@ -601,6 +601,33 @@ impl RuntimeHandle {
         clock: Arc<dyn Clock>,
         runtime_db: Option<RuntimeDb>,
     ) -> Result<Self> {
+        Self::new_test_runtime(
+            agent_id,
+            data_dir,
+            initial_workspace,
+            callback_base_url,
+            provider,
+            default_agent_id,
+            context_config,
+            clock,
+            runtime_db,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_test_runtime(
+        agent_id: impl Into<String>,
+        data_dir: PathBuf,
+        initial_workspace: impl Into<InitialWorkspaceBinding>,
+        callback_base_url: String,
+        provider: Arc<dyn AgentProvider>,
+        default_agent_id: String,
+        context_config: ContextConfig,
+        clock: Arc<dyn Clock>,
+        runtime_db: Option<RuntimeDb>,
+        host_bridge: Option<RuntimeHostBridge>,
+    ) -> Result<Self> {
         let base_context_config = context_config.clone();
         // Same hermetic rule as `new`: no ambient user-home binding here.
         let user_home_dir = None;
@@ -621,7 +648,7 @@ impl RuntimeHandle {
             crate::web::WebConfig::default(),
             None,
             runtime_db,
-            None,
+            host_bridge,
             None,
             clock,
         )

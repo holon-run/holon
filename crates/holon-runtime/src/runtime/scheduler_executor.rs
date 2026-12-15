@@ -336,6 +336,8 @@ struct CanonicalClaimObservation {
 pub(super) struct WaitingReplyQueue {
     pub(super) ids: std::collections::BTreeSet<String>,
     pub(super) token: Option<super::mutation_owner::PublicationToken>,
+    /// Filled only by internal Inbox emission, never from message metadata.
+    pub(super) inbox: Option<Box<crate::types::InboxWakeBatch>>,
 }
 
 impl WaitingReplyQueue {
@@ -1043,7 +1045,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 "previous_run_id": previous_state.current_run_id,
                 "next_status": recovered_state.status,
                 "queue_len": guard.queue.len(),
-                "pending_wake_hint": recovered_state.pending_wake_hint.is_some(),
+                "pending_wake_hint": recovered_state.has_pending_wake(),
                 "handle_disposition": "missing",
             }),
         );
@@ -1077,7 +1079,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         let previous_status = guard.state.status.clone();
         let previous_run_id = guard.state.current_run_id.clone();
         let previous_sleeping_until = guard.state.sleeping_until;
-        let previous_pending_wake_hint = guard.state.pending_wake_hint.is_some();
+        let previous_pending_wake_hint = guard.state.has_pending_wake();
         let mut aborted_run_id = None;
         let mut occupancy_to_release = None;
 
@@ -1119,10 +1121,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     format!("previous_sleeping_until={previous_sleeping_until:?}"),
                     format!("next_sleeping_until={:?}", guard.state.sleeping_until),
                     format!("previous_pending_wake_hint={previous_pending_wake_hint}"),
-                    format!(
-                        "next_pending_wake_hint={}",
-                        guard.state.pending_wake_hint.is_some()
-                    ),
+                    format!("next_pending_wake_hint={}", guard.state.has_pending_wake()),
                     format!("aborted_run_id={aborted_run_id:?}"),
                     format!("occupancy_to_release={occupancy_to_release:?}"),
                 ],
@@ -1205,7 +1204,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         };
         if state.status != AgentStatus::Asleep
             || state.pending != 0
-            || state.pending_wake_hint.is_some()
+            || state.has_pending_wake()
             || state.current_run_id.is_some()
             || state
                 .current_turn_id
@@ -5858,7 +5857,7 @@ pub(super) fn apply_bootstrap_recovered_projection(
     let previous_run_id = state.current_run_id.clone();
     state.current_run_id = None;
 
-    if state.pending > 0 || facts.queued_messages > 0 || state.pending_wake_hint.is_some() {
+    if state.pending > 0 || facts.queued_messages > 0 || state.has_pending_wake() {
         state.status = AgentStatus::AwakeIdle;
     } else if matches!(
         state.status,

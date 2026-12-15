@@ -489,6 +489,8 @@ pub struct BindingHealth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueWake {
     pub owner_agent_id: String,
+    pub instance: String,
+    pub after_position: u64,
     pub eligible_wake_position: u64,
     pub through_position: u64,
 }

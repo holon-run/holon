@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 const APPLICATION_ID: i64 = 0x4849_4e42;
-const CURRENT_VERSION: i64 = 5;
+const CURRENT_VERSION: i64 = 6;
 
 fn legacy_database(conn: &Connection, version: i64) {
     // Build actual historical schemas, never by stamping a current schema.
@@ -21,6 +21,9 @@ fn legacy_database(conn: &Connection, version: i64) {
     if version >= 4 {
         conn.execute_batch(include_str!("fixtures/schema_v4_migration.sql"))
             .unwrap();
+    }
+    if version >= 5 {
+        conn.execute_batch("ALTER TABLE inbox_entries ADD COLUMN wake_filter_suppressed INTEGER NOT NULL DEFAULT 0").unwrap();
     }
     conn.pragma_update(None, "application_id", APPLICATION_ID)
         .unwrap();

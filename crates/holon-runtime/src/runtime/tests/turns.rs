@@ -1,7 +1,6 @@
 use super::super::*;
 use super::support::*;
 
-use crate::ingress::WakeHint;
 use crate::tool::ApplyPatchSurface;
 use crate::types::{ToolExecutionStatus, WaitConditionKind};
 use holon_inbox::{
@@ -2516,6 +2515,10 @@ impl AgentProvider for InboxHintDuringWaitProvider {
 }
 
 async fn inbox_hint_during_wait(final_report: bool, hint_round: usize) {
+    inbox_wake_during_wait(final_report, hint_round, 1, 0).await;
+}
+
+async fn inbox_wake_during_wait(final_report: bool, hint_round: usize, total: u64, ack: u64) {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let provider = Arc::new(InboxHintDuringWaitProvider {
@@ -2526,7 +2529,17 @@ async fn inbox_hint_during_wait(final_report: bool, hint_round: usize) {
         release: Default::default(),
         woke: Default::default(),
     });
-    let runtime = RuntimeHandle::new(
+    let home = tempdir().unwrap();
+    let mut config =
+        crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    config.user_home_dir = Some(home.path().to_path_buf());
+    let path = config.runtime_db_path().with_file_name("inbox.db");
+    let host = crate::host::RuntimeHost::new_with_provider(config, provider.clone()).unwrap();
+    host.mount_inbox().await.unwrap();
+    let clock = controlled_clock();
+    let storage = AppStorage::new_for_test(dir.path()).unwrap();
+    super::register_recovered_agent_fixture(&storage, "default");
+    let runtime = RuntimeHandle::new_test_runtime(
         "default",
         dir.path().to_path_buf(),
         workspace.path().to_path_buf(),
@@ -2539,6 +2552,9 @@ async fn inbox_hint_during_wait(final_report: bool, hint_round: usize) {
             turn_projection_budget_ratio: 1.0,
             ..context_config()
         },
+        clock.clone(),
+        None,
+        Some(host.bridge()),
     )
     .unwrap();
     isolate_test_user_home(&runtime);
@@ -2594,8 +2610,8 @@ async fn inbox_hint_during_wait(final_report: bool, hint_round: usize) {
                 |tool| tool.tool_name == "WaitFor" && tool.status == ToolExecutionStatus::Deferred
             ));
     }
-    let mut inbox = InboxStore::open(dir.path().join("inbox.db"), InboxConfig::default()).unwrap();
-    let now = Utc::now();
+    let mut inbox = InboxStore::open(path, InboxConfig::default()).unwrap();
+    let now = clock.now();
     let subscription = inbox
         .ensure_mcp_subscription_binding(
             "default",
@@ -2609,6 +2625,25 @@ async fn inbox_hint_during_wait(final_report: bool, hint_round: usize) {
             now,
         )
         .unwrap();
+    let ids = (1..=total)
+        .map(|p| format!("fixture-{p}"))
+        .collect::<Vec<_>>();
+    let events = ids
+        .iter()
+        .map(|id| IncomingEvent {
+            external_event_id: Some(id),
+            business_keys: Default::default(),
+            source: "mcp:fixture",
+            event_name: "fixture.changed",
+            subject: None,
+            group_key: Some("fixture"),
+            wake_class: WakeClass::Immediate,
+            summary: id,
+            provenance: &serde_json::Value::Null,
+            occurred_at: now,
+            payload: None,
+        })
+        .collect::<Vec<_>>();
     inbox
         .activate_and_ingest_batch(
             BindingScope {
@@ -2616,42 +2651,23 @@ async fn inbox_hint_during_wait(final_report: bool, hint_round: usize) {
                 binding_id: "fixture",
                 generation: subscription.binding.generation,
             },
-            &[IncomingEvent {
-                external_event_id: Some("subscription-fixture-1"),
-                business_keys: Default::default(),
-                source: "mcp:fixture",
-                event_name: "fixture.changed",
-                subject: None,
-                group_key: None,
-                wake_class: WakeClass::Immediate,
-                summary: "synthetic subscription event",
-                provenance: &serde_json::json!({}),
-                occurred_at: now,
-                payload: None,
-            }],
+            &events,
             BatchProgress::default(),
             now,
         )
         .unwrap();
     let [due]: [holon_inbox::DueWake; 1] =
         inbox.list_due_agent_wakes(now).unwrap().try_into().unwrap();
-    let hint = WakeHint {
-        agent_id: due.owner_agent_id.clone(),
-        reason: "synthetic subscription event".into(),
-        description: None,
-        source: Some("inbox_wake_bridge".into()),
-        scope: None,
-        external_trigger_id: None,
-        resource: None,
-        body: Some(MessageBody::Text {
-            text: "The event inbox has one unacknowledged entry.".into(),
-        }),
-        content_type: Some("text/plain".into()),
-        correlation_id: None,
-        causation_id: None,
+    let batch = crate::types::InboxWakeBatch {
+        instance: due.instance.clone(),
+        after: due.after_position,
+        through: due.through_position,
+        accepted_at: now,
+        attempts: 0,
+        retry_at: None,
     };
     assert_eq!(
-        runtime.submit_wake_hint(hint).await.unwrap(),
+        runtime.submit_inbox_wake("default", batch).await.unwrap(),
         WakeDisposition::Coalesced
     );
     inbox
@@ -2663,9 +2679,63 @@ async fn inbox_hint_during_wait(final_report: bool, hint_round: usize) {
         .agent_state()
         .await
         .unwrap()
-        .pending_wake_hint
+        .pending_inbox_wake()
         .is_some());
+    if ack > 0 {
+        assert_eq!(
+            inbox.ack_through("default", ack, now).unwrap(),
+            ack as usize
+        );
+        clock.advance(std::time::Duration::from_secs(101));
+    }
+    let status = inbox.agent_status("default").unwrap();
+    assert_eq!(
+        (
+            status.head_position,
+            status.discharged_position,
+            status.unread_count
+        ),
+        (total, total, total - ack)
+    );
     provider.release.notify_one();
+    if ack == total {
+        tokio::time::timeout(deadline, async {
+            while !runtime
+                .all_events()
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "wake_hint_dropped_stale")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stale wake was not settled");
+        assert!(!runtime.maybe_emit_pending_system_tick(None).await.unwrap());
+        assert_eq!(
+            runtime
+                .all_events()
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "wake_hint_dropped_stale")
+                .count(),
+            1
+        );
+        assert_eq!(runtime.storage().read_recent_turns(10).unwrap().len(), 1);
+        assert!(inbox
+            .read_entries("default", ReadQuery::default(), now)
+            .unwrap()
+            .entries
+            .is_empty());
+        assert!(runtime
+            .all_messages()
+            .unwrap()
+            .iter()
+            .all(|m| m.kind != MessageKind::SystemTick));
+        assert_eq!(active_waits().len(), 1);
+        task.abort();
+        return;
+    }
     tokio::select! {
         wake = tokio::time::timeout(deadline, provider.woke.notified()) => {
             wake.expect("the retained hint did not wake the next turn");
@@ -2700,7 +2770,7 @@ async fn inbox_hint_during_wait(final_report: bool, hint_round: usize) {
         .agent_state()
         .await
         .unwrap()
-        .pending_wake_hint
+        .pending_inbox_wake()
         .is_none());
     assert_eq!(
         runtime
@@ -2714,22 +2784,57 @@ async fn inbox_hint_during_wait(final_report: bool, hint_round: usize) {
             .count(),
         1
     );
+    let tick = runtime
+        .all_messages()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.kind == MessageKind::SystemTick)
+        .unwrap();
+    let hint = &tick.metadata.unwrap()["wake_hint"];
+    assert!(hint["reason"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("{} unacknowledged", total - ack)));
+    assert!(hint["body"]
+        .to_string()
+        .contains(&format!("fixture-{total}")));
+    assert_eq!(runtime.storage().read_recent_turns(10).unwrap().len(), 2);
     let unread = inbox
         .read_entries("default", ReadQuery::default(), now)
         .unwrap();
-    assert_eq!(unread.entries.len(), 1);
+    assert_eq!(
+        unread.entries.iter().map(|e| e.count).sum::<u64>(),
+        total - ack
+    );
     assert!(unread.entries[0].latest.acked_at.is_none());
     assert_eq!(
         inbox
             .ack_through("default", due.through_position, now)
             .unwrap(),
-        1
+        (total - ack) as usize
     );
     let events = runtime.all_events().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "system_tick_emitted")
+            .count(),
+        1
+    );
     assert!(!events
         .iter()
         .any(|event| event.kind == "scheduler_stale_run_projection_recovered"));
     task.abort();
+}
+
+#[tokio::test]
+async fn inbox_wake_all_acked_before_idle_drops_position_213() {
+    inbox_wake_during_wait(false, 0, 213, 213).await;
+}
+
+#[tokio::test]
+async fn inbox_wake_partial_ack_rebuilds_preview() {
+    inbox_wake_during_wait(false, 0, 3, 1).await;
 }
 
 #[tokio::test]

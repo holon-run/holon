@@ -120,7 +120,7 @@ impl SchedulerAgentSnapshot {
             id: state.id.clone(),
             status: state.status.clone(),
             active_run_id: state.current_run_id.clone(),
-            pending_wake_hint: state.pending_wake_hint.is_some(),
+            pending_wake_hint: state.has_pending_wake(),
             last_turn_terminal: state
                 .last_turn_terminal
                 .as_ref()
