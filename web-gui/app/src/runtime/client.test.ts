@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   buildWorkspaceFileUrl,
   createRuntimeClient,
+  normalizeOptionalRfc3339Timestamp,
+  parseRfc3339Timestamp,
   resolveRuntimeApiBase,
   httpRetryAfterMs,
   isAuthRejectionError,
@@ -2778,5 +2780,31 @@ describe("connector and credential control client methods", () => {
     await expect(client.ensureAgentInboxWebhook("agent-a", { name: "ci" })).rejects.toThrow(/forbidden/i);
     await expect(client.rotateAgentInboxWebhook("agent-a", "ci")).rejects.toThrow(/binding not found/i);
     await expect(client.revokeAgentInboxWebhook("agent-a", "ci")).rejects.toThrow(/already revoked/i);
+  });
+
+  it("validates RFC 3339 timestamps across UTC, offsets, fractional seconds, casing, whitespace, and invalid inputs", () => {
+    expect(parseRfc3339Timestamp("2026-12-14T11:14:53Z")?.toISOString()).toBe("2026-12-14T11:14:53.000Z");
+    expect(parseRfc3339Timestamp("2026-12-14t11:14:53.5z")?.toISOString()).toBe("2026-12-14T11:14:53.500Z");
+    expect(parseRfc3339Timestamp("2026-12-14T11:14:53.123456789Z")?.toISOString()).toBe("2026-12-14T11:14:53.123Z");
+    expect(parseRfc3339Timestamp("2026-12-14T19:14:53+08:00")?.toISOString()).toBe("2026-12-14T11:14:53.000Z");
+    expect(parseRfc3339Timestamp("2026-12-14T05:44:53-05:30")?.toISOString()).toBe("2026-12-14T11:14:53.000Z");
+    expect(normalizeOptionalRfc3339Timestamp("  2026-12-14T19:14:53+08:00  ")).toBe("2026-12-14T19:14:53+08:00");
+
+    for (const bad of [
+      undefined,
+      null,
+      12345,
+      "",
+      "   ",
+      "not-a-timestamp",
+      "2026-12-14",
+      "2026-12-14T11:14:53",
+      "2026-02-30T11:14:53Z",
+      "2026-12-14T24:00:00Z",
+      "2026-12-14T11:14:53+24:00",
+    ]) {
+      expect(parseRfc3339Timestamp(bad)).toBeNull();
+      expect(normalizeOptionalRfc3339Timestamp(bad)).toBeNull();
+    }
   });
 });

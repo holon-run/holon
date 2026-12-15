@@ -1611,7 +1611,7 @@ const zh: Record<string, any> = {
       managerDesc: "创建、更新、轮换与吊销此智能体的 Event Inbox Webhook URL。提交已存在的活跃名称会修改其配置并复用现有令牌，不能当作只读查询。",
       createAction: "创建或更新 Webhook",
       createHeading: "创建或更新收件箱 Webhook",
-      createFormHint: "提交已存在的活跃名称会更新其唤醒策略与时间窗口并复用现有令牌（不能当作只读查询）；提交已吊销名称会以新令牌重新启用。",
+      createFormHint: "提交已存在的活跃名称会更新其唤醒策略与时间窗口（并清除通过 CLI 配置的 filters），同时复用现有令牌（不能当作只读查询）；提交已吊销名称会以新令牌重新启用。",
       createSubmit: "保存 Webhook",
       nameLabel: "Webhook 名称",
       namePlaceholder: "default（可选）",

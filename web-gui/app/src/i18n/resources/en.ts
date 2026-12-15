@@ -1610,7 +1610,7 @@ const en = {
       managerDesc: "Create, update, rotate, and revoke per-agent Event Inbox webhook URLs. Submitting an existing active name updates its configuration and reuses the current token — do not use it as a read-only lookup.",
       createAction: "Create or update webhook",
       createHeading: "Create or update inbox webhook",
-      createFormHint: "Submitting an existing active webhook name updates its wake policy and windows while reusing its current token (not a read-only query). Submitting a revoked name reactivates it with a new token.",
+      createFormHint: "Submitting an existing active webhook name updates its wake policy and windows (and clears any CLI-configured filters) while reusing its current token (not a read-only query). Submitting a revoked name reactivates it with a new token.",
       createSubmit: "Save webhook",
       nameLabel: "Webhook name",
       namePlaceholder: "default (optional)",

@@ -45,6 +45,7 @@ export function getWebhookConnectionSessionKey(
     connection.source,
     connection.baseUrl ?? "",
     Boolean(connection.hasToken),
+    Boolean(connection.controlTokenRequired),
     Boolean(connection.authRequired),
     connection.summary ?? "",
     identity?.runtimeId ?? "",
@@ -173,6 +174,8 @@ export function AgentWebhooksOverviewSection({
   onOpenWebhookManager: () => void;
 }) {
   const { t } = useTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
   const discoveryIdentity = useRuntimeStore((state) => state.discovery?.identity);
   const connectionSessionKey = useMemo(
     () => getWebhookConnectionSessionKey(connection, discoveryIdentity),
@@ -225,7 +228,10 @@ export function AgentWebhooksOverviewSection({
       });
     } catch (err) {
       if (!isCurrent()) return;
-      const sanitized = sanitizeWebhookErrorMessage(err, t("rightPanel.webhooks.loadFailed"));
+      const sanitized = sanitizeWebhookErrorMessage(
+        err,
+        tRef.current("rightPanel.webhooks.loadFailed"),
+      );
       setState((prev) => ({
         scopeKey,
         webhooks: prev.scopeKey === scopeKey ? prev.webhooks : [],
@@ -237,7 +243,10 @@ export function AgentWebhooksOverviewSection({
         inFlightRef.current = false;
       }
     }
-  }, [agentId, client, scopeKey, t]);
+  }, [agentId, client, scopeKey]);
+
+  const runRefreshRef = useRef(runRefresh);
+  runRefreshRef.current = runRefresh;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -255,8 +264,8 @@ export function AgentWebhooksOverviewSection({
 
   useEffect(() => {
     if (!expanded) return;
-    void runRefresh();
-  }, [expanded, runRefresh]);
+    void runRefreshRef.current();
+  }, [expanded, scopeKey]);
 
   const effectiveState =
     state.scopeKey === scopeKey ? state : createInitialOverviewState(scopeKey, expanded);
@@ -478,6 +487,8 @@ export function AgentWebhookManagerPanel({
   connection,
 }: AgentWebhookManagerPanelProps) {
   const { t } = useTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
   const discoveryIdentity = useRuntimeStore((state) => state.discovery?.identity);
   const connectionSessionKey = useMemo(
     () => getWebhookConnectionSessionKey(connection, discoveryIdentity),
@@ -564,6 +575,15 @@ export function AgentWebhookManagerPanel({
 
       setState((prev) => {
         const base = prev.scopeKey === scopeKey ? prev : createInitialManagerState(scopeKey);
+        const nextPendingConfirm =
+          base.pendingConfirm &&
+          result.items.some(
+            (item) =>
+              item.webhookName === base.pendingConfirm?.webhookName &&
+              item.status !== "revoked",
+          )
+            ? base.pendingConfirm
+            : null;
         return {
           ...base,
           webhooks: result.items,
@@ -573,6 +593,7 @@ export function AgentWebhookManagerPanel({
           writeRefreshFailure: null,
           revealed: keptRevealed,
           copiedUrl: false,
+          pendingConfirm: nextPendingConfirm,
         };
       });
     } catch (err) {
@@ -580,7 +601,7 @@ export function AgentWebhookManagerPanel({
       invalidateRevealed();
       const sanitized = sanitizeWebhookErrorMessage(
         err,
-        t("rightPanel.webhooks.loadFailed"),
+        tRef.current("rightPanel.webhooks.loadFailed"),
         [priorSecretUrl, priorSecretUrl ? extractWebhookTokenFromUrl(priorSecretUrl) : null],
       );
       setState((prev) => {
@@ -616,7 +637,10 @@ export function AgentWebhookManagerPanel({
         );
       }
     }
-  }, [agentId, clearCopiedResetTimer, client, invalidateRevealed, scopeKey, t]);
+  }, [agentId, clearCopiedResetTimer, client, invalidateRevealed, scopeKey]);
+
+  const runListRefreshRef = useRef(runListRefresh);
+  runListRefreshRef.current = runListRefresh;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -627,7 +651,7 @@ export function AgentWebhookManagerPanel({
     activeOpRef.current = null;
     revealedRef.current = null;
     setState(createInitialManagerState(scopeKey));
-    void runListRefresh();
+    void runListRefreshRef.current();
 
     return () => {
       mountedRef.current = false;
@@ -638,7 +662,7 @@ export function AgentWebhookManagerPanel({
       activeOpRef.current = null;
       revealedRef.current = null;
     };
-  }, [clearCopiedResetTimer, runListRefresh, scopeKey]);
+  }, [clearCopiedResetTimer, scopeKey]);
 
   const handleDismissRevealed = useCallback(() => {
     invalidateRevealed();
@@ -685,7 +709,7 @@ export function AgentWebhookManagerPanel({
         if (!isCurrentCopy()) return;
         const sanitized = sanitizeWebhookErrorMessage(
           err,
-          t("rightPanel.webhooks.copyFailed"),
+          tRef.current("rightPanel.webhooks.copyFailed"),
           [url, extractWebhookTokenFromUrl(url)],
         );
         setState((prev) =>
@@ -695,7 +719,7 @@ export function AgentWebhookManagerPanel({
         );
       }
     },
-    [clearCopiedResetTimer, scopeKey, t],
+    [clearCopiedResetTimer, scopeKey],
   );
 
   const runMutation = useCallback(
@@ -752,7 +776,7 @@ export function AgentWebhookManagerPanel({
         if (isCurrentOp()) {
           const sanitized = sanitizeWebhookErrorMessage(
             err,
-            t("rightPanel.webhooks.actionFailed"),
+            tRef.current("rightPanel.webhooks.actionFailed"),
             [
               previousSecretUrl,
               previousSecretUrl ? extractWebhookTokenFromUrl(previousSecretUrl) : null,
@@ -815,7 +839,7 @@ export function AgentWebhookManagerPanel({
               writeRefreshFailure: null,
               revealed: null,
               copiedUrl: false,
-              feedback: t("rightPanel.webhooks.revokedSuccess", { name: targetName }),
+              feedback: tRef.current("rightPanel.webhooks.revokedSuccess", { name: targetName }),
             };
           });
         } else {
@@ -826,33 +850,34 @@ export function AgentWebhookManagerPanel({
           const verified = doesRevealedMatchList(candidate, scopeKey, agentId, listResult);
           if (verified) {
             revealedRef.current = candidate;
+            const translate = tRef.current;
             const feedbackMessage =
               kind === "rotate"
                 ? candidate.rotated
-                  ? t("rightPanel.webhooks.rotatedSuccess", {
+                  ? translate("rightPanel.webhooks.rotatedSuccess", {
                       name: candidate.webhookName,
                       generation: candidate.generation,
                     })
-                  : t("rightPanel.webhooks.reusedSuccess", {
+                  : translate("rightPanel.webhooks.reusedSuccess", {
                       name: candidate.webhookName,
                       generation: candidate.generation,
                     })
                 : kind === "reactivate"
                   ? candidate.rotated
-                    ? t("rightPanel.webhooks.reactivatedSuccess", {
+                    ? translate("rightPanel.webhooks.reactivatedSuccess", {
                         name: candidate.webhookName,
                         generation: candidate.generation,
                       })
-                    : t("rightPanel.webhooks.reusedSuccess", {
+                    : translate("rightPanel.webhooks.reusedSuccess", {
                         name: candidate.webhookName,
                         generation: candidate.generation,
                       })
                   : candidate.rotated
-                    ? t("rightPanel.webhooks.createdSuccess", {
+                    ? translate("rightPanel.webhooks.createdSuccess", {
                         name: candidate.webhookName,
                         generation: candidate.generation,
                       })
-                    : t("rightPanel.webhooks.reusedSuccess", {
+                    : translate("rightPanel.webhooks.reusedSuccess", {
                         name: candidate.webhookName,
                         generation: candidate.generation,
                       });
@@ -883,7 +908,7 @@ export function AgentWebhookManagerPanel({
                 writeRefreshFailure: null,
                 revealed: null,
                 copiedUrl: false,
-                feedback: t("rightPanel.webhooks.secretUnverifiedNotice", {
+                feedback: tRef.current("rightPanel.webhooks.secretUnverifiedNotice", {
                   name: candidate.webhookName,
                 }),
               };
@@ -898,7 +923,7 @@ export function AgentWebhookManagerPanel({
           writeOutcome.kind === "secret" ? writeOutcome.result.webhookUrl : undefined;
         const sanitizedRefreshErr = sanitizeWebhookErrorMessage(
           refreshErr,
-          t("rightPanel.webhooks.loadFailed"),
+          tRef.current("rightPanel.webhooks.loadFailed"),
           [
             secretUrl,
             secretUrl ? extractWebhookTokenFromUrl(secretUrl) : null,
@@ -931,7 +956,7 @@ export function AgentWebhookManagerPanel({
         }
       }
     },
-    [agentId, client, invalidateRevealed, scopeKey, t],
+    [agentId, client, invalidateRevealed, scopeKey],
   );
 
   const effectiveState =

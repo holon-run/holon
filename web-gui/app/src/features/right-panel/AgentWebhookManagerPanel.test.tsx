@@ -1120,12 +1120,28 @@ describe("AgentWebhookManagerPanel", () => {
     });
   });
 
-  it("resets RightSidePanel webhook manager view when switching connections for the same agent", async () => {
-    const fetchMock = vi.fn(() =>
-      Promise.resolve(
-        jsonResponse({ ok: true, agent_id: "agent-1", callback_base_url_is_loopback: false, items: [] }),
-      ),
-    );
+  it("resets RightSidePanel webhook manager view when switching connections for the same agent and loads new session data on reopen", async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("https://runtime-a.example")) {
+        return Promise.resolve(
+          jsonResponse({
+            ok: true,
+            agent_id: "agent-1",
+            callback_base_url_is_loopback: false,
+            items: [makeBinding({ binding_id: "wh:a", webhook_name: "conn-a-only" })],
+          }),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse({
+          ok: true,
+          agent_id: "agent-1",
+          callback_base_url_is_loopback: false,
+          items: [makeBinding({ binding_id: "wh:b", webhook_name: "conn-b-only" })],
+        }),
+      );
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     const agent: AgentSummary = {
@@ -1184,6 +1200,7 @@ describe("AgentWebhookManagerPanel", () => {
       manageBtn.click();
     });
     expect(host.textContent).toContain("Inbox webhooks");
+    expect(host.textContent).toContain("conn-a-only");
     expect(findButton(host, "Create or update webhook")).toBeDefined();
 
     // Switch connection while agent.id stays "agent-1" -> webhook manager closes/resets.
@@ -1196,6 +1213,13 @@ describe("AgentWebhookManagerPanel", () => {
     });
     expect(findButton(host, "Create or update webhook")).toBeUndefined();
     expect(findButton(host, "Manage webhooks")).toBeDefined();
+
+    // Reopen webhook manager on connectionB -> loads connectionB's bindings, never connectionA's.
+    await act(async () => {
+      findButton(host, "Manage webhooks")!.click();
+    });
+    expect(host.textContent).toContain("conn-b-only");
+    expect(host.textContent).not.toContain("conn-a-only");
   });
 
   it("hides unverified secret on post-write list mismatch and ignores late copy rejection after dismiss", async () => {
@@ -1375,5 +1399,285 @@ describe("AgentWebhookManagerPanel", () => {
     });
     expect(host.textContent).toContain("beta-hook");
     expect(host.textContent).not.toContain("alpha-hook");
+  });
+
+  it("preserves revealed secret card and in-flight write result across UI language switches without refetching", async () => {
+    let items = [
+      makeBinding({
+        binding_id: "wh:lang",
+        webhook_name: "lang-hook",
+        generation: 1,
+        token_fingerprint: "iwh_fp_lang_0001",
+      }),
+    ];
+    let listCalls = 0;
+    const rotateDeferred = deferred<Response>();
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/inbox/webhooks") && method === "GET") {
+        listCalls += 1;
+        return Promise.resolve(
+          jsonResponse({ ok: true, agent_id: "agent-1", callback_base_url_is_loopback: false, items }),
+        );
+      }
+      if (url.endsWith("/inbox/webhooks/ensure") && method === "POST") {
+        return Promise.resolve(
+          jsonResponse({
+            ok: true,
+            agent_id: "agent-1",
+            binding_id: "wh:lang",
+            webhook_name: "lang-hook",
+            webhook_url: "https://runtime-a.example/api/inbox/webhooks/iwh_lang_secret_1",
+            status: "active",
+            generation: 1,
+            token_fingerprint: "iwh_fp_lang_0001",
+            rotated: false,
+          }),
+        );
+      }
+      if (url.endsWith("/inbox/webhooks/rotate") && method === "POST") {
+        return rotateDeferred.promise;
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { host } = await mount(
+      <AgentWebhookManagerPanel agentId="agent-1" connection={connectionA} />,
+    );
+    expect(listCalls).toBe(1);
+
+    // Reveal URL via ensure.
+    await act(async () => {
+      findButton(host, "Create or update webhook")!.click();
+    });
+    await act(async () => {
+      setInputValue(host.querySelector<HTMLInputElement>('input[type="text"]')!, "lang-hook");
+    });
+    await act(async () => {
+      host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(listCalls).toBe(2);
+    expect(host.querySelector(".agent-webhook-secret-card")?.textContent).toContain("iwh_lang_secret_1");
+
+    // Switching language while a secret card is shown MUST NOT reset state or refetch the list.
+    await act(async () => {
+      await i18n.changeLanguage("zh-CN");
+    });
+    expect(listCalls).toBe(2);
+    expect(host.querySelector(".agent-webhook-secret-card")?.textContent).toContain("iwh_lang_secret_1");
+    expect(host.querySelector(".agent-webhook-secret-card")?.textContent).toContain("复用现有令牌");
+
+    // Start a rotate mutation, then switch language back to EN while the rotate is still in-flight!
+    await act(async () => {
+      findButton(host, "轮换")!.click();
+    });
+    await act(async () => {
+      findButton(host, "确认轮换")!.click();
+    });
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+    // No extra list fetch caused by language switch.
+    expect(listCalls).toBe(2);
+
+    // Resolve rotate + post-rotate list: the in-flight write result MUST NOT be dropped!
+    items = [
+      makeBinding({
+        binding_id: "wh:lang",
+        webhook_name: "lang-hook",
+        generation: 2,
+        token_fingerprint: "iwh_fp_lang_0002",
+      }),
+    ];
+    await act(async () => {
+      rotateDeferred.resolve(
+        jsonResponse({
+          ok: true,
+          agent_id: "agent-1",
+          binding_id: "wh:lang",
+          webhook_name: "lang-hook",
+          webhook_url: "https://runtime-a.example/api/inbox/webhooks/iwh_lang_secret_2",
+          status: "active",
+          generation: 2,
+          token_fingerprint: "iwh_fp_lang_0002",
+          rotated: true,
+        }),
+      );
+    });
+    expect(listCalls).toBe(3);
+    expect(host.querySelector(".agent-webhook-secret-card")?.textContent).toContain("iwh_lang_secret_2");
+    expect(host.textContent).toContain("Rotated webhook lang-hook and issued a new token (gen 2).");
+  });
+
+  it("does not trigger redundant overview fetches on UI language switch", async () => {
+    let calls = 0;
+    const fetchMock = vi.fn(() => {
+      calls += 1;
+      return Promise.resolve(
+        jsonResponse({
+          ok: true,
+          agent_id: "agent-1",
+          callback_base_url_is_loopback: false,
+          items: [makeBinding({ binding_id: "wh:ov", webhook_name: "ov-hook" })],
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { host } = await mount(
+      <AgentWebhooksOverviewSection
+        agentId="agent-1"
+        connection={connectionA}
+        onOpenWebhookManager={vi.fn()}
+      />,
+    );
+    const details = host.querySelector<HTMLDetailsElement>("details.collapsible-inspector-card")!;
+    await act(async () => {
+      details.open = true;
+      details.dispatchEvent(new Event("toggle"));
+    });
+    expect(calls).toBe(1);
+
+    await act(async () => {
+      await i18n.changeLanguage("zh-CN");
+    });
+    expect(calls).toBe(1);
+    expect(host.textContent).toContain("ov-hook");
+  });
+
+  it("covers successful clipboard copy, revoke success flow, and clearing stale pendingConfirm on refresh", async () => {
+    let items = [
+      makeBinding({
+        binding_id: "wh:live",
+        webhook_name: "live-hook",
+        status: "active",
+        generation: 1,
+        token_fingerprint: "iwh_fp_live_0001",
+      }),
+    ];
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/inbox/webhooks") && method === "GET") {
+        return Promise.resolve(
+          jsonResponse({ ok: true, agent_id: "agent-1", callback_base_url_is_loopback: false, items }),
+        );
+      }
+      if (url.endsWith("/inbox/webhooks/ensure") && method === "POST") {
+        return Promise.resolve(
+          jsonResponse({
+            ok: true,
+            agent_id: "agent-1",
+            binding_id: "wh:live",
+            webhook_name: "live-hook",
+            webhook_url: "https://runtime-a.example/api/inbox/webhooks/iwh_live_secret_1",
+            status: "active",
+            generation: 1,
+            token_fingerprint: "iwh_fp_live_0001",
+            rotated: false,
+          }),
+        );
+      }
+      if (url.endsWith("/inbox/webhooks/revoke") && method === "POST") {
+        items = [
+          makeBinding({
+            binding_id: "wh:live",
+            webhook_name: "live-hook",
+            status: "revoked",
+            generation: 2,
+            token_fingerprint: "iwh_fp_live_0001",
+          }),
+        ];
+        return Promise.resolve(
+          jsonResponse({
+            ok: true,
+            agent_id: "agent-1",
+            binding_id: "wh:live",
+            webhook_name: "live-hook",
+            status: "revoked",
+            generation: 2,
+          }),
+        );
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { host } = await mount(
+      <AgentWebhookManagerPanel agentId="agent-1" connection={connectionA} />,
+    );
+
+    // Reveal URL and copy successfully.
+    await act(async () => {
+      findButton(host, "Create or update webhook")!.click();
+    });
+    await act(async () => {
+      setInputValue(host.querySelector<HTMLInputElement>('input[type="text"]')!, "live-hook");
+    });
+    await act(async () => {
+      host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    const secretCard = host.querySelector(".agent-webhook-secret-card")!;
+    await act(async () => {
+      findButton(secretCard, "Copy URL")!.click();
+    });
+    expect(writeText).toHaveBeenCalledWith(
+      "https://runtime-a.example/api/inbox/webhooks/iwh_live_secret_1",
+    );
+    expect(secretCard.textContent).toContain("Copied");
+
+    // Open Rotate confirm, then simulate external revoke + manual Refresh -> stale confirm MUST clear!
+    await act(async () => {
+      findButton(host, "Rotate")!.click();
+    });
+    expect(findButton(host, "Confirm rotate")).toBeDefined();
+
+    items = [
+      makeBinding({
+        binding_id: "wh:live",
+        webhook_name: "live-hook",
+        status: "revoked",
+        generation: 2,
+        token_fingerprint: "iwh_fp_live_0001",
+      }),
+    ];
+    await act(async () => {
+      findButton(host, "Refresh")!.click();
+    });
+    expect(findButton(host, "Confirm rotate")).toBeUndefined();
+    expect(findButton(host, "Reactivate")).toBeDefined();
+
+    // Reset back to active and test the full Revoke success flow.
+    items = [
+      makeBinding({
+        binding_id: "wh:live",
+        webhook_name: "live-hook",
+        status: "active",
+        generation: 1,
+        token_fingerprint: "iwh_fp_live_0001",
+      }),
+    ];
+    await act(async () => {
+      findButton(host, "Refresh")!.click();
+    });
+    await act(async () => {
+      findButton(host, "Revoke")!.click();
+    });
+    await act(async () => {
+      findButton(host, "Confirm revoke")!.click();
+    });
+    expect(host.querySelector(".agent-webhook-secret-card")).toBeNull();
+    expect(host.textContent).toContain("Revoked webhook live-hook.");
+    expect(host.textContent).toContain("revoked");
+    expect(findButton(host, "Reactivate")).toBeDefined();
   });
 });
