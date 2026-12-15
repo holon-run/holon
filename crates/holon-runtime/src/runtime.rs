@@ -436,6 +436,14 @@ fn rebase_committed_agent_state(
     Ok((serde_json::from_value(current)?, conflicts))
 }
 
+fn advance_last_brief_at(
+    last_brief_at: &mut Option<DateTime<Utc>>,
+    brief_created_at: DateTime<Utc>,
+) {
+    *last_brief_at =
+        Some(last_brief_at.map_or(brief_created_at, |existing| existing.max(brief_created_at)));
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkItemCompletionReportPromotionOutcome {
     /// Completion changed the WorkItem state, but did not create a new
@@ -6561,6 +6569,16 @@ impl RuntimeHandle {
                         guard.state.clone()
                     };
                     state.pending_wake_hint = guard.state.pending_wake_hint.clone();
+                    if prepared.delivery == crate::tool::tools::wait_for::WaitForDeliveryArg::Final
+                    {
+                        if let Some(brief) = prepared
+                            .brief
+                            .as_ref()
+                            .filter(|brief| brief.kind == crate::types::BriefKind::Result)
+                        {
+                            advance_last_brief_at(&mut state.last_brief_at, brief.created_at);
+                        }
+                    }
                     state
                 } else {
                     let mut state = guard.state.clone();
