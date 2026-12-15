@@ -270,6 +270,15 @@ holon agent delete reviewer --yes
 模式下需要 `--yes`。如果删除任务停在 `needs_attention`，可执行
 `holon agent delete <AGENT_ID> --resolve abandon` 放弃本次删除并将身份恢复为 `Active`。
 
+若要**继续**因工作树归属不明而停下的删除，或处置删除完成后的残留，请先用
+`holon workspace reconcile <WORKSPACE_ID>` 查明注册，再由操作员执行
+`holon agent delete <AGENT_ID> --resolve quarantine-worktree --execution-root-id <ID>`。
+这不会删除目录或分支。归属不明或检出身份不一致的注册会被归档；若身份匹配且
+仅有孤立占用，则只释放占用，保留正常移除检查。审计事件
+`agent_deletion_worktree_resolved` 记录操作者、作业、注册、时间、原因及检出差异。
+多个阻塞项逐一处置。旧注册仅在路径消失、Git 清单均确认缺失且无活动引用时，
+才可用 `workspace reconcile --apply` 归档。
+
 传入 `--expected-incarnation <N>` 会走共享的 incarnation 围栏安全清理路径，其入口、
 持久化删除作业和幂等语义与 `DeleteAgent` 工具一致。若目标当前的 incarnation 与 `N`
 不符（例如 Agent 已被删除并以新的 incarnation 重建），删除会被拒绝，避免误删新的

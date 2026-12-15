@@ -159,8 +159,9 @@ fn references_on(
         "root registration changed during reconciliation"
     );
 
-    if ExecutionRootEntryRepository::has_live_worktree_references_on(connection, root, None, false)?
-    {
+    if ExecutionRootEntryRepository::has_live_worktree_references_on(
+        connection, root, None, false, None,
+    )? {
         return Ok(ReconciliationReferences::Blocked(
             "a projection, legacy session, or nonterminal task references the root".to_string(),
         ));

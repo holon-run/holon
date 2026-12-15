@@ -782,7 +782,6 @@ impl RuntimeHost {
     > {
         self.validate_agent_id(agent_id)
             .map_err(PublicAgentError::Runtime)?;
-        let AgentDeletionResolution::Abandon = resolution;
         let bootstrap_lock = self.agent_bootstrap_lock(agent_id);
         let _bootstrap_guard = bootstrap_lock.lock().await;
         let mut reservations = self
@@ -795,6 +794,25 @@ impl RuntimeHost {
             .ok_or_else(|| PublicAgentError::NotFound {
                 agent_id: agent_id.to_string(),
             })?;
+        if let AgentDeletionResolution::QuarantineWorktree { execution_root_id } = resolution {
+            let host = self.clone();
+            let operator = requested_by.to_owned();
+            let agent = agent_id.to_owned();
+            let result = tokio::task::spawn_blocking(move || {
+                host.resolve_deletion_worktree(&identity, &execution_root_id, &operator)
+                    .map(|(job, cleanup)| (identity, job, cleanup))
+            })
+            .await
+            .map_err(|error| PublicAgentError::Runtime(error.into()))?
+            .map_err(|error| PublicAgentError::DeleteForbidden {
+                agent_id: agent,
+                reason: format!("{error:#}"),
+            })?;
+            if result.1.status == AgentDeletionStatus::Pending {
+                self.notify_deletion_coordinator();
+            }
+            return Ok(result);
+        }
         if identity.status != AgentRegistryStatus::Deleting {
             return Err(PublicAgentError::DeleteForbidden {
                 agent_id: agent_id.to_string(),

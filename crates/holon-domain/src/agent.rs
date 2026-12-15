@@ -756,11 +756,13 @@ impl AgentDeletionRequiredInput {
 }
 
 /// Operator-scoped resolution decision for a stopped deletion job.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentDeletionResolution {
     /// Explicitly give up on the deletion and return the identity to `Active`.
     Abandon,
+    /// Resolve a blocked registration without touching the checkout.
+    QuarantineWorktree { execution_root_id: String },
 }
 
 /// Cleanup scope reported when an operator abandons a stopped deletion.

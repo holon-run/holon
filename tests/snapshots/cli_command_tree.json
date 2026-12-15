@@ -102,6 +102,13 @@
         "required": false
       },
       {
+        "long": "execution-root-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "expected-incarnation",
         "short": null,
         "default_value": null,
@@ -123,7 +130,8 @@
         "short": null,
         "default_value": null,
         "possible_values": [
-          "abandon"
+          "abandon",
+          "quarantine-worktree"
         ],
         "required": false
       },

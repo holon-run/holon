@@ -2091,23 +2091,21 @@ pub async fn resolve_acp_interaction(
 
 /// Operator-scoped resolution for a stopped deletion job.
 ///
-/// The only supported decision is an explicit abandonment, which returns the
-/// identity to `Active` and records the cleanup scope that remains. This is a
-/// control-plane entry point only; agents have no self-service path.
+/// Abandon restores Active. Quarantine preserves a checkout and continues
+/// deletion. This control-plane decision is not exposed as an agent tool.
 pub async fn resolve_agent_deletion(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     ApiJson(request): ApiJson<ResolveAgentDeletionRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let admission =
+        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
+    let operator = operator_principal(admission);
     let (identity, job, cleanup) = state
         .host
-        .resolve_agent_deletion(
-            &agent_id,
-            request.decision,
-            "authenticated_operator_control",
-        )
+        .resolve_agent_deletion(&agent_id, request.decision, &operator)
         .await
         .map_err(agent_access_error)?;
     Ok(Json(AgentDeletionResolveResponse {
@@ -2119,6 +2117,15 @@ pub async fn resolve_agent_deletion(
         job,
         cleanup,
     }))
+}
+
+fn operator_principal(admission: super::ControlAdmission) -> String {
+    match admission {
+        super::ControlAdmission::TrustedLocal => "trusted_local_operator".to_owned(),
+        super::ControlAdmission::Local => "local_control".to_owned(),
+        super::ControlAdmission::StaticToken => "static_control_operator".to_owned(),
+        super::ControlAdmission::Session(id) => format!("user:{id}"),
+    }
 }
 
 /// Retry one agent without bypassing the constructor or evidence validation.
@@ -2391,12 +2398,7 @@ pub async fn exit_workspace(
         super::control_admission(&headers, &state).map_err(authentication_error_response)?;
     declared_control_caller(&headers)?;
     if request.confirm_agent_home_recovery {
-        let operator = match admission {
-            super::ControlAdmission::TrustedLocal => "trusted_local_operator".to_owned(),
-            super::ControlAdmission::Local => "local_control".to_owned(),
-            super::ControlAdmission::StaticToken => "static_control_operator".to_owned(),
-            super::ControlAdmission::Session(id) => format!("user:{id}"),
-        };
+        let operator = operator_principal(admission);
         let status = state
             .host
             .confirm_operator_agent_home_recovery(&agent_id, operator)

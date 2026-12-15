@@ -40,7 +40,7 @@ impl LifecycleRejection {
                 Conflict,
                 "worktree_removal_blocked",
                 "checkout_identity_mismatch",
-                "registered worktree checkout identity does not match live git state",
+                "registered worktree checkout identity does not match live git state; preserve it and ask the operator to reconcile or use holon agent delete <deleted-holder> --resolve quarantine-worktree --execution-root-id <id>",
             ),
             Self::MergedIntoRequired => (
                 Validation,
@@ -58,7 +58,7 @@ impl LifecycleRejection {
                 Conflict,
                 "worktree_removal_blocked",
                 "worktree_occupied",
-                "worktree has active occupancy outside the current projection",
+                "worktree has active occupancy outside the current projection; if the holder is deleted, ask the operator to use holon agent delete <deleted-holder> --resolve quarantine-worktree --execution-root-id <id>",
             ),
             Self::WorktreeLocked => (
                 Conflict,

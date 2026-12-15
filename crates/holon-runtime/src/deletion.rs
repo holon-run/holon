@@ -1559,7 +1559,11 @@ impl RuntimeHost {
     /// worktree metadata names the agent as registrant or authorized user, or
     /// the agent currently holds an occupancy on the root. The relatable set
     /// must be captured before this job releases the target's occupancies.
-    fn agent_relatable_worktree_roots(&self, agent_id: &str) -> Result<Vec<ExecutionRootEntry>> {
+    fn agent_relatable_worktree_roots(
+        &self,
+        agent_id: &str,
+        job: Option<&AgentDeletionJob>,
+    ) -> Result<Vec<ExecutionRootEntry>> {
         let roots = self.runtime_db().execution_root_entries().latest_all()?;
         let occupied: std::collections::HashSet<String> = self
             .runtime_db()
@@ -1567,7 +1571,12 @@ impl RuntimeHost {
             .latest_all()?
             .into_iter()
             .filter(|occupancy| {
-                occupancy.holder_agent_id == agent_id && occupancy.released_at.is_none()
+                // Workspace releases the entire set before processing the
+                // first root. Keep the remaining associations across stops.
+                occupancy.holder_agent_id == agent_id
+                    && occupancy
+                        .released_at
+                        .is_none_or(|released| job.is_some_and(|job| released >= job.created_at))
             })
             .map(|occupancy| occupancy.execution_root_id)
             .collect();
@@ -1599,7 +1608,7 @@ impl RuntimeHost {
         remove: bool,
     ) -> Result<()> {
         anyhow::ensure!(!remove, "workspace reclaim requires a running deletion job");
-        for root in self.agent_relatable_worktree_roots(agent_id)? {
+        for root in self.agent_relatable_worktree_roots(agent_id, None)? {
             self.process_relatable_worktree(agent_id, root, None)
                 .await?;
         }
@@ -1662,7 +1671,9 @@ impl RuntimeHost {
             || worktree.provenance != WorktreeProvenance::RuntimeCreated
         {
             return Err(mark_ownership_unresolved(anyhow!(
-                "agent_cleanup_blocked: foreign_or_unowned_worktree"
+                "agent_cleanup_blocked: foreign_or_unowned_worktree: {} ({})",
+                root.execution_root_id,
+                root.filesystem_path.display()
             )));
         }
         if worktree
@@ -1848,7 +1859,7 @@ impl RuntimeHost {
         // Capture the relatable roots before releasing occupancies: the
         // occupancy association disappears once this job settles it (#4770
         // rule 5).
-        let relatable = self.agent_relatable_worktree_roots(agent_id)?;
+        let relatable = self.agent_relatable_worktree_roots(agent_id, Some(job))?;
         let relatable_ids: std::collections::HashSet<String> = relatable
             .iter()
             .map(|root| root.execution_root_id.clone())

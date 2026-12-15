@@ -22760,6 +22760,27 @@
                 "const": "abandon",
                 "description": "Explicitly give up on the deletion and return the identity to `Active`.",
                 "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Resolve a blocked registration without touching the checkout.",
+                "properties": {
+                  "quarantine_worktree": {
+                    "properties": {
+                      "execution_root_id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "execution_root_id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "quarantine_worktree"
+                ],
+                "type": "object"
               }
             ]
           }
@@ -35535,7 +35556,7 @@
     },
     "/api/control/agents/{agent_id}/deletion/resolve": {
       "post": {
-        "description": "Explicit operator resolution for a stopped deletion job. Currently supports abandoning the deletion, which returns the identity to active and reports the cleanup scope that remains. Agents have no self-service path.",
+        "description": "Abandon returns a stopped identity to active. Quarantine preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Operator control only; no agent tool.",
         "operationId": "resolveAgentDeletion",
         "parameters": [
           {
