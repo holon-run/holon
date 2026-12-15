@@ -83,21 +83,20 @@ against the same real library that a user would upgrade. Requirements:
 `upgrade` pins the service's source image to the published reference and
 redeploys; it never builds or pushes a derived image. The GitHub release tag
 keeps its `v` prefix, the GHCR image tag does not. Record the deployment's
-`meta.imageDigest` and require it to match the published `linux/amd64` manifest
-digest for that tag: the publish job's `docker buildx imagetools create` re-tag
-produces a fresh index digest, so compare the platform manifest, not the index.
+`meta.imageDigest` and require it to match the digest published for that tag;
+which digest that is depends on how the image is referenced.
 
 Which digest the deployment reports depends on how the image is referenced. A
 digest reference (`ghcr.io/holon-run/holon@sha256:...`) reports the
-`linux/amd64` manifest digest; a tag reference
+`linux/amd64` manifest digest: the publish job's `docker buildx imagetools
+create` re-tag produces a fresh index digest, so compare the platform
+manifest, not the index. A tag reference
 (`ghcr.io/holon-run/holon:0.64.0-beta.20261214`) reports the image index
-digest. Compare the reported value literally against the published tag: it
-must equal the published `linux/amd64` manifest digest for a digest
-reference, or the published index digest for a tag reference. In the
-tag-reference case, also confirm that the published index's `linux/amd64`
-child manifest equals the published `linux/amd64` manifest digest. Any other
-value fails the canary; a rebuilt or derived image always fails it, because
-it produces a digest that matches no published tag.
+digest, so compare it with the published index digest. In the tag-reference
+case, also confirm that the published index's `linux/amd64` child manifest
+equals the published `linux/amd64` manifest digest. Compare the reported
+value literally in both cases: any other value fails the canary, because a
+rebuilt or derived image produces a digest that matches no published tag.
 
 ```bash
 scripts/demo-trial.sh discover            # project/environment/service for demo.holon.run
