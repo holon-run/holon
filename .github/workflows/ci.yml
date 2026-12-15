@@ -56,6 +56,8 @@ on:
       - "scripts/ci_rust_selection.py"
       - "scripts/ci_test_shards.py"
       - "scripts/validate-agent-templates*.py"
+      - "scripts/validate-connectors*.py"
+      - "connectors/**"
       - "scripts/beta-real-lib-*.sh"
       - "scripts/test-beta-real-lib-smoke-*.sh"
   pull_request:
@@ -116,6 +118,8 @@ on:
       - "scripts/ci_rust_selection.py"
       - "scripts/ci_test_shards.py"
       - "scripts/validate-agent-templates*.py"
+      - "scripts/validate-connectors*.py"
+      - "connectors/**"
       - "scripts/beta-real-lib-*.sh"
       - "scripts/test-beta-real-lib-smoke-*.sh"
   workflow_dispatch:
@@ -227,6 +231,8 @@ jobs:
               - 'agent_templates/**'
               - 'builtin_templates/**'
               - 'scripts/validate-agent-templates*.py'
+              - 'connectors/**'
+              - 'scripts/validate-connectors*.py'
               - 'Makefile'
             beta_smoke_scripts:
               - '.github/workflows/ci.yml'
@@ -932,7 +938,7 @@ jobs:
           docker push "${commit_tag}"
 
   template-validation:
-    name: Agent templates
+    name: Agent templates and connector catalog
     needs: changes
     if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.template_validation == 'true')
     runs-on: ubuntu-latest
@@ -947,6 +953,17 @@ jobs:
 
       - name: Validate checked-in agent templates
         run: make validate-agent-templates
+
+      - name: Validate connector catalog (structure, references, identity, history)
+        env:
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref || 'main' }}
+        run: |
+          python3 scripts/validate-connectors.py
+          python3 scripts/validate-connectors-test.py
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            git fetch --no-tags --depth=1 origin "${BASE_BRANCH}"
+            python3 scripts/validate-connectors.py --base FETCH_HEAD
+          fi
 
   beta-smoke-scripts:
     name: Beta smoke scripts

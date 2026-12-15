@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Render the official connector catalog into the isolated mdorigin content root.
+
+Requires Python 3.11+. Reads repository data only: every definition is
+re-validated (same rules as CI) before it is published, and version files are
+copied byte-for-byte so the site serves exactly what the repository contains.
+
+Generated surfaces (per locale for pages, single copy for data):
+
+- ``/connectors/``            searchable directory page
+- ``/connectors/<id>/``       shareable service detail page
+- ``/connectors/index.json``  version-1 index with per-file size and SHA-256
+- ``/connectors/<id>/<version>/<file>`` byte-identical fixed resources
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+REPO = Path(__file__).resolve().parents[3]
+GITHUB = "https://github.com/holon-run/holon"
+TEXT_METHODS = ("get", "put", "post", "delete", "options", "head", "patch")
+
+
+def load_validator():
+    spec = importlib.util.spec_from_file_location(
+        "connector_validator", REPO / "scripts/validate-connectors.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+if sys.version_info < (3, 11):
+    raise SystemExit("Connector catalog requires Python 3.11+.")
+
+VALIDATOR = load_validator()
+YAML = VALIDATOR.YAML
+
+
+def regular(path: Path, directory=False):
+    if path.is_symlink() or not (path.is_dir() if directory else path.is_file()):
+        raise ValueError(f"{path}: expected a non-symlink {'directory' if directory else 'file'}")
+
+
+def escape(value):
+    return html.escape(str(value), quote=True)
+
+
+def operations(schema: dict):
+    result = []
+    for path, item in (schema.get("paths") or {}).items():
+        for method in TEXT_METHODS:
+            if method in item:
+                result.append({
+                    "method": method.upper(),
+                    "path": path,
+                    "operationId": item[method].get("operationId", ""),
+                })
+    return result
+
+
+def version_key(version: str):
+    """Sort key for three-part package versions (semantic, not lexicographic)."""
+    parts = []
+    for part in version.split("."):
+        try:
+            parts.append((0, int(part), ""))
+        except ValueError:
+            parts.append((1, 0, part))
+    return parts
+
+
+def read_catalog(repo: Path, sha: str) -> dict:
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("source SHA must be a full lowercase commit SHA")
+    VALIDATOR.validate_catalog(repo / "connectors")
+    root = repo / "connectors"
+    connectors = []
+    for connector_id in sorted(entry.name for entry in root.iterdir() if entry.is_dir()):
+        versions = []
+        manifests = {}
+        for version in sorted((path.name for path in (root / connector_id).iterdir()), key=version_key):
+            version_dir = root / connector_id / version
+            manifest = YAML.parse_file(version_dir / "connector.yaml")
+            manifests[version] = manifest
+            schema_path = version_dir / str(manifest["apiSchema"])
+            schema = YAML.parse_file(schema_path)
+            files = []
+            for relative in ["connector.yaml"] + sorted(
+                path.name for path in version_dir.iterdir() if path.name != "connector.yaml"
+            ):
+                data = (version_dir / relative).read_bytes()
+                files.append({
+                    "path": f"{connector_id}/{version}/{relative}",
+                    "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                })
+            versions.append({
+                "version": version,
+                "protocol": manifest["protocol"],
+                "baseUrl": manifest["baseUrl"],
+                "auth": manifest["auth"],
+                "requires": manifest["requires"],
+                "description": manifest.get("description", "README.md"),
+                "files": files,
+                "operations": operations(schema),
+                "sourcePath": f"connectors/{connector_id}/{version}",
+            })
+        latest = versions[-1]
+        manifest = manifests[latest["version"]]
+        connectors.append({
+            "id": connector_id,
+            "name": manifest["name"],
+            "summary": manifest["summary"],
+            "versions": versions,
+        })
+    if not connectors:
+        raise ValueError("official connector catalog is empty")
+    return {"schema": 1, "basePath": "/connectors/",
+            "source": {"repo": "holon-run/holon", "ref": sha, "sha": sha},
+            "connectors": connectors}
+
+
+def render_directory(catalog: dict, locale: str) -> str:
+    zh = locale == "zh-CN"
+    base = "/zh-CN" if zh else ""
+    title = "连接器目录" if zh else "Connector Catalog"
+    summary = ("发现可安装的服务连接器，按版本获取固定资源。" if zh else
+               "Discover installable service connectors and fetch versioned, fixed resources.")
+    notice = ("这是构建快照，不是实时注册表。安装前请检查目标地址、认证方式与所需客户端能力；目录只分发声明式数据，不含可执行代码或凭据。" if zh else
+              "This is a build snapshot, not a live registry. Review the target, authentication, and required client capabilities before installing. The catalog distributes declarative data only: no executable code, no credentials.")
+    result = [
+        "---\n"
+        f'title: {json.dumps(title, ensure_ascii=False)}\n'
+        f'summary: {json.dumps(summary, ensure_ascii=False)}\n---\n',
+        '<div class="connector-directory">',
+        f'<h1>{title}</h1><p>{escape(summary)}</p>',
+        '<ul class="connector-list">',
+    ]
+    for connector in catalog["connectors"]:
+        href = f'{base}/connectors/{connector["id"]}/'
+        versions = ", ".join(version["version"] for version in connector["versions"])
+        result.append(
+            '<li class="connector-entry">'
+            f'<h2><a href="{href}">{escape(connector["name"])}</a></h2>'
+            f'<p>{escape(connector["summary"])}</p>'
+            f'<p class="connector-meta"><code>{escape(connector["id"])}</code> · '
+            f'{"版本" if zh else "versions"}: {escape(versions)}</p></li>'
+        )
+    result.extend([
+        '</ul>',
+        '<p><a href="/connectors/index.json">/connectors/index.json</a> · '
+        f'<a href="{GITHUB}/tree/{catalog["source"]["sha"]}/connectors">{"目录源码" if zh else "Catalog source"}</a> · '
+        f'<code>{catalog["source"]["sha"]}</code></p>',
+        f'<p class="connector-note">{escape(notice)}</p>',
+        '</div>\n',
+    ])
+    return "\n\n".join(result)
+
+
+def render_detail(catalog: dict, connector: dict, locale: str) -> str:
+    zh = locale == "zh-CN"
+    base = "/zh-CN" if zh else ""
+    title = f'{connector["name"]} · {"连接器" if zh else "Connector"}'
+    result = [
+        "---\n"
+        f'title: {json.dumps(title, ensure_ascii=False)}\n'
+        f'summary: {json.dumps(connector["summary"], ensure_ascii=False)}\n---\n',
+        '<div class="connector-detail">',
+        f'<a class="connector-back" href="{base}/connectors/">← {"全部连接器" if zh else "All connectors"}</a>',
+        f'<h1>{escape(connector["name"])}</h1>',
+        f'<p>{escape(connector["summary"])}</p>',
+        f'<p class="connector-meta"><code>{escape(connector["id"])}</code></p>',
+    ]
+    for version in connector["versions"]:
+        capabilities = '</code> <code>'.join(
+            escape(capability) for capability in version["requires"]["capabilities"]
+        )
+        result.extend([
+            f'<h2>{escape(version["version"])}</h2>',
+            '<dl class="connector-facts">',
+            f'<dt>{"协议" if zh else "Protocol"}</dt><dd><code>{escape(version["protocol"])}</code></dd>',
+            f'<dt>{"目标地址" if zh else "Base URL"}</dt><dd><code>{escape(version["baseUrl"])}</code></dd>',
+            f'<dt>{"认证" if zh else "Authentication"}</dt><dd><code>{escape(version["auth"]["type"])}</code></dd>',
+            f'<dt>{"所需能力" if zh else "Required capabilities"}</dt><dd><code>{capabilities}</code></dd>',
+            '</dl>',
+            f'<h3>{"操作" if zh else "Operations"}</h3>',
+            '<ul class="connector-operations">',
+        ])
+        for operation in version["operations"]:
+            result.append(
+                f'<li><code>{escape(operation["method"])}</code> <code>{escape(operation["path"])}</code>'
+                f' — <code>{escape(operation["operationId"])}</code></li>'
+            )
+        result.append('</ul>')
+        result.append(f'<h3>{"固定资源" if zh else "Fixed resources"}</h3>')
+        result.append('<ul class="connector-files">')
+        for file in version["files"]:
+            result.append(
+                f'<li><a href="/connectors/{file["path"]}"><code>/connectors/{escape(file["path"])}</code></a> '
+                f'({file["bytes"]} {"字节" if zh else "bytes"}, SHA-256 <code>{escape(file["sha256"])}</code>)</li>'
+            )
+        result.append('</ul>')
+        result.append(
+            f'<p><a href="{GITHUB}/tree/{catalog["source"]["sha"]}/{version["sourcePath"]}">'
+            f'{"该版本源码（快照）" if zh else "Version source (snapshot)"}</a></p>'
+        )
+    result.append('</div>\n')
+    return "\n\n".join(result)
+
+
+def build(repo: Path, output: Path, sha: str):
+    site = repo / "docs/website"
+    regular(site, directory=True)
+    if output.is_symlink():
+        raise ValueError("output must not be a symlink")
+    output = output.resolve()
+    if output == site.resolve() or output in site.resolve().parents or output == repo.resolve():
+        raise ValueError("output must not replace source content")
+    if site.resolve() in output.parents and output.relative_to(site.resolve()).parts[0] != ".tools":
+        raise ValueError("output inside the website must be under .tools")
+    connectors_source = (repo / "connectors").resolve()
+    if output == connectors_source or connectors_source in output.parents:
+        raise ValueError("output must not replace connector sources")
+    catalog = read_catalog(repo, sha)
+    content = output
+    for locale in ("en", "zh-CN"):
+        prefix = content / "zh-CN" if locale == "zh-CN" else content
+        directory = prefix / "connectors"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "README.md").write_text(render_directory(catalog, locale), encoding="utf-8")
+        for connector in catalog["connectors"]:
+            detail = directory / connector["id"]
+            detail.mkdir(exist_ok=True)
+            (detail / "README.md").write_text(render_detail(catalog, connector, locale), encoding="utf-8")
+    data = content / "connectors"
+    (data / "index.json").write_text(
+        json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    root = repo / "connectors"
+    for connector in catalog["connectors"]:
+        for version in connector["versions"]:
+            version_dir = data / connector["id"] / version["version"]
+            version_dir.mkdir(parents=True, exist_ok=True)
+            source_dir = root / connector["id"] / version["version"]
+            for file in version["files"]:
+                name = file["path"].split("/", 2)[2]
+                (version_dir / name).write_bytes((source_dir / name).read_bytes())
+    return catalog
+
+
+def main():
+    try:
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
+        output = REPO / "docs/website/.tools/dist/content"
+        if not output.is_dir():
+            raise ValueError("run build-template-catalog.py first: the content root must exist")
+        catalog = build(REPO, output, sha)
+    except (OSError, ValueError, subprocess.CalledProcessError, YAML.YamlError) as error:
+        print(f"Connector catalog build failed: {error}", file=sys.stderr)
+        return 1
+    count = sum(len(connector["versions"]) for connector in catalog["connectors"])
+    print(f"Rendered {len(catalog['connectors'])} connector(s), {count} version(s) at {sha} into {output}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
