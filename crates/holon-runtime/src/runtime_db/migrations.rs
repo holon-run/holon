@@ -125,7 +125,8 @@ pub(crate) fn rewind_canonical_input_evidence_schema_for_test(
 #[cfg(test)]
 pub(crate) fn rewind_queue_disposition_schema_for_test(connection: &Connection) -> Result<()> {
     connection.execute_batch(
-        "DROP INDEX IF EXISTS idx_startup_tombstone_exceptions;
+        "DROP INDEX IF EXISTS idx_audit_events_execution_recovered;
+         DROP INDEX IF EXISTS idx_startup_tombstone_exceptions;
          DROP TABLE IF EXISTS acp_profile_model_choices;
          DROP TABLE task_worktree_settlements;
          DROP TRIGGER queue_dispatch_order_insert;

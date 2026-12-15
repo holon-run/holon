@@ -1085,12 +1085,12 @@ fn direct_serve_reuses_prepared_db_and_preserves_cross_process_handoff_and_cli_b
         0
     );
 
-    // 3. Cross-version upgrade direct serve: rewind v140 -> 1 backup, 1 migration, 1 open.
+    // 3. Cross-version upgrade direct serve: rewind v141 -> 1 backup, 1 migration, 1 open.
     {
         let conn = Connection::open(fixture.path("state/runtime.sqlite")).unwrap();
         conn.execute_batch(
-            "DROP INDEX idx_startup_tombstone_exceptions;
-             DELETE FROM schema_migrations WHERE version = 140;",
+            "DROP INDEX idx_audit_events_execution_recovered;
+             DELETE FROM schema_migrations WHERE version = 141;",
         )
         .unwrap();
     }
@@ -1111,7 +1111,7 @@ fn direct_serve_reuses_prepared_db_and_preserves_cross_process_handoff_and_cli_b
             .matches("finished runtime database migration")
             .count(),
         1,
-        "upgrade must run migration v140 once:\n{upgrade_logs}"
+        "upgrade must run migration v141 once:\n{upgrade_logs}"
     );
 
     // 4. Cross-process handoff (`holon daemon start` -> child `holon serve`):

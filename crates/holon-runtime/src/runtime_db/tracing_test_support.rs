@@ -2,7 +2,7 @@ use anyhow::{ensure, Result};
 
 // Scoped subscribers route events locally, but callsite interest is cached
 // process-wide. Isolate tests that assert on captured events from other callers.
-pub(super) fn run_tracing_test_in_child() -> Result<bool> {
+pub(crate) fn run_tracing_test_in_child() -> Result<bool> {
     const CHILD_TEST: &str = "HOLON_TRACING_CHILD_TEST";
     let thread = std::thread::current();
     let test_name = thread.name().expect("named libtest thread");

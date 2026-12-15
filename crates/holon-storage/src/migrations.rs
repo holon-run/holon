@@ -4903,6 +4903,16 @@ CREATE TABLE acp_profile_model_choices (
             ";"
         ),
     },
+    Migration {
+        version: 141,
+        name: "startup_recovered_execution_audit_index",
+        // The interruption budget also counts evidence owned by other agents.
+        // Index only the kind, without decoding historical payloads on upgrade.
+        sql: r#"
+CREATE INDEX idx_audit_events_execution_recovered
+    ON audit_events(kind) WHERE kind = 'scheduler_execution_recovered';
+"#,
+    },
 ];
 
 // Snapshot ordering hints at admission, while the Message is still available.

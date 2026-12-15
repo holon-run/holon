@@ -365,6 +365,15 @@ struct InterruptedAttemptAddress {
     outcome_digest: String,
 }
 
+const INTERRUPTION_AUDIT_MATERIAL: &str = "SELECT length(CAST(data_json AS BLOB))+length(CAST(audit_event_id AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(kind AS BLOB))+length(CAST(created_at AS BLOB))+16 size FROM audit_events WHERE audit_event_id='audit:startup-interrupted-turn:'||?3 OR audit_event_id IN (SELECT 'audit:startup-interrupted-attempt:'||?1||':'||attempt_id FROM attempts) OR (kind='scheduler_execution_recovered' AND json_extract(data_json,'$.data.activation_id') IN (SELECT attempt_id FROM attempts))";
+
+fn interruption_material_query(selection: &str) -> String {
+    let attempts = "SELECT attempt_id,terminal_outcome_id FROM execution_protocol_attempts WHERE agent_id=?1 AND json_extract(payload_json,'$.source_message_id')=?2 AND (lifecycle_state='open' OR json_extract(payload_json,'$.turn_id')=?3 OR json_extract(payload_json,'$.terminal_at')=(SELECT replace(json_extract(payload_json,'$.terminal.completed_at'),'Z','+00:00') FROM turn_records WHERE turn_id=?3))";
+    format!(
+        "WITH attempts AS ({attempts}) SELECT COUNT(*),COALESCE(SUM(size),0) FROM ({selection})"
+    )
+}
+
 /// No full source/Turn/audit/Attempt payload is returned by this preflight.
 fn startup_interruption_proof_material_tx(
     tx: &Transaction<'_>,
@@ -372,19 +381,18 @@ fn startup_interruption_proof_material_tx(
 ) -> Result<(usize, usize)> {
     let key = binding.key();
     let invocation = binding.invocation();
-    let attempts = "SELECT attempt_id,terminal_outcome_id FROM execution_protocol_attempts WHERE agent_id=?1 AND json_extract(payload_json,'$.source_message_id')=?2 AND (lifecycle_state='open' OR json_extract(payload_json,'$.turn_id')=?3 OR json_extract(payload_json,'$.terminal_at')=(SELECT replace(json_extract(payload_json,'$.terminal.completed_at'),'Z','+00:00') FROM turn_records WHERE turn_id=?3))";
     let mut material = (0usize, 0usize);
     for selection in [
         "SELECT length(CAST(payload_json AS BLOB))+length(CAST(evidence_id AS BLOB)) size FROM messages WHERE evidence_id=?2",
         "SELECT length(CAST(payload_json AS BLOB))+length(CAST(message_id AS BLOB)) size FROM queue_entries WHERE message_id=?2",
         "SELECT length(CAST(payload_json AS BLOB))+length(CAST(turn_id AS BLOB)) size FROM turn_records WHERE turn_id=?3",
         "SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB)) size FROM agent_identities WHERE agent_id=?1",
-        "SELECT length(CAST(data_json AS BLOB))+length(CAST(audit_event_id AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(kind AS BLOB))+length(CAST(created_at AS BLOB))+16 size FROM audit_events WHERE audit_event_id='audit:startup-interrupted-turn:'||?3 OR audit_event_id IN (SELECT 'audit:startup-interrupted-attempt:'||?1||':'||attempt_id FROM attempts) OR (kind='scheduler_execution_recovered' AND json_extract(data_json,'$.data.activation_id') IN (SELECT attempt_id FROM attempts))",
+        INTERRUPTION_AUDIT_MATERIAL,
         "SELECT length(CAST(payload_json AS BLOB))+length(CAST(attempt_id AS BLOB))+length(CAST(source_identity_json AS BLOB))+COALESCE(length(CAST(terminal_outcome_id AS BLOB)),0)+length(CAST(lifecycle_state AS BLOB))+16 size FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id IN (SELECT attempt_id FROM attempts)",
         "SELECT length(CAST(payload_json AS BLOB))+length(CAST(outcome_id AS BLOB))+length(CAST(attempt_id AS BLOB)) size FROM execution_protocol_outcomes WHERE agent_id=?1 AND outcome_id IN (SELECT terminal_outcome_id FROM attempts)",
     ] {
         let (count, bytes): (usize,usize) = tx.query_row(
-            &format!("WITH attempts AS ({attempts}) SELECT COUNT(*),COALESCE(SUM(size),0) FROM ({selection})"),
+            &interruption_material_query(selection),
             params![key.agent_id, invocation.message_id, key.actual_dispatch_turn_id],
             |r|Ok((r.get(0)?,r.get(1)?)))?;
         add_proof_material(&mut material, bytes, count)?;

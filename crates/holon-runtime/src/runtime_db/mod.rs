@@ -180,8 +180,15 @@ mod current_run_abort_tests;
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b")))]
-mod tracing_test_support;
+#[cfg(all(
+    test,
+    any(
+        holon_lib_test_shard = "b",
+        holon_lib_test_shard = "d",
+        holon_lib_test_shard = "core-b"
+    )
+))]
+pub(crate) mod tracing_test_support;
 #[cfg(test)]
 pub(crate) mod write_log_probe;
 
