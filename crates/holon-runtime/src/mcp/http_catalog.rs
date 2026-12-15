@@ -40,7 +40,7 @@ pub(super) async fn discover(
         .map_err(|error| McpHostError::InvalidArguments(error.to_string()))?;
     let (auth, package) = schema_http_auth(home, id, installation, credential_lock).await?;
     let timeout = Duration::from_millis(installation.request_timeout_ms());
-    let protected = credential_header_names(&auth);
+    let protected = credential_header_names(&auth, package.as_deref())?;
     let (client, _schema_snapshot, openapi) = match &installation.transport {
         ConnectorTransportConfigFile::Openapi {
             url, schema_url, ..
@@ -139,7 +139,7 @@ pub(super) async fn invoke(
         } => {
             openapi_operation_parts(tool).map_err(McpHostError::InvalidArguments)?;
             let document = checked_openapi_document(url, schema_url.as_deref(), timeout).await?;
-            validate_openapi_operation(&document, tool, &credential_header_names(&auth))
+            validate_openapi_operation(&document, tool, &credential_header_names(&auth, None)?)
                 .map_err(McpHostError::InvalidArguments)?;
             let options = UxcClientOptions::new(ClientProtocol::OpenApi, url)
                 .with_timeout(timeout)
@@ -152,8 +152,12 @@ pub(super) async fn invoke(
             openapi_operation_parts(tool).map_err(McpHostError::InvalidArguments)?;
             let package = package.expect("package verified during credential validation");
             let document = package_openapi_document(&package).await?;
-            validate_openapi_operation(&document, tool, &credential_header_names(&auth))
-                .map_err(McpHostError::InvalidArguments)?;
+            validate_openapi_operation(
+                &document,
+                tool,
+                &credential_header_names(&auth, Some(&package))?,
+            )
+            .map_err(McpHostError::InvalidArguments)?;
             let options =
                 UxcClientOptions::new(ClientProtocol::OpenApi, package.lock.base_url.as_str())
                     .with_timeout(timeout)
@@ -199,15 +203,30 @@ pub(super) async fn invoke(
     }))
 }
 
-fn credential_header_names(auth: &ClientAuth) -> HashSet<String> {
-    match auth {
+fn credential_header_names(
+    auth: &ClientAuth,
+    package: Option<&super::packages::VerifiedPackage>,
+) -> Result<HashSet<String>, McpHostError> {
+    // Managed package providers resolve values only at send time. Reserve the
+    // verified names now, without snapshotting or exposing those values.
+    if let Some(package) = package {
+        let binding = package
+            .lock
+            .credential_binding()
+            .map_err(|_| McpError::Configuration)?;
+        return Ok(holon_config::http_auth_templates(&binding.auth)
+            .map_err(|_| McpError::Configuration)?
+            .into_keys()
+            .collect());
+    }
+    Ok(match auth {
         ClientAuth::Managed(credentials) => credentials
             .headers
             .iter()
             .map(|(name, _)| name.to_ascii_lowercase())
             .collect(),
         _ => HashSet::new(),
-    }
+    })
 }
 
 fn checked_client(id: &str, options: UxcClientOptions) -> Result<UxcClient, McpHostError> {

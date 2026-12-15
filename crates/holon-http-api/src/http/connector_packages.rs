@@ -230,7 +230,7 @@ fn catalog_rows(index: &CatalogIndex, filter: Option<&str>) -> Vec<CatalogConnec
                     version: entry.version.clone(),
                     protocol: entry.protocol.clone(),
                     base_url: entry.base_url.clone(),
-                    auth_type: entry.auth_type.clone(),
+                    auth_type: entry.auth_type().to_owned(),
                     capabilities: entry.capabilities.clone(),
                     operations: entry
                         .operations
@@ -551,7 +551,10 @@ fn required_confirmations(
     ConfirmationsRequired {
         target: diff.target_change.is_some(),
         auth: diff.auth_change.is_some(),
-        credential: target_lock.auth_type == "bearer" && instance.credential_profile.is_none(),
+        credential: target_lock.auth_type != "none"
+            && (instance.credential_profile.is_none()
+                || diff.auth_change.is_some()
+                || (diff.target_change.is_some() && target_lock.auth_type != "bearer")),
         allow_operations: diff.newly_covered_operations.clone(),
     }
 }
@@ -578,19 +581,17 @@ fn verify_confirmations(
             Some(confirmed) if confirmed == change.to => {}
             _ => {
                 return Err(format!(
-                    "auth changes from '{}' to '{}'; re-confirm with confirm_auth",
+                    "auth declaration changes from '{}' to '{}'; re-confirm with confirm_auth",
                     change.from, change.to
                 ))
             }
         }
     }
-    if target_lock.auth_type == "bearer"
-        && instance.credential_profile.is_none()
+    if required_confirmations(diff, instance, target_lock).credential
         && request.credential.is_none()
     {
         return Err(
-            "the target package requires bearer auth and the instance has no credential \
-             profile; pass credential with a compatible profile id"
+            "pass credential with a compatible profile id confirmed for the target package"
                 .to_owned(),
         );
     }
@@ -1509,12 +1510,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn package_header_mapping_switch_requires_matching_profile_and_confirmation() {
+        let _lock = lock_origin().await;
+        let home = tempdir().unwrap();
+        let mut files = billing_files();
+        let mut index = billing_index();
+        for (i, (version, name, profile, target)) in [
+            ("1.0.0", "X-Key", "old", "https://api.billing.example.com"),
+            (
+                "2.0.0",
+                "X-Changed",
+                "new",
+                "https://api.billing-v2.example.com",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let auth = json!({"type":"headers","fields":[{"name":"key","sensitive":true}],
+                "headers":[{"name":name,"template":"{{key}}"}]});
+            let range = &mut files[i * 3..i * 3 + 3];
+            range[0].1 =
+                json!({"formatVersion":1,"id":"billing","version":version,"baseUrl":target,
+                "protocol":"openapi3","apiSchema":"openapi.yaml","auth":auth})
+                .to_string()
+                .into_bytes();
+            let mut entry = version_entry(version, range);
+            entry["auth"] = auth.clone();
+            index["connectors"][0]["versions"][i] = entry;
+            crate::config::write_credential_profile_at(
+                &crate::config::credential_store_path(home.path()),
+                profile,
+                serde_json::from_value(json!({"kind":"api_key","fields":{"key":"fixture-private"},
+                    "headers":{(name.to_ascii_lowercase()):"{{key}}"},
+                    "http_binding":{"target":target,"auth":auth}}))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let (origin, _, _server) = serve_catalog(index, files).await;
+        let _env = OriginGuard::new(&origin);
+        let app = router(test_state(home.path()));
+        install_billing(&app, "1.0.0").await;
+        let url = "/api/control/connectors/billing";
+        let (status, response) = request_json(&app,"PUT",url,Some(r#"{"transport":"package","source":"official","id":"billing","version":"1.0.0","credential_profile":"new"}"#)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!response.to_string().contains("fixture-private"));
+        put_package_definition(&app, "billing", "1.0.0", Some("old")).await;
+        for (action, version, target, old, new) in [
+            (
+                "upgrade",
+                "2.0.0",
+                "https://api.billing-v2.example.com",
+                "old",
+                "new",
+            ),
+            (
+                "rollback",
+                "1.0.0",
+                "https://api.billing.example.com",
+                "new",
+                "old",
+            ),
+        ] {
+            let url = format!("{url}/{action}");
+            let mut request =
+                json!({"to":version,"confirm":true,"confirm_target":target,"credential":new});
+            for attempt in 0..3 {
+                let (status, body) =
+                    request_json(&app, "POST", &url, Some(&request.to_string())).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                assert!(!body.to_string().contains("fixture-private"));
+                assert_ne!(persisted_version(home.path()), version);
+                request["confirm_auth"] = json!("headers");
+                if attempt == 0 {
+                    request.as_object_mut().unwrap().remove("credential");
+                } else {
+                    request["credential"] = json!(old);
+                }
+            }
+            request["credential"] = json!(new);
+            let (status, body) = request_json(&app, "POST", &url, Some(&request.to_string())).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(persisted_version(home.path()), version);
+        }
+    }
+
+    #[tokio::test]
     async fn package_credentials_are_detached_only_on_confirmed_switch_to_none() {
         let _lock = lock_origin().await;
         let home = tempdir().unwrap();
         let mut index = billing_index();
-        index["connectors"][0]["versions"][1]["auth"]["type"] = json!("none");
-        let (origin, _, _server) = serve_catalog(index, billing_files()).await;
+        let mut files = billing_files();
+        files[3].1 = V2_MANIFEST
+            .replace("type: bearer", "type: none")
+            .into_bytes();
+        let mut entry = version_entry("2.0.0", &files[3..]);
+        entry["auth"]["type"] = json!("none");
+        index["connectors"][0]["versions"][1] = entry;
+        let (origin, _, _server) = serve_catalog(index, files).await;
         let _env = OriginGuard::new(&origin);
         let app = router(test_state(home.path()));
         install_billing(&app, "1.0.0").await;
