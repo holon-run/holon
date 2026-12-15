@@ -188,6 +188,7 @@ fn configure_fixture(config: &mut ConnectorConfigFile, dir: &Path, mode: &str) {
             close_timeout_ms: Some(500),
             idle_ttl_secs: None,
             session_scope: None,
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         },
     );

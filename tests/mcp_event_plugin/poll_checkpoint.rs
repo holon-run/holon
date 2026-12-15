@@ -84,6 +84,7 @@ async fn exercise_nullable_checkpoint(explicit_null: bool) -> Result<()> {
             close_timeout_ms: Some(2_000),
             idle_ttl_secs: None,
             session_scope: None,
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         },
     );

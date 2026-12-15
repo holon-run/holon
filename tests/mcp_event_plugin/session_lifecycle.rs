@@ -264,6 +264,7 @@ async fn connector_sessions_list_kill_and_peer_control_plane_contract() -> Resul
         close_timeout_ms: Some(2_000),
         idle_ttl_secs: Some(60),
         session_scope: Some(scope),
+        poll_scope: None,
         exclusive_keys: Vec::new(),
     };
 
@@ -545,6 +546,7 @@ async fn connector_restart_sessions_upgrades_pooled_and_poll_workers_preserving_
         close_timeout_ms: Some(2_000),
         idle_ttl_secs: Some(120),
         session_scope: Some(McpSessionScope::PerAgent),
+        poll_scope: None,
         exclusive_keys: Vec::new(),
     };
     let untouched_connector = ConnectorInstanceConfigFile {
@@ -562,6 +564,7 @@ async fn connector_restart_sessions_upgrades_pooled_and_poll_workers_preserving_
         close_timeout_ms: Some(2_000),
         idle_ttl_secs: Some(120),
         session_scope: Some(McpSessionScope::PerAgent),
+        poll_scope: None,
         exclusive_keys: Vec::new(),
     };
 
@@ -1094,6 +1097,7 @@ async fn connector_restart_sessions_upgrades_stream_worker_and_http_pool_preserv
             close_timeout_ms: Some(2_000),
             idle_ttl_secs: Some(120),
             session_scope: Some(McpSessionScope::PerAgent),
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         },
     );
@@ -1318,6 +1322,7 @@ async fn connector_cli_sessions_kill_and_restart_commands() -> Result<()> {
             close_timeout_ms: Some(2_000),
             idle_ttl_secs: Some(120),
             session_scope: Some(McpSessionScope::PerAgent),
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         },
     );
@@ -1482,6 +1487,7 @@ async fn connector_restart_matches_exact_connector_id_and_serializes_concurrent_
         close_timeout_ms: Some(2_000),
         idle_ttl_secs: Some(120),
         session_scope: Some(McpSessionScope::PerAgent),
+        poll_scope: None,
         exclusive_keys: Vec::new(),
     };
 

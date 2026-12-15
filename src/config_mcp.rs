@@ -69,6 +69,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             close_timeout_ms,
             idle_ttl_secs,
             session_scope,
+            poll_scope,
             exclusive_keys,
         } => {
             super::mcp::validate_segment(&installation_id, "connector ID")?;
@@ -106,6 +107,10 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                 close_timeout_ms,
                 idle_ttl_secs,
                 session_scope: session_scope.map(|scope| match scope {
+                    ConnectorSessionScope::PerAgent => McpSessionScope::PerAgent,
+                    ConnectorSessionScope::Shared => McpSessionScope::Shared,
+                }),
+                poll_scope: poll_scope.map(|scope| match scope {
                     ConnectorSessionScope::PerAgent => McpSessionScope::PerAgent,
                     ConnectorSessionScope::Shared => McpSessionScope::Shared,
                 }),

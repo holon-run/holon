@@ -333,7 +333,7 @@ impl CredentialProvider for HolonMcpCredentialProvider {
     }
 }
 
-fn credential_profile_fingerprint(profile: &CredentialProfileFile) -> String {
+pub(super) fn credential_profile_fingerprint(profile: &CredentialProfileFile) -> String {
     let bytes = serde_json::to_vec(profile).unwrap_or_default();
     let digest = Sha256::digest(&bytes);
     let mut hex = String::with_capacity(digest.len() * 2);

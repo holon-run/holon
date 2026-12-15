@@ -314,6 +314,7 @@ mod tests {
             close_timeout_ms: None,
             idle_ttl_secs: None,
             session_scope: None,
+            poll_scope: None,
             exclusive_keys: vec![],
         }
     }

@@ -6,6 +6,9 @@ mod poll_checkpoint;
 mod poll_diagnostics;
 #[path = "mcp_event_plugin/session_lifecycle.rs"]
 mod session_lifecycle;
+#[cfg(unix)]
+#[path = "mcp_event_plugin/shared_poll.rs"]
+mod shared_poll;
 #[path = "mcp_event_plugin/stdio_temp_dir.rs"]
 mod stdio_temp_dir;
 #[path = "mcp_event_plugin/subscription_diagnosis.rs"]
@@ -938,6 +941,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
             close_timeout_ms: Some(2_000),
             idle_ttl_secs: None,
             session_scope: None,
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         },
     );
@@ -1284,6 +1288,7 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
                 close_timeout_ms: Some(2_000),
                 idle_ttl_secs: None,
                 session_scope: None,
+                poll_scope: None,
                 exclusive_keys: Vec::new(),
             },
         );
@@ -1526,6 +1531,7 @@ async fn mcp_subscription_arguments_are_not_limited_by_advisory_binding_hints() 
             close_timeout_ms: Some(2_000),
             idle_ttl_secs: None,
             session_scope: None,
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         },
     );
@@ -1688,6 +1694,7 @@ async fn mcp_subscription_stream_push_and_remove_fencing() -> Result<()> {
             close_timeout_ms: Some(2_000),
             idle_ttl_secs: None,
             session_scope: None,
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         },
     );
@@ -1852,6 +1859,7 @@ for line in sys.stdin:
             close_timeout_ms: Some(2_000),
             idle_ttl_secs: None,
             session_scope: None,
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         },
     );
@@ -1962,6 +1970,7 @@ for line in sys.stdin:
             close_timeout_ms: Some(2_000),
             idle_ttl_secs: None,
             session_scope: None,
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         },
     );
@@ -2032,6 +2041,7 @@ async fn persisted_empty_mcp_config_overrides_startup_grants() -> Result<()> {
             close_timeout_ms: Some(2_000),
             idle_ttl_secs: None,
             session_scope: None,
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         },
     );
@@ -2122,6 +2132,7 @@ async fn readding_active_subscription_with_updated_options_restarts_worker() -> 
             close_timeout_ms: Some(2_000),
             idle_ttl_secs: None,
             session_scope: None,
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         },
     );
@@ -2358,6 +2369,7 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
             close_timeout_ms: Some(2_000),
             idle_ttl_secs,
             session_scope,
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         }
     };
@@ -2527,6 +2539,7 @@ async fn mcp_session_pool_evicts_on_credential_rotation_exclusive_key_and_disabl
         close_timeout_ms: Some(2_000),
         idle_ttl_secs: Some(60),
         session_scope: Some(McpSessionScope::PerAgent),
+        poll_scope: None,
         exclusive_keys: vec![exclusive_key.into()],
     };
 

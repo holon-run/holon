@@ -652,6 +652,16 @@
         "required": false
       },
       {
+        "long": "poll-scope",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "per_agent",
+          "shared"
+        ],
+        "required": false
+      },
+      {
         "long": "request-timeout-ms",
         "short": null,
         "default_value": null,
