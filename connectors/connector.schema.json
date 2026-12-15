@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://holon.run/connectors/connector.schema.json",
+  "title": "Holon connector manifest (format v1)",
+  "description": "Declarative connector definition checked into connectors/<id>/<version>/connector.yaml. Distributes data only: no executable code, no commands, no credentials.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "formatVersion",
+    "id",
+    "version",
+    "name",
+    "summary",
+    "protocol",
+    "baseUrl",
+    "apiSchema",
+    "auth",
+    "requires"
+  ],
+  "properties": {
+    "formatVersion": {
+      "const": 1,
+      "description": "Manifest format version, tracked separately from the connector package version."
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "description": "Connector id; must equal the connectors/<id> directory name."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "Stable three-part package version; must equal the version directory name. A released version is immutable."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable service name."
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "description": "One-line summary of the service."
+    },
+    "description": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
+      "default": "README.md",
+      "description": "Relative path of the human-readable description file inside the version directory. Must stay inside the package."
+    },
+    "protocol": {
+      "enum": ["openapi3"],
+      "description": "Client protocol the definition targets. First catalog release supports single-document OpenAPI 3 only."
+    },
+    "baseUrl": {
+      "type": "string",
+      "pattern": "^https://[a-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?$",
+      "description": "Target service address. HTTPS only."
+    },
+    "apiSchema": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
+      "description": "Relative path of the OpenAPI 3 document inside the version directory. External $ref is not allowed."
+    },
+    "icon": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
+      "description": "Optional icon file inside the version directory."
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "enum": ["none", "bearer"],
+          "description": "Authentication scheme the client must support. Credentials themselves never appear here."
+        }
+      }
+    },
+    "requires": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capabilities"],
+      "properties": {
+        "capabilities": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": ["http", "openapi3"],
+            "description": "Client capability required to use this connector."
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+formatVersion: 1
+id: billing
+version: 2.0.0
+name: Billing
+summary: Example billing service on a new domain, adding invoice creation over HTTPS with bearer authentication.
+description: README.md
+protocol: openapi3
+baseUrl: https://api.billing-v2.example.com
+apiSchema: openapi.yaml
+auth:
+  type: bearer
+requires:
+  capabilities:
+    - http
+    - openapi3

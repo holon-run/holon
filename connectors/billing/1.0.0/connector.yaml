@@ -1,0 +1,15 @@
+formatVersion: 1
+id: billing
+version: 1.0.0
+name: Billing
+summary: Example billing service exposing invoice retrieval over HTTPS with bearer authentication.
+description: README.md
+protocol: openapi3
+baseUrl: https://api.billing.example.com
+apiSchema: openapi.yaml
+auth:
+  type: bearer
+requires:
+  capabilities:
+    - http
+    - openapi3

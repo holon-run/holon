@@ -1,0 +1,38 @@
+openapi: 3.0.3
+info:
+  title: Billing API
+  version: 1.0.0
+  description: Example billing service for the Holon connector catalog.
+servers:
+  - url: https://api.billing.example.com
+paths:
+  /invoices:
+    get:
+      operationId: listInvoices
+      summary: List invoices for the authenticated account
+      responses:
+        '200':
+          description: Invoice list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required:
+                    - id
+                    - total
+                  properties:
+                    id:
+                      type: string
+                    total:
+                      type: number
+        '401':
+          description: Missing or invalid bearer token
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+security:
+  - bearerAuth: []

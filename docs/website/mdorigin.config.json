@@ -22,6 +22,10 @@
           "href": "/zh-CN/templates/"
         },
         {
+          "label": "连接器",
+          "href": "/zh-CN/connectors/"
+        },
+        {
           "label": "博客",
           "href": "/zh-CN/blog/"
         },
@@ -86,6 +90,10 @@
     {
       "label": "Agent Templates",
       "href": "/templates/"
+    },
+    {
+      "label": "Connectors",
+      "href": "/connectors/"
     },
     {
       "label": "Blog",
