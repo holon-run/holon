@@ -996,7 +996,13 @@ impl ExecutionRootEntryRepository<'_> {
             "execution root registration changed during cleanup"
         );
         anyhow::ensure!(
-            !Self::has_live_worktree_references_on(connection, expected, finishing_key, true)?,
+            !Self::has_live_worktree_references_on(
+                connection,
+                expected,
+                finishing_key,
+                true,
+                None
+            )?,
             "execution root still has a live projection, task or occupancy"
         );
         Ok(())
@@ -1009,6 +1015,7 @@ impl ExecutionRootEntryRepository<'_> {
         root: &ExecutionRootEntry,
         finishing_key: Option<(&str, &str)>,
         include_occupancies: bool,
+        holder: Option<&str>,
     ) -> Result<bool> {
         let generation = root
             .worktree
@@ -1016,14 +1023,17 @@ impl ExecutionRootEntryRepository<'_> {
             .and_then(|artifact| artifact.generation.as_ref());
         Ok(connection.query_row(
             "SELECT (?6 AND EXISTS(SELECT 1 FROM workspace_occupancies
-                 WHERE execution_root_id = ?1 AND released_at IS NULL))
+                 WHERE execution_root_id = ?1 AND released_at IS NULL
+                   AND (?7 IS NULL OR holder_agent_id = ?7)))
               OR EXISTS(SELECT 1 FROM agent_states
-                 WHERE json_extract(payload_json, '$.active_workspace_entry.execution_root_id') = ?1
+                 WHERE (?7 IS NULL OR agent_id = ?7)
+                   AND (json_extract(payload_json, '$.active_workspace_entry.execution_root_id') = ?1
                     OR json_extract(payload_json, '$.active_workspace_entry.execution_root') = ?2
                     OR json_extract(payload_json, '$.worktree_session.worktree_path') = ?2
-                    OR instr(json_extract(payload_json, '$.worktree_session.worktree_path'), ?2 || '/') = 1)
+                    OR instr(json_extract(payload_json, '$.worktree_session.worktree_path'), ?2 || '/') = 1))
               OR EXISTS(SELECT 1 FROM tasks
                  WHERE status NOT IN ('completed','failed','cancelled')
+                   AND (?7 IS NULL OR owner_agent_id = ?7)
                    AND (
                      json_extract(payload_json, '$.detail.execution_root_id') = ?1
                      OR json_extract(payload_json, '$.detail.workdir') = ?2
@@ -1047,6 +1057,7 @@ impl ExecutionRootEntryRepository<'_> {
                 finishing_key.map(|(_, owner)| owner),
                 generation.map(|generation| generation.token.as_str()),
                 include_occupancies,
+                holder,
             ],
             |row| row.get(0),
         )?)

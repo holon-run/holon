@@ -378,8 +378,56 @@ pub(crate) fn checkout_mismatch(
         .next()
         .context("registered checkout missing from Git inventory")?;
     ensure!(records.next().is_none(), "ambiguous Git worktree inventory");
-    Ok((tree.branch_ref != live.branch_ref || tree.detached != live.detached).then(|| serde_json::json!({
+    let difference = if tree.branch_ref != live.branch_ref || tree.detached != live.detached {
+        serde_json::json!({"field": "branch_or_detachment"})
+    } else if let Some(generation) = &tree.generation {
+        let (_, _, admin) = registered_repository(workspace, root)?;
+        let checkout_birth = birth(&root.filesystem_path)?;
+        if checkout_birth != generation.checkout_birth {
+            serde_json::json!({"field": "checkout_birth", "registered": generation.checkout_birth, "live": checkout_birth})
+        } else {
+            // Resolve the link from the anchor; don't run Git in a replacement.
+            let link = root.filesystem_path.join(".git");
+            ensure!(fs::symlink_metadata(&link)?.is_file(), "invalid Git link");
+            let bytes = git(
+                &workspace.workspace_anchor,
+                &[
+                    "rev-parse",
+                    "--resolve-git-dir",
+                    link.to_str().context("non-UTF-8 Git link")?,
+                ],
+            )?;
+            let live_admin = Path::new(
+                std::str::from_utf8(&bytes)?
+                    .strip_suffix('\n')
+                    .context("incomplete Git path")?,
+            );
+            ensure!(live_admin.is_absolute(), "Git path is not absolute");
+            if live_admin != admin {
+                serde_json::json!({"field": "git_dir", "registered": admin, "live": live_admin})
+            } else {
+                ensure!(
+                    ordinary_directory(admin)?.is_some(),
+                    "missing Git directory"
+                );
+                let token = read_generation_marker(admin)?;
+                if token == generation.token {
+                    // HEAD can legitimately advance within the same checkout.
+                    return Ok(None);
+                }
+                ensure!(
+                    token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "invalid generation token"
+                );
+                serde_json::json!({"field": "generation_marker", "registered": generation.token, "live": token})
+            }
+        }
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::json!({
         "source": "git worktree list --porcelain",
+        "difference": difference,
         "registered": {"branch_ref": tree.branch_ref, "detached": tree.detached, "head": tree.head_commit},
         "live": {"branch_ref": live.branch_ref, "detached": live.detached, "head": live.head},
     })))
@@ -498,6 +546,14 @@ pub(crate) fn verify_live_generation(
             && inventory_contains(workspace, &root.filesystem_path, admin)?,
         "registered worktree did not match the live Git generation"
     );
+    ensure!(
+        read_generation_marker(admin)? == generation.token,
+        "worktree generation marker changed"
+    );
+    Ok(())
+}
+
+fn read_generation_marker(admin: &Path) -> Result<String> {
     let marker = admin.join(MARKER);
     ensure!(
         fs::symlink_metadata(&marker)?.is_file(),
@@ -505,11 +561,7 @@ pub(crate) fn verify_live_generation(
     );
     let mut token = String::new();
     File::open(marker)?.take(33).read_to_string(&mut token)?;
-    ensure!(
-        token == generation.token,
-        "worktree generation marker changed"
-    );
-    Ok(())
+    Ok(token)
 }
 
 /// Caller holds the root's cleanup lease across preparation, Git, and commit.

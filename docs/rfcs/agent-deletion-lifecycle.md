@@ -188,7 +188,12 @@ a Deleted identity, or resolve residue of an already completed deletion.
 Only the fenced holder's inactive references can be released. An unowned
 registration or a checkout mismatch is tombstoned, never removed from Git
 or disk; a matching live checkout with just a stale occupancy remains
-registered for normal verified removal. Record the decision, principal, job,
+registered for normal verified removal. Other holders block tombstoning,
+not the release of a single deleted holder's stale occupancy. Compare the
+linked Git directory and checkout generation, not ordinary HEAD advances.
+Missing inspection evidence is not a mismatch; independently established
+legacy or unowned registrations can still be quarantined with the inspection
+failure recorded. Record the decision, principal, job,
 root, time and checkout evidence in the same transaction. No agent tool,
 automatic timeout or inference from caller declarations grants this decision.
 

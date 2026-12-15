@@ -77,20 +77,31 @@ impl RuntimeHost {
             .find(|ws| ws.workspace_id == root.workspace_id)
             .context("unknown workspace")?;
         let absent = path_is_absent(&root)?;
-        let mismatch = if absent {
-            None
-        } else {
-            checkout_mismatch(&workspace, &root)?
-        };
-        let reason = if mismatch.is_some() {
-            "checkout_identity_mismatch"
-        } else if tree.is_none() || tree.is_some_and(|t| t.generation.is_none()) {
-            "worktree_identity_missing"
+        let registry_reason = if tree.is_none_or(|t| t.generation.is_none()) {
+            Some("worktree_identity_missing")
         } else if !completed
             && (!registered
                 || tree.is_some_and(|t| t.provenance != WorktreeProvenance::RuntimeCreated))
         {
-            "foreign_or_unowned_worktree"
+            Some("foreign_or_unowned_worktree")
+        } else {
+            None
+        };
+        // Only independently proven legacy/unowned registrations can be
+        // quarantined without checkout evidence. Never infer a replacement.
+        let (mismatch, unavailable) = if absent {
+            (None, None)
+        } else {
+            match checkout_mismatch(&workspace, &root) {
+                Ok(evidence) => (evidence, None),
+                Err(error) if registry_reason.is_some() => (None, Some(format!("{error:#}"))),
+                Err(error) => return Err(error),
+            }
+        };
+        let reason = if mismatch.is_some() {
+            "checkout_identity_mismatch"
+        } else if let Some(reason) = registry_reason {
+            reason
         } else {
             ensure!(
                 completed,
@@ -137,9 +148,10 @@ impl RuntimeHost {
             }
             ensure!(related, "no durable relation between this job and registration");
             detach_workspace_projection_tx(tx, &job, &root, true)?;
-            ensure!(!ExecutionRootEntryRepository::has_live_worktree_references_on(tx, &root, None, true)?,
-                "registration still has a live projection, task or occupancy");
             let quarantine = reason != "orphan_occupancy";
+            let holder = (!quarantine).then_some(agent.as_str());
+            ensure!(!ExecutionRootEntryRepository::has_live_worktree_references_on(tx, &root, None, true, holder)?,
+                "registration still has a live projection, task or occupancy");
             let change = if quarantine {
                 let mut archived = root.clone();
                 archived.removed_at = Some(now);
@@ -165,7 +177,7 @@ impl RuntimeHost {
                 "operator":operator, "resolved_at":now, "agent_id":agent, "incarnation":identity.incarnation,
                 "deletion_id":job.deletion_id, "last_error":job.last_error, "reason":reason,
                 "execution_root_id":id, "workspace_id":root.workspace_id, "path":root.filesystem_path,
-                "checkout":mismatch, "path_absent":absent, "released_occupancy_ids":released,
+                "checkout":mismatch, "checkout_unavailable":unavailable, "path_absent":absent, "released_occupancy_ids":released,
                 "disposition":if quarantine {"quarantined"} else {"occupancy_released"}
             })))?;
             let cleanup = AgentDeletionAbandonCleanup {
