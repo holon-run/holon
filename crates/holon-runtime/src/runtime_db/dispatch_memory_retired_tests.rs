@@ -147,6 +147,69 @@ impl StoppedFixture {
 }
 
 #[test]
+fn startup_inventory_requires_original_start_and_stop_for_filtered_handoff() -> Result<()> {
+    let stopped = StoppedFixture::new()?;
+    let f = &stopped.f;
+    let mut identity = f.db.agent_identities().latest(&f.scope.agent_id)?.unwrap();
+    identity.status = AgentRegistryStatus::Deleted;
+    identity.deleted_at = Some(f.at);
+    f.db.transaction(|tx| upsert_agent_identity_tx(tx, &identity))?;
+    stopped.handoff(f.at + chrono::Duration::seconds(11))?;
+    let conn = f.db.connection()?;
+    // Remove independent recovery obligations, retaining the original receipts.
+    conn.execute_batch(
+        "DELETE FROM agent_states;
+         DELETE FROM work_items;
+         INSERT INTO agent_deletion_jobs
+            (deletion_id,agent_id,status,phase,created_at,updated_at,completed_at,payload_json)
+         SELECT 'finalized',agent_id,'completed','finalize',created_at,updated_at,archived_at,'{}'
+         FROM agent_identities WHERE status='deleted'",
+    )?;
+    let inventory = || f.db.agent_states().startup_recovery_agent_ids();
+    assert!(!inventory()?.contains(&identity.agent_id));
+    // Measure the per-handoff work separately from the fixed inventory cost.
+    f.db.transaction(|tx| {
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            assert!(retired_physical_handoff_exists_tx(
+                tx,
+                &f.scope,
+                "run:dispatch-memory",
+                "original-memory-run-lease",
+                1,
+                &f.source.id
+            )?);
+        }
+        eprintln!("retired proof checks=100 elapsed={:?}", start.elapsed());
+        Ok(())
+    })?;
+    let receipt: String = conn.query_row(
+        "SELECT receipt_json FROM control_command_receipts",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        conn.execute("UPDATE control_command_receipts SET receipt_json='{}'", [])?,
+        1
+    );
+    assert!(inventory().is_err());
+    conn.execute(
+        "UPDATE control_command_receipts SET receipt_json=?1",
+        [receipt],
+    )?;
+    assert!(!inventory()?.contains(&identity.agent_id));
+    assert_eq!(
+        conn.execute(
+            "DELETE FROM input_mutation_receipts WHERE command_nonce=?1",
+            [f.original_start.command_nonce()],
+        )?,
+        1
+    );
+    assert!(inventory().is_err());
+    Ok(())
+}
+
+#[test]
 fn retired_physical_handoff_preserves_unfinished_checkpoint_and_original_obligation_cas(
 ) -> Result<()> {
     let stopped = StoppedFixture::new()?;

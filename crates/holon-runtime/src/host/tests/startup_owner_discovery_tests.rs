@@ -2225,6 +2225,20 @@ async fn startup_recovery_reservation_cost_excludes_finalized_history() -> Resul
         let active = host.config().default_agent_id.clone();
         seed_legally_deleted_historical_identities(&host, count, Utc::now());
         assert_deleted_identity_and_reservation_contract(&host, count);
+        {
+            use holon_storage::migrations::{MIGRATIONS, STARTUP_TOMBSTONE_EXCEPTIONS};
+            let conn = host.runtime_db().connection()?;
+            conn.execute_batch("DROP INDEX idx_startup_tombstone_exceptions")?;
+            let migration = MIGRATIONS.iter().find(|m| m.version == 140).unwrap();
+            let start = std::time::Instant::now();
+            conn.execute_batch(migration.sql)?;
+            let build = start.elapsed();
+            let mut query = conn.prepare(STARTUP_TOMBSTONE_EXCEPTIONS)?;
+            assert!(query.query([])?.next()?.is_none());
+            let scanned = query.get_status(rusqlite::StatementStatus::FullscanStep);
+            assert_eq!(scanned, 0, "valid history must not be rescanned");
+            eprintln!("history={count} exception_index_build={build:?} exception_scan={scanned}");
+        }
         let states = host.runtime_db().agent_states();
         let layout = states.startup_mutation_agent_ids()?;
         assert_eq!(layout.len(), count + 1);
@@ -2276,14 +2290,50 @@ async fn startup_recovery_keeps_turn_if_either_terminal_projection_is_missing() 
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn startup_recovery_cannot_hide_a_contradictory_deleted_identity() -> Result<()> {
+    let (_home, host) = canonical_test_host();
+    seed_legally_deleted_historical_identities(&host, 1, Utc::now());
+    let db = host.runtime_db();
+    let id = "deleted-history-0000";
+    let conn = db.connection()?;
+    let original: String = conn.query_row(
+        "SELECT payload_json FROM agent_identities WHERE agent_id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    for (field, value) in [
+        ("deleted_at", serde_json::Value::Null),
+        ("incarnation", 0.into()),
+        ("agent_id", "other".into()),
+        ("status", "active".into()),
+    ] {
+        let mut payload: serde_json::Value = serde_json::from_str(&original)?;
+        payload[field] = value;
+        conn.execute(
+            "UPDATE agent_identities SET payload_json=?1 WHERE agent_id=?2",
+            rusqlite::params![payload.to_string(), id],
+        )?;
+        assert!(db.agent_states().startup_recovery_agent_ids()?.iter().any(|a| a == id));
+    }
+    drop(conn);
+    assert!(host.durable_reconcile_for_fixture_observed().await.is_err());
+    db.connection()?.execute(
+        "UPDATE agent_identities SET payload_json='{' WHERE agent_id=?1",
+        [id],
+    )?;
+    assert!(host.reserve_startup_mutations().await.is_err());
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn startup_recovery_requires_exact_retired_checkpoint_handoff() -> Result<()> {
     let (_home, host) = canonical_test_host();
     seed_legally_deleted_historical_identities(&host, 1, Utc::now());
     let retired = "deleted-history-0000";
     let db = host.runtime_db();
     let conn = db.connection()?;
-    // Only the address projections are relevant to inventory. No seed or
-    // checkpoint body may be needed for a fully handed-off tombstone.
+    // Matching address projections without the original proof are insufficient.
     conn.execute_batch(
         "INSERT INTO episode_continuity_seeds(seed_id,agent_id,policy_version,boundary_id,
            identity_incarnation,source_kind,roots_json,candidate_payloads_json,import_required,captured_at)
@@ -2312,7 +2362,8 @@ async fn startup_recovery_requires_exact_retired_checkpoint_handoff() -> Result<
         "UPDATE dispatch_memory_retired_handoffs SET identity_incarnation=1",
         [],
     )?;
-    assert!(!selected()?);
+    assert!(selected().is_err());
+    assert!(host.durable_reconcile_for_fixture_observed().await.is_err());
     assert!(db
         .agent_states()
         .startup_mutation_agent_ids()?

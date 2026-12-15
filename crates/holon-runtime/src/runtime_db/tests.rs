@@ -535,6 +535,35 @@ mod tests {
     }
 
     #[test]
+    fn startup_tombstone_exceptions_upgrade_and_reopen() -> Result<()> {
+        use holon_storage::migrations::STARTUP_TOMBSTONE_EXCEPTIONS;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("upgrade.db");
+        let mut connection = rusqlite::Connection::open(&path)?;
+        migrate_through(&mut connection, 139)?;
+        connection.execute_batch(
+            "INSERT INTO agent_identities(agent_id,kind,visibility,status,created_at,updated_at,archived_at,payload_json)
+             VALUES ('broken','named','public','deleted','t','t','t','{'),
+                    ('conflict','named','public','deleted','t','t','t','{\"status\":\"active\"}')",
+        )?;
+        apply_migration(
+            &mut connection,
+            &MIGRATIONS.iter().find(|m| m.version == 140).unwrap(),
+        )?;
+        drop(connection);
+        let connection = rusqlite::Connection::open(path)?;
+        assert_eq!(current_schema_version(&connection)?, 140);
+        let mut stmt = connection.prepare(STARTUP_TOMBSTONE_EXCEPTIONS)?;
+        let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        assert_eq!(
+            ids.collect::<rusqlite::Result<Vec<_>>>()?,
+            ["broken", "conflict"]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rate_limit_migration_preserves_legacy_recovery_history() -> Result<()> {
         fn rows(
             connection: &rusqlite::Connection,
