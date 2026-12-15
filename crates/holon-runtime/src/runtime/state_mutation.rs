@@ -1110,11 +1110,17 @@ impl RuntimeMutation {
         &'a mut self,
         _storage: &AppStorage,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.persist_state_inner(None, None, None, None))
+        Box::pin(self.persist_state_inner(None, None, None, None, None))
+    }
+
+    pub(super) async fn persist_state_with_audit(&mut self, audit: AuditEvent) -> Result<()> {
+        self.persist_state_inner(None, None, None, None, Some(audit))
+            .await
     }
 
     pub(super) async fn persist_state_with_started_turn(&mut self, turn: TurnRecord) -> Result<()> {
-        self.persist_state_inner(Some(turn), None, None, None).await
+        self.persist_state_inner(Some(turn), None, None, None, None)
+            .await
     }
 
     pub(super) async fn persist_started_dispatch(
@@ -1123,7 +1129,8 @@ impl RuntimeMutation {
         start: crate::runtime_db::dispatch_memory::DispatchMemoryStart,
         original_claim: Option<super::started_dispatch::OriginalDispatchClaim>,
     ) -> Result<()> {
-        Box::pin(self.persist_state_inner(Some(turn), Some(start), original_claim, None)).await
+        Box::pin(self.persist_state_inner(Some(turn), Some(start), original_claim, None, None))
+            .await
     }
 
     #[inline(never)]
@@ -1131,7 +1138,7 @@ impl RuntimeMutation {
         &'a mut self,
         intent: crate::runtime_db::current_run_abort::CurrentRunAbortIntent,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.persist_state_inner(None, None, None, Some(intent)))
+        Box::pin(self.persist_state_inner(None, None, None, Some(intent), None))
     }
 
     async fn persist_state_inner(
@@ -1140,11 +1147,13 @@ impl RuntimeMutation {
         dispatch_start: Option<crate::runtime_db::dispatch_memory::DispatchMemoryStart>,
         original_claim: Option<super::started_dispatch::OriginalDispatchClaim>,
         abort_intent: Option<crate::runtime_db::current_run_abort::CurrentRunAbortIntent>,
+        audit: Option<AuditEvent>,
     ) -> Result<()> {
         self.validate_candidate_identity()?;
         if &self.candidate.state == self.committed_state()
             && started_turn.is_none()
             && abort_intent.is_none()
+            && audit.is_none()
         {
             return self.install_transient().await;
         }
@@ -1162,7 +1171,7 @@ impl RuntimeMutation {
                 expected: Some(Box::new(self.committed_state().clone())),
                 record: Box::new(self.candidate.state.clone()),
             },
-            audit_events: vec![event.clone()],
+            audit_events: std::iter::once(event.clone()).chain(audit).collect(),
             fault: self.runtime.take_transition_fault(),
         };
         let intended_state = command.agent_state.record.clone();

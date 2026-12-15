@@ -7,7 +7,7 @@ impl InboxStore {
     /// this wake. This read does not claim or dispatch anything.
     pub fn list_due_agent_wakes(&self, now: DateTime<Utc>) -> Result<Vec<DueWake>> {
         let mut stmt = self.conn.prepare(
-            "SELECT owner_agent_id,eligible_wake_position,head_position FROM inbox_agent_state
+            "SELECT owner_agent_id,eligible_wake_position,head_position,wake_instance,discharged_position FROM inbox_agent_state
              WHERE eligible_wake_position>discharged_position
                AND (wake_hold_until IS NULL OR wake_hold_until<=?1)
                AND (next_wake_retry_at IS NULL OR next_wake_retry_at<=?1)
@@ -18,6 +18,8 @@ impl InboxStore {
                 owner_agent_id: row.get(0)?,
                 eligible_wake_position: row.get(1)?,
                 through_position: row.get(2)?,
+                instance: row.get(3)?,
+                after_position: row.get(4)?,
             })
         })?;
         Ok(due.collect::<rusqlite::Result<_>>()?)
@@ -26,6 +28,25 @@ impl InboxStore {
     pub fn mark_wake_discharged(
         &mut self,
         owner: &str,
+        through_position: u64,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.discharge_wake(owner, None, through_position, now)
+    }
+
+    pub fn discharge_batch(&mut self, wake: &DueWake, now: DateTime<Utc>) -> Result<()> {
+        self.discharge_wake(
+            &wake.owner_agent_id,
+            Some(&wake.instance),
+            wake.through_position,
+            now,
+        )
+    }
+
+    fn discharge_wake(
+        &mut self,
+        owner: &str,
+        instance: Option<&str>,
         through_position: u64,
         now: DateTime<Utc>,
     ) -> Result<()> {
@@ -43,8 +64,8 @@ impl InboxStore {
                  wake_hold_until=CASE WHEN eligible_wake_position<=?2
                      THEN NULL ELSE wake_hold_until END,
                  wake_attempts=0,next_wake_retry_at=NULL,last_wake_error=NULL,updated_at=?3
-             WHERE owner_agent_id=?1 AND discharged_position<?2",
-            params![owner, through_position, stamp(now)],
+             WHERE owner_agent_id=?1 AND discharged_position<?2 AND (?4 IS NULL OR wake_instance=?4)",
+            params![owner, through_position, stamp(now), instance],
         )?;
         tx.commit()?;
         Ok(())

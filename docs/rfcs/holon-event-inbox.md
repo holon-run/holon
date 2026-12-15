@@ -450,6 +450,28 @@ unsolicited wake turns). Under `notify_policy = 'coalesced'` (default):
   at most **one** coalesced wake notice covering entries through current
   `head_position` at selection time, then discharges that submitted
   `through_position`. Discharging a wake never acknowledges entries.
+- **Admission vs. emission**: The internal bridge supplies the ledger instance
+  and `(discharged_position, through_position]` from selection, not rendered
+  text. The agent retains one independent Inbox cursor (`inbox_wake`); merging
+  extends its upper bound without advancing its unfulfilled lower bound.
+  At idle, immediate delivery or recovery, the Host reads one snapshot without
+  holding a Runtime mutation reservation. Only unread eligible events in the
+  outstanding interval trigger. The preview groups all unsuppressed unread
+  entries through the accepted head, including older unread context. The
+  emission commit checks the cursor and settles it with the queued tick;
+  concurrent ACK after the read does not retract a tick. An empty trigger
+  set settles only that version with `wake_hint_dropped_stale`. Read errors
+  retain the cursor and use the scheduler's bounded backoff deadline.
+  A legacy unstructured pending hint has no provable bounds and remains an
+  ordinary one-shot signal, never authority to query or discharge the ledger.
+- **Pre-v6 upgrade**: Only the last eligible position proves a gate advance.
+  Earlier undischarged, unread, unsuppressed `immediate`/`windowed` candidates
+  have unknown eligibility (`NULL`); mutable binding policy and generation
+  cannot reconstruct it. They remain readable and appear alongside a proven
+  trigger. If only unknown candidates remain, settle once without a tick or
+  ACK and record `wake_hint_legacy_unproven` with the batch and first unknown
+  position. This can miss one legacy wake rather than let a quiet event wake
+  the agent. Settlement and its audit commit together, as for a stale batch.
 - **Read != Ack & no infinite re-wake loop**: Plain reads never set `acked_at`.
   Even if an agent finishes its turn without calling
   `holon inbox ack`, `eligible_wake_position <= discharged_position` prevents
@@ -481,14 +503,14 @@ unsolicited wake turns). Under `notify_policy = 'coalesced'` (default):
 A wake-eligible event can commit and its Inbox watermark can be discharged
 while the agent is `AwakeRunning`, before `WaitFor(external)` is called or
 while `delivery = "final"` awaits its final report. The resulting
-`state.pending_wake_hint` must survive wait preparation, re-preparation, and
+`state.inbox_wake` must survive wait preparation, re-preparation, and
 terminal commit; settlement must not overwrite it with an earlier `None`
 snapshot.
 
 The hint neither rejects the wait nor interrupts the final report. The turn
 settles normally into `Idle`, atomically persisting its `WaitCondition` with
 the `Brief` when `delivery = "final"`. Once idle, the scheduler immediately
-consumes the retained hint in the next `WakeHint` turn. If the wake watermark
+revalidates the retained batch before starting a `WakeHint` turn. If the wake watermark
 has not yet been discharged, the due-wake bridge can still deliver it. An
 event arriving after the WorkItem has yielded follows that same agent-level
 wake path. None of these transitions acknowledges the entries.

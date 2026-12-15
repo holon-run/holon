@@ -489,8 +489,18 @@ pub struct BindingHealth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueWake {
     pub owner_agent_id: String,
+    pub instance: String,
+    pub after_position: u64,
     pub eligible_wake_position: u64,
     pub through_position: u64,
+}
+
+/// An unprovable pre-v6 candidate cannot independently authorize a wake.
+#[derive(Debug)]
+pub enum WakeRefresh<T> {
+    Ready(T),
+    Stale,
+    LegacyUnproven { first_position: u64 },
 }
 
 /// Generation and owner fence for a runtime wait lifecycle operation.

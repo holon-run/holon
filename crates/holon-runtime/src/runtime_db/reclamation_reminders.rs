@@ -89,7 +89,7 @@ fn parent_busy_blocker_tx(tx: &Transaction<'_>, parent: &str) -> Result<Option<S
         AgentStatus::Booting | AgentStatus::AwakeRunning | AgentStatus::AwaitingTask
     ) || state.current_run_id.is_some()
         || pending
-        || state.pending_wake_hint.is_some()
+        || state.has_pending_wake()
     {
         return Ok(Some("parent_running".into()));
     }

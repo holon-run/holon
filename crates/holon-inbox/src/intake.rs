@@ -334,7 +334,7 @@ fn ingest_one(
     }
 
     conn.execute(
-        "INSERT INTO inbox_agent_state (owner_agent_id,updated_at) VALUES (?1,?2)
+        "INSERT INTO inbox_agent_state (owner_agent_id,updated_at,wake_instance) VALUES (?1,?2,lower(hex(randomblob(16))))
          ON CONFLICT(owner_agent_id) DO NOTHING",
         params![owner, received_at],
     )?;
@@ -355,11 +355,14 @@ fn ingest_one(
 
     let position = head + 1;
     let entry_id: String = conn.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+    let wake_eligible = !wake_filter_suppressed
+        && binding.spec.notify_policy != NotifyPolicy::Quiet
+        && event.wake_class != WakeClass::RecordOnly;
     conn.execute(
         "INSERT INTO inbox_entries (owner_agent_id,position,entry_id,binding_id,binding_generation,
             external_event_id,source,event_name,subject,group_key,wake_class,summary,payload_size,
-            provenance_json,occurred_at,received_at,entity_key,operation_key,wake_filter_suppressed)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            provenance_json,occurred_at,received_at,entity_key,operation_key,wake_filter_suppressed,wake_eligible)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
         params![
             owner,
             position,
@@ -380,6 +383,7 @@ fn ingest_one(
             event.business_keys.entity(),
             event.business_keys.operation(),
             wake_filter_suppressed,
+            wake_eligible,
         ],
     )?;
     if let Some(payload) = event.payload {
@@ -420,7 +424,7 @@ fn ingest_one(
         params![owner, position, size, received_at],
     )?;
     let entry = EntryRef { entry_id, position };
-    if !wake_filter_suppressed {
+    if wake_eligible {
         advance_gate(conn, binding, event.wake_class, position, now)?;
     }
     match_arrival(conn, binding, event.subject, &entry, &received_at)?;

@@ -1722,6 +1722,9 @@ impl RuntimeHandle {
     }
 
     pub(super) async fn emit_recovered_pending_wake_hint(&self) -> Result<()> {
+        if self.emit_pending_inbox_wake(&Default::default()).await? {
+            return Ok(());
+        }
         let pending_wake = {
             let guard = self.inner.agent.lock().await;
             guard.state.pending_wake_hint.clone()

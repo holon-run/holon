@@ -431,6 +431,9 @@ pub(crate) fn apply_stop_projection(state: &mut AgentState) {
     state.current_run_id = None;
     state.sleeping_until = None;
     state.pending_wake_hint = None;
+    if let Some(batch) = state.inbox_wake.as_mut() {
+        batch.settle();
+    }
 }
 
 pub(crate) fn apply_sleep_projection(

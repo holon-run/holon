@@ -169,6 +169,9 @@ impl RuntimeHandle {
                 scheduler_executor::StaleRunProjectionBoundary::PendingSystemTick,
             )
             .await?;
+        if self.emit_pending_inbox_wake(waiting).await? {
+            return Ok(true);
+        }
         let mut mutation = self.begin_mutation().await?;
         if !mutation.accepts_ordinary_scheduler_preparation() {
             return Ok(false);
@@ -1013,7 +1016,7 @@ impl RuntimeHandle {
         Ok(())
     }
 
-    async fn emit_system_tick_from_wake_hint_with_replies(
+    pub(super) async fn emit_system_tick_from_wake_hint_with_replies(
         &self,
         pending: &PendingWakeHint,
         work_item_id_override: Option<&str>,
@@ -1028,7 +1031,10 @@ impl RuntimeHandle {
                     .await?
             }
         };
-        let idempotency_key = scheduler::wake_hint_idempotency_key(pending);
+        let idempotency_key = match waiting.inbox.as_deref() {
+            Some(batch) => format!("inbox:{}:{}:{}", batch.instance, batch.after, batch.through),
+            None => scheduler::wake_hint_idempotency_key(pending),
+        };
         let mut message = MessageEnvelope::new(
             self.agent_id().await?,
             MessageKind::SystemTick,
@@ -1070,6 +1076,9 @@ impl RuntimeHandle {
             .await?
         {
             message.source_refs.insert("wait_id".into(), wait_id);
+        }
+        if waiting.inbox.is_some() {
+            return self.enqueue_idle_tick_with_replies(message, waiting).await;
         }
         let event = AuditEvent::legacy(
             "system_tick_emitted",

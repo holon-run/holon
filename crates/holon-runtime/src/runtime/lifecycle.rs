@@ -650,7 +650,7 @@ impl RuntimeHandle {
         let mutation = self.begin_mutation().await?;
         if mutation.state.current_run_id.is_some()
             || mutation.state.pending > 0
-            || mutation.state.pending_wake_hint.is_some()
+            || mutation.state.has_pending_wake()
         {
             return Ok(None);
         }

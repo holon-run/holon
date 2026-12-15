@@ -4,8 +4,8 @@
 //! undischarged watermarks left behind by a crash before shutdown.
 
 use super::*;
-use crate::ingress::WakeHint;
-use holon_inbox::{DueWake, EntrySummary};
+use crate::types::{InboxWakeBatch, PendingWakeHint};
+use holon_inbox::{DueWake, EntrySummary, WakeRefresh};
 use std::fmt::Write;
 
 const INBOX_WAKE_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
@@ -86,11 +86,8 @@ impl RuntimeHost {
         let owner = wake.owner_agent_id.clone();
         match self.deliver_inbox_wake_hint(&wake).await {
             Ok(_) => {
-                let through_position = wake.through_position;
                 if let Err(error) = self
-                    .with_inbox(move |store| {
-                        store.mark_wake_discharged(&owner, through_position, Utc::now())
-                    })
+                    .with_inbox(move |store| store.discharge_batch(&wake, Utc::now()))
                     .await
                 {
                     warn!(%error, "inbox wake discharge failed");
@@ -130,39 +127,72 @@ impl RuntimeHost {
         }
     }
 
-    /// Activate the target agent and submit one merged wake hint. The body is
-    /// self-describing so the agent can act without any embedded docs.
+    /// Only this private bridge supplies structured wake authority.
     async fn deliver_inbox_wake_hint(&self, wake: &DueWake) -> Result<()> {
-        let owner = wake.owner_agent_id.clone();
-        let through = wake.through_position;
-        let (unread, entries) = self
-            .with_inbox({
-                let owner = owner.clone();
-                move |store| store.read_wake_preview(&owner, through, INBOX_WAKE_PREVIEW_LINES)
-            })
-            .await?;
         let runtime = self
-            .get_operator_agent(&owner)
+            .get_operator_agent(&wake.owner_agent_id)
             .await
             .map_err(|error| anyhow!("target agent unavailable: {error:?}"))?;
-        let (reason, body) = render_inbox_wake_hint(&owner, through, unread, &entries);
         runtime
-            .submit_wake_hint(WakeHint {
-                agent_id: owner,
-                reason,
-                description: None,
-                source: Some("inbox_wake_bridge".into()),
-                scope: None,
-                external_trigger_id: None,
-                resource: None,
-                body: Some(MessageBody::Text { text: body }),
-                content_type: Some("text/plain".into()),
-                correlation_id: None,
-                causation_id: None,
+            .submit_inbox_wake(
+                &wake.owner_agent_id,
+                InboxWakeBatch {
+                    instance: wake.instance.clone(),
+                    after: wake.after_position,
+                    through: wake.through_position,
+                    accepted_at: Utc::now(),
+                    attempts: 0,
+                    retry_at: None,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+impl RuntimeHostBridge {
+    pub(crate) async fn refresh_inbox_wake(
+        &self,
+        owner: String,
+        batch: &InboxWakeBatch,
+    ) -> Result<WakeRefresh<PendingWakeHint>> {
+        let through = batch.through;
+        let after = batch.after;
+        let instance = batch.instance.clone();
+        let preview = self
+            .host()?
+            .with_inbox({
+                let owner = owner.clone();
+                move |store| {
+                    store.refresh_wake(&owner, &instance, after, through, INBOX_WAKE_PREVIEW_LINES)
+                }
             })
             .await?;
-        tracing::debug!("inbox wake hint submitted");
-        Ok(())
+        let (unread, entries) = match preview {
+            WakeRefresh::Ready(entries) => entries,
+            WakeRefresh::Stale => return Ok(WakeRefresh::Stale),
+            WakeRefresh::LegacyUnproven { first_position } => {
+                return Ok(WakeRefresh::LegacyUnproven { first_position });
+            }
+        };
+        let (reason, body) = render_inbox_wake_hint(&owner, through, unread, &entries);
+        Ok(WakeRefresh::Ready(PendingWakeHint {
+            reason,
+            description: None,
+            source: Some("inbox_wake_bridge".into()),
+            scope: None,
+            external_trigger_id: None,
+            resource: None,
+            body: Some(MessageBody::Text { text: body }),
+            content_type: Some("text/plain".into()),
+            correlation_id: None,
+            causation_id: None,
+            created_at: batch.accepted_at,
+        }))
+    }
+
+    pub(crate) fn inbox_refresh_backoff(attempts: u64) -> chrono::Duration {
+        chrono::Duration::from_std(inbox_wake_backoff(attempts)).expect("bounded backoff")
     }
 }
 

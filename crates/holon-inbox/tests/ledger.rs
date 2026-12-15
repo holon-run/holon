@@ -675,7 +675,7 @@ fn wake_preview_groups_unread_through_watermark_before_limiting() {
     }
 
     let (unread, groups) = store.read_wake_preview("owner", 14, 4).unwrap();
-    assert_eq!(unread, 14); // Includes #15, which this hint cannot acknowledge.
+    assert_eq!(unread, 13); // #15 belongs to the next batch.
     let ranges: Vec<_> = groups
         .iter()
         .map(|item| (item.first_position, item.last_position, item.count))
@@ -689,7 +689,7 @@ fn wake_preview_groups_unread_through_watermark_before_limiting() {
     let (same_unread, limited) = store.read_wake_preview("owner", 14, 2).unwrap();
     assert_eq!(same_unread, unread);
     assert_eq!(limited, groups[..2]);
-    assert_eq!(store.agent_status("owner").unwrap().unread_count, unread);
+    assert_eq!(store.agent_status("owner").unwrap().unread_count, 14);
     let empty = store.read_wake_preview("missing", 14, 4).unwrap();
     assert_eq!(empty, (0, Vec::new()));
 }
@@ -1032,9 +1032,27 @@ fn quiet_and_record_only_do_not_wake_windowed_is_capped_and_immediate_flushes() 
             .unwrap(),
     );
     let eligible = last.position - 1;
+    let instance = store.list_due_agent_wakes(at(240)).unwrap()[0]
+        .instance
+        .clone();
+    assert!(!instance.is_empty());
+    // Neither field is proof of membership in an unfulfilled trigger set:
+    // quiet and record-only rows remain readable, but cannot wake on their own.
+    assert!(matches!(
+        store.refresh_wake("alice", &instance, 0, 2, 10).unwrap(),
+        holon_inbox::WakeRefresh::Stale
+    ));
+    assert!(matches!(
+        store
+            .refresh_wake("alice", &instance, eligible, last.position, 10)
+            .unwrap(),
+        holon_inbox::WakeRefresh::Stale
+    ));
     assert_eq!(
         store.list_due_agent_wakes(at(240)).unwrap(),
         vec![DueWake {
+            instance: instance.clone(),
+            after_position: 0,
             owner_agent_id: "alice".into(),
             eligible_wake_position: eligible,
             through_position: last.position,
@@ -1054,6 +1072,8 @@ fn quiet_and_record_only_do_not_wake_windowed_is_capped_and_immediate_flushes() 
     assert_eq!(
         store.list_due_agent_wakes(at(252)).unwrap(),
         vec![DueWake {
+            instance,
+            after_position: last.position,
             owner_agent_id: "alice".into(),
             eligible_wake_position: immediate.position,
             through_position: immediate.position,

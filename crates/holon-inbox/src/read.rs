@@ -2,7 +2,7 @@ use crate::{
     date, opt_date, parse_column, stamp, AgentStatus, BindingHealth, BindingKind, BindingStatus,
     BusinessKey, BusinessKeyPage, ContextBoundary, ContextScope, ContextWindow, EntryDetail,
     EntryRef, EntrySummary, InboxEntry, InboxError, InboxPayload, InboxStore, ReadPage, ReadQuery,
-    Result, WakeClass, MAX_CONTEXT_LIMIT, MCP_GROUP_KEY_MAX_CHARS,
+    Result, WakeClass, WakeRefresh, MAX_CONTEXT_LIMIT, MCP_GROUP_KEY_MAX_CHARS,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -86,7 +86,7 @@ impl InboxStore {
         Ok(window)
     }
 
-    /// Read the owner's unread count and up to `limit` newest groups for a
+    /// Read the owner's bounded unread count and up to `limit` newest groups for a
     /// wake, excluding entries suppressed by the binding wake filter.
     pub fn read_wake_preview(
         &mut self,
@@ -95,10 +95,54 @@ impl InboxStore {
         limit: usize,
     ) -> Result<(u64, Vec<EntrySummary>)> {
         let tx = self.conn.transaction()?;
+        let preview = Self::wake_preview(&tx, owner, through_position, limit)?;
+        tx.commit()?;
+        Ok(preview)
+    }
+
+    /// Trigger only on unfulfilled eligible events. Display all visible
+    /// unread entries through the accepted head in that same read snapshot.
+    pub fn refresh_wake(
+        &mut self,
+        owner: &str,
+        instance: &str,
+        after: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<WakeRefresh<(u64, Vec<EntrySummary>)>> {
+        let tx = self.conn.transaction()?;
+        let (eligible, unproven): (bool, Option<u64>) = tx.query_row(
+            "SELECT COALESCE(MAX(e.wake_eligible),0)=1,
+                    MIN(CASE WHEN e.wake_eligible IS NULL THEN e.position END)
+              FROM inbox_agent_state a
+              JOIN inbox_entries e USING(owner_agent_id)
+              WHERE a.owner_agent_id=?1 AND a.wake_instance=?2 AND e.position>?3
+                AND e.position<=?4 AND e.acked_at IS NULL
+                AND e.wake_filter_suppressed=0",
+            params![owner, instance, after, through],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let preview = if eligible {
+            WakeRefresh::Ready(Self::wake_preview(&tx, owner, through, limit)?)
+        } else if let Some(first_position) = unproven {
+            WakeRefresh::LegacyUnproven { first_position }
+        } else {
+            WakeRefresh::Stale
+        };
+        tx.commit()?;
+        Ok(preview)
+    }
+
+    fn wake_preview(
+        tx: &Connection,
+        owner: &str,
+        through_position: u64,
+        limit: usize,
+    ) -> Result<(u64, Vec<EntrySummary>)> {
         let unread_count = tx.query_row(
             "SELECT COUNT(*) FROM inbox_entries
-             WHERE owner_agent_id = ?1 AND acked_at IS NULL AND wake_filter_suppressed = 0",
-            [owner],
+             WHERE owner_agent_id = ?1 AND acked_at IS NULL AND wake_filter_suppressed = 0 AND position <= ?2",
+            params![owner, through_position],
             |row| row.get(0),
         )?;
         let entries = {
@@ -129,7 +173,6 @@ impl InboxStore {
             })?;
             groups.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        tx.commit()?;
         Ok((unread_count, entries))
     }
 
