@@ -212,6 +212,17 @@ in `$HOLON_HOME/config.json`:
 Replace the placeholder connector ID, URL, program path, event name, and tool
 name with values from your actual MCP server.
 
+### Share poll fetches
+
+When adding a stdio `agentinbox-github-mcp` instance, pass `--poll-scope shared`
+or set `"poll_scope": "shared"` on the instance. This is independent of tool
+session pooling. Only `github.repo.events`, `github.repo.ci_runs`,
+`github.pr.activity`, and `github.pr.checks_settled` are eligible. Subscriptions
+on the same instance with matching events, arguments, and page settings can
+share a fetch when their checkpoints match. Each binding still receives its
+own copy and advances independently. Use `per_agent` (the default) to disable
+sharing. Streaming subscriptions are unaffected.
+
 ### Schema materialization
 
 After saving the config transactionally, `holon config connector add` attempts
