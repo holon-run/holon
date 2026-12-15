@@ -2217,6 +2217,9 @@ fn seed_legally_deleted_historical_identities(
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
 async fn startup_recovery_reservation_cost_excludes_finalized_history() -> Result<()> {
+    use crate::runtime_db::repositories::IDENTITY_POINT_READS_AND_DECODES as counts;
+
+    let mut baseline = None;
     for count in [0, 1_000, 10_000] {
         let (_home, host) = canonical_test_host();
         let active = host.config().default_agent_id.clone();
@@ -2225,6 +2228,7 @@ async fn startup_recovery_reservation_cost_excludes_finalized_history() -> Resul
         let states = host.runtime_db().agent_states();
         let layout = states.startup_mutation_agent_ids()?;
         assert_eq!(layout.len(), count + 1);
+        counts.set((0, 0));
         let start = std::time::Instant::now();
         let candidates = states.startup_recovery_agent_ids()?;
         let elapsed = start.elapsed();
@@ -2232,18 +2236,40 @@ async fn startup_recovery_reservation_cost_excludes_finalized_history() -> Resul
         let (reservations, handoff) = host.reserve_startup_mutations().await?;
         assert_eq!(reservations.len(), 1);
         assert_eq!(reservations[0].agent_id(), active);
-        eprintln!(
-            "history={count} layout={} recovery={} reserved={} inventory={elapsed:?}",
-            layout.len(),
-            candidates.len(),
-            reservations.len()
-        );
+        let discovery = counts.replace((0, 0));
+        assert_eq!(discovery, (2, 2), "before and after reservation");
         drop(handoff);
         drop(reservations);
         let (report, _) = host.durable_reconcile_for_fixture_observed().await?;
+        let reconcile = counts.get();
+        assert!(reconcile.0 > 0 && reconcile.1 > 0);
+        assert_eq!(reconcile, *baseline.get_or_insert(reconcile));
+        eprintln!(
+            "history={count} layout={} recovery={} discovery={discovery:?} reconcile={reconcile:?} inventory={elapsed:?}",
+            layout.len(),
+            candidates.len()
+        );
         assert!(report.invariant_violations.is_empty());
         assert!(report.recovered_queue_agent_ids.is_empty());
         assert_deleted_identity_and_reservation_contract(&host, count);
+    }
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn startup_recovery_keeps_turn_if_either_terminal_projection_is_missing() -> Result<()> {
+    let (_home, host) = canonical_test_host();
+    seed_legally_deleted_historical_identities(&host, 2, Utc::now());
+    let db = host.runtime_db();
+    db.connection()?.execute_batch(
+        r#"INSERT INTO turn_records(turn_id, turn_index, agent_id, terminal_kind, created_at, payload_json)
+           VALUES ('missing-column', 1, 'deleted-history-0000', NULL, '2026-01-01', '{"terminal":{}}'),
+                  ('missing-json', 1, 'deleted-history-0001', 'completed', '2026-01-01', '{}');"#,
+    )?;
+    let candidates = db.agent_states().startup_recovery_agent_ids()?;
+    for id in ["deleted-history-0000", "deleted-history-0001"] {
+        assert!(candidates.iter().any(|candidate| candidate == id));
     }
     Ok(())
 }

@@ -375,6 +375,7 @@ impl AgentStateRepository<'_> {
                WHERE i.status='deleted' AND i.archived_at IS NOT NULL
                  AND r.reservation_state='retired' AND r.retired_at IS NOT NULL
                  AND j.status='completed' AND j.phase='finalize' AND j.completed_at IS NOT NULL
+             UNION SELECT agent_id FROM turn_records WHERE terminal_kind IS NULL
              UNION SELECT c.agent_id FROM dispatch_memory_checkpoints c
                WHERE c.state != 'done' AND NOT EXISTS (
                  SELECT 1 FROM dispatch_memory_retired_handoffs h
@@ -1267,6 +1268,13 @@ fn require_new_agent_scope_on(connection: &Connection, agent_id: &str) -> Result
     reject_unowned_agent_records_on(connection, agent_id)
 }
 
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+thread_local! {
+    // Per-thread for current-thread Tokio fixtures; exclude setup and audit reads.
+    pub(crate) static IDENTITY_POINT_READS_AND_DECODES: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
 impl AgentIdentityRepository<'_> {
     pub fn upsert(&self, record: &AgentIdentityRecord) -> Result<()> {
         self.db
@@ -1617,7 +1625,13 @@ impl AgentIdentityRepository<'_> {
 
     pub fn latest(&self, agent_id: &str) -> Result<Option<AgentIdentityRecord>> {
         self.db.with_read(|connection| {
-            holon_storage::agent_registry::agent_identity_on(&connection, agent_id)
+            let identity = holon_storage::agent_registry::agent_identity_on(&connection, agent_id)?;
+            #[cfg(all(test, holon_lib_test_shard = "d"))]
+            IDENTITY_POINT_READS_AND_DECODES.with(|counts| {
+                let (reads, decodes) = counts.get();
+                counts.set((reads + 1, decodes + usize::from(identity.is_some())));
+            });
+            Ok(identity)
         })
     }
 
