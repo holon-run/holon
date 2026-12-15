@@ -106,6 +106,7 @@ interface AgentPageProps {
   conversationUnreadCount?: number;
   onOpenWorkItem: (work: WorkItemSummary) => void;
   onOpenTask: (task: TaskSummary) => void;
+  composerFocusRequest?: { agentId: string; nonce: number };
 }
 
 const BOTTOM_SCROLL_THRESHOLD = 96;
@@ -260,6 +261,7 @@ export function AgentPage({
   conversationUnreadCount = 0,
   onOpenWorkItem,
   onOpenTask,
+  composerFocusRequest,
 }: AgentPageProps) {
   const { t } = useTranslation();
   const [prompt, setPrompt] = useState(() => readStoredComposerDraft(agent.id));
@@ -349,6 +351,20 @@ export function AgentPage({
   }, [modelPickerOpen]);
 
   const activeAgent = detail?.agent ?? agent;
+  const lastHandledFocusNonceRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!composerFocusRequest || composerFocusRequest.agentId !== activeAgent.id) return;
+    if (composerFocusRequest.nonce <= lastHandledFocusNonceRef.current) return;
+    if (sendDisabledReason || sendingPrompt) return;
+    const frame = requestAnimationFrame(() => {
+      const textarea = composerTextareaRef.current;
+      if (!textarea || textarea.disabled) return;
+      textarea.focus();
+      lastHandledFocusNonceRef.current = composerFocusRequest.nonce;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeAgent.id, composerFocusRequest, sendDisabledReason, sendingPrompt]);
   const isAcpDriver = activeAgent.executionDriver?.kind === "acp";
   const acpModel = isAcpDriver ? activeAgent.acpModel : undefined;
   const acpRequestKey = JSON.stringify([activeAgent.id, acpModel?.source, acpModel?.requested_model]);
