@@ -198,7 +198,7 @@ impl RuntimeHandle {
         // A failure marker is committed with its owner generation. Ordinary
         // input and independent waits take precedence over this idle wake.
         if pending_wake_hint.is_none() {
-            if let Some((work, generation, key)) = pending_wait_failure(&read)? {
+            if let Some((work, generation, key)) = pending_wait_failure(self, &read)? {
                 drop(mutation);
                 return self
                     .emit_system_tick_from_work_queue_with_replies(
@@ -1097,7 +1097,7 @@ impl RuntimeHandle {
             work_item_generation,
             reason,
             decision,
-            &scheduler_executor::WaitingReplyQueue::default(),
+            &mut scheduler_executor::WaitingReplyQueue::default(),
             None,
         )
         .await?;
@@ -1110,7 +1110,7 @@ impl RuntimeHandle {
         work_item_generation: Option<u64>,
         reason: &str,
         decision: Option<&scheduler::SchedulerDecision>,
-        waiting: &scheduler_executor::WaitingReplyQueue,
+        waiting: &mut scheduler_executor::WaitingReplyQueue,
         failure_key: Option<&str>,
     ) -> Result<bool> {
         let idempotency_key =
@@ -1215,17 +1215,13 @@ impl RuntimeHandle {
                 let mut guard = self.begin_mutation().await?;
                 if let Some(key) = failure_key {
                     if !guard.accepts_ordinary_scheduler_preparation()
-                        || !guard.queue.is_empty()
+                        || !waiting.is_current(&guard)?
+                        || waiting.has_eligible_input(&guard)
                         || guard.state.current_run_id.is_some()
-                        || self
-                            .inner
-                            .storage
-                            .read_message_by_id(&message.id)?
-                            .is_some()
                     {
                         return Ok(false);
                     }
-                    let current = guard
+                    let mut current = guard
                         .prepare_scheduler_read(
                             None,
                             Default::default(),
@@ -1233,7 +1229,11 @@ impl RuntimeHandle {
                             self.now(),
                         )
                         .await?;
-                    if !pending_wait_failure(&current)?.is_some_and(
+                    if !waiting.ids.is_empty() {
+                        current.projection.queue_len = 0;
+                        waiting.token = Some(guard.capture_published_root()?.token);
+                    }
+                    if !pending_wait_failure(self, &current)?.is_some_and(
                         |(work, generation, current_key)| {
                             work.id == work_item.id
                                 && work.revision == work_item.revision
@@ -1362,6 +1362,7 @@ impl RuntimeHandle {
 }
 
 fn pending_wait_failure(
+    runtime: &RuntimeHandle,
     read: &super::state_mutation::PreparedSchedulerRead,
 ) -> Result<Option<(crate::types::WorkItemRecord, u64, String)>> {
     use crate::domain::execution_protocol::WorkItemExecutionState;
@@ -1378,12 +1379,12 @@ fn pending_wait_failure(
     // Context waits may be filtered by recent Turn ownership. A scheduler
     // recovery wake must defer to every unresolved wait of this owner.
     let unresolved = read.work.unresolved_wait_conditions()?;
-    Ok(read
+    let candidates = read
         .projection
         .current_work_item
         .iter()
         .chain(read.projection.queued_runnable_work_items.iter())
-        .find_map(|work| {
+        .filter_map(|work| {
             let record = state.work_items.get(&work.id)?;
             let WorkItemExecutionState::Runnable {
                 generation,
@@ -1401,8 +1402,21 @@ fn pending_wait_failure(
             {
                 return None;
             }
-            Some((work.clone(), *generation, key.clone()))
-        }))
+            Some((work, *generation, key))
+        });
+    // Admission may reject a queued tick after an owner edit. The persisted
+    // message still consumes its key; skip it before selecting an idle action.
+    for (work, generation, key) in candidates {
+        if runtime
+            .inner
+            .storage
+            .read_message_by_id(&format!("msg:{key}"))?
+            .is_none()
+        {
+            return Ok(Some((work.clone(), generation, key.clone())));
+        }
+    }
+    Ok(None)
 }
 
 fn is_queued_available_retry_signal(message: &MessageEnvelope) -> bool {

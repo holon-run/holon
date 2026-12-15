@@ -182,6 +182,8 @@ mod terminal_anchor_tests;
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]
 mod repeated_failure_tests;
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+pub(super) use repeated_failure_tests::reply_result_with_key;
 
 #[cfg(test)]
 pub(super) mod stale_source_tests;

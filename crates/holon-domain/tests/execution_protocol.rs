@@ -762,6 +762,27 @@ fn wait_resume_admits_from_waiting_and_settles_to_runnable() {
             },
         }
     );
+    let failed = settle_execution(
+        &admitted.state,
+        &SettleExecution {
+            outcome: ExecutionOutcomeRecord {
+                outcome_id: "failed-1".into(),
+                attempt_id: "attempt-1".into(),
+                outcome: ExecutionOutcome::WorkItem(WorkItemOutcome::Aborted {
+                    reason: "runtime_error".into(),
+                }),
+                created_at: "2026-08-01T00:01:00Z".into(),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        failed.state.work_items["work-a"].state,
+        WorkItemExecutionState::Runnable {
+            generation: 2,
+            recovery_ref: Some("resolved_wait_failure:attempt-1".into())
+        }
+    );
     let settled = settle_execution(
         &admitted.state,
         &SettleExecution {

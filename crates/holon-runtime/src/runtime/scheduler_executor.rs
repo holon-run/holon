@@ -1927,16 +1927,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 &read.triggers.records,
                 &read.tasks,
                 &read.recovered_replies,
-                persisted_message.source_refs.contains_key("wait_id")
-                    && planning_guard.as_ref().is_some_and(|guard| {
-                        guard
-                            .queue
-                            .peek_next_matching(|input| {
-                                input.id != persisted_message.id
-                                    && crate::wake_contract::has_operator_queue_authority(input)
-                            })
-                            .is_some()
-                    }),
             )
         };
         if recovery_admission.requires_agent_home_work() {
@@ -3152,7 +3142,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         triggers: &[ExternalTriggerRecord],
         captured_tasks: &super::resident_task::CapturedTasks,
         recovered_replies: &std::collections::BTreeSet<String>,
-        operator_pending: bool,
     ) -> Result<CanonicalClaimOutcome> {
         let existing_execution = inputs.execution_state_if_initialized()?;
         anyhow::ensure!(
@@ -3279,7 +3268,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             existing_execution.as_ref(),
             captured_tasks,
             captured_work,
-            operator_pending,
         )?;
         if interrupted_exact_wait.is_none()
             && existing_execution.as_ref().is_some_and(|state| {
@@ -3846,7 +3834,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         execution: Option<&crate::domain::execution_protocol::ExecutionProtocolState>,
         tasks: &super::resident_task::CapturedTasks,
         work: &super::resident_work::CapturedWork,
-        operator_pending: bool,
     ) -> Result<
         Option<(
             scheduler::CanonicalActivationScenario,
@@ -4010,8 +3997,9 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 .terminal_outcome_id
                 .as_ref()
                 .and_then(|id| execution.outcomes.get(id));
-            if operator_pending
-                || attempt.recovery_of_attempt_id.is_some()
+            // Queue priority is settled before admission. A prompt bound to this
+            // waiting owner cannot run until its interrupted trigger resumes.
+            if attempt.recovery_of_attempt_id.is_some()
                 || !matches!(outcome.map(|record| &record.outcome),
                     Some(ep::ExecutionOutcome::Turn(ep::TurnSettlement {
                         outcome: ep::TurnOutcome::Interrupted { interruption: ep::TurnInterruption::Interrupted { reason } },

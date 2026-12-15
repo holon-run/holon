@@ -24,6 +24,93 @@ pub(super) fn is_external_owner_tx(
         )?)
 }
 
+fn next_batch_tx(
+    tx: &Transaction<'_>,
+    recovery_agent_ids_json: Option<&str>,
+    now: chrono::DateTime<Utc>,
+) -> Result<Vec<(String, String, String)>> {
+    // Advance past skipped rows too. The cursor is only a scan hint; every
+    // candidate still has to pass the same incarnation and identity fences.
+    const CURSOR: &str = "startup.resolved_wait.scan_after";
+    const LIMIT: usize = 128;
+    let after: Option<(String, String)> = tx
+        .query_row(
+            "SELECT value FROM runtime_metadata WHERE key=?1",
+            [CURSOR],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let (agent, owner) = after.clone().unwrap_or_default();
+    let mut statement = tx.prepare(
+        "SELECT w.agent_id,w.work_item_id,c.payload_json
+         FROM execution_protocol_work_items w JOIN wait_conditions c
+           ON c.agent_id=w.agent_id AND c.wait_condition_id=json_extract(w.payload_json,'$.state.wait.wait_id')
+         WHERE w.lifecycle_state='waiting' AND c.status='resolved'
+           AND json_extract(c.payload_json,'$.kind')='external'
+           AND (?1 IS NULL OR w.agent_id IN (SELECT value FROM json_each(?1)))
+           AND (w.agent_id,w.work_item_id) > (?2,?3)
+         ORDER BY w.agent_id,w.work_item_id LIMIT ?4",
+    )?;
+    let candidates = statement
+        .query_map(
+            params![recovery_agent_ids_json, agent, owner, LIMIT],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if candidates.len() == LIMIT {
+        let (agent, owner, _) = &candidates[LIMIT - 1];
+        tx.execute(
+            "INSERT INTO runtime_metadata (key,value,created_at,updated_at) VALUES (?1,?2,?3,?3)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+            params![
+                CURSOR,
+                serde_json::to_string(&(agent, owner))?,
+                now.to_rfc3339()
+            ],
+        )?;
+    } else if after.is_some() {
+        tx.execute("DELETE FROM runtime_metadata WHERE key=?1", [CURSOR])?;
+    }
+    Ok(candidates)
+}
+
+#[test]
+fn resolved_wait_scan_rotates_past_unchanged_prefix() -> Result<()> {
+    let mut db = rusqlite::Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE runtime_metadata(key TEXT PRIMARY KEY,value,created_at,updated_at);
+         CREATE TABLE execution_protocol_work_items(agent_id,work_item_id,lifecycle_state,payload_json);
+         CREATE TABLE wait_conditions(agent_id,wait_condition_id,status,payload_json);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<129)
+         INSERT INTO execution_protocol_work_items
+           SELECT 'a',printf('w%03d',i),'waiting',json_object('state',
+             json_object('wait',json_object('wait_id',printf('w%03d',i)))) FROM n;
+         INSERT INTO wait_conditions
+           SELECT agent_id,work_item_id,'resolved',json_object('kind','external')
+           FROM execution_protocol_work_items;",
+    )?;
+    let tx = db.transaction()?;
+    assert_eq!(next_batch_tx(&tx, None, Utc::now())?.len(), 128);
+    tx.commit()?;
+    let tx = db.transaction()?;
+    let tail = next_batch_tx(&tx, None, Utc::now())?;
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].1, "w129");
+    tx.commit()?;
+    assert_eq!(
+        next_batch_tx(&db.transaction()?, None, Utc::now())?[0].1,
+        "w001"
+    );
+    Ok(())
+}
+
 pub(super) fn reconcile_tx(
     tx: &Transaction<'_>,
     scopes: Option<&[StartupInputRecoveryScope]>,
@@ -33,27 +120,9 @@ pub(super) fn reconcile_tx(
     report: &mut StartupRuntimeRecoveryReport,
     members: &mut BTreeMap<String, BTreeSet<Key>>,
 ) -> Result<()> {
-    // Enumerate the live frontier, not the historical attempt log. All joins,
-    // the generation CAS, receipt and audit are in the same writer transaction.
-    let mut statement = tx.prepare(
-        "SELECT w.agent_id,w.work_item_id,c.payload_json
-         FROM execution_protocol_work_items w JOIN wait_conditions c
-           ON c.agent_id=w.agent_id AND c.wait_condition_id=json_extract(w.payload_json,'$.state.wait.wait_id')
-         WHERE w.lifecycle_state='waiting' AND c.status='resolved'
-           AND json_extract(c.payload_json,'$.kind')='external'
-           AND (?1 IS NULL OR w.agent_id IN (SELECT value FROM json_each(?1)))
-         ORDER BY w.agent_id,w.work_item_id LIMIT 128",
-    )?;
-    let candidates = statement
-        .query_map([recovery_agent_ids_json], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (agent, owner, payload) in candidates {
+    // The scan cursor, generation CAS, receipt and audit commit together.
+    let candidates = next_batch_tx(tx, recovery_agent_ids_json, now)?;
+    'scan: for (agent, owner, payload) in candidates {
         let wait: WaitConditionRecord = serde_json::from_str(&payload)?;
         let message = wait.trigger_message_id().unwrap_or_default();
         let scope = startup_current_recovery_scope(scopes, &agent);
@@ -76,18 +145,19 @@ pub(super) fn reconcile_tx(
             {
                 break 'candidate "wait_mismatch";
             }
-            let Some((raw_input, raw_queue, raw_work)) = tx
+            let Some((raw_input, raw_queue, raw_work, status)) = tx
                 .query_row(
-                    "SELECT m.payload_json,q.payload_json,w.payload_json FROM messages m
+                    "SELECT m.payload_json,q.payload_json,w.payload_json,q.status FROM messages m
                  JOIN queue_entries q ON q.agent_id=m.agent_id AND q.message_id=m.message_id
                  JOIN work_items w ON w.agent_id=m.agent_id AND w.work_item_id=?3
-                 WHERE m.agent_id=?1 AND m.message_id=?2 AND q.status='aborted'",
+                 WHERE m.agent_id=?1 AND m.message_id=?2",
                     [&agent, message, &owner],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
                         ))
                     },
                 )
@@ -97,6 +167,14 @@ pub(super) fn reconcile_tx(
             };
             let input: MessageEnvelope = serde_json::from_str(&raw_input)?;
             let queue: QueueEntryRecord = serde_json::from_str(&raw_queue)?;
+            // An interrupted wake is retained for exact replay, not a failed
+            // settlement. Repeated startup must leave that path a no-op.
+            if status == "interrupted" && queue.status == QueueEntryStatus::Interrupted {
+                continue 'scan;
+            }
+            if status != "aborted" {
+                break 'candidate "missing_or_nonterminal_input";
+            }
             let work: WorkItemRecord = serde_json::from_str(&raw_work)?;
             if work.id != owner || work.agent_id != agent || work.state != WorkItemState::Open {
                 break 'candidate "owner_not_open";

@@ -1304,6 +1304,9 @@ async fn exact_wake_abort_fixture(wake: WaitForWakeKind, crash_after_ack: bool) 
 enum WakeEnd {
     Cancel(bool),
     Crash,
+    CrashBoundPrompt,
+    StaleRecovery,
+    DeferredReply,
     Failure,
     Legacy,
     Conflict,
@@ -1351,6 +1354,21 @@ async fn resolved_wait_recovery_committed_repair_survives_lost_ack() {
 #[tokio::test]
 async fn resolved_wait_recovery_ordinary_crash_replays_exact_source_once() {
     exact_wake_fixture(WaitForWakeKind::External, WakeEnd::Crash).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_crash_preserves_bound_prompt_and_replay() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::CrashBoundPrompt).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_stale_tick_allows_ordinary_continuation() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::StaleRecovery).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_ignores_only_deferred_replies() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::DeferredReply).await;
 }
 
 async fn exact_wake_fixture(wake: WaitForWakeKind, end: WakeEnd) {
@@ -1505,7 +1523,7 @@ async fn exact_wake_fixture(wake: WaitForWakeKind, end: WakeEnd) {
     assert_eq!(resolved_wait.status, WaitConditionStatus::Resolved);
     assert_eq!(resolved_wait.trigger_message_id(), Some(source.id.as_str()));
     let WakeEnd::Cancel(crash_after_ack) = end else {
-        if matches!(end, WakeEnd::Crash) {
+        if matches!(end, WakeEnd::Crash | WakeEnd::CrashBoundPrompt) {
             running.abort();
             let _ = running.await;
             let (runtime, _) =
@@ -1517,6 +1535,13 @@ async fn exact_wake_fixture(wake: WaitForWakeKind, end: WakeEnd) {
             let (restarted, _) =
                 recover_quiescent_startup_fixture(runtime, home.path(), workspace.path()).await;
             restarted.control(ControlAction::Start).await.unwrap();
+            let bound = if matches!(end, WakeEnd::CrashBoundPrompt) {
+                let mut prompt = operator_prompt("continue after restart");
+                prompt.work_item_id = Some(owner.id.clone());
+                Some(restarted.enqueue(prompt).await.unwrap())
+            } else {
+                None
+            };
             let poll = scheduler_executor::SchedulerDecisionExecutor::new(&restarted)
                 .poll()
                 .await
@@ -1525,6 +1550,9 @@ async fn exact_wake_fixture(wake: WaitForWakeKind, end: WakeEnd) {
                 panic!("expected exact external wake replay after startup");
             };
             assert_eq!(claim.message.id, source.id);
+            if let Some(prompt) = bound {
+                assert_eq!(queue_status(&restarted, &prompt), QueueEntryStatus::Queued);
+            }
             assert_eq!(
                 execution_protocol(&restarted)
                     .open_attempt()
@@ -1558,6 +1586,26 @@ async fn exact_wake_fixture(wake: WaitForWakeKind, end: WakeEnd) {
                 .unwrap()
                 .condition;
             Some(blocker)
+        } else {
+            None
+        };
+        // Keep the settlement path from emitting a tick before the idle poll.
+        let reply = if matches!(end, WakeEnd::DeferredReply) {
+            let waiting_owner = Box::pin(runtime.create_work_item(
+                "reply owner".into(),
+                Some(WorkItemPlanStatus::NeedsInput),
+                None,
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+            let (_, id) = Box::pin(super::super::task_result_recovery::reply_result_with_key(
+                &runtime,
+                &waiting_owner,
+                "resolved-wait-reply",
+            ))
+            .await;
+            Some(id)
         } else {
             None
         };
@@ -1670,7 +1718,13 @@ async fn exact_wake_fixture(wake: WaitForWakeKind, end: WakeEnd) {
             state.work_items[&owner.id].state,
             WorkItemExecutionState::Runnable { .. }
         ));
-        if matches!(end, WakeEnd::Fresh | WakeEnd::RecoveryFails) {
+        if matches!(
+            end,
+            WakeEnd::Fresh
+                | WakeEnd::RecoveryFails
+                | WakeEnd::DeferredReply
+                | WakeEnd::StaleRecovery
+        ) {
             let (runtime, _) =
                 recover_quiescent_startup_fixture(runtime, home.path(), workspace.path()).await;
             runtime.control(ControlAction::Start).await.unwrap();
@@ -1697,12 +1751,57 @@ async fn exact_wake_fixture(wake: WaitForWakeKind, end: WakeEnd) {
                 finish_claimed_test_run(&runtime).await;
                 return;
             }
+            if let Some(id) = reply {
+                let mut waiting = scheduler_executor::WaitingReplyQueue::default();
+                let executor = scheduler_executor::SchedulerDecisionExecutor::new(&runtime);
+                assert!(matches!(
+                    executor
+                        .poll_with_waiting_replies(&mut waiting)
+                        .await
+                        .unwrap(),
+                    scheduler_executor::RunLoopPoll::Idle
+                ));
+                assert!(waiting.ids.contains(&id));
+                assert!(Box::pin(
+                    runtime.maybe_emit_pending_system_tick_with_replies(None, &mut waiting)
+                )
+                .await
+                .unwrap());
+                assert_eq!(recovery_messages(&runtime).len(), 1);
+                return;
+            }
             runtime.maybe_emit_pending_system_tick(None).await.unwrap();
             let messages = recovery_messages(&runtime);
             assert_eq!(messages.len(), 1);
             let recovery = &messages[0];
             assert_eq!(recovery.work_item_id.as_ref(), Some(&owner.id));
             assert_eq!(recovery.kind, MessageKind::SystemTick);
+            if matches!(end, WakeEnd::StaleRecovery) {
+                // Poll the edit and continuation outside the startup fixture's stack.
+                tokio::spawn(async move {
+                    runtime
+                        .update_work_item_fields(
+                            owner.id,
+                            Some("revised objective".into()),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    let executor = scheduler_executor::SchedulerDecisionExecutor::new(&runtime);
+                    assert!(!matches!(
+                        executor.poll().await.unwrap(),
+                        scheduler_executor::RunLoopPoll::Message(_)
+                    ));
+                    assert!(runtime.maybe_emit_pending_system_tick(None).await.unwrap());
+                    assert_eq!(recovery_messages(&runtime), messages);
+                })
+                .await
+                .unwrap();
+                return;
+            }
             let (runtime, _) =
                 recover_quiescent_startup_fixture(runtime, home.path(), workspace.path()).await;
             runtime.control(ControlAction::Start).await.unwrap();

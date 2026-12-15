@@ -814,7 +814,7 @@ async fn reply_result(runtime: &RuntimeHandle, owner: &WorkItemRecord) -> (TaskR
     reply_result_with_key(runtime, owner, "repeated-reply").await
 }
 
-pub(super) async fn reply_result_with_key(
+pub(in crate::runtime) async fn reply_result_with_key(
     runtime: &RuntimeHandle,
     owner: &WorkItemRecord,
     key: &str,
