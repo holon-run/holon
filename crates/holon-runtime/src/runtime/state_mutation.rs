@@ -569,7 +569,10 @@ impl RuntimeMutation {
         owner_epoch: u64,
     ) -> Result<()> {
         let reservation = &self.reservations[self.primary_index];
-        reservation.validate_owner(&self.runtime.inner.mutation_owner)?;
+        reservation.validate_owner(
+            &self.runtime.inner.mutation_owner,
+            "validate_original_command_source_scope",
+        )?;
         anyhow::ensure!(
             reservation.agent_id() == scope.agent_id
                 && reservation.identity_incarnation() == scope.identity_incarnation
@@ -2872,7 +2875,7 @@ impl RuntimeHandle {
         episodes: Option<Arc<super::resident_state::ResidentEpisodes>>,
         input_evidence: Option<Arc<super::resident_input_evidence::ResidentInputEvidence>>,
     ) -> Result<RuntimeMutationFacts> {
-        reservation.validate_owner(&self.inner.mutation_owner)?;
+        reservation.validate_owner(&self.inner.mutation_owner, "prepare_external_input_facts")?;
         anyhow::ensure!(
             state.id == reservation.agent_id(),
             "external input state scope differs"
@@ -3016,7 +3019,7 @@ impl RuntimeHandle {
         reservation: &MutationReservation,
         known: &KnownCommit,
     ) -> Result<Option<SavedControlCancellation>> {
-        reservation.validate_owner(&self.inner.mutation_owner)?;
+        reservation.validate_owner(&self.inner.mutation_owner, "control_cancellation_for_known")?;
         if let KnownCommit::State {
             runtime: Some(facts),
             ..
@@ -3591,15 +3594,11 @@ impl RuntimeHandle {
         reservations.retain(|reservation| {
             requested
                 .iter()
-                .any(|owner| reservation.validate_owner(owner).is_ok())
+                .any(|owner| reservation.matches_owner(owner))
         });
         let primary_index = reservations
             .iter()
-            .position(|reservation| {
-                reservation
-                    .validate_owner(&self.inner.mutation_owner)
-                    .is_ok()
-            })
+            .position(|reservation| reservation.matches_owner(&self.inner.mutation_owner))
             .ok_or_else(|| anyhow!("runtime mutation reservation is missing"))?;
         let observation = self.inner.mutation_owner.capture()?;
         if let Some(observation) = observation.as_ref() {
@@ -3860,10 +3859,7 @@ impl RuntimeHandle {
                         .await?;
                 }
             }
-            let runtime = if reservation
-                .validate_owner(&self.inner.mutation_owner)
-                .is_ok()
-            {
+            let runtime = if reservation.matches_owner(&self.inner.mutation_owner) {
                 Some(self.clone())
             } else {
                 match self.inner.host_bridge.as_ref() {
@@ -3912,10 +3908,7 @@ impl RuntimeHandle {
             .await
             .recent_episode_candidates;
         for reservation in reservations.iter_mut() {
-            let runtime = if reservation
-                .validate_owner(&self.inner.mutation_owner)
-                .is_ok()
-            {
+            let runtime = if reservation.matches_owner(&self.inner.mutation_owner) {
                 Some(self.clone())
             } else {
                 match self.inner.host_bridge.as_ref() {
@@ -3964,10 +3957,7 @@ impl RuntimeHandle {
                         .await?;
                 }
             }
-            let runtime = if reservation
-                .validate_owner(&self.inner.mutation_owner)
-                .is_ok()
-            {
+            let runtime = if reservation.matches_owner(&self.inner.mutation_owner) {
                 Some(self.clone())
             } else {
                 match self.inner.host_bridge.as_ref() {
@@ -4115,9 +4105,7 @@ impl RuntimeHandle {
     }
 
     pub(crate) fn owns_mutation_reservation(&self, reservation: &MutationReservation) -> bool {
-        reservation
-            .validate_owner(&self.inner.mutation_owner)
-            .is_ok()
+        reservation.matches_owner(&self.inner.mutation_owner)
     }
 
     pub(crate) async fn install_saved_mutation(
@@ -4127,7 +4115,7 @@ impl RuntimeHandle {
     ) -> Result<Option<Arc<RuntimeMutationFacts>>> {
         // Old-runtime handles and abort tokens do not cross an owner replacement.
         if reservation
-            .validate_owner(&self.inner.mutation_owner)
+            .validate_owner(&self.inner.mutation_owner, "install_saved_mutation")
             .is_err()
         {
             return Ok(None);

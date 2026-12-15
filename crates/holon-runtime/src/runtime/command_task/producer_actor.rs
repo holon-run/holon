@@ -351,7 +351,7 @@ impl RuntimeHandle {
         reservation: &MutationReservation,
         base: &TaskDomainLoadRequest,
     ) -> Result<OriginalCommandTaskRequest> {
-        reservation.validate_owner(&self.inner.mutation_owner)?;
+        reservation.validate_owner(&self.inner.mutation_owner, "original_command_task_request")?;
         let queries =
             self.task_recovery_queries(reservation, base.record_limit, base.byte_limit)?;
         let mut request = base.clone();

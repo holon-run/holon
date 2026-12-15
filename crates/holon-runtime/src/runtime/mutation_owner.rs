@@ -7,6 +7,12 @@ use std::{
 };
 
 mod agent_list_repairs;
+mod rejections;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_REJECTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 use agent_list_repairs::AgentListPublisher;
 use arc_swap::ArcSwapOption;
@@ -720,7 +726,7 @@ impl MutationOwner {
 
     pub(crate) fn validate_bootstrap(&self) -> Result<(), MutationOwnerError> {
         let publication = self.slot.publication.lock().expect("publication poisoned");
-        self.validate_publication(&publication)?;
+        self.validate_publication(&publication, "validate_bootstrap")?;
         if let Some(recovery) = &publication.recovery {
             if recovery.known.is_none() || recovery.group.members.len() != 1 {
                 return Err(MutationOwnerError::NeedsReconcile(recovery.key.clone()));
@@ -740,7 +746,7 @@ impl MutationOwner {
             .clone()
             .try_lock_owned()
             .map_err(|_| MutationOwnerError::Busy)?;
-        self.validate_epoch(OwnerCheckpoint::Reserve)?;
+        self.validate_epoch(OwnerCheckpoint::Reserve, "try_reserve")?;
         Ok(MutationReservation {
             owner: self.clone(),
             _guard: guard,
@@ -751,7 +757,7 @@ impl MutationOwner {
     pub(crate) fn recovery_owners(&self) -> Result<Vec<Self>, MutationOwnerError> {
         let recovery = {
             let publication = self.slot.publication.lock().expect("publication poisoned");
-            self.validate_publication(&publication)?;
+            self.validate_publication(&publication, "recovery_owners")?;
             publication.recovery.clone()
         };
         let Some(recovery) = recovery else {
@@ -841,7 +847,7 @@ impl MutationOwner {
             .await
         };
         let guard = acquire.await;
-        self.validate_epoch(OwnerCheckpoint::Reserve)?;
+        self.validate_epoch(OwnerCheckpoint::Reserve, "reserve")?;
         Ok(MutationReservation {
             owner: self.clone(),
             _guard: guard,
@@ -854,7 +860,11 @@ impl MutationOwner {
         self.slot.reservation_waiting.notified().await;
     }
 
-    fn validate_epoch(&self, checkpoint: OwnerCheckpoint) -> Result<(), MutationOwnerError> {
+    fn validate_epoch(
+        &self,
+        checkpoint: OwnerCheckpoint,
+        site: &'static str,
+    ) -> Result<(), MutationOwnerError> {
         let actual_epoch = self
             .slot
             .publication
@@ -862,7 +872,7 @@ impl MutationOwner {
             .expect("publication poisoned")
             .epoch;
         if actual_epoch != self.epoch {
-            return Err(self.replaced(checkpoint, actual_epoch, true));
+            return Err(self.replaced(checkpoint, site, actual_epoch, true, true));
         }
         Ok(())
     }
@@ -870,23 +880,20 @@ impl MutationOwner {
     fn replaced(
         &self,
         checkpoint: OwnerCheckpoint,
+        site: &'static str,
         actual_epoch: u64,
         same_slot: bool,
+        same_identity: bool,
     ) -> MutationOwnerError {
-        let (operation, phase) = OWNER_DIAGNOSTIC_PHASE
-            .try_with(|phase| phase.labels())
-            .unwrap_or(("unknown", "unknown"));
-        tracing::warn!(
-            target: "holon::mutation_owner",
-            event = "owner_rejected",
-            operation,
-            phase,
-            checkpoint = checkpoint.as_str(),
-            agent_id = self.agent_id.as_str(),
-            incarnation = self.incarnation,
-            expected_epoch = self.epoch,
+        #[cfg(test)]
+        TEST_REJECTIONS.set(TEST_REJECTIONS.get() + 1);
+        rejections::record(
+            self,
+            checkpoint,
+            site,
             actual_epoch,
             same_slot,
+            same_identity,
         );
         MutationOwnerError::Replaced
     }
@@ -901,7 +908,11 @@ impl MutationOwner {
         &self,
     ) -> Result<Option<(Arc<PostureObservation>, AgentListObservation)>, MutationOwnerError> {
         let publication = self.slot.publication.lock().expect("publication poisoned");
-        self.validate_publication_at(&publication, OwnerCheckpoint::Capture)?;
+        self.validate_publication_at(
+            &publication,
+            OwnerCheckpoint::Capture,
+            "capture_state_observation",
+        )?;
         let status = if let Some(recovery) = &publication.recovery {
             tracing::debug!(
                 agent_id = %self.agent_id,
@@ -968,7 +979,8 @@ impl MutationOwner {
     #[cfg(test)]
     pub(super) fn state_for_fixture_rollback(&self) -> Option<Arc<AgentState>> {
         let publication = self.slot.publication.lock().expect("publication poisoned");
-        self.validate_publication(&publication).ok()?;
+        self.validate_publication(&publication, "state_for_fixture_rollback")
+            .ok()?;
         self.slot.root.load_full().map(|root| root.state.clone())
     }
 
@@ -979,7 +991,7 @@ impl MutationOwner {
         state: Arc<AgentState>,
     ) -> Result<(), MutationOwnerError> {
         let mut publication = self.slot.publication.lock().expect("publication poisoned");
-        self.validate_publication(&publication)?;
+        self.validate_publication(&publication, "publish_fixture_state")?;
         if let Some(recovery) = &publication.recovery {
             return Err(MutationOwnerError::NeedsReconcile(recovery.key.clone()));
         }
@@ -1007,7 +1019,7 @@ impl MutationOwner {
         &self,
     ) -> Result<(PublicationToken, Option<Arc<PostureObservation>>), MutationOwnerError> {
         let publication = self.slot.publication.lock().expect("publication poisoned");
-        self.validate_publication_at(&publication, OwnerCheckpoint::Capture)?;
+        self.validate_publication_at(&publication, OwnerCheckpoint::Capture, "capture_with_token")?;
         if let Some(recovery) = &publication.recovery {
             return Err(MutationOwnerError::NeedsReconcile(recovery.key.clone()));
         }
@@ -1021,17 +1033,22 @@ impl MutationOwner {
         ))
     }
 
-    fn validate_publication(&self, publication: &Publication) -> Result<(), MutationOwnerError> {
-        self.validate_publication_at(publication, OwnerCheckpoint::ValidateOwner)
+    fn validate_publication(
+        &self,
+        publication: &Publication,
+        site: &'static str,
+    ) -> Result<(), MutationOwnerError> {
+        self.validate_publication_at(publication, OwnerCheckpoint::ValidateOwner, site)
     }
 
     fn validate_publication_at(
         &self,
         publication: &Publication,
         checkpoint: OwnerCheckpoint,
+        site: &'static str,
     ) -> Result<(), MutationOwnerError> {
         if publication.epoch != self.epoch {
-            return Err(self.replaced(checkpoint, publication.epoch, true));
+            return Err(self.replaced(checkpoint, site, publication.epoch, true, true));
         }
         Ok(())
     }
@@ -1101,18 +1118,43 @@ impl MutationReservation {
             .and_then(|root| root.scheduling.clone()))
     }
 
-    pub(crate) fn validate_owner(&self, owner: &MutationOwner) -> Result<(), MutationOwnerError> {
+    // Candidate scans and required targets share the same fencing rules.
+    // On mismatch, epochs are comparable only when the slots match.
+    fn mismatch(&self, owner: &MutationOwner) -> Option<(u64, bool)> {
         let same_slot = Arc::ptr_eq(&self.owner.slot, &owner.slot);
         if self.owner.epoch != owner.epoch || !same_slot {
-            // The reservation is authoritative here. Its epoch is comparable
-            // to the requested owner's epoch only when the slots match.
+            return Some((self.owner.epoch, same_slot));
+        }
+        let current = owner
+            .slot
+            .publication
+            .lock()
+            .expect("publication poisoned")
+            .epoch;
+        (current != owner.epoch).then_some((current, true))
+    }
+
+    pub(crate) fn matches_owner(&self, owner: &MutationOwner) -> bool {
+        self.mismatch(owner).is_none()
+    }
+
+    pub(crate) fn validate_owner(
+        &self,
+        owner: &MutationOwner,
+        site: &'static str,
+    ) -> Result<(), MutationOwnerError> {
+        if let Some((actual, same_slot)) = self.mismatch(owner) {
+            let same_identity = self.owner.agent_id == owner.agent_id
+                && self.owner.incarnation == owner.incarnation;
             return Err(owner.replaced(
                 OwnerCheckpoint::ValidateOwner,
-                self.owner.epoch,
+                site,
+                actual,
                 same_slot,
+                same_identity,
             ));
         }
-        self.owner.validate_epoch(OwnerCheckpoint::ValidateOwner)
+        Ok(())
     }
 
     fn validate_order(reservations: &[Self]) -> Result<(), MutationOwnerError> {
@@ -1131,7 +1173,9 @@ impl MutationReservation {
         publications: &[std::sync::MutexGuard<'_, Publication>],
     ) -> Result<(), MutationOwnerError> {
         for (reservation, publication) in reservations.iter().zip(publications) {
-            reservation.owner.validate_publication(publication)?;
+            reservation
+                .owner
+                .validate_publication(publication, "validate_complete_groups")?;
             if let Some(recovery) = &publication.recovery {
                 for member in &recovery.group.members {
                     let Some(slot) = member.slot.upgrade() else {
@@ -1276,7 +1320,9 @@ impl MutationReservation {
             })
             .collect::<Vec<_>>();
         for (reservation, publication) in reservations.iter().zip(&publications) {
-            reservation.owner.validate_publication(publication)?;
+            reservation
+                .owner
+                .validate_publication(publication, "begin_all_inner")?;
             if let Some(recovery) = &publication.recovery {
                 return Err(MutationOwnerError::NeedsReconcile(recovery.key.clone()));
             }
@@ -2090,7 +2136,7 @@ impl MutationReservation {
             .publication
             .lock()
             .expect("publication poisoned");
-        self.owner.validate_publication(&publication)?;
+        self.owner.validate_publication(&publication, "recovery")?;
         Ok(publication.recovery.clone())
     }
 
@@ -2105,7 +2151,8 @@ impl MutationReservation {
             .publication
             .lock()
             .expect("publication poisoned");
-        self.owner.validate_publication(&publication)?;
+        self.owner
+            .validate_publication(&publication, "mark_state_readback_installed")?;
         let record = publication
             .recovery
             .as_mut()
@@ -2178,7 +2225,8 @@ impl MutationReservation {
             .publication
             .lock()
             .expect("publication poisoned");
-        self.owner.validate_publication(&publication)?;
+        self.owner
+            .validate_publication(&publication, "resolve_identity_rename")?;
         let saved = publication
             .recovery
             .as_mut()
@@ -2342,7 +2390,8 @@ impl MutationReservation {
             .publication
             .lock()
             .expect("publication poisoned");
-        self.owner.validate_publication(&publication)?;
+        self.owner
+            .validate_publication(&publication, "publish_prepared_scheduler_facts")?;
         if let Some(recovery) = &publication.recovery {
             return Err(MutationOwnerError::NeedsReconcile(recovery.key.clone()));
         }
@@ -2430,7 +2479,8 @@ impl MutationReservation {
     }
 
     fn check_ticket(&self, publication: &Publication) -> Result<(), MutationOwnerError> {
-        self.owner.validate_publication(publication)?;
+        self.owner
+            .validate_publication(publication, "check_ticket")?;
         if self.ticket.as_ref().is_none()
             || self.ticket.as_ref() != publication.recovery.as_ref().map(|r| &r.key)
         {

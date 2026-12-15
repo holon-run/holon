@@ -372,6 +372,38 @@ async fn borrowed_recovery_notifications_preserve_faults_without_installing_auth
 }
 
 #[tokio::test]
+async fn recovery_group_is_published_before_trimming_the_next_write_set() -> Result<()> {
+    use crate::runtime::mutation_owner::{IdentityMutationFacts, TEST_REJECTIONS};
+
+    let (runtime, _home) = fixture().await?;
+    let primary = runtime.inner.mutation_owner.clone();
+    let peer = MutationOwnerRegistry::default().claim("alpha", 1)?;
+    let before = TEST_REJECTIONS.get();
+    let mut group = runtime
+        .begin_mutation_with_owners(vec![primary.clone(), peer.clone()])
+        .await?;
+    assert_eq!(group.primary_index, 1);
+    assert_eq!(group.reservations[0].agent_id(), "alpha");
+    MutationReservation::begin_all(&mut group.reservations, crate::ids::audit_event_id())?;
+    let absent = KnownCommit::Metadata(Arc::new(IdentityMutationFacts {
+        identity: None,
+        state: None,
+    }));
+    let saved = Arc::new(group.facts(Default::default())).task_status_metadata_known();
+    MutationReservation::committed_all(&mut group.reservations, vec![absent, saved])?;
+    drop(group);
+    assert!(peer.capture().is_err());
+    let next = runtime.begin_mutation().await?;
+    assert_eq!(next.primary_index, 0);
+    assert_eq!(next.reservations.len(), 1);
+    assert!(next.reservations[0].matches_owner(&primary));
+    assert!(peer.capture()?.is_none());
+    assert!(peer.try_reserve().is_ok());
+    assert_eq!(TEST_REJECTIONS.get(), before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn borrowed_recovery_keeps_foreign_owner_and_old_epoch_fences() -> Result<()> {
     let (runtime, _home) = fixture().await?;
     let mut mutation = runtime.begin_mutation().await?;
