@@ -84,6 +84,14 @@ for raw in sys.stdin:
             )
         if page.get("exit"):
             sys.exit(0)
+        gate = page.pop("gateRepo", None)
+        if gate and gate == (params.get("arguments") or {}).get("repo"):
+            import socket
+            with socket.socket(socket.AF_UNIX) as barrier:
+                barrier.settimeout(5)
+                barrier.connect(str(PAGES.with_suffix(".gate")))
+                if barrier.recv(1) != b"1":
+                    sys.exit(1)
         send({"jsonrpc": "2.0", "id": req_id, "result": page})
     else:
         send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unexpected method"}})
@@ -585,14 +593,20 @@ async fn shared_poll_live_edit_regroups_then_falls_back_from_durable_cursors() -
 #[tokio::test]
 async fn shared_poll_credential_rotation_waits_for_inbox_commit() -> Result<()> {
     use holon::config::CredentialStoreLock;
+    use tokio::{io::AsyncWriteExt, net::UnixListener, time::timeout};
+
     let scratch = tempfile::tempdir()?;
     let program = write_shared_poll_fixture(scratch.path())?;
     let log = scratch.path().join("polls.jsonl");
     let pages = scratch.path().join("pages.json");
-    write_pages(&pages, initial_pages())?;
-    let mut config = TestConfigBuilder::new()
+    let gate = UnixListener::bind(pages.with_extension("gate"))?;
+    let mut gated = initial_pages();
+    gated["C2"]["gateRepo"] = json!(REPO_A);
+    write_pages(&pages, gated)?;
+    let mut fixture = TestConfigBuilder::new()
         .with_control_token(CONTROL_TOKEN)
-        .build_retained();
+        .build();
+    let config = fixture.config_mut();
     let path = credential_store_path(&config.home_dir);
     let mut store = CredentialStoreFile::default();
     store.profiles.insert(
@@ -614,36 +628,103 @@ async fn shared_poll_credential_rotation_waits_for_inbox_commit() -> Result<()> 
         .bindings
         .push(github_grant(AGENT_A, REPO_A));
     let db_path = config.runtime_db_path().with_file_name("inbox.db");
-    let (host, base, server) = spawn_server_with_config(config).await?;
-    add_github_subscription(&Client::new(), &base, AGENT_A, REPO_A).await?;
-    wait_for_heads(&host, &[AGENT_A], 11).await?;
+    let start = std::time::Instant::now();
+    let (host, base, server) = timeout(
+        Duration::from_secs(20),
+        spawn_server_with_config(config.clone()),
+    )
+    .await
+    .with_context(|| format!("startup before C2, elapsed {:?}", start.elapsed()))??;
+    let mut phase = "subscribe";
+    let result: Result<()> = async {
+        timeout(
+            Duration::from_secs(20),
+            add_github_subscription(&Client::new(), &base, AGENT_A, REPO_A),
+        )
+        .await??;
+        phase = "first C2 request";
+        let (mut response, _) = timeout(Duration::from_secs(20), gate.accept()).await??;
+        let requests = entries_for(&poll_entries(&log)?, REPO_A);
+        let first = requests.last().context("missing poll")?;
+        ensure!(first["cursor"] == "C2" && first["served"] == 0);
+        ensure!(requests.iter().filter(|e| e["cursor"] == "C2").count() == 1);
+        ensure!(timeout(Duration::from_secs(5), head_position(&host, AGENT_A)).await?? == 11);
+        // The fetch's credential read is over, but the fixture still owns the response.
+        ensure!(
+            CredentialStoreLock::try_acquire(&path)?.is_some(),
+            "fetch lock still held"
+        );
+        write_pages(&pages, initial_pages())?;
+        let mut db = rusqlite::Connection::open(db_path)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // The empty C2 page doesn't advance the cursor. Make its commit observable
+        // to the independent writer without going through the host's inbox mutex.
+        tx.execute_batch(
+            "CREATE TABLE c2_commits (binding_id TEXT);
+             CREATE TRIGGER record_c2 AFTER UPDATE OF remote_checkpoint ON inbox_bindings
+             WHEN OLD.remote_checkpoint='C2' AND NEW.remote_checkpoint='C2'
+             BEGIN INSERT INTO c2_commits VALUES (NEW.binding_id); END;",
+        )?;
+        phase = "commit contention";
+        timeout(Duration::from_secs(5), response.write_all(b"1")).await??;
+        timeout(Duration::from_secs(5), async {
+            while CredentialStoreLock::try_acquire(&path)?.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        ensure!(
+            entries_for(&poll_entries(&log)?, REPO_A) == requests,
+            "unexpected next fetch"
+        );
+        ensure!(
+            CredentialStoreLock::try_acquire(&path)?.is_none(),
+            "commit lock released early"
+        );
+        tx.commit()?;
 
-    // Stall the inbox transaction after fingerprint validation. A credential
-    // writer must not be able to acquire the store until that transaction ends.
-    let db = rusqlite::Connection::open(db_path)?;
-    db.execute_batch("BEGIN IMMEDIATE")?;
-    let lock = path.with_extension("json.lock");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !lock.exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await?;
-    assert!(CredentialStoreLock::acquire_blocking(&path, Duration::ZERO).is_err());
-    db.execute_batch("COMMIT")?;
-    {
-        let _guard = CredentialStoreLock::acquire_blocking(&path, Duration::from_secs(5))?;
+        phase = "writer after SQLite release";
+        let guard = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(guard) = CredentialStoreLock::try_acquire(&path)? {
+                    return Ok::<_, anyhow::Error>(guard);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        let committed: bool =
+            db.query_row("SELECT EXISTS(SELECT 1 FROM c2_commits)", [], |r| r.get(0))?;
+        ensure!(committed, "writer acquired before C2 commit");
         store.profiles.insert(
             "test".into(),
             CredentialProfileFile::new(CredentialKind::BearerToken, "second".into()),
         );
         save_credential_store_at(&path, &store)?;
+        write_pages(&pages, json!({"C2": page(vec![event(112)], "C3", false)}))?;
+        drop(guard);
+
+        phase = "rotated C2 to C3";
+        timeout(
+            Duration::from_secs(20),
+            wait_for_heads(&host, &[AGENT_A], 12),
+        )
+        .await??;
+        ensure!(timeout(Duration::from_secs(5), head_position(&host, AGENT_A)).await?? == 12);
+        let entries = entries_for(&poll_entries(&log)?, REPO_A);
+        ensure!(distinct_pids(&entries).len() == 2);
+        ensure!(entries
+            .iter()
+            .any(|e| e["pid"] != first["pid"] && e["cursor"] == "C2" && e["served"] == 1));
+        Ok(())
     }
-    write_pages(&pages, json!({"C2": page(vec![event(112)], "C3", false)}))?;
-    wait_for_heads(&host, &[AGENT_A], 12).await?;
-    host.shutdown().await?;
+    .await
+    .with_context(|| format!("{phase} (cursor C2, elapsed {:?})", start.elapsed()));
+    let shutdown = timeout(Duration::from_secs(5), host.shutdown()).await;
     server.abort();
-    assert_eq!(distinct_pids(&poll_entries(&log)?).len(), 2);
+    result?;
+    shutdown.with_context(|| format!("shutdown after C2, elapsed {:?}", start.elapsed()))??;
     Ok(())
 }
 
