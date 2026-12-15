@@ -36,6 +36,11 @@ const DEADLINE: Duration = Duration::from_secs(180);
 /// The listen-first contract: a bound listener must answer `/health` within
 /// seconds of process start, even while startup recovery is still running.
 const STARTUP_PROBE_BUDGET: Duration = Duration::from_secs(30);
+/// Bounded wall-clock budget for retrying the read-only status probe when a
+/// child observer publication is transiently busy after readiness.
+const TRANSIENT_STATUS_BUSY_DEADLINE: Duration = Duration::from_secs(30);
+const TRANSIENT_STATUS_BUSY_BACKOFF: Duration = Duration::from_millis(100);
+const RUNTIME_STATUS_PROBE_PATH: &str = "/api/control/runtime/status";
 
 fn holon_bin() -> PathBuf {
     std::env::var_os("CARGO_BIN_EXE_holon")
@@ -333,6 +338,60 @@ impl Drop for Fixture {
         if let Some(child) = self.child.as_mut() {
             let _ = libc_kill(child);
         }
+    }
+}
+
+/// Match only the exact retryable transient publication-busy signature used
+/// by the status routes; every other response must stay visible to callers.
+fn is_transient_publication_busy(status_code: u16, body: &Value) -> bool {
+    status_code == 503
+        && body["code"] == "runtime_db_busy"
+        && body["retryable"] == true
+        && body["context"]["persistence_certainty"] == "definitely_not_committed"
+        && matches!(
+            body["context"]["operation"].as_str(),
+            Some("observer publication" | "child observer publication")
+        )
+}
+
+/// Probe a status path with a bounded wall-clock retry for transient observer
+/// publication busy. Non-retryable responses are returned unchanged, while an
+/// exhausted budget returns the last status code and response body in the
+/// error instead of collapsing to a bare assertion failure.
+fn probe_json_retrying_transient_busy<F>(
+    path: &str,
+    budget: Duration,
+    backoff: Duration,
+    mut probe: F,
+) -> Result<(u16, Value), String>
+where
+    F: FnMut() -> Result<(u16, Value), String>,
+{
+    let started = Instant::now();
+    let deadline = started + budget;
+    let mut attempts = 0usize;
+    loop {
+        let (status_code, body) = probe()?;
+        attempts += 1;
+        if !is_transient_publication_busy(status_code, &body) {
+            return Ok((status_code, body));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "{path}: HTTP {status_code} transient publication busy persisted after \
+                 {attempts} attempt(s) and {:?} (budget {:?}): {body}",
+                now.duration_since(started),
+                budget,
+            ));
+        }
+        eprintln!(
+            "{path}: transient publication busy on attempt {attempts} (HTTP {status_code}, \
+             operation={}); retrying after {}ms",
+            body["context"]["operation"].as_str().unwrap_or("<missing>"),
+            backoff.as_millis(),
+        );
+        thread::sleep(backoff.min(deadline.saturating_duration_since(now)));
     }
 }
 
@@ -871,9 +930,13 @@ fn listen_first_small_fixture_reconciles_independently_and_second_boot_is_idempo
     );
     #[cfg(target_os = "linux")]
     {
-        let (status_code, status_body) = run
-            .probe_json("/api/control/runtime/status", true)
-            .expect("control runtime status");
+        let (status_code, status_body) = probe_json_retrying_transient_busy(
+            RUNTIME_STATUS_PROBE_PATH,
+            TRANSIENT_STATUS_BUSY_DEADLINE,
+            TRANSIENT_STATUS_BUSY_BACKOFF,
+            || run.probe_json(RUNTIME_STATUS_PROBE_PATH, true),
+        )
+        .expect("control runtime status");
         assert_eq!(status_code, 200, "{status_body}");
         assert_eq!(
             status_body["runtime_db_protection"]["state"], "protected",
@@ -1234,4 +1297,147 @@ fn direct_serve_reuses_prepared_db_and_preserves_cross_process_handoff_and_cli_b
         1,
         "{spoof_logs}"
     );
+}
+
+fn transient_busy_body(operation: &str, retryable: bool) -> Value {
+    json!({
+        "code": "runtime_db_busy",
+        "retryable": retryable,
+        "context": {
+            "persistence_certainty": "definitely_not_committed",
+            "operation": operation,
+        }
+    })
+}
+
+#[test]
+fn transient_publication_busy_probe_retries_until_success() {
+    let ok_body = json!({"runtime_db_protection": {"state": "protected"}});
+    let responses = vec![
+        (503, transient_busy_body("observer publication", true)),
+        (503, transient_busy_body("child observer publication", true)),
+        (200, ok_body.clone()),
+    ];
+    let mut calls = 0usize;
+    let (status_code, body) = probe_json_retrying_transient_busy(
+        RUNTIME_STATUS_PROBE_PATH,
+        Duration::from_secs(2),
+        Duration::from_millis(1),
+        || {
+            let response = responses
+                .get(calls)
+                .cloned()
+                .expect("probe should stop after success");
+            calls += 1;
+            Ok(response)
+        },
+    )
+    .expect("transient publication busy should eventually return success");
+    assert_eq!(calls, 3);
+    assert_eq!(status_code, 200);
+    assert_eq!(body, ok_body);
+}
+
+#[test]
+fn persistent_publication_busy_probe_exhausts_budget_with_original_response() {
+    let busy_body = transient_busy_body("child observer publication", true);
+    let mut calls = 0usize;
+    let started = Instant::now();
+    let error = probe_json_retrying_transient_busy(
+        RUNTIME_STATUS_PROBE_PATH,
+        Duration::from_millis(30),
+        Duration::from_millis(5),
+        || {
+            calls += 1;
+            Ok((503, busy_body.clone()))
+        },
+    )
+    .expect_err("persistent transient busy must exhaust its bounded budget");
+    assert!(
+        calls >= 2,
+        "expected retries before exhaustion, got {calls}"
+    );
+    assert!(error.contains("HTTP 503"), "{error}");
+    assert!(error.contains("runtime_db_busy"), "{error}");
+    assert!(error.contains("child observer publication"), "{error}");
+    assert!(error.contains("attempt"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "wall-clock budget must bound waiting"
+    );
+}
+
+#[test]
+fn non_retryable_status_responses_fail_immediately_without_mask() {
+    let cases = vec![
+        (
+            "retryable=false",
+            503u16,
+            transient_busy_body("child observer publication", false),
+        ),
+        (
+            "different code",
+            503,
+            json!({
+                "code": "runtime_error",
+                "retryable": true,
+                "context": {
+                    "persistence_certainty": "definitely_not_committed",
+                    "operation": "child observer publication",
+                }
+            }),
+        ),
+        (
+            "unexpected operation",
+            503,
+            transient_busy_body("observer projection", true),
+        ),
+        (
+            "different persistence certainty",
+            503,
+            json!({
+                "code": "runtime_db_busy",
+                "retryable": true,
+                "context": {
+                    "persistence_certainty": "possibly_committed",
+                    "operation": "child observer publication",
+                }
+            }),
+        ),
+        (
+            "non-503 status",
+            500,
+            transient_busy_body("child observer publication", true),
+        ),
+    ];
+    for (label, expected_status, expected_body) in cases {
+        let mut calls = 0usize;
+        let (status_code, body) = probe_json_retrying_transient_busy(
+            RUNTIME_STATUS_PROBE_PATH,
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            || {
+                calls += 1;
+                Ok((expected_status, expected_body.clone()))
+            },
+        )
+        .unwrap_or_else(|error| panic!("{label}: must return response unchanged, got {error}"));
+        assert_eq!(calls, 1, "{label}: must not retry");
+        assert_eq!(status_code, expected_status, "{label}");
+        assert_eq!(body, expected_body, "{label}");
+    }
+
+    let mut calls = 0usize;
+    let error = probe_json_retrying_transient_busy(
+        RUNTIME_STATUS_PROBE_PATH,
+        Duration::from_secs(1),
+        Duration::from_millis(1),
+        || {
+            calls += 1;
+            Err("connection reset".to_string())
+        },
+    )
+    .expect_err("transport errors must propagate immediately");
+    assert_eq!(calls, 1);
+    assert_eq!(error, "connection reset");
 }
