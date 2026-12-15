@@ -77,7 +77,7 @@ import {
 } from "../features/settings/settings-preferences";
 import { SkillDetailPage, SkillsPage } from "../features/skills/SkillsPage";
 import { TemplateDetailPage, TemplatesPage } from "../features/templates/TemplatesPage";
-import { deriveAgentAvatarExpression, deriveAgentDisplayStatus } from "../runtime/agent-status";
+import { deriveAgentAvatarExpression, deriveAgentDisplayStatus, type AgentDisplayStatus } from "../runtime/agent-status";
 import {
   getRuntimeTraceRevision,
   isRuntimeTraceEnabled,
@@ -901,7 +901,20 @@ export function App() {
       : t("app.collapseSubagents", { count: entryOptions?.subagentCount ?? 0 });
     const toggleLabel = childAttentionText ? `${toggleBaseLabel} · ${childAttentionText}` : toggleBaseLabel;
 
-    const showStatusIndicator = status.kind !== "ready";
+    const sidebarStatus: AgentDisplayStatus =
+      status.kind === "ready" && attention
+        ? {
+            ...status,
+            kind: attentionTone === "danger" ? "blocked" : "needs-input",
+            icon: attentionTone === "danger" ? "lock" : "circle-alert",
+            tone: attentionTone ?? "attention",
+            label: attentionText ?? status.label,
+            title: attention.reason
+              ? `${attentionText ?? status.label} · ${attention.reason}`
+              : (attentionText ?? status.title),
+          }
+        : status;
+    const showStatusIndicator = sidebarStatus.kind !== "ready";
     return (
       <div
         className={`agent-list-entry${isSubagent ? " is-subagent" : ""}${isSelected ? " is-selected" : ""}${showSubtreeToggle ? " has-subtree-toggle" : ""}`}
@@ -944,7 +957,7 @@ export function App() {
             </span>
             {secondaryText ? (
               <span
-                className={`agent-row-meta${attentionTone ? ` is-attention tone-${attentionTone}` : ""}`}
+                className="agent-row-meta"
                 title={attentionText ? `${attentionText} · ${secondaryText}` : secondaryText}
               >
                 <span>{workSummary && !viaText ? truncateToWidth(workSummary, AGENT_ROW_SUMMARY_MAX_WIDTH) : secondaryText}</span>
@@ -953,7 +966,7 @@ export function App() {
           </span>
           {showStatusIndicator ? (
             <span className="agent-row-indicators">
-              <AgentStatusIndicator className="agent-row-status-dot" status={status} />
+              <AgentStatusIndicator className="agent-row-status-dot" status={sidebarStatus} />
             </span>
           ) : null}
         </button>
