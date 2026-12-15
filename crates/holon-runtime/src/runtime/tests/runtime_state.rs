@@ -910,13 +910,26 @@ async fn bootstrap_recovers_open_external_wake_claim_and_releases_execution_lane
         0
     );
 
-    let execution = runtime
-        .inner
-        .runtime_db
-        .transitions()
-        .load_execution_protocol_state_if_initialized("default")
-        .unwrap()
-        .expect("bootstrap recovery should preserve execution authority");
+    let load = || {
+        runtime
+            .inner
+            .runtime_db
+            .transitions()
+            .load_execution_protocol_state_if_initialized("default")
+            .unwrap()
+            .expect("bootstrap recovery should preserve execution authority")
+    };
+    let queue_status = |id: &str| {
+        runtime
+            .inner
+            .runtime_db
+            .queue_entries()
+            .latest(id)
+            .unwrap()
+            .expect("queue entry should remain auditable")
+            .status
+    };
+    let execution = load();
     let attempt = &execution.attempts[&fixture.attempt_id];
     assert_eq!(
         attempt.state,
@@ -940,14 +953,7 @@ async fn bootstrap_recovers_open_external_wake_claim_and_releases_execution_lane
             && generation.checked_sub(1) == attempt.admitted_fences.work_item_generation
     ));
     assert_eq!(
-        runtime
-            .inner
-            .runtime_db
-            .queue_entries()
-            .latest(&fixture.message_id)
-            .unwrap()
-            .expect("external wake queue entry should remain auditable")
-            .status,
+        queue_status(&fixture.message_id),
         QueueEntryStatus::Interrupted
     );
     let wait = runtime
@@ -984,34 +990,86 @@ async fn bootstrap_recovers_open_external_wake_claim_and_releases_execution_lane
         ))
         .await
         .unwrap();
-    let mut operator_claimed = false;
-    for _ in 0..4 {
-        match scheduler_executor::SchedulerDecisionExecutor::new(runtime)
-            .poll()
-            .await
-            .unwrap()
-        {
-            scheduler_executor::RunLoopPoll::Message(scheduled)
-                if scheduled.message.id == operator.id =>
+    let next_claim = || async {
+        for _ in 0..4 {
+            match scheduler_executor::SchedulerDecisionExecutor::new(runtime)
+                .poll()
+                .await
+                .unwrap()
             {
-                operator_claimed = true;
-                break;
+                scheduler_executor::RunLoopPoll::Message(claim) => return claim,
+                scheduler_executor::RunLoopPoll::Idle => {}
+                _ => panic!("unexpected scheduler result while draining recovery"),
             }
-            scheduler_executor::RunLoopPoll::Idle => {}
-            _ => panic!("unexpected scheduler result while draining recovery"),
         }
-    }
-    assert!(
-        operator_claimed,
-        "recovered lane should admit operator input"
+        panic!("scheduler did not admit the next message");
+    };
+    let wake = next_claim().await;
+    assert_eq!(wake.message.id, fixture.message_id);
+    assert_eq!(
+        queue_status(&fixture.message_id),
+        QueueEntryStatus::Dequeued
     );
-    let execution = runtime
-        .inner
-        .runtime_db
-        .transitions()
-        .load_execution_protocol_state_if_initialized("default")
-        .unwrap()
+    assert_eq!(queue_status(&operator.id), QueueEntryStatus::Queued);
+    let replaying = load();
+    let replay = replaying.open_attempt().expect("external wake replay");
+    assert_ne!(replay.attempt_id, attempt.attempt_id);
+    assert_eq!(replay.source, attempt.source);
+    assert_eq!(replay.source_message_id.as_ref(), Some(&fixture.message_id));
+    assert_eq!(
+        replay.recovery_of_attempt_id.as_ref(),
+        Some(&attempt.attempt_id)
+    );
+
+    // Replay can start a different turn from the one reserved on the message.
+    let dispatch = runtime
+        .begin_dispatch_turn(
+            &wake.message,
+            None,
+            None,
+            wake.dispatch_plan.execution_admission_provenance,
+            &wake.dispatch_plan.prior_closure,
+        )
+        .await
         .unwrap();
+    finish_claimed_test_run(runtime).await;
+    let terminal = runtime
+        .build_reducer_only_terminal_for_dispatch("external wake replay", false, Some(&dispatch))
+        .await
+        .unwrap();
+    runtime
+        .commit_queue_terminal_settlement(
+            QueueEntryRecord {
+                message_id: wake.message.id,
+                agent_id: wake.message.agent_id,
+                priority: wake.message.priority,
+                status: QueueEntryStatus::Processed,
+                created_at: wake.message.created_at,
+                updated_at: Utc::now(),
+            },
+            Vec::new(),
+            true,
+            Some(&terminal),
+        )
+        .await
+        .unwrap();
+    assert!(load().open_attempt().is_none());
+    assert_eq!(
+        queue_status(&fixture.message_id),
+        QueueEntryStatus::Processed
+    );
+
+    let operator_claim = next_claim().await;
+    assert_eq!(operator_claim.message.id, operator.id);
+    let execution = load();
+    assert_eq!(
+        execution.attempts[&attempt.attempt_id].state,
+        ep::ExecutionAttemptState::Interrupted
+    );
+    assert_eq!(
+        execution.attempts[&replay.attempt_id].state,
+        ep::ExecutionAttemptState::Settled
+    );
     assert_eq!(
         execution
             .attempts
@@ -1020,14 +1078,17 @@ async fn bootstrap_recovers_open_external_wake_claim_and_releases_execution_lane
                 attempt.source_message_id.as_deref() == Some(fixture.message_id.as_str())
             })
             .count(),
-        1,
-        "bootstrap recovery must not duplicate the external wake execution"
+        2,
+        "only the interrupted claim and its exact replay may reference the wake"
     );
     assert_eq!(
         execution
-            .open_attempt()
-            .and_then(|attempt| attempt.source_message_id.as_deref()),
-        Some(operator.id.as_str())
+            .attempts
+            .values()
+            .filter(|attempt| attempt.state == ep::ExecutionAttemptState::Open)
+            .map(|attempt| attempt.source_message_id.as_deref())
+            .collect::<Vec<_>>(),
+        [Some(operator.id.as_str())]
     );
 }
 
