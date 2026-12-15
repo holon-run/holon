@@ -102,12 +102,12 @@ pub(super) use super::task_ownership_upgrade::{
 pub(crate) use deletion_maintenance::DeletionTaskAck;
 #[cfg(test)]
 pub(crate) use loader::{
-    load_task_domain_snapshot_tx, prepare_task_domain_snapshot_tx,
-    prepare_task_output_snapshot_with_budget_tx, validate_task_domain_observation_tx,
+    load_task_domain_snapshot_tx, load_task_domain_snapshot_with_budget_tx,
+    prepare_task_domain_snapshot_tx, prepare_task_output_snapshot_with_budget_tx,
+    validate_task_domain_observation_tx,
 };
 pub(crate) use loader::{
-    load_task_domain_snapshot_with_budget_tx, preflight_named_task_snapshot_tx,
-    prepare_original_task_recovery_snapshot_with_budget_tx,
+    preflight_named_task_snapshot_tx, prepare_original_task_recovery_snapshot_with_budget_tx,
     prepare_task_domain_snapshot_with_budget_tx, validate_task_domain_observation_with_scope_tx,
 };
 pub(crate) use maintenance::{

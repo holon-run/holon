@@ -96,6 +96,7 @@ pub(crate) fn prepare_task_domain_snapshot_with_budget_tx(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn load_task_domain_snapshot_with_budget_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,

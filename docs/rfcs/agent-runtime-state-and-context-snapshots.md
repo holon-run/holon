@@ -257,6 +257,16 @@ incarnation. `scheduling_domain_current` retains the per-scope publication
 revision and coverage; historical manifests and alias rows are upgrade evidence,
 not inputs to online reads, writes, or startup recovery.
 
+An unloaded agent's full Summary derives its finite view in one read
+transaction, including on the first read. Before initial Scheduling coverage
+it uses the same sealed, ownership-qualified discovery as bootstrap; once
+published, the acknowledged membership still bounds discovery. Task and Work
+selectors are evaluated against that same snapshot. None of these temporary
+views establishes durable coverage, observer indexes or versions. Those
+belong to registering writers and admitted bootstrap, not to readers. A
+missing State still requires a complete empty-domain proof. Concurrent readers
+share no derived state and discard results on publication invalidation.
+
 Tasks and result settlements keep membership on their canonical rows, scoped
 to the owning identity incarnation. Task publication revision and bounded
 coverage remain per scope. The v131 migration reads legacy Task shadow tables

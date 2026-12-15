@@ -2,6 +2,160 @@ use super::*;
 use crate::types::{ActiveSkillRecord, SkillActivationSource, SkillActivationState};
 
 #[tokio::test]
+async fn cold_summary_releases_read_budget_on_corrupt_coverage_and_retry() -> Result<()> {
+    let (_home, host) = test_host();
+    let identity = host.ensure_default_agent_identity()?;
+    let db = host.runtime_db();
+    db.agent_states()
+        .initialize_cold_for_fixture(&AgentState::new(&identity.agent_id), identity.incarnation)?;
+    db.transaction(|tx| {
+        assert_eq!(
+            tx.execute(
+                "UPDATE scheduling_domain_current SET revision=revision+1 WHERE agent_id=?1",
+                [&identity.agent_id],
+            )?,
+            1
+        );
+        Ok(())
+    })?;
+    let observer = rusqlite::Connection::open(db.path())?;
+    let version = || observer.pragma_query_value(None, "data_version", |r| r.get::<_, u64>(0));
+    let available = || db.reader_pool_stats_for_tests().available_admission;
+    let permits = available();
+    let before = version()?;
+    for _ in 0..2 {
+        let error = host
+            .acquire_cold_summary(&identity)
+            .await
+            .err()
+            .context("corruption accepted")?;
+        assert!(
+            format!("{error:#}").contains("Scheduling coverage revision differs"),
+            "{error:#}"
+        );
+        assert_eq!(available(), permits);
+        assert_eq!(version()?, before);
+    }
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE scheduling_domain_current SET revision=revision-1 WHERE agent_id=?1",
+            [&identity.agent_id],
+        )?;
+        Ok(())
+    })?;
+    let before = version()?;
+    for _ in 0..2 {
+        drop(host.acquire_cold_summary(&identity).await?);
+        assert_eq!(available(), permits);
+        assert_eq!(version()?, before);
+    }
+    assert!(host
+        .try_get_loaded_runtime(&identity.agent_id)
+        .await
+        .is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_summary_snapshot_allows_writes_and_rejects_replaced_owner() -> Result<()> {
+    use std::{sync::mpsc, time::Duration};
+
+    // Bound the *entire* writer including queue admission and commit. Five
+    // seconds is the existing cold observer test bound and well below C7.
+    const LIMIT: Duration = Duration::from_secs(5);
+    for replace in [false, true] {
+        let (_home, host) = test_host();
+        let identity = host.ensure_default_agent_identity()?;
+        let mut state = AgentState::new(&identity.agent_id);
+        state.turn_index = 7;
+        host.runtime_db()
+            .agent_states()
+            .upsert_for_fixture(&state)?;
+        host.runtime_db().transaction(|tx| {
+            tx.execute(
+                "DELETE FROM scheduling_domain_current WHERE agent_id=?1",
+                [&state.id],
+            )?;
+            Ok(())
+        })?;
+        let (ready, paused) = mpsc::channel();
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let host = host.clone();
+            let ready = ready.clone();
+            let agent = state.id.clone();
+            readers.push(tokio::task::spawn_blocking(move || {
+                crate::runtime_db::cold_summary::AFTER_TASKS.set(Some(Box::new(move || {
+                    let (release, resume) = mpsc::channel();
+                    ready.send(release).unwrap();
+                    resume.recv_timeout(LIMIT * 3).unwrap();
+                })));
+                tokio::runtime::Handle::current().block_on(async {
+                    host.local_agent_summary(&agent)
+                        .await
+                        .map(|s| s.agent.turn_index)
+                })
+            }));
+        }
+        drop(ready);
+        let guards = [paused.recv_timeout(LIMIT)?, paused.recv_timeout(LIMIT)?];
+        let writer = host.clone();
+        tokio::time::timeout(
+            LIMIT,
+            tokio::task::spawn_blocking(move || {
+                writer.append_agent_identity(&crate::types::AgentIdentityRecord::new(
+                    "other-writer",
+                    crate::types::AgentKind::Named,
+                    crate::types::AgentVisibility::Public,
+                    crate::types::AgentOwnership::SelfOwned,
+                    crate::types::AgentProfilePreset::PublicNamed,
+                    None,
+                    None,
+                ))
+            }),
+        )
+        .await???;
+        assert!(host.agent_identity_record("other-writer")?.is_some());
+        // Change durable facts between Scheduling/Task and Work/Input. Without
+        // one read transaction the domain State equality check would fail.
+        state.turn_index = 8;
+        host.runtime_db()
+            .agent_states()
+            .upsert_for_fixture(&state)?;
+        let _successor = replace
+            .then(|| {
+                host.inner
+                    .mutation_owners
+                    .claim(&state.id, identity.incarnation)
+            })
+            .transpose()?;
+        for release in guards {
+            release.send(())?;
+        }
+        for reader in readers {
+            match reader.await? {
+                Ok(index) if !replace => assert_eq!(index, 7),
+                Err(crate::host::PublicAgentError::Runtime(error)) if replace => {
+                    assert!(
+                        error
+                            .downcast_ref::<crate::runtime_db::RuntimeDbRetryableError>()
+                            .is_some(),
+                        "{error:#}"
+                    );
+                }
+                result => panic!("unexpected cold read: {result:?}"),
+            }
+        }
+        assert_eq!(
+            host.acquire_cold_summary(&identity).await?.state.turn_index,
+            8
+        );
+        assert!(host.try_get_loaded_runtime(&state.id).await.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn get_agent_reads_unloaded_peer_with_task_result_settlement() -> Result<()> {
     let (_home, host) = canonical_test_host();
     let caller = host.default_runtime().await?;

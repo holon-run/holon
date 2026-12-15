@@ -24,6 +24,7 @@ mod deletion_maintenance;
 pub(crate) use deletion_maintenance::{DeletionSchedulingAck, DeletionSchedulingSelection};
 mod cold_query;
 mod token_discovery;
+pub(super) use cold_query::observe_cold_scheduling_tx;
 pub(crate) use cold_query::{
     load_cold_scheduling_query_tx, prepare_cold_scheduling_query_tx, read_cold_scheduling_scope_tx,
     ColdSchedulingQuery,

@@ -156,36 +156,18 @@ impl RuntimeHost {
             agent_id: identity.agent_id.clone(),
             identity_incarnation: identity.incarnation,
         };
-        let read = db.with_read(|connection| {
+        let selected = db.with_read(|connection| {
             let tx = connection.transaction()?;
             let selected = crate::runtime_db::cold_summary::load_tx(&tx, &scope, ledger)?;
             tx.commit()?;
             Ok(selected)
-        });
-        let (selected, reservations, observation) = match read {
-            Ok(selected) => {
-                observation.validate_state(
-                    selected
-                        .domains
-                        .as_ref()
-                        .map(|domains| domains.state.as_ref()),
-                )?;
-                (selected, Vec::new(), Some(observation))
-            }
-            Err(error) if needs_query_preparation(&error) => {
-                let reservations = self
-                    .reserve_mutation_scopes_in(
-                        &[(identity.agent_id.clone(), identity.incarnation)],
-                        db,
-                    )
-                    .await?;
-                let selected = db.transaction(|tx| {
-                    crate::runtime_db::cold_summary::prepare_tx(tx, &scope, ledger)
-                })?;
-                (selected, reservations, None)
-            }
-            Err(error) => return Err(error),
-        };
+        })?;
+        observation.validate_state(
+            selected
+                .domains
+                .as_ref()
+                .map(|domains| domains.state.as_ref()),
+        )?;
         let (state, read, empty_projection, scheduling, triggers) =
             if let Some(domains) = selected.domains {
                 let state = domains.state.as_ref().clone();
@@ -241,10 +223,7 @@ impl RuntimeHost {
             notifications: selected.notifications,
             triggers,
         };
-        if let Some(observation) = observation {
-            observation.check()?;
-        }
-        drop(reservations);
+        observation.check()?;
         Ok(result)
     }
 }
