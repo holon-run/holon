@@ -77,6 +77,8 @@ async fn package_credentials_reject_mismatches_before_requests_and_follow_rotati
             .is_err());
         assert!(call(instance).await.is_err());
     }
+    // Overwrite a private store so the rejections test profiles, not the umask.
+    write_profile(home, bearer_profile())?;
     for invalid in [
         json!({"kind":"api_key","username":"u","password":"p"}),
         json!({"kind":"bearer_token","material":"fixture-token","username":"u","password":"p"}),
