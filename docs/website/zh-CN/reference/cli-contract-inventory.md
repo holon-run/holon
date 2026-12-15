@@ -140,6 +140,7 @@ Provider 写入针对应答 daemon 的配置文件，不要求该路径与 CLI �
 | `holon timer` | none | 旧式创建语法：必填 `--after-ms <MS>`；`--every-ms <MS>`；`--summary <SUMMARY>`；`--agent <AGENT>` | 美化 JSON `TimerRecord` | `experimental` | `holon timer create` 的向后兼容别名。 |
 | `holon timer create` | none | `--after-ms <MS>` 或 `--calendar-expression <CRON>` + `--timezone <TZ>`；`--every-ms <MS>`；`--title <TITLE>`；`--instruction <TEXT>`（或旧版 `--summary`）；`--agent <AGENT>` | 美化 JSON `TimerRecord` | `experimental` | 通过控制平面创建一次性、固定间隔或日历定时器。 |
 | `holon timer list` | none | `--limit <LIMIT>` 默认 `50`；`--agent <AGENT>` | `TimerRecord` 的美化 JSON 数组 | `experimental` | 通过 agent 定时器 API 读取近期定时器。 |
+| `holon timer get` | `<TIMER_ID>` | `--agent <AGENT>`；`--output <auto\|json\|text>` 默认 `auto` | JSON `TimerRecord`（`json` 为美化输出；`auto` 在非 TTY/Agent 模式下为紧凑输出）或人类可读文本 | `experimental` | 通过 `/agents/:agent_id/timers/:timer_id` 读取单个定时器；不存在时以退出码 1 返回结构化 `timer_not_found` 错误。 |
 | `holon timer pause` | `<TIMER_ID>` | `--agent <AGENT>` | 美化 JSON `TimerRecord` | `experimental` | 冻结定时器；重复执行会保留冻结的剩余延迟。对已取消或已完成定时器返回冲突。 |
 | `holon timer resume` | `<TIMER_ID>` | `--agent <AGENT>` | 美化 JSON `TimerRecord` | `experimental` | 恢复定时器；重复执行会保留原有调度。对已取消或已完成定时器返回冲突。 |
 | `holon timer edit` | `<TIMER_ID>` | `--title <TITLE>` \| `--clear-title`；`--instruction <TEXT>` \| `--clear-instruction`（兼容旧版 `--summary` / `--clear-summary`）；`--agent <AGENT>` | 美化 JSON `TimerRecord` | `experimental` | 更新展示标题或后续触发指令，不改变调度计划。 |

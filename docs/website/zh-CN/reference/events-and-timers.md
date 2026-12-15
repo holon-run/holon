@@ -122,7 +122,7 @@ CLI 可通过 `holon inbox` 操作收件箱：
 |---|---|---|
 | 创建 | `holon timer create --after-ms N [--every-ms N] [--title TITLE] [--instruction TEXT] [--agent ID]` 或 `holon timer create --calendar-expression "M H * * *" --timezone AREA/LOCATION` | `CreateTimer(duration_ms?, interval_ms?, calendar_expression?, timezone?, summary?)` |
 | 列表 | `holon timer list [--limit N] [--agent ID]` | `ListTimers(limit?)` |
-| 详情 | 见下方 HTTP 路由 | `GetTimer(timer_id)` |
+| 详情 | `holon timer get TIMER_ID [--agent ID] [--output auto\|json\|text]` | `GetTimer(timer_id)` |
 | 暂停 | `holon timer pause TIMER_ID [--agent ID]` | 见下方 HTTP 控制路由 |
 | 恢复 | `holon timer resume TIMER_ID [--agent ID]` | 见下方 HTTP 控制路由 |
 | 编辑内容 | `holon timer edit TIMER_ID [--title TITLE \| --clear-title] [--instruction TEXT \| --clear-instruction] [--agent ID]` | `EditTimerContent(timer_id, title?, instruction?)` |

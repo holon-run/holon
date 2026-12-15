@@ -832,3 +832,126 @@ async fn u5_workspace_management_preserves_offline_boundaries() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn timer_get_preserves_peer_target_across_callers_and_fails_closed() -> Result<()> {
+    let f = Fixture::new().await?;
+    let created_a = f
+        .cli(
+            None,
+            &[
+                "timer",
+                "create",
+                "--agent",
+                A,
+                "--after-ms",
+                "600000",
+                "--title",
+                "Timer A",
+            ],
+        )
+        .await?;
+    let created_b = f
+        .cli(
+            None,
+            &[
+                "timer",
+                "create",
+                "--agent",
+                B,
+                "--after-ms",
+                "600000",
+                "--title",
+                "Timer B",
+            ],
+        )
+        .await?;
+    let a_id = created_a["id"].as_str().expect("timer A id").to_string();
+    let b_id = created_b["id"].as_str().expect("timer B id").to_string();
+    let http_a = f.get(None, &format!("agents/{A}/timers/{a_id}")).await?;
+    let http_b = f.get(None, &format!("agents/{B}/timers/{b_id}")).await?;
+    assert_eq!(http_a["agent_id"], A);
+    assert_eq!(http_b["agent_id"], B);
+
+    for caller in CALLERS {
+        assert_eq!(
+            f.cli(caller, &["timer", "get", &a_id, "--agent", A])
+                .await?,
+            http_a
+        );
+        assert_eq!(
+            f.cli(caller, &["timer", "get", &b_id, "--agent", B])
+                .await?,
+            http_b
+        );
+    }
+    assert_eq!(f.cli(Some(A), &["timer", "get", &a_id]).await?, http_a);
+    assert_eq!(f.cli(Some(B), &["timer", "get", &b_id]).await?, http_b);
+    for output in ["auto", "json"] {
+        assert_eq!(
+            f.cli(
+                Some(A),
+                &["timer", "get", &b_id, "--agent", B, "--output", output]
+            )
+            .await?,
+            http_b,
+            "output={output}"
+        );
+    }
+    let text = f
+        .command(
+            Some(A),
+            &["timer", "get", &b_id, "--agent", B, "--output", "text"],
+        )
+        .output()
+        .await?;
+    assert_eq!(
+        text.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert!(text.stderr.is_empty());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains(&format!("id: {b_id}")), "{text}");
+    assert!(text.contains(&format!("agent_id: {B}")), "{text}");
+    assert!(text.contains("status: active"), "{text}");
+    assert!(text.contains("title: Timer B"), "{text}");
+
+    let missing = f
+        .command(Some(A), &["timer", "get", "timer-missing", "--agent", B])
+        .output()
+        .await?;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&missing.stderr)?;
+    assert_eq!(error["code"], "timer_not_found");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(error["details"]["status"], 404);
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("timer-missing")));
+
+    for caller in ["bad/id", "", " \t"] {
+        let out = f
+            .command(Some(caller), &["timer", "get", &a_id, "--agent", B])
+            .output()
+            .await?;
+        assert_eq!(out.status.code(), Some(1), "caller={caller:?}");
+        assert!(out.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["code"], "invalid_caller_context", "caller={caller:?}");
+        assert_eq!(error["retryable"], false);
+        assert!(error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("HOLON_CALLER_AGENT_ID")));
+    }
+    let mut missing_authority = f.command(None, &["timer", "get", &a_id, "--agent", B]);
+    missing_authority.env(HOLON_CALLER_AGENT_ID_ENV, A);
+    let out = missing_authority.output().await?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&out.stderr)?;
+    assert_eq!(error["code"], "invalid_caller_context");
+    Ok(())
+}

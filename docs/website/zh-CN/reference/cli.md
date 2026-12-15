@@ -702,6 +702,7 @@ holon work-item complete <WORK_ITEM_ID>
 ```bash
 holon timer create --after-ms 60000 --title "心跳" --instruction "执行心跳检查"
 holon timer list
+holon timer get <TIMER_ID>
 holon timer pause <TIMER_ID>
 holon timer resume <TIMER_ID>
 holon timer edit <TIMER_ID> --title "心跳（已更新）"
@@ -709,7 +710,14 @@ holon timer cancel <TIMER_ID>
 ```
 
 `holon timer` 用于管理 Agent 的延时或周期性定时器。未指定 `--agent <AGENT>` 时，
-默认作用于当前配置的默认 Agent。创建时，`--title` 设置可选展示标签，
+默认作用于当前配置的默认 Agent；在 Agent 模式下省略时指向声明的调用方，
+显式 `--agent <AGENT>` 仅选择目标而不改变调用方来源。
+`holon timer get <TIMER_ID> [--agent <AGENT>] [--output auto|json|text]` 通过
+`/agents/:agent_id/timers/:timer_id` 读取单个定时器，并返回与该 HTTP 路由一致的
+`TimerRecord` JSON（`--output auto` 在非 TTY 或 Agent 模式下输出紧凑 JSON，否则输出
+人类可读文本）。定时器不存在时以退出码 `1` 结束，并在 stderr 输出结构化
+`timer_not_found` 错误；畸形调用方上下文会在发送任何请求前 fail-closed。
+创建时，`--title` 设置可选展示标签，
 `--instruction` 设置后续触发时投递的提示词（`--summary` 保留为 `--instruction`
 的旧别名）。`edit` 支持通过 `--title` / `--clear-title` 与 `--instruction` /
 `--clear-instruction` 就地修改内容，不影响调度周期或已入队的唤醒。
