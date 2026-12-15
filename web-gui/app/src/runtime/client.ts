@@ -3302,6 +3302,7 @@ export function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, br
     currentWorkItemId: state ? state.agent?.agent?.current_work_item_id ?? null : undefined,
     currentWork,
     providerCooldownWait: state?.agent.agent.provider_cooldown_wait ?? undefined,
+    providerNeedsReview: state?.agent.agent.last_runtime_failure?.failure_artifact?.metadata?.provider_recovery === "needs_attention",
     workspaceSummary,
     attachedWorkspaces,
     tasks,

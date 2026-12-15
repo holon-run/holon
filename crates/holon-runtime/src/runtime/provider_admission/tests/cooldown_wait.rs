@@ -13,6 +13,7 @@ enum WaitAction {
     Resume,
     Stop,
     Extend,
+    OverBudget,
     BudgetExhausted,
     UnknownDispatch,
     SourceChanged,
@@ -44,7 +45,7 @@ fn latest_cooling_denial_survives_context_without_adopting_an_older_deadline() {
     let not_before = Utc::now() + chrono::Duration::seconds(11);
     let error = anyhow::Error::new(DispatchDeferred(
         LocalDispatchDenial::ScopeCooling {
-            not_before: not_before + chrono::Duration::seconds(600),
+            not_before: not_before + chrono::Duration::seconds(20),
         },
         None,
     ))
@@ -62,7 +63,7 @@ struct ForeignDenial(#[source] DispatchDeferred);
 
 #[test]
 fn foreign_source_cooldown_is_visible_but_latest_typed_denial_wins() {
-    let not_before = Utc::now() + Duration::seconds(600);
+    let not_before = Utc::now() + Duration::seconds(20);
     let error = anyhow::Error::new(ForeignDenial(DispatchDeferred(
         LocalDispatchDenial::ScopeCooling { not_before },
         None,
@@ -90,6 +91,7 @@ enum ReplanCase {
     StorageRead,
     AuditAfterReplacement,
     AllCooling,
+    SwitchAfterWait,
 }
 
 #[test]
@@ -105,7 +107,7 @@ fn cooling_replan_failures_preserve_causes_without_waiting_or_dispatch() {
 
 #[test]
 fn reselectable_plain_continuation_waits_when_all_candidates_are_cooling() {
-    run_cooling_replan_cases(vec![ReplanCase::AllCooling]);
+    run_cooling_replan_cases(vec![ReplanCase::AllCooling, ReplanCase::SwitchAfterWait]);
 }
 
 fn run_cooling_replan_cases(cases: Vec<ReplanCase>) {
@@ -171,7 +173,7 @@ async fn cooling_replan_case(case: ReplanCase) {
             &admission.candidate.connection,
             ProviderCooldownPolicy::Transport,
             clock.now(),
-            Some(clock.now() + Duration::seconds(600)),
+            Some(clock.now() + Duration::seconds(20)),
             "concurrent/request",
         )
         .unwrap();
@@ -185,7 +187,7 @@ async fn cooling_replan_case(case: ReplanCase) {
     let mut source_qualification = None;
     let mut source_payload = None;
     let expected = match case {
-        ReplanCase::AllCooling => {
+        ReplanCase::AllCooling | ReplanCase::SwitchAfterWait => {
             use crate::runtime_db::provider_admission::ProviderAdmissionReservation;
 
             for denial in [
@@ -232,7 +234,7 @@ async fn cooling_replan_case(case: ReplanCase) {
                     &fallback.connection,
                     ProviderCooldownPolicy::Transport,
                     clock.now(),
-                    Some(clock.now() + Duration::seconds(600)),
+                    Some(clock.now() + Duration::seconds(20)),
                     "concurrent/request",
                 )
                 .unwrap();
@@ -265,7 +267,10 @@ async fn cooling_replan_case(case: ReplanCase) {
                         .unwrap()
                         .not_before,
                 );
-                assert!(wait.not_before >= clock.now() + Duration::seconds(600));
+                assert_eq!(
+                    wait.not_before.timestamp_millis(),
+                    clock.now().timestamp_millis() + 20_000
+                );
                 clock.wall.advance(
                     (wait.not_before - clock.now()).to_std().unwrap()
                         - std::time::Duration::from_secs(1),
@@ -307,6 +312,31 @@ async fn cooling_replan_case(case: ReplanCase) {
                 .provider_queue_parking("default", &scheduled.message.id)
                 .unwrap()
                 .is_none());
+            if matches!(case, ReplanCase::SwitchAfterWait) {
+                let renewed = clock.now() + Duration::seconds(20);
+                assert!(matches!(
+                    runtime
+                        .reselect_cooling_provider(&admission, renewed, &mut excluded)
+                        .await
+                        .unwrap(),
+                    CoolingReplanOutcome::Reselect(_)
+                ));
+                let replacement = runtime.active_provider_admission().unwrap().unwrap();
+                assert_ne!(replacement.model(), admission.model());
+                let sleeps = clock.sleeps.load(Ordering::SeqCst);
+                let error = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    runtime.wait_for_cooling_provider(&replacement, renewed, 2, &mut observed),
+                )
+                .await
+                .expect("replacement must not reset the turn wait budget")
+                .err()
+                .expect("20 + 20 exceeds the turn wait budget");
+                assert!(error.is::<CoolingBudgetExceeded>(), "{error:#}");
+                assert_eq!(clock.sleeps.load(Ordering::SeqCst), sleeps);
+                assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+                return;
+            }
             server.healthy.store(true, Ordering::SeqCst);
             provider.complete_turn(request).await.unwrap();
             assert_eq!(server.calls.load(Ordering::SeqCst), 1);
@@ -542,19 +572,27 @@ impl Clock for WaitClock {
 
 #[test]
 fn native_tool_round_waits_for_shared_cooldown_without_replay() {
-    for seconds in [11, 600] {
+    for seconds in [11, 30] {
         run_native_tool_round(seconds, WaitAction::Resume);
     }
 }
 
 #[test]
 fn stopping_native_cooldown_wait_cancels_without_another_dispatch() {
-    run_native_tool_round(600, WaitAction::Stop);
+    run_native_tool_round(30, WaitAction::Stop);
 }
 
 #[test]
 fn native_cooldown_extension_updates_status_without_dispatch() {
-    run_native_tool_round(11, WaitAction::Extend);
+    // Transport's first local floor includes up to two seconds of jitter.
+    run_native_tool_round(13, WaitAction::Extend);
+}
+
+#[test]
+fn native_cooldown_over_budget_requires_review_without_replay() {
+    for seconds in [20, 30, 1_508_340] {
+        run_native_tool_round(seconds, WaitAction::OverBudget);
+    }
 }
 
 #[test]
@@ -565,18 +603,18 @@ fn native_cooldown_wait_rechecks_authority_and_dispatch_fences() {
         WaitAction::SourceChanged,
         WaitAction::EpisodeChanged,
     ] {
-        run_native_tool_round(600, action);
+        run_native_tool_round(30, action);
     }
 }
 
 #[test]
 fn native_cooldown_wait_admits_interjection_before_another_dispatch() {
-    run_native_tool_round(600, WaitAction::Interject);
+    run_native_tool_round(30, WaitAction::Interject);
 }
 
 #[test]
 fn native_cooldown_wait_does_not_consume_closure_notifications() {
-    run_native_tool_round(600, WaitAction::InterjectWithClosureWaiter);
+    run_native_tool_round(30, WaitAction::InterjectWithClosureWaiter);
 }
 
 #[test]
@@ -726,7 +764,11 @@ async fn native_tool_round(seconds: u64, action: WaitAction) {
                             .record_provider_admission_failure(
                                 &lease,
                                 &scope,
-                                ProviderCooldownPolicy::Transport,
+                                if seconds == 1_508_340 {
+                                    ProviderCooldownPolicy::TransientQuota
+                                } else {
+                                    ProviderCooldownPolicy::Transport
+                                },
                                 clock.now(),
                                 Some(clock.now() + Duration::seconds(seconds as i64)),
                                 "concurrent/request",
@@ -789,7 +831,11 @@ async fn native_tool_round(seconds: u64, action: WaitAction) {
     *failure.lock().unwrap() = Some((
         runtime.runtime_db().clone(),
         lease,
-        admission.candidate.connection.clone(),
+        if seconds == 1_508_340 {
+            admission.candidate.rate_limit.clone()
+        } else {
+            scope.clone()
+        },
     ));
     let processing = Box::pin(runtime.process_message_with_plan_deferred(
         scheduled.message,
@@ -797,6 +843,25 @@ async fn native_tool_round(seconds: u64, action: WaitAction) {
         &scheduled.scheduler_decision,
     ));
     tokio::pin!(processing);
+    if action == WaitAction::OverBudget && seconds > 30 {
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), &mut processing)
+            .await
+            .unwrap()
+            .unwrap_err();
+        let descriptor = crate::runtime_error::describe_runtime_error(&error);
+        assert_eq!(
+            descriptor
+                .safe_context
+                .get("recovery_disposition")
+                .map(String::as_str),
+            Some("needs_attention"),
+            "{error:#}"
+        );
+        assert_eq!(clock.sleeps.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+        return;
+    }
     tokio::select! {
         result = &mut processing => panic!("native continuation must wait, not terminate: {result:?}"),
         _ = async {
@@ -956,8 +1021,13 @@ async fn native_tool_round(seconds: u64, action: WaitAction) {
         server.abort();
         return;
     }
-    if action == WaitAction::Extend {
-        let extended = clock.now() + Duration::seconds(600);
+    if matches!(action, WaitAction::Extend | WaitAction::OverBudget) {
+        let extended = clock.now()
+            + Duration::seconds(if action == WaitAction::OverBudget {
+                seconds as i64 + 20
+            } else {
+                20
+            });
         runtime
             .runtime_db()
             .transaction(|tx| {
@@ -970,8 +1040,33 @@ async fn native_tool_round(seconds: u64, action: WaitAction) {
                 Ok(())
             })
             .unwrap();
-        clock.wall.advance(std::time::Duration::from_secs(30));
+        clock.wall.advance(std::time::Duration::from_secs(seconds));
         clock.wake.notify_one();
+        if action == WaitAction::OverBudget {
+            let error = tokio::time::timeout(std::time::Duration::from_secs(10), &mut processing)
+                .await
+                .unwrap()
+                .unwrap_err();
+            let descriptor = crate::runtime_error::describe_runtime_error(&error);
+            assert_eq!(
+                descriptor
+                    .safe_context
+                    .get("recovery_disposition")
+                    .map(String::as_str),
+                Some("needs_attention"),
+                "{error:#}"
+            );
+            assert_eq!(clock.sleeps.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(runtime
+                .agent_summary()
+                .await
+                .unwrap()
+                .provider_cooldown_wait
+                .is_none());
+            server.abort();
+            return;
+        }
         tokio::select! {
             result = &mut processing => panic!("extended cooldown must remain waiting: {result:?}"),
             _ = async {
@@ -1028,7 +1123,10 @@ async fn native_tool_round(seconds: u64, action: WaitAction) {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
     let advance = if action == WaitAction::Extend {
-        640
+        20 - seconds
+    } else if action == WaitAction::Resume && seconds == 30 {
+        // Wake exactly at the turn budget and exercise the real dispatch fence.
+        seconds
     } else {
         seconds + 40
     };

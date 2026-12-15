@@ -47,6 +47,18 @@ fn unauthenticated_http_429_selects_healthy_backup_without_epoch_churn() {
                         "the rejected route must cool instead of reopening a resolved epoch"
                     );
                     assert_eq!(backup.calls.load(Ordering::SeqCst), 1);
+                    let audit = runtime
+                        .storage()
+                        .read_recent_events(256)
+                        .unwrap()
+                        .into_iter()
+                        .find(|event| event.kind == "provider_throttle_admission")
+                        .expect("shared throttle decision");
+                    assert_eq!(audit.data["truncated"], true);
+                    assert_eq!(audit.data["scope_kind"], "route_throttle");
+                    assert_eq!(audit.data["retry_after_seconds"], 1_508_340);
+                    assert!(!audit.data.to_string().contains(&primary.url));
+                    assert!(!audit.data.to_string().contains("planned local outage"));
                     assert!(!process_next_model_input(&runtime).await);
                     runtime
                         .runtime_db()

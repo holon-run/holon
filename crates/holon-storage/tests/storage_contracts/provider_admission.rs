@@ -140,6 +140,63 @@ fn fail(
 }
 
 #[test]
+fn shared_429_ceiling_is_anchored_to_failure_even_after_restart() -> Result<()> {
+    let (dir, db) = database()?;
+    for (scope, hint) in [
+        (quota("long"), 1_508_340),
+        (ProviderAdmissionScope::route_throttle("anonymous")?, 890),
+    ] {
+        let scopes = std::slice::from_ref(&scope);
+        let lease = reserve(&db, scopes, now())?;
+        assert!(transaction(&db, |tx| record_failure(
+            tx,
+            &lease,
+            &scope,
+            ProviderCooldownPolicy::TransientQuota,
+            now(),
+            Some(now() + Duration::seconds(hint)),
+            "test/model",
+            None
+        ))?);
+        let due = now() + Duration::minutes(15);
+        assert_eq!(
+            blocked_with_policy(&db, scopes, now(), false)?
+                .unwrap()
+                .not_before,
+            due
+        );
+        assert_eq!(
+            blocked_with_policy(&db, scopes, now(), true)?
+                .unwrap()
+                .not_before,
+            due.min(now() + Duration::seconds(hint))
+        );
+        let reopened = reopen(&dir)?;
+        assert!(blocked_with_policy(&reopened, scopes, due, false)?.is_none());
+        let probe = reserve(&reopened, scopes, due)?;
+        assert!(probe.is_probe());
+        assert!(blocked_with_policy(&db, scopes, due, false)?.is_some());
+        assert!(transaction(&reopened, |tx| record_failure(
+            tx,
+            &probe,
+            &scope,
+            ProviderCooldownPolicy::TransientQuota,
+            due,
+            Some(due + Duration::seconds(1_508_340)),
+            "test/model",
+            None
+        ))?);
+        assert_eq!(
+            blocked_with_policy(&db, scopes, due, false)?
+                .unwrap()
+                .not_before,
+            due + Duration::minutes(15)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn route_throttle_deadlines_probe_fences_and_isolation_survive_restart() -> Result<()> {
     for policy in [
         ProviderCooldownPolicy::TransientQuota,
@@ -165,7 +222,10 @@ fn route_throttle_deadlines_probe_fences_and_isolation_survive_restart() -> Resu
         let deadline = blocked_with_policy(&db, std::slice::from_ref(&scope), now(), false)?
             .unwrap()
             .not_before;
-        assert!(deadline >= server);
+        assert_eq!(
+            deadline,
+            now() + policy.delay(1, scope.key()).max(Duration::minutes(15))
+        );
         assert!(blocked_with_policy(&db, &[connection], now(), false)?.is_none());
         assert!(blocked_with_policy(
             &db,
@@ -465,11 +525,11 @@ fn provider_admission_transient_probe_does_not_downgrade_hard_quota_policy() -> 
 fn provider_admission_server_deadline_respects_horizon_bounds() -> Result<()> {
     let cases = [
         (
-            "trusted_horizon_not_capped",
+            "long_hint_bounded_with_jitter",
             ProviderCooldownPolicy::TransientQuota,
             now() + Duration::days(2),
-            now() + Duration::days(2) + Duration::seconds(30),
-            now() + Duration::days(2) + Duration::seconds(33),
+            now() + Duration::minutes(15),
+            now() + Duration::minutes(15),
         ),
         (
             "invalid_horizon_falls_back_to_local_policy",

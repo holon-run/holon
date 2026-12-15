@@ -147,6 +147,8 @@ fn open_runtime_with_context(
     snapshot.model_catalog = RuntimeModelCatalog::from_config(&config);
     snapshot.provider_reconfig = Some(ProviderReconfigurator { config });
     runtime.inner.config_snapshot.store(Arc::new(snapshot));
+    // Unlike configured bootstrap, new_with_clock starts without a model catalog.
+    runtime.restore_provider_parking_deadlines().unwrap();
     runtime
 }
 
@@ -1054,14 +1056,15 @@ async fn continuation_dispatch_scenario(
         // Cool the shared scope after candidate selection and request
         // construction but before the single atomic admit at dispatch.
         let lease = stale_admission::concurrent_lease(&runtime, &admission);
-        let server_deadline = runtime.now() + Duration::minutes(10);
+        let failed_at = runtime.now();
+        let server_deadline = failed_at + Duration::seconds(1_508_340);
         assert!(runtime
             .runtime_db()
             .record_provider_admission_failure(
                 &lease,
-                &admission.candidate.connection,
-                ProviderCooldownPolicy::Transport,
-                runtime.now(),
+                &admission.candidate.rate_limit,
+                ProviderCooldownPolicy::TransientQuota,
+                failed_at,
                 Some(server_deadline),
                 &admission.candidate.model.as_string(),
             )
@@ -1069,13 +1072,16 @@ async fn continuation_dispatch_scenario(
         let deadline = runtime
             .runtime_db()
             .provider_admission_blocked(
-                std::slice::from_ref(&admission.candidate.connection),
+                std::slice::from_ref(&admission.candidate.rate_limit),
                 runtime.now(),
             )
             .unwrap()
             .unwrap()
             .not_before;
-        assert!(deadline >= server_deadline);
+        assert_eq!(
+            deadline.timestamp_millis(),
+            failed_at.timestamp_millis() + 900_000
+        );
         if matches!(fault, ContinuationDispatchFault::LocalCoolingFallback) {
             None
         } else {
@@ -1176,6 +1182,15 @@ async fn continuation_dispatch_scenario(
         let episode_key = admission.episode_key.clone();
         let candidate = admission.candidate.clone();
         if construction_cooling {
+            let wait = paused
+                .provider_cooldown_wait
+                .as_ref()
+                .expect("saved automatic recheck");
+            assert_eq!(wait.not_before, deadline);
+            assert_eq!(
+                wait.cause.retry_after.as_ref().unwrap().policy.as_deref(),
+                Some("queue_parked")
+            );
             stale_admission::assert_construction_cooldown_without_provider_failure(&runtime);
             stale_admission::assert_source_parked(
                 &runtime,
@@ -1206,9 +1221,35 @@ async fn continuation_dispatch_scenario(
             )
             .await;
         }
+        // Simulate a pre-cap writer that copied a jittered deadline into parking.
+        if construction_cooling && fence.is_none() && matches!(kind, ContinuationDispatch::Timer) {
+            let raw = deadline + Duration::seconds(1_508_340 - 900);
+            let jittered = raw + Duration::seconds(8);
+            runtime.runtime_db().transaction(|tx| {
+                let mut count = 0;
+                for table in ["provider_quota_incidents", "provider_route_throttle_incidents"] {
+                    count += tx.execute(&format!("UPDATE {table} SET next_retry_at = ?1, server_not_before = ?2 WHERE identity_key = ?3"),
+                        rusqlite::params![jittered.to_rfc3339(), raw.to_rfc3339(), candidate.rate_limit.key()])?;
+                }
+                assert_eq!(count, 1);
+                assert_eq!(tx.execute("UPDATE provider_queue_parking SET not_before = ?1 WHERE message_id = ?2",
+                    rusqlite::params![jittered.to_rfc3339(), source_id])?, 1);
+                Ok(())
+            }).unwrap();
+            clock.advance(std::time::Duration::from_secs(60));
+        }
         drop(admission);
         drop(runtime);
         let mut restored = open_runtime_with_clock(home.path(), config.clone(), clock.clone());
+        if construction_cooling && fence.is_none() {
+            assert_eq!(
+                restored
+                    .runtime_db()
+                    .next_provider_queue_recheck_at("default")
+                    .unwrap(),
+                Some(deadline)
+            );
+        }
         if fence.is_some() {
             clock.advance(
                 (deadline - restored.now() + Duration::seconds(1))
@@ -2668,7 +2709,16 @@ impl OutageServer {
                 }
                 (
                     failure_status,
-                    [("retry-after", if server_deadline { "3600" } else { "0" })],
+                    [(
+                        "retry-after",
+                        if !server_deadline {
+                            "0"
+                        } else if failure_status == StatusCode::TOO_MANY_REQUESTS {
+                            "1508340"
+                        } else {
+                            "3600"
+                        },
+                    )],
                     Json(serde_json::json!({
                         "error": { "message": "planned local outage" }
                     })),

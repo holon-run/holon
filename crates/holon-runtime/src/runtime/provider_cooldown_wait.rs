@@ -49,6 +49,35 @@ pub(super) fn cooldown_cause_summary(cause: ProviderCooldownCause) -> ProviderCo
 }
 
 impl RuntimeHandle {
+    /// Project only committed parking. Never install it in the active turn
+    /// slot: the scheduler already owns this wake, including across restart.
+    pub(super) fn parked_provider_wait(
+        &self,
+        state: &crate::types::AgentState,
+    ) -> Option<ProviderCooldownWait> {
+        let (not_before, started_at) = self
+            .inner
+            .runtime_db
+            .provider_queue_wait(&state.id)
+            .ok()??;
+        Some(ProviderCooldownWait {
+            turn_id: None,
+            turn_index: state.turn_index,
+            attempt_id: None,
+            model: None,
+            started_at,
+            not_before,
+            cause: ProviderCooldownCauseSummary {
+                retry_after: Some(ProviderCooldownRetryAfter {
+                    source: ProviderCooldownRetryAfterSource::LocalBackoff,
+                    seconds: None,
+                    policy: Some("queue_parked".into()),
+                }),
+                ..Default::default()
+            },
+        })
+    }
+
     /// Record that the active execution began locally waiting for a shared
     /// provider cooldown deadline. Emits one `agent_state_changed` event when
     /// the visible state changes; identical repeats emit nothing.

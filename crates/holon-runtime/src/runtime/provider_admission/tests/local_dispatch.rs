@@ -50,6 +50,11 @@ fn cooling_dispatch_rejection_resumes_at_the_original_deadline_after_restart() {
 }
 
 #[test]
+fn failed_cooldown_parking_needs_attention_without_replay() {
+    run_local_dispatch_scenario(14);
+}
+
+#[test]
 fn dispatch_guard_storage_error_keeps_its_domain_and_retryability() {
     run_local_dispatch_scenario(2);
 }
@@ -125,6 +130,7 @@ fn run_local_dispatch_scenario(scenario: u8) {
                         8 => unsafe_pause_denial_scenario().await,
                         9 => cooling_dispatch_rejection_scenario(None, 3).await,
                         10 => cooling_dispatch_rejection_scenario(None, 4).await,
+                        14 => cooling_dispatch_rejection_scenario(None, 7).await,
                         11 => cooling_dispatch_rejection_scenario(None, 5).await,
                         12 => cooling_dispatch_rejection_scenario(None, 6).await,
                         13 => operator_claim_revision_race_scenario().await,
@@ -311,6 +317,18 @@ async fn cooling_dispatch_rejection_scenario(readback_stop: Option<bool>, test_m
         .not_before;
     // Operator probes bypass local padding, not the original server deadline.
     assert!(policy_deadline > server_floor);
+    if test_mode == 7 {
+        runtime
+            .runtime_db()
+            .transaction(|tx| {
+                tx.execute_batch(
+                    "CREATE TRIGGER reject_parking BEFORE INSERT ON provider_queue_parking
+                BEGIN SELECT RAISE(FAIL, 'injected parking failure'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
     let started = std::time::Instant::now();
     let result = runtime
         .process_message_with_plan_deferred(
@@ -319,6 +337,35 @@ async fn cooling_dispatch_rejection_scenario(readback_stop: Option<bool>, test_m
             &scheduled.scheduler_decision,
         )
         .await;
+    if test_mode == 7 {
+        assert!(!is_parked_dispatch_rejection(result.as_ref().unwrap_err()));
+        runtime
+            .finish_scheduled_message_processing(&input, original_run_id, started, result)
+            .await
+            .unwrap();
+        let state = runtime.agent_state().await.unwrap();
+        assert!(state.provider_cooldown_wait.is_none());
+        assert!(state.current_run_id.is_none());
+        assert!(runtime
+            .runtime_db()
+            .provider_queue_parking("default", &input.id)
+            .unwrap()
+            .is_none());
+        let events = runtime.storage().read_recent_events(128).unwrap();
+        assert!(events.iter().any(|e| e.kind == "provider_dispatch_rejected"
+            && e.data["recovery_disposition"] == "needs_attention"));
+        assert!(!events.iter().any(|e| e.kind == "provider_dispatch_paused"));
+        clock.advance(std::time::Duration::from_secs(3600));
+        assert!(!matches!(
+            SchedulerDecisionExecutor::new(&runtime)
+                .poll()
+                .await
+                .unwrap(),
+            RunLoopPoll::Message(_)
+        ));
+        assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+        return;
+    }
     assert!(is_parked_dispatch_rejection(
         result
             .as_ref()
@@ -891,7 +938,18 @@ async fn cooling_dispatch_rejection_scenario(readback_stop: Option<bool>, test_m
             .latest(&input.id)
             .unwrap()
             .unwrap();
-        let mut durable = runtime.agent_state().await.unwrap();
+        let projected = runtime.agent_state().await.unwrap();
+        assert_eq!(
+            projected.provider_cooldown_wait.unwrap().not_before,
+            policy_deadline
+        );
+        let mut durable = runtime
+            .runtime_db()
+            .agent_states()
+            .latest("default")
+            .unwrap()
+            .unwrap();
+        assert!(durable.provider_cooldown_wait.is_none());
         let terminal = durable.last_turn_terminal.clone().unwrap();
         let transition = crate::runtime::turn::TurnTerminalTransition {
             turn_record: crate::runtime::turn::inputs::BuiltTurnRecord::fixture(
@@ -1099,6 +1157,7 @@ async fn unsafe_pause_denial_scenario() {
         (false, false, false, LocalDispatchDenial::EpisodeChanged),
     ] {
         let mut state = RequestState {
+            cooldown_elapsed: Duration::zero(),
             lease: None,
             dispatch: None,
             main_dispatch: false,
@@ -1145,6 +1204,7 @@ async fn unsafe_pause_denial_scenario() {
         );
     }
     let mut clean = RequestState {
+        cooldown_elapsed: Duration::zero(),
         lease: None,
         dispatch: None,
         main_dispatch: false,

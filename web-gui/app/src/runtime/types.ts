@@ -447,6 +447,7 @@ export interface AgentSummary {
   currentWorkItemId?: string | null;
   currentWork?: WorkItemSummary;
   providerCooldownWait?: ProviderCooldownWait | null;
+  providerNeedsReview?: boolean;
   workspaceSummary?: WorkspaceSummary;
   attachedWorkspaces?: AttachedWorkspaceEntry[];
   tasks?: TaskSummary[];

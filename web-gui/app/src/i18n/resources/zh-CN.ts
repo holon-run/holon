@@ -38,6 +38,9 @@ const zh: Record<string, any> = {
     },
   },
   providerCooldown: {
+    parked: "模型通道暂不可用，输入已保存，该请求不占用执行槽。",
+    recheck: "自动复查准入时间：",
+    review: "模型通道恢复需要人工处理，不会自动重放。重试前请核对已保存的输入和工具执行结果。",
     title: "正在等待共享 Provider 冷却",
     earliestRetry: "最早可重试时间：",
     notGuaranteed: "当前轮次仍在执行。到点仅允许重试，不保证服务恢复。",

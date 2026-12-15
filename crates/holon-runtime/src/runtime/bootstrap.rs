@@ -1084,6 +1084,7 @@ impl RuntimeHandle {
                 transition_warnings: StdMutex::new(Vec::new()),
             }),
         };
+        runtime.restore_provider_parking_deadlines()?;
         runtime.start_resource_worker()?;
         Ok(runtime)
     }

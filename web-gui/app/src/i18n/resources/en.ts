@@ -35,6 +35,9 @@ const en = {
     },
   },
   providerCooldown: {
+    parked: "Provider unavailable. Input saved; no turn is running for this request.",
+    recheck: "Automatic admission check:",
+    review: "Provider recovery needs attention. No automatic replay. Verify saved input and prior tool effects before retrying.",
     title: "Waiting for shared provider cooldown",
     earliestRetry: "Earliest retry attempt:",
     notGuaranteed: "This turn is still active. The deadline permits a retry, not guaranteed recovery.",

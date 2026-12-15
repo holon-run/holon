@@ -1137,6 +1137,7 @@ export function AgentPage({
           <CurrentWorkBar key={activeAgent.id} agent={activeAgent}
             conversation={conversation?.model} onOpenWorkItem={onOpenWorkItem} onOpenTask={onOpenTask} />
           <ProviderCooldownNotice wait={activeAgent.providerCooldownWait}
+            needsReview={activeAgent.providerNeedsReview && !activeAgent.currentRunId}
             stopping={abortingRun || !activeAgent.currentRunId}
             onStop={() => void stopCurrentRun()}
             onInterject={() => composerTextareaRef.current?.focus()} />

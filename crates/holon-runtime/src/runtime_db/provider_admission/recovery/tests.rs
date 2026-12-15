@@ -1830,9 +1830,12 @@ fn operator_cannot_override_server_not_before_or_tamper_with_snapshot_to_gain_ov
         now(),
         Duration::minutes(2),
     )?;
-    assert!(
-        matches!(blocked, ProviderRecoveryAdmissionReservation::Blocked(b) if b.not_before >= server)
-    );
+    // The operator may bypass local policy, but not the bounded server floor.
+    assert!(matches!(
+        blocked,
+        ProviderRecoveryAdmissionReservation::Blocked(b)
+            if b.not_before >= now() + Duration::minutes(15) && b.not_before < server
+    ));
     let mut auto_binding = binding();
     auto_binding.root_message_id = "system-message".into();
     let local_scope = quota("policy-only");

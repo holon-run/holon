@@ -7,6 +7,49 @@ use sha2::{Digest, Sha256};
 
 use crate::migrations::timestamp;
 
+pub const SHARED_THROTTLE_WINDOW: Duration = Duration::minutes(15);
+
+/// Uncapped contribution of a server hint, including deterministic padding.
+/// The audit trail uses the same computation as the admission writer.
+pub fn padded_server_deadline(
+    scope: &ProviderAdmissionScope,
+    now: DateTime<Utc>,
+    until: DateTime<Utc>,
+) -> DateTime<Utc> {
+    if until - now <= Duration::seconds(30) {
+        return until;
+    }
+    let hash = Sha256::digest(scope.key().as_bytes());
+    let jitter_ms = u16::from_le_bytes([hash[0], hash[1]]) % 3_001;
+    until
+        .checked_add_signed(Duration::milliseconds(30_000 + i64::from(jitter_ms)))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
+/// Bound the server contribution, not a local hard-quota backoff or probe.
+fn bound_throttle(
+    policy: ProviderCooldownPolicy,
+    failed: DateTime<Utc>,
+    key: &str,
+    failures: i64,
+    server: &mut Option<DateTime<Utc>>,
+    retry: &mut Option<DateTime<Utc>>,
+) {
+    if !matches!(
+        policy,
+        ProviderCooldownPolicy::TransientQuota | ProviderCooldownPolicy::HardQuota
+    ) {
+        return;
+    }
+    let cap = failed + SHARED_THROTTLE_WINDOW;
+    if let Some(raw) = *server {
+        *server = Some(raw.min(cap));
+        if let Some(next) = retry {
+            *next = (*next).min(cap.max(failed + policy.delay(failures, key)));
+        }
+    }
+}
+
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -210,6 +253,7 @@ pub enum ProviderAdmissionReservation {
 struct ScopeState {
     revision: i64,
     failures: i64,
+    legacy_deadlines: Vec<DeadlineRepair>,
     next_retry_at: Option<DateTime<Utc>>,
     server_not_before: Option<DateTime<Utc>>,
     probe_token: Option<String>,
@@ -256,6 +300,62 @@ impl ScopeState {
     }
 }
 
+type DeadlineRepair = (DateTime<Utc>, DateTime<Utc>);
+
+fn repair_key(scope: &ProviderAdmissionScope) -> String {
+    format!(
+        "provider:legacy_throttle:v1:{}:{:x}",
+        scope.table(),
+        Sha256::digest(scope.key().as_bytes())
+    )
+}
+
+// A scope can have one unbounded incident at upgrade. Preserve only its two
+// deadline copies, never the identity or request, before a probe overwrites it.
+fn archive_legacy_deadlines(
+    tx: &Transaction<'_>,
+    scope: &ProviderAdmissionScope,
+    state: &ScopeState,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    if !state.legacy_deadlines.is_empty() {
+        tx.execute(
+            "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3) ON CONFLICT(key) DO NOTHING",
+            params![
+                repair_key(scope),
+                serde_json::to_string(&state.legacy_deadlines)?,
+                timestamp(now)
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Resolve exact copies from live evidence or from a probe that ran before
+/// this agent started. A new, bounded incident must not hide the old copies.
+pub fn legacy_throttle_repairs(
+    connection: &Connection,
+    scope: &ProviderAdmissionScope,
+) -> Result<Vec<DeadlineRepair>> {
+    if let Some(state) = read_state(connection, scope)? {
+        if !state.legacy_deadlines.is_empty() {
+            return Ok(state.legacy_deadlines);
+        }
+    }
+    let archived: Option<String> = connection
+        .query_row(
+            "SELECT value FROM runtime_metadata WHERE key = ?1",
+            [repair_key(scope)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match archived {
+        Some(value) => Ok(serde_json::from_str(&value)?),
+        None => Ok(Vec::new()),
+    }
+}
+
 fn read_state(
     connection: &Connection,
     scope: &ProviderAdmissionScope,
@@ -264,7 +364,7 @@ fn read_state(
         .query_row(
             &format!(
                 "SELECT revision, consecutive_failures, next_retry_at, server_not_before,
-                        probe_token, probe_lease_until, resolved_at IS NOT NULL, cooldown_policy
+                        probe_token, probe_lease_until, resolved_at IS NOT NULL, cooldown_policy, last_failed_at
                  FROM {} WHERE identity_key = ?1",
                 scope.table()
             ),
@@ -279,12 +379,13 @@ fn read_state(
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, bool>(6)?,
                     row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
                 ))
             },
         )
         .optional()?;
     raw.map(
-        |(revision, failures, next, server, token, lease, resolved, policy)| {
+        |(revision, failures, next, server, token, lease, resolved, policy, failed)| {
             let parse = |value: Option<String>| -> Result<Option<DateTime<Utc>>> {
                 value
                     .map(|value| {
@@ -298,17 +399,48 @@ fn read_state(
                 token.is_some() == lease.is_some(),
                 "incomplete persisted provider probe lease"
             );
+            let policy = policy
+                .map(|value| ProviderCooldownPolicy::parse(&value))
+                .transpose()?;
+            let mut next_retry_at = parse(next)?;
+            let mut server_not_before = parse(server)?;
+            let (old_retry, old_server) = (next_retry_at, server_not_before);
+            if let (Some(policy), Some(failed)) = (policy, parse(failed)?) {
+                bound_throttle(
+                    policy,
+                    failed,
+                    scope.key(),
+                    failures,
+                    &mut server_not_before,
+                    &mut next_retry_at,
+                );
+            }
+            // Policy probes could park on the raw server floor rather than
+            // the padded retry time. Keep their respective bounded floors.
+            let mut legacy_deadlines = Vec::new();
+            if !resolved {
+                for (old, effective) in [
+                    old_retry.zip(next_retry_at),
+                    old_server.zip(server_not_before),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if old > effective {
+                        legacy_deadlines.push((old, effective));
+                    }
+                }
+            }
             Ok(ScopeState {
                 revision,
                 failures,
-                next_retry_at: parse(next)?,
-                server_not_before: parse(server)?,
+                legacy_deadlines,
+                next_retry_at,
+                server_not_before,
                 probe_token: token,
                 probe_lease_until: parse(lease)?,
                 resolved,
-                policy: policy
-                    .map(|value| ProviderCooldownPolicy::parse(&value))
-                    .transpose()?,
+                policy,
             })
         },
     )
@@ -470,6 +602,8 @@ pub fn cooldown_cause(
             details_available: false,
         },
     };
+    cause.server_not_before =
+        read_state(connection, scope)?.and_then(|state| state.server_not_before);
     // Incident identity is local and opaque; diagnostic URLs and raw
     // provider-supplied strings cannot cross the shared-agent boundary.
     cause.incident_id = uuid::Uuid::parse_str(&incident)
@@ -499,11 +633,12 @@ pub fn record_success(
 ) -> Result<usize> {
     let mut resolved = 0;
     for scope in &lease.scopes {
-        if !read_state(tx, &scope.scope)?
-            .is_some_and(|state| !state.resolved && state.matches(scope, now))
-        {
+        let Some(state) = read_state(tx, &scope.scope)?
+            .filter(|state| !state.resolved && state.matches(scope, now))
+        else {
             continue;
-        }
+        };
+        archive_legacy_deadlines(tx, &scope.scope, &state, now)?;
         resolved += tx.execute(
             &format!(
                 "UPDATE {} SET revision = revision + 1, consecutive_failures = 0,
@@ -559,6 +694,7 @@ pub fn record_failure(
         release_probes(tx, lease, Some(failed_scope))?;
         return Ok(false);
     }
+    archive_legacy_deadlines(tx, failed_scope, &state, now)?;
     let failures = if state.resolved {
         1
     } else {
@@ -569,28 +705,34 @@ pub fn record_failure(
     } else {
         policy
     };
-    let server = server_not_before
-        .filter(|until| *until > now && *until - now <= Duration::days(35))
+    let throttle = matches!(
+        policy,
+        ProviderCooldownPolicy::TransientQuota | ProviderCooldownPolicy::HardQuota
+    );
+    let mut server = server_not_before
+        .filter(|until| *until > now && (throttle || *until - now <= Duration::days(35)))
         .max(state.server_not_before);
+    bound_throttle(
+        policy,
+        now,
+        failed_scope.key(),
+        failures,
+        &mut server,
+        &mut None,
+    );
     let local_deadline = now
         .checked_add_signed(policy.delay(failures, failed_scope.key()))
         .context("provider cooldown deadline overflow")?;
     let server_deadline = server
-        .map(|until| -> Result<_> {
-            if until - now <= Duration::seconds(30) {
-                return Ok(until);
-            }
-            let hash = Sha256::digest(failed_scope.key().as_bytes());
-            let jitter_ms = u16::from_le_bytes([hash[0], hash[1]]) % 3_001;
-            until
-                .checked_add_signed(Duration::milliseconds(30_000 + i64::from(jitter_ms)))
-                .context("provider server deadline overflow")
-        })
-        .transpose()?
+        .map(|until| padded_server_deadline(failed_scope, now, until))
         .unwrap_or(now);
     let deadline = local_deadline
         .max(state.next_retry_at.unwrap_or(now))
-        .max(server_deadline);
+        .max(if throttle {
+            server_deadline.min(now + SHARED_THROTTLE_WINDOW)
+        } else {
+            server_deadline
+        });
     tx.execute(
         &format!(
             "UPDATE {} SET revision = revision + 1, consecutive_failures = ?2,

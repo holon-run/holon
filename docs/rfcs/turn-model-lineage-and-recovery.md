@@ -517,7 +517,25 @@ original round's budgeted input boundary without replaying its tools. A final
 dispatch input-version fence rejects continuations prepared before newer
 operator input, including input arriving during OAuth refresh or compaction.
 The fence does not charge a request or bypass authority and budget checks.
-There is no new arbitrary cooldown timeout.
+Charge only time asleep for provider cooldown against one 30-second budget
+per turn, across wakes, extensions, rounds and candidate changes. Recheck
+admission at the boundary. If the remaining wait cannot fit, do not sleep:
+prefer a legal same-turn alternative; otherwise park only a replay-safe
+source. Confirm durable parking and interrupted settlement before advertising
+automatic recovery. The existing queue deadline wakes recovery even across
+restart. Unsafe continuation or failed persistence requires operator attention,
+not automatic re-entry.
+
+For shared rate limiting the server deadline **including** any added jitter
+is bounded by the original failure time plus 15 minutes, including when
+reading old incidents and their dependent parking deadlines. Never anchor this
+to a read or a restart. A probe that replaces or resolves a legacy incident
+must preserve its old-to-bounded deadlines atomically so a later agent can
+repair both padded retry and unpadded operator parking for its chain. Only
+exact copies qualify. Independent local hard quota and non-429 policy are
+unchanged. Expiry permits a leased, budgeted probe, not unconditional IO.
+Only a new failure starts another window. Audit the scope kind, original and
+effective timing and decision, not the credential, headers or response body.
 
 The cooling wrapper admits interjections only after the first round. At
 round one it leaves queued operator input for the next eligible input boundary
