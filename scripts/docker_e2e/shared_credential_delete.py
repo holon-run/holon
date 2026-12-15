@@ -94,7 +94,7 @@ def run_case(harness: Any, case: dict[str, Any]) -> None:
             )
             failure = harness.tool_detail(events[0], label)
             require(
-                "agent_cleanup_parent_not_authorized" in json.dumps(failure),
+                "agent_cleanup_stale_incarnation" in json.dumps(failure),
                 f"stale deletion returned the wrong error: {failure}",
             )
         else:

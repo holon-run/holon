@@ -89,7 +89,10 @@ pub struct DeleteAgentRequest {
     /// Present selects the shared safe cleanup admission (#4770 rule 1):
     /// the same admission, persistent job, and idempotency as the `DeleteAgent`
     /// tool entry, authorized by control-plane authentication. Absent keeps
-    /// the existing operator delete path.
+    /// the existing operator delete path. Only the tool checks supervision:
+    /// a former supervisor replaying its proven prior deletion receives a
+    /// stale error without current identity details; other non-supervisors
+    /// receive a generic denial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_incarnation: Option<u64>,
 }

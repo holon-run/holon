@@ -489,7 +489,9 @@ fn agent_invocation_admission_error(
         (
             format!("failed to invoke agent: {direct_cause}"),
             false,
-            Some("correct the template, model, or workspace configuration and retry".to_string()),
+            initial_input_delivery.is_none().then(|| {
+                "correct the template, model, or workspace configuration and retry".to_string()
+            }),
         )
     };
     if let Some((task_status, judgment)) = initial_input_delivery {
@@ -501,7 +503,7 @@ fn agent_invocation_admission_error(
                 "task_status": task_status,
                 "initial_input_delivery": judgment,
             }));
-        tool_error = tool_error.with_recovery_hint(judgment.next_step.clone());
+        tool_error = tool_error.with_recovery_hint(default_hint.unwrap_or(judgment.next_step));
         return error.context(tool_error);
     }
     let mut invocation_error =

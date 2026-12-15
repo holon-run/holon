@@ -15514,7 +15514,7 @@
             "type": "boolean"
           },
           "expected_incarnation": {
-            "description": "Present selects the shared safe cleanup admission (#4770 rule 1):\n the same admission, persistent job, and idempotency as the `DeleteAgent`\n tool entry, authorized by control-plane authentication. Absent keeps\n the existing operator delete path.",
+            "description": "Present selects the shared safe cleanup admission (#4770 rule 1):\n the same admission, persistent job, and idempotency as the `DeleteAgent`\n tool entry, authorized by control-plane authentication. Absent keeps\n the existing operator delete path. Only the tool checks supervision:\n a former supervisor replaying its proven prior deletion receives a\n stale error without current identity details; other non-supervisors\n receive a generic denial.",
             "format": "uint64",
             "minimum": 0,
             "type": [

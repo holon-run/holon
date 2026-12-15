@@ -470,11 +470,17 @@ pub(crate) fn assert_lifecycle_rejection(
     let error = &record.output["tool_error"];
     assert_eq!(error["kind"], kind, "{call}: {error}");
     assert_eq!(audit["error_kind"], kind, "{call}");
-    assert_eq!(
-        error["details"],
-        serde_json::json!({"reason": reason}),
-        "{call}"
-    );
+    let expected_details = if kind == "agent_cleanup_blocked" {
+        serde_json::json!({
+            "reason": reason,
+            "category": "active_blocker",
+            "blocker": reason,
+            "unmet_conditions": [reason],
+        })
+    } else {
+        serde_json::json!({"reason": reason})
+    };
+    assert_eq!(error["details"], expected_details, "{call}");
     assert_eq!(error["retryable"], false, "{call}");
     assert_eq!(audit["tool_error"], *error, "{call}");
     for secret in secrets {

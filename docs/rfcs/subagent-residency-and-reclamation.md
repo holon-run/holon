@@ -74,6 +74,13 @@ checks the authenticated caller's current direct supervision and the target
 incarnation. CLI confirmation is not authorization; operator deletion is a
 separate path.
 
+After same-ID recreation, a former supervisor may only learn that its own
+completed parent cleanup targeted a stale incarnation. The retained deletion
+job must prove the requester and the immediately preceding incarnation.
+This denial discloses no current identity or relationship details and grants
+no authority. Historical parent fields and rejected attempts alone yield the
+same generic denial as an unrelated caller.
+
 An idle child's passive projection on its own verified exclusive worktree is a
 resource to reclaim, not a reason to block deletion. Preflight does not release
 it. Final admission serializes the deletion fence with new work and workspace

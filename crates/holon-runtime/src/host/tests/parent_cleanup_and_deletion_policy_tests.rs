@@ -2461,11 +2461,17 @@ async fn parent_cleanup_safety_and_identity_change_recovery_boundaries() {
         .begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
         .await
         .unwrap_err();
-    assert!(
-        stale_after_replace
-            .to_string()
-            .contains("agent_cleanup_parent_not_authorized"),
-        "reincarnated non-supervised agent must deny old supervisor without leaking incarnation: {stale_after_replace:#}"
+    let denial = stale_after_replace
+        .downcast_ref::<crate::tool::ToolError>()
+        .expect("structured denial for the completed cleanup requester");
+    assert_eq!(denial.kind, "agent_cleanup_stale_incarnation");
+    assert_eq!(
+        denial.details,
+        Some(serde_json::json!({
+            "category": "authorization_denied",
+            "unmet_conditions": ["stale_target_incarnation"],
+            "expected_incarnation": child.incarnation,
+        }))
     );
     let live_successor = host.agent_identity_record(&child.agent_id).unwrap().unwrap();
     assert_eq!(live_successor.incarnation, successor.identity.incarnation);

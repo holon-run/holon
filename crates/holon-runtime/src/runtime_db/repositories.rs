@@ -1840,6 +1840,45 @@ pub(crate) fn validate_parent_cleanup_tx(
             ) || identity.status == AgentRegistryStatus::Deleted)
     });
     if !is_current_supervisor {
+        // Reincarnation requires a completed job and increments the tombstone's
+        // incarnation by one. The next accepted deletion replaces that unique
+        // job and fences the identity in the same transaction. While active,
+        // only the immediately preceding incarnation can therefore be proven.
+        if identity.status == AgentRegistryStatus::Active
+            && expected_incarnation > 0
+            && expected_incarnation.checked_add(1) == Some(identity.incarnation)
+        {
+            let previous_job = tx
+                .query_row(
+                    "SELECT j.payload_json FROM agent_deletion_jobs j
+                     JOIN agent_identities p ON p.agent_id = ?2
+                     WHERE j.agent_id = ?1 AND p.status = 'active'
+                       AND COALESCE(json_extract(p.payload_json, '$.incarnation'), 1) = ?3",
+                    params![agent_id, parent_agent_id, parent_incarnation],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|payload| serde_json::from_str::<AgentDeletionJob>(&payload).ok());
+            if previous_job.is_some_and(|job| {
+                job.agent_id == agent_id
+                    && job.status == AgentDeletionStatus::Completed
+                    && job.mode == AgentDeletionMode::ParentCleanup
+                    && job.requested_by == format!("agent:{parent_agent_id}")
+            }) {
+                return Err(crate::tool::ToolError::new(
+                    "agent_cleanup_stale_incarnation",
+                    "agent_cleanup_stale_incarnation: the requested incarnation was already deleted",
+                )
+                .with_domain(crate::runtime_error::RuntimeErrorDomain::Conflict)
+                .with_details(serde_json::json!({
+                    "category": "authorization_denied",
+                    "unmet_conditions": ["stale_target_incarnation"],
+                    "expected_incarnation": expected_incarnation,
+                }))
+                .with_recovery_hint("do not retry deletion of this incarnation")
+                .into());
+            }
+        }
         return Err(generic_unauthorized());
     }
 
