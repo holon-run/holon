@@ -61,6 +61,18 @@ paths:
 
 DESCRIPTION = "# Billing\n\nExample service.\n"
 
+HEADER_AUTH = """type: headers
+  fields:
+    - name: clientId
+      sensitive: true
+    - name: clientSecret
+      sensitive: true
+  headers:
+    - name: X-Client-Id
+      template: '{{clientId}}'
+    - name: X-Client-Secret
+      template: '{{clientSecret}}'"""
+
 
 class YamlSubsetTests(unittest.TestCase):
     def parse(self, text):
@@ -108,6 +120,32 @@ class CatalogValidationTests(unittest.TestCase):
         write(catalog / "billing/1.0.0/README.md", DESCRIPTION)
         write(catalog / "billing/1.0.0/openapi.yaml", OPENAPI)
         self.assertEqual(sorted(self.validate(catalog)), ["billing"])
+
+    def test_auth_declarations(self):
+        catalog = self.prepare()
+        path = catalog / "billing/1.0.0/connector.yaml"
+        combo = HEADER_AUTH.replace("X-Client-Id", "Authorization").replace(
+            "{{clientId}}", "Bearer {{clientId}}")
+        for auth in ["type: none", "type: basic", HEADER_AUTH, combo]:
+            with self.subTest(auth=auth):
+                write(path, MANIFEST.replace("type: bearer", auth))
+                self.validate(catalog)
+        for auth in [
+                "type: arbitrary", "type: basic\n  password: bad",
+                HEADER_AUTH.replace("true", "false"),
+                HEADER_AUTH.replace("clientId", "refresh_token"),
+                HEADER_AUTH.replace("{{clientId}}", "{{env.KEY}}"),
+                HEADER_AUTH.replace("{{clientId}}", "{{clientSecret}}"),
+                HEADER_AUTH.replace("{{clientId}}", "literal"),
+                HEADER_AUTH.replace("X-Client-Id", "Authorization"),
+                HEADER_AUTH.replace("X-Client-Id", "HoSt"),
+                HEADER_AUTH.replace("X-Client-Id", "x-client-secret"),
+                HEADER_AUTH.replace("X-Client-Id", "Invalid Name"),
+                HEADER_AUTH.replace("type: headers", "type: none\n  type: headers"),
+        ]:
+            with self.subTest(auth=auth):
+                write(path, MANIFEST.replace("type: bearer", auth))
+                self.assert_rejected(catalog, "auth|duplicate")
 
     def assert_rejected(self, catalog: Path, pattern: str):
         with self.assertRaisesRegex(ValueError, pattern):

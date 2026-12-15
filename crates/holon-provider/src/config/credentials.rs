@@ -20,6 +20,18 @@ pub struct CredentialStoreFile {
     pub profiles: BTreeMap<String, CredentialProfileFile>,
 }
 
+impl CredentialStoreFile {
+    /// Secret consumers without a verified HTTP target and mapping must use
+    /// this lookup, including on reload. A matching kind is not authorization.
+    pub fn unbound_profile(&self, id: &str) -> Result<Option<&CredentialProfileFile>> {
+        let entry = self.profiles.get(id);
+        if entry.is_some_and(|profile| profile.http_binding.is_some()) {
+            return Err(anyhow!("credential profile is bound to an HTTP connector"));
+        }
+        Ok(entry)
+    }
+}
+
 /// Persisted OAuth2 token and refresh metadata stored inside
 /// `$HOLON_HOME/credentials.json` for host-managed integrations (such as MCP
 /// plugins) without touching `~/.uxc/`.
@@ -84,6 +96,40 @@ impl OAuthTokenAuthMethod {
     }
 }
 
+/// A host confirmation, not a property supplied by an installed connector.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpCredentialBinding {
+    pub target: String,
+    pub auth: HttpConnectorAuth,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum HttpConnectorAuth {
+    None {},
+    Bearer {},
+    Basic {},
+    Headers {
+        fields: Vec<HttpCredentialField>,
+        headers: Vec<HttpCredentialHeader>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpCredentialField {
+    pub name: String,
+    pub sensitive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpCredentialHeader {
+    pub name: String,
+    pub template: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CredentialProfileFile {
     pub kind: CredentialKind,
@@ -98,6 +144,8 @@ pub struct CredentialProfileFile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_binding: Option<HttpCredentialBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<OAuthCredentialState>,
 }
 
@@ -110,6 +158,7 @@ impl Default for CredentialProfileFile {
             password: None,
             fields: BTreeMap::new(),
             headers: BTreeMap::new(),
+            http_binding: None,
             oauth: None,
         }
     }

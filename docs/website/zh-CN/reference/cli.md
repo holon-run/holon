@@ -521,6 +521,14 @@ holon docs models --json         # 输出结构化 JSON（亦可使用 --output 
 `holon config credentials --offline list`。此模式要求独占维护锁，不触发重载。
 OAuth 仍仅限本地操作员，不接受 `--offline`。
 
+手工配置 OpenAPI 凭据时，请使用独立的 profile，通过受信任的密码管理器将 JSON
+管道传入 `holon config credentials --offline set billing-local --kind api_key --fields-json-stdin`。
+输入包含 `http_binding.target`（完整 HTTPS 基址，或回环 HTTP）、
+`http_binding.auth`（完整的 `headers` 声明）和 `fields`（各具名字段的值）。
+不要额外指定 `headers`、`material`，也不要将敏感值放进命令参数。在控制终端
+核对目标和映射后输入 `yes` 确认。修改目标或映射必须重新确认。实例选择该
+profile 和向 Agent 授权是两个独立步骤。
+
 ```bash
 holon config credentials set --kind api_key --stdin deepseek
 # 粘贴密钥，按 Enter，然后按 Ctrl+D

@@ -750,8 +750,7 @@ fn resolve_otlp_exporter_config(
     if let Some(profile) = configured.credential_profile.as_deref() {
         let profile = normalize_credential_profile_id(profile)?;
         let credential = credential_store
-            .profiles
-            .get(&profile)
+            .unbound_profile(&profile)?
             .ok_or_else(|| anyhow!("OTLP credential profile {profile} is not configured"))?;
         if headers
             .keys()

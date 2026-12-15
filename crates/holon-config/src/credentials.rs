@@ -2,7 +2,8 @@ use super::*;
 
 pub use holon_provider::config::{
     credential_store_lock_path, load_credential_store_at, save_credential_store_at,
-    CredentialProfileFile, CredentialStoreFile, CredentialStoreLock, OAuthCredentialState,
+    CredentialProfileFile, CredentialStoreFile, CredentialStoreLock, HttpConnectorAuth,
+    HttpCredentialBinding, HttpCredentialField, HttpCredentialHeader, OAuthCredentialState,
     OAuthTokenAuthMethod,
 };
 
@@ -53,15 +54,8 @@ pub fn credential_store_path(home_dir: &Path) -> PathBuf {
     home_dir.join("credentials.json")
 }
 
-pub fn validate_http_connector_credential_profile(profile: &CredentialProfileFile) -> Result<()> {
-    if !profile.headers.is_empty() {
-        return Err(anyhow!(
-            "non-MCP connectors do not support credential profile header templates; \
-             select a Bearer or Basic profile without headers"
-        ));
-    }
-    Ok(())
-}
+mod http_binding;
+pub use http_binding::*;
 
 pub fn set_credential_profile_at(
     path: &Path,

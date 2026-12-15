@@ -982,8 +982,7 @@ fn read_token_profile(config: &AppConfig, profile: &str) -> Result<String> {
     }
     let store = load_credential_store_at(&credential_store_path(&config.home_dir))?;
     store
-        .profiles
-        .get(profile)
+        .unbound_profile(profile)?
         .map(|entry| entry.material.clone())
         .ok_or_else(|| anyhow!("token profile {profile:?} was not found"))
 }

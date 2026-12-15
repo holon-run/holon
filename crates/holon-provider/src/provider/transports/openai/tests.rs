@@ -830,6 +830,42 @@ async fn tokenhub_k3_chat_uses_exact_output_parameter_and_clips_the_wire_budget(
 }
 
 #[tokio::test]
+async fn http_binding_blocks_oauth_reload_and_forced_refresh_after_rotation() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("credentials.json");
+    let token = make_token(json!({"exp": Utc::now().timestamp() + 7200}));
+    let material = json!({"tokens": {"access_token": token}}).to_string();
+    let mut config = test_xai_oauth_config(material.clone());
+    config.credential_store_path = Some(path.clone());
+    let auth =
+        super::OpenAiBearerAuth::from_runtime_config(&config, reqwest::Client::new()).unwrap();
+    let mut store = CredentialStoreFile::default();
+    store.profiles.insert(
+        "xai".into(),
+        CredentialProfileFile::new(CredentialKind::OAuth, material),
+    );
+    save_credential_store_at(&path, &store).unwrap();
+    assert_eq!(
+        auth.resolve_authorization_header().await.unwrap(),
+        Some(format!("Bearer {token}"))
+    );
+    let entry = store.profiles.get_mut("xai").unwrap();
+    entry.material = "fixture-private".into();
+    entry.http_binding = Some(crate::config::HttpCredentialBinding {
+        target: "https://connector.example".into(),
+        auth: crate::config::HttpConnectorAuth::Bearer {},
+    });
+    save_credential_store_at(&path, &store).unwrap();
+    for error in [
+        auth.resolve_authorization_header().await.unwrap_err(),
+        auth.refresh_authorization_header().await.unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("bound to an HTTP connector"));
+        assert!(!error.to_string().contains("fixture-private"));
+    }
+}
+
+#[tokio::test]
 async fn openai_provider_uses_xai_oauth_profile_as_bearer_token() {
     let access_token = make_token(json!({
         "exp": Utc::now().timestamp() + 7200

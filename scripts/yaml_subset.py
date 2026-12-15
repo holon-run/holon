@@ -127,7 +127,10 @@ class _Parser:
     def parse_inline_mapping(self, first: str, indent: int, path: str):
         mapping = {}
         key, value = _split_key(first, path)
-        mapping[key] = value if value else (self.parse_block(indent + 1, f"{path}.{key}") or "")
+        # A `- key: ...` item's next key lines up with the first key,
+        # not with the sequence marker.
+        indent += 2
+        mapping[key] = _parse_scalar(value) if value else (self.parse_block(indent + 1, f"{path}.{key}") or "")
         while True:
             line, content = self.next_content()
             if line is None:
@@ -141,7 +144,9 @@ class _Parser:
                 return mapping
             self.index += 1
             key, value = _split_key(content.strip(), f"{path}.?")
-            mapping[key] = value if value else (self.parse_block(indent + 1, f"{path}.{key}") or "")
+            if key in mapping:
+                raise YamlError(f"{path}: duplicate mapping key")
+            mapping[key] = _parse_scalar(value) if value else (self.parse_block(indent + 1, f"{path}.{key}") or "")
         return mapping
 
     def parse_mapping(self, indent: int, path: str):
@@ -159,6 +164,8 @@ class _Parser:
                 raise YamlError(f"{path}: mixed sequence and mapping at {line!r}")
             self.index += 1
             key, value = _split_key(content.strip(), f"{path}.?")
+            if key in mapping:
+                raise YamlError(f"{path}: duplicate mapping key")
             if value:
                 mapping[key] = _parse_scalar(value)
             else:

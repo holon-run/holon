@@ -38,7 +38,13 @@ pub(crate) struct HolonMcpCredentialProvider {
     profile_id: String,
     lock: CredentialLock,
     http: reqwest::Client,
-    allow_custom_headers: bool,
+    purpose: ProfilePurpose,
+}
+
+enum ProfilePurpose {
+    Mcp,
+    InspectHttp,
+    LegacyHttp,
 }
 
 impl HolonMcpCredentialProvider {
@@ -57,7 +63,7 @@ impl HolonMcpCredentialProvider {
             profile_id,
             lock,
             http,
-            allow_custom_headers: true,
+            purpose: ProfilePurpose::Mcp,
         })
     }
 
@@ -85,9 +91,16 @@ impl HolonMcpCredentialProvider {
                     "credential profile '{profile_id}' is not configured in Holon"
                 ))
             })?;
-        if !self.allow_custom_headers && !profile.headers.is_empty() {
+        let incompatible = match self.purpose {
+            ProfilePurpose::Mcp => profile.http_binding.is_some(),
+            ProfilePurpose::InspectHttp => false,
+            ProfilePurpose::LegacyHttp => {
+                profile.http_binding.is_some() || !profile.headers.is_empty()
+            }
+        };
+        if incompatible {
             return Err(CredentialError::Message(
-                "custom credential headers are not supported for schema HTTP connectors".into(),
+                "incompatible credential profile binding".into(),
             ));
         }
         Ok(profile)
@@ -229,7 +242,7 @@ impl HolonMcpCredentialProvider {
 
 pub(super) fn unsupported_connector_credential_headers(id: &str) -> McpHostError {
     McpHostError::UnsupportedCapability(format!(
-        "connector `{id}`: custom credential headers are not supported"
+        "connector `{id}`: invalid HTTP credentials; confirm target and mapping"
     ))
 }
 
@@ -243,18 +256,23 @@ pub(super) async fn schema_http_auth(
         return Ok(uxc_client::ClientAuth::Anonymous);
     };
     let mut provider = HolonMcpCredentialProvider::new(home, profile_id.clone(), lock)?;
-    // Fail before anonymous schema discovery if the profile is incompatible.
-    // The provider then repeats the guard on every load, before any OAuth refresh.
+    // Freeze a confirmed group for this invocation: a store replacement must
+    // not race the checked mapping during anonymous schema discovery.
+    provider.purpose = ProfilePurpose::InspectHttp;
     let pending = provider.lock.lock().await;
     let profile = provider
         .load_profile(&pending)
         .await
         .map_err(|_| uxc_mcp::McpError::Authentication)?;
-    if !profile.headers.is_empty() {
-        return Err(unsupported_connector_credential_headers(id));
+    holon_config::validate_http_connector_credential_profile(&profile, &installation.transport)
+        .map_err(|_| unsupported_connector_credential_headers(id))?;
+    if profile.http_binding.is_some() {
+        return managed_from_profile(&profile)
+            .map(uxc_client::ClientAuth::Managed)
+            .map_err(|_| uxc_mcp::McpError::Authentication.into());
     }
     drop(pending);
-    provider.allow_custom_headers = false;
+    provider.purpose = ProfilePurpose::LegacyHttp;
     Ok(uxc_client::ClientAuth::Managed(
         ManagedCredentials::default().with_provider(provider),
     ))
