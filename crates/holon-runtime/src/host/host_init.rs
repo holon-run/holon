@@ -1360,6 +1360,10 @@ mod startup_observation_tests {
         use crate::daemon::prepare_runtime_before_server_for_handoff_observed;
         use crate::runtime_db::{RuntimeDbProtectionState, RuntimeDbReaderConfig};
 
+        if crate::runtime_db::tracing_test_support::run_tracing_test_in_child()? {
+            return Ok(());
+        }
+
         let home = tempfile::tempdir()?;
         fs::write(
             home.path().join("config.json"),
