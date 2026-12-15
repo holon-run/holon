@@ -5,6 +5,18 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## DashScope Token Plan follow-up: 2026-12-15
+
+The targeted refresh (SHA-256
+`eb1e11ce7adbf35fef2eb436c50dbca7e364e76aec8fc19759848518423d3a28`)
+did not include `deepseek-v4.1-flash-1214` in `alibaba-token-plan-cn`.
+Keep the unrelated refresh proposals out of this change. The
+[two plan tables](endpoint-review.md#2026-12-15-follow-up-dashscope-token-plan)
+establish eligibility, not exact context or output limits. Leave both unknown
+pending plan-specific evidence. Do not copy the `1017` advisory limits or
+the generic API's default. The 128,000 prompt and 8,192 output budgets are
+local fallbacks. Coverage increases from 590 to 591 routes.
+
 ## Incremental review: 2026-12-15
 
 Pinned 6,969,278 bytes, SHA-256

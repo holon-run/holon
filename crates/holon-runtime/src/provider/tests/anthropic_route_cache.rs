@@ -196,6 +196,7 @@ async fn anthropic_dashscope_route_cache_defaults_preserve_implicit_usage() {
         ("dashscope@token-plan/deepseek-v4.1-flash", false),
         ("dashscope@token-plan/deepseek-v4-flash-0731", false),
         ("dashscope@token-plan/deepseek-v4.1-flash-1017", false),
+        ("dashscope@token-plan/deepseek-v4.1-flash-1214", false),
         ("dashscope@token-plan/qwen3.8-flash", true),
     ] {
         assert_dashscope_route_cache_control(route, default_enabled).await;

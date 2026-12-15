@@ -1410,6 +1410,27 @@
       "source": "conservative_builtin"
     },
     {
+      "model_ref": "dashscope/deepseek-v4.1-flash-1214",
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "description": "dashscope token-plan subscription DeepSeek V4.1 Flash 1214; exact token limits unconfirmed.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
       "model_ref": "dashscope/glm-4.7",
       "display_name": "glm-4.7",
       "description": "Holon built-in runtime metadata for the dashscope/glm-4.7 compatible provider model.",
@@ -8988,6 +9009,19 @@
       }
     },
     {
+      "route_ref": "dashscope@token-plan/deepseek-v4.1-flash-1214",
+      "policy": {
+        "cache_capabilities": {
+          "cache_control": false
+        },
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "dashscope@token-plan/glm-5",
       "policy": {
         "display_name": null,
@@ -13820,6 +13854,10 @@
       "target": "dashscope/deepseek-v4.1-flash-1017"
     },
     {
+      "alias": "dashscope-token-plan/deepseek-v4.1-flash-1214",
+      "target": "dashscope/deepseek-v4.1-flash-1214"
+    },
+    {
       "alias": "dashscope-token-plan/glm-5",
       "target": "dashscope/glm-5"
     },
@@ -14920,6 +14958,10 @@
     {
       "model_ref": "dashscope/deepseek-v4.1-flash-1017",
       "route_ref": "dashscope@token-plan/deepseek-v4.1-flash-1017"
+    },
+    {
+      "model_ref": "dashscope/deepseek-v4.1-flash-1214",
+      "route_ref": "dashscope@token-plan/deepseek-v4.1-flash-1214"
     },
     {
       "model_ref": "dashscope/glm-4.7",
