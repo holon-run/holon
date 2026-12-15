@@ -423,6 +423,7 @@ export const test = base.extend<Fixtures>({
     const consoleMessages: string[] = [];
     const requestFailures: string[] = [];
     const errorResponses: string[] = [];
+    const pendingErrorReads: Promise<void>[] = [];
     page.on("console", (message) => {
       consoleMessages.push(`[${message.type()}] ${message.text()}`);
     });
@@ -433,15 +434,41 @@ export const test = base.extend<Fixtures>({
     });
     page.on("response", (response) => {
       if (response.status() >= 400) {
-        errorResponses.push(
-          `${response.status()} ${response.request().method()} ${response.url()}`,
-        );
+        const entry = `${response.status()} ${response.request().method()} ${response.url()}`;
+        if (response.status() === 503) {
+          const retryAfter = response.headers()["retry-after"] ?? null;
+          pendingErrorReads.push(response.text().then((text) => {
+            try {
+              const body = JSON.parse(text) as {
+                code?: unknown;
+                retryable?: unknown;
+                context?: { operation?: unknown; persistence_certainty?: unknown };
+              };
+              const fields = {
+                code: typeof body?.code === "string" ? body.code : null,
+                retryable: typeof body?.retryable === "boolean" ? body.retryable : null,
+                retry_after: retryAfter,
+                operation: typeof body?.context?.operation === "string" ? body.context.operation : null,
+                persistence_certainty: typeof body?.context?.persistence_certainty === "string"
+                  ? body.context.persistence_certainty : null,
+              };
+              errorResponses.push(`${entry} ${JSON.stringify(fields)}`);
+            } catch {
+              errorResponses.push(`${entry} {"retry_after":${JSON.stringify(retryAfter)},"parse_error":true}`);
+            }
+          }).catch(() => {
+            errorResponses.push(`${entry} {"retry_after":${JSON.stringify(retryAfter)},"body_unavailable":true}`);
+          }));
+        } else {
+          errorResponses.push(entry);
+        }
       }
     });
 
     await use();
 
     if (testInfo.status === testInfo.expectedStatus) return;
+    await Promise.allSettled(pendingErrorReads);
     await testInfo.attach("browser-console", {
       body: Buffer.from(consoleMessages.join("\n")),
       contentType: "text/plain",

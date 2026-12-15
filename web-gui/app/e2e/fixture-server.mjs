@@ -49,6 +49,8 @@ function sessionFor(req, url) {
       abortResponse: null,
       briefReadAdvanceSeqs: [],
       conversationStreams: new Set(),
+      conversationBatchesByAgentId: new Map(),
+      conversationStreamLog: [],
       rosterHintStreams: new Set(),
       notifications: { pending: [], recent: [], status: 404 },
       conversationData: new Map(),
@@ -117,6 +119,19 @@ function agentResource(req, res, session, agentId, body, status = 200) {
 function resourceFailure(fixture, resource) {
   return fixture?.failureStatusByResource?.[resource]
     ?? (fixture?.failResources?.includes(resource) ? 503 : undefined);
+}
+
+function writeConversationChanges(stream, changes) {
+  const record = stream.streamRecord;
+  for (const change of changes) {
+    if (record && record.firstEvent === null) record.firstEvent = change.type;
+    if (record && change.type === "checkpoint") {
+      record.lastCheckpoint = change.checkpoint;
+      record.throughSeq = change.through_seq;
+    }
+    const id = change.type === "checkpoint" ? `id: ${change.checkpoint}\n` : "";
+    stream.write(`${id}event: ${change.type}\ndata: ${JSON.stringify(change)}\n\n`);
+  }
 }
 
 function openEventStream(req, res, clients) {
@@ -434,12 +449,51 @@ async function handleControl(req, res, url) {
     json(res, { streams: session.rosterHintStreams.size });
     return true;
   }
+  if (url.pathname === "/__e2e__/stream-telemetry" && req.method === "GET") {
+    const session = sessionFor(req, url);
+    json(res, {
+      streams: session.conversationStreamLog,
+      activeStreamAgentIds: [...session.conversationStreams].map((stream) => stream.conversationAgentId),
+    });
+    return true;
+  }
+  if (url.pathname === "/__e2e__/abort-conversation-stream" && req.method === "POST") {
+    const session = sessionFor(req, url);
+    const body = await requestBody(req);
+    const agentId = body.agentId;
+    const partialFrame = body.partialFrame !== false;
+    const targets = [...session.conversationStreams].filter(
+      (stream) => !agentId || stream.conversationAgentId === agentId,
+    );
+    await Promise.all(targets.map((stream) => new Promise((resolve) => {
+      session.conversationStreams.delete(stream);
+      if (stream.streamRecord) stream.streamRecord.endReason = "abrupt_body_abort";
+      const destroyNow = () => {
+        stream.socket?.destroy();
+        resolve();
+      };
+      if (partialFrame && !stream.destroyed && stream.socket && !stream.socket.destroyed) {
+        const timer = setTimeout(destroyNow, 50);
+        stream.write('event: batch_begin\ndata: {"truncated":', () => {
+          clearTimeout(timer);
+          destroyNow();
+        });
+      } else {
+        destroyNow();
+      }
+    })));
+    json(res, { aborted: targets.length });
+    return true;
+  }
   if (url.pathname === "/__e2e__/disconnect-streams" && req.method === "POST") {
     const session = sessionFor(req, url);
     // Per-agent raw event streams are retired (#3808); only the
     // conversation read-model stream drops here. The roster hint stream
     // (#4310) reconnects on its own and is intentionally left alone.
-    for (const stream of session.conversationStreams) stream.end();
+    for (const stream of session.conversationStreams) {
+      if (stream.streamRecord) stream.streamRecord.endReason = "server_end";
+      stream.end();
+    }
     session.conversationStreams.clear();
     json(res, { disconnected: true });
     return true;
@@ -451,6 +505,9 @@ async function handleControl(req, res, url) {
       oldest_retained_seq: 1, event_head_seq: 1000 };
     for (const stream of session.conversationStreams) {
       if (stream.conversationAgentId !== body.agentId) continue;
+      if (stream.streamRecord && stream.streamRecord.firstEvent === null) {
+        stream.streamRecord.firstEvent = "reset_required";
+      }
       stream.write(`event: reset_required\ndata: ${JSON.stringify(reset)}\n\n`);
     }
     json(res, { reset: true });
@@ -460,28 +517,47 @@ async function handleControl(req, res, url) {
     const session = sessionFor(req, url);
     const body = await requestBody(req);
     const previous = session.conversationData.get(body.agentId);
-    const data = { turns: [], activitiesByTurnId: {}, pending_inputs: [], ...body, head: (previous?.head ?? 0) + 1000 };
+    const appendTurns = Array.isArray(body.appendTurns) ? body.appendTurns : null;
+    const mergedTurns = appendTurns
+      ? [...(previous?.turns ?? []), ...appendTurns]
+      : (body.turns ?? []);
+    const mergedActivities = appendTurns
+      ? { ...(previous?.activitiesByTurnId ?? {}), ...(body.activitiesByTurnId ?? {}) }
+      : (body.activitiesByTurnId ?? {});
+    const mergedPendingInputs = appendTurns
+      ? (body.pending_inputs ?? previous?.pending_inputs ?? [])
+      : (body.pending_inputs ?? []);
+    const fromSeq = previous?.head ?? 0;
+    const data = {
+      ...body,
+      turns: mergedTurns,
+      activitiesByTurnId: mergedActivities,
+      pending_inputs: mergedPendingInputs,
+      head: fromSeq + 1000,
+    };
     session.conversationData.set(body.agentId, data);
     const scope = { event_log_epoch: session.eventLogEpoch, visibility_scope_id: session.visibilityScopeId };
     const batchId = `batch-${data.head}`;
+    const checkpoint = conversationCursor(session, body.agentId, data.head);
+    const emittedTurns = appendTurns ?? data.turns;
+    const emittedActivities = appendTurns ? (body.activitiesByTurnId ?? {}) : data.activitiesByTurnId;
     const changes = [
       { type: "batch_begin", batch_id: batchId, schema_version: 2, query_version: 2,
-        runtime_id: session.runtimeId, ...scope, from_seq: previous?.head ?? 0, through_seq: data.head },
-      ...data.turns.map((turn) => ({ type: "turn_summary_upsert", turn })),
-      ...Object.entries(data.invalidateOnly ? {} : data.activitiesByTurnId).flatMap(([turn_id, activities]) =>
+        runtime_id: session.runtimeId, ...scope, from_seq: fromSeq, through_seq: data.head },
+      ...emittedTurns.map((turn) => ({ type: "turn_summary_upsert", turn })),
+      ...Object.entries(data.invalidateOnly ? {} : emittedActivities).flatMap(([turn_id, activities]) =>
         activities.map((activity) => ({ type: "activity_upsert", turn_id, activity }))),
-      ...data.turns.map((turn) => ({ type: "detail_invalidated", turn_id: turn.turn_id, detail_revision: data.head })),
-      { type: "checkpoint", batch_id: batchId, ...scope, through_seq: data.head,
-        checkpoint: conversationCursor(session, body.agentId, data.head) },
+      ...emittedTurns.map((turn) => ({ type: "detail_invalidated", turn_id: turn.turn_id, detail_revision: data.head })),
+      { type: "checkpoint", batch_id: batchId, ...scope, through_seq: data.head, checkpoint },
     ];
+    const history = session.conversationBatchesByAgentId.get(body.agentId) ?? [];
+    history.push({ fromSeq, throughSeq: data.head, checkpoint, changes });
+    session.conversationBatchesByAgentId.set(body.agentId, history);
     for (const stream of session.conversationStreams) {
       if (stream.conversationAgentId !== body.agentId) continue;
-      for (const change of changes) {
-        const id = change.type === "checkpoint" ? `id: ${change.checkpoint}\n` : "";
-        stream.write(`${id}event: ${change.type}\ndata: ${JSON.stringify(change)}\n\n`);
-      }
+      writeConversationChanges(stream, changes);
     }
-    json(res, { updated: true });
+    json(res, { updated: true, head: data.head, checkpoint });
     return true;
   }
   if (url.pathname === "/__e2e__/configure" && req.method === "POST") {
@@ -926,6 +1002,7 @@ async function handleApi(req, res, url) {
       return true;
     }
     const after = url.searchParams.get("after") ?? req.headers["last-event-id"];
+    let afterSeq = null;
     if (after) {
       let cursor;
       try { cursor = JSON.parse(Buffer.from(after, "base64url").toString()); } catch { cursor = null; }
@@ -936,10 +1013,38 @@ async function handleApi(req, res, url) {
           error: "conversation cursor scope changed" }, 409);
         return true;
       }
+      if (typeof cursor[4] === "number" && Number.isFinite(cursor[4])) {
+        afterSeq = cursor[4];
+      }
     }
     // The control endpoint publishes atomic conversation batches to this stream.
+    const streamRecord = {
+      id: session.conversationStreamLog.length + 1,
+      agentId: streamAgent,
+      openedAt: Date.now(),
+      afterCheckpoint: after ?? null,
+      afterSeq,
+      firstEvent: null,
+      lastCheckpoint: null,
+      throughSeq: null,
+      endReason: "open",
+    };
+    session.conversationStreamLog.push(streamRecord);
     res.conversationAgentId = streamAgent;
+    res.streamRecord = streamRecord;
     openEventStream(req, res, session.conversationStreams);
+    req.on("close", () => {
+      if (streamRecord.endReason === "open") {
+        streamRecord.endReason = res.writableEnded ? "server_end" : "client_abort";
+      }
+    });
+    if (afterSeq !== null) {
+      const pending = (session.conversationBatchesByAgentId.get(streamAgent) ?? [])
+        .filter((batch) => batch.throughSeq > afterSeq);
+      for (const batch of pending) {
+        writeConversationChanges(res, batch.changes);
+      }
+    }
     return true;
   }
   const briefsMatch = url.pathname.match(/^\/api\/agents\/([^/]+)\/briefs:batchGet$/);
