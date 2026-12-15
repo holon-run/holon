@@ -762,6 +762,27 @@ fn wait_resume_admits_from_waiting_and_settles_to_runnable() {
             },
         }
     );
+    let failed = settle_execution(
+        &admitted.state,
+        &SettleExecution {
+            outcome: ExecutionOutcomeRecord {
+                outcome_id: "failed-1".into(),
+                attempt_id: "attempt-1".into(),
+                outcome: ExecutionOutcome::WorkItem(WorkItemOutcome::Aborted {
+                    reason: "runtime_error".into(),
+                }),
+                created_at: "2026-08-01T00:01:00Z".into(),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        failed.state.work_items["work-a"].state,
+        WorkItemExecutionState::Runnable {
+            generation: 2,
+            recovery_ref: Some("resolved_wait_failure:attempt-1".into())
+        }
+    );
     let settled = settle_execution(
         &admitted.state,
         &SettleExecution {
@@ -1404,6 +1425,7 @@ fn finalize_interrupted_execution_releases_replay_anchor_only() {
         &interrupted.state,
         &FinalizeInterruptedExecution {
             command_id: "startup_finalize_interrupted:attempt-1".into(),
+            consumed_wait: None,
             attempt_id: "attempt-1".into(),
             reason: "startup_recovery/interrupted_replay_source_aborted".into(),
             finalized_at: "2026-08-02T00:00:00Z".into(),
@@ -1420,6 +1442,7 @@ fn finalize_interrupted_execution_releases_replay_anchor_only() {
         &finalized.state,
         &FinalizeInterruptedExecution {
             command_id: "retry".into(),
+            consumed_wait: None,
             attempt_id: "attempt-1".into(),
             reason: "again".into(),
             finalized_at: "2026-08-03T00:00:00Z".into(),
@@ -1431,6 +1454,7 @@ fn finalize_interrupted_execution_releases_replay_anchor_only() {
         &interrupted.state,
         &FinalizeInterruptedExecution {
             command_id: String::new(),
+            consumed_wait: None,
             attempt_id: "attempt-1".into(),
             reason: "again".into(),
             finalized_at: "2026-08-03T00:00:00Z".into(),

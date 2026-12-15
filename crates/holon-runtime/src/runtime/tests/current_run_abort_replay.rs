@@ -31,6 +31,7 @@ fn operator_abort_outcome(effect: Option<TurnWorkItemEffect>) -> ExecutionOutcom
 #[derive(Default)]
 struct AbortReplayProvider {
     started: tokio::sync::Notify,
+    fail: tokio::sync::Notify,
     calls: AtomicUsize,
     active: Arc<AtomicUsize>,
     peak_active: AtomicUsize,
@@ -53,7 +54,8 @@ impl AgentProvider for AbortReplayProvider {
         let _active = ActiveProviderCall(self.active.clone());
         self.started.notify_one();
         if call == 0 {
-            return std::future::pending().await;
+            self.fail.notified().await;
+            return Err(anyhow!("injected runtime failure after exact wake"));
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
@@ -1298,6 +1300,80 @@ async fn await_abortable_provider(
 }
 
 async fn exact_wake_abort_fixture(wake: WaitForWakeKind, crash_after_ack: bool) {
+    exact_wake_fixture(wake, WakeEnd::Cancel(crash_after_ack)).await;
+}
+
+enum WakeEnd {
+    Cancel(bool),
+    Crash,
+    CrashBoundPrompt,
+    StaleRecovery,
+    DeferredReply,
+    Failure,
+    Legacy,
+    Conflict,
+    LostAck,
+    Fresh,
+    Blocked,
+    RecoveryFails,
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_does_not_override_new_owner_blocker() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::Blocked).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_new_input_wins_over_recovery_event() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::Fresh).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_failed_event_is_not_recursive() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::RecoveryFails).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_terminal_failure_releases_only_consumed_wait() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::Failure).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_legacy_failure_atomic_across_restarts() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::Legacy).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_conflicting_outcome_preserves_owner() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::Conflict).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_committed_repair_survives_lost_ack() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::LostAck).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_ordinary_crash_replays_exact_source_once() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::Crash).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_crash_preserves_bound_prompt_and_replay() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::CrashBoundPrompt).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_stale_tick_allows_ordinary_continuation() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::StaleRecovery).await;
+}
+
+#[tokio::test]
+async fn resolved_wait_recovery_ignores_only_deferred_replies() {
+    exact_wake_fixture(WaitForWakeKind::External, WakeEnd::DeferredReply).await;
+}
+
+async fn exact_wake_fixture(wake: WaitForWakeKind, end: WakeEnd) {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let provider = Arc::new(AbortReplayProvider::default());
@@ -1410,7 +1486,17 @@ async fn exact_wake_abort_fixture(wake: WaitForWakeKind, crash_after_ack: bool) 
         wait_condition(&runtime, &registration.condition.id).status,
         WaitConditionStatus::Triggered
     );
-    let mut running = tokio::spawn(runtime.clone().run());
+    let mut running = match end {
+        WakeEnd::Legacy | WakeEnd::Conflict | WakeEnd::LostAck => {
+            let reason = if matches!(end, WakeEnd::Conflict) {
+                "another_interruption"
+            } else {
+                "runtime_interrupted"
+            };
+            tokio::spawn(crate::runtime::LEGACY_WAIT_INTERRUPT.scope(reason, runtime.clone().run()))
+        }
+        _ => tokio::spawn(runtime.clone().run()),
+    };
     await_abortable_provider(&provider, &mut running).await;
     assert_eq!(queue_status(&runtime, &source), QueueEntryStatus::Dequeued);
     let original_attempt = execution_protocol(&runtime)
@@ -1438,6 +1524,316 @@ async fn exact_wake_abort_fixture(wake: WaitForWakeKind, crash_after_ack: bool) 
     let resolved_wait = wait_condition(&runtime, &registration.condition.id);
     assert_eq!(resolved_wait.status, WaitConditionStatus::Resolved);
     assert_eq!(resolved_wait.trigger_message_id(), Some(source.id.as_str()));
+    let WakeEnd::Cancel(crash_after_ack) = end else {
+        if matches!(end, WakeEnd::Crash | WakeEnd::CrashBoundPrompt) {
+            running.abort();
+            let _ = running.await;
+            let (runtime, _) =
+                recover_quiescent_startup_fixture(runtime, home.path(), workspace.path()).await;
+            assert_eq!(
+                queue_status(&runtime, &source),
+                QueueEntryStatus::Interrupted
+            );
+            let (restarted, _) =
+                recover_quiescent_startup_fixture(runtime, home.path(), workspace.path()).await;
+            restarted.control(ControlAction::Start).await.unwrap();
+            let bound = if matches!(end, WakeEnd::CrashBoundPrompt) {
+                let mut prompt = operator_prompt("continue after restart");
+                prompt.work_item_id = Some(owner.id.clone());
+                Some(restarted.enqueue(prompt).await.unwrap())
+            } else {
+                None
+            };
+            let poll = scheduler_executor::SchedulerDecisionExecutor::new(&restarted)
+                .poll()
+                .await
+                .unwrap();
+            let scheduler_executor::RunLoopPoll::Message(claim) = poll else {
+                panic!("expected exact external wake replay after startup");
+            };
+            assert_eq!(claim.message.id, source.id);
+            if let Some(prompt) = bound {
+                assert_eq!(queue_status(&restarted, &prompt), QueueEntryStatus::Queued);
+            }
+            assert_eq!(
+                execution_protocol(&restarted)
+                    .open_attempt()
+                    .unwrap()
+                    .recovery_of_attempt_id
+                    .as_ref(),
+                Some(&original_attempt.attempt_id)
+            );
+            finish_claimed_test_run(&restarted).await;
+            return;
+        }
+        let fresh = if matches!(end, WakeEnd::Fresh) {
+            let mut next = operator_prompt("verify progress and continue");
+            next.work_item_id = Some(owner.id.clone());
+            Some(runtime.enqueue(next).await.unwrap())
+        } else {
+            None
+        };
+        let independent_wait = if matches!(end, WakeEnd::Blocked) {
+            let timer = runtime.schedule_timer(3_600_000, None, None).await.unwrap();
+            let blocker = runtime
+                .register_wait_for(
+                    "default",
+                    Some(owner.id.clone()),
+                    WaitForWakeKind::Timer,
+                    Some(timer.id),
+                    "new independent owner blocker".into(),
+                    None,
+                )
+                .await
+                .unwrap()
+                .condition;
+            Some(blocker)
+        } else {
+            None
+        };
+        // Keep the settlement path from emitting a tick before the idle poll.
+        let reply = if matches!(end, WakeEnd::DeferredReply) {
+            let waiting_owner = Box::pin(runtime.create_work_item(
+                "reply owner".into(),
+                Some(WorkItemPlanStatus::NeedsInput),
+                None,
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+            let (_, id) = Box::pin(super::super::task_result_recovery::reply_result_with_key(
+                &runtime,
+                &waiting_owner,
+                "resolved-wait-reply",
+            ))
+            .await;
+            Some(id)
+        } else {
+            None
+        };
+        // Freeze at the ACK boundary before the scheduler can claim a successor.
+        provider.fail.notify_one();
+        let gate = runtime.inner.run_loop_test_gate.write().await;
+        wait_for_queue(&runtime, &source, QueueEntryStatus::Aborted).await;
+        running.abort();
+        let _ = running.await;
+        drop(gate);
+        independent.assert_unchanged(&runtime).await;
+        if matches!(end, WakeEnd::Legacy | WakeEnd::Conflict | WakeEnd::LostAck) {
+            use crate::runtime_db::transitions::TransitionFaultPoint;
+            let db = &runtime.inner.runtime_db;
+            let legacy = execution_protocol(&runtime);
+            assert_eq!(
+                legacy.attempts[&original_attempt.attempt_id].state,
+                ExecutionAttemptState::Interrupted
+            );
+            assert!(db
+                .recover_interrupted_runtime_state_at_startup_with_fault(Some(
+                    TransitionFaultPoint::BeforeCommit
+                ))
+                .is_err());
+            assert_eq!(execution_protocol(&runtime), legacy);
+            if matches!(end, WakeEnd::Conflict) {
+                let report = db.recover_interrupted_runtime_state_at_startup().unwrap();
+                assert_eq!(
+                    report.resolved_wait_recovery[0]["reason"],
+                    "outcome_mismatch"
+                );
+                assert_eq!(execution_protocol(&runtime), legacy);
+                return;
+            }
+            if matches!(end, WakeEnd::LostAck) {
+                let failure = db
+                    .recover_interrupted_runtime_state_at_startup_with_fault(Some(
+                        TransitionFaultPoint::BeforeCacheUpdate,
+                    ))
+                    .unwrap_err();
+                assert!(
+                    format!("{failure:?}").contains("BeforeCacheUpdate"),
+                    "{failure:?}"
+                );
+                let repaired = execution_protocol(&runtime);
+                assert!(matches!(
+                    repaired.work_items[&owner.id].state,
+                    WorkItemExecutionState::Runnable { .. }
+                ));
+                let report = db.recover_interrupted_runtime_state_at_startup().unwrap();
+                assert!(report.resolved_wait_recovery.is_empty());
+                assert_eq!(execution_protocol(&runtime), repaired);
+                return;
+            }
+            let (runtime, report) =
+                recover_quiescent_startup_fixture(runtime, home.path(), workspace.path()).await;
+            assert_eq!(
+                report.resolved_wait_recovery.first().map(|d| &d["reason"]),
+                Some(&serde_json::json!("retired")),
+                "{report:?}"
+            );
+            let repaired = execution_protocol(&runtime);
+            assert_eq!(repaired.outcomes, legacy.outcomes);
+            assert!(matches!(
+                repaired.work_items[&owner.id].state,
+                WorkItemExecutionState::Runnable { .. }
+            ));
+            let (runtime, _) =
+                recover_quiescent_startup_fixture(runtime, home.path(), workspace.path()).await;
+            assert_eq!(execution_protocol(&runtime), repaired);
+            assert_eq!(queue_status(&runtime, &source), QueueEntryStatus::Aborted);
+            return;
+        }
+        let state = execution_protocol(&runtime);
+        assert_eq!(
+            state.attempts[&original_attempt.attempt_id].state,
+            ExecutionAttemptState::Settled
+        );
+        assert_eq!(
+            wait_condition(&runtime, &registration.condition.id),
+            resolved_wait
+        );
+        if let Some(blocker) = independent_wait {
+            assert!(matches!(
+                &state.work_items[&owner.id].state,
+                WorkItemExecutionState::Waiting { wait, .. } if wait.wait_id == blocker.id
+            ));
+            let blocked = runtime.latest_work_item(&owner.id).await.unwrap().unwrap();
+            assert_eq!(blocker.work_item_id.as_deref(), Some(owner.id.as_str()));
+            let blocker = wait_condition(&runtime, &blocker.id);
+            let (runtime, _) =
+                recover_quiescent_startup_fixture(runtime, home.path(), workspace.path()).await;
+            runtime.control(ControlAction::Start).await.unwrap();
+            runtime.maybe_emit_pending_system_tick(None).await.unwrap();
+            assert_eq!(
+                runtime.latest_work_item(&owner.id).await.unwrap(),
+                Some(blocked)
+            );
+            assert_eq!(wait_condition(&runtime, &blocker.id), blocker);
+            assert_eq!(wait_condition(&runtime, &resolved_wait.id), resolved_wait);
+            assert!(runtime
+                .storage()
+                .read_recent_messages(16)
+                .unwrap()
+                .iter()
+                .all(|m| !m.source_refs.contains_key("recovery_key")));
+            return;
+        }
+        assert!(matches!(
+            state.work_items[&owner.id].state,
+            WorkItemExecutionState::Runnable { .. }
+        ));
+        if matches!(
+            end,
+            WakeEnd::Fresh
+                | WakeEnd::RecoveryFails
+                | WakeEnd::DeferredReply
+                | WakeEnd::StaleRecovery
+        ) {
+            let (runtime, _) =
+                recover_quiescent_startup_fixture(runtime, home.path(), workspace.path()).await;
+            runtime.control(ControlAction::Start).await.unwrap();
+            let recovery_messages = |runtime: &RuntimeHandle| {
+                runtime
+                    .storage()
+                    .read_recent_messages(16)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|m| m.source_refs.contains_key("recovery_key"))
+                    .collect::<Vec<_>>()
+            };
+            if let Some(next) = fresh {
+                assert!(!runtime.maybe_emit_pending_system_tick(None).await.unwrap());
+                // Keep input preparation off the large startup fixture's poll stack.
+                tokio::spawn(async move {
+                    let poll = scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+                        .poll()
+                        .await
+                        .unwrap();
+                    let scheduler_executor::RunLoopPoll::Message(claim) = poll else {
+                        panic!("fresh input must be runnable");
+                    };
+                    assert_eq!(claim.message.id, next.id);
+                    assert!(recovery_messages(&runtime).is_empty());
+                    finish_claimed_test_run(&runtime).await;
+                })
+                .await
+                .unwrap();
+                return;
+            }
+            if let Some(id) = reply {
+                let mut waiting = scheduler_executor::WaitingReplyQueue::default();
+                let executor = scheduler_executor::SchedulerDecisionExecutor::new(&runtime);
+                assert!(matches!(
+                    executor
+                        .poll_with_waiting_replies(&mut waiting)
+                        .await
+                        .unwrap(),
+                    scheduler_executor::RunLoopPoll::Idle
+                ));
+                assert!(waiting.ids.contains(&id));
+                assert!(Box::pin(
+                    runtime.maybe_emit_pending_system_tick_with_replies(None, &mut waiting)
+                )
+                .await
+                .unwrap());
+                assert_eq!(recovery_messages(&runtime).len(), 1);
+                return;
+            }
+            runtime.maybe_emit_pending_system_tick(None).await.unwrap();
+            let messages = recovery_messages(&runtime);
+            assert_eq!(messages.len(), 1);
+            let recovery = &messages[0];
+            assert_eq!(recovery.work_item_id.as_ref(), Some(&owner.id));
+            assert_eq!(recovery.kind, MessageKind::SystemTick);
+            if matches!(end, WakeEnd::StaleRecovery) {
+                // Poll the edit and continuation outside the startup fixture's stack.
+                tokio::spawn(async move {
+                    runtime
+                        .update_work_item_fields(
+                            owner.id,
+                            Some("revised objective".into()),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    let executor = scheduler_executor::SchedulerDecisionExecutor::new(&runtime);
+                    assert!(!matches!(
+                        executor.poll().await.unwrap(),
+                        scheduler_executor::RunLoopPoll::Message(_)
+                    ));
+                    assert!(runtime.maybe_emit_pending_system_tick(None).await.unwrap());
+                    assert_eq!(recovery_messages(&runtime), messages);
+                })
+                .await
+                .unwrap();
+                return;
+            }
+            let (runtime, _) =
+                recover_quiescent_startup_fixture(runtime, home.path(), workspace.path()).await;
+            runtime.control(ControlAction::Start).await.unwrap();
+            provider.calls.store(0, Ordering::SeqCst);
+            let mut running = tokio::spawn(runtime.clone().run());
+            await_abortable_provider(&provider, &mut running).await;
+            assert_eq!(queue_status(&runtime, recovery), QueueEntryStatus::Dequeued);
+            provider.fail.notify_one();
+            let gate = runtime.inner.run_loop_test_gate.write().await;
+            wait_for_queue(&runtime, recovery, QueueEntryStatus::Aborted).await;
+            running.abort();
+            let _ = running.await;
+            drop(gate);
+            let (runtime, _) =
+                recover_quiescent_startup_fixture(runtime, home.path(), workspace.path()).await;
+            runtime.control(ControlAction::Start).await.unwrap();
+            runtime.maybe_emit_pending_system_tick(None).await.unwrap();
+            assert_eq!(recovery_messages(&runtime), messages);
+            assert_eq!(queue_status(&runtime, &source), QueueEntryStatus::Aborted);
+            assert_eq!(queue_status(&runtime, recovery), QueueEntryStatus::Aborted);
+            return;
+        }
+        runtime.pick_work_item(owner.id.clone()).await.unwrap();
+        return;
+    };
     let owner_before = runtime.latest_work_item(&owner.id).await.unwrap().unwrap();
     let expected_outcome = operator_abort_outcome(Some(TurnWorkItemEffect::Continue));
     abort_run(&runtime, CurrentRunAbortMode::StopAfterAbort).await;

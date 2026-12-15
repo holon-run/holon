@@ -427,6 +427,20 @@ A committed terminal outcome is never reentered into the model. Missing or
 corrupt non-authoritative evidence may be diagnosed or rebuilt without
 changing eligibility.
 
+An external WaitFor trigger consumes its wait, not the WorkItem. A terminal
+`runtime_error` on the exact activation settles as Aborted, not a replay
+anchor. Exclusive startup can retire a legacy dangling Waiting edge only
+after joining the current incarnation, exact source and Turn, queue, outcome,
+and unchanged owner generation in the write transaction. The original
+failure and Resolved wait remain history. No generic readiness or Pick rule
+can authorize that repair. An interrupted, non-final external wake instead
+retains its immutable input and original replay lineage.
+
+An otherwise runnable owner with no successor/input gets one runtime-owned
+progress-check wake keyed by the failed activation. The wake grants no new
+authority, cannot repeat external effects by itself, and is not another
+wait trigger. Independent blockers and cancellation remain authoritative.
+
 The daemon startup transaction enumerates open protocol attempts directly;
 turns and queue claims are not proxies for lane ownership. It uses the existing
 interruption/rejoin commands and persists their outcomes, command receipts,

@@ -593,6 +593,7 @@ pub(crate) struct StartupRecoveryInvariantViolation {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StartupRuntimeRecoveryReport {
+    pub resolved_wait_recovery: Vec<serde_json::Value>,
     pub recovered_queue_agent_ids: Vec<String>,
     pub recovered_execution_agent_ids: Vec<String>,
     pub queue_entries_changed: usize,

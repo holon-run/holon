@@ -3901,14 +3901,33 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             work,
             self.runtime.now(),
         )?;
-        if repaired_wait.is_none()
-            && self
-                .runtime
-                .inner
-                .runtime_db
-                .provider_queue_parking(&message.agent_id, &message.id)?
-                .is_none()
-        {
+        let external = work
+            .waits_triggered_by(&message.id)?
+            .into_iter()
+            .filter(|wait| {
+                wait.agent_id == message.agent_id
+                    && wait.work_item_id.is_some()
+                    && wait.kind == crate::types::WaitConditionKind::External
+                    && wait.source.as_deref() == Some("WaitFor")
+                    && wait.status == WaitConditionStatus::Resolved
+                    && wait.cancelled_at.is_none()
+                    && message.source_refs.get("wait_id") == Some(&wait.id)
+                    && scheduler::message_matches_wait_condition(message, wait)
+            })
+            .collect::<Vec<_>>();
+        let external = match external.as_slice() {
+            [wait] => Some(*wait),
+            _ => None,
+        };
+        let parked = self
+            .runtime
+            .inner
+            .runtime_db
+            .provider_queue_parking(&message.agent_id, &message.id)?
+            .is_some();
+        let ordinary_external = external.is_some() && !parked;
+        let repaired_wait = repaired_wait.or(external.filter(|_| !parked));
+        if repaired_wait.is_none() && !parked {
             return Ok(None);
         }
         let parked_waits = if repaired_wait.is_none() {
@@ -4020,6 +4039,25 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         let [attempt] = matching.as_slice() else {
             return Ok(None);
         };
+        if ordinary_external {
+            use crate::domain::execution_protocol as ep;
+            let outcome = attempt
+                .terminal_outcome_id
+                .as_ref()
+                .and_then(|id| execution.outcomes.get(id));
+            // Queue priority is settled before admission. A prompt bound to this
+            // waiting owner cannot run until its interrupted trigger resumes.
+            if attempt.recovery_of_attempt_id.is_some()
+                || !matches!(outcome.map(|record| &record.outcome),
+                    Some(ep::ExecutionOutcome::Turn(ep::TurnSettlement {
+                        outcome: ep::TurnOutcome::Interrupted { interruption: ep::TurnInterruption::Interrupted { reason } },
+                        work_item_effect: Some(ep::TurnWorkItemEffect::ResumeInterrupted)
+                    })) if matches!(reason.as_str(), "runtime_interrupted" | "startup_recovery/daemon_restart")
+                )
+            {
+                return Ok(None);
+            }
+        }
         Ok(Some((scenario, (*attempt).clone())))
     }
 

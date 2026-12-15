@@ -1380,6 +1380,12 @@ fn provider_failure_exact_wait(
     )
 }
 
+// Exercise the real historical writer, including incarnation-qualified facts.
+#[cfg(test)]
+tokio::task_local! {
+    static LEGACY_WAIT_INTERRUPT: &'static str;
+}
+
 fn execution_protocol_settlement_transition_from_facts(
     storage: &AppStorage,
     runtime_db: &RuntimeDb,
@@ -1443,6 +1449,64 @@ fn execution_protocol_settlement_transition_from_facts(
             attempt,
         )? {
             return Ok(transition);
+        }
+        // A terminal failure consumed the input. Interrupt would retain a replay
+        // anchor even though the queue and Turn both forbid that replay.
+        #[cfg(test)]
+        if let Ok(reason) = LEGACY_WAIT_INTERRUPT.try_with(|reason| *reason) {
+            return Ok(interrupted(reason));
+        }
+        use crate::domain::execution_protocol::ExecutionSourceIdentity;
+        if let (
+            ExecutionSourceIdentity::TriggeredWait {
+                wait_id,
+                trigger_message_id,
+                ..
+            },
+            Some(owner),
+        ) = (&attempt.source.identity, attempt.binding.work_item_id())
+        {
+            if let Some(message) = storage.read_message_by_id(&record.message_id)? {
+                if trigger_message_id == &message.id
+                    && message.message_seq == Some(attempt.source.generation)
+                    && provider_recovery::resolved_exact_wait(storage, &message, owner, wait_id)?
+                        .is_some_and(|wait| {
+                            wait.kind == crate::types::WaitConditionKind::External
+                                && wait.cancelled_at.is_none()
+                        })
+                    && canonical_matching_terminal_turn(
+                        runtime_db,
+                        record,
+                        &message,
+                        attempt,
+                        terminal_turn,
+                    )?
+                    .and_then(|turn| turn.terminal)
+                    .is_some_and(|terminal| {
+                        terminal.kind == TurnTerminalKind::Aborted
+                            && terminal.reason.as_deref() == Some("runtime_error")
+                    })
+                {
+                    return Ok(
+                        crate::runtime_db::transitions::ExecutionProtocolTransition {
+                            bootstrap: None,
+                            commands: vec![ExecutionProtocolCommand::Settle(SettleExecution {
+                                outcome: ExecutionOutcomeRecord {
+                                    outcome_id: format!(
+                                        "outcome:runtime_error:{}",
+                                        attempt.attempt_id
+                                    ),
+                                    attempt_id: attempt.attempt_id.clone(),
+                                    outcome: ExecutionOutcome::WorkItem(WorkItemOutcome::Aborted {
+                                        reason: "runtime_error".into(),
+                                    }),
+                                    created_at: record.updated_at.to_rfc3339(),
+                                },
+                            })],
+                        },
+                    );
+                }
+            }
         }
     }
     if record.status != QueueEntryStatus::Processed {

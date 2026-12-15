@@ -1350,6 +1350,13 @@ pub struct FinalizeInterruptedExecution {
     pub attempt_id: String,
     pub reason: String,
     pub finalized_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_wait: Option<WaitReference>,
+}
+
+/// Durable, generation-scoped outbox key. The next settlement supersedes it.
+pub fn wait_failure_ref(attempt_id: &str) -> String {
+    format!("resolved_wait_failure:{attempt_id}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1984,8 +1991,22 @@ pub fn settle_execution(
             return Err("WorkItem generation does not match the settling attempt".into());
         }
         let turn = turn.as_ref().expect("WorkItem binding validated above");
-        let transition =
-            plan_bound_turn_transition(turn, &work_record.state, &attempt.source.identity)?;
+        let recovery;
+        let transition = match (&turn.outcome, &attempt.source.identity, &work_record.state) {
+            (
+                TurnOutcome::Interrupted {
+                    interruption: TurnInterruption::Aborted { reason },
+                },
+                ExecutionSourceIdentity::TriggeredWait { wait_id, .. },
+                WorkItemExecutionState::Waiting { wait, .. },
+            ) if reason == "runtime_error" && wait.wait_id == *wait_id => {
+                recovery = wait_failure_ref(&attempt.attempt_id);
+                WorkItemTurnTransition::Runnable {
+                    recovery_ref: Some(&recovery),
+                }
+            }
+            _ => plan_bound_turn_transition(turn, &work_record.state, &attempt.source.identity)?,
+        };
         work_record.state = plan_work_item_transition(work_record.generation(), transition)?;
     }
 
@@ -2065,7 +2086,35 @@ pub fn finalize_interrupted_execution(
     let attempt = next.attempts.get_mut(&command.attempt_id).ok_or_else(|| {
         "interrupted execution finalization references an unknown attempt".to_string()
     })?;
-    if attempt.state != ExecutionAttemptState::Interrupted {
+    if let Some(wait) = &command.consumed_wait {
+        let Some(work) = attempt
+            .binding
+            .work_item_id()
+            .and_then(|id| next.work_items.get_mut(id))
+        else {
+            return Err("consumed wait has no WorkItem".into());
+        };
+        if !matches!(&attempt.source.identity, ExecutionSourceIdentity::TriggeredWait { wait_id, .. } if wait_id == &wait.wait_id)
+            || !matches!(&work.state, WorkItemExecutionState::Waiting { wait: current, .. } if current == wait)
+            || attempt
+                .admitted_fences
+                .work_item_generation
+                .and_then(|n| n.checked_add(1))
+                != Some(work.generation())
+            || !matches!(
+                attempt.state,
+                ExecutionAttemptState::Interrupted | ExecutionAttemptState::Settled
+            )
+        {
+            return Err("consumed wait finalization fence changed".into());
+        }
+        work.state = plan_work_item_transition(
+            work.generation(),
+            WorkItemTurnTransition::Runnable {
+                recovery_ref: Some(&wait_failure_ref(&attempt.attempt_id)),
+            },
+        )?;
+    } else if attempt.state != ExecutionAttemptState::Interrupted {
         return Err("only an interrupted attempt may finalize".into());
     }
     // Terminal outcome evidence stays as recorded at interruption time.
