@@ -334,16 +334,10 @@ impl WorkItemRepository<'_> {
     }
 }
 
-impl AgentStateRepository<'_> {
-    /// Includes orphan rows whose agent identity has not been materialized.
-    pub(crate) fn startup_mutation_agent_ids(&self) -> Result<Vec<String>> {
-        let connection = self.db.connection()?;
-        // Retained closed history grants no startup recovery authority. Keep
-        // explicit fixed seeds and live obligations, including orphan owners.
-        let mut statement = connection.prepare(
-            "SELECT agent_id FROM agent_identities
-             UNION SELECT agent_id FROM agent_states
-             UNION SELECT agent_id FROM episode_continuity_seeds
+// These obligations independently require discovery, including for retired
+// or missing owners. Never restrict them to a current identity/incarnation.
+const STARTUP_OBLIGATIONS: &str =
+            "SELECT agent_id FROM agent_states
              UNION SELECT agent_id FROM queue_entries WHERE status IN ('queued', 'dequeued', 'interrupted', 'interjected')
              UNION SELECT agent_id FROM turn_records WHERE json_extract(payload_json, '$.terminal') IS NULL
              UNION SELECT agent_id FROM execution_protocol_attempts WHERE lifecycle_state = 'open'
@@ -355,13 +349,88 @@ impl AgentStateRepository<'_> {
              UNION SELECT owner_agent_id FROM tasks WHERE status IN ('queued', 'running', 'cancelling')
              UNION SELECT agent_id FROM timers WHERE status IN ('active', 'scheduled', 'paused')
              UNION SELECT t.agent_id FROM timer_wakes w JOIN timers t ON t.timer_id=w.timer_id WHERE w.status='pending'
-             UNION SELECT target_agent_id FROM external_triggers WHERE status='active'
+             UNION SELECT target_agent_id FROM external_triggers WHERE status='active'";
+
+impl AgentStateRepository<'_> {
+    /// Full layout inventory for the file cutover guard, including orphan seeds.
+    pub(crate) fn startup_mutation_agent_ids(&self) -> Result<Vec<String>> {
+        let connection = self.db.connection()?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT agent_id FROM agent_identities
+             UNION SELECT agent_id FROM episode_continuity_seeds
              UNION SELECT agent_id FROM dispatch_memory_checkpoints WHERE state != 'done'
-             ORDER BY 1",
-        )?;
+             UNION {STARTUP_OBLIGATIONS} ORDER BY 1"
+        ))?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Only subtract finalized tombstones from the identity/seed inventory.
+    /// Use durable projections, not JSON scans of identity or deletion history.
+    /// A disposition covers exactly one original checkpoint, not its siblings.
+    pub(crate) fn startup_recovery_agent_ids(&self) -> Result<Vec<String>> {
+        use holon_storage::migrations::STARTUP_TOMBSTONE_EXCEPTIONS;
+
+        let mut connection = self.db.connection()?;
+        let tx = connection.transaction()?;
+        let mut statement = tx.prepare(&format!(
+            "WITH candidates(agent_id) AS MATERIALIZED (
+             SELECT agent_id FROM agent_identities
+             UNION SELECT agent_id FROM episode_continuity_seeds
+             EXCEPT SELECT i.agent_id FROM agent_identities i
+               JOIN agent_identity_reservations r USING(agent_id)
+               JOIN agent_deletion_jobs j USING(agent_id)
+               WHERE i.status='deleted' AND i.archived_at IS NOT NULL
+                 AND r.reservation_state='retired' AND r.retired_at IS NOT NULL
+                 AND j.status='completed' AND j.phase='finalize' AND j.completed_at IS NOT NULL
+             UNION {STARTUP_TOMBSTONE_EXCEPTIONS}
+             UNION SELECT agent_id FROM turn_records WHERE terminal_kind IS NULL
+             UNION SELECT c.agent_id FROM dispatch_memory_checkpoints c
+               WHERE c.state != 'done' AND NOT EXISTS (
+                 SELECT 1 FROM dispatch_memory_retired_handoffs h
+                 JOIN agent_identities i ON i.agent_id=h.agent_id
+                 WHERE h.agent_id=c.agent_id AND h.identity_incarnation=c.identity_incarnation
+                   AND h.turn_id=c.turn_id AND h.source_message_id=c.source_message_id
+                   AND h.turn_index=c.turn_index AND h.seed_digest=c.seed_digest
+                   AND h.checkpoint_digest=c.record_digest)
+             UNION {STARTUP_OBLIGATIONS})
+             SELECT agent_id,NULL,NULL,NULL,NULL,NULL FROM candidates
+             UNION ALL
+             SELECT h.agent_id,h.identity_incarnation,h.run_id,h.runtime_lease_id,
+                    json_extract(h.payload_json,'$.physical_stop.owner_epoch'),h.source_message_id
+             FROM dispatch_memory_retired_handoffs h
+             JOIN dispatch_memory_checkpoints c USING(agent_id,identity_incarnation,turn_id)
+             WHERE c.state != 'done'
+               AND NOT EXISTS (SELECT 1 FROM candidates a WHERE a.agent_id=h.agent_id)
+             ORDER BY 1"
+        ))?;
+        let mut candidates = Vec::new();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let agent_id: String = row.get(0)?;
+            let Some(identity_incarnation) = row.get(1)? else {
+                candidates.push(agent_id);
+                continue;
+            };
+            // A filtered owner bypasses the Host's physical disposition check.
+            // Require the same proof in this snapshot before excluding it.
+            let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+                agent_id,
+                identity_incarnation,
+            };
+            anyhow::ensure!(
+                super::dispatch_memory::retired_physical_handoff_exists_tx(
+                    &tx,
+                    &scope,
+                    &row.get::<_, String>(2)?,
+                    &row.get::<_, String>(3)?,
+                    row.get(4)?,
+                    &row.get::<_, String>(5)?,
+                )?,
+                "retired startup disposition disappeared"
+            );
+        }
+        Ok(candidates)
     }
 
     /// The Host reserves all startup scopes and excludes loaded/draining
@@ -1237,6 +1306,13 @@ fn require_new_agent_scope_on(connection: &Connection, agent_id: &str) -> Result
     reject_unowned_agent_records_on(connection, agent_id)
 }
 
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+thread_local! {
+    // Per-thread for current-thread Tokio fixtures; exclude setup and audit reads.
+    pub(crate) static IDENTITY_POINT_READS_AND_DECODES: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
 impl AgentIdentityRepository<'_> {
     pub fn upsert(&self, record: &AgentIdentityRecord) -> Result<()> {
         self.db
@@ -1587,7 +1663,13 @@ impl AgentIdentityRepository<'_> {
 
     pub fn latest(&self, agent_id: &str) -> Result<Option<AgentIdentityRecord>> {
         self.db.with_read(|connection| {
-            holon_storage::agent_registry::agent_identity_on(&connection, agent_id)
+            let identity = holon_storage::agent_registry::agent_identity_on(&connection, agent_id)?;
+            #[cfg(all(test, holon_lib_test_shard = "d"))]
+            IDENTITY_POINT_READS_AND_DECODES.with(|counts| {
+                let (reads, decodes) = counts.get();
+                counts.set((reads + 1, decodes + usize::from(identity.is_some())));
+            });
+            Ok(identity)
         })
     }
 

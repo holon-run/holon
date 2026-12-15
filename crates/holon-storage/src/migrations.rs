@@ -1279,6 +1279,37 @@ fn record_migration(transaction: &Transaction<'_>, migration: &Migration) -> Res
     Ok(())
 }
 
+// Keep the migration and its INDEXED BY reader identical. Only exceptions
+// occupy space; invalid JSON must survive both upgrade and subsequent writes.
+macro_rules! tombstone_exception_v140 {
+    () => {
+        r#"status='deleted' AND CASE
+          WHEN json_valid(payload_json)=0 THEN 1
+          ELSE json_type(payload_json,'$.agent_id') IS NOT 'text'
+            OR json_extract(payload_json,'$.agent_id') IS NOT agent_id
+            OR json_extract(payload_json,'$.status') IS NOT 'deleted'
+            OR json_type(payload_json,'$.incarnation') IS NOT 'integer'
+            OR typeof(json_extract(payload_json,'$.incarnation')) != 'integer'
+            OR json_extract(payload_json,'$.incarnation') <= 0
+            OR json_type(payload_json,'$.deleted_at') IS NOT 'text'
+            OR json_type(payload_json,'$.archived_at') IS NOT NULL
+            OR archived_at IS NULL
+            OR archived_at NOT GLOB '????-??-??T??:??:??.[0-9][0-9][0-9]Z'
+            OR (json_extract(payload_json,'$.deleted_at') IS NOT archived_at
+              AND json_extract(payload_json,'$.deleted_at') IS NOT replace(archived_at,'.000Z','Z')
+              AND json_extract(payload_json,'$.deleted_at') NOT GLOB
+                  substr(archived_at,1,23) || '[0-9][0-9][0-9]Z'
+              AND json_extract(payload_json,'$.deleted_at') NOT GLOB
+                  substr(archived_at,1,23) || '[0-9][0-9][0-9][0-9][0-9][0-9]Z')
+          END"#
+    };
+}
+
+pub const STARTUP_TOMBSTONE_EXCEPTIONS: &str = concat!(
+    "SELECT agent_id FROM agent_identities INDEXED BY idx_startup_tombstone_exceptions WHERE ",
+    tombstone_exception_v140!()
+);
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -4862,6 +4893,15 @@ CREATE TABLE acp_profile_model_choices (
     PRIMARY KEY (profile_name, config_fingerprint)
 ) WITHOUT ROWID;
 "#,
+    },
+    Migration {
+        version: 140,
+        name: "startup_tombstone_exceptions",
+        sql: concat!(
+            "CREATE INDEX idx_startup_tombstone_exceptions ON agent_identities(agent_id) WHERE ",
+            tombstone_exception_v140!(),
+            ";"
+        ),
     },
 ];
 
