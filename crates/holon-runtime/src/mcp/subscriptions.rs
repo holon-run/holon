@@ -1417,9 +1417,9 @@ async fn commit_mcp_items(
                                 )?;
                                 return Ok(None);
                             }
-                            if !fence.matches(&auth_host, &installation) {
-                                return Err(InboxError::Invalid("poll identity changed"));
-                            }
+                            // Lock order: persisted config, credential store, inbox transaction.
+                            let _credential_guard =
+                                fence.lock_identity(&auth_host, &installation)?;
                             store.ingest_poll_page_if_current(
                                 scope,
                                 &incoming,

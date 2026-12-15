@@ -528,6 +528,126 @@ async fn per_agent_poll_scope_keeps_independent_workers() -> Result<()> {
 }
 
 #[tokio::test]
+async fn shared_poll_live_edit_regroups_then_falls_back_from_durable_cursors() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let program = write_shared_poll_fixture(scratch.path())?;
+    let log = scratch.path().join("polls.jsonl");
+    let pages = scratch.path().join("pages.json");
+    write_pages(&pages, initial_pages())?;
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    let path = persisted_config_path(&config.home_dir);
+    let connectors = &mut config.stored_config.connectors;
+    connectors.instances.insert(
+        "github".into(),
+        shared_poll_connector(&program, &log, &pages, Some(McpSessionScope::Shared)),
+    );
+    for agent in [AGENT_A, AGENT_B] {
+        connectors.bindings.push(github_grant(agent, REPO_A));
+    }
+    save_persisted_config_at(&path, &config.stored_config)?;
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    host.create_named_agent(AGENT_B, None).await?;
+    let client = Client::new();
+    for agent in [AGENT_A, AGENT_B] {
+        add_github_subscription(&client, &base, agent, REPO_A).await?;
+    }
+    wait_for_heads(&host, &[AGENT_A, AGENT_B], 11).await?;
+    let mut updated = load_persisted_config_at(&path)?;
+    updated
+        .connectors
+        .instances
+        .get_mut("github")
+        .unwrap()
+        .description = Some("edited".into());
+    save_persisted_config_at(&path, &updated)?;
+    write_pages(&pages, json!({"C2": page(vec![event(112)], "C3", false)}))?;
+    wait_for_heads(&host, &[AGENT_A, AGENT_B], 12).await?;
+
+    updated
+        .connectors
+        .instances
+        .get_mut("github")
+        .unwrap()
+        .poll_scope = None;
+    save_persisted_config_at(&path, &updated)?;
+    write_pages(&pages, json!({"C3": page(vec![event(113)], "C4", false)}))?;
+    wait_for_heads(&host, &[AGENT_A, AGENT_B], 13).await?;
+    host.shutdown().await?;
+    server.abort();
+    let entries = poll_entries(&log)?;
+    // Old and new shared connections, then two independent connections.
+    assert_eq!(distinct_pids(&entries).len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_poll_credential_rotation_waits_for_inbox_commit() -> Result<()> {
+    use holon::config::CredentialStoreLock;
+    let scratch = tempfile::tempdir()?;
+    let program = write_shared_poll_fixture(scratch.path())?;
+    let log = scratch.path().join("polls.jsonl");
+    let pages = scratch.path().join("pages.json");
+    write_pages(&pages, initial_pages())?;
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    let path = credential_store_path(&config.home_dir);
+    let mut store = CredentialStoreFile::default();
+    store.profiles.insert(
+        "test".into(),
+        CredentialProfileFile::new(CredentialKind::BearerToken, "first".into()),
+    );
+    save_credential_store_at(&path, &store)?;
+    let mut installation =
+        shared_poll_connector(&program, &log, &pages, Some(McpSessionScope::Shared));
+    installation.credential_profile = Some("test".into());
+    config
+        .stored_config
+        .connectors
+        .instances
+        .insert("github".into(), installation);
+    config
+        .stored_config
+        .connectors
+        .bindings
+        .push(github_grant(AGENT_A, REPO_A));
+    let db_path = config.runtime_db_path().with_file_name("inbox.db");
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    add_github_subscription(&Client::new(), &base, AGENT_A, REPO_A).await?;
+    wait_for_heads(&host, &[AGENT_A], 11).await?;
+
+    // Stall the inbox transaction after fingerprint validation. A credential
+    // writer must not be able to acquire the store until that transaction ends.
+    let db = rusqlite::Connection::open(db_path)?;
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let lock = path.with_extension("json.lock");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !lock.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert!(CredentialStoreLock::acquire_blocking(&path, Duration::ZERO).is_err());
+    db.execute_batch("COMMIT")?;
+    {
+        let _guard = CredentialStoreLock::acquire_blocking(&path, Duration::from_secs(5))?;
+        store.profiles.insert(
+            "test".into(),
+            CredentialProfileFile::new(CredentialKind::BearerToken, "second".into()),
+        );
+        save_credential_store_at(&path, &store)?;
+    }
+    write_pages(&pages, json!({"C2": page(vec![event(112)], "C3", false)}))?;
+    wait_for_heads(&host, &[AGENT_A], 12).await?;
+    host.shutdown().await?;
+    server.abort();
+    assert_eq!(distinct_pids(&poll_entries(&log)?).len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn shared_poll_revocation_retires_only_the_revoked_member() -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let program = write_shared_poll_fixture(scratch.path())?;

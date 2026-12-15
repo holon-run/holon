@@ -3,9 +3,11 @@
 use super::*;
 use crate::mcp::credentials::{
     build_connect_options_with_fingerprint, credential_profile_fingerprint,
+    CREDENTIAL_STORE_LOCK_TIMEOUT,
 };
 use holon_config::{
-    credential_store_path, load_credential_store_at, ConnectorTransportConfigFile, McpSessionScope,
+    credential_store_path, load_credential_store_at, ConnectorTransportConfigFile,
+    CredentialStoreLock, McpSessionScope,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -93,8 +95,8 @@ struct Member {
     config: Value,
     sub: PersistedMcpSubscriptionConfig,
     cancel: CancellationToken,
-    // Dropping the member releases its supervisor handle on retirement.
-    _done: oneshot::Sender<()>,
+    // Send the durable snapshot to re-admit, or drop on retirement.
+    readmit: oneshot::Sender<InboxBinding>,
     due: Instant,
     checkpoint: Option<String>,
     burst: usize,
@@ -107,12 +109,40 @@ pub(super) fn register(
     cancel: CancellationToken,
     admission: Admission,
 ) -> JoinHandle<()> {
+    // Join synchronously so startup still registers the whole initial batch.
+    let mut membership = join(&host, binding, &cancel, admission);
+    tokio::spawn(async move {
+        loop {
+            let (key, readmit) = membership;
+            let next = tokio::select! {
+                _ = cancel.cancelled() => None,
+                result = readmit => result.ok(),
+            };
+            leave(&host, &key).await;
+            let Some(binding) = next.filter(|_| !cancel.is_cancelled()) else {
+                break;
+            };
+            let Some(admission) = admit(&host, &binding) else {
+                run_subscription_worker(host, binding, cancel).await;
+                break;
+            };
+            membership = join(&host, binding, &cancel, admission);
+        }
+    })
+}
+
+fn join(
+    host: &RuntimeHost,
+    binding: InboxBinding,
+    cancel: &CancellationToken,
+    admission: Admission,
+) -> (Key, oneshot::Receiver<InboxBinding>) {
     let Admission {
         key,
         subscription,
         installation,
     } = admission;
-    let (done, retired) = oneshot::channel();
+    let (readmit, rx) = oneshot::channel();
     let member = Member {
         owner: binding.spec.owner_agent_id,
         id: binding.spec.binding_id,
@@ -120,7 +150,7 @@ pub(super) fn register(
         config: binding.spec.config,
         sub: subscription,
         cancel: cancel.clone(),
-        _done: done,
+        readmit,
         due: Instant::now(),
         checkpoint: binding.remote_checkpoint,
         burst: 0,
@@ -142,23 +172,24 @@ pub(super) fn register(
         group.members += 1;
         let _ = group.tx.send(member);
     }
-    tokio::spawn(async move {
-        tokio::select! { _ = cancel.cancelled() => {}, _ = retired => {} }
-        let last = {
-            let mut groups = host.inner.mcp_host.poll_groups.0.lock().unwrap();
-            let group = groups.get_mut(&key).unwrap();
-            group.members -= 1;
-            if group.members == 0 {
-                groups.remove(&key)
-            } else {
-                None
-            }
-        };
-        if let Some(group) = last {
-            group.stop.cancel();
-            let _ = group.handle.await;
+    (key, rx)
+}
+
+async fn leave(host: &RuntimeHost, key: &Key) {
+    let last = {
+        let mut groups = host.inner.mcp_host.poll_groups.0.lock().unwrap();
+        let group = groups.get_mut(key).unwrap();
+        group.members -= 1;
+        if group.members == 0 {
+            groups.remove(key)
+        } else {
+            None
         }
-    })
+    };
+    if let Some(group) = last {
+        group.stop.cancel();
+        let _ = group.handle.await;
+    }
 }
 
 pub(super) struct Fence {
@@ -170,19 +201,26 @@ pub(super) struct Fence {
 }
 
 impl Fence {
-    pub(super) fn matches(
+    pub(super) fn lock_identity(
         &self,
         host: &RuntimeHost,
         current: &ConnectorInstanceConfigFile,
-    ) -> bool {
+    ) -> Result<Option<CredentialStoreLock>, InboxError> {
+        let changed = || InboxError::Invalid("poll identity changed");
         if current != self.installation.as_ref() {
-            return false;
+            return Err(changed());
         }
         let Some(profile) = &current.credential_profile else {
-            return self.credential.is_none();
+            return self
+                .credential
+                .is_none()
+                .then_some(None)
+                .ok_or_else(changed);
         };
         let path = credential_store_path(&host.config().home_dir);
-        load_credential_store_at(&path)
+        let guard = CredentialStoreLock::acquire_blocking(&path, CREDENTIAL_STORE_LOCK_TIMEOUT)
+            .map_err(|_| InboxError::Invalid(AUTHORIZATION_UNAVAILABLE))?;
+        let digest = load_credential_store_at(&path)
             .ok()
             .and_then(|store| {
                 store
@@ -190,7 +228,11 @@ impl Fence {
                     .get(profile)
                     .map(credential_profile_fingerprint)
             })
-            .is_some_and(|digest| Some(&digest) == self.credential.as_ref())
+            .ok_or_else(changed)?;
+        if self.credential.as_ref() != Some(&digest) {
+            return Err(changed());
+        }
+        Ok(Some(guard))
     }
 }
 
@@ -210,7 +252,7 @@ impl Member {
         &mut self,
         host: &RuntimeHost,
         installation: &ConnectorInstanceConfigFile,
-    ) -> Result<(), CommitError> {
+    ) -> Result<Option<InboxBinding>, CommitError> {
         if self.cancel.is_cancelled() {
             return Err(CommitError::StopWorker);
         }
@@ -228,17 +270,17 @@ impl Member {
         let current =
             check_worker_authorization(host, &self.owner, &self.id, self.generation, &self.sub)
                 .await?;
-        if current != *installation {
-            return Err(CommitError::Retryable);
-        }
         let binding = load_current_binding(host, &self.owner, &self.id, self.generation)
             .await
             .ok_or(CommitError::StopWorker)?;
         if binding.spec.config != self.config {
             return Err(CommitError::StopWorker);
         }
+        if current != *installation {
+            return Ok(Some(binding));
+        }
         self.checkpoint = binding.remote_checkpoint;
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -311,7 +353,10 @@ async fn run(
                 continue;
             }
             match member.prepare(&host, &installation).await {
-                Ok(()) => ready.push(member),
+                Ok(None) => ready.push(member),
+                Ok(Some(binding)) => {
+                    let _ = member.readmit.send(binding);
+                }
                 Err(CommitError::StopWorker) => {}
                 Err(CommitError::Retryable) => {
                     member.backoff();
