@@ -307,7 +307,12 @@ pub(super) async fn install(
     let id = request.id.clone();
     let (outcome, lock) = install_version(&http, &home, &origin, source_kind, connector, entry)
         .await
-        .map_err(catalog_error)?;
+        .map_err(|error| {
+            error
+                .downcast()
+                .map(package_state_error)
+                .unwrap_or_else(catalog_error)
+        })?;
     drop(gate);
     append_package_audit(
         &state,
@@ -722,9 +727,10 @@ async fn switch_package(
                     current.current_version
                 )));
             }
-            let staged = stage_version(&http, &origin, current.source_kind, connector, entry)
-                .await
-                .map_err(catalog_error)?;
+            let staged =
+                stage_version(&http, &home, &origin, current.source_kind, connector, entry)
+                    .await
+                    .map_err(catalog_error)?;
             (staged.lock.clone(), staged.operations.clone())
             // `staged` is dropped here for the plan path; the commit path
             // re-stages below so nothing unverified is ever committed.
@@ -798,7 +804,7 @@ async fn switch_package(
     // Commit: hold the target package gate so uninstall cannot race the
     // switch, then install the target package (upgrade only), then commit
     // the instance switch in one configuration transaction.
-    let _gate = state
+    let gate = state
         .connector_catalog_gates
         .lock(&package_gate_key(
             current.source_kind,
@@ -809,7 +815,7 @@ async fn switch_package(
     // The committed package is the one verified under the gate, so the
     // enforced diff must describe exactly that content and not the earlier
     // planning copy.
-    let (target_lock, target_ops) = if kind == SwitchKind::Upgrade {
+    let (gate, target_lock, target_ops) = if kind == SwitchKind::Upgrade {
         // Re-stage under the gate so an unverified package is never
         // committed: fetch the index again, verify digests, then atomically
         // install. A failure here leaves the current version untouched.
@@ -822,19 +828,36 @@ async fn switch_package(
         let (connector, entry, _is_latest) = index
             .version(&current.package_id, Some(&target_version))
             .map_err(package_edit_error)?;
-        let staged = stage_version(&http, &origin, current.source_kind, connector, entry)
+        let staged = stage_version(&http, &home, &origin, current.source_kind, connector, entry)
             .await
             .map_err(catalog_error)?;
-        let staged_lock = staged.lock.clone();
-        let staged_ops = staged.operations.clone();
         let staged_home = home.clone();
         super::connectors::spawn_config_task(move || {
-            packages::commit_staged_package(&staged_home, &staged).map_err(package_edit_error)
+            let (_, lock, operations) = packages::commit_staged_package(&staged_home, &staged)
+                .map_err(|error| {
+                    error
+                        .downcast()
+                        .map(package_state_error)
+                        .unwrap_or_else(package_edit_error)
+                })?;
+            Ok((gate, lock, operations))
         })
-        .await?;
-        (staged_lock, staged_ops)
+        .await?
     } else {
-        (target.0.clone(), target.1.clone())
+        let (package, _, operations) = inspect_installed(
+            &home,
+            current.source_kind,
+            &current.package_id,
+            &target_version,
+        )
+        .await
+        .map_err(package_state_error)?;
+        if package.lock != target.0 {
+            return Err(bad_request(
+                "rollback target changed during the switch; re-run the plan",
+            ));
+        }
+        (gate, package.lock, operations)
     };
 
     let state_for_commit = state.clone();
@@ -845,6 +868,9 @@ async fn switch_package(
     let operation = kind.operation();
     let commit_home = home.clone();
     let final_diff = super::connectors::spawn_config_task(move || {
+        // A cancelled request must not release the gate while this blocking
+        // transaction can still commit.
+        let _gate = gate;
         commit_package_switch(
             &state_for_commit,
             &commit_home,
@@ -1610,6 +1636,101 @@ mod tests {
         assert!(v1_dir.exists() && v2_dir.exists());
         let show = show_definition(&app).await;
         assert_eq!(show["instance"]["credential_profile"], "billing-prod");
+    }
+
+    #[tokio::test]
+    async fn upgrade_rejects_an_installed_target_with_a_missing_schema() {
+        let _lock = lock_origin().await;
+        let home = tempdir().unwrap();
+        let (origin, _, _server) = serve_catalog(billing_index(), billing_files()).await;
+        let _env = OriginGuard::new(&origin);
+        let app = router(test_state(home.path()));
+        install_billing(&app, "1.0.0").await;
+        install_billing(&app, "2.0.0").await;
+        put_profile(&app, "billing-prod").await;
+        put_package_definition(&app, "billing", "1.0.0", Some("billing-prod")).await;
+        let schema = packages::package_dir(
+            home.path(),
+            ConnectorPackageSource::Official,
+            "billing",
+            "2.0.0",
+        )
+        .join("openapi.yaml");
+        fs::remove_file(&schema).unwrap();
+        let (status, body) = request_json(
+            &app,
+            "POST",
+            "/api/control/connectors/billing/upgrade",
+            Some(r#"{"to":"2.0.0","confirm":true,"confirm_target":"https://api.billing-v2.example.com"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "package_unavailable");
+        assert!(body["error"].as_str().unwrap().contains("openapi.yaml"));
+        assert_eq!(persisted_version(home.path()), "1.0.0");
+        assert!(!schema.exists());
+    }
+
+    #[tokio::test]
+    async fn rollback_rechecks_its_target_after_a_concurrent_uninstall() {
+        let _lock = lock_origin().await;
+        let home = tempdir().unwrap();
+        let (origin, _, _server) = serve_catalog(billing_index(), billing_files()).await;
+        let _env = OriginGuard::new(&origin);
+        let state = test_state(home.path());
+        let gates = state.connector_catalog_gates.clone();
+        let app = router(state);
+        install_billing(&app, "1.0.0").await;
+        install_billing(&app, "2.0.0").await;
+        put_profile(&app, "billing-prod").await;
+        put_package_definition(&app, "billing", "2.0.0", Some("billing-prod")).await;
+
+        // Queue DELETE first on the FIFO gate. Each queued request owns
+        // one Arc; rollback joins the queue only after reading v1.
+        let gate = gates
+            .lock(&package_gate_key(
+                ConnectorPackageSource::Official,
+                "billing",
+                "1.0.0",
+            ))
+            .await;
+        let wait_for_queue = |count: usize| {
+            let mutex = tokio::sync::OwnedMutexGuard::mutex(&gate);
+            tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+                while Arc::strong_count(mutex) < 1 + count {
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let delete_app = app.clone();
+        let uninstall = tokio::spawn(async move {
+            request_json(
+                &delete_app,
+                "DELETE",
+                "/api/control/connector-packages/official/billing/1.0.0",
+                Some("{}"),
+            )
+            .await
+        });
+        wait_for_queue(1).await.unwrap();
+        let rollback = tokio::spawn(async move {
+            request_json(
+                &app,
+                "POST",
+                "/api/control/connectors/billing/rollback",
+                Some(r#"{"to":"1.0.0","confirm":true,"confirm_target":"https://api.billing.example.com"}"#),
+            )
+            .await
+        });
+        wait_for_queue(2).await.unwrap();
+        drop(gate);
+        let (status, body) = uninstall.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["removed"], true);
+        let (status, body) = rollback.await.unwrap();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "package_unavailable");
+        assert_eq!(persisted_version(home.path()), "2.0.0");
     }
 
     #[tokio::test]
