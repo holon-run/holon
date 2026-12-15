@@ -1,6 +1,8 @@
 use super::*;
 use crate::runtime_db as db;
 
+mod resolved_wait;
+
 #[derive(Debug, Default)]
 struct OrphanedQueueRecovery {
     recovered_agents: Vec<String>,
@@ -119,7 +121,7 @@ impl RuntimeDb {
     }
 
     #[cfg(test)]
-    pub(super) fn recover_interrupted_runtime_state_at_startup_with_fault(
+    pub(crate) fn recover_interrupted_runtime_state_at_startup_with_fault(
         &self,
         fault: Option<TransitionFaultPoint>,
     ) -> Result<StartupRuntimeRecoveryReport> {
@@ -139,7 +141,7 @@ impl RuntimeDb {
         )>,
         recovered_at: Option<chrono::DateTime<Utc>>,
     ) -> Result<StartupInputRecoveryCommit> {
-        self.transaction_with_context(
+        let commit = self.transaction_with_context(
             db::RuntimeDbWriteContext::sync(STARTUP_RUNTIME_RECOVERY_OPERATION, "runtime_state"),
             |tx| {
             let started = std::time::Instant::now();
@@ -623,8 +625,11 @@ impl RuntimeDb {
             let phase = std::time::Instant::now();
             // Repair pairs left inconsistent by a crash between the runtime
             // abort write and its attempt settlement (#3607).
-            let finalized = finalize_interrupted_replay_sources_at_startup_tx(
+            let mut finalized = finalize_interrupted_replay_sources_at_startup_tx(
                 tx, recovery_agent_ids_json, recovered_at, &mut report, task_metadata.as_mut(),
+            )?;
+            resolved_wait::reconcile_tx(
+                tx, input_scopes, recovery_agent_ids_json, recovered_at, &mut finalized, &mut report, &mut current_members,
             )?;
             let interrupted_finalization = phase.elapsed();
             let phase = std::time::Instant::now();
@@ -760,7 +765,12 @@ impl RuntimeDb {
                 "startup runtime recovery transaction phases"
             );
             Ok(StartupInputRecoveryCommit {report,input_deltas,_current_writes:current_writes})
-        })
+        })?;
+        for detail in &commit.report.resolved_wait_recovery {
+            tracing::info!(candidate=%detail, "resolved_wait_recovery");
+        }
+        inject_fault(fault, TransitionFaultPoint::BeforeCacheUpdate)?;
+        Ok(commit)
     }
 }
 
@@ -826,6 +836,14 @@ fn finalize_interrupted_replay_sources_at_startup_tx(
             if terminal.kind == TurnTerminalKind::Interrupted {
                 continue;
             }
+            // External runtime failures require the stronger, owner-scoped
+            // proof below. Don't discard their anchor on ambiguous evidence.
+            if terminal.kind == TurnTerminalKind::Aborted
+                && terminal.reason.as_deref() == Some("runtime_error")
+                && resolved_wait::is_external_owner_tx(tx, attempt)?
+            {
+                continue;
+            }
             let completed = terminal.kind == TurnTerminalKind::Completed;
             let terminal_kind = serde_json::to_value(terminal.kind)?
                 .as_str()
@@ -835,6 +853,7 @@ fn finalize_interrupted_replay_sources_at_startup_tx(
             let command =
                 ExecutionProtocolCommand::FinalizeInterrupted(FinalizeInterruptedExecution {
                     command_id: format!("startup_finalize_interrupted:{}", attempt.attempt_id),
+                    consumed_wait: None,
                     attempt_id: attempt.attempt_id.clone(),
                     reason: reason.clone(),
                     finalized_at: recovered_at.to_rfc3339(),

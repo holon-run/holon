@@ -195,6 +195,23 @@ impl RuntimeHandle {
             read.projection.queue_len = 0;
         }
         let mut pending_wake_hint = filter_idle_tick_projection(&read.state, &mut read.projection);
+        // A failure marker is committed with its owner generation. Ordinary
+        // input and independent waits take precedence over this idle wake.
+        if pending_wake_hint.is_none() {
+            if let Some((work, generation, key)) = pending_wait_failure(&read)? {
+                drop(mutation);
+                return self
+                    .emit_system_tick_from_work_queue_with_replies(
+                        &work,
+                        Some(generation),
+                        "continue_active",
+                        None,
+                        waiting,
+                        Some(&key),
+                    )
+                    .await;
+            }
+        }
         // The hook can invoke runtime APIs. Only selected owned observations,
         // never the owner reservation, survive its await.
         drop(mutation);
@@ -331,6 +348,7 @@ impl RuntimeHandle {
                         "continue_active",
                         Some(&decision),
                         waiting,
+                        None,
                     )
                     .await?
                 {
@@ -375,6 +393,7 @@ impl RuntimeHandle {
                         "queued_available",
                         Some(&decision),
                         waiting,
+                        None,
                     )
                     .await?
                 {
@@ -1079,6 +1098,7 @@ impl RuntimeHandle {
             reason,
             decision,
             &scheduler_executor::WaitingReplyQueue::default(),
+            None,
         )
         .await?;
         Ok(())
@@ -1091,6 +1111,7 @@ impl RuntimeHandle {
         reason: &str,
         decision: Option<&scheduler::SchedulerDecision>,
         waiting: &scheduler_executor::WaitingReplyQueue,
+        failure_key: Option<&str>,
     ) -> Result<bool> {
         let idempotency_key =
             scheduler::work_queue_tick_idempotency_key(work_item, reason, work_item_generation);
@@ -1103,7 +1124,9 @@ impl RuntimeHandle {
             AuthorityClass::RuntimeInstruction,
             Priority::Normal,
             MessageBody::Text {
-                text: if reason == "queued_available" {
+                text: if failure_key.is_some() {
+                    "A previous wake failed. Check durable progress and external results before continuing. Do not repeat external actions or infer new authorization from this wake.".into()
+                } else if reason == "queued_available" {
                     format!("Queued work item is available: {}", work_item.objective)
                 } else {
                     format!("Continue current work item: {}", work_item.objective)
@@ -1127,6 +1150,12 @@ impl RuntimeHandle {
             }
         }));
         message.work_item_id = Some(work_item.id.clone());
+        if let Some(key) = failure_key {
+            message.id = format!("msg:{key}");
+            message
+                .source_refs
+                .insert("recovery_key".into(), key.into());
+        }
         message.normalize_admission_fields();
         message.turn_id = normalized_turn_id(message.turn_id.as_deref());
         if message.turn_id.is_none() {
@@ -1184,6 +1213,37 @@ impl RuntimeHandle {
                     ));
                 }
                 let mut guard = self.begin_mutation().await?;
+                if let Some(key) = failure_key {
+                    if !guard.accepts_ordinary_scheduler_preparation()
+                        || !guard.queue.is_empty()
+                        || guard.state.current_run_id.is_some()
+                        || self
+                            .inner
+                            .storage
+                            .read_message_by_id(&message.id)?
+                            .is_some()
+                    {
+                        return Ok(false);
+                    }
+                    let current = guard
+                        .prepare_scheduler_read(
+                            None,
+                            Default::default(),
+                            Default::default(),
+                            self.now(),
+                        )
+                        .await?;
+                    if !pending_wait_failure(&current)?.is_some_and(
+                        |(work, generation, current_key)| {
+                            work.id == work_item.id
+                                && work.revision == work_item.revision
+                                && Some(generation) == work_item_generation
+                                && current_key == key
+                        },
+                    ) {
+                        return Ok(false);
+                    }
+                }
                 if guard.state.projection_recovery_pause.is_some()
                     && !super::workspace_recovery::is_new_agent_home_work(&guard.state, work_item)
                 {
@@ -1299,6 +1359,50 @@ impl RuntimeHandle {
         }
         Ok(true)
     }
+}
+
+fn pending_wait_failure(
+    read: &super::state_mutation::PreparedSchedulerRead,
+) -> Result<Option<(crate::types::WorkItemRecord, u64, String)>> {
+    use crate::domain::execution_protocol::WorkItemExecutionState;
+    if read.projection.has_blocking_active_tasks
+        || read.projection.active_agent_waiting_intents != 0
+        || read.projection.pending_wake_hint
+        || read.projection.queue_len != 0
+    {
+        return Ok(None);
+    }
+    let Some(state) = read.inputs.execution_state_if_initialized()? else {
+        return Ok(None);
+    };
+    // Context waits may be filtered by recent Turn ownership. A scheduler
+    // recovery wake must defer to every unresolved wait of this owner.
+    let unresolved = read.work.unresolved_wait_conditions()?;
+    Ok(read
+        .projection
+        .current_work_item
+        .iter()
+        .chain(read.projection.queued_runnable_work_items.iter())
+        .find_map(|work| {
+            let record = state.work_items.get(&work.id)?;
+            let WorkItemExecutionState::Runnable {
+                generation,
+                recovery_ref: Some(key),
+            } = &record.state
+            else {
+                return None;
+            };
+            if !work.is_runnable()
+                || work.revision != record.source_revision
+                || !key.starts_with("resolved_wait_failure:")
+                || unresolved
+                    .iter()
+                    .any(|w| w.work_item_id.as_ref() == Some(&work.id))
+            {
+                return None;
+            }
+            Some((work.clone(), *generation, key.clone()))
+        }))
 }
 
 fn is_queued_available_retry_signal(message: &MessageEnvelope) -> bool {

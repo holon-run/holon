@@ -110,6 +110,9 @@ impl RetainedStartupRecoveryReport {
         add!(historical_admissions_settled);
         add!(work_item_source_revisions_reconciled);
         self.report
+            .resolved_wait_recovery
+            .extend(incoming.resolved_wait_recovery);
+        self.report
             .invariant_violations
             .extend(incoming.invariant_violations);
         self.report.invariant_violations.sort();
