@@ -1124,6 +1124,9 @@ async fn native_tool_round(seconds: u64, action: WaitAction) {
     }
     let advance = if action == WaitAction::Extend {
         20 - seconds
+    } else if action == WaitAction::Resume && seconds == 30 {
+        // Wake exactly at the turn budget and exercise the real dispatch fence.
+        seconds
     } else {
         seconds + 40
     };

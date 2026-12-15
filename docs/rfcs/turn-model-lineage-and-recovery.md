@@ -529,7 +529,10 @@ not automatic re-entry.
 For shared rate limiting the server deadline **including** any added jitter
 is bounded by the original failure time plus 15 minutes, including when
 reading old incidents and their dependent parking deadlines. Never anchor this
-to a read or a restart. Independent local hard quota and non-429 policy are
+to a read or a restart. A probe that replaces or resolves a legacy incident
+must preserve its old-to-bounded deadlines atomically so a later agent can
+repair both padded retry and unpadded operator parking for its chain. Only
+exact copies qualify. Independent local hard quota and non-429 policy are
 unchanged. Expiry permits a leased, budgeted probe, not unconditional IO.
 Only a new failure starts another window. Audit the scope kind, original and
 effective timing and decision, not the credential, headers or response body.

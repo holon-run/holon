@@ -253,6 +253,7 @@ pub enum ProviderAdmissionReservation {
 struct ScopeState {
     revision: i64,
     failures: i64,
+    legacy_deadlines: Vec<DeadlineRepair>,
     next_retry_at: Option<DateTime<Utc>>,
     server_not_before: Option<DateTime<Utc>>,
     probe_token: Option<String>,
@@ -299,32 +300,60 @@ impl ScopeState {
     }
 }
 
-/// The legacy scheduler copied the complete next_retry_at into parking.
-/// Return an exact replacement only for a deadline the throttle cap reduced.
-pub fn legacy_throttle_deadline(
+type DeadlineRepair = (DateTime<Utc>, DateTime<Utc>);
+
+fn repair_key(scope: &ProviderAdmissionScope) -> String {
+    format!(
+        "provider:legacy_throttle:v1:{}:{:x}",
+        scope.table(),
+        Sha256::digest(scope.key().as_bytes())
+    )
+}
+
+// A scope can have one unbounded incident at upgrade. Preserve only its two
+// deadline copies, never the identity or request, before a probe overwrites it.
+fn archive_legacy_deadlines(
+    tx: &Transaction<'_>,
+    scope: &ProviderAdmissionScope,
+    state: &ScopeState,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    if !state.legacy_deadlines.is_empty() {
+        tx.execute(
+            "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3) ON CONFLICT(key) DO NOTHING",
+            params![
+                repair_key(scope),
+                serde_json::to_string(&state.legacy_deadlines)?,
+                timestamp(now)
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Resolve exact copies from live evidence or from a probe that ran before
+/// this agent started. A new, bounded incident must not hide the old copies.
+pub fn legacy_throttle_repairs(
     connection: &Connection,
     scope: &ProviderAdmissionScope,
-) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
-    let raw = connection
+) -> Result<Vec<DeadlineRepair>> {
+    if let Some(state) = read_state(connection, scope)? {
+        if !state.legacy_deadlines.is_empty() {
+            return Ok(state.legacy_deadlines);
+        }
+    }
+    let archived: Option<String> = connection
         .query_row(
-            &format!(
-                "SELECT next_retry_at FROM {} WHERE identity_key = ?1
-            AND resolved_at IS NULL AND next_retry_at IS NOT NULL AND server_not_before IS NOT NULL
-            AND cooldown_policy IN ('transient_quota', 'hard_quota')",
-                scope.table()
-            ),
-            [scope.key()],
-            |row| row.get::<_, String>(0),
+            "SELECT value FROM runtime_metadata WHERE key = ?1",
+            [repair_key(scope)],
+            |row| row.get(0),
         )
         .optional()?;
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let original = raw.parse::<DateTime<Utc>>()?;
-    Ok(read_state(connection, scope)?
-        .and_then(|state| state.next_retry_at)
-        .filter(|effective| *effective < original)
-        .map(|effective| (original, effective)))
+    match archived {
+        Some(value) => Ok(serde_json::from_str(&value)?),
+        None => Ok(Vec::new()),
+    }
 }
 
 fn read_state(
@@ -375,6 +404,7 @@ fn read_state(
                 .transpose()?;
             let mut next_retry_at = parse(next)?;
             let mut server_not_before = parse(server)?;
+            let (old_retry, old_server) = (next_retry_at, server_not_before);
             if let (Some(policy), Some(failed)) = (policy, parse(failed)?) {
                 bound_throttle(
                     policy,
@@ -385,9 +415,26 @@ fn read_state(
                     &mut next_retry_at,
                 );
             }
+            // Policy probes could park on the raw server floor rather than
+            // the padded retry time. Keep their respective bounded floors.
+            let mut legacy_deadlines = Vec::new();
+            if !resolved {
+                for (old, effective) in [
+                    old_retry.zip(next_retry_at),
+                    old_server.zip(server_not_before),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if old > effective {
+                        legacy_deadlines.push((old, effective));
+                    }
+                }
+            }
             Ok(ScopeState {
                 revision,
                 failures,
+                legacy_deadlines,
                 next_retry_at,
                 server_not_before,
                 probe_token: token,
@@ -586,11 +633,12 @@ pub fn record_success(
 ) -> Result<usize> {
     let mut resolved = 0;
     for scope in &lease.scopes {
-        if !read_state(tx, &scope.scope)?
-            .is_some_and(|state| !state.resolved && state.matches(scope, now))
-        {
+        let Some(state) = read_state(tx, &scope.scope)?
+            .filter(|state| !state.resolved && state.matches(scope, now))
+        else {
             continue;
-        }
+        };
+        archive_legacy_deadlines(tx, &scope.scope, &state, now)?;
         resolved += tx.execute(
             &format!(
                 "UPDATE {} SET revision = revision + 1, consecutive_failures = 0,
@@ -646,6 +694,7 @@ pub fn record_failure(
         release_probes(tx, lease, Some(failed_scope))?;
         return Ok(false);
     }
+    archive_legacy_deadlines(tx, failed_scope, &state, now)?;
     let failures = if state.resolved {
         1
     } else {

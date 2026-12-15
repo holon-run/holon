@@ -400,35 +400,34 @@ impl RuntimeDb {
     ) -> Result<()> {
         self.transaction(|tx| {
             for scope in scopes.clone() {
-                let Some((old, effective)) = admission::legacy_throttle_deadline(tx, scope)? else {
-                    continue;
-                };
-                // Only replace exact copies for this agent and configured chain.
-                // Independent probe, budget and epoch floors remain authoritative.
-                tx.execute(
-                    "UPDATE provider_recovery_episodes SET not_before = ?1, revision = revision + 1
-                     WHERE not_before = ?2 AND episode_key IN (
-                        SELECT episode_key FROM provider_queue_parking
-                        WHERE agent_id = ?3 AND chain_fingerprint = ?4 AND not_before = ?5
-                     )",
-                    rusqlite::params![
-                        timestamp(effective),
-                        timestamp(old),
-                        agent_id,
-                        chain_fingerprint,
-                        old.to_rfc3339()
-                    ],
-                )?;
-                tx.execute(
-                    "UPDATE provider_queue_parking SET not_before = ?1
-                     WHERE agent_id = ?2 AND chain_fingerprint = ?3 AND not_before = ?4",
-                    rusqlite::params![
-                        effective.to_rfc3339(),
-                        agent_id,
-                        chain_fingerprint,
-                        old.to_rfc3339()
-                    ],
-                )?;
+                for (old, effective) in admission::legacy_throttle_repairs(tx, scope)? {
+                    // Only replace exact copies for this agent and configured chain.
+                    // Independent probe, budget and epoch floors remain authoritative.
+                    tx.execute(
+                        "UPDATE provider_recovery_episodes SET not_before = ?1, revision = revision + 1
+                         WHERE not_before = ?2 AND episode_key IN (
+                            SELECT episode_key FROM provider_queue_parking
+                            WHERE agent_id = ?3 AND chain_fingerprint = ?4 AND not_before = ?5
+                         )",
+                        rusqlite::params![
+                            timestamp(effective),
+                            timestamp(old),
+                            agent_id,
+                            chain_fingerprint,
+                            old.to_rfc3339()
+                        ],
+                    )?;
+                    tx.execute(
+                        "UPDATE provider_queue_parking SET not_before = ?1
+                         WHERE agent_id = ?2 AND chain_fingerprint = ?3 AND not_before = ?4",
+                        rusqlite::params![
+                            effective.to_rfc3339(),
+                            agent_id,
+                            chain_fingerprint,
+                            old.to_rfc3339()
+                        ],
+                    )?;
+                }
             }
             Ok(())
         })
@@ -515,6 +514,153 @@ mod tests {
             )?;
             Ok(())
         })
+    }
+
+    fn legacy_base() -> DateTime<Utc> {
+        "2026-10-24T17:00:00Z".parse().unwrap()
+    }
+
+    fn seed_legacy_throttle_row(
+        db: &RuntimeDb,
+        scope: &ProviderAdmissionScope,
+        raw_server: DateTime<Utc>,
+        jittered: DateTime<Utc>,
+    ) -> Result<()> {
+        let base = legacy_base();
+        let lease = match db.reserve_provider_admission(
+            std::slice::from_ref(scope),
+            base,
+            Duration::minutes(1),
+        )? {
+            ProviderAdmissionReservation::Granted(lease) => lease,
+            _ => panic!("fresh scope must be reservable"),
+        };
+        assert!(db.record_provider_admission_failure(
+            &lease,
+            scope,
+            ProviderCooldownPolicy::TransientQuota,
+            base,
+            Some(raw_server),
+            "test/model",
+        )?);
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE provider_route_throttle_incidents
+                 SET next_retry_at = ?1, server_not_before = ?2, last_failed_at = ?3
+                 WHERE identity_key = ?4",
+                params![
+                    timestamp(jittered),
+                    timestamp(raw_server),
+                    timestamp(base),
+                    scope.key()
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn seed_episode(db: &RuntimeDb, key: &str, not_before: DateTime<Utc>) -> Result<()> {
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO provider_recovery_episodes (
+                    episode_key, binding_json, budget_kind, revision, epoch, state,
+                    request_count, total_requests, candidate_cursor, failed_epochs,
+                    not_before, side_effect_boundary, opened_at, updated_at
+                 ) VALUES (?1, '{}', 'network', 1, 1, 'cooling', 0, 0, 0, 0, ?2, 0, ?2, ?2)",
+                params![key, timestamp(not_before)],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn restore_repairs_operator_parking_written_from_raw_server_deadline() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open(&dir)?;
+        let base = legacy_base();
+        let scope = ProviderAdmissionScope::route_throttle("shared-operator")?;
+        let raw_server = base + Duration::seconds(1_508_340);
+        let jittered = raw_server + Duration::seconds(33);
+        seed_legacy_throttle_row(&db, &scope, raw_server, jittered)?;
+        let mut record = parking("agent-a", "message-a", 1_508_340);
+        record.episode_key = "episode-a".into();
+        assert_eq!(record.not_before, raw_server);
+        queue_source(&db, &record.agent_id, &record.message_id, "queued")?;
+        db.park_provider_queue(&record)?;
+        seed_episode(&db, &record.episode_key, raw_server)?;
+
+        db.restore_provider_parking_deadlines("agent-a", "chain-a", std::iter::once(&scope))?;
+
+        let due = base + Duration::minutes(15);
+        assert_eq!(
+            db.provider_queue_parking("agent-a", "message-a")?
+                .unwrap()
+                .not_before,
+            due
+        );
+        assert_eq!(
+            db.provider_recovery_episode("episode-a")?
+                .unwrap()
+                .not_before,
+            Some(due)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_repairs_legacy_parking_after_shared_probe_resolved_incident() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open(&dir)?;
+        let base = legacy_base();
+        let scope = ProviderAdmissionScope::route_throttle("shared-resolved")?;
+        let raw_server = base + Duration::seconds(1_508_340);
+        let jittered = raw_server + Duration::seconds(33);
+        seed_legacy_throttle_row(&db, &scope, raw_server, jittered)?;
+        for (message, episode, not_before) in [
+            ("message-raw", "episode-raw", raw_server),
+            ("message-jittered", "episode-jittered", jittered),
+        ] {
+            let mut record = parking("agent-b", message, 0);
+            record.episode_key = episode.into();
+            record.not_before = not_before;
+            queue_source(&db, &record.agent_id, &record.message_id, "queued")?;
+            db.park_provider_queue(&record)?;
+            seed_episode(&db, &record.episode_key, not_before)?;
+        }
+
+        let due = base + Duration::minutes(15);
+        let probe = match db.reserve_provider_admission(
+            std::slice::from_ref(&scope),
+            due,
+            Duration::minutes(1),
+        )? {
+            ProviderAdmissionReservation::Granted(lease) => lease,
+            _ => panic!("due probe must be admitted"),
+        };
+        assert_eq!(db.record_provider_admission_success(&probe, due)?, 1);
+
+        drop(db);
+        let db = open(&dir)?;
+        db.restore_provider_parking_deadlines("agent-b", "chain-a", std::iter::once(&scope))?;
+
+        for (message, episode) in [
+            ("message-raw", "episode-raw"),
+            ("message-jittered", "episode-jittered"),
+        ] {
+            assert_eq!(
+                db.provider_queue_parking("agent-b", message)?
+                    .unwrap()
+                    .not_before,
+                due,
+                "{message}"
+            );
+            assert_eq!(
+                db.provider_recovery_episode(episode)?.unwrap().not_before,
+                Some(due),
+                "{episode}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
