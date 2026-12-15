@@ -601,6 +601,13 @@ impl RuntimeHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        if state.provider_cooldown_wait.is_none()
+            && state.current_run_id.is_none()
+            && state.pending > 0
+            && state.status != crate::types::AgentStatus::Stopped
+        {
+            state.provider_cooldown_wait = self.parked_provider_wait(state);
+        }
     }
 
     /// Internal consumers retain only this publication's State, never its Root

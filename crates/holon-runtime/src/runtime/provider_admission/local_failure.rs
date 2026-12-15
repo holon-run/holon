@@ -100,6 +100,11 @@ pub(in crate::runtime) fn dispatch_rejection_work_item_outcome(
     predicate: &str,
     protocol: &crate::domain::execution_protocol::ExecutionProtocolState,
 ) -> WorkItemOutcome {
+    if matches!(predicate, "CooldownUnsafe" | "CooldownPersistenceFailed") {
+        return WorkItemOutcome::Pause {
+            reason: format!("needs_attention:{predicate}:{turn_id}"),
+        };
+    }
     const INVARIANT_VIOLATIONS: [&str; 3] = [
         "AncestryCycle",
         "OwnerMissing",

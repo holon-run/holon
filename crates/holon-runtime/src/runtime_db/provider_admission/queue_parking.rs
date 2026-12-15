@@ -392,10 +392,61 @@ impl RuntimeDb {
         })
     }
 
+    pub(crate) fn restore_provider_parking_deadlines<'a>(
+        &self,
+        agent_id: &str,
+        chain_fingerprint: &str,
+        scopes: impl Iterator<Item = &'a ProviderAdmissionScope> + Clone,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            for scope in scopes.clone() {
+                let Some((old, effective)) = admission::legacy_throttle_deadline(tx, scope)? else {
+                    continue;
+                };
+                // Only replace exact copies for this agent and configured chain.
+                // Independent probe, budget and epoch floors remain authoritative.
+                tx.execute(
+                    "UPDATE provider_recovery_episodes SET not_before = ?1, revision = revision + 1
+                     WHERE not_before = ?2 AND episode_key IN (
+                        SELECT episode_key FROM provider_queue_parking
+                        WHERE agent_id = ?3 AND chain_fingerprint = ?4 AND not_before = ?5
+                     )",
+                    rusqlite::params![
+                        timestamp(effective),
+                        timestamp(old),
+                        agent_id,
+                        chain_fingerprint,
+                        old.to_rfc3339()
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE provider_queue_parking SET not_before = ?1
+                     WHERE agent_id = ?2 AND chain_fingerprint = ?3 AND not_before = ?4",
+                    rusqlite::params![
+                        effective.to_rfc3339(),
+                        agent_id,
+                        chain_fingerprint,
+                        old.to_rfc3339()
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn next_provider_queue_recheck_at(&self, agent_id: &str) -> Result<Option<DateTime<Utc>>> {
+        Ok(self
+            .provider_queue_wait(agent_id)?
+            .map(|(deadline, _)| deadline))
+    }
+
+    pub(crate) fn provider_queue_wait(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
         self.with_read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT parking.not_before
+                "SELECT parking.not_before, source.updated_at
                  FROM provider_queue_parking AS parking
                  JOIN queue_entries AS source
                    ON source.agent_id = parking.agent_id
@@ -405,12 +456,19 @@ impl RuntimeDb {
             let mut earliest = None;
             // Parse every row: SQL MIN over text could hide a corrupt deadline
             // behind a valid one, or order equivalent timestamp offsets wrongly.
-            for raw in statement.query_map([agent_id], |row| row.get::<_, String>(0))? {
-                let deadline: DateTime<Utc> = raw?
+            for raw in statement.query_map([agent_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (raw, updated) = raw?;
+                let deadline: DateTime<Utc> = raw
                     .parse()
                     .context("invalid provider queue parking deadline")?;
-                earliest =
-                    Some(earliest.map_or(deadline, |current: DateTime<Utc>| current.min(deadline)));
+                let wait = (deadline, updated.parse()?);
+                earliest = Some(
+                    earliest.map_or(wait, |current: (DateTime<Utc>, DateTime<Utc>)| {
+                        current.min(wait)
+                    }),
+                );
             }
             Ok(earliest)
         })

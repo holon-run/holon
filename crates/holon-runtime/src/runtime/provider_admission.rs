@@ -152,6 +152,12 @@ pub(super) fn local_dispatch_rejection_user_summary(error: &anyhow::Error) -> Op
         return Some(scope_already_attempted_summary(&descriptor));
     }
     let base = match denial {
+        Some(LocalDispatchDenial::CooldownUnsafe) => return Some(
+            "Provider cooldown exceeds the remaining turn budget. Automatic replay is unsafe. Review prior requests and tool effects before retrying.".into()
+        ),
+        Some(LocalDispatchDenial::CooldownPersistenceFailed) => return Some(
+            "Provider recovery could not be saved. Check retained input and storage before retrying manually.".into()
+        ),
         Some(LocalDispatchDenial::ScopeCooling { .. }) => {
             "The model channel is cooling down. This send was blocked."
         }
@@ -378,6 +384,8 @@ pub(super) fn is_continuation_input_changed(error: &anyhow::Error) -> bool {
 #[derive(Debug, Clone, Copy)]
 enum LocalDispatchDenial {
     ScopeCooling { not_before: DateTime<Utc> },
+    CooldownUnsafe,
+    CooldownPersistenceFailed,
     InputChanged,
     UnknownDispatch,
     NoEligibleCandidate,
@@ -405,6 +413,7 @@ impl LocalDispatchDenial {
 
 #[derive(Debug)]
 struct RequestState {
+    cooldown_elapsed: Duration,
     lease: Option<ProviderAdmissionLease>,
     dispatch: Option<ProviderRecoveryDispatch>,
     main_dispatch: bool,
@@ -881,7 +890,7 @@ impl ProviderDispatchGuard for ProviderTurnAdmission {
                         incident_id: None,
                         details_available: true,
                     };
-                    self.db.record_provider_admission_failure_with_cause(
+                    let recorded = self.db.record_provider_admission_failure_with_cause(
                         &lease,
                         scope,
                         policy,
@@ -890,6 +899,36 @@ impl ProviderDispatchGuard for ProviderTurnAdmission {
                         &self.candidate.model.as_string(),
                         Some(&cause),
                     )?;
+                    if recorded && kind == ProviderFailureKind::RateLimited {
+                        let observed = diagnostics
+                            .and_then(|d| d.throttle.as_ref())
+                            .map_or(now, |hint| hint.observed_at);
+                        let effective = self
+                            .db
+                            .provider_admission_blocked(std::slice::from_ref(scope), now)?;
+                        let cap = now + holon_storage::provider_admission::SHARED_THROTTLE_WINDOW;
+                        let raw_retry = server_not_before.map(|until| {
+                            holon_storage::provider_admission::padded_server_deadline(
+                                scope, now, until,
+                            )
+                        });
+                        let event = AuditEvent::legacy(
+                            "provider_throttle_admission",
+                            serde_json::json!({
+                                "scope_kind": scope.kind(),
+                                "retry_after_seconds": server_not_before.map(|until| ((until - observed).num_milliseconds().max(0) as u64).div_ceil(1000)),
+                                "server_not_before_raw": server_not_before,
+                                "server_not_before_effective": server_not_before.map(|until| until.min(cap)),
+                                "next_retry_at": effective.map(|blocked| blocked.not_before),
+                                "server_retry_with_jitter_raw": raw_retry,
+                                "truncated": raw_retry.is_some_and(|until| until > cap),
+                                "decision": "cool_until_probe",
+                            }),
+                        );
+                        self.db
+                            .audit_events()
+                            .append(Some(&self.attempt.agent_id), &event)?;
+                    }
                     if policy == ProviderCooldownPolicy::Credential {
                         // Diagnosable credential failure: route + HTTP status
                         // only, never a token or raw response body.
@@ -1227,7 +1266,13 @@ impl RuntimeHandle {
             // Keep their domain, code and retryability rather than inventing a denial.
             return error;
         };
-        let disposition = if dispatch_pause(&error).is_some() {
+        let manual = matches!(
+            denial,
+            LocalDispatchDenial::CooldownUnsafe | LocalDispatchDenial::CooldownPersistenceFailed
+        );
+        let disposition = if manual {
+            "needs_attention"
+        } else if dispatch_pause(&error).is_some() {
             "pause_requested"
         } else if matches!(denial, LocalDispatchDenial::ScopeCooling { .. })
             && self
@@ -1278,9 +1323,11 @@ impl RuntimeHandle {
         .with_safe_context("stage", "before_dispatch")
         .with_safe_context("predicate", category)
         .with_safe_context("recovery_disposition", disposition)
-        .with_recovery_hint(
-            "The WorkItem re-enters the queue automatically; persistent conflicts pause it until its blocker is cleared. Run `holon debug scheduler-recovery --agent <id> --json` to inspect retained input.",
-        );
+        .with_recovery_hint(if manual {
+            "No automatic replay. Review retained input, prior model requests and tool side effects before retrying manually."
+        } else {
+            "The WorkItem re-enters the queue automatically; persistent conflicts pause it until its blocker is cleared. Run `holon debug scheduler-recovery --agent <id> --json` to inspect retained input."
+        });
         if is_scope_already_attempted(Some(denial)) {
             // The typed denial proves the scope repeat; enrich the summary with
             // the retained provider cause instead of the generic local wording.
@@ -1306,6 +1353,35 @@ impl RuntimeHandle {
             }
         }
         error.context(runtime_error)
+    }
+
+    /// Before publishing the runtime, reconcile copies of legacy server
+    /// deadlines. A later successful probe can retire the shared incident.
+    pub(super) fn restore_provider_parking_deadlines(&self) -> Result<()> {
+        let agent = self
+            .inner
+            .agent
+            .try_lock()
+            .context("provider parking startup")?;
+        if self
+            .inner
+            .runtime_db
+            .next_provider_queue_recheck_at(&agent.state.id)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        if let Some(chain) = self.provider_admission_chain(&agent.state)? {
+            self.inner.runtime_db.restore_provider_parking_deadlines(
+                &agent.state.id,
+                &chain.fingerprint,
+                chain
+                    .candidates
+                    .iter()
+                    .map(|candidate| &candidate.rate_limit),
+            )?;
+        }
+        Ok(())
     }
 
     fn provider_admission_chain(&self, state: &crate::types::AgentState) -> Result<Option<Chain>> {
@@ -1703,6 +1779,7 @@ impl RuntimeHandle {
                                     reselection_reason.unwrap_or("requested_candidate_unavailable")
                                 }),
                             state: Mutex::new(RequestState {
+                                cooldown_elapsed: Duration::zero(),
                                 lease: None,
                                 dispatch: None,
                                 main_dispatch: false,
@@ -1824,6 +1901,7 @@ impl RuntimeHandle {
                     replacement.dispatched |= previous.dispatched;
                     replacement.unknown_dispatch |= previous.unknown_dispatch;
                     replacement.side_effect_boundary |= previous.side_effect_boundary;
+                    replacement.cooldown_elapsed = previous.cooldown_elapsed;
                 }
                 let model = next.model().clone();
                 {
@@ -1919,13 +1997,42 @@ impl RuntimeHandle {
                 .state
                 .lock()
                 .map_err(|_| anyhow!("provider admission poisoned"))?;
-            current.availability_pause(&state, reason, Some(cooling_until))?
+            current.availability_pause(&state, reason, Some(cooling_until))
         };
-        if let Some(pause) = pause {
-            return Err(error.context(DispatchDeferred(reason, Some(pause))));
-        }
-        self.wait_for_cooling_provider(&current, cooling_until, round, observed_interjections)
-            .await
+        let failure = match pause {
+            Ok(Some(pause)) => return Err(error.context(DispatchDeferred(reason, Some(pause)))),
+            Err(cause) => error.context(cause).context(DispatchDeferred(
+                LocalDispatchDenial::CooldownPersistenceFailed,
+                None,
+            )),
+            Ok(None) => {
+                let result = self
+                    .wait_for_cooling_provider(
+                        &current,
+                        cooling_until,
+                        round,
+                        observed_interjections,
+                    )
+                    .await;
+                let Err(ref cause) = result else {
+                    return result;
+                };
+                let Some(exhausted) = cause.downcast_ref::<CoolingBudgetExceeded>() else {
+                    return result;
+                };
+                // A different scope may have recovered while we were asleep.
+                if may_reselect || round == 1 {
+                    if let CoolingReplanOutcome::Reselect(model) = self
+                        .reselect_cooling_provider(&current, exhausted.0, excluded)
+                        .await?
+                    {
+                        return Ok(CoolingContinuation::Reselect(model));
+                    }
+                }
+                error.context(DispatchDeferred(LocalDispatchDenial::CooldownUnsafe, None))
+            }
+        };
+        Err(self.local_provider_dispatch_error(failure).await)
     }
 
     async fn wait_for_cooling_provider(
@@ -1991,6 +2098,14 @@ impl RuntimeHandle {
                 if now >= deadline {
                     return Ok(CoolingContinuation::RetrySame);
                 }
+                let elapsed = current
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow!("provider admission poisoned"))?
+                    .cooldown_elapsed;
+                if deadline - now > Duration::seconds(30) - elapsed {
+                    return Err(CoolingBudgetExceeded(deadline).into());
+                }
                 let cause = blocked
                     .as_ref()
                     .map(|blocked| {
@@ -2024,7 +2139,8 @@ impl RuntimeHandle {
                     }
                     visible = Some(next_visible);
                 }
-                let recheck = deadline.min(now + Duration::seconds(30));
+                let recheck = deadline;
+                let sleep_start = self.now();
                 if let Some(abort) = abort.as_ref() {
                     tokio::select! {
                         _ = self.inner.clock.sleep_until(recheck) => {}
@@ -2042,6 +2158,12 @@ impl RuntimeHandle {
                         _ = &mut input_changed => {}
                     }
                 }
+                let slept = (self.now() - sleep_start).max(Duration::zero());
+                current
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow!("provider admission poisoned"))?
+                    .cooldown_elapsed += slept;
             }
         }
         .await;
@@ -2125,6 +2247,10 @@ impl RuntimeHandle {
         })
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("provider cooldown exceeds remaining turn budget")]
+struct CoolingBudgetExceeded(DateTime<Utc>);
 
 fn scope_cooling_deadline(error: &anyhow::Error) -> Option<DateTime<Utc>> {
     dispatch_denial(error).and_then(|denial| match denial.0 {

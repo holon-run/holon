@@ -4,17 +4,21 @@ import { Button } from "../../components/ui/Button";
 
 export function ProviderCooldownNotice({
   wait,
+  needsReview,
   onStop,
   onInterject,
   stopping = false,
 }: {
   wait?: ProviderCooldownWait | null;
+  needsReview?: boolean;
   onStop: () => void;
   onInterject: () => void;
   stopping?: boolean;
 }) {
   const { t, i18n } = useTranslation();
-  if (!wait) return null;
+  if (!wait) return needsReview
+    ? <section className="composer-status provider-cooldown-notice" role="alert">{t("providerCooldown.review")}</section>
+    : null;
   const cause = wait.cause ?? {};
   const reason = (() => {
     switch (cause.failure_kind) {
@@ -28,6 +32,14 @@ export function ProviderCooldownNotice({
   })();
   const date = new Date(wait.not_before);
   const deadline = Number.isNaN(date.getTime()) ? wait.not_before : date.toLocaleString(i18n.language);
+  if (cause.retry_after?.policy === "queue_parked") {
+    return (
+      <section className="composer-status provider-cooldown-notice" role="status">
+        <strong>{t("providerCooldown.parked")}</strong>
+        <p>{t("providerCooldown.recheck")} <time dateTime={wait.not_before}>{deadline}</time></p>
+      </section>
+    );
+  }
   return (
     <section className="composer-status provider-cooldown-notice" role="status" aria-label={t("providerCooldown.title")}>
       <strong>{t("providerCooldown.title")}</strong>

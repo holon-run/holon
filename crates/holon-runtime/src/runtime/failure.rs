@@ -405,6 +405,15 @@ impl RuntimeHandle {
         let descriptor = describe_runtime_error(error);
         let mut failure_artifact = Self::failure_artifact(message, &failure_text, error, context);
         if descriptor.code == "provider_dispatch_rejected" {
+            if descriptor
+                .safe_context
+                .get("recovery_disposition")
+                .is_some_and(|s| s == "needs_attention")
+            {
+                failure_artifact
+                    .metadata
+                    .insert("provider_recovery".into(), "needs_attention".into());
+            }
             let episodes = self
                 .inner
                 .runtime_db

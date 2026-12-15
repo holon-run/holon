@@ -38,6 +38,17 @@ afterEach(() => {
 });
 
 describe("provider cooldown notice", () => {
+  it("distinguishes parked input from manual review without offering live controls", () => {
+    const parked = { ...wait, cause: { retry_after: { source: "local_backoff" as const, policy: "queue_parked" } } };
+    const props = { onStop: vi.fn(), onInterject: vi.fn() };
+    act(() => root.render(<ProviderCooldownNotice {...props} wait={parked} />));
+    expect(host.textContent).toContain("Automatic admission check");
+    expect(host.querySelector("time")?.dateTime).toBe(wait.not_before);
+    expect(host.querySelector("button")).toBeNull();
+    act(() => root.render(<ProviderCooldownNotice {...props} needsReview />));
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("No automatic replay");
+    expect(host.querySelector("time")).toBeNull();
+  });
   it("shows the real cause, earliest retry, and working stop/interjection controls", () => {
     const onStop = vi.fn();
     const onInterject = vi.fn();
