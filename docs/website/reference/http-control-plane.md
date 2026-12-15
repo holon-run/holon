@@ -933,14 +933,19 @@ position_beyond_head` if `through_position` exceeds `head_position`.
 
 Lists sanitized webhook bindings (`binding_id`, `webhook_name`, `status`,
 `generation`, `notify_policy`, `quiet_window_ms`, `max_hold_ms`,
-`token_fingerprint`, and `callback_base_url_is_loopback`); tokens are never
-returned.
+`token_fingerprint`, `callback_base_url_is_loopback`, and optional UTC RFC 3339
+binding timestamps `created_at` and `updated_at`); tokens are never returned.
+`created_at` and `updated_at` reflect the binding's creation and latest update
+times, not token issuance times.
 
 **`POST /api/control/agents/:id/inbox/webhooks/ensure`** — Ensure inbox webhook URL
 
-Idempotently returns or provisions a named webhook binding (`name` defaults to
+Idempotently creates or updates a named webhook binding (`name` defaults to
 `"default"`, `policy` defaults to `"coalesced"` (`"coalesced"` or `"quiet"`),
-`quiet_window_ms` and `max_hold_ms` default to `0`). Accepts an optional
+`quiet_window_ms` and `max_hold_ms` default to `0`). Submitting an existing
+active name updates its configuration and reuses the current token
+(`rotated: false`); it is not a read-only lookup. Creating a new binding or
+reactivating a revoked binding issues a new token (`rotated: true`). Accepts an optional
 `filters` object with optional `receive` (retention) and `wake` (unsolicited
 wake) rules. Each rule accepts optional `include` and `exclude` match objects
 with optional `group_key` and `event_name` string arrays. Matching is exact and

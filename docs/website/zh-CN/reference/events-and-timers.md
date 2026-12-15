@@ -22,8 +22,8 @@ order: 39
 | `GET /api/control/agents/:agent_id/inbox/context` | 读取同一已记录的会话中锚点前后各至多 50 条（默认 10 条）相邻条目且不确认；边界返回 `more`、`natural_end`、`retention_truncated`（仅 `before`）或 `uncertain`（`position`、`before`、`after`；`Cache-Control: no-store`；条目缺失或已过期时返回 `404`） |
 | `GET /api/control/agents/:agent_id/inbox/lookup` | 按单个精确的结构化业务键（`entity_key` 或 `operation_key`，可选 `after_position`，`limit` 1–200 默认 50）按位置升序查找已保留的投递元数据（包括已确认条目）；低于保留下限时返回 `409 gap_detected`；未命中不证明操作从未发生 |
 | `POST /api/control/agents/:agent_id/inbox/ack` | 按 `entry_ids` 或 `through_position`（可选附带 `read_next`）确认条目；超过 `head_position` 返回 `409 position_beyond_head` |
-| `GET /api/control/agents/:agent_id/inbox/webhooks` | 列出脱敏后的 Webhook 绑定（`token_fingerprint`、`callback_base_url_is_loopback`） |
-| `POST /api/control/agents/:agent_id/inbox/webhooks/ensure` | 幂等返回或创建命名 Webhook（`name` 默认 `"default"`，`policy` 为 `coalesced` 或 `quiet`，可设 `quiet_window_ms`、`max_hold_ms`、可选的 `filters`（`receive`/`wake` 规则）；`Cache-Control: no-store`） |
+| `GET /api/control/agents/:agent_id/inbox/webhooks` | 列出脱敏后的 Webhook 绑定（`token_fingerprint`、`callback_base_url_is_loopback` 及可选的 UTC RFC 3339 绑定 `created_at`/`updated_at`） |
+| `POST /api/control/agents/:agent_id/inbox/webhooks/ensure` | 幂等创建或更新命名 Webhook（`name` 默认 `"default"`，`policy` 为 `coalesced` 或 `quiet`，可设 `quiet_window_ms`、`max_hold_ms`、可选的 `filters`（`receive`/`wake` 规则）；同名活跃绑定会更新配置并复用现有 token（`rotated: false`），新建或重新启用会签发新 token（`rotated: true`）；`Cache-Control: no-store`） |
 | `POST /api/control/agents/:agent_id/inbox/webhooks/rotate` | 轮换命名 Webhook token 并返回新 URL（`Cache-Control: no-store`） |
 | `POST /api/control/agents/:agent_id/inbox/webhooks/revoke` | 吊销命名 Webhook 绑定 |
 

@@ -161,12 +161,65 @@ fn webhook_listing_never_exposes_the_token_secret() {
     assert_eq!(summaries.len(), 1);
     let summary = &summaries[0];
     assert_eq!(summary.webhook_name, "default");
+    assert_eq!(summary.created_at, at(0));
+    assert_eq!(summary.updated_at, at(0));
     assert_eq!(
         summary.token_fingerprint,
         token(41).chars().take(16).collect::<String>()
     );
     assert!(!format!("{summary:?}").contains(&token(41)));
     assert!(store.list_webhook_bindings("bob").unwrap().is_empty());
+}
+
+#[test]
+fn webhook_listing_tracks_binding_created_at_and_updated_at_independently_of_token_rotation() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    store
+        .ensure_webhook_binding(
+            "alice",
+            "deploy",
+            WebhookOptions::default(),
+            || token(51),
+            at(1_000),
+        )
+        .unwrap();
+
+    // Updating binding options reuses the token but advances binding updated_at while preserving created_at.
+    let updated = store
+        .ensure_webhook_binding(
+            "alice",
+            "deploy",
+            WebhookOptions {
+                notify_policy: NotifyPolicy::Quiet,
+                quiet_window_ms: 500,
+                max_hold_ms: 1_500,
+                filters: None,
+            },
+            || token(52),
+            at(5_000),
+        )
+        .unwrap();
+    assert!(!updated.rotated);
+    let listed = store.list_webhook_bindings("alice").unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].created_at, at(1_000));
+    assert_eq!(listed[0].updated_at, at(5_000));
+
+    // Rotating advances updated_at while preserving original binding created_at.
+    store
+        .rotate_webhook_binding("alice", "deploy", &token(53), at(9_000))
+        .unwrap();
+    let listed = store.list_webhook_bindings("alice").unwrap();
+    assert_eq!(listed[0].created_at, at(1_000));
+    assert_eq!(listed[0].updated_at, at(9_000));
+
+    // Revoking advances updated_at while preserving original binding created_at.
+    store
+        .revoke_webhook_binding("alice", "deploy", at(12_000))
+        .unwrap();
+    let listed = store.list_webhook_bindings("alice").unwrap();
+    assert_eq!(listed[0].created_at, at(1_000));
+    assert_eq!(listed[0].updated_at, at(12_000));
 }
 
 #[test]

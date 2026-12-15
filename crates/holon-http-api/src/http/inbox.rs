@@ -889,6 +889,10 @@ pub struct InboxWebhookMetadata {
     gap_detected: bool,
     last_error: Option<String>,
     callback_base_url_is_loopback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<chrono::DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<chrono::DateTime<Utc>>,
 }
 
 pub(super) async fn webhooks_list(
@@ -925,6 +929,8 @@ pub(super) async fn webhooks_list(
                 gap_detected: summary.gap_detected,
                 last_error: summary.last_error,
                 callback_base_url_is_loopback,
+                created_at: Some(summary.created_at),
+                updated_at: Some(summary.updated_at),
             })
             .collect(),
         callback_base_url_is_loopback,

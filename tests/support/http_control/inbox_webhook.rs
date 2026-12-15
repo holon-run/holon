@@ -227,6 +227,19 @@ pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["webhook_name"], "default");
     assert_eq!(items[0]["status"], "active");
+    let created_at_raw = items[0]["created_at"]
+        .as_str()
+        .expect("webhook list item created_at should be an RFC 3339 string");
+    let updated_at_raw = items[0]["updated_at"]
+        .as_str()
+        .expect("webhook list item updated_at should be an RFC 3339 string");
+    assert!(
+        created_at_raw.ends_with('Z') && updated_at_raw.ends_with('Z'),
+        "webhook timestamps should serialize as UTC RFC 3339: created_at={created_at_raw}, updated_at={updated_at_raw}"
+    );
+    let created_at = chrono::DateTime::parse_from_rfc3339(created_at_raw)?;
+    let initial_updated_at = chrono::DateTime::parse_from_rfc3339(updated_at_raw)?;
+    assert!(initial_updated_at >= created_at);
     assert!(
         !format!("{listed:?}").contains(&token),
         "sanitized listing leaked the token secret"
@@ -335,6 +348,25 @@ pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
     )
     .await?;
     assert_eq!(windowed["webhook_name"], "default");
+    assert_eq!(windowed["rotated"], false);
+    let listed_after_update = expect_json(
+        client.get(&root).bearer_auth(TOKEN).send().await?,
+        StatusCode::OK,
+    )
+    .await?;
+    let updated_item = &listed_after_update["items"][0];
+    let created_after = chrono::DateTime::parse_from_rfc3339(
+        updated_item["created_at"]
+            .as_str()
+            .expect("created_at after update"),
+    )?;
+    let updated_after = chrono::DateTime::parse_from_rfc3339(
+        updated_item["updated_at"]
+            .as_str()
+            .expect("updated_at after update"),
+    )?;
+    assert_eq!(created_after, created_at);
+    assert!(updated_after >= initial_updated_at);
     let summary = host
         .with_inbox(|store| {
             store
