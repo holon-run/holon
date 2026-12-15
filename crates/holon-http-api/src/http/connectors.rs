@@ -276,6 +276,19 @@ fn validate_credential_binding(
     if installation.transport.is_mcp() {
         return Ok(());
     }
+    if let crate::config::ConnectorTransportConfigFile::Package {
+        source,
+        id,
+        version,
+    } = &installation.transport
+    {
+        let package = holon_runtime::mcp::packages::load_package(home, *source, id, version)?;
+        return super::connector_packages::validate_credential_profile(
+            home,
+            installation,
+            &package.lock,
+        );
+    }
     let Some(profile_id) = &installation.credential_profile else {
         return Ok(());
     };

@@ -38,7 +38,7 @@ pub(super) async fn discover(
     installation
         .validate(id)
         .map_err(|error| McpHostError::InvalidArguments(error.to_string()))?;
-    let auth = schema_http_auth(home, id, installation, credential_lock).await?;
+    let (auth, package) = schema_http_auth(home, id, installation, credential_lock).await?;
     let timeout = Duration::from_millis(installation.request_timeout_ms());
     let protected = credential_header_names(&auth);
     let (client, _schema_snapshot, openapi) = match &installation.transport {
@@ -54,15 +54,8 @@ pub(super) async fn discover(
             .await?;
             (client, Some(snapshot), Some(document))
         }
-        ConnectorTransportConfigFile::Package {
-            source,
-            id: package_id,
-            version,
-        } => {
-            // Package instances read only the locked local definition; a
-            // missing or corrupted package is an explicit error and the
-            // runtime never falls back to the catalog origin.
-            let package = super::packages::load_package(home, *source, package_id, version)?;
+        ConnectorTransportConfigFile::Package { .. } => {
+            let package = package.expect("package verified during credential validation");
             let document = package_openapi_document(&package).await?;
             let (client, snapshot) = snapshot_client(
                 id,
@@ -136,7 +129,7 @@ pub(super) async fn invoke(
     installation
         .validate(id)
         .map_err(|error| McpHostError::InvalidArguments(error.to_string()))?;
-    let auth = schema_http_auth(home, id, installation, credential_lock).await?;
+    let (auth, package) = schema_http_auth(home, id, installation, credential_lock).await?;
     let timeout = Duration::from_millis(installation.request_timeout_ms());
     let (client, _snapshot) = match &installation.transport {
         ConnectorTransportConfigFile::Openapi {
@@ -155,13 +148,9 @@ pub(super) async fn invoke(
             let (client, snapshot) = snapshot_client(id, options, &document).await?;
             (client, Some(snapshot))
         }
-        ConnectorTransportConfigFile::Package {
-            source,
-            id: package_id,
-            version,
-        } => {
+        ConnectorTransportConfigFile::Package { .. } => {
             openapi_operation_parts(tool).map_err(McpHostError::InvalidArguments)?;
-            let package = super::packages::load_package(home, *source, package_id, version)?;
+            let package = package.expect("package verified during credential validation");
             let document = package_openapi_document(&package).await?;
             validate_openapi_operation(&document, tool, &credential_header_names(&auth))
                 .map_err(McpHostError::InvalidArguments)?;
@@ -570,6 +559,7 @@ mod tests {
     const PROFILE_ID: &str = "fixture-profile";
 
     mod header_tests;
+    mod package_auth_tests;
 
     fn write_profile(
         home: &Path,
@@ -733,18 +723,12 @@ mod tests {
         write_profile(home.path(), profile)?;
         let endpoint = TcpListener::bind("127.0.0.1:0").await?;
         let schema = TcpListener::bind("127.0.0.1:0").await?;
-        for transport in ["openapi", "graphql", "jsonrpc", "package"] {
+        for transport in ["openapi", "graphql", "jsonrpc"] {
             let mut config = json!({
                 "transport": transport,
                 "credential_profile": "fixture-profile",
+                "url": format!("http://{}", endpoint.local_addr()?),
             });
-            if transport == "package" {
-                config["source"] = json!("official");
-                config["id"] = json!("billing");
-                config["version"] = json!("1.0.0");
-            } else {
-                config["url"] = json!(format!("http://{}", endpoint.local_addr()?));
-            }
             if matches!(transport, "openapi" | "jsonrpc") {
                 config["schema_url"] =
                     json!(format!("http://{}/schema.json", schema.local_addr()?));
@@ -915,7 +899,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openapi_fetches_schema_anonymously_and_invokes_with_bearer() -> anyhow::Result<()> {
+    async fn openapi_fetches_schema_anonymously_and_invokes_with_bearer_or_basic(
+    ) -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         write_profile(home.path(), bearer_profile())?;
         let reads = Arc::new(AtomicUsize::new(0));
@@ -948,8 +933,11 @@ mod tests {
                 get({
                     let reads = reads.clone();
                     move |headers: HeaderMap| async move {
-                        assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture-token");
-                        reads.fetch_add(1, Ordering::SeqCst);
+                        let expected = match reads.fetch_add(1, Ordering::SeqCst) {
+                            0 => "Bearer fixture-token",
+                            _ => "Basic dTpw",
+                        };
+                        assert_eq!(headers[header::AUTHORIZATION], expected);
                         Json(json!({"ok": true}))
                     }
                 }),
@@ -970,11 +958,21 @@ mod tests {
             )
         };
         assert_eq!(call("get:/read").await?["data"]["ok"], true);
+        write_profile(
+            home.path(),
+            holon_config::CredentialProfileFile {
+                kind: holon_config::CredentialKind::ApiKey,
+                username: Some("u".into()),
+                password: Some("p".into()),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(call("get:/read").await?["data"]["ok"], true);
         assert!(matches!(
             call("get:/move").await,
             Err(McpHostError::Client(McpError::Protocol { .. }))
         ));
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
         server.abort();
         Ok(())
     }

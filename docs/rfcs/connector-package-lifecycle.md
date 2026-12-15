@@ -66,11 +66,16 @@ out of scope here. Source spec: issue #5351 and the "规格定稿 · A" and
 
 1. **Install** the package. This grants nothing: no instance, no credential
    profile, and no agent binding.
-2. **Register the instance** with the `package` transport
-   (`source`, `id`, exact `version`) and, when the target needs bearer auth,
-   reference a host credential profile by name.
-3. **Configure the credential profile** in the host credential store. The
-   profile is shared and is never written into a definition, index, or lock.
+2. **Configure credentials if required** in the host credential store.
+   A `bearer` package requires a `bearer_token` profile with only a token,
+   not Basic, OAuth, extra fields, custom headers, or a target binding.
+   A `none` package must not reference a profile.
+3. **Register the instance** with the `package` transport
+   (`source`, `id`, exact `version`), referencing the profile by name only.
+   Instance save, switch commit, and runtime credential reads (including
+   same-name rotations) check the actual profile against the verified target
+   lock. A confirmed switch to `none` clears the instance reference without
+   deleting the shared profile.
 4. **Bind the agent explicitly** to the instance, naming the granted tools
    and events. Only an explicit binding makes a tool callable.
 
