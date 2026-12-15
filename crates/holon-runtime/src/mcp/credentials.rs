@@ -75,6 +75,13 @@ impl HolonMcpCredentialProvider {
         let path = self.store_path.clone();
         let profile_id = self.profile_id.clone();
         let profile = if let Some((_, active)) = pending.get(&profile_id) {
+            // A package can already point at a new on-disk target. Its lock
+            // cannot authorize reuse of the previous generation's credentials.
+            if matches!(self.purpose, ProfilePurpose::Package(_)) {
+                return Err(CredentialError::Message(
+                    "package credential update pending reload".into(),
+                ));
+            }
             active.clone()
         } else {
             let store = tokio::task::spawn_blocking(move || load_credential_store_at(&path))

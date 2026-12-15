@@ -616,26 +616,32 @@ fn verify_confirmations(
     Ok(())
 }
 
-pub(super) fn validate_credential_profile(
+/// Acquire after the config transaction and keep the guard through its save
+/// so cooperating profile writers cannot invalidate the checked material.
+pub(super) fn lock_and_validate_credential_profile(
     home: &std::path::Path,
     instance: &ConnectorInstanceConfigFile,
     lock: &PackageLock,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<crate::config::CredentialStoreLock>> {
     let Some(profile_id) = &instance.credential_profile else {
-        return lock.validate_credential(None);
+        lock.validate_credential(None)?;
+        return Ok(None);
     };
-    let store =
-        crate::config::load_credential_store_at(&crate::config::credential_store_path(home))
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "cannot validate connector credentials; check the Holon credential store"
-                )
-            })?;
+    let path = crate::config::credential_store_path(home);
+    let guard = crate::config::CredentialStoreLock::acquire_blocking(
+        &path,
+        std::time::Duration::from_secs(10),
+    )
+    .map_err(|_| anyhow::anyhow!("cannot lock the Holon credential store"))?;
+    let store = crate::config::load_credential_store_at(&path).map_err(|_| {
+        anyhow::anyhow!("cannot validate connector credentials; check the Holon credential store")
+    })?;
     let profile = store
         .profiles
         .get(profile_id)
         .ok_or_else(|| anyhow::anyhow!("connector credential profile is missing"))?;
-    lock.validate_credential(Some(profile))
+    lock.validate_credential(Some(profile))?;
+    Ok(Some(guard))
 }
 
 /// `POST /control/connectors/{connector_id}/upgrade`: switch a package-backed
@@ -1004,7 +1010,8 @@ fn commit_package_switch(
     instance
         .validate(connector_id)
         .map_err(package_edit_error)?;
-    validate_credential_profile(home, instance, target_lock).map_err(package_edit_error)?;
+    let credential_guard = lock_and_validate_credential_profile(home, instance, target_lock)
+        .map_err(package_edit_error)?;
     let audit = json!({
         "source": audit_source,
         "agent_id": Value::Null,
@@ -1020,6 +1027,7 @@ fn commit_package_switch(
     connectors::save_audited_connector_change(state, None, audit, || {
         transaction.save_with_outcome(&stored)
     })?;
+    drop(credential_guard);
     // Evict the regenerable catalog cache so the next sync, listing, or
     // tool call builds from the new package version.
     if let Err(error) = holon_runtime::mcp::schema::remove_installation_cache(home, connector_id) {
@@ -1462,14 +1470,28 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         put_profile(&app, "billing-prod").await;
         put_package_definition(&app, "billing", "1.0.0", Some("billing-prod")).await;
+        // Hold the config transaction across a concurrent profile replacement.
+        let config_path = home.path().join("config.json");
+        let before = fs::read(&config_path).unwrap();
+        let transaction = PersistedConfigTransaction::begin(&config_path).unwrap();
+        definition["credential_profile"] = json!("billing-prod");
+        definition["version"] = json!("2.0.0");
+        let body = definition.to_string();
+        let mut save = Box::pin(request_json(&app, "PUT", url, Some(&body)));
+        let wait = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, &mut save).await.is_err());
+        let guard = crate::config::CredentialStoreLock::acquire_blocking(&path, wait).unwrap();
         // A hand edit replaces the named profile with Basic material.
         let mut store: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         store["profiles"]["billing-prod"] =
             json!({"kind":"api_key","username":"fixture","password":"fixture"});
         fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
-        definition["credential_profile"] = json!("billing-prod");
-        let (status, _) = request_json(&app, "PUT", url, Some(&definition.to_string())).await;
+        drop(transaction);
+        assert!(tokio::time::timeout(wait, &mut save).await.is_err());
+        drop(guard);
+        let (status, _) = save.await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(fs::read(config_path).unwrap(), before);
         let upgrade = r#"{"to":"2.0.0","confirm":true,"confirm_target":"https://api.billing-v2.example.com"}"#;
         let (status, _) =
             request_json(&app, "POST", &format!("{url}/upgrade"), Some(upgrade)).await;

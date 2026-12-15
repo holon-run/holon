@@ -36,7 +36,7 @@ fn install(home: &Path, endpoint: &str, auth: &str) -> anyhow::Result<()> {
 #[tokio::test]
 async fn package_credentials_reject_mismatches_before_requests_and_follow_rotation(
 ) -> anyhow::Result<()> {
-    let home = tempfile::tempdir()?;
+    let (home, host) = crate::runtime::http_test_support::test_host();
     let home = home.path();
     let socket = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", socket.local_addr()?);
@@ -60,7 +60,7 @@ async fn package_credentials_reject_mismatches_before_requests_and_follow_rotati
     }))?;
     let mut bound = anonymous.clone();
     bound.credential_profile = Some(PROFILE_ID.into());
-    let lock = Arc::default();
+    let lock = host.inner.mcp_host.credential_lock.clone();
     let call = |instance| {
         invoke_at(
             home,
@@ -116,15 +116,47 @@ async fn package_credentials_reject_mismatches_before_requests_and_follow_rotati
     );
     assert_eq!(call(&bound).await?["data"]["auth"], "Bearer rotated");
     profile.username = Some("u".into());
-    write_profile(home, profile)?;
+    write_profile(home, profile.clone())?;
     assert!(provider.credentials().await.is_err());
     assert!(call(&bound).await.is_err());
+    write_profile(home, bearer_profile())?;
+    // Keep the previous bearer pending by forcing a runtime reload failure.
+    let config = home.join("config.json");
+    let original = fs::read(&config)?;
+    fs::write(&config, "{")?;
+    host.update_runtime_credential(PROFILE_ID, Some(profile.clone()))
+        .await?;
+    assert!(lock.lock().await.contains_key(PROFILE_ID));
+    assert!(provider.credentials().await.is_err());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while host.config_reload_status().state != crate::host::ConfigReloadState::Failed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(provider.credentials().await.is_err());
+    assert!(call(&bound).await.is_err());
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    fs::write(config, original)?;
+    profile.username = None;
+    profile.material = "replacement".into();
+    let (_, generation) = host
+        .update_runtime_credential(PROFILE_ID, Some(profile))
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while host.config_reload_status().completed_generation < generation {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert_eq!(call(&bound).await?["data"]["auth"], "Bearer replacement");
     install(home, &endpoint, "none")?;
     write_profile(home, bearer_profile())?;
     assert!(call(&bound).await.is_err());
-    assert_eq!(reads.load(Ordering::SeqCst), 2);
-    assert_eq!(call(&anonymous).await?["data"]["auth"], Value::Null);
     assert_eq!(reads.load(Ordering::SeqCst), 3);
+    assert_eq!(call(&anonymous).await?["data"]["auth"], Value::Null);
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
     server.abort();
+    host.shutdown().await?;
     Ok(())
 }

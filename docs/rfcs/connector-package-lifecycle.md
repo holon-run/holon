@@ -74,7 +74,11 @@ out of scope here. Source spec: issue #5351 and the "规格定稿 · A" and
    (`source`, `id`, exact `version`), referencing the profile by name only.
    Instance save, switch commit, and runtime credential reads (including
    same-name rotations) check the actual profile against the verified target
-   lock. A confirmed switch to `none` clears the instance reference without
+   lock. Save and switch hold the credential store lock through commit when
+   reading a profile. While a runtime credential update awaits successful
+   reload, package requests using that profile fail before dispatch rather
+   than sending the previous token to a potentially new target.
+   A confirmed switch to `none` clears the instance reference without
    deleting the shared profile.
 4. **Bind the agent explicitly** to the instance, naming the granted tools
    and events. Only an explicit binding makes a tool callable.

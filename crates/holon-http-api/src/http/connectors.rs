@@ -272,9 +272,9 @@ fn grant_summary(grant: &ConnectorBindingConfigFile) -> ConnectorBindingSummary 
 fn validate_credential_binding(
     home: &std::path::Path,
     installation: &ConnectorInstanceConfigFile,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<crate::config::CredentialStoreLock>> {
     if installation.transport.is_mcp() {
-        return Ok(());
+        return Ok(None);
     }
     if let crate::config::ConnectorTransportConfigFile::Package {
         source,
@@ -283,14 +283,14 @@ fn validate_credential_binding(
     } = &installation.transport
     {
         let package = holon_runtime::mcp::packages::load_package(home, *source, id, version)?;
-        return super::connector_packages::validate_credential_profile(
+        return super::connector_packages::lock_and_validate_credential_profile(
             home,
             installation,
             &package.lock,
         );
     }
     let Some(profile_id) = &installation.credential_profile else {
-        return Ok(());
+        return Ok(None);
     };
     let store = load_credential_store_at(&credential_store_path(home)).map_err(|_| {
         anyhow::anyhow!("cannot validate connector credentials; check the Holon credential store")
@@ -301,7 +301,8 @@ fn validate_credential_binding(
              granting the connector"
         )
     })?;
-    validate_http_connector_credential_profile(profile, &installation.transport)
+    validate_http_connector_credential_profile(profile, &installation.transport)?;
+    Ok(None)
 }
 
 fn get_installation<'a>(
@@ -542,8 +543,10 @@ fn definition_put_blocking(
         );
     }
     definition.validate(connector_id).map_err(edit_error)?;
-    validate_credential_binding(&home, &definition).map_err(edit_error)?;
+    // Keep the package credential guard outside the closure through config save.
+    let mut _credential_guard = None;
     commit_connector_mutation(state, None, |connectors| {
+        _credential_guard = validate_credential_binding(&home, &definition)?;
         let existing = connectors.instances.get(connector_id);
         // An overwrite cannot undo a disable already committed by another writer.
         definition.enabled &= existing.is_none_or(|installation| installation.enabled);
@@ -720,9 +723,10 @@ fn binding_upsert_blocking(
         tools = vec!["*".to_owned()];
     }
     let home = state.host.config().home_dir.clone();
+    let mut _credential_guard = None;
     commit_connector_mutation(state, Some(agent_id), |connectors| {
         let installation = get_installation(connectors, connector_id)?.clone();
-        validate_credential_binding(&home, &installation)?;
+        _credential_guard = validate_credential_binding(&home, &installation)?;
         connectors.upsert_binding(agent_id, connector_id, &tools, &events)?;
         let scopes = events
             .iter()
