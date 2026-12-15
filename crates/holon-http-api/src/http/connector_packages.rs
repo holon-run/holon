@@ -445,6 +445,9 @@ pub(super) async fn uninstall(
     let state_for_remove = state.clone();
     let (id_for_remove, version_for_remove) = (id.clone(), version.clone());
     super::connectors::spawn_config_task(move || {
+        // Cancellation detaches this task. Keep the gate until removal
+        // finishes so a switch cannot bind the package in the meantime.
+        let _gate = gate;
         packages::uninstall_package(
             &state_for_remove.host.config().home_dir,
             source_kind,
@@ -454,7 +457,6 @@ pub(super) async fn uninstall(
         .map_err(error_response)
     })
     .await?;
-    drop(gate);
     append_package_audit(
         &state,
         json!({
@@ -1728,6 +1730,73 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["removed"], true);
         let (status, body) = rollback.await.unwrap();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "package_unavailable");
+        assert_eq!(persisted_version(home.path()), "2.0.0");
+    }
+
+    #[test]
+    fn cancelling_delete_keeps_the_gate_until_removal_finishes() {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(cancel_queued_delete());
+    }
+
+    async fn cancel_queued_delete() {
+        // Park the only blocking worker after all previously queued tasks.
+        async fn park_worker() -> std::sync::mpsc::Sender<()> {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            ready.await.unwrap();
+            release
+        }
+
+        let _lock = lock_origin().await;
+        let home = tempdir().unwrap();
+        let (origin, _, _server) = serve_catalog(billing_index(), billing_files()).await;
+        let _env = OriginGuard::new(&origin);
+        let state = test_state(home.path());
+        let gates = state.connector_catalog_gates.clone();
+        let app = router(state);
+        install_billing(&app, "1.0.0").await;
+        install_billing(&app, "2.0.0").await;
+        put_profile(&app, "billing-prod").await;
+        put_package_definition(&app, "billing", "2.0.0", Some("billing-prod")).await;
+
+        let mut delete = Box::pin(request_json(
+            &app,
+            "DELETE",
+            "/api/control/connector-packages/official/billing/1.0.0",
+            Some("{}"),
+        ));
+        let check = park_worker().await;
+        assert!(futures_util::poll!(&mut delete).is_pending());
+        check.send(()).unwrap();
+        // The reference check is done. Queue removal and cancel the request
+        // before the worker can touch the filesystem.
+        let remove = park_worker().await;
+        assert!(futures_util::poll!(&mut delete).is_pending());
+        drop(delete);
+        let key = package_gate_key(ConnectorPackageSource::Official, "billing", "1.0.0");
+        let mut acquire = Box::pin(gates.lock(&key));
+        assert!(futures_util::poll!(&mut acquire).is_pending());
+        remove.send(()).unwrap();
+        drop(acquire.await);
+
+        let (status, body) = request_json(
+            &app,
+            "POST",
+            "/api/control/connectors/billing/rollback",
+            Some(r#"{"to":"1.0.0","confirm":true,"confirm_target":"https://api.billing.example.com"}"#),
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "package_unavailable");
         assert_eq!(persisted_version(home.path()), "2.0.0");
