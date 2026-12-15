@@ -22,6 +22,7 @@ import { AgentStatusIndicator } from "../../components/ui/StatusChip";
 import {
   agentHasUnreadOrAttention,
   formatShortcutHint,
+  handleDialogTabTrap,
   isApplePlatform,
   isImeComposing,
   type BriefReadSummary,
@@ -401,6 +402,19 @@ function CommandIcon({ icon }: { icon: QuickSwitcherCommandItem["icon"] }) {
   }
 }
 
+export function resolveQuickSwitcherActiveIndex(
+  items: readonly Pick<QuickSwitcherItem, "key">[],
+  activeKey: string | null,
+  fallbackIndex: number,
+): number {
+  if (items.length === 0) return 0;
+  if (activeKey !== null) {
+    const matchedIndex = items.findIndex((item) => item.key === activeKey);
+    if (matchedIndex >= 0) return matchedIndex;
+  }
+  return Math.min(Math.max(0, fallbackIndex), items.length - 1);
+}
+
 export function QuickSwitcherModal({
   open,
   agents,
@@ -423,10 +437,13 @@ export function QuickSwitcherModal({
 }: QuickSwitcherModalProps) {
   const { t } = useTranslation();
   const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [selection, setSelection] = useState<{ key: string | null; index: number }>({ key: null, index: 0 });
+  const dialogCardRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const skipRestoreFocusRef = useRef(false);
   const apple = useMemo(() => isApplePlatform(), []);
 
   const commands = useMemo<QuickSwitcherCommandItem[]>(() => {
@@ -598,43 +615,65 @@ export function QuickSwitcherModal({
     [sections],
   );
 
+  const activeIndex = resolveQuickSwitcherActiveIndex(flatItems, selection.key, selection.index);
+  const activeItem = flatItems[activeIndex];
+
   useEffect(() => {
-    if (!open) return;
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setQuery("");
-    setActiveIndex(0);
-    const frame = requestAnimationFrame(() => {
-      inputRef.current?.focus();
-    });
-    return () => cancelAnimationFrame(frame);
+    if (open) {
+      if (!wasOpenRef.current) {
+        previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        skipRestoreFocusRef.current = false;
+        setQuery("");
+        setSelection({ key: null, index: 0 });
+        inputRef.current?.focus();
+      }
+      wasOpenRef.current = true;
+      return undefined;
+    }
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const target = previousFocusRef.current;
+      previousFocusRef.current = null;
+      const shouldRestore = !skipRestoreFocusRef.current;
+      skipRestoreFocusRef.current = false;
+      if (shouldRestore && target && target.isConnected) {
+        target.focus();
+      }
+    }
+    return undefined;
   }, [open]);
 
   useEffect(() => {
-    setActiveIndex(0);
-  }, [query]);
-
-  useEffect(() => {
     if (!open) return;
-    const clamped = Math.min(activeIndex, Math.max(0, flatItems.length - 1));
-    if (clamped !== activeIndex) setActiveIndex(clamped);
-  }, [activeIndex, flatItems.length, open]);
+    const nextKey = activeItem?.key ?? null;
+    if (selection.key !== nextKey || selection.index !== activeIndex) {
+      setSelection({ key: nextKey, index: activeIndex });
+    }
+  }, [activeIndex, activeItem?.key, open, selection.index, selection.key]);
 
   useEffect(() => {
     if (!open) return;
     const activeEl = listRef.current?.querySelector<HTMLElement>('[data-switcher-active="true"]');
     activeEl?.scrollIntoView({ block: "nearest" });
-  }, [activeIndex, open, flatItems.length]);
+  }, [activeIndex, activeItem?.key, open, flatItems.length]);
 
   if (!open) return null;
 
-  function dismiss() {
-    onClose();
-    requestAnimationFrame(() => {
-      previousFocusRef.current?.focus();
-    });
+  function stepSelection(delta: 1 | -1) {
+    if (flatItems.length === 0) return;
+    const nextIdx = (activeIndex + delta + flatItems.length) % flatItems.length;
+    const nextItem = flatItems[nextIdx];
+    setSelection({ key: nextItem?.key ?? null, index: nextIdx });
+  }
+
+  function clearQueryAndFocusInput() {
+    setQuery("");
+    setSelection({ key: null, index: 0 });
+    inputRef.current?.focus();
   }
 
   function executeItem(item: QuickSwitcherItem) {
+    skipRestoreFocusRef.current = true;
     onClose();
     if (item.kind === "agent") {
       onSelectAgent(item.agentId, {
@@ -667,42 +706,26 @@ export function QuickSwitcherModal({
       aria-modal="true"
       aria-label={t("shortcuts.quickSwitcher")}
       onClick={(event) => {
-        if (event.target === event.currentTarget) dismiss();
+        if (event.target === event.currentTarget) onClose();
       }}
       onKeyDown={(event) => {
-        if (isImeComposing(event)) return;
+        if (event.defaultPrevented || isImeComposing(event)) return;
+        if (event.key === "Tab") {
+          handleDialogTabTrap(event, dialogCardRef.current);
+          return;
+        }
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
           if (query.trim()) {
-            setQuery("");
-            inputRef.current?.focus();
+            clearQueryAndFocusInput();
           } else {
-            dismiss();
+            onClose();
           }
-          return;
-        }
-        if (event.key === "ArrowDown" || (event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === "n")) {
-          if (flatItems.length === 0) return;
-          event.preventDefault();
-          setActiveIndex((prev) => (prev + 1) % flatItems.length);
-          return;
-        }
-        if (event.key === "ArrowUp" || (event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === "p")) {
-          if (flatItems.length === 0) return;
-          event.preventDefault();
-          setActiveIndex((prev) => (prev - 1 + flatItems.length) % flatItems.length);
-          return;
-        }
-        if (event.key === "Enter") {
-          const selected = flatItems[activeIndex];
-          if (!selected) return;
-          event.preventDefault();
-          executeItem(selected);
         }
       }}
     >
-      <div className="modal-card quick-switcher-modal">
+      <div className="modal-card quick-switcher-modal" ref={dialogCardRef}>
         <div className="quick-switcher-input-bar">
           <Search size={16} className="quick-switcher-search-icon" aria-hidden="true" />
           <input
@@ -711,21 +734,43 @@ export function QuickSwitcherModal({
             role="combobox"
             aria-expanded="true"
             aria-controls="quick-switcher-listbox"
-            aria-activedescendant={flatItems[activeIndex] ? `qs-option-${activeIndex}` : undefined}
+            aria-activedescendant={activeItem ? `qs-option-${activeIndex}` : undefined}
             aria-label={t("shortcuts.quickSwitcherPlaceholder")}
             placeholder={t("shortcuts.quickSwitcherPlaceholder")}
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setSelection({ key: null, index: 0 });
+            }}
+            onKeyDown={(event) => {
+              if (event.defaultPrevented || isImeComposing(event)) return;
+              const noMod = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+              const ctrlOnly = event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
+              if ((noMod && event.key === "ArrowDown") || (ctrlOnly && event.key.toLowerCase() === "n")) {
+                if (flatItems.length === 0) return;
+                event.preventDefault();
+                stepSelection(1);
+                return;
+              }
+              if ((noMod && event.key === "ArrowUp") || (ctrlOnly && event.key.toLowerCase() === "p")) {
+                if (flatItems.length === 0) return;
+                event.preventDefault();
+                stepSelection(-1);
+                return;
+              }
+              if (noMod && event.key === "Enter") {
+                if (!activeItem) return;
+                event.preventDefault();
+                executeItem(activeItem);
+              }
+            }}
           />
           {query ? (
             <button
               type="button"
               className="quick-switcher-clear"
               aria-label={t("modelUi.clearSearch")}
-              onClick={() => {
-                setQuery("");
-                inputRef.current?.focus();
-              }}
+              onClick={clearQueryAndFocusInput}
             >
               <X size={14} aria-hidden="true" />
             </button>
@@ -769,7 +814,14 @@ export function QuickSwitcherModal({
                         data-switcher-agent-id={item.agentId}
                         className={`quick-switcher-item${isActive ? " is-active" : ""}`}
                         onMouseMove={() => {
-                          if (activeIndex !== idx) setActiveIndex(idx);
+                          if (selection.key !== item.key || activeIndex !== idx) {
+                            setSelection({ key: item.key, index: idx });
+                          }
+                        }}
+                        onFocus={() => {
+                          if (selection.key !== item.key || activeIndex !== idx) {
+                            setSelection({ key: item.key, index: idx });
+                          }
                         }}
                         onClick={() => executeItem(item)}
                       >
@@ -824,7 +876,14 @@ export function QuickSwitcherModal({
                         data-switcher-action="search-messages"
                         className={`quick-switcher-item is-command${isActive ? " is-active" : ""}`}
                         onMouseMove={() => {
-                          if (activeIndex !== idx) setActiveIndex(idx);
+                          if (selection.key !== item.key || activeIndex !== idx) {
+                            setSelection({ key: item.key, index: idx });
+                          }
+                        }}
+                        onFocus={() => {
+                          if (selection.key !== item.key || activeIndex !== idx) {
+                            setSelection({ key: item.key, index: idx });
+                          }
                         }}
                         onClick={() => executeItem(item)}
                       >
@@ -854,7 +913,14 @@ export function QuickSwitcherModal({
                       data-switcher-command={item.id}
                       className={`quick-switcher-item is-command${isActive ? " is-active" : ""}`}
                       onMouseMove={() => {
-                        if (activeIndex !== idx) setActiveIndex(idx);
+                        if (selection.key !== item.key || activeIndex !== idx) {
+                          setSelection({ key: item.key, index: idx });
+                        }
+                      }}
+                      onFocus={() => {
+                        if (selection.key !== item.key || activeIndex !== idx) {
+                          setSelection({ key: item.key, index: idx });
+                        }
                       }}
                       onClick={() => executeItem(item)}
                     >

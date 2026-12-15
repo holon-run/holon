@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import {
   SHORTCUT_DEFINITIONS,
+  handleDialogTabTrap,
   isApplePlatform,
   isImeComposing,
   type ShortcutCategory,
@@ -25,27 +26,33 @@ const CATEGORY_TITLE_KEYS: Record<ShortcutCategory, string> = {
 
 export function ShortcutHelpModal({ open, onClose }: ShortcutHelpModalProps) {
   const { t } = useTranslation();
+  const dialogCardRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
   const apple = useMemo(() => isApplePlatform(), []);
 
   useEffect(() => {
-    if (!open) return;
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const frame = requestAnimationFrame(() => {
-      closeButtonRef.current?.focus();
-    });
-    return () => cancelAnimationFrame(frame);
+    if (open) {
+      if (!wasOpenRef.current) {
+        previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        closeButtonRef.current?.focus();
+      }
+      wasOpenRef.current = true;
+      return undefined;
+    }
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const target = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (target && target.isConnected) {
+        target.focus();
+      }
+    }
+    return undefined;
   }, [open]);
 
   if (!open) return null;
-
-  function dismiss() {
-    onClose();
-    requestAnimationFrame(() => {
-      previousFocusRef.current?.focus();
-    });
-  }
 
   return (
     <div
@@ -54,18 +61,22 @@ export function ShortcutHelpModal({ open, onClose }: ShortcutHelpModalProps) {
       aria-modal="true"
       aria-label={t("shortcuts.shortcutHelp")}
       onClick={(event) => {
-        if (event.target === event.currentTarget) dismiss();
+        if (event.target === event.currentTarget) onClose();
       }}
       onKeyDown={(event) => {
-        if (isImeComposing(event)) return;
+        if (event.defaultPrevented || isImeComposing(event)) return;
+        if (event.key === "Tab") {
+          handleDialogTabTrap(event, dialogCardRef.current);
+          return;
+        }
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
-          dismiss();
+          onClose();
         }
       }}
     >
-      <div className="modal-card shortcut-help-modal">
+      <div className="modal-card shortcut-help-modal" ref={dialogCardRef}>
         <div className="modal-head shortcut-help-head">
           <div className="shortcut-help-title">
             <Keyboard size={17} aria-hidden="true" />
@@ -79,7 +90,7 @@ export function ShortcutHelpModal({ open, onClose }: ShortcutHelpModalProps) {
             type="button"
             className="modal-close"
             aria-label={t("common.close")}
-            onClick={dismiss}
+            onClick={onClose}
           >
             <X size={16} aria-hidden="true" />
           </button>

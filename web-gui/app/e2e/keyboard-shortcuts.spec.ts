@@ -113,7 +113,11 @@ test.beforeEach(async ({ context }, info) => {
   ]);
 });
 
-test("Quick Switcher finds and switches agents, auto-focuses composer, and supports commands and search fallback", async ({ page }) => {
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("Quick Switcher finds and switches agents, respects clear/option Tab+Enter focus, and restores focus on close", async ({ page }) => {
   await setupMultiAgentFixture(page);
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto("/agents/bootstrap-agent/conversation");
@@ -127,24 +131,42 @@ test("Quick Switcher finds and switches agents, auto-focuses composer, and suppo
   await expect(input).toBeFocused();
   // Attention agent (holon-qa) is surfaced at slot 0 ahead of current agent
   await expect(dialog.locator('[data-switcher-active="true"]')).toHaveAttribute("data-switcher-agent-id", "holon-qa");
-  await page.screenshot({ path: "/tmp/holon-quick-switcher.png" });
 
-  // Press Enter to jump straight to holon-qa and auto-focus its composer
+  // Press Enter in combobox to jump straight to holon-qa and auto-focus its composer
   await page.keyboard.press("Enter");
   await expect(dialog).toBeHidden();
   await expect(page).toHaveURL(/\/agents\/holon-qa\/conversation/);
   await expect(page.locator(".composer textarea")).toBeFocused();
 
-  // Open Quick Switcher again while still focused in composer -> search subsequence "ops" -> Enter
+  // Open Quick Switcher while focused in composer -> type "ops" -> Tab to clear button -> Enter only clears query
   await page.keyboard.press("ControlOrMeta+k");
   await expect(dialog).toBeVisible();
+  await expect(input).toBeFocused();
   await input.fill("ops");
-  await expect(dialog.locator('[data-switcher-active="true"]')).toHaveAttribute("data-switcher-agent-id", "ops-runner");
+  const clearButton = dialog.locator(".quick-switcher-clear");
+  await expect(clearButton).toBeVisible();
+  await page.keyboard.press("Tab");
+  await expect(clearButton).toBeFocused();
   await page.keyboard.press("Enter");
+  await expect(dialog).toBeVisible();
+  await expect(input).toHaveValue("");
+  await expect(input).toBeFocused();
+  await expect(page).toHaveURL(/\/agents\/holon-qa\/conversation/);
+
+  // Type "ops", Tab past clear button to the ops-runner option, and press Enter for native option activation
+  await input.fill("ops");
+  await page.keyboard.press("Tab");
+  await expect(clearButton).toBeFocused();
+  await page.keyboard.press("Tab");
+  const opsOption = dialog.locator('[role="option"][data-switcher-agent-id="ops-runner"]');
+  await expect(opsOption).toBeFocused();
+  await expect(opsOption).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("Enter");
+  await expect(dialog).toBeHidden();
   await expect(page).toHaveURL(/\/agents\/ops-runner\/conversation/);
   await expect(page.locator(".composer textarea")).toBeFocused();
 
-  // Escape clears search first, then closes modal on second press
+  // Escape clears search first, then closes modal on second press and restores focus to composer
   await page.keyboard.press("ControlOrMeta+k");
   await input.fill("nonexistent-xyz");
   await expect(dialog.locator('[data-switcher-action="search-messages"]')).toBeVisible();
@@ -153,6 +175,14 @@ test("Quick Switcher finds and switches agents, auto-focuses composer, and suppo
   await expect(dialog).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
+  await expect(page.locator(".composer textarea")).toBeFocused();
+
+  // Toggling Quick Switcher closed with a second Cmd/Ctrl+K also restores previous focus
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(dialog).toBeHidden();
+  await expect(page.locator(".composer textarea")).toBeFocused();
 
   // Command mode with > jumps directly to Settings -> Model Providers
   await page.keyboard.press("ControlOrMeta+k");
@@ -162,23 +192,120 @@ test("Quick Switcher finds and switches agents, auto-focuses composer, and suppo
   await expect(page).toHaveURL(/\/settings\?tab=providers/);
 });
 
-test("Alt+Up/Down cycles agents, Alt+Shift+Down jumps to attention, layout & help shortcuts work, and sidebar filter supports Enter", async ({ page }) => {
+test("Quick Switcher message search fallback fires once and does not replay stale query after manual search B + leave + return", async ({ page }) => {
+  await setupMultiAgentFixture(page);
+  const recordedSearchQueries: string[] = [];
+  await page.route("**/api/search", async (route) => {
+    const payload = route.request().postDataJSON() as { query?: string } | null;
+    const query = payload?.query ?? "";
+    recordedSearchQueries.push(query);
+    await route.fulfill({
+      status: 200,
+      json: {
+        query,
+        limit: 20,
+        results: [],
+        index_status: {
+          freshness: "fresh",
+          cursor: 1,
+          high_watermark: 1,
+          lag: 0,
+          indexing_needed: false,
+          results_may_be_incomplete: false,
+          consumption_was_limited: false,
+          skipped_error_count: 0,
+        },
+      },
+    });
+  });
+
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.goto("/agents/bootstrap-agent/conversation");
+  await expect(page.locator(".sidebar .agent-row")).toHaveCount(3);
+
+  // Trigger message search fallback for query A ("alpha-query") from Quick Switcher
+  await page.keyboard.press("ControlOrMeta+k");
+  const dialog = page.getByRole("dialog", { name: "Quick switcher" });
+  const switcherInput = dialog.getByRole("combobox");
+  await switcherInput.fill("alpha-query");
+  await expect(dialog.locator('[data-switcher-active="true"]')).toHaveAttribute("data-switcher-action", "search-messages");
+  await page.keyboard.press("Enter");
+
+  await expect(dialog).toBeHidden();
+  await expect(page).toHaveURL(/\/search\?q=alpha-query/);
+  const searchInput = page.locator(".search-query input");
+  await expect(searchInput).toHaveValue("alpha-query");
+  await expect.poll(() => recordedSearchQueries.length).toBe(1);
+  expect(recordedSearchQueries).toEqual(["alpha-query"]);
+
+  // Manually search B ("beta-query")
+  await searchInput.fill("beta-query");
+  await searchInput.press("Enter");
+  await expect(page).toHaveURL(/\/search\?q=beta-query/);
+  await expect.poll(() => recordedSearchQueries.length).toBe(2);
+  expect(recordedSearchQueries).toEqual(["alpha-query", "beta-query"]);
+
+  // Leave SearchPage to an agent, then return via Cmd/Ctrl+Shift+F
+  await page.locator('.sidebar .agent-row[data-sidebar-agent-id="holon-qa"]').click();
+  await expect(page).toHaveURL(/\/agents\/holon-qa\/conversation/);
+
+  await page.keyboard.press("ControlOrMeta+Shift+f");
+  await expect(page).toHaveURL(/\/search\?q=beta-query/);
+  await expect(page.locator(".search-query input")).toHaveValue("beta-query");
+  // Wait briefly to confirm no delayed replay of "alpha-query" occurs
+  await page.waitForTimeout(150);
+  expect(recordedSearchQueries).toEqual(["alpha-query", "beta-query"]);
+});
+
+test("Alt+Up/Down preserves editable native input, cycles agents outside inputs, sidebar filter guards modifiers & exposes active item, and dialogs block Cmd/Ctrl+K", async ({ page }) => {
   await setupMultiAgentFixture(page);
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto("/agents/bootstrap-agent/conversation");
   await expect(page.locator(".sidebar .agent-row")).toHaveCount(3);
 
-  // Focus composer first, then verify Alt+ArrowDown still cycles to the next agent seamlessly
-  await page.locator(".composer textarea").focus();
+  // Inside composer textarea, Alt+Arrow and Alt+Shift+Arrow must NOT switch agents or preventDefault
+  const composer = page.locator(".composer textarea");
+  await composer.fill("first line\nsecond line");
+  await composer.focus();
+  await page.evaluate(() => {
+    const recorded: Array<{ key: string; altKey: boolean; shiftKey: boolean; defaultPrevented: boolean }> = [];
+    (window as unknown as { __recordedEditableAltKeys?: typeof recorded }).__recordedEditableAltKeys = recorded;
+    window.addEventListener("keydown", (event) => {
+      if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+        recorded.push({
+          key: event.key,
+          altKey: event.altKey,
+          shiftKey: event.shiftKey,
+          defaultPrevented: event.defaultPrevented,
+        });
+      }
+    });
+  });
+
+  await page.keyboard.press("Alt+ArrowDown");
+  await page.keyboard.press("Alt+ArrowUp");
+  await page.keyboard.press("Alt+Shift+ArrowDown");
+  await page.keyboard.press("Alt+Shift+ArrowUp");
+
+  await expect(page).toHaveURL(/\/agents\/bootstrap-agent\/conversation/);
+  await expect(composer).toBeFocused();
+  const recordedAltKeys = await page.evaluate(
+    () => (window as unknown as { __recordedEditableAltKeys: Array<{ key: string; defaultPrevented: boolean }> }).__recordedEditableAltKeys,
+  );
+  expect(recordedAltKeys).toHaveLength(4);
+  expect(recordedAltKeys.every((entry) => entry.defaultPrevented === false)).toBe(true);
+
+  // Outside editable targets, Alt+ArrowDown and Alt+Shift+ArrowDown cycle agents normally
+  await composer.blur();
   await page.keyboard.press("Alt+ArrowDown");
   await expect(page).toHaveURL(/\/agents\/holon-qa\/conversation/);
-  await expect(page.locator(".composer textarea")).toBeFocused();
+  await expect(composer).toBeFocused();
 
-  // Alt+ArrowDown again moves to ops-runner
+  await composer.blur();
   await page.keyboard.press("Alt+ArrowDown");
   await expect(page).toHaveURL(/\/agents\/ops-runner\/conversation/);
 
-  // Alt+Shift+ArrowDown jumps straight to attention agent (holon-qa)
+  await composer.blur();
   await page.keyboard.press("Alt+Shift+ArrowDown");
   await expect(page).toHaveURL(/\/agents\/holon-qa\/conversation/);
 
@@ -195,21 +322,34 @@ test("Alt+Up/Down cycles agents, Alt+Shift+Down jumps to attention, layout & hel
   await expect(shell).toHaveAttribute("data-panel", initialPanel === "open" ? "closed" : "open");
 
   // Shift+Escape focuses composer even after focus moved elsewhere
-  await page.locator(".sidebar .agent-filter").focus();
-  await page.locator(".sidebar .agent-filter").blur();
+  const sidebarFilter = page.locator(".sidebar .agent-filter");
+  await sidebarFilter.focus();
+  await sidebarFilter.blur();
   await page.keyboard.press("Shift+Escape");
-  await expect(page.locator(".composer textarea")).toBeFocused();
+  await expect(composer).toBeFocused();
 
-  // Cmd/Ctrl+/ opens Shortcut Cheatsheet modal and Escape closes it
+  // Cmd/Ctrl+/ opens Shortcut Cheatsheet; Cmd/Ctrl+K must NOT bypass open dialog; Cmd/Ctrl+/ closes and restores focus
   await page.keyboard.press("ControlOrMeta+/");
   const cheatsheet = page.getByRole("dialog", { name: "Keyboard shortcuts" });
   await expect(cheatsheet).toBeVisible();
-  await page.screenshot({ path: "/tmp/holon-shortcut-cheatsheet.png" });
-  await page.keyboard.press("Escape");
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(page.getByRole("dialog", { name: "Quick switcher" })).toBeHidden();
+  await expect(cheatsheet).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+/");
   await expect(cheatsheet).toBeHidden();
+  await expect(composer).toBeFocused();
 
-  // Sidebar .agent-filter supports typing + Enter to jump and clear filter
-  const sidebarFilter = page.locator(".sidebar .agent-filter");
+  // Sidebar .agent-filter ignores Alt/Shift+ArrowDown, exposes active item via aria-activedescendant on ArrowDown, and Enter navigates
+  await sidebarFilter.focus();
+  await page.keyboard.press("Alt+ArrowDown");
+  await page.keyboard.press("Shift+ArrowDown");
+  await expect(sidebarFilter).not.toHaveAttribute("aria-activedescendant", /.+/);
+
+  await page.keyboard.press("ArrowDown");
+  const activeDescendantId = await sidebarFilter.getAttribute("aria-activedescendant");
+  expect(activeDescendantId).toBeTruthy();
+  await expect(page.locator(`#${activeDescendantId}`)).toHaveAttribute("data-kb-active", "true");
+
   await sidebarFilter.fill("ops");
   await sidebarFilter.press("Enter");
   await expect(page).toHaveURL(/\/agents\/ops-runner\/conversation/);

@@ -111,7 +111,7 @@ import { useConversationSession } from "../runtime/useConversationSession";
 import { useSelectedAgentRefresh } from "../runtime/useSelectedAgentRefresh";
 import { useRuntimeDashboard } from "../runtime/useRuntimeDashboard";
 import { useRosterHintStream } from "../runtime/useRosterHintStream";
-import type { AgentSummary, RouteKey, RuntimeConnection } from "../runtime/types";
+import type { AgentSummary, RouteKey, RuntimeConnection, RuntimeSearchOptions } from "../runtime/types";
 import { truncateToWidth } from "../lib/utils";
 import { isPlainLeftClick, pathForRoute, pushBrowserRoute, replaceBrowserRoute, routeFromLocation, searchQueryForLocation } from "./routes";
 
@@ -121,6 +121,10 @@ const primaryGlobalRoutes: Array<{ key: RouteKey; activeRoutes: RouteKey[]; labe
 ];
 
 const APP_WINDOW_TITLE = "Holon";
+
+function sidebarAgentDomId(agentId: string): string {
+  return `sidebar-agent-${encodeURIComponent(agentId).replace(/%/g, "_")}`;
+}
 
 // Keep the optional work objective compact below the agent name.
 // 40 units ~= 40 latin or 20 CJK glyphs at the 11px meta font.
@@ -628,11 +632,25 @@ export function App() {
         const trimmed = initialQuery.trim();
         searchRouteQuery.current = trimmed ? { q: trimmed } : {};
         setExternalSearchQuery((prev) => ({ text: trimmed, nonce: (prev?.nonce ?? 0) + 1 }));
+      } else if (route === "search") {
+        searchRouteQuery.current = searchQueryForLocation(window.location);
       }
       setRoute("search");
       pushBrowserRoute("search", selectedAgentId, undefined, searchRouteQuery.current);
     },
-    [selectedAgentId, setRoute],
+    [route, selectedAgentId, setRoute],
+  );
+
+  const consumeExternalSearchQuery = useCallback((nonce: number) => {
+    setExternalSearchQuery((prev) => (prev?.nonce === nonce ? undefined : prev));
+  }, []);
+
+  const handleSearchPageSearch = useCallback(
+    async (query: string, options?: RuntimeSearchOptions) => {
+      searchRouteQuery.current = searchQueryForLocation(window.location);
+      await runSearch(query, options);
+    },
+    [runSearch],
   );
 
   const handleToggleSidebarShortcut = useCallback(() => {
@@ -643,14 +661,20 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       const action = matchGlobalShortcut(event);
       if (!action) return;
 
       if (action === "quickSwitcher") {
         if (showCreateAgentModal || showOnboardingModal) return;
+        if (quickSwitcherOpen) {
+          event.preventDefault();
+          setQuickSwitcherOpen(false);
+          return;
+        }
+        if (shortcutHelpOpen || hasOpenDialog()) return;
         event.preventDefault();
-        setShortcutHelpOpen(false);
-        setQuickSwitcherOpen((prev) => !prev);
+        setQuickSwitcherOpen(true);
         return;
       }
 
@@ -760,6 +784,8 @@ export function App() {
       const nextRoute = routeFromLocation(window.location);
       if (nextRoute.route === "search") {
         searchRouteQuery.current = searchQueryForLocation(window.location);
+      } else {
+        setExternalSearchQuery(undefined);
       }
       if (nextRoute.route === "agent" && nextRoute.agentId) {
         setAgentNavigation(nextRoute.sourceRef || nextRoute.eventSeq ? {
@@ -876,7 +902,10 @@ export function App() {
   }, []);
 
   function openSettingsTab(tab: SettingsTabKey, options?: { replace?: boolean }) {
-    if (route === "search") searchRouteQuery.current = searchQueryForLocation(window.location);
+    if (route === "search") {
+      searchRouteQuery.current = searchQueryForLocation(window.location);
+      setExternalSearchQuery(undefined);
+    }
     rememberSettingsTab(tab);
     setActiveSettingsTab(tab);
     setAgentNavigation(null);
@@ -899,6 +928,7 @@ export function App() {
       return;
     }
     if (route === "search") searchRouteQuery.current = searchQueryForLocation(window.location);
+    if (nextRoute !== "search") setExternalSearchQuery(undefined);
     setAgentNavigation(null);
     setMobileNavOpen(false);
     setRoute(nextRoute);
@@ -906,12 +936,16 @@ export function App() {
   }
 
   function navigateSkill(skillId: string, agentId?: string) {
+    if (route === "search") searchRouteQuery.current = searchQueryForLocation(window.location);
+    setExternalSearchQuery(undefined);
     setMobileNavOpen(false);
     openSkill(skillId, agentId);
     pushBrowserRoute("skillDetail", skillId, undefined, undefined, agentId);
   }
 
   function navigateTemplate(catalogId: string) {
+    if (route === "search") searchRouteQuery.current = searchQueryForLocation(window.location);
+    setExternalSearchQuery(undefined);
     setMobileNavOpen(false);
     openTemplate(catalogId);
     pushBrowserRoute("templateDetail", undefined, catalogId);
@@ -922,7 +956,10 @@ export function App() {
     sourceRef?: string,
     context?: { incarnation?: number; fromAgentId?: string; focusComposer?: boolean },
   ) {
-    if (route === "search") searchRouteQuery.current = searchQueryForLocation(window.location);
+    if (route === "search") {
+      searchRouteQuery.current = searchQueryForLocation(window.location);
+      setExternalSearchQuery(undefined);
+    }
     setMobileNavOpen(false);
     if (computePanelLayout(window.innerWidth, true, false, navPreference, PANEL_DEFAULT).full) {
       setRightPanelOpen(false);
@@ -1127,7 +1164,10 @@ export function App() {
         key={agent.id}
       >
         <button
+          id={sidebarAgentDomId(agent.id)}
           className={`agent-row${isSubagent ? " is-subagent" : ""}${isSelected ? " is-selected" : ""}${isKbActive ? " is-kb-active" : ""} ${agent.lifecycle}`}
+          aria-current={isSelected ? "page" : undefined}
+          data-kb-active={isKbActive ? "true" : undefined}
           data-sidebar-agent-id={agent.id}
           title={`${agent.name ? `${agent.name} (${agent.id})` : agent.id}${viaText ? ` · ${viaText}` : ""}${attentionText ? ` · ${attentionText}${attention?.reason ? `: ${attention.reason}` : ""}` : ""}${childAttentionText ? ` · ${childAttentionText}` : ""} · ${agent.focusSummary} · ${status.title}${workSummary ? ` · ${workSummary}` : ""}`}
           type="button"
@@ -1199,6 +1239,15 @@ export function App() {
       </div>
     );
   };
+
+  const sidebarKbActiveTarget =
+    sidebarFilterFocused && (agentFilter.trim().length > 0 || sidebarFilterKeyNav)
+      ? navigableSidebarAgents[sidebarFilterActiveIndex]
+      : undefined;
+  const sidebarKbActiveDomId = sidebarKbActiveTarget ? sidebarAgentDomId(sidebarKbActiveTarget.agentId) : undefined;
+  const sidebarKbActiveLabel = sidebarKbActiveTarget
+    ? (sidebarRoster.displayNameById.get(sidebarKbActiveTarget.agentId) ?? sidebarKbActiveTarget.agentId)
+    : "";
 
   const canManageSelectedAgent = Boolean(
     selectedAgent
@@ -1340,6 +1389,8 @@ export function App() {
               ref={agentFilterInputRef}
               className="agent-filter"
               aria-label={t("rightPanel.filterAgents")}
+              aria-controls="sidebar-agent-list"
+              aria-activedescendant={sidebarKbActiveDomId}
               placeholder={t("rightPanel.filterAgents")}
               value={agentFilter}
               onFocus={() => setSidebarFilterFocused(true)}
@@ -1349,9 +1400,10 @@ export function App() {
               }}
               onChange={(event) => setAgentFilter(event.target.value)}
               onKeyDown={(event) => {
-                if (isImeComposing(event)) return;
+                if (event.defaultPrevented || isImeComposing(event)) return;
+                const hasNavModifier = event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
                 if (event.key === "ArrowDown") {
-                  if (navigableSidebarAgents.length === 0) return;
+                  if (hasNavModifier || navigableSidebarAgents.length === 0) return;
                   event.preventDefault();
                   const nextIdx = sidebarFilterKeyNav
                     ? (sidebarFilterActiveIndex + 1) % navigableSidebarAgents.length
@@ -1367,7 +1419,7 @@ export function App() {
                   return;
                 }
                 if (event.key === "ArrowUp") {
-                  if (navigableSidebarAgents.length === 0) return;
+                  if (hasNavModifier || navigableSidebarAgents.length === 0) return;
                   event.preventDefault();
                   const prevIdx = sidebarFilterKeyNav
                     ? (sidebarFilterActiveIndex - 1 + navigableSidebarAgents.length) % navigableSidebarAgents.length
@@ -1383,6 +1435,7 @@ export function App() {
                   return;
                 }
                 if (event.key === "Enter") {
+                  if (hasNavModifier) return;
                   const target = navigableSidebarAgents[sidebarFilterActiveIndex];
                   if (!target) return;
                   event.preventDefault();
@@ -1397,6 +1450,7 @@ export function App() {
                   return;
                 }
                 if (event.key === "Escape") {
+                  if (hasNavModifier) return;
                   event.preventDefault();
                   if (agentFilter) {
                     setAgentFilter("");
@@ -1407,6 +1461,9 @@ export function App() {
                 }
               }}
             />
+            <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+              {sidebarKbActiveLabel}
+            </span>
             {sidebarWorkspaceOptions.length > 1 ? (
               <select
                 className="agent-workspace-filter"
@@ -1423,7 +1480,7 @@ export function App() {
               </select>
             ) : null}
           </div>
-          <div className="agent-list" ref={agentListRef}>
+          <div id="sidebar-agent-list" className="agent-list" ref={agentListRef}>
             {bootstrap.agents.length === 0 ? (
               <div className="agent-list-state" role="status">
                 <strong>{loading ? t("status.syncing") : t("dashboard.noAgentsTitle")}</strong>
@@ -1511,8 +1568,11 @@ export function App() {
                               return (
                               <button
                                 key={`folded:${item.agentId}`}
+                                id={sidebarAgentDomId(item.agentId)}
                                 type="button"
                                 className={`agent-folded-row${isSelected ? " is-selected" : ""}${isFoldedKbActive ? " is-kb-active" : ""}`}
+                                aria-current={isSelected ? "page" : undefined}
+                                data-kb-active={isFoldedKbActive ? "true" : undefined}
                                 data-sidebar-agent-id={item.agentId}
                                 data-subagent-depth="1"
                                 title={`${item.name ? `${item.name} (${item.agentId})` : item.agentId}${viaText ? ` · ${viaText}` : ""} · ${item.postureReason}`}
@@ -1904,10 +1964,11 @@ export function App() {
             resultContentBySourceRef={searchResultContentBySourceRef}
             resultContentLoadingBySourceRef={searchResultContentLoadingBySourceRef}
             resultContentErrorBySourceRef={searchResultContentErrorBySourceRef}
-            onSearch={runSearch}
+            onSearch={handleSearchPageSearch}
             onLoadResultContent={loadSearchResultContent}
             onOpenAgent={navigateAgent}
             externalQuery={externalSearchQuery}
+            onConsumeExternalQuery={consumeExternalSearchQuery}
           />
         ) : null}
         {route === "skillDetail" ? (
