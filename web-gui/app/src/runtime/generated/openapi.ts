@@ -2521,6 +2521,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/connector-packages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List installed connector packages
+         * @description List packages in the local connector package store with their locked source, version, target, and auth type. Served from the local store only; no catalog access.
+         */
+        get: operations["listConnectorPackages"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the connector catalog
+         * @description Discover connector packages from the built-in catalog origin. Read-only discovery of ids, versions, targets, auth, capabilities, and operations; nothing is installed and no credentials are involved.
+         */
+        get: operations["listConnectorCatalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Install a connector package
+         * @description Download one catalog version into $HOLON_HOME/connector-packages after verifying every file against the index digests and checking client compatibility. Installing a package grants no tool permissions; instances, credential profiles, and agent bindings are separate explicit steps.
+         */
+        post: operations["installConnectorPackage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/{source}/{id}/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Uninstall a connector package
+         * @description Remove one installed package. Blocked with 409 package_in_use while any connector instance still references the exact version; credential profiles and other packages are never touched.
+         */
+        delete: operations["uninstallConnectorPackage"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/connectors": {
         parameters: {
             query?: never;
@@ -2593,6 +2673,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/connectors/{connector_id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Roll back a package-backed connector instance
+         * @description Switch a package-backed instance back to an already installed older version. The target is read from the local package store with no catalog access; the same diff and confirmation rules as upgrade apply before the atomic configuration switch.
+         */
+        post: operations["rollbackConnectorPackage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/connectors/{connector_id}/sessions": {
         parameters: {
             query?: never;
@@ -2647,6 +2747,26 @@ export interface paths {
          * @description Evict all pooled MCP tool sessions and cancel/rebuild all active MCP subscription poll/stream workers for the target connector instance without modifying binding generation, remote checkpoints, or connector configuration.
          */
         post: operations["restartConnectorSessions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connectors/{connector_id}/upgrade": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upgrade a package-backed connector instance
+         * @description Switch a package-backed instance to a newer catalog version. Without confirm this stages and verifies the target and returns the diff plus required confirmations; with confirm it installs the target package and commits the switch in one audited configuration transaction, keeping the old package for rollback. Target or auth changes and new operations covered by existing bindings require explicit item-by-item confirmation.
+         */
+        post: operations["upgradeConnectorPackage"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6255,6 +6375,28 @@ export interface components {
             bound: boolean;
             connector_id: string;
         };
+        /** CatalogListResponse */
+        ConnectorCatalogListResponse: {
+            connectors: {
+                id: string;
+                latest_version: string;
+                name: string;
+                summary: string;
+                versions: {
+                    auth_type: string;
+                    base_url: string;
+                    capabilities: string[];
+                    operations: {
+                        method: string;
+                        operation_id: string;
+                        path: string;
+                    }[];
+                    protocol: string;
+                    version: string;
+                }[];
+            }[];
+            origin: string;
+        };
         /** ConnectorDefinitionListResponse */
         ConnectorDefinitionListResponse: {
             instances: {
@@ -6405,6 +6547,23 @@ export interface components {
                 /** @constant */
                 transport: "jsonrpc";
                 url: string;
+            } | {
+                /** @description Connector package id from the catalog. */
+                id: string;
+                /**
+                 * @description Origin of an installed connector package under
+                 *      `$HOLON_HOME/connector-packages/`. The install path decides the source;
+                 *      a manifest never declares its own origin (stage 2 of #5351).
+                 * @enum {string}
+                 */
+                source: "official" | "custom";
+                /** @constant */
+                transport: "package";
+                /**
+                 * @description Exact locked package version; upgrades and rollbacks switch this
+                 *      only through an explicit, confirmed configuration transaction.
+                 */
+                version: string;
             });
             instance: {
                 /**
@@ -6553,7 +6712,186 @@ export interface components {
             /** @constant */
             transport: "jsonrpc";
             url: string;
+        } | {
+            /** @description Connector package id from the catalog. */
+            id: string;
+            /**
+             * @description Origin of an installed connector package under
+             *      `$HOLON_HOME/connector-packages/`. The install path decides the source;
+             *      a manifest never declares its own origin (stage 2 of #5351).
+             * @enum {string}
+             */
+            source: "official" | "custom";
+            /** @constant */
+            transport: "package";
+            /**
+             * @description Exact locked package version; upgrades and rollbacks switch this
+             *      only through an explicit, confirmed configuration transaction.
+             */
+            version: string;
         });
+        /** PackageInstallRequest */
+        ConnectorPackageInstallRequest: {
+            id: string;
+            /** @description Exact version; defaults to the latest catalog version. */
+            version?: string | null;
+        };
+        /**
+         * PackageInstallResponse
+         * @description Summary row for `list installed` responses.
+         */
+        ConnectorPackageInstallResponse: {
+            auth_type: string;
+            base_url: string;
+            capabilities: string[];
+            /** Format: uint */
+            files: number;
+            id: string;
+            /** Format: date-time */
+            installed_at?: string | null;
+            /** @description Present when the directory exists but its lock is unreadable. */
+            lock_error?: string | null;
+            name: string;
+            /** @description `installed` or `already_present` (same digests; idempotent). */
+            outcome: string;
+            protocol: string;
+            source: string;
+            summary: string;
+            version: string;
+        };
+        /** PackageListResponse */
+        ConnectorPackageListResponse: {
+            packages: {
+                auth_type: string;
+                base_url: string;
+                capabilities: string[];
+                /** Format: uint */
+                files: number;
+                id: string;
+                /** Format: date-time */
+                installed_at?: string | null;
+                /** @description Present when the directory exists but its lock is unreadable. */
+                lock_error?: string | null;
+                name: string;
+                protocol: string;
+                source: string;
+                summary: string;
+                version: string;
+            }[];
+        };
+        /** PackageSwitchRequest */
+        ConnectorPackageSwitchRequest: {
+            /**
+             * @description Item-by-item confirmation of new operations an existing binding
+             *      would cover after the switch (wildcard or pre-issued exact grants).
+             * @default []
+             */
+            allow_operations: string[];
+            /**
+             * @description Without `confirm` the request is a plan: it stages and verifies the
+             *      target and returns the diff plus required confirmations, changing
+             *      nothing. With `confirm` it commits the switch atomically.
+             * @default false
+             */
+            confirm: boolean;
+            /** @description Required when the auth type changes; must equal the new auth type. */
+            confirm_auth?: string | null;
+            /** @description Required when the target address changes; must equal the new base URL. */
+            confirm_target?: string | null;
+            /**
+             * @description Credential profile to use when the new package requires bearer auth
+             *      and the instance has no profile yet (or to replace the profile).
+             */
+            credential?: string | null;
+            /**
+             * @description Upgrade only: switch to the latest catalog version.
+             * @default false
+             */
+            latest: boolean;
+            /**
+             * @description Target version. Upgrade: optional when `latest` is true. Rollback:
+             *      required; the target must already be installed locally.
+             */
+            to?: string | null;
+        };
+        /**
+         * PackageSwitchResponse
+         * @description Difference between the current and target package of one connector
+         *      instance, including the effect on effective bindings.
+         */
+        ConnectorPackageSwitchResponse: {
+            /** @description Auth type change, if any. */
+            auth_change?: {
+                from: string;
+                to: string;
+            } | null;
+            /** @description Bindings that reference this instance (agent id and grant summary). */
+            bindings: {
+                agent_id: string;
+                tools: string[];
+                wildcard: boolean;
+            }[];
+            /** @description False for a plan (nothing changed); true for a committed switch. */
+            committed: boolean;
+            /** @description Present on plans: what a follow-up confirmed request must carry. */
+            confirmations_required?: {
+                /** @description Enumerate exactly these operation ids in `allow_operations`. */
+                allow_operations: string[];
+                /** @description Pass `confirm_auth` equal to the new auth type. */
+                auth: boolean;
+                /** @description Pass `credential` with a compatible profile id. */
+                credential: boolean;
+                /** @description Pass `confirm_target` equal to the new base URL. */
+                target: boolean;
+            } | null;
+            connector_id: string;
+            from_version: string;
+            /** @description Currently granted operation ids that no longer exist in the target. */
+            grants_becoming_inert: string[];
+            /**
+             * @description New operations that an existing binding would already cover after
+             *      the switch: wildcard grants, or exact grants issued earlier for the
+             *      same operation id. Each must be confirmed item by item.
+             */
+            newly_covered_operations: string[];
+            operations_added: {
+                method: string;
+                /** @description `parameters` array (or null) for change detection. */
+                parameters: unknown;
+                path: string;
+                /** @description `requestBody` object (or null) for change detection. */
+                request_body: unknown;
+            }[];
+            operations_changed: {
+                /**
+                 * @description Fields whose JSON value differs: `method`, `path`, `parameters`,
+                 *      `request_body`.
+                 */
+                fields: string[];
+                operation_id: string;
+            }[];
+            operations_removed: {
+                method: string;
+                /** @description `parameters` array (or null) for change detection. */
+                parameters: unknown;
+                path: string;
+                /** @description `requestBody` object (or null) for change detection. */
+                request_body: unknown;
+            }[];
+            /** @description Target address change, if any. */
+            target_change?: {
+                from: string;
+                to: string;
+            } | null;
+            to_version: string;
+        };
+        /** PackageUninstallResponse */
+        ConnectorPackageUninstallResponse: {
+            id: string;
+            removed: boolean;
+            source: string;
+            version: string;
+        };
         /** ConnectorSyncRequest */
         ConnectorSyncRequest: {
             /**
@@ -18243,6 +18581,162 @@ export interface operations {
             };
         };
     };
+    listConnectorPackages: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listConnectorCatalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorCatalogListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    installConnectorPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPackageInstallRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageInstallResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    uninstallConnectorPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageUninstallResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     listConnectors: {
         parameters: {
             query?: never;
@@ -18495,6 +18989,51 @@ export interface operations {
             };
         };
     };
+    rollbackConnectorPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPackageSwitchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageSwitchResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     listConnectorSessions: {
         parameters: {
             query?: {
@@ -18603,6 +19142,51 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["McpConnectorSessionRestartResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    upgradeConnectorPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPackageSwitchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageSwitchResponse"];
                 };
             };
             /** @description Client error JSON response. */
