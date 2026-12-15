@@ -34,6 +34,37 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<ColdSchedulingQuery> {
+    cold_query_tx(
+        tx,
+        scope,
+        request,
+        ledger,
+        loader::SchedulingLoadMode::Publish,
+    )
+}
+
+pub(in crate::runtime_db) fn observe_cold_scheduling_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &SchedulingDomainLoadRequest,
+    ledger: &InputEvidenceBudgetLedger,
+) -> Result<ColdSchedulingQuery> {
+    cold_query_tx(
+        tx,
+        scope,
+        request,
+        ledger,
+        loader::SchedulingLoadMode::Observe,
+    )
+}
+
+fn cold_query_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &SchedulingDomainLoadRequest,
+    ledger: &InputEvidenceBudgetLedger,
+    mode: loader::SchedulingLoadMode<'_>,
+) -> Result<ColdSchedulingQuery> {
     let identity = loader::scope_identity(
         tx,
         scope,
@@ -46,16 +77,14 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
         |row| row.get(0),
     )?;
     if has_state {
-        // The prepare entry owns the first publication for scopes with State
-        // but no published coverage; Register mode leaves the scope forever
-        // unpublished and every later LoadOnly read fails the seal (#4708).
+        // Only the standalone prepare entry owns first publication (#4708).
         let current = loader::load_with_revision(
             tx,
             scope,
             request,
             ledger,
             crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
-            loader::SchedulingLoadMode::Publish,
+            mode,
             None,
             None,
         )?

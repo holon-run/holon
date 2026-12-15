@@ -296,7 +296,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn prepared_cold_summary_uses_readers_while_execution_owner_and_writer_are_held(
+    async fn first_and_repeat_cold_summary_use_readers_while_execution_owner_and_writer_are_held(
     ) -> Result<()> {
         let (_home, host, _runtime) = host_backed_test_runtime().await;
         let identity = AgentIdentityRecord::new(
@@ -313,8 +313,13 @@ mod tests {
         host.runtime_db()
             .agent_states()
             .upsert_for_fixture(&state)?;
-        // Only the first accepted query may initialize missing qualification.
-        drop(host.acquire_cold_summary(&identity).await?);
+        host.runtime_db().transaction(|tx| {
+            tx.execute(
+                "DELETE FROM scheduling_domain_current WHERE agent_id=?1",
+                [&identity.agent_id],
+            )?;
+            Ok(())
+        })?;
         let owner = host
             .inner
             .mutation_owners
@@ -334,10 +339,12 @@ mod tests {
             })
         });
         ready.await?;
-        let summary =
-            tokio::time::timeout(Duration::from_secs(5), host.acquire_cold_summary(&identity))
-                .await??;
-        assert_eq!(summary.state.id, identity.agent_id);
+        for _ in 0..2 {
+            let summary =
+                tokio::time::timeout(Duration::from_secs(5), host.acquire_cold_summary(&identity))
+                    .await??;
+            assert_eq!(summary.state.id, identity.agent_id);
+        }
         assert!(host
             .try_get_loaded_runtime(&identity.agent_id)
             .await

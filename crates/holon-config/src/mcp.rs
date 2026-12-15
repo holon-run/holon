@@ -5,7 +5,7 @@
 //! Agents never supply executable paths, HTTP URLs, or credential profile names.
 
 use super::*;
-use anyhow::bail;
+use anyhow::{bail, Context};
 use std::collections::BTreeSet;
 use thiserror::Error;
 use url::Url;
@@ -308,6 +308,65 @@ pub enum McpSessionScope {
     Shared,
 }
 
+/// Origin of an installed connector package under
+/// `$HOLON_HOME/connector-packages/`. The install path decides the source;
+/// a manifest never declares its own origin (stage 2 of #5351).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorPackageSource {
+    Official,
+    Custom,
+}
+
+impl ConnectorPackageSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "official" => Some(Self::Official),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    /// Validate a connector package id segment (`connectors/<id>/` in the
+    /// catalog and the package store).
+    pub fn validate_package_id(id: &str) -> Result<()> {
+        let valid = !id.is_empty()
+            && id.len() <= 128
+            && id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && !id.starts_with('-')
+            && !id.ends_with('-')
+            && !id.contains("--");
+        if valid {
+            Ok(())
+        } else {
+            bail!("invalid connector package id '{id}'")
+        }
+    }
+
+    /// Validate a locked three-part package version.
+    pub fn validate_package_version(version: &str) -> Result<()> {
+        let parts: Vec<&str> = version.split('.').collect();
+        let valid = parts.len() == 3
+            && parts.iter().all(|part| {
+                !part.is_empty() && part.len() <= 9 && part.chars().all(|c| c.is_ascii_digit())
+            });
+        if valid {
+            Ok(())
+        } else {
+            bail!("invalid connector package version '{version}' (expected MAJOR.MINOR.PATCH)")
+        }
+    }
+}
+
 impl McpSessionScope {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -397,6 +456,12 @@ impl ConnectorInstanceConfigFile {
                         bail!("connector '{connector_id}' contains an invalid static header");
                     }
                 }
+            }
+            ConnectorTransportConfigFile::Package { id, version, .. } => {
+                ConnectorPackageSource::validate_package_id(id)
+                    .with_context(|| format!("connector '{connector_id}'"))?;
+                ConnectorPackageSource::validate_package_version(version)
+                    .with_context(|| format!("connector '{connector_id}'"))?;
             }
         }
         if !self.transport.is_mcp() {
@@ -548,6 +613,19 @@ pub enum ConnectorTransportConfigFile {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema_url: Option<String>,
     },
+    /// OpenAPI connector driven by an installed catalog package under
+    /// `$HOLON_HOME/connector-packages/{official,custom}/<id>/<version>/`
+    /// (stage 2 of #5351). Target address, schema, and auth type come from
+    /// the locally locked package definition; the runtime never falls back
+    /// to the catalog origin for a package-backed instance.
+    Package {
+        source: ConnectorPackageSource,
+        /// Connector package id from the catalog.
+        id: String,
+        /// Exact locked package version; upgrades and rollbacks switch this
+        /// only through an explicit, confirmed configuration transaction.
+        version: String,
+    },
 }
 
 impl ConnectorTransportConfigFile {
@@ -562,6 +640,7 @@ impl ConnectorTransportConfigFile {
             Self::Openapi { .. } => "openapi",
             Self::Graphql { .. } => "graphql",
             Self::Jsonrpc { .. } => "jsonrpc",
+            Self::Package { .. } => "package",
         }
     }
 }

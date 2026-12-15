@@ -2161,57 +2161,266 @@ fn seed_legally_deleted_historical_identities(
     };
 
     let db = host.runtime_db();
-    for idx in 0..count {
-        let agent_id = format!("deleted-history-{idx:04}");
-        let mut identity = AgentIdentityRecord::new(
-            &agent_id,
-            AgentKind::Named,
-            AgentVisibility::Public,
-            AgentOwnership::SelfOwned,
-            AgentProfilePreset::PublicNamed,
-            None,
-            None,
-        );
-        identity.status = AgentRegistryStatus::Deleted;
-        identity.created_at = at;
-        identity.updated_at = at;
-        identity.deleted_at = Some(at);
-        db.agent_identities().upsert(&identity).unwrap();
+    db.transaction(|tx| {
+        for idx in 0..count {
+            let agent_id = format!("deleted-history-{idx:04}");
+            let mut identity = AgentIdentityRecord::new(
+                &agent_id,
+                AgentKind::Named,
+                AgentVisibility::Public,
+                AgentOwnership::SelfOwned,
+                AgentProfilePreset::PublicNamed,
+                None,
+                None,
+            );
+            identity.status = AgentRegistryStatus::Deleted;
+            identity.created_at = at;
+            identity.updated_at = at;
+            identity.deleted_at = Some(at);
+            crate::runtime_db::evidence::upsert_agent_identity_tx(tx, &identity)?;
 
-        let job = AgentDeletionJob {
-            deletion_id: format!("del-history-{idx:04}"),
-            agent_id: agent_id.clone(),
-            mode: AgentDeletionMode::Delete,
-            status: AgentDeletionStatus::Completed,
-            phase: AgentDeletionPhase::Finalize,
-            requested_by: "operator".into(),
-            expected_identity_revision: 1,
-            cascade_supervised_children: false,
-            archive_path: None,
-            attempts: 1,
-            last_error: None,
-            failure_kind: None,
-            required_input: None,
-            abandon_cleanup: None,
-            next_attempt_at: None,
-            created_at: at,
-            updated_at: at,
-            completed_at: Some(at),
-            residue_verified_at: Some(at),
-        };
-        let payload = serde_json::to_string(&job).unwrap();
-        let ts = at.to_rfc3339();
-        db.transaction(|tx| {
+            let job = AgentDeletionJob {
+                deletion_id: format!("del-history-{idx:04}"),
+                agent_id: agent_id.clone(),
+                mode: AgentDeletionMode::Delete,
+                status: AgentDeletionStatus::Completed,
+                phase: AgentDeletionPhase::Finalize,
+                requested_by: "operator".into(),
+                expected_identity_revision: 1,
+                cascade_supervised_children: false,
+                archive_path: None,
+                attempts: 1,
+                last_error: None,
+                failure_kind: None,
+                required_input: None,
+                abandon_cleanup: None,
+                next_attempt_at: None,
+                created_at: at,
+                updated_at: at,
+                completed_at: Some(at),
+                residue_verified_at: Some(at),
+            };
+            let payload = serde_json::to_string(&job).unwrap();
+            let ts = at.to_rfc3339();
             tx.execute(
                 "INSERT INTO agent_deletion_jobs
                  (deletion_id, agent_id, status, phase, created_at, updated_at, completed_at, payload_json)
                  VALUES (?1, ?2, 'completed', 'finalize', ?3, ?3, ?3, ?4)",
                 rusqlite::params![job.deletion_id, job.agent_id, ts, payload],
             )?;
-            Ok(())
-        })
-        .unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn startup_recovery_reservation_cost_excludes_finalized_history() -> Result<()> {
+    use crate::runtime_db::repositories::IDENTITY_POINT_READS_AND_DECODES as counts;
+
+    let mut baseline = None;
+    for count in [0, 1_000, 10_000] {
+        let (_home, host) = canonical_test_host();
+        let active = host.config().default_agent_id.clone();
+        seed_legally_deleted_historical_identities(&host, count, Utc::now());
+        assert_deleted_identity_and_reservation_contract(&host, count);
+        {
+            use holon_storage::migrations::{MIGRATIONS, STARTUP_TOMBSTONE_EXCEPTIONS};
+            let conn = host.runtime_db().connection()?;
+            conn.execute_batch("DROP INDEX idx_startup_tombstone_exceptions")?;
+            let migration = MIGRATIONS.iter().find(|m| m.version == 140).unwrap();
+            let start = std::time::Instant::now();
+            conn.execute_batch(migration.sql)?;
+            let build = start.elapsed();
+            let mut query = conn.prepare(STARTUP_TOMBSTONE_EXCEPTIONS)?;
+            assert!(query.query([])?.next()?.is_none());
+            let scanned = query.get_status(rusqlite::StatementStatus::FullscanStep);
+            assert_eq!(scanned, 0, "valid history must not be rescanned");
+            eprintln!("history={count} exception_index_build={build:?} exception_scan={scanned}");
+        }
+        let states = host.runtime_db().agent_states();
+        let layout = states.startup_mutation_agent_ids()?;
+        assert_eq!(layout.len(), count + 1);
+        counts.set((0, 0));
+        let start = std::time::Instant::now();
+        let candidates = states.startup_recovery_agent_ids()?;
+        let elapsed = start.elapsed();
+        assert_eq!(candidates, [active.as_str()]);
+        let (reservations, handoff) = host.reserve_startup_mutations().await?;
+        assert_eq!(reservations.len(), 1);
+        assert_eq!(reservations[0].agent_id(), active);
+        let discovery = counts.replace((0, 0));
+        assert_eq!(discovery, (2, 2), "before and after reservation");
+        drop(handoff);
+        drop(reservations);
+        let (report, _) = host.durable_reconcile_for_fixture_observed().await?;
+        let reconcile = counts.get();
+        assert!(reconcile.0 > 0 && reconcile.1 > 0);
+        assert_eq!(reconcile, *baseline.get_or_insert(reconcile));
+        eprintln!(
+            "history={count} layout={} recovery={} discovery={discovery:?} reconcile={reconcile:?} inventory={elapsed:?}",
+            layout.len(),
+            candidates.len()
+        );
+        assert!(report.invariant_violations.is_empty());
+        assert!(report.recovered_queue_agent_ids.is_empty());
+        assert_deleted_identity_and_reservation_contract(&host, count);
     }
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn startup_recovery_keeps_turn_if_either_terminal_projection_is_missing() -> Result<()> {
+    let (_home, host) = canonical_test_host();
+    seed_legally_deleted_historical_identities(&host, 2, Utc::now());
+    let db = host.runtime_db();
+    db.connection()?.execute_batch(
+        r#"INSERT INTO turn_records(turn_id, turn_index, agent_id, terminal_kind, created_at, payload_json)
+           VALUES ('missing-column', 1, 'deleted-history-0000', NULL, '2026-01-01', '{"terminal":{}}'),
+                  ('missing-json', 1, 'deleted-history-0001', 'completed', '2026-01-01', '{}');"#,
+    )?;
+    let candidates = db.agent_states().startup_recovery_agent_ids()?;
+    for id in ["deleted-history-0000", "deleted-history-0001"] {
+        assert!(candidates.iter().any(|candidate| candidate == id));
+    }
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn startup_recovery_cannot_hide_a_contradictory_deleted_identity() -> Result<()> {
+    let (_home, host) = canonical_test_host();
+    seed_legally_deleted_historical_identities(&host, 1, Utc::now());
+    let db = host.runtime_db();
+    let id = "deleted-history-0000";
+    let conn = db.connection()?;
+    let original: String = conn.query_row(
+        "SELECT payload_json FROM agent_identities WHERE agent_id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    for (field, value) in [
+        ("deleted_at", serde_json::Value::Null),
+        ("incarnation", 0.into()),
+        ("agent_id", "other".into()),
+        ("status", "active".into()),
+    ] {
+        let mut payload: serde_json::Value = serde_json::from_str(&original)?;
+        payload[field] = value;
+        conn.execute(
+            "UPDATE agent_identities SET payload_json=?1 WHERE agent_id=?2",
+            rusqlite::params![payload.to_string(), id],
+        )?;
+        assert!(db.agent_states().startup_recovery_agent_ids()?.iter().any(|a| a == id));
+    }
+    drop(conn);
+    assert!(host.durable_reconcile_for_fixture_observed().await.is_err());
+    db.connection()?.execute(
+        "UPDATE agent_identities SET payload_json='{' WHERE agent_id=?1",
+        [id],
+    )?;
+    assert!(host.reserve_startup_mutations().await.is_err());
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn startup_recovery_requires_exact_retired_checkpoint_handoff() -> Result<()> {
+    let (_home, host) = canonical_test_host();
+    seed_legally_deleted_historical_identities(&host, 1, Utc::now());
+    let retired = "deleted-history-0000";
+    let db = host.runtime_db();
+    let conn = db.connection()?;
+    // Matching address projections without the original proof are insufficient.
+    conn.execute_batch(
+        "INSERT INTO episode_continuity_seeds(seed_id,agent_id,policy_version,boundary_id,
+           identity_incarnation,source_kind,roots_json,candidate_payloads_json,import_required,captured_at)
+         VALUES('seed','deleted-history-0000',1,'boundary',1,'upgrade_identity','[]','[]',0,'2026-01-01');
+         INSERT INTO dispatch_memory_checkpoints(agent_id,identity_incarnation,turn_id,source_message_id,
+           turn_index,state,seed_digest,record_digest,payload_json)
+         VALUES('deleted-history-0000',1,'turn','source',1,'started',printf('%064d',1),printf('%064d',2),'{}');
+         INSERT INTO dispatch_memory_retired_handoffs(agent_id,identity_incarnation,turn_id,source_message_id,
+           turn_index,seed_digest,checkpoint_digest,control_command_id,control_digest,run_id,runtime_lease_id,
+           record_digest,payload_json)
+         SELECT agent_id,2,turn_id,source_message_id,turn_index,seed_digest,record_digest,'cmd',
+           printf('%064d',3),'run','lease',printf('%064d',4),'{}' FROM dispatch_memory_checkpoints;",
+    )?;
+    let selected = || -> Result<bool> {
+        Ok(db
+            .agent_states()
+            .startup_recovery_agent_ids()?
+            .iter()
+            .any(|id| id == retired))
+    };
+    assert!(
+        selected()?,
+        "a different incarnation cannot discharge this checkpoint"
+    );
+    conn.execute(
+        "UPDATE dispatch_memory_retired_handoffs SET identity_incarnation=1",
+        [],
+    )?;
+    assert!(selected().is_err());
+    assert!(host.durable_reconcile_for_fixture_observed().await.is_err());
+    assert!(db
+        .agent_states()
+        .startup_mutation_agent_ids()?
+        .iter()
+        .any(|id| id == retired));
+    conn.execute(
+        "UPDATE dispatch_memory_checkpoints SET record_digest=printf('%064d',5)",
+        [],
+    )?;
+    assert!(selected()?, "a changed checkpoint must remain discoverable");
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn startup_recovery_rechecks_residue_arriving_while_reserving() -> Result<()> {
+    let (_home, host) = canonical_test_host();
+    seed_legally_deleted_historical_identities(&host, 2, Utc::now());
+    let owner = host
+        .inner
+        .mutation_owners
+        .current_owner(&host.config().default_agent_id, 1)?;
+    let blocker = owner.reserve().await?;
+    let mut prepare = Box::pin(host.reserve_startup_mutations());
+    std::future::poll_fn(|cx| {
+        assert!(prepare.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    host.runtime_db().connection()?.execute_batch(
+        "INSERT INTO queue_entries(message_id,agent_id,priority,status,created_at,updated_at,payload_json)
+         VALUES('late','deleted-history-0000','normal','interrupted','2026-01-01','2026-01-01','{}');
+         UPDATE agent_deletion_jobs SET completed_at=NULL WHERE agent_id='deleted-history-0001';"
+    )?;
+    drop(blocker);
+    let (reservations, _handoff) = prepare.await?;
+    for id in ["deleted-history-0000", "deleted-history-0001"] {
+        assert!(reservations.iter().any(|r| r.agent_id() == id));
+    }
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn startup_recovery_still_rejects_unreserved_state_or_wait() -> Result<()> {
+    for sql in [
+        "INSERT INTO agent_states(agent_id,status,updated_at,payload_json)
+         VALUES('orphan','stopped','2026-01-01','{}')",
+        "INSERT INTO wait_conditions(wait_condition_id,agent_id,status,kind,waiting_for,created_at,updated_at,payload_json)
+         VALUES('orphan-wait','orphan','active','task_result','orphan task','2026-01-01','2026-01-01','{}')",
+    ] {
+        let (_home, host) = canonical_test_host();
+        host.runtime_db().connection()?.execute(sql, [])?;
+        let error = host.reconcile_stale_waits_at_startup().await.unwrap_err();
+        assert!(format!("{error:#}").contains("unreserved State/Wait"), "{error:#}");
+    }
+    Ok(())
 }
 
 #[cfg(holon_lib_test_shard = "d")]
@@ -2301,7 +2510,8 @@ fn seed_active_work_and_wait_for_owner(
     wait_id: &str,
     at: chrono::DateTime<Utc>,
 ) {
-    let mut work_item = WorkItemRecord::new(agent_id, format!("work {work_id}"), WorkItemState::Open);
+    let mut work_item =
+        WorkItemRecord::new(agent_id, format!("work {work_id}"), WorkItemState::Open);
     work_item.id = work_id.into();
     work_item.created_at = at;
     work_item.updated_at = at;
@@ -2330,11 +2540,10 @@ fn seed_active_work_and_wait_for_owner(
     let limits = host.inner.input_evidence_budget.limits();
     host.runtime_db()
         .transaction(|tx| {
-            let identity =
-                crate::runtime_db::context_inputs::ContextDurableRead::new(tx, agent_id)
-                    .scope_facts()?
-                    .identity
-                    .expect("active identity");
+            let identity = crate::runtime_db::context_inputs::ContextDurableRead::new(tx, agent_id)
+                .scope_facts()?
+                .identity
+                .expect("active identity");
             let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
                 agent_id: agent_id.into(),
                 identity_incarnation: identity.incarnation,
@@ -2359,10 +2568,11 @@ fn seed_active_work_and_wait_for_owner(
             let writes =
                 crate::runtime_db::repositories::upsert_wait_condition_with_writes_tx(tx, &wait)?;
             assert!(writes.primary_applied);
-            let mut state = crate::runtime_db::context_inputs::ContextDurableRead::new(tx, agent_id)
-                .scope_facts()?
-                .into_owned_state()?
-                .unwrap_or_else(|| AgentState::new(agent_id));
+            let mut state =
+                crate::runtime_db::context_inputs::ContextDurableRead::new(tx, agent_id)
+                    .scope_facts()?
+                    .into_owned_state()?
+                    .unwrap_or_else(|| AgentState::new(agent_id));
             state.current_work_item_id = Some(work_item.id.clone());
             crate::runtime_db::evidence::upsert_agent_state_tx(tx, &state)?;
             crate::runtime_db::work_snapshot::register_work_writes_tx(
@@ -2461,10 +2671,11 @@ fn seed_dispatch_memory_turn_fixture(
             turn.trigger = Some(TurnTriggerSummary::from_message(&source));
             upsert_turn_record_tx(tx, &turn)?;
             let turn = committed_turn_record_tx(tx, agent_id, &turn.turn_id)?.record;
-            let mut state = crate::runtime_db::context_inputs::ContextDurableRead::new(tx, agent_id)
-                .scope_facts()?
-                .into_owned_state()?
-                .unwrap_or_else(|| AgentState::new(agent_id));
+            let mut state =
+                crate::runtime_db::context_inputs::ContextDurableRead::new(tx, agent_id)
+                    .scope_facts()?
+                    .into_owned_state()?
+                    .unwrap_or_else(|| AgentState::new(agent_id));
             state.status = AgentStatus::AwakeRunning;
             state.turn_index = turn_index;
             state.current_turn_id = Some(turn.turn_id.clone());
@@ -2694,8 +2905,18 @@ async fn startup_regression_small_matrix_preserves_counts_and_second_boot_idempo
 
     for (case_name, deleted_count, interrupted_count, history_per_active) in [
         ("fixed-active-only", 0usize, 0usize, 0usize),
-        ("deleted-and-completed-history-growth", 16usize, 0usize, 3usize),
-        ("deleted-history-and-interrupted-turns", 16usize, 2usize, 3usize),
+        (
+            "deleted-and-completed-history-growth",
+            16usize,
+            0usize,
+            3usize,
+        ),
+        (
+            "deleted-history-and-interrupted-turns",
+            16usize,
+            2usize,
+            3usize,
+        ),
     ] {
         let (_home, host) = canonical_test_host();
         for (idx, agent_id) in active_agents.iter().enumerate() {
@@ -2776,7 +2997,8 @@ async fn startup_regression_small_matrix_preserves_counts_and_second_boot_idempo
             "{case_name}: deleted identities must never enter recovered_queue_agent_ids"
         );
 
-        let expected_done_checkpoints = active_agents.len() * history_per_active + interrupted_count;
+        let expected_done_checkpoints =
+            active_agents.len() * history_per_active + interrupted_count;
         let snapshot_counts = |target_host: &RuntimeHost| {
             let conn = target_host.runtime_db().connection().unwrap();
             let q = |sql: &str| -> usize { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
@@ -2811,17 +3033,35 @@ async fn startup_regression_small_matrix_preserves_counts_and_second_boot_idempo
             events_after_first,
             queue_statuses_after_first,
         ) = snapshot_counts(&host);
-        assert_eq!(unfinished_after, 0, "{case_name}: unfinished checkpoints left");
-        assert_eq!(done_after, expected_done_checkpoints, "{case_name}: done checkpoints");
+        assert_eq!(
+            unfinished_after, 0,
+            "{case_name}: unfinished checkpoints left"
+        );
+        assert_eq!(
+            done_after, expected_done_checkpoints,
+            "{case_name}: done checkpoints"
+        );
         assert_eq!(dequeued_queue, 0, "{case_name}: dequeued queue left");
         assert_eq!(
             processed_queue,
             active_agents.len() * history_per_active,
             "{case_name}: processed historical queue entries"
         );
-        assert_eq!(running_tasks, active_agents.len(), "{case_name}: active tasks");
-        assert_eq!(active_timers, active_agents.len(), "{case_name}: active timers");
-        assert_eq!(active_waits, active_agents.len(), "{case_name}: active waits");
+        assert_eq!(
+            running_tasks,
+            active_agents.len(),
+            "{case_name}: active tasks"
+        );
+        assert_eq!(
+            active_timers,
+            active_agents.len(),
+            "{case_name}: active timers"
+        );
+        assert_eq!(
+            active_waits,
+            active_agents.len(),
+            "{case_name}: active waits"
+        );
         for idx in 0..interrupted_count {
             let msg_id = format!("msg-int-{}", active_agents[idx]);
             let status = queue_statuses_after_first
@@ -2842,7 +3082,10 @@ async fn startup_regression_small_matrix_preserves_counts_and_second_boot_idempo
             .durable_reconcile_for_fixture_observed()
             .await
             .expect("second boot durable reconcile");
-        assert_eq!(second_report.interrupted_turns, 0, "{case_name}: 2nd boot interrupted_turns");
+        assert_eq!(
+            second_report.interrupted_turns, 0,
+            "{case_name}: 2nd boot interrupted_turns"
+        );
         assert_eq!(
             second_report.queue_entries_changed, 0,
             "{case_name}: 2nd boot queue_entries_changed"

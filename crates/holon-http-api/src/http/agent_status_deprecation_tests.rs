@@ -389,6 +389,61 @@ async fn compact_and_full_agree_on_scheduling_judgment_fields() -> Result<()> {
     Ok(())
 }
 
+/// Compare against the parent revision with this test alone applied. Force
+/// a first read on every sample, including the old publishing implementation.
+#[tokio::test]
+#[ignore = "manual cold full status latency comparison"]
+async fn cold_summary_status_history() -> Result<()> {
+    isolate_operator_environment();
+    for history in [1, 100_000] {
+        let (_home, host) = super::tests::control_token_test_host();
+        host.append_agent_identity(&named_identity(ID))?;
+        let mut state = crate::types::AgentState::new(ID.to_owned());
+        state.status = crate::types::AgentStatus::Stopped;
+        state.turn_index = 42;
+        host.runtime_db()
+            .agent_states()
+            .upsert_for_fixture(&state)?;
+        insert_terminal_queue_history(&host, ID, history, 0, 0, 0)?;
+        let app = router(AppState::for_tcp(host.clone()));
+        let uri = format!("/api/agents/{ID}/status?detail=full");
+        let mut samples = Vec::new();
+        let mut publications = 0;
+        for _ in 0..100 {
+            host.runtime_db().transaction(|tx| {
+                for table in [
+                    "scheduling_domain_current",
+                    "task_domain_current",
+                    "work_domain_current",
+                ] {
+                    tx.execute(&format!("DELETE FROM {table} WHERE agent_id=?1"), [ID])?;
+                }
+                Ok(())
+            })?;
+            let started = std::time::Instant::now();
+            let (code, body) = get(app.clone(), &uri, true).await;
+            samples.push(started.elapsed().as_micros());
+            assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let full: Value = serde_json::from_slice(&body)?;
+            assert_eq!(full["agent"]["turn_index"], 42);
+            assert!(host.try_get_loaded_runtime(ID).await.is_none());
+            publications += host.runtime_db().transaction(|conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM scheduling_domain_current WHERE agent_id=?1",
+                    [ID],
+                    |r| r.get::<_, usize>(0),
+                )?)
+            })?;
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "history={history} n=100 publications={publications} us p50={} p99={} max={}",
+            samples[49], samples[98], samples[99]
+        );
+    }
+    Ok(())
+}
+
 /// Issue-scale terminal history must not slow or widen the compact read, for
 /// both the unloaded and the loaded projection path.
 #[tokio::test]

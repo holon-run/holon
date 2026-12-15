@@ -68,15 +68,38 @@
       "description": "Optional icon file inside the version directory."
     },
     "auth": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["type"],
-      "properties": {
-        "type": {
-          "enum": ["none", "bearer"],
-          "description": "Authentication scheme the client must support. Credentials themselves never appear here."
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["type"],
+          "properties": { "type": { "enum": ["none", "bearer", "basic"] } }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["type", "fields", "headers"],
+          "properties": {
+            "type": { "const": "headers" },
+            "fields": {
+              "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["name", "sensitive"],
+                "properties": {
+                  "name": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$", "not": { "enum": ["secret", "material", "token", "username", "password", "access_token", "refresh_token"] } },
+                  "sensitive": { "const": true }
+                }
+              }
+            },
+            "headers": {
+              "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["name", "template"],
+                "properties": {
+                  "name": { "type": "string", "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$" },
+                  "template": { "type": "string", "pattern": "^(Bearer )?\\{\\{[A-Za-z][A-Za-z0-9_]{0,63}\\}\\}$" }
+                }
+              }
+            }
+          }
         }
-      }
+      ]
     },
     "requires": {
       "type": "object",

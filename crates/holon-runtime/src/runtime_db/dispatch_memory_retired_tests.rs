@@ -18,7 +18,10 @@ struct StoppedFixture {
 }
 impl StoppedFixture {
     fn new() -> Result<Self> {
-        let f = Fixture::with_trigger(true, true)?;
+        Self::stop(Fixture::with_trigger(true, true)?)
+    }
+
+    fn stop(f: Fixture) -> Result<Self> {
         f.update("retired-memory-member", 1, false)?;
         f.db.transaction(|tx| {
             upsert_queue_entry_tx(
@@ -144,6 +147,75 @@ impl StoppedFixture {
             )
             .map_err(Into::into)
     }
+}
+
+#[tokio::test]
+async fn startup_inventory_requires_original_start_and_stop_for_filtered_handoff() -> Result<()> {
+    let (home, host) = crate::runtime::http_test_support::test_host();
+    let stopped =
+        StoppedFixture::stop(Fixture::in_db(home, host.runtime_db().clone(), true, true)?)?;
+    let f = &stopped.f;
+    let mut identity = f.db.agent_identities().latest(&f.scope.agent_id)?.unwrap();
+    identity.status = AgentRegistryStatus::Deleted;
+    identity.deleted_at = Some(f.at);
+    f.db.transaction(|tx| upsert_agent_identity_tx(tx, &identity))?;
+    stopped.handoff(f.at + chrono::Duration::seconds(11))?;
+    let conn = f.db.connection()?;
+    // Remove independent recovery obligations, retaining the original receipts.
+    conn.execute_batch(
+        "DELETE FROM agent_states;
+         DELETE FROM work_items;
+         INSERT INTO agent_deletion_jobs
+            (deletion_id,agent_id,status,phase,created_at,updated_at,completed_at,payload_json)
+         SELECT 'finalized',agent_id,'completed','finalize',created_at,updated_at,archived_at,'{}'
+         FROM agent_identities WHERE status='deleted'",
+    )?;
+    let inventory = || f.db.agent_states().startup_recovery_agent_ids();
+    assert_eq!(inventory()?, [host.config().default_agent_id.clone()]);
+    let (report, _) = host.durable_reconcile_for_fixture_observed().await?;
+    assert!(report.invariant_violations.is_empty());
+    // Measure the per-handoff work separately from the fixed inventory cost.
+    f.db.transaction(|tx| {
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            assert!(retired_physical_handoff_exists_tx(
+                tx,
+                &f.scope,
+                "run:dispatch-memory",
+                "original-memory-run-lease",
+                1,
+                &f.source.id
+            )?);
+        }
+        eprintln!("retired proof checks=100 elapsed={:?}", start.elapsed());
+        Ok(())
+    })?;
+    let receipt: String = conn.query_row(
+        "SELECT receipt_json FROM control_command_receipts",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        conn.execute("UPDATE control_command_receipts SET receipt_json='{}'", [])?,
+        1
+    );
+    assert!(inventory().is_err());
+    assert!(host.durable_reconcile_for_fixture_observed().await.is_err());
+    conn.execute(
+        "UPDATE control_command_receipts SET receipt_json=?1",
+        [receipt],
+    )?;
+    assert!(!inventory()?.contains(&identity.agent_id));
+    assert_eq!(
+        conn.execute(
+            "DELETE FROM input_mutation_receipts WHERE command_nonce=?1",
+            [f.original_start.command_nonce()],
+        )?,
+        1
+    );
+    assert!(inventory().is_err());
+    assert!(host.durable_reconcile_for_fixture_observed().await.is_err());
+    Ok(())
 }
 
 #[test]

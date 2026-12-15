@@ -551,12 +551,10 @@ pub fn materialize_web_config(
             let api_key = provider
                 .credential_profile
                 .as_deref()
-                .and_then(|profile| {
-                    credential_store
-                        .profiles
-                        .get(profile)
-                        .filter(|entry| entry.kind == crate::CredentialKind::ApiKey)
-                })
+                .map(|profile| credential_store.unbound_profile(profile))
+                .transpose()?
+                .flatten()
+                .filter(|entry| entry.kind == crate::CredentialKind::ApiKey)
                 .map(|entry| entry.material.clone())
                 .unwrap_or_default();
             let mut provider_config = WebProviderConfig::from_file(id, provider)?;

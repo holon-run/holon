@@ -7,9 +7,10 @@ use holon::{
         ConnectionConfig,
     },
     config::{
-        credential_store_path, list_credential_profiles_at, normalize_credential_profile_fields,
-        remove_credential_profile_at, write_credential_profile_at, CredentialKind,
-        CredentialProfileFile,
+        credential_store_path, http_auth_templates, list_credential_profiles_at,
+        normalize_credential_profile_fields, remove_credential_profile_at, validate_bound_profile,
+        write_credential_profile_at, CredentialKind, CredentialProfileFile, HttpConnectorAuth,
+        HttpCredentialBinding,
     },
 };
 use serde::Deserialize;
@@ -30,6 +31,7 @@ struct ProfileInput {
     password: Option<String>,
     fields: BTreeMap<String, String>,
     headers: BTreeMap<String, String>,
+    http_binding: Option<HttpCredentialBinding>,
 }
 
 pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> Result<()> {
@@ -102,9 +104,18 @@ pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> 
                     password,
                     fields: key_value_pairs(fields, "--field")?,
                     headers: key_value_pairs(headers, "--header")?,
+                    http_binding: None,
                 }
             };
             let entry = build_profile(kind, input)?;
+            if let Some(binding) = &entry.http_binding {
+                if !offline || caller.is_some() || std::io::stdin().is_terminal() {
+                    bail!(
+                        "HTTP binding requires local --offline mode and piped --fields-json-stdin"
+                    );
+                }
+                confirm_binding(&profile, binding)?;
+            }
             (profile, Some(entry))
         }
         ConfigCredentialCommands::Import {
@@ -217,7 +228,7 @@ fn read_profile_json(reader: impl std::io::Read) -> Result<ProfileInput> {
     if object.keys().any(|key| {
         matches!(
             key.as_str(),
-            "fields" | "headers" | "material" | "username" | "password"
+            "fields" | "headers" | "material" | "username" | "password" | "http_binding"
         )
     }) {
         serde_json::from_value(value).map_err(|_| error())
@@ -244,6 +255,12 @@ fn key_value_pairs(values: Vec<String>, flag: &str) -> Result<BTreeMap<String, S
 }
 
 fn build_profile(kind: CredentialKind, mut input: ProfileInput) -> Result<CredentialProfileFile> {
+    if let Some(binding) = &input.http_binding {
+        if !input.headers.is_empty() {
+            bail!("provide only the confirmed HTTP mapping, not additional headers");
+        }
+        input.headers = http_auth_templates(&binding.auth)?;
+    }
     let mut material = input.material.take().unwrap_or_default();
     super::trim_trailing_newlines(&mut material);
     let profile = normalize_credential_profile_fields(CredentialProfileFile {
@@ -253,10 +270,113 @@ fn build_profile(kind: CredentialKind, mut input: ProfileInput) -> Result<Creden
         password: input.password,
         fields: input.fields,
         headers: input.headers,
+        http_binding: input.http_binding,
         oauth: None,
     })?;
+    if let Some(binding) = &profile.http_binding {
+        validate_bound_profile(&profile, binding)?;
+    }
     if !profile.is_configured() {
         bail!("credential profile must have non-empty material or fields");
     }
     Ok(profile)
+}
+
+// Keep the host decision on a separate channel from the secret input.
+fn confirm_binding(profile: &str, binding: &HttpCredentialBinding) -> Result<()> {
+    let tty = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
+    let input = std::fs::File::open(tty).context("HTTP binding requires a controlling terminal")?;
+    let output = if cfg!(windows) { "CONOUT$" } else { tty };
+    let terminal = std::fs::OpenOptions::new().write(true).open(output)?;
+    if !input.is_terminal() || !terminal.is_terminal() {
+        bail!("HTTP binding requires a controlling terminal");
+    }
+    prompt_binding(profile, binding, std::io::BufReader::new(input), terminal)
+}
+
+fn prompt_binding(
+    profile: &str,
+    binding: &HttpCredentialBinding,
+    mut input: impl std::io::BufRead,
+    mut output: impl Write,
+) -> Result<()> {
+    let url =
+        url::Url::parse(&binding.target).map_err(|_| anyhow!("invalid HTTP binding target"))?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    };
+    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !binding.target.bytes().all(|c| c.is_ascii_graphic())
+    {
+        bail!("invalid HTTP binding target");
+    }
+    writeln!(
+        output,
+        "Bind credential profile {profile:?} to {:?} ({url})?",
+        binding.target
+    )?;
+    match &binding.auth {
+        HttpConnectorAuth::Basic {} => writeln!(output, "Authorization: Basic")?,
+        HttpConnectorAuth::Bearer {} => writeln!(output, "Authorization: Bearer")?,
+        HttpConnectorAuth::Headers { headers, .. } => {
+            for h in headers {
+                writeln!(output, "{}: {}", h.name, h.template)?;
+            }
+        }
+        HttpConnectorAuth::None {} => bail!("anonymous auth does not use a credential profile"),
+    }
+    write!(output, "Type yes to confirm this target and mapping: ")?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    if answer.trim() != "yes" {
+        bail!("HTTP credential binding cancelled");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_confirmation_uses_only_validated_metadata() -> Result<()> {
+        let payload = json!({
+            "fields":{"appKey":"fixture-private"},
+            "http_binding":{"target":"https://api.example.test/v1","auth":{
+                "type":"headers","fields":[{"name":"appKey","sensitive":true}],
+                "headers":[{"name":"X-App-Key","template":"{{appKey}}"}]
+            }}
+        })
+        .to_string();
+        let entry = build_profile(
+            CredentialKind::ApiKey,
+            read_profile_json(payload.as_bytes())?,
+        )?;
+        assert_eq!(entry.headers["x-app-key"], "{{appKey}}");
+        let binding = entry.http_binding.unwrap();
+        for answer in ["no", "yes"] {
+            let mut output = vec![];
+            let result = prompt_binding("fixture", &binding, answer.as_bytes(), &mut output);
+            assert_eq!(result.is_ok(), answer == "yes");
+            let prompt = String::from_utf8(output)?;
+            assert!(prompt.contains("https://api.example.test/v1"));
+            assert!(prompt.contains("X-App-Key: {{appKey}}"));
+            assert!(!prompt.contains("fixture-private"));
+        }
+        let changed = payload.replace("{{appKey}}", "{{refresh_token}}");
+        assert!(build_profile(
+            CredentialKind::ApiKey,
+            read_profile_json(changed.as_bytes())?
+        )
+        .is_err());
+        Ok(())
+    }
 }

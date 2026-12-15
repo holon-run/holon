@@ -288,7 +288,7 @@ fn validate_credential_binding(
              granting the connector"
         )
     })?;
-    validate_http_connector_credential_profile(profile)
+    validate_http_connector_credential_profile(profile, &installation.transport)
 }
 
 fn get_installation<'a>(
@@ -302,7 +302,7 @@ fn get_installation<'a>(
         .ok_or_else(|| anyhow::anyhow!("unknown connector '{id}'"))
 }
 
-fn load_connectors(state: &AppState) -> anyhow::Result<ConnectorConfigFile> {
+pub(super) fn load_connectors(state: &AppState) -> anyhow::Result<ConnectorConfigFile> {
     Ok(load_persisted_config_at(&state.host.config().config_file_path)?.connectors)
 }
 
@@ -395,7 +395,7 @@ pub(super) fn save_audited_connector_change(
     status
 }
 
-async fn spawn_config_task<T, F>(task: F) -> HttpResult<T>
+pub(super) async fn spawn_config_task<T, F>(task: F) -> HttpResult<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, (StatusCode, Json<Value>)> + Send + 'static,
@@ -470,16 +470,34 @@ pub(super) async fn definition_put(
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let source = audit_source(&headers)?;
     let gate = state.connector_catalog_gates.lock(&connector_id).await;
+    // A package-backed instance pins the referenced package: hold the same
+    // gate the uninstall path uses so a package cannot be removed while its
+    // referencing instance is being registered.
+    let package_gate = match &definition.transport {
+        crate::config::ConnectorTransportConfigFile::Package {
+            source,
+            id,
+            version,
+        } => Some(
+            state
+                .connector_catalog_gates
+                .lock(&super::connector_packages::package_gate_key(
+                    *source, id, version,
+                ))
+                .await,
+        ),
+        _ => None,
+    };
     let state_for_write = state.clone();
     let connector_id_for_write = connector_id.clone();
-    let (_gate, definition, binding_count) = spawn_config_task(move || {
+    let (_gate, _package_gate, definition, binding_count) = spawn_config_task(move || {
         definition_put_blocking(
             &state_for_write,
             &connector_id_for_write,
             definition,
             &source,
         )
-        .map(|(definition, binding_count)| (gate, definition, binding_count))
+        .map(|(definition, binding_count)| (gate, package_gate, definition, binding_count))
     })
     .await?;
     let home = &state.host.config().home_dir;

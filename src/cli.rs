@@ -1095,7 +1095,7 @@ pub enum ConfigConnectorCommands {
     #[command(group(
         ArgGroup::new("transport")
             .required(true)
-            .args(["mcp_stdio", "mcp_http", "openapi", "graphql", "jsonrpc"])
+            .args(["mcp_stdio", "mcp_http", "openapi", "graphql", "jsonrpc", "package"])
     ))]
     Add {
         connector_id: String,
@@ -1103,13 +1103,16 @@ pub enum ConfigConnectorCommands {
         mcp_stdio: Option<String>,
         #[arg(long, visible_alias = "http", value_name = "URL")]
         mcp_http: Option<String>,
+        /// Install from a catalog package pinned as ID@VERSION (stage 2 of #5351).
+        #[arg(long, value_name = "ID@VERSION")]
+        package: Option<String>,
         #[arg(long, value_name = "URL")]
         openapi: Option<String>,
         #[arg(long, value_name = "URL")]
         graphql: Option<String>,
         #[arg(long, value_name = "URL")]
         jsonrpc: Option<String>,
-        #[arg(long, value_name = "URL_OR_PATH", conflicts_with_all = ["mcp_stdio", "mcp_http", "graphql"])]
+        #[arg(long, value_name = "URL_OR_PATH", conflicts_with_all = ["mcp_stdio", "mcp_http", "graphql", "package"])]
         schema_url: Option<String>,
         /// Non-sensitive static HTTP header (OpenAPI only).
         #[arg(long = "header", requires = "openapi", value_name = "KEY=VALUE")]
@@ -1134,14 +1137,14 @@ pub enum ConfigConnectorCommands {
         request_timeout_ms: Option<u64>,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         close_timeout_ms: Option<u64>,
-        #[arg(long, value_name = "SECONDS", conflicts_with_all = ["openapi", "graphql", "jsonrpc"])]
+        #[arg(long, value_name = "SECONDS", conflicts_with_all = ["openapi", "graphql", "jsonrpc", "package"])]
         idle_ttl_secs: Option<u64>,
-        #[arg(long, value_enum, conflicts_with_all = ["openapi", "graphql", "jsonrpc"])]
+        #[arg(long, value_enum, conflicts_with_all = ["openapi", "graphql", "jsonrpc", "package"])]
         session_scope: Option<ConnectorSessionScope>,
         /// Allow shared fetches for eligible replayable poll events.
-        #[arg(long, value_enum, conflicts_with_all = ["openapi", "graphql", "jsonrpc"])]
+        #[arg(long, value_enum, conflicts_with_all = ["openapi", "graphql", "jsonrpc", "package"])]
         poll_scope: Option<ConnectorSessionScope>,
-        #[arg(long = "exclusive-key", value_name = "KEY", conflicts_with_all = ["openapi", "graphql", "jsonrpc"])]
+        #[arg(long = "exclusive-key", value_name = "KEY", conflicts_with_all = ["openapi", "graphql", "jsonrpc", "package"])]
         exclusive_keys: Vec<String>,
     },
     /// Ask the daemon to refresh connector schemas outside the session pool.
@@ -1195,6 +1198,86 @@ pub enum ConfigConnectorCommands {
         #[arg(long = "event")]
         events: Vec<String>,
     },
+    /// List connector packages published in the catalog (reads the catalog origin).
+    Catalog {
+        /// Restrict the listing to one connector package id.
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Download and verify a catalog package into the local package store.
+    Install {
+        /// Connector package id from the catalog.
+        id: String,
+        /// Exact package version; defaults to the latest catalog version.
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// List locally installed connector packages (no network access).
+    Installed,
+    /// Remove an installed package once no instance references it.
+    Uninstall {
+        id: String,
+        /// Exact installed package version.
+        #[arg(long)]
+        version: String,
+        /// Package store the version lives in.
+        #[arg(long, value_enum, default_value = "official")]
+        source: ConnectorPackageSourceArg,
+    },
+    /// Show the upgrade diff for a package-backed instance; commit with --confirm.
+    Upgrade {
+        connector_id: String,
+        /// Target package version; omit with --latest to use the newest catalog version.
+        #[arg(long)]
+        to: Option<String>,
+        /// Switch to the latest catalog version.
+        #[arg(long)]
+        latest: bool,
+        /// Commit the switch (without it, the request only stages, verifies, and shows the diff).
+        #[arg(long)]
+        confirm: bool,
+        /// Required when the target address changes; must equal the new base URL.
+        #[arg(long, value_name = "BASE_URL")]
+        confirm_target: Option<String>,
+        /// Required when the auth type changes; must equal the new auth type.
+        #[arg(long, value_name = "AUTH_TYPE")]
+        confirm_auth: Option<String>,
+        /// Credential profile to attach (required when the target needs bearer auth and none is set).
+        #[arg(long)]
+        credential: Option<String>,
+        /// Confirm one new operation an existing binding would cover; repeat per operation.
+        #[arg(long = "allow-operation", value_name = "OPERATION_ID")]
+        allow_operations: Vec<String>,
+    },
+    /// Switch a package-backed instance back to an installed older version.
+    Rollback {
+        connector_id: String,
+        /// Installed package version to switch back to.
+        #[arg(long)]
+        to: String,
+        /// Commit the switch (without it, the request only verifies and shows the diff).
+        #[arg(long)]
+        confirm: bool,
+        /// Required when the target address changes; must equal the target base URL.
+        #[arg(long, value_name = "BASE_URL")]
+        confirm_target: Option<String>,
+        /// Required when the auth type changes; must equal the target auth type.
+        #[arg(long, value_name = "AUTH_TYPE")]
+        confirm_auth: Option<String>,
+        /// Credential profile to attach (required when the target needs bearer auth and none is set).
+        #[arg(long)]
+        credential: Option<String>,
+        /// Confirm one new operation an existing binding would cover; repeat per operation.
+        #[arg(long = "allow-operation", value_name = "OPERATION_ID")]
+        allow_operations: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum ConnectorPackageSourceArg {
+    Official,
+    Custom,
 }
 
 #[derive(Debug, Subcommand)]

@@ -528,8 +528,8 @@ fn save(path: &Path, profile: &str, state: OAuthCredentialState) -> Result<Value
     let mut store = load_credential_store_at(path)
         .map_err(|_| anyhow!("could not read Holon credential store"))?;
     let mut entry = store
-        .profiles
-        .remove(profile)
+        .unbound_profile(profile)?
+        .cloned()
         .filter(|entry| entry.kind == CredentialKind::OAuth)
         .unwrap_or_else(|| CredentialProfileFile::new(CredentialKind::OAuth, String::new()));
     entry.material = state
@@ -545,13 +545,12 @@ fn save(path: &Path, profile: &str, state: OAuthCredentialState) -> Result<Value
 
 async fn refresh(path: &Path, profile: &str) -> Result<Value> {
     let _lock = lock(path).await?;
-    let mut store = load_credential_store_at(path)
+    let store = load_credential_store_at(path)
         .map_err(|_| anyhow!("could not read Holon credential store"))?;
     let state = store
-        .profiles
-        .remove(profile)
+        .unbound_profile(profile)?
         .filter(|entry| entry.kind == CredentialKind::OAuth)
-        .and_then(|entry| entry.oauth)
+        .and_then(|entry| entry.oauth.clone())
         .ok_or_else(|| anyhow!("OAuth profile is not configured"))?;
     let endpoint = protocol::url(
         state
@@ -602,8 +601,7 @@ async fn logout(path: &Path, profile: &str) -> Result<Value> {
     let mut store = load_credential_store_at(path)
         .map_err(|_| anyhow!("could not read Holon credential store"))?;
     if store
-        .profiles
-        .get(profile)
+        .unbound_profile(profile)?
         .is_some_and(|entry| entry.kind != CredentialKind::OAuth)
     {
         bail!("cannot log out a non-OAuth profile");

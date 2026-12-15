@@ -2079,7 +2079,9 @@ pub(crate) fn resolve_provider_credential(
             .as_deref()
             .map(normalize_credential_profile_id)
             .transpose()?
-            .and_then(|profile| credential_store.profiles.get(&profile))
+            .map(|profile| credential_store.unbound_profile(&profile))
+            .transpose()?
+            .flatten()
             .map(|entry| {
                 if entry.kind != auth.kind {
                     return Err(anyhow!(

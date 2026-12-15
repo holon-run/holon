@@ -15,6 +15,8 @@ pub(super) enum SchedulingLoadMode<'a> {
     /// The published coverage decides membership. Unpublished canonical rows
     /// never gain authority, and the rebuilt view must equal the publication.
     LoadOnly,
+    /// Bootstrap discovery for a finite Summary, never a membership ACK.
+    Observe,
     /// Rebuild and publish the resulting coverage as the scope's current
     /// publication. A cold scope with no published coverage discovers
     /// canonical live rows exactly once before its first publication.
@@ -582,10 +584,7 @@ pub(super) fn load_with_revision(
                         // Loads never rewrite the publication; a drift that
                         // moves a live member off its live predicate surfaces
                         // as IncompleteLive at the publication equality check.
-                        if matches!(
-                            mode,
-                            SchedulingLoadMode::Publish | SchedulingLoadMode::Register { .. }
-                        ) {
+                        if !matches!(mode, SchedulingLoadMode::LoadOnly) {
                             demote_history_key(
                                 tx,
                                 &mut next_history,

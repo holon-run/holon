@@ -2,7 +2,7 @@ import http from "node:http";
 import type { Page } from "@playwright/test";
 import type { ConversationSummaryResponse } from "@holon/conversation-sdk";
 
-import { expect, test as daemonTest } from "./daemon-fixture";
+import { createAgentReady, expect, test as daemonTest } from "./daemon-fixture";
 
 async function installLocalToken(page: Page, token: string): Promise<void> {
   await page.addInitScript((value) => {
@@ -44,9 +44,10 @@ function trackConversationSummary(page: Page): SummaryProbe {
   return probe;
 }
 
-async function conversationStatus(page: Page): Promise<string | undefined> {
+async function conversationStatus(page: Page, agentId: string): Promise<string | undefined> {
   return await page.evaluate(
-    () => window.__HOLON_E2E__?.snapshot().conversationStatus?.kind,
+    (id) => window.__HOLON_E2E__?.conversation(id)?.status,
+    agentId,
   );
 }
 
@@ -100,15 +101,14 @@ test("conversation caches cut refetches across agent switches, reloads, and reva
   const probe = trackConversationSummary(page);
 
   // A second agent makes scope switching observable in the roster.
-  const created = await daemon.api("/control/agents/cache-buddy/create", {
-    method: "POST",
-    body: JSON.stringify({ authority_class: "operator_instruction", template: null }),
+  await createAgentReady(daemon, "cache-buddy", {
+    authority_class: "operator_instruction",
+    template: null,
   });
-  expect(created.ok).toBe(true);
 
   // Deep-link straight into the default agent's conversation page.
   await page.goto(`${daemon.baseUrl}/agents/default`);
-  await expect.poll(() => conversationStatus(page)).toBe("ready");
+  await expect.poll(() => conversationStatus(page, "default")).toBe("ready");
 
   // Give the default agent conversation visible content.
   const messageId = await daemon.enqueue("cache-effect marker");
@@ -128,11 +128,13 @@ test("conversation caches cut refetches across agent switches, reloads, and reva
   const summaryCountDefault = () =>
     probe.requests.filter((request) => request.agentId === "default").length;
   // In-app (SPA) navigation releases the scope; keep-alive must retain it.
+  // A cold switch whose initial /state hits one transient retryable 503 backs off
+  // 5s in agent-access-records before retrying, exceeding Playwright's 5s default.
   await page.locator('.agent-row[title*="cache-buddy"]').click();
-  await expect.poll(() => conversationStatus(page)).toBe("ready");
+  await expect.poll(() => conversationStatus(page, "cache-buddy"), { timeout: 10_000 }).toBe("ready");
   const afterSwitchAway = summaryCountDefault();
   await page.locator('.agent-row[title*="default"]').click();
-  await expect.poll(() => conversationStatus(page)).toBe("ready");
+  await expect.poll(() => conversationStatus(page, "default"), { timeout: 10_000 }).toBe("ready");
   // Allow any accidental refetch to surface before asserting none happened.
   await page.waitForTimeout(500);
   expect(summaryCountDefault()).toBe(afterSwitchAway);
@@ -174,13 +176,13 @@ test("conversation caches cut refetches across agent switches, reloads, and reva
   await expect
     .poll(() => page.locator("[data-turn-id]").count())
     .toBe(turnsBeforeReload);
-  await expect.poll(() => conversationStatus(page)).toBe("reconnecting");
+  await expect.poll(() => conversationStatus(page, "default")).toBe("reconnecting");
 
   blocked = false;
   // Keep the pass-through route so Playwright disables the browser HTTP cache.
   // Otherwise Chromium may merge a wire 304 into a cached 200, obscuring the
   // SDK's explicit persisted-snapshot revalidation below.
-  await expect.poll(() => conversationStatus(page)).toBe("ready");
+  await expect.poll(() => conversationStatus(page, "default")).toBe("ready");
 
   // P3 — conditional revalidation: an idle conversation reload answers
   // 304, so the full snapshot payload is never transferred again.
@@ -209,7 +211,7 @@ test("conversation caches cut refetches across agent switches, reloads, and reva
   const responsesBefore = probe.responses.length;
   const requestsBefore = probe.requests.length;
   await page.reload();
-  await expect.poll(() => conversationStatus(page)).toBe("ready");
+  await expect.poll(() => conversationStatus(page, "default")).toBe("ready");
   await expect
     .poll(() => probe.responses.length)
     .toBeGreaterThan(responsesBefore);
@@ -228,21 +230,21 @@ test("conversation caches cut refetches across agent switches, reloads, and reva
 test("idle scopes do not starve HTTP requests in another tab", async ({ daemonFactory, page }) => {
   const daemon = await daemonFactory({ webDist: "dist-e2e" });
   for (const id of ["cache-a", "cache-b", "cache-c"]) {
-    await daemon.api(`/control/agents/${id}/create`, {
-      method: "POST",
-      body: JSON.stringify({ authority_class: "operator_instruction", template: null }),
+    await createAgentReady(daemon, id, {
+      authority_class: "operator_instruction",
+      template: null,
     });
   }
   await installLocalToken(page, daemon.token);
   await page.goto(`${daemon.baseUrl}/agents/default/conversation`);
   for (const id of ["default", "cache-a", "cache-b", "cache-c"]) {
     await page.locator(`.agent-row[title*="${id}"]`).first().click();
-    await expect.poll(() => conversationStatus(page)).toBe("ready");
+    await expect.poll(() => conversationStatus(page, id), { timeout: 10_000 }).toBe("ready");
   }
   const second = await page.context().newPage();
   await installLocalToken(second, daemon.token);
   await second.goto(`${daemon.baseUrl}/agents/default/conversation`, { waitUntil: "domcontentloaded" });
-  await expect.poll(() => conversationStatus(second), { timeout: 10000 }).toBe("ready");
+  await expect.poll(() => conversationStatus(second, "default"), { timeout: 10_000 }).toBe("ready");
   const status = await second.evaluate(async () => {
     const response = await fetch("/api/auth/method", { signal: AbortSignal.timeout(3000) });
     return response.status;

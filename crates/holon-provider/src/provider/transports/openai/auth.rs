@@ -69,7 +69,7 @@ impl OpenAiBearerAuth {
             // Reload on every dispatch so rotation and logout take effect
             // without rebuilding the provider.
             let store = load_credential_store_at(store_path)?;
-            let entry = store.profiles.get(profile).ok_or_else(|| {
+            let entry = store.unbound_profile(profile)?.ok_or_else(|| {
                 anyhow::anyhow!("Holon credential profile {profile} is unavailable")
             })?;
             if entry.kind != CredentialKind::OAuth {
@@ -126,7 +126,7 @@ impl OpenAiBearerAuth {
         let _lock =
             CredentialStoreRefreshLock::acquire_for(&lock_path, &self.provider_id, profile)?;
         let mut store = load_credential_store_at(store_path)?;
-        let entry = store.profiles.get(profile).cloned().ok_or_else(|| {
+        let entry = store.unbound_profile(profile)?.ok_or_else(|| {
             anyhow::anyhow!("Holon credential profile {profile} disappeared before refresh")
         })?;
         if entry.kind != CredentialKind::OAuth {
@@ -302,7 +302,7 @@ impl OpenAiCodexProvider {
         let _lock =
             CredentialStoreRefreshLock::acquire_for(&lock_path, &self.provider_id, profile)?;
         let mut store = load_credential_store_at(store_path)?;
-        let entry = store.profiles.get(profile).cloned().ok_or_else(|| {
+        let entry = store.unbound_profile(profile)?.ok_or_else(|| {
             anyhow::anyhow!("Holon credential profile {profile} disappeared before refresh")
         })?;
         if entry.kind != CredentialKind::OAuth {

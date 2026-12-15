@@ -40,6 +40,7 @@ pub(super) async fn discover(
         .map_err(|error| McpHostError::InvalidArguments(error.to_string()))?;
     let auth = schema_http_auth(home, id, installation, credential_lock).await?;
     let timeout = Duration::from_millis(installation.request_timeout_ms());
+    let protected = credential_header_names(&auth);
     let (client, _schema_snapshot, openapi) = match &installation.transport {
         ConnectorTransportConfigFile::Openapi {
             url, schema_url, ..
@@ -48,6 +49,25 @@ pub(super) async fn discover(
             let (client, snapshot) = snapshot_client(
                 id,
                 UxcClientOptions::new(ClientProtocol::OpenApi, url).with_timeout(timeout),
+                &document,
+            )
+            .await?;
+            (client, Some(snapshot), Some(document))
+        }
+        ConnectorTransportConfigFile::Package {
+            source,
+            id: package_id,
+            version,
+        } => {
+            // Package instances read only the locked local definition; a
+            // missing or corrupted package is an explicit error and the
+            // runtime never falls back to the catalog origin.
+            let package = super::packages::load_package(home, *source, package_id, version)?;
+            let document = package_openapi_document(&package).await?;
+            let (client, snapshot) = snapshot_client(
+                id,
+                UxcClientOptions::new(ClientProtocol::OpenApi, package.lock.base_url.as_str())
+                    .with_timeout(timeout),
                 &document,
             )
             .await?;
@@ -82,7 +102,9 @@ pub(super) async fn discover(
         .into_iter()
         .filter_map(|operation| {
             if let Some(document) = &openapi {
-                if let Err(reason) = validate_openapi_operation(document, &operation.operation_id) {
+                if let Err(reason) =
+                    validate_openapi_operation(document, &operation.operation_id, &protected)
+                {
                     skipped_operations.insert(operation.operation_id, reason);
                     return None;
                 }
@@ -124,11 +146,29 @@ pub(super) async fn invoke(
         } => {
             openapi_operation_parts(tool).map_err(McpHostError::InvalidArguments)?;
             let document = checked_openapi_document(url, schema_url.as_deref(), timeout).await?;
-            validate_openapi_operation(&document, tool).map_err(McpHostError::InvalidArguments)?;
+            validate_openapi_operation(&document, tool, &credential_header_names(&auth))
+                .map_err(McpHostError::InvalidArguments)?;
             let options = UxcClientOptions::new(ClientProtocol::OpenApi, url)
                 .with_timeout(timeout)
                 .with_request_headers(headers.clone().into_iter().collect())
                 .with_auth(auth);
+            let (client, snapshot) = snapshot_client(id, options, &document).await?;
+            (client, Some(snapshot))
+        }
+        ConnectorTransportConfigFile::Package {
+            source,
+            id: package_id,
+            version,
+        } => {
+            openapi_operation_parts(tool).map_err(McpHostError::InvalidArguments)?;
+            let package = super::packages::load_package(home, *source, package_id, version)?;
+            let document = package_openapi_document(&package).await?;
+            validate_openapi_operation(&document, tool, &credential_header_names(&auth))
+                .map_err(McpHostError::InvalidArguments)?;
+            let options =
+                UxcClientOptions::new(ClientProtocol::OpenApi, package.lock.base_url.as_str())
+                    .with_timeout(timeout)
+                    .with_auth(auth);
             let (client, snapshot) = snapshot_client(id, options, &document).await?;
             (client, Some(snapshot))
         }
@@ -170,6 +210,17 @@ pub(super) async fn invoke(
     }))
 }
 
+fn credential_header_names(auth: &ClientAuth) -> HashSet<String> {
+    match auth {
+        ClientAuth::Managed(credentials) => credentials
+            .headers
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect(),
+        _ => HashSet::new(),
+    }
+}
+
 fn checked_client(id: &str, options: UxcClientOptions) -> Result<UxcClient, McpHostError> {
     for name in options.request_headers.keys() {
         validate_connector_request_header_name(name)
@@ -177,7 +228,11 @@ fn checked_client(id: &str, options: UxcClientOptions) -> Result<UxcClient, McpH
     }
     let client = match &options.auth {
         ClientAuth::Managed(credentials) => {
-            if !credentials.headers.is_empty() {
+            if !credentials.headers.is_empty()
+                && (credentials.token.is_some()
+                    || credentials.username.is_some()
+                    || credentials.password.is_some())
+            {
                 return Err(unsupported_connector_credential_headers(id));
             }
             let endpoint =
@@ -203,6 +258,22 @@ async fn anonymous_openrpc_catalog(
         &schema,
     )
     .await
+}
+
+/// Load the OpenAPI document of an installed package through a local file
+/// locator. Offline by construction: neither the catalog origin nor the
+/// target service is contacted.
+async fn package_openapi_document(
+    package: &super::packages::VerifiedPackage,
+) -> Result<Value, McpHostError> {
+    super::packages::load_package_document(package)
+        .await
+        .map_err(|error| {
+            McpHostError::SourceUnavailable(format!(
+                "package {}/{} schema is unreadable: {error}",
+                package.lock.id, package.lock.version
+            ))
+        })
 }
 
 async fn checked_openrpc_document(
@@ -358,7 +429,11 @@ fn unsupported_openapi_methods(document: &Value) -> BTreeMap<String, String> {
     skipped
 }
 
-fn validate_openapi_operation(document: &Value, id: &str) -> Result<(), String> {
+fn validate_openapi_operation(
+    document: &Value,
+    id: &str,
+    protected: &HashSet<String>,
+) -> Result<(), String> {
     let (method, path) = openapi_operation_parts(id)?;
     let item = document
         .get("paths")
@@ -395,6 +470,9 @@ fn validate_openapi_operation(document: &Value, id: &str) -> Result<(), String> 
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing OpenAPI request header name".to_owned())?;
             validate_connector_request_header_name(name).map_err(|error| error.to_string())?;
+            if protected.contains(&name.to_ascii_lowercase()) {
+                return Err("OpenAPI request header conflicts with credential mapping".into());
+            }
         }
         if let Some(reference) = node.get("$ref") {
             let Some(pointer) = reference
@@ -490,6 +568,8 @@ mod tests {
     use tokio::net::TcpListener;
 
     const PROFILE_ID: &str = "fixture-profile";
+
+    mod header_tests;
 
     fn write_profile(
         home: &Path,
@@ -630,7 +710,7 @@ mod tests {
             "parameters": {"Attachment": {"in": "formData", "type": "file"}},
         });
         for allowed in ["get:/public", "post:/data", "post:/text"] {
-            assert!(validate_openapi_operation(&document, allowed).is_ok());
+            assert!(validate_openapi_operation(&document, allowed, &HashSet::new()).is_ok());
         }
         for denied in [
             "post:/files",
@@ -638,7 +718,7 @@ mod tests {
             "get:/authority",
             "trace:/debug",
         ] {
-            assert!(validate_openapi_operation(&document, denied).is_err());
+            assert!(validate_openapi_operation(&document, denied, &HashSet::new()).is_err());
         }
     }
 
@@ -653,13 +733,19 @@ mod tests {
         write_profile(home.path(), profile)?;
         let endpoint = TcpListener::bind("127.0.0.1:0").await?;
         let schema = TcpListener::bind("127.0.0.1:0").await?;
-        for transport in ["openapi", "graphql", "jsonrpc"] {
+        for transport in ["openapi", "graphql", "jsonrpc", "package"] {
             let mut config = json!({
                 "transport": transport,
-                "url": format!("http://{}", endpoint.local_addr()?),
                 "credential_profile": "fixture-profile",
             });
-            if transport != "graphql" {
+            if transport == "package" {
+                config["source"] = json!("official");
+                config["id"] = json!("billing");
+                config["version"] = json!("1.0.0");
+            } else {
+                config["url"] = json!(format!("http://{}", endpoint.local_addr()?));
+            }
+            if matches!(transport, "openapi" | "jsonrpc") {
                 config["schema_url"] =
                     json!(format!("http://{}/schema.json", schema.local_addr()?));
             }
@@ -702,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn non_mcp_client_handoff_rejects_only_nonempty_credential_headers() {
+    fn non_mcp_client_handoff_rejects_mixed_auth_sources() {
         for protocol in [
             ClientProtocol::OpenApi,
             ClientProtocol::GraphQl,

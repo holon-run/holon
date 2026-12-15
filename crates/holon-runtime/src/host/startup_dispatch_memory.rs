@@ -1683,8 +1683,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn startup_inventory_does_not_charge_unreserved_retired_history() -> Result<()> {
+    #[tokio::test]
+    async fn startup_inventory_does_not_charge_unreserved_retired_history() -> Result<()> {
         let (_home, host) = host()?;
         let original = seed_started_dispatch(&host)?;
         host.runtime_db().connection()?.execute_batch(
@@ -1700,7 +1700,16 @@ mod tests {
         assert!(total > 1);
         // Historical addresses outside the original owner group cannot become
         // activation targets or be hydrated.
-        let addresses = host.startup_memory_addresses(&[original.scope()])?;
+        let (reservations, _handoff) = host.reserve_startup_mutations().await?;
+        let scopes = reservations
+            .iter()
+            .map(|r| InputEvidenceScope {
+                agent_id: r.agent_id().to_owned(),
+                identity_incarnation: r.identity_incarnation(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(scopes, [original.scope()]);
+        let addresses = host.startup_memory_addresses(&scopes)?;
         assert_eq!(addresses.len(), 1);
         assert_eq!(addresses[0].turn_id, original.key().actual_dispatch_turn_id);
         assert_eq!(addresses[0].scope, original.scope());

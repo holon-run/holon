@@ -1690,6 +1690,7 @@ pub async fn set_credential(
         password: request.password,
         fields: request.fields,
         headers: request.headers,
+        http_binding: None,
         oauth: None,
     })
     .map_err(error_response)?;

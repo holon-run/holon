@@ -109,6 +109,22 @@
   },
   {
     "method": "delete",
+    "path": "/api/control/connector-packages/{source}/{id}/{version}",
+    "handler": "uninstall",
+    "operation_id": "uninstallConnectorPackage",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "delete",
     "path": "/api/control/connectors/{connector_id}",
     "handler": "definition_remove",
     "operation_id": "deleteConnector",
@@ -1699,6 +1715,38 @@
         "required": true
       }
     ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/connector-packages",
+    "handler": "installed_list",
+    "operation_id": "listConnectorPackages",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/connector-packages/catalog",
+    "handler": "catalog_index",
+    "operation_id": "listConnectorCatalog",
+    "tag": "control",
+    "parameters": [],
     "request_schema": null,
     "request_strict": null,
     "response_content_types": [
@@ -3765,12 +3813,50 @@
   },
   {
     "method": "post",
+    "path": "/api/control/connector-packages/install",
+    "handler": "install",
+    "operation_id": "installConnectorPackage",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "ConnectorPackageInstallRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/connectors",
     "handler": "sync_shared",
     "operation_id": "syncConnectors",
     "tag": "control",
     "parameters": [],
     "request_schema": "ConnectorSyncRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connectors/{connector_id}/rollback",
+    "handler": "rollback",
+    "operation_id": "rollbackConnectorPackage",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorPackageSwitchRequest",
     "request_strict": null,
     "response_content_types": [
       "application/json"
@@ -3815,6 +3901,28 @@
       }
     ],
     "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connectors/{connector_id}/upgrade",
+    "handler": "upgrade",
+    "operation_id": "upgradeConnectorPackage",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorPackageSwitchRequest",
     "request_strict": null,
     "response_content_types": [
       "application/json"

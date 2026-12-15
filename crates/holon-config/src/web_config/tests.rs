@@ -447,6 +447,39 @@ fn deepseek_reuses_llm_credential_profile_without_serializing_key() {
         .contains("secret-fixture"));
 }
 
+#[test]
+fn http_binding_rejects_same_name_model_and_web_credentials() {
+    let mut file = crate::WebConfigFile::default();
+    let mut provider = provider_file(WebProviderKind::DeepSeek);
+    provider.credential_profile = Some("shared".into());
+    file.providers.insert("deepseek".into(), provider);
+    let auth = crate::ProviderAuthConfig {
+        source: crate::CredentialSource::AuthProfile,
+        kind: crate::CredentialKind::ApiKey,
+        profile: Some(" shared ".into()),
+        ..Default::default()
+    };
+    let resolve = |store: &CredentialStoreFile| {
+        crate::builtin_providers::resolve_provider_credential(&auth, &Default::default(), store)
+    };
+    let mut store = credential_store_with("shared", "fixture-private");
+    assert_eq!(resolve(&store).unwrap().as_deref(), Some("fixture-private"));
+    assert_eq!(
+        materialize_web_config(&file, &store).unwrap().providers["deepseek"].api_key,
+        "fixture-private"
+    );
+    store.profiles.get_mut("shared").unwrap().http_binding = Some(crate::HttpCredentialBinding {
+        target: "https://connector.example".into(),
+        auth: crate::HttpConnectorAuth::Bearer {},
+    });
+    for error in [
+        resolve(&store).unwrap_err(),
+        materialize_web_config(&file, &store).unwrap_err(),
+    ] {
+        assert!(!error.to_string().contains("fixture-private"));
+    }
+}
+
 fn model_provider_registry(authenticated: &[&str]) -> crate::ProviderRegistry {
     let built_ins = crate::builtin_providers::built_in_provider_registry_with_settings(
         &std::collections::HashMap::new(),

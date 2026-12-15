@@ -69,8 +69,8 @@ class ConnectorCatalogTests(unittest.TestCase):
         # v2 adds a write operation, mirroring the checked-in Billing sample.
         self.write(self.connectors / "billing/2.0.0/openapi.yaml", OPENAPI.replace(
             "      responses:",
-            "    post:\n      operationId: createInvoice\n      responses:\n"
-            "        '201':\n          description: Created\n      responses:",
+            "      responses:\n        '200':\n          description: OK\n"
+            "    post:\n      operationId: createInvoice\n      responses:",
         ))
         # 10.0.0 sorts after 2.0.0 semantically; lexicographic order would
         # place it first and break the "last version is latest" invariant.
@@ -92,6 +92,22 @@ class ConnectorCatalogTests(unittest.TestCase):
 
     def build(self):
         return BUILDER.build(self.repo, self.output, SHA)
+
+    def test_publishes_full_header_mapping(self):
+        manifest = self.connectors / "billing/1.0.0/connector.yaml"
+        self.write(manifest, MANIFEST.replace("type: bearer", """type: headers
+  fields:
+    - name: appKey
+      sensitive: true
+  headers:
+    - name: X-App-Key
+      template: '{{appKey}}'"""))
+        version = self.build()["connectors"][0]["versions"][0]
+        self.assertEqual(version["auth"], {
+            "type": "headers",
+            "fields": [{"name": "appKey", "sensitive": True}],
+            "headers": [{"name": "X-App-Key", "template": "{{appKey}}"}],
+        })
 
     def test_builds_pages_index_and_byte_identical_resources(self):
         catalog = self.build()

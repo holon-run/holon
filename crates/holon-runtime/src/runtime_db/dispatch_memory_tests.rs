@@ -44,6 +44,15 @@ impl Fixture {
             directory.path().join("runtime.sqlite"),
             directory.path().join("runtime.lock"),
         )?;
+        Self::in_db(directory, db, install, trigger)
+    }
+
+    fn in_db(
+        directory: tempfile::TempDir,
+        db: RuntimeDb,
+        install: bool,
+        trigger: bool,
+    ) -> Result<Self> {
         let scope = InputEvidenceScope {
             agent_id: "dispatch-memory".into(),
             identity_incarnation: 1,

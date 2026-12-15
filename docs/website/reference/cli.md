@@ -622,6 +622,16 @@ For local maintenance, stop the daemon first and use, for example,
 maintenance lock and never requests a reload. OAuth remains a local
 operator-only workflow and does not accept `--offline`.
 
+For manual OpenAPI credentials, use a dedicated profile and pipe JSON from a
+trusted secret manager into `holon config credentials --offline set billing-local
+--kind api_key --fields-json-stdin`. Supply `http_binding.target` (exact HTTPS
+base URL, or loopback HTTP), `http_binding.auth` (the complete `headers`
+declaration) and `fields` (one value per named field). Do not supply additional
+`headers`, material, or values on the command line. Check the target and
+templates on the controlling terminal before typing `yes`. Reconfirm whenever
+the target or mapping changes. Selecting the profile on an instance and
+granting agent access are separate steps.
+
 ```bash
 holon config credentials set --kind api_key --stdin deepseek
 # Paste key, press Enter, then Ctrl+D
@@ -698,6 +708,54 @@ cache (including legacy `$HOLON_HOME/mcp/` caches). See
 [Connect MCP event sources and tools](../guides/connect-mcp-event-sources.md)
 and [Connectors](./configuration.md#connectors) for full workflow and
 configuration details.
+
+### Connector packages
+
+```bash
+# Discover packages published in the catalog
+holon config connector catalog
+holon config connector catalog --id billing
+
+# Download and verify one exact version into the local package store
+holon config connector install billing --version 1.0.0
+
+# List installed packages (local store only, no network access)
+holon config connector installed
+
+# Register an instance from an installed package, then bind it explicitly
+holon config connector add billing-api \
+  --package billing@1.0.0 \
+  --credential billing-prod
+holon config connector bind --agent main --connector billing-api --tool listInvoices
+
+# Review the upgrade diff, then commit it
+holon config connector upgrade billing-api --to 2.0.0
+holon config connector upgrade billing-api --to 2.0.0 \
+  --confirm \
+  --confirm-target https://api.billing-v2.example.com \
+  --allow-operation createInvoice
+
+# Switch back to an installed older version
+holon config connector rollback billing-api --to 1.0.0 --confirm \
+  --confirm-target https://api.billing.example.com
+
+# Remove an installed version once no instance references it
+holon config connector uninstall billing --version 1.0.0
+```
+
+Connector packages are installed under
+`$HOLON_HOME/connector-packages/<source>/<id>/<version>/` with a local lock
+file that pins the origin, the exact version, and the per-file digests.
+Installing a package grants nothing: registering the instance, configuring
+its credential profile, and binding the agent are three separate steps.
+`upgrade` without `--confirm` only stages the target and returns the diff
+plus the confirmations it requires; a changed target address, a changed
+auth type, and every new operation an existing binding would cover
+(including wildcard grants) must be confirmed explicitly. A rejected or
+failed switch keeps the old version active, and the old package stays
+installed so `rollback` can restore it. `uninstall` is refused while an
+instance still references that version and never deletes shared credential
+profiles.
 
 ### Custom provider
 
