@@ -81,6 +81,7 @@ fn next_batch_tx(
     Ok(candidates)
 }
 
+#[cfg(all(test, holon_lib_test_shard = "e"))]
 #[test]
 fn resolved_wait_scan_rotates_past_unchanged_prefix() -> Result<()> {
     let mut db = rusqlite::Connection::open_in_memory()?;
