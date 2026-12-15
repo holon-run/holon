@@ -11,8 +11,8 @@ use serde_json::json;
 use crate::{
     host::RuntimeHost,
     runtime::worktree_evidence::{
-        archive_absent, has_registered_repository_identity, path_is_absent, require_double_absent,
-        REPOSITORY_IDENTITY_UNPROVEN,
+        archive_absent, checkout_mismatch, has_registered_repository_identity, path_is_absent,
+        require_double_absent, require_legacy_absence, REPOSITORY_IDENTITY_UNPROVEN,
     },
     runtime_db::workspace_reconciliation::ReconciliationReferences,
     system::WorkspaceProjectionKind,
@@ -168,12 +168,13 @@ impl RuntimeHost {
             );
             return Ok(());
         }
-        if !has_registered_repository_identity(&root) {
+        let legacy = !has_registered_repository_identity(&root);
+        if legacy && !matches!(path_is_absent(&root), Ok(true)) {
             report(
                 item,
                 Outcome::RepositoryIdentityUnproven,
                 REPOSITORY_IDENTITY_UNPROVEN,
-                "Keep this registration unchanged. Paths and current Git inventory cannot prove its original repository.",
+                "Do not remove the checkout. For a blocked deletion ask the operator to use holon agent delete <agent> --resolve quarantine-worktree --execution-root-id <id>.",
             );
             return Ok(());
         }
@@ -181,6 +182,11 @@ impl RuntimeHost {
         match path_is_absent(&root) {
             Ok(true) => {}
             Ok(false) => {
+                if let Some(mismatch) = checkout_mismatch(workspace, &root)? {
+                    report(item, Outcome::Uncertain, format!("checkout_identity_mismatch: {mismatch}"),
+                        "Preserve the checkout. For a deleted holder ask the operator to use holon agent delete <agent> --resolve quarantine-worktree --execution-root-id <id>.");
+                    return Ok(());
+                }
                 report(
                     item,
                     Outcome::Present,
@@ -199,7 +205,14 @@ impl RuntimeHost {
                 return Ok(());
             }
         }
-        if let Err(error) = require_double_absent(workspace, &root) {
+        let absence = || {
+            if legacy {
+                require_legacy_absence(&db.workspace_entries().latest_all()?, &root)
+            } else {
+                require_double_absent(workspace, &root)
+            }
+        };
+        if let Err(error) = absence() {
             report(
                 item,
                 Outcome::Uncertain,
@@ -208,6 +221,11 @@ impl RuntimeHost {
             );
             return Ok(());
         }
+        let absence_evidence = if legacy {
+            "legacy registration: no directory entry and no matching path in any registered repository inventory"
+        } else {
+            DOUBLE_ABSENCE
+        };
         let references = if apply {
             db.release_reconciliation_occupancies(workspace, &root, batch_id)?
         } else {
@@ -218,7 +236,7 @@ impl RuntimeHost {
                 report(
                     item,
                     Outcome::Referenced,
-                    format!("{DOUBLE_ABSENCE}; {reason}"),
+                    format!("{absence_evidence}; {reason}"),
                     RESOLVE_REFERENCES,
                 );
             }
@@ -229,11 +247,17 @@ impl RuntimeHost {
                     .collect();
                 // Archive has its own double-absence recheck and atomic
                 // stale-registration/live-reference guards.
-                archive_absent(db, workspace, &root)?;
+                if legacy {
+                    absence()?;
+                    db.execution_root_entries()
+                        .archive_worktree_if_current_with_task(&root, None)?;
+                } else {
+                    archive_absent(db, workspace, &root)?;
+                }
                 report(
                     item,
                     Outcome::Archived,
-                    format!("{DOUBLE_ABSENCE}; only the registry was changed"),
+                    format!("{absence_evidence}; only the registry was changed"),
                     "No action.",
                 );
             }
@@ -243,14 +267,14 @@ impl RuntimeHost {
                         .check_worktree_retirable(&root)?;
                 }
                 let evidence = if proven.is_empty() {
-                    format!("{DOUBLE_ABSENCE}; no live references")
+                    format!("{absence_evidence}; no live references")
                 } else {
                     let ids = proven
                         .iter()
                         .map(|proof| proof.record.occupancy_id.as_str())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    format!("{DOUBLE_ABSENCE}; terminal-holder evidence for occupancy IDs {ids}")
+                    format!("{absence_evidence}; terminal-holder evidence for occupancy IDs {ids}")
                 };
                 report(
                     item,
@@ -294,6 +318,35 @@ mod tests {
             bail!("git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
         }
         Ok(output.stdout)
+    }
+
+    #[tokio::test]
+    async fn legacy_absence_requires_all_inventories_and_a_quiet_root() -> Result<()> {
+        let (_home, host) = crate::runtime::http_test_support::test_host();
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        git(&base, &["init", "-q"])?;
+        let workspace = host.ensure_workspace_entry(base.clone())?;
+        let root = ExecutionRootEntry {
+            execution_root_id: "legacy-missing".into(),
+            workspace_id: workspace.workspace_id.clone(),
+            filesystem_path: base.join("missing"),
+            root_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+            worktree: None,
+            created_at: Utc::now(),
+            removed_at: None,
+        };
+        host.runtime_db().execution_root_entries().upsert(&root)?;
+        let run = |apply| {
+            host.reconcile_workspace_roots(workspace.workspace_id.clone(), apply, "operator".into())
+        };
+        std::fs::create_dir(&root.filesystem_path)?;
+        assert_eq!(run(true).await?.summary.repository_identity_unproven, 1);
+        std::fs::remove_dir(&root.filesystem_path)?;
+        assert_eq!(run(false).await?.summary.eligible, 1);
+        assert_eq!(run(true).await?.summary.archived, 1);
+        assert_eq!(run(true).await?.summary.already_removed, 1);
+        Ok(())
     }
 
     #[tokio::test]
@@ -609,13 +662,14 @@ mod tests {
             assert_eq!(git(&repo, &["worktree", "list", "--porcelain"])?, inventory);
             for apply in [false, true] {
                 let report = run(apply).await?;
-                assert_eq!(report.summary.repository_identity_unproven, 1);
+                // An unrelated workspace cannot supply a complete Git inventory.
+                assert_eq!(report.summary.uncertain, 1);
                 let item = report
                     .roots
                     .iter()
                     .find(|item| item.execution_root_id == historical.execution_root_id)
                     .context("historical root is missing from reconciliation")?;
-                assert_eq!(item.outcome, Outcome::RepositoryIdentityUnproven);
+                assert_eq!(item.outcome, Outcome::Uncertain);
                 assert!(item.released_occupancy_ids.is_empty());
                 assert_eq!(
                     db.execution_root_entries()

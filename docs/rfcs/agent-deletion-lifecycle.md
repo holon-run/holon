@@ -182,6 +182,16 @@ carry the same marker: the Workspace phase cannot clear them by retrying, so
 they settle in `NeedsAttention` too. A failed `git worktree remove` stays
 retryable because it can be a transient lock.
 
+The control-plane `quarantine_worktree` decision names one exact execution
+root. It can resume a Workspace ownership stop, including cleanup repair on
+a Deleted identity, or resolve residue of an already completed deletion.
+Only the fenced holder's inactive references can be released. An unowned
+registration or a checkout mismatch is tombstoned, never removed from Git
+or disk; a matching live checkout with just a stale occupancy remains
+registered for normal verified removal. Record the decision, principal, job,
+root, time and checkout evidence in the same transaction. No agent tool,
+automatic timeout or inference from caller declarations grants this decision.
+
 A future multi-process runtime sharing one
 database would require explicit owner leases and fenced updates; that contract
 is not implied by the current single-daemon model.

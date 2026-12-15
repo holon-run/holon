@@ -1476,7 +1476,7 @@ export interface paths {
         put?: never;
         /**
          * Resolve stopped agent deletion
-         * @description Explicit operator resolution for a stopped deletion job. Currently supports abandoning the deletion, which returns the identity to active and reports the cleanup scope that remains. Agents have no self-service path.
+         * @description Abandon returns a stopped identity to active. Quarantine preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Operator control only; no agent tool.
          */
         post: operations["resolveAgentDeletion"];
         delete?: never;
@@ -10351,7 +10351,11 @@ export interface components {
         /** ResolveAgentDeletionRequest */
         ResolveAgentDeletionRequest: {
             /** @description Operator-scoped resolution decision for a stopped deletion job. */
-            decision: "abandon";
+            decision: "abandon" | {
+                quarantine_worktree: {
+                    execution_root_id: string;
+                };
+            };
         };
         /** ResolveFileReferencesRequest */
         ResolveFileReferencesRequest: {

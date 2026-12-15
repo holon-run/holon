@@ -282,6 +282,17 @@ to block until the deletion job completes. It requires `--yes` in
 non-interactive mode. If a deletion job stops in `needs_attention`, run
 `holon agent delete <AGENT_ID> --resolve abandon` to abandon it and return the identity to `Active`.
 
+To **continue** a Workspace ownership stop, or resolve residue of a completed
+deletion, inspect `holon workspace reconcile <WORKSPACE_ID>` and run
+`holon agent delete <AGENT_ID> --resolve quarantine-worktree --execution-root-id <ID>`.
+This operator decision preserves files and branches. It tombstones an unowned
+registration or a checkout mismatch; for a matching checkout with only an orphan
+occupancy, it releases the occupancy and leaves normal removal checks in place.
+The `agent_deletion_worktree_resolved` audit event records the operator, job,
+root, time, reason and any checkout difference. Repeat for separate blockers.
+For missing legacy paths, `workspace reconcile --apply` can archive only with
+complete Git absence evidence and no live references.
+
 Pass `--expected-incarnation <N>` to select the shared generation-fenced safe
 cleanup path. It uses the same entry point, durable deletion job, and
 idempotency behavior as the `DeleteAgent` tool. If the target's current

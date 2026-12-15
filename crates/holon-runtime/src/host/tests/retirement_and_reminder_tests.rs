@@ -692,6 +692,127 @@ async fn subagent_reminder_orphan_notice_retries_same_brief_without_activation()
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn deleted_holder_worktree_resolution_resumes_multiple_legacy_stops() {
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let child = retained_cleanup_fixture(&host, "deleted-legacy-holder");
+    let dir = tempdir().unwrap();
+    let workspace = host.ensure_workspace_entry(dir.path().canonicalize().unwrap()).unwrap();
+    for id in ["legacy-a", "legacy-b"] {
+        db.execution_root_entries().upsert(&crate::types::ExecutionRootEntry {
+            execution_root_id: id.into(),
+            workspace_id: workspace.workspace_id.clone(),
+            filesystem_path: workspace.workspace_anchor.join(id),
+            root_kind: crate::system::WorkspaceProjectionKind::GitWorktreeRoot,
+            worktree: None,
+            created_at: Utc::now(),
+            removed_at: None,
+        }).unwrap();
+        db.workspace_occupancies().upsert(&crate::types::WorkspaceOccupancyRecord {
+            occupancy_id: format!("occ-{id}"),
+            execution_root_id: id.into(),
+            workspace_id: workspace.workspace_id.clone(),
+            holder_agent_id: child.agent_id.clone(),
+            access_mode: crate::system::WorkspaceAccessMode::ExclusiveWrite,
+            acquired_at: Utc::now(),
+            released_at: None,
+        }).unwrap();
+    }
+    let mut deleted = child.clone();
+    deleted.status = AgentRegistryStatus::Deleted;
+    deleted.deleted_at = Some(Utc::now());
+    db.agent_identities().upsert(&deleted).unwrap();
+    host.cache_agent_identity(&deleted).unwrap();
+    let (_, mut job, _) = db.agent_deletions().begin(
+        &child.agent_id, deleted.revision, "legacy_residue_scanner", false
+    ).unwrap();
+    let deletion_id = job.deletion_id.clone();
+    for _ in 0..2 {
+        let _ = host.execute_deletion_job(job).await;
+        let stopped = db.agent_deletions().latest_for_agent(&child.agent_id).unwrap().unwrap();
+        assert_eq!(stopped.status, AgentDeletionStatus::NeedsAttention, "{stopped:?}");
+        let error = stopped.last_error.as_deref().unwrap();
+        assert!(error.contains("worktree_identity_missing"), "{error}");
+        let id = ["legacy-a", "legacy-b"].into_iter().find(|id| error.contains(id)).unwrap();
+        let (identity, resumed, _) = host.resolve_agent_deletion(
+            &child.agent_id,
+            crate::types::AgentDeletionResolution::QuarantineWorktree { execution_root_id: id.into() },
+            "fixture-operator",
+        ).await.unwrap();
+        assert_eq!(identity.status, AgentRegistryStatus::Deleted);
+        assert_eq!(resumed.deletion_id, deletion_id);
+        assert!(db.execution_root_entries().get(id).unwrap().unwrap().removed_at.is_some());
+        job = resumed;
+    }
+    host.execute_deletion_job(job).await.unwrap();
+    assert_eq!(db.agent_deletions().latest_for_agent(&child.agent_id).unwrap().unwrap().status,
+        AgentDeletionStatus::Completed);
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn deleted_holder_worktree_resolution_releases_then_quarantines_renamed_checkout() {
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let child = retained_cleanup_fixture(&host, "deleted-holder-recovery");
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let checkout = dir.path().join("checkout");
+    let git = |path: &std::path::Path, args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args).current_dir(path).status().unwrap().success());
+    };
+    git(dir.path(), &["init", "-q", repo.to_str().unwrap()]);
+    git(&repo, &["commit", "--allow-empty", "-q", "-m", "base"]);
+    git(&repo, &["worktree", "add", "-q", "-b", "task-original", checkout.to_str().unwrap()]);
+    let root = register_deletion_worktree_fixture(&host, &child, &repo, &checkout);
+    let occupancy = crate::types::WorkspaceOccupancyRecord {
+        occupancy_id: "occ-orphan".into(),
+        execution_root_id: root.execution_root_id.clone(),
+        workspace_id: root.workspace_id.clone(),
+        holder_agent_id: child.agent_id.clone(),
+        access_mode: crate::system::WorkspaceAccessMode::ExclusiveWrite,
+        acquired_at: Utc::now(),
+        released_at: None,
+    };
+    let (_, job, _) = host.begin_public_agent_deletion(&child.agent_id, false, "operator").await.unwrap();
+    host.execute_deletion_job(job.clone()).await.unwrap();
+    // Historical residue with a real, completed deletion and no live agent.
+    db.execution_root_entries().upsert(&root).unwrap();
+    db.transaction(|tx| {
+        tx.execute("INSERT INTO workspace_occupancies
+            (occupancy_id, execution_root_id, workspace_id, holder_agent_id, access_mode, acquired_at, payload_json)
+            VALUES (?1, ?2, ?3, ?4, 'exclusive_write', ?5, ?6)",
+            rusqlite::params![occupancy.occupancy_id, occupancy.execution_root_id,
+                occupancy.workspace_id, occupancy.holder_agent_id,
+                holon_storage::codec::timestamp(occupancy.acquired_at), serde_json::to_string(&occupancy)?])?;
+        Ok(())
+    }).unwrap();
+    let resolve = || host.resolve_agent_deletion(&child.agent_id,
+        crate::types::AgentDeletionResolution::QuarantineWorktree {execution_root_id: root.execution_root_id.clone()},
+        "fixture-operator");
+    let (identity, completed, _) = resolve().await.unwrap();
+    assert_eq!(identity.status, AgentRegistryStatus::Deleted);
+    assert_eq!(completed.status, AgentDeletionStatus::Completed);
+    assert!(db.workspace_occupancies().latest_all().unwrap().iter().all(|o| o.occupancy_id != occupancy.occupancy_id || o.released_at.is_some()));
+    assert_eq!(db.execution_root_entries().get(&root.execution_root_id).unwrap().as_ref(), Some(&root));
+    assert!(resolve().await.is_err());
+    git(&checkout, &["branch", "-m", "renamed"]);
+    let report = host.reconcile_workspace_roots(root.workspace_id.clone(), true, "fixture-operator".into()).await.unwrap();
+    assert!(report.roots[0].evidence.contains("checkout_identity_mismatch"));
+    resolve().await.unwrap();
+    assert!(db.execution_root_entries().get(&root.execution_root_id).unwrap().unwrap().removed_at.is_some());
+    assert!(checkout.join(".git").exists());
+    let events = serde_json::to_string(&db.audit_events().recent(None, 20).unwrap()).unwrap();
+    for evidence in [&job.deletion_id, &root.execution_root_id, "fixture-operator", "resolved_at",
+        "occ-orphan", "refs/heads/task-original", "refs/heads/renamed", "quarantined"] {
+        assert!(events.contains(evidence), "{evidence}");
+    }
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn both_deletion_policies_preserve_unsafe_worktrees() {
     let (_home, host) = test_host();
     let parent = host.default_runtime().await.unwrap();
@@ -836,6 +957,24 @@ async fn both_deletion_policies_preserve_unsafe_worktrees() {
                     Some(crate::types::AgentDeletionFailureKind::TerminalInvariant)
                 );
                 assert!(job.next_attempt_at.is_none());
+                let resolution = host.resolve_agent_deletion(
+                    &child.agent_id,
+                    crate::types::AgentDeletionResolution::QuarantineWorktree {
+                        execution_root_id: root.execution_root_id.clone(),
+                    },
+                    "fixture-operator",
+                ).await;
+                if case == "foreign" {
+                    let (_, resumed, _) = resolution.unwrap();
+                    assert_eq!(resumed.deletion_id, job.deletion_id);
+                    assert_eq!(resumed.status, AgentDeletionStatus::Pending);
+                    host.execute_deletion_job(resumed).await.unwrap();
+                    assert_eq!(host.agent_identity_record(&child.agent_id).unwrap().unwrap().status, AgentRegistryStatus::Deleted);
+                    assert!(host.runtime_db().execution_root_entries().get(&root.execution_root_id).unwrap().unwrap().removed_at.is_some());
+                    assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "keep");
+                } else {
+                    assert!(resolution.is_err(), "{case}");
+                }
             }
         }
     }

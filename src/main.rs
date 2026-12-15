@@ -7003,7 +7003,8 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             print_json(&serde_json::to_value(
                 client
                     .exit_workspace_with_recovery_confirmation(&agent, confirm_agent_home_recovery)
-                    .await?,
+                    .await
+                    .with_context(|| format!("If {agent} is deleted, inspect the registration with holon workspace reconcile <workspace> and ask the operator to use holon agent delete {agent} --resolve quarantine-worktree --execution-root-id <id>"))?,
             )?)
         }
         WorkspaceCommands::Detach {
@@ -7590,6 +7591,7 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             wait,
             timeout,
             resolve,
+            execution_root_id,
             json,
         }) => {
             handle_agent_delete(
@@ -7602,6 +7604,7 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                 wait,
                 timeout,
                 resolve,
+                execution_root_id,
                 json,
             )
             .await
@@ -7786,10 +7789,18 @@ async fn handle_agent_delete(
     wait: bool,
     timeout: Option<u64>,
     resolve: Option<DeletionResolveDecision>,
+    execution_root_id: Option<String>,
     json: bool,
 ) -> Result<()> {
     if let Some(decision) = resolve {
-        return handle_agent_deletion_resolution(config, agent_id, decision, json).await;
+        return handle_agent_deletion_resolution(
+            config,
+            agent_id,
+            decision,
+            execution_root_id,
+            json,
+        )
+        .await;
     }
     // Fail closed on a malformed ambient caller context before any control
     // request leaves this process (#4845). The declaration is advisory and
@@ -7917,15 +7928,33 @@ async fn handle_agent_deletion_resolution(
     config: &AppConfig,
     agent_id: &str,
     decision: DeletionResolveDecision,
+    execution_root_id: Option<String>,
     json: bool,
 ) -> Result<()> {
-    let client = LocalClient::new(config.clone())?;
+    let client = LocalClient::new(config.clone())?
+        .with_caller_agent_id(cli_invocation_context()?.map(|context| context.caller_agent_id))?;
     let decision = match decision {
+        DeletionResolveDecision::Abandon if execution_root_id.is_some() => {
+            anyhow::bail!("--execution-root-id requires --resolve quarantine-worktree")
+        }
         DeletionResolveDecision::Abandon => AgentDeletionResolution::Abandon,
+        DeletionResolveDecision::QuarantineWorktree => {
+            AgentDeletionResolution::QuarantineWorktree {
+                execution_root_id: execution_root_id.context("missing --execution-root-id")?,
+            }
+        }
     };
+    let abandon = decision == AgentDeletionResolution::Abandon;
     let response = client.resolve_agent_deletion(agent_id, decision).await?;
     if json {
         return print_json(&serde_json::to_value(&response)?);
+    }
+    if !abandon {
+        eprintln!(
+            "Worktree resolution recorded for {} ({:?}); checkout preserved.",
+            response.job.deletion_id, response.job.status
+        );
+        return Ok(());
     }
     eprintln!(
         "Abandoned deletion job \"{}\" for agent \"{agent_id}\".",
@@ -7987,9 +8016,12 @@ async fn handle_agent_deletions(
             .map(|input| format!("{input:?}"))
             .unwrap_or_else(|| "unspecified".into());
         eprintln!(
-            "  required input: {required_input}; resolve with: holon agent delete {} --resolve abandon",
+            "  required input: {required_input}; cancel a pending deletion with: holon agent delete {} --resolve abandon",
             job.agent_id
         );
+        if job.phase == AgentDeletionPhase::Workspace {
+            eprintln!("  preserve an unowned checkout and continue: holon agent delete {} --resolve quarantine-worktree --execution-root-id <id>", job.agent_id);
+        }
     }
     Ok(())
 }
@@ -8030,7 +8062,8 @@ async fn wait_for_deletion(client: &LocalClient, agent_id: &str, timeout_secs: u
                     anyhow::bail!(
                         "deletion stopped and needs attention: {reason}\n\
                          Required operator input: {required_input}\n\
-                         Next action: holon agent delete {agent_id} --resolve abandon\n\
+                         Cancel deletion: holon agent delete {agent_id} --resolve abandon\n\
+                         For an unowned worktree: holon agent delete {agent_id} --resolve quarantine-worktree --execution-root-id <id>\n\
                          Inspect: holon agent status {agent_id}"
                     );
                 }

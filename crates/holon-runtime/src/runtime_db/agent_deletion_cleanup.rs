@@ -580,67 +580,83 @@ pub(crate) fn detach_workspace_projection(
     job: &AgentDeletionJob,
     root: &ExecutionRootEntry,
 ) -> Result<()> {
-    let agent_id = job.agent_id.as_str();
-    db.transaction(|tx| {
-        let Some(mut state) = payloads::<AgentState>(tx, "agent_states", agent_id)?.pop() else {
-            return Ok(());
-        };
-        let Some(projection) = &state.active_workspace_entry else {
-            return Ok(());
-        };
-        if projection.execution_root_id != root.execution_root_id {
-            return Ok(());
-        }
-        ensure!(
-            state.id == agent_id
-                && projection.workspace_id == root.workspace_id
-                && projection.execution_root == root.filesystem_path
-                && projection.projection_kind == root.root_kind,
-            "deletion projection does not match the registered execution root"
-        );
-        let proof = proof_tx(tx, agent_id)?.context("deletion execution has not been settled")?;
-        let identity = fenced_identity_tx(tx, agent_id, proof.incarnation)?;
-        ensure!(proof.settled, "deletion execution has not been settled");
-        let payload: String = tx.query_row(
-            "SELECT payload_json FROM agent_deletion_jobs
-             WHERE agent_id = ?1 AND deletion_id = ?2 AND status = 'running' AND phase = 'workspace'",
-            params![agent_id, job.deletion_id],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            job.status == AgentDeletionStatus::Running
-                && job.phase == AgentDeletionPhase::Workspace
-                && serde_json::from_str::<AgentDeletionJob>(&payload)? == *job
-                && identity.created_at <= job.created_at,
-            "workspace projection detach requires the current deletion checkpoint"
-        );
-        assert_execution_settled_tx(tx, agent_id)?;
-        ensure!(
-            state.current_run_id.is_none()
-                && state.current_turn_id.is_none()
-                && state.current_execution_binding.is_none(),
-            "workspace projection detach requires inactive agent state"
-        );
-        let current: String = tx.query_row(
-            "SELECT payload_json FROM execution_root_entries WHERE execution_root_id = ?1",
-            [&root.execution_root_id],
-            |row| row.get(0),
-        )?;
-        ensure!(
-            decode_execution_root_entry_payload(&current)? == *root && root.removed_at.is_none(),
-            "execution root registration changed before deletion projection detach"
-        );
-        state.active_workspace_entry = None;
-        if state
-            .worktree_session
-            .as_ref()
-            .is_some_and(|session| session.worktree_path == root.filesystem_path)
-        {
-            state.worktree_session = None;
-        }
-        upsert_agent_state_tx(tx, &state)
-    })
+    db.transaction(|tx| detach_workspace_projection_tx(tx, job, root, false))
 }
+
+fn detach_workspace_projection_tx(
+    tx: &Transaction<'_>,
+    job: &AgentDeletionJob,
+    root: &ExecutionRootEntry,
+    resolution: bool,
+) -> Result<()> {
+    let agent_id = job.agent_id.as_str();
+    let Some(mut state) = payloads::<AgentState>(tx, "agent_states", agent_id)?.pop() else {
+        return Ok(());
+    };
+    let Some(projection) = &state.active_workspace_entry else {
+        return Ok(());
+    };
+    if projection.execution_root_id != root.execution_root_id {
+        return Ok(());
+    }
+    ensure!(
+        state.id == agent_id
+            && projection.workspace_id == root.workspace_id
+            && projection.execution_root == root.filesystem_path
+            && projection.projection_kind == root.root_kind,
+        "deletion projection does not match the registered execution root"
+    );
+    let proof = proof_tx(tx, agent_id)?.context("deletion execution has not been settled")?;
+    let identity = fenced_identity_tx(tx, agent_id, proof.incarnation)?;
+    ensure!(proof.settled, "deletion execution has not been settled");
+    let payload: String = tx.query_row(
+        "SELECT payload_json FROM agent_deletion_jobs
+             WHERE agent_id = ?1 AND deletion_id = ?2 AND status = ?3 AND phase = ?4",
+        params![
+            agent_id,
+            job.deletion_id,
+            super::repositories::enum_string(&job.status)?,
+            super::repositories::enum_string(&job.phase)?
+        ],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        (resolution
+            || (job.status == AgentDeletionStatus::Running
+                && job.phase == AgentDeletionPhase::Workspace))
+            && serde_json::from_str::<AgentDeletionJob>(&payload)? == *job
+            && identity.created_at <= job.created_at,
+        "workspace projection detach requires the current deletion checkpoint"
+    );
+    assert_execution_settled_tx(tx, agent_id)?;
+    ensure!(
+        state.current_run_id.is_none()
+            && state.current_turn_id.is_none()
+            && state.current_execution_binding.is_none(),
+        "workspace projection detach requires inactive agent state"
+    );
+    let current: String = tx.query_row(
+        "SELECT payload_json FROM execution_root_entries WHERE execution_root_id = ?1",
+        [&root.execution_root_id],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        decode_execution_root_entry_payload(&current)? == *root && root.removed_at.is_none(),
+        "execution root registration changed before deletion projection detach"
+    );
+    state.active_workspace_entry = None;
+    if state
+        .worktree_session
+        .as_ref()
+        .is_some_and(|session| session.worktree_path == root.filesystem_path)
+    {
+        state.worktree_session = None;
+    }
+    upsert_agent_state_tx(tx, &state)
+}
+
+#[path = "agent_deletion_cleanup/worktree_resolution.rs"]
+mod worktree_resolution;
 
 /// True when this incarnation's cleanup proof already settled execution and
 /// purged private history. A cleanup repair in this state must not replay

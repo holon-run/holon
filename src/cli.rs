@@ -435,6 +435,8 @@ pub enum AgentDetailArg {
 pub enum DeletionResolveDecision {
     /// Give up on the stopped deletion and return the identity to active.
     Abandon,
+    /// Preserve the checkout and resolve one blocked worktree registration.
+    QuarantineWorktree,
 }
 
 /// Status filter for listing agent-deletion jobs (#4711).
@@ -1910,6 +1912,13 @@ pub enum AgentCommands {
         /// Explicitly resolve a stopped deletion instead of starting a new one
         #[arg(long, value_enum, value_name = "DECISION")]
         resolve: Option<DeletionResolveDecision>,
+        /// Exact registration for --resolve quarantine-worktree.
+        #[arg(
+            long,
+            requires = "resolve",
+            required_if_eq("resolve", "quarantine-worktree")
+        )]
+        execution_root_id: Option<String>,
         /// Output structured JSON
         #[arg(long)]
         json: bool,

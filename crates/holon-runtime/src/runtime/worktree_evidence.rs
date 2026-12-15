@@ -358,6 +358,77 @@ pub(crate) fn path_is_absent(root: &ExecutionRootEntry) -> Result<bool> {
     Ok(ordinary_directory(&root.filesystem_path)?.is_none())
 }
 
+/// Read from the trusted anchor, not an arbitrary replacement checkout.
+pub(crate) fn checkout_mismatch(
+    workspace: &WorkspaceEntry,
+    root: &ExecutionRootEntry,
+) -> Result<Option<serde_json::Value>> {
+    let Some(tree) = root.worktree.as_ref() else {
+        return Ok(None);
+    };
+    let inventory = git(
+        &workspace.workspace_anchor,
+        &["worktree", "list", "--porcelain"],
+    )?;
+    let mut records =
+        super::workspace_control::parse_git_worktree_records(std::str::from_utf8(&inventory)?)?
+            .into_iter()
+            .filter(|record| record.path == root.filesystem_path);
+    let live = records
+        .next()
+        .context("registered checkout missing from Git inventory")?;
+    ensure!(records.next().is_none(), "ambiguous Git worktree inventory");
+    Ok((tree.branch_ref != live.branch_ref || tree.detached != live.detached).then(|| serde_json::json!({
+        "source": "git worktree list --porcelain",
+        "registered": {"branch_ref": tree.branch_ref, "detached": tree.detached, "head": tree.head_commit},
+        "live": {"branch_ref": live.branch_ref, "detached": live.detached, "head": live.head},
+    })))
+}
+
+/// Registry retirement only. Lack of generation evidence can never authorize
+/// physical removal, even when every known repository agrees on absence.
+pub(crate) fn require_legacy_absence(
+    workspaces: &[WorkspaceEntry],
+    root: &ExecutionRootEntry,
+) -> Result<()> {
+    ensure!(
+        path_is_absent(root)?
+            && workspaces
+                .iter()
+                .any(|workspace| workspace.workspace_id == root.workspace_id
+                    && workspace.workspace_kind.as_deref() != Some("agent_home")),
+        "legacy path is not absent"
+    );
+    if let Some(tree) = &root.worktree {
+        ensure!(
+            tree.generation.is_none()
+                && tree.removal_intent.is_none()
+                && !has_legacy_removal_intent(tree),
+            "incomplete generation or removal intent"
+        );
+        if let Some(admin) = &tree.git_dir {
+            ensure!(
+                ordinary_directory(admin)?.is_none(),
+                "worktree administration still exists"
+            );
+        }
+    }
+    for workspace in workspaces {
+        if workspace.workspace_kind.as_deref() == Some("agent_home") {
+            continue;
+        }
+        ensure!(
+            !inventory_contains(workspace, &root.filesystem_path, &root.filesystem_path)?,
+            "a Git inventory still lists this checkout"
+        );
+    }
+    ensure!(
+        path_is_absent(root)?,
+        "registered path reappeared during inspection"
+    );
+    Ok(())
+}
+
 pub(crate) const REPOSITORY_IDENTITY_UNPROVEN: &str =
     "the original repository identity was not recorded and cannot be verified from paths";
 

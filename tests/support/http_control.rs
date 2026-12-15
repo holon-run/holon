@@ -1106,6 +1106,24 @@ pub async fn control_agent_deletion_abandon_resolves_needs_attention() -> Result
     assert_eq!(status["job"]["required_input"], "ownership_resolution");
     assert_eq!(status["job"]["attempts"], 1);
 
+    // No declared caller can turn a random registration into a valid
+    // disposition or mutate the stopped job before abandonment.
+    for caller in [None, Some("other-agent"), Some(agent_id)] {
+        let mut request = client.post(format!(
+            "{base}/api/control/agents/{agent_id}/deletion/resolve"
+        ));
+        if let Some(caller) = caller {
+            request = request.header("x-holon-caller-agent-id", caller);
+        }
+        let response = request
+            .json(&serde_json::json!({
+                "decision": {"quarantine_worktree": {"execution_root_id": "unrelated"}}
+            }))
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    }
+
     let resolved: serde_json::Value = client
         .post(format!(
             "{base}/api/control/agents/{agent_id}/deletion/resolve"

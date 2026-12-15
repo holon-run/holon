@@ -2074,7 +2074,10 @@ pub(crate) fn validate_control_plane_cleanup_tx(
 
 /// Count lineage children still attached to a parent identity at abandonment
 /// time, covering both canonical lineage rows and legacy identity payloads.
-fn count_retained_lineage_children_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<u64> {
+pub(super) fn count_retained_lineage_children_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+) -> Result<u64> {
     let canonical = tx.query_row(
         "SELECT COUNT(*) FROM agent_lineages WHERE parent_agent_id = ?1",
         [agent_id],
