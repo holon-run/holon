@@ -2733,6 +2733,10 @@ fn is_reader_write_rejected(error: &anyhow::Error) -> bool {
 /// A `SQLITE_BUSY_SNAPSHOT` upgrade failure is a rolled-back
 /// definitely-not-committed rejection; it is retried at most once per call
 /// with a fresh snapshot, and further failures stay visible and countable.
+/// Plain `SQLITE_BUSY` (5) on the DEFERRED read-to-write upgrade means a
+/// competing writer currently holds the write lock and SQLite skipped its
+/// busy handler; that definitely-not-committed rejection falls back once to
+/// the immediate writer path so SQLite's busy handler can wait out the lock.
 fn load_derived_bootstrap_domains<T>(
     runtime_db: &RuntimeDb,
     agent_id: &str,
@@ -2787,6 +2791,30 @@ fn load_derived_bootstrap_domains<T>(
                         "bootstrap derived deferred write raced a concurrent writer; retrying once with a fresh snapshot"
                     );
                     continue;
+                }
+                if crate::runtime_db::deferred_write_should_retry_immediate(&error)
+                    && !is_sqlite_busy_snapshot(&error)
+                {
+                    tracing::debug!(
+                        agent_id = %agent_id,
+                        operation = context.operation(),
+                        "bootstrap derived deferred write hit SQLITE_BUSY; falling back once to immediate writer"
+                    );
+                    let immediate_evidence = std::cell::Cell::new(None);
+                    return runtime_db
+                        .transaction_with_context(context, |tx| {
+                            immediate_evidence.set(None);
+                            run(tx, &immediate_evidence)
+                        })
+                        .map_err(|immediate_error| {
+                            certify_derived_constructor_failure(
+                                immediate_error,
+                                agent_id,
+                                incarnation,
+                                DerivedAttempt::DeferredWriter,
+                                immediate_evidence.get(),
+                            )
+                        });
                 }
                 return Err(certify_derived_constructor_failure(
                     error,
@@ -5126,6 +5154,75 @@ mod derived_bootstrap_snapshot_tests {
             rows, 4,
             "three external writes plus one committed in-transaction write"
         );
+        Ok(())
+    }
+
+    /// When another writer actively holds the SQLite write lock during the
+    /// DEFERRED read-to-write upgrade, SQLite returns plain `SQLITE_BUSY` (5)
+    /// without invoking its busy handler. Falling back once to the immediate
+    /// writer path waits out the competing writer and completes bootstrap
+    /// instead of leaving the agent parked in `needs_reconcile` (#5165).
+    #[test]
+    fn derived_sqlite_busy_upgrade_falls_back_to_immediate_and_recovers() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = open_derived_db(&temp)?;
+        let external = external_connection(&temp)?;
+        external.execute("CREATE TABLE busy_probe(marker INTEGER)", [])?;
+        let admissions_before = write_admissions(&db);
+        let attempts = AtomicUsize::new(0);
+        let (lock_req_tx, lock_req_rx) = std::sync::mpsc::channel::<()>();
+        let (lock_held_tx, lock_held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || -> Result<()> {
+            let _ = lock_req_rx.recv();
+            let tx = external
+                .unchecked_transaction()
+                .map_err(anyhow::Error::from)?;
+            tx.execute("INSERT INTO busy_probe(marker) VALUES (1)", [])?;
+            let _ = lock_held_tx.send(());
+            let _ = release_rx.recv();
+            std::thread::sleep(Duration::from_millis(80));
+            tx.commit()?;
+            Ok(())
+        });
+        let body = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
+            read_identity_count(tx)?;
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt == 1 {
+                // Attempt 0 is query-only reader (rejected); attempt 1 is the
+                // DEFERRED writer upgrade. Hold an active external write lock
+                // so SQLite returns plain SQLITE_BUSY (5) without invoking its
+                // busy handler, then release shortly after so the immediate
+                // fallback can wait and commit.
+                lock_req_tx.send(()).expect("signal external holder");
+                lock_held_rx.recv().expect("wait for external write lock");
+                release_tx.send(()).expect("schedule external release");
+            }
+            tx.execute("INSERT INTO busy_probe(marker) VALUES (2)", [])?;
+            Ok(())
+        };
+        load_derived_bootstrap_domains(
+            &db,
+            "busy-immediate-agent",
+            1,
+            derived_context("busy-immediate-agent"),
+            &body,
+        )?;
+        holder.join().expect("holder thread must join")?;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "expected query-only reader, deferred SQLITE_BUSY attempt, and immediate fallback"
+        );
+        assert_eq!(
+            write_admissions(&db) - admissions_before,
+            2,
+            "expected one deferred attempt plus one immediate fallback write turn"
+        );
+        let verify = external_connection(&temp)?;
+        let rows: i64 =
+            verify.query_row("SELECT count(*) FROM busy_probe", [], |row| row.get(0))?;
+        assert_eq!(rows, 2, "external row plus immediate-fallback row");
         Ok(())
     }
 }
