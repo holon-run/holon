@@ -389,6 +389,9 @@ async fn private_child_archive_failure_preserves_recovery_and_failed_task_artifa
             .unwrap();
         assert_eq!(task.status, TaskStatus::Failed);
         let detail = task.detail.as_ref().unwrap();
+        let delivery = &tool_error.details.as_ref().unwrap()["initial_input_delivery"];
+        assert!(delivery["next_step"].is_string());
+        assert_eq!(delivery, &detail["initial_input_delivery"]);
         let persisted_cause = detail["error"].as_str().unwrap();
         assert!(persisted_cause.contains("owner/repo@skill"));
         assert!(persisted_cause.contains(&cause));

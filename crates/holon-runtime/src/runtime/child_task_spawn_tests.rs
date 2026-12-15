@@ -1121,6 +1121,10 @@ async fn invoke_agent_new_subagent_fault_injection_matrix_and_recovery() -> Resu
         let tool_err = tool_error_from_anyhow(&err);
         assert_eq!(tool_err.kind, "agent_invocation_failed");
         let details = tool_err.details.as_ref().expect("structured details");
+        assert_eq!(
+            tool_err.recovery_hint.as_deref(),
+            details["initial_input_delivery"]["next_step"].as_str()
+        );
         let task_id = details["task_id"].as_str().unwrap().to_string();
         assert_eq!(details["task_status"], "failed");
         let receipt_judgment: InitialInputDeliveryJudgment =
@@ -2419,10 +2423,24 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         closed_tool_err.details,
         Some(serde_json::json!({ "category": "authorization_denied" }))
     );
-    assert_eq!(
-        host.agent_identity_record(&closed_child)?.unwrap().status,
-        AgentRegistryStatus::Active
-    );
+    let historical = host.agent_identity_record(&closed_child)?.unwrap();
+    assert_eq!(historical.status, AgentRegistryStatus::Active);
+    assert_eq!(historical.parent_agent_id.as_ref(), Some(&parent_state.id));
+    assert!(host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&closed_child)?
+        .is_none());
+    let closed_stale = delete_agent::execute(
+        &parent,
+        &serde_json::json!({ "agent_id": closed_child, "incarnation": 9 }),
+    )
+    .await
+    .expect_err("history and a denied request are not deletion evidence");
+    let closed_stale = tool_error_from_anyhow(&closed_stale);
+    assert_eq!(closed_stale.kind, closed_tool_err.kind);
+    assert_eq!(closed_stale.message, closed_tool_err.message);
+    assert_eq!(closed_stale.details, closed_tool_err.details);
 
     // Case 6: Active queued input -> active_blocker, not deleted.
     let (_queued_task, queued_child) =
@@ -2554,10 +2572,8 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         child_id
     );
     // Complete deletion + recreate same agent_id as an independent incarnation 2:
-    // Per Spec A, after delete + same-id recreation to an independent identity, the
-    // prior parent is no longer the current canonical supervisor and MUST receive the
-    // generic non-leaking denial for both stale incarnation 1 and new incarnation 2
-    // (same as an unrelated peer). Active-supervisor stale incarnation is covered in Case 3.
+    // The prior requester gets a stale diagnostic only for its completed deletion.
+    // Neither that diagnostic nor any other denial may describe the new identity.
     let job: AgentDeletionJob =
         serde_json::from_value(ok_res.envelope.result.as_ref().unwrap()["deletion"].clone())?;
     host.execute_deletion_job(job).await?;
@@ -2572,11 +2588,23 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
     let stale_after_recreate_tool_err = tool_error_from_anyhow(&stale_after_recreate_err);
     assert_eq!(
         stale_after_recreate_tool_err.kind,
-        "agent_cleanup_parent_not_authorized"
+        "agent_cleanup_stale_incarnation"
     );
     assert_eq!(
         stale_after_recreate_tool_err.details,
-        Some(serde_json::json!({ "category": "authorization_denied" }))
+        Some(serde_json::json!({
+            "category": "authorization_denied",
+            "unmet_conditions": ["stale_target_incarnation"],
+            "expected_incarnation": 1,
+        }))
+    );
+    assert_eq!(
+        stale_after_recreate_tool_err.message,
+        "agent_cleanup_stale_incarnation: the requested incarnation was already deleted"
+    );
+    assert_eq!(
+        stale_after_recreate_tool_err.recovery_hint.as_deref(),
+        Some("do not retry deletion of this incarnation")
     );
     let new_inc_err = delete_agent::execute(
         &parent,
@@ -2605,6 +2633,18 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         peer_stale_tool_err.details,
         Some(serde_json::json!({ "category": "authorization_denied" }))
     );
+    for (caller, incarnation) in [(&parent, 3), (&peer, 2)] {
+        let err = delete_agent::execute(
+            caller,
+            &serde_json::json!({ "agent_id": child_id, "incarnation": incarnation }),
+        )
+        .await
+        .expect_err("only the prior requester and exact incarnation qualify");
+        let denial = tool_error_from_anyhow(&err);
+        assert_eq!(denial.kind, new_inc_tool_err.kind);
+        assert_eq!(denial.message, new_inc_tool_err.message);
+        assert_eq!(denial.details, new_inc_tool_err.details);
+    }
 
     // Case 9: Missing AgentCreation capability on supervising parent -> capability denied.
     let (_cap_task, cap_child) =

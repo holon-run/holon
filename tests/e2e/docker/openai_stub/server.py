@@ -1338,7 +1338,7 @@ class Scenario:
                 return self.shared_delete_call(
                     key, "GetAgent", {"agent_id": output["agent_id"]},
                 )
-            if operation["operation"] == "stale" and "agent_cleanup_parent_not_authorized" not in json.dumps(output):
+            if operation["operation"] == "stale" and "agent_cleanup_stale_incarnation" not in json.dumps(output):
                 return 409, {"error": {"type": "missing_stale_rejection"}}
             operation["stage"] = 3
             self.phase += 1
