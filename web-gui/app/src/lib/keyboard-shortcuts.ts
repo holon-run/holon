@@ -50,7 +50,7 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
     labelKey: "shortcuts.prevAgent",
     macKeys: ["⌥", "↑"],
     nonMacKeys: ["Alt", "↑"],
-    allowInEditable: true,
+    allowInEditable: false,
   },
   {
     id: "nextAgent",
@@ -58,7 +58,7 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
     labelKey: "shortcuts.nextAgent",
     macKeys: ["⌥", "↓"],
     nonMacKeys: ["Alt", "↓"],
-    allowInEditable: true,
+    allowInEditable: false,
   },
   {
     id: "prevAttentionAgent",
@@ -66,7 +66,7 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
     labelKey: "shortcuts.prevAttentionAgent",
     macKeys: ["⌥", "⇧", "↑"],
     nonMacKeys: ["Alt", "Shift", "↑"],
-    allowInEditable: true,
+    allowInEditable: false,
   },
   {
     id: "nextAttentionAgent",
@@ -74,7 +74,7 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
     labelKey: "shortcuts.nextAttentionAgent",
     macKeys: ["⌥", "⇧", "↓"],
     nonMacKeys: ["Alt", "Shift", "↓"],
-    allowInEditable: true,
+    allowInEditable: false,
   },
   {
     id: "messageSearch",
@@ -165,7 +165,12 @@ export function isImeComposing(event: {
 
 export function isEditableTarget(target: EventTarget | null): boolean {
   if (!target || typeof target !== "object") return false;
-  const element = target as Partial<HTMLElement>;
+  const resolved =
+    typeof Node !== "undefined" && target instanceof Node && target.nodeType === Node.TEXT_NODE
+      ? target.parentElement
+      : target;
+  if (!resolved || typeof resolved !== "object") return false;
+  const element = resolved as Partial<HTMLElement>;
   const tagName = element.tagName?.toUpperCase();
   if (tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT") {
     return true;
@@ -173,26 +178,89 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   if (element.isContentEditable) return true;
   if (typeof element.getAttribute === "function") {
     const contentEditable = element.getAttribute("contenteditable");
-    if (contentEditable === "" || contentEditable === "true") return true;
+    if (contentEditable === "" || contentEditable === "true" || contentEditable === "plaintext-only") return true;
     if (element.getAttribute("role") === "textbox") return true;
   }
   if (typeof element.closest === "function") {
-    return Boolean(element.closest('[contenteditable="true"], [contenteditable=""], [role="textbox"]'));
+    return Boolean(
+      element.closest('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"]'),
+    );
   }
   return false;
 }
 
-export function hasOpenDialog(root: Pick<Document, "querySelector"> | undefined = typeof document !== "undefined" ? document : undefined): boolean {
-  return Boolean(root?.querySelector('[role="dialog"]'));
+export function hasOpenDialog(
+  root: Pick<Document, "querySelectorAll"> | undefined = typeof document !== "undefined" ? document : undefined,
+): boolean {
+  if (!root) return false;
+  const dialogs = root.querySelectorAll('[role="dialog"], dialog[open]');
+  for (const dialog of Array.from(dialogs)) {
+    if (typeof Element !== "undefined" && dialog instanceof Element) {
+      if (dialog.closest('[hidden], [aria-hidden="true"]')) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+const FOCUSABLE_ELEMENT_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+export function getFocusableElements(container: ParentNode | null): HTMLElement[] {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_ELEMENT_SELECTOR)).filter(
+    (element) =>
+      !element.hasAttribute("hidden")
+      && element.getAttribute("aria-hidden") !== "true"
+      && !element.closest('[hidden], [aria-hidden="true"]')
+      && element.tabIndex >= 0,
+  );
+}
+
+export function handleDialogTabTrap(
+  event: Pick<KeyboardEvent, "key" | "shiftKey" | "preventDefault">,
+  container: HTMLElement | null,
+): boolean {
+  if (event.key !== "Tab" || !container) return false;
+  const focusables = getFocusableElements(container);
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return true;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  if (!active || !container.contains(active)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+    return true;
+  }
+  if (event.shiftKey && active === first) {
+    event.preventDefault();
+    last.focus();
+    return true;
+  }
+  if (!event.shiftKey && active === last) {
+    event.preventDefault();
+    first.focus();
+    return true;
+  }
+  return false;
 }
 
 export function matchGlobalShortcut(
   event: Pick<
     KeyboardEvent,
     "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "isComposing" | "keyCode" | "target"
-  >,
+  > & { defaultPrevented?: boolean },
 ): GlobalShortcutId | null {
-  if (isImeComposing(event)) return null;
+  if (event.defaultPrevented || isImeComposing(event)) return null;
 
   const primaryMod = (event.metaKey || event.ctrlKey) && !event.altKey;
   const altOnly = event.altKey && !event.metaKey && !event.ctrlKey;
@@ -226,19 +294,21 @@ export function matchGlobalShortcut(
   }
 
   // Alt + Shift + ArrowUp / ArrowDown -> Next / previous attention or unread agent
-  if (altOnly && event.shiftKey && event.key === "ArrowUp") {
-    return "prevAttentionAgent";
-  }
-  if (altOnly && event.shiftKey && event.key === "ArrowDown") {
-    return "nextAttentionAgent";
-  }
-
   // Alt + ArrowUp / ArrowDown -> Previous / next agent in sidebar order
-  if (altOnly && !event.shiftKey && event.key === "ArrowUp") {
-    return "prevAgent";
-  }
-  if (altOnly && !event.shiftKey && event.key === "ArrowDown") {
-    return "nextAgent";
+  // Guarded against editable targets so native word/paragraph cursor movement & selection is preserved.
+  if (!editable && altOnly) {
+    if (event.shiftKey && event.key === "ArrowUp") {
+      return "prevAttentionAgent";
+    }
+    if (event.shiftKey && event.key === "ArrowDown") {
+      return "nextAttentionAgent";
+    }
+    if (!event.shiftKey && event.key === "ArrowUp") {
+      return "prevAgent";
+    }
+    if (!event.shiftKey && event.key === "ArrowDown") {
+      return "nextAgent";
+    }
   }
 
   // Shift + Escape -> Focus composer (safe inside or outside inputs)

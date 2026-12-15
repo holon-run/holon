@@ -3,7 +3,11 @@ import { describe, expect, it } from "vitest";
 import type { AgentSummary } from "../../runtime/types";
 import type { FoldedSubagentsState } from "../../runtime/runtime-store";
 import type { BriefReadSummary } from "../../lib/keyboard-shortcuts";
-import { buildQuickSwitcherSections, type QuickSwitcherCommandItem } from "./QuickSwitcherModal";
+import {
+  buildQuickSwitcherSections,
+  resolveQuickSwitcherActiveIndex,
+  type QuickSwitcherCommandItem,
+} from "./QuickSwitcherModal";
 
 function makeAgent(id: string, overrides: Partial<AgentSummary> = {}): AgentSummary {
   return {
@@ -159,5 +163,16 @@ describe("buildQuickSwitcherSections", () => {
     expect(sections[0].section).toBe("commands");
     expect(sections[0].items).toHaveLength(1);
     expect(sections[0].items[0]).toMatchObject({ kind: "command", id: "providers" });
+  });
+
+  it("preserves selection by stable item key across equal-length reorders and clamps when removed", () => {
+    const before = [{ key: "agent:a" }, { key: "agent:b" }, { key: "agent:c" }];
+    const reordered = [{ key: "agent:c" }, { key: "agent:a" }, { key: "agent:b" }];
+    expect(resolveQuickSwitcherActiveIndex(before, "agent:b", 1)).toBe(1);
+    // Equal-length live reorder moves agent:b from index 1 -> 2; stable key keeps agent:b active
+    expect(resolveQuickSwitcherActiveIndex(reordered, "agent:b", 1)).toBe(2);
+    // When active key disappears, fall back safely within bounds
+    expect(resolveQuickSwitcherActiveIndex([{ key: "agent:a" }, { key: "agent:c" }], "agent:b", 2)).toBe(1);
+    expect(resolveQuickSwitcherActiveIndex([], "agent:b", 1)).toBe(0);
   });
 });

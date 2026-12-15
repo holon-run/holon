@@ -3,8 +3,11 @@ import { describe, expect, it } from "vitest";
 import { buildSidebarRosterModel } from "../app/sidebar-roster";
 import type { AgentSummary } from "../runtime/types";
 import {
+  SHORTCUT_DEFINITIONS,
   flattenSidebarNavigableAgents,
   formatShortcutHint,
+  handleDialogTabTrap,
+  hasOpenDialog,
   isApplePlatform,
   matchGlobalShortcut,
   readRecentAgentIds,
@@ -57,23 +60,69 @@ describe("keyboard-shortcuts", () => {
     expect(matchGlobalShortcut(makeKeyEvent({ key: "Escape", shiftKey: true }))).toBe("focusComposer");
   });
 
-  it("blocks IME composition and blocks single-key shortcuts inside inputs while keeping modifier shortcuts active", () => {
+  it("blocks IME composition, defaultPrevented events, single-key shortcuts, and Alt/Alt+Shift arrow shortcuts inside editable targets", () => {
     const textarea = { tagName: "TEXTAREA" } as unknown as EventTarget;
+    const input = { tagName: "INPUT" } as unknown as EventTarget;
+    const select = { tagName: "SELECT" } as unknown as EventTarget;
+    const contentEditable = {
+      tagName: "DIV",
+      isContentEditable: true,
+      getAttribute: (name: string) => (name === "contenteditable" ? "true" : null),
+    } as unknown as EventTarget;
+    const roleTextbox = {
+      tagName: "DIV",
+      isContentEditable: false,
+      getAttribute: (name: string) => (name === "role" ? "textbox" : null),
+    } as unknown as EventTarget;
+
     expect(matchGlobalShortcut(makeKeyEvent({ key: "k", metaKey: true, isComposing: true }))).toBeNull();
     expect(matchGlobalShortcut(makeKeyEvent({ key: "k", metaKey: true, keyCode: 229 }))).toBeNull();
+    expect(matchGlobalShortcut({ ...makeKeyEvent({ key: "ArrowDown", altKey: true }), defaultPrevented: true })).toBeNull();
+    expect(matchGlobalShortcut({ ...makeKeyEvent({ key: "k", metaKey: true }), defaultPrevented: true })).toBeNull();
 
     // Single-key shortcuts blocked in editable targets
     expect(matchGlobalShortcut(makeKeyEvent({ key: "/", target: textarea }))).toBeNull();
     expect(matchGlobalShortcut(makeKeyEvent({ key: "?", shiftKey: true, target: textarea }))).toBeNull();
 
-    // Single-key shortcuts work outside editable targets
+    // Alt+Arrow and Alt+Shift+Arrow must preserve native editing behavior in all editable targets
+    for (const target of [textarea, input, select, contentEditable, roleTextbox]) {
+      expect(matchGlobalShortcut(makeKeyEvent({ key: "ArrowUp", altKey: true, target }))).toBeNull();
+      expect(matchGlobalShortcut(makeKeyEvent({ key: "ArrowDown", altKey: true, target }))).toBeNull();
+      expect(matchGlobalShortcut(makeKeyEvent({ key: "ArrowUp", altKey: true, shiftKey: true, target }))).toBeNull();
+      expect(matchGlobalShortcut(makeKeyEvent({ key: "ArrowDown", altKey: true, shiftKey: true, target }))).toBeNull();
+    }
+
+    // Metadata reflects non-editable restriction for Alt arrow navigation
+    for (const id of ["prevAgent", "nextAgent", "prevAttentionAgent", "nextAttentionAgent"] as const) {
+      expect(SHORTCUT_DEFINITIONS.find((def) => def.id === id)?.allowInEditable).toBe(false);
+    }
+
+    // Single-key and Alt arrow shortcuts still work outside editable targets
     expect(matchGlobalShortcut(makeKeyEvent({ key: "/" }))).toBe("focusComposer");
     expect(matchGlobalShortcut(makeKeyEvent({ key: "?", shiftKey: true }))).toBe("shortcutHelp");
+    expect(matchGlobalShortcut(makeKeyEvent({ key: "ArrowUp", altKey: true }))).toBe("prevAgent");
+    expect(matchGlobalShortcut(makeKeyEvent({ key: "ArrowDown", altKey: true }))).toBe("nextAgent");
+    expect(matchGlobalShortcut(makeKeyEvent({ key: "ArrowUp", altKey: true, shiftKey: true }))).toBe("prevAttentionAgent");
+    expect(matchGlobalShortcut(makeKeyEvent({ key: "ArrowDown", altKey: true, shiftKey: true }))).toBe("nextAttentionAgent");
 
-    // Modifier shortcuts work even while typing in composer
+    // Primary modifier shortcuts and Shift+Escape remain active inside editable targets
     expect(matchGlobalShortcut(makeKeyEvent({ key: "k", metaKey: true, target: textarea }))).toBe("quickSwitcher");
-    expect(matchGlobalShortcut(makeKeyEvent({ key: "ArrowDown", altKey: true, target: textarea }))).toBe("nextAgent");
+    expect(matchGlobalShortcut(makeKeyEvent({ key: "f", ctrlKey: true, shiftKey: true, target: textarea }))).toBe("messageSearch");
     expect(matchGlobalShortcut(makeKeyEvent({ key: "Escape", shiftKey: true, target: textarea }))).toBe("focusComposer");
+  });
+
+  it("detects visible dialogs and ignores hidden dialogs", () => {
+    const visibleDialog = { closest: () => null } as unknown as Element;
+    const hiddenDialog = { closest: () => ({}) } as unknown as Element;
+    const FakeElement = globalThis.Element;
+    // Plain object fallback (non-DOM env) reports dialog presence when returned
+    expect(hasOpenDialog({ querySelectorAll: () => [visibleDialog] as unknown as NodeListOf<Element> })).toBe(true);
+    expect(hasOpenDialog({ querySelectorAll: () => [] as unknown as NodeListOf<Element> })).toBe(false);
+    if (FakeElement) {
+      Object.setPrototypeOf(hiddenDialog, FakeElement.prototype);
+      expect(hasOpenDialog({ querySelectorAll: () => [hiddenDialog] as unknown as NodeListOf<Element> })).toBe(false);
+    }
+    expect(handleDialogTabTrap({ key: "Enter", shiftKey: false, preventDefault: () => {} }, null)).toBe(false);
   });
 
   it("formats platform-appropriate shortcut hints", () => {

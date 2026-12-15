@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import i18next from "i18next";
@@ -21,6 +21,7 @@ interface SearchPageProps {
   onLoadResultContent: (sourceRef: string) => Promise<void>;
   onOpenAgent: (agentId: string, sourceRef?: string) => void;
   externalQuery?: { text: string; nonce: number };
+  onConsumeExternalQuery?: (nonce: number) => void;
 }
 
 function extractMessageBodyPreview(value: string): string | undefined {
@@ -63,12 +64,20 @@ export function SearchPage({
   onLoadResultContent,
   onOpenAgent,
   externalQuery,
+  onConsumeExternalQuery,
 }: SearchPageProps) {
   const { t } = useTranslation();
-  const [query, setQuery] = useState(() => search?.query ?? readInitialQuery());
+  const [query, setQuery] = useState(() => {
+    if (externalQuery !== undefined) return externalQuery.text.trim();
+    const urlQuery = readInitialQuery();
+    if (urlQuery) return urlQuery;
+    return search?.query ?? "";
+  });
   const [agentId, setAgentId] = useState(() => defaultSearchAgentId(selectedAgentId, agents));
   const [limit, setLimit] = useState(String(search?.limit || DEFAULT_LIMIT));
   const [scope, setScope] = useState<SearchScope>(() => readInitialScope());
+  const handledExternalNonceRef = useRef<number | null>(null);
+  const initialUrlQueryHandledRef = useRef(false);
   const trimmedQuery = query.trim();
   const hasResults = Boolean(search?.results.length);
   const resultCount = search?.results.length ?? 0;
@@ -77,21 +86,49 @@ export function SearchPage({
   const defaultAgentId = defaultSearchAgentId(selectedAgentId, agents);
 
   useEffect(() => {
-    const initialQuery = readInitialQuery();
-    if (!initialQuery || search || loading) return;
-    if (!canSearchSelection(defaultAgentId, agents)) return;
-    void onSearch(initialQuery, searchOptionsForSelection(defaultAgentId, agents, limit, scope));
-  }, [agents, defaultAgentId, limit, loading, onSearch, scope, search]);
-
-  useEffect(() => {
-    if (!externalQuery) return;
-    const next = externalQuery.text.trim();
-    setQuery(next);
-    writeQueryParam(next, scope);
-    if (next && canSearchSelection(agentId, agents)) {
+    if (externalQuery && handledExternalNonceRef.current !== externalQuery.nonce) {
+      const next = externalQuery.text.trim();
+      setQuery(next);
+      writeQueryParam(next, scope);
+      if (!next) {
+        handledExternalNonceRef.current = externalQuery.nonce;
+        initialUrlQueryHandledRef.current = true;
+        onConsumeExternalQuery?.(externalQuery.nonce);
+        return;
+      }
+      if (!canSearchSelection(agentId, agents)) return;
+      handledExternalNonceRef.current = externalQuery.nonce;
+      initialUrlQueryHandledRef.current = true;
+      onConsumeExternalQuery?.(externalQuery.nonce);
       void onSearch(next, searchOptionsForSelection(agentId, agents, limit, scope));
+      return;
     }
-  }, [externalQuery]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    if (initialUrlQueryHandledRef.current) return;
+    const initialQuery = readInitialQuery().trim();
+    if (!initialQuery) {
+      initialUrlQueryHandledRef.current = true;
+      return;
+    }
+    if (loading || (search && search.query === initialQuery)) {
+      initialUrlQueryHandledRef.current = true;
+      return;
+    }
+    if (!canSearchSelection(defaultAgentId, agents)) return;
+    initialUrlQueryHandledRef.current = true;
+    void onSearch(initialQuery, searchOptionsForSelection(defaultAgentId, agents, limit, scope));
+  }, [
+    agentId,
+    agents,
+    defaultAgentId,
+    externalQuery,
+    limit,
+    loading,
+    onConsumeExternalQuery,
+    onSearch,
+    scope,
+    search,
+  ]);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
