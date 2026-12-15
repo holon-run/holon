@@ -732,6 +732,19 @@ fn lock_matches_entry(lock: &PackageLock, entry: &CatalogVersionEntry) -> bool {
             })
 }
 
+const STAGING_PREFIX: &str = ".staging-";
+
+fn staging_directory(target: &Path) -> Result<tempfile::TempDir> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow!("package directory path has no parent"))?;
+    std::fs::create_dir_all(parent).context("package store")?;
+    tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .tempdir_in(parent)
+        .context("package staging directory")
+}
+
 /// Install one catalog version into the package store.
 ///
 /// Stages into a temporary directory, verifies every file against the index,
@@ -748,15 +761,10 @@ pub async fn install_version(
     entry.check_compatibility()?;
     let target = package_dir(home, source, &connector.id, &entry.version);
     if target.try_exists().context("package store")? {
-        let lock = read_lock(&target).map_err(|error| {
-            anyhow!(
-                "package {}/{} is already installed but its lock is unreadable: {error}",
-                connector.id,
-                entry.version
-            )
-        })?;
-        if lock_matches_entry(&lock, entry) {
-            return Ok((InstallOutcome::AlreadyPresent, lock));
+        let package = load_package(home, source, &connector.id, &entry.version)?;
+        if lock_matches_entry(&package.lock, entry) {
+            load_package_document(&package).await.map_err(mcp_error)?;
+            return Ok((InstallOutcome::AlreadyPresent, package.lock));
         }
         bail!(
             "package {}/{} is already installed with different content; \
@@ -765,21 +773,9 @@ pub async fn install_version(
             entry.version
         );
     }
-    let parent = target
-        .parent()
-        .ok_or_else(|| anyhow!("package directory path has no parent"))?;
-    std::fs::create_dir_all(parent).context("package store")?;
-    let staging = tempfile::Builder::new()
-        .prefix(".staging-")
-        .tempdir_in(parent)
-        .context("package staging directory")?;
-    let files = download_version_files(http, origin, entry, staging.path()).await?;
-    let lock = lock_from_entries(origin, source, connector, entry, files);
-    let lock_bytes = serde_json::to_vec_pretty(&lock).context("serialize package lock")?;
-    write_package_file(staging.path(), PACKAGE_LOCK_FILE, &lock_bytes)?;
-    std::fs::rename(staging.path(), &target)
-        .with_context(|| format!("commit package {} into {}", entry.version, target.display()))?;
-    Ok((InstallOutcome::Installed, lock))
+    let staged = stage_version(http, home, origin, source, connector, entry).await?;
+    let (outcome, lock, _) = commit_staged_package(home, &staged)?;
+    Ok((outcome, lock))
 }
 
 /// Load a package from the store and verify its local integrity.
@@ -917,6 +913,9 @@ pub fn list_installed(home: &Path) -> Result<Vec<InstalledPackageSummary>> {
             versions.sort_by_key(|entry| entry.file_name());
             for version_entry in versions {
                 let version = version_entry.file_name().to_string_lossy().to_string();
+                if version.starts_with(STAGING_PREFIX) {
+                    continue;
+                }
                 let dir = version_entry.path();
                 match read_lock(&dir) {
                     Ok(lock) => summaries.push(InstalledPackageSummary {
@@ -1111,6 +1110,10 @@ fn parse_package_schema(bytes: &[u8], relative: &str) -> Result<Value> {
 /// (local file locator; no network). Validates that the document's first
 /// server matches the package's locked base URL.
 pub async fn load_package_document(package: &VerifiedPackage) -> Result<Value> {
+    read_package_document(package)
+}
+
+fn read_package_document(package: &VerifiedPackage) -> Result<Value> {
     let schema_relative = manifest_api_schema(&package.dir)?;
     let path = package.schema_locator(&schema_relative)?;
     let bytes = std::fs::read(&path).with_context(|| {
@@ -1345,20 +1348,18 @@ pub fn compute_switch_diff(
 
 /// Stage one catalog version into a temporary directory: download and verify
 /// every file, parse the OpenAPI document, and extract the operation
-/// inventory. Nothing is written into the package store and no credentials
-/// are used anywhere; only anonymous catalog downloads happen.
+/// inventory. Stage beside the target for atomic rename, without publishing
+/// a version or using credentials.
 pub async fn stage_version(
     http: &reqwest::Client,
+    home: &Path,
     origin: &str,
     source: ConnectorPackageSource,
     connector: &CatalogConnectorEntry,
     entry: &CatalogVersionEntry,
 ) -> Result<StagedPackage> {
     entry.check_compatibility()?;
-    let staging = tempfile::Builder::new()
-        .prefix(".staging-")
-        .tempdir()
-        .context("package staging directory")?;
+    let staging = staging_directory(&package_dir(home, source, &connector.id, &entry.version))?;
     let files = download_version_files(http, origin, entry, staging.path()).await?;
     let lock = lock_from_entries(origin, source, connector, entry, files);
     let lock_bytes = serde_json::to_vec_pretty(&lock).context("serialize package lock")?;
@@ -1391,18 +1392,32 @@ pub async fn stage_version(
 pub fn commit_staged_package(
     home: &Path,
     staged: &StagedPackage,
-) -> Result<(InstallOutcome, PackageLock)> {
+) -> Result<(
+    InstallOutcome,
+    PackageLock,
+    BTreeMap<String, OperationFacts>,
+)> {
     let target = package_dir(
         home,
         staged.lock.source,
         &staged.lock.id,
         &staged.lock.version,
     );
-    if target.try_exists().context("package store")? {
-        let existing = read_lock(&target)?;
-        if lock_files_equal(&existing, &staged.lock) {
-            return Ok((InstallOutcome::AlreadyPresent, existing));
-        }
+    let outcome = if target.try_exists().context("package store")? {
+        InstallOutcome::AlreadyPresent
+    } else {
+        std::fs::rename(staged.staging.path(), &target)
+            .with_context(|| format!("commit package into {}", target.display()))?;
+        InstallOutcome::Installed
+    };
+    // Both paths must return facts about the installed bytes, not the download.
+    let package = load_package(
+        home,
+        staged.lock.source,
+        &staged.lock.id,
+        &staged.lock.version,
+    )?;
+    if !lock_files_equal(&package.lock, &staged.lock) {
         bail!(
             "package {}/{} is already installed with different content; \
              a released version is immutable and cannot be overwritten",
@@ -1410,13 +1425,8 @@ pub fn commit_staged_package(
             staged.lock.version
         );
     }
-    let parent = target
-        .parent()
-        .ok_or_else(|| anyhow!("package directory path has no parent"))?;
-    std::fs::create_dir_all(parent).context("package store")?;
-    std::fs::rename(staged.staging.path(), &target)
-        .with_context(|| format!("commit package into {}", target.display()))?;
-    Ok((InstallOutcome::Installed, staged.lock.clone()))
+    let document = read_package_document(&package).map_err(mcp_error)?;
+    Ok((outcome, package.lock, operation_inventory(&document)))
 }
 
 fn lock_files_equal(left: &PackageLock, right: &PackageLock) -> bool {
@@ -1633,6 +1643,27 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(outcome, InstallOutcome::AlreadyPresent));
+
+        let schema = package_dir(
+            home.path(),
+            ConnectorPackageSource::Official,
+            "billing",
+            "1.0.0",
+        )
+        .join("openapi.yaml");
+        std::fs::remove_file(&schema).unwrap();
+        let error = install_version(
+            &http,
+            home.path(),
+            &origin,
+            ConnectorPackageSource::Official,
+            connector,
+            entry,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("openapi.yaml"), "{error}");
+        assert!(!schema.exists(), "must not repair an immutable version");
     }
 
     #[tokio::test]
@@ -1810,6 +1841,7 @@ mod tests {
         let (connector, entry, _) = index.version("billing", Some("2.0.0")).unwrap();
         let staged = stage_version(
             &http,
+            home.path(),
             &origin,
             ConnectorPackageSource::Official,
             connector,
@@ -1817,6 +1849,14 @@ mod tests {
         )
         .await
         .unwrap();
+        let target = package_dir(
+            home.path(),
+            ConnectorPackageSource::Official,
+            "billing",
+            "2.0.0",
+        );
+        assert_eq!(staged.staging.path().parent(), target.parent());
+        assert_eq!(list_installed(home.path()).unwrap().len(), 1);
         let (_current, _document, current_ops) = inspect_installed(
             home.path(),
             ConnectorPackageSource::Official,
