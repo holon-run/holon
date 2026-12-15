@@ -35,7 +35,7 @@ pub use holon_daemon::state::{
 };
 pub use runtime::{
     config_fingerprint, graceful_runtime_shutdown, prepare_runtime_before_server,
-    prepare_runtime_before_server_observed,
+    prepare_runtime_before_server_for_handoff_observed, prepare_runtime_before_server_observed,
     prepare_runtime_before_server_observed_with_maintenance_lease,
     prepare_runtime_before_server_with_maintenance_lease,
 };

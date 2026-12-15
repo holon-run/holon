@@ -227,6 +227,15 @@ impl RuntimeDbReaderPool {
         }
     }
 
+    pub fn capacity(&self) -> u32 {
+        self.shared.capacity
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn same_pool_for_tests(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     /// Fixture-only initialization: retain every checkout until all readers
     /// have actually read the database, including SQLite's lazy WAL open.
     pub fn warm_for_fixture(&self) -> Result<u32> {

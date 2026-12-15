@@ -20,6 +20,7 @@ mod configuration;
 mod disk_monitor;
 mod external_mutations;
 mod host_init;
+pub use host_init::PreparedRuntimeStorage;
 mod host_registry_ops;
 mod inbox_ledger;
 mod inbox_prune;

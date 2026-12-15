@@ -942,6 +942,44 @@ impl RuntimeDb {
         self.writer.protection_status()
     }
 
+    pub fn ordinary_reader_capacity(&self) -> u32 {
+        self.readers.capacity()
+    }
+
+    pub fn preparation_reader_capacity(&self) -> u32 {
+        self.preparation_readers.capacity()
+    }
+
+    pub(crate) fn verify_prepared_for_host_handoff(&self) -> Result<()> {
+        let status = self.protection_status();
+        #[cfg(target_os = "linux")]
+        anyhow::ensure!(
+            status.state == RuntimeDbProtectionState::Protected,
+            "prepared runtime database sidecar protection is not active (state: {:?})",
+            status.state
+        );
+        #[cfg(not(target_os = "linux"))]
+        anyhow::ensure!(
+            status.state == RuntimeDbProtectionState::Unsupported,
+            "prepared runtime database sidecar protection is not ready (state: {:?})",
+            status.state
+        );
+        self.writer.ensure_protected()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_state_ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(self.writer.state(), other.writer.state())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reader_pools_ptr_eq(&self, other: &Self) -> bool {
+        self.readers.same_pool_for_tests(&other.readers)
+            && self
+                .preparation_readers
+                .same_pool_for_tests(&other.preparation_readers)
+    }
+
     pub(crate) fn create_verified_backup(&self, label: &str) -> Result<PathBuf> {
         holon_storage::maintenance::create_verified_backup(
             self.path(),

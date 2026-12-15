@@ -1,5 +1,53 @@
 use super::*;
 
+/// Explicit, one-shot ownership handoff of a prepared `RuntimeDb` together with
+/// the held maintenance lease for the same process and database.
+///
+/// Intentionally neither `Clone` nor `Copy`: direct `serve` transfers ownership
+/// once from pre-server storage preparation into `RuntimeHost` without
+/// releasing or re-acquiring the maintenance lease.
+#[derive(Debug)]
+pub struct PreparedRuntimeStorage {
+    runtime_db: RuntimeDb,
+    maintenance_lease: crate::runtime_db::RuntimeDbLock,
+    reader_config: crate::runtime_db::RuntimeDbReaderConfig,
+}
+
+impl PreparedRuntimeStorage {
+    pub(crate) fn new(
+        runtime_db: RuntimeDb,
+        maintenance_lease: crate::runtime_db::RuntimeDbLock,
+        reader_config: crate::runtime_db::RuntimeDbReaderConfig,
+    ) -> Self {
+        Self {
+            runtime_db,
+            maintenance_lease,
+            reader_config,
+        }
+    }
+
+    pub fn runtime_db_path(&self) -> &Path {
+        self.runtime_db.path()
+    }
+
+    pub fn runtime_db_lock_path(&self) -> &Path {
+        self.runtime_db.lock_path()
+    }
+
+    pub fn maintenance_lease_path(&self) -> &Path {
+        self.maintenance_lease.path()
+    }
+
+    pub fn reader_config(&self) -> crate::runtime_db::RuntimeDbReaderConfig {
+        self.reader_config
+    }
+
+    #[cfg(test)]
+    pub(crate) fn runtime_db_for_tests(&self) -> &RuntimeDb {
+        &self.runtime_db
+    }
+}
+
 impl RuntimeHost {
     pub fn prepare_runtime_storage(config: &AppConfig) -> Result<()> {
         let lease =
@@ -12,7 +60,7 @@ impl RuntimeHost {
         config: &AppConfig,
         lease: &crate::runtime_db::RuntimeDbLock,
     ) -> Result<()> {
-        Self::prepare_runtime_storage_inner(config, lease, None, None)
+        Self::prepare_runtime_storage_inner(config, lease, None, None).map(|_| ())
     }
 
     pub(crate) fn prepare_runtime_storage_for_daemon_startup_with_maintenance_lease(
@@ -20,7 +68,7 @@ impl RuntimeHost {
         lease: &crate::runtime_db::RuntimeDbLock,
         startup: &crate::startup::StartupObservation,
     ) -> Result<()> {
-        Self::prepare_runtime_storage_inner(config, lease, Some(startup), None)
+        Self::prepare_runtime_storage_inner(config, lease, Some(startup), None).map(|_| ())
     }
 
     pub(crate) fn prepare_runtime_storage_for_daemon_startup_in_scope(
@@ -29,6 +77,15 @@ impl RuntimeHost {
         startup: &crate::startup::StartupObservation,
         scope: &crate::startup::StartupPhase,
     ) -> Result<()> {
+        Self::prepare_runtime_storage_inner(config, lease, Some(startup), Some(scope)).map(|_| ())
+    }
+
+    pub(crate) fn prepare_runtime_storage_for_handoff_in_scope(
+        config: &AppConfig,
+        lease: &crate::runtime_db::RuntimeDbLock,
+        startup: &crate::startup::StartupObservation,
+        scope: &crate::startup::StartupPhase,
+    ) -> Result<(RuntimeDb, crate::runtime_db::RuntimeDbReaderConfig)> {
         Self::prepare_runtime_storage_inner(config, lease, Some(startup), Some(scope))
     }
 
@@ -37,7 +94,7 @@ impl RuntimeHost {
         lease: &crate::runtime_db::RuntimeDbLock,
         startup: Option<&crate::startup::StartupObservation>,
         scope: Option<&crate::startup::StartupPhase>,
-    ) -> Result<()> {
+    ) -> Result<(RuntimeDb, crate::runtime_db::RuntimeDbReaderConfig)> {
         anyhow::ensure!(
             lease.path() == config.runtime_db_maintenance_lock_path(),
             "runtime maintenance lease path mismatch"
@@ -76,7 +133,7 @@ impl RuntimeHost {
         let registry = RuntimeRegistry::new(config.clone(), runtime_db.clone())?;
         let Some(agent_id) = registry.restore_default_agent_selection()? else {
             tracing::info!("skipping pre-server runtime preparation: no default agent configured");
-            return Ok(());
+            return Ok((runtime_db, reader_config));
         };
         let default_agent_span = scope.map(|s| s.child("storage_prepare.default_agent_prepare"));
         let result = RuntimeHandle::prepare_runtime_storage(
@@ -111,7 +168,7 @@ impl RuntimeHost {
                     span.counters().add_failed(1);
                     span.finish(&result);
                 }
-                return Ok(());
+                return Ok((runtime_db, reader_config));
             }
         }
         if let Some(span) = default_agent_span {
@@ -120,7 +177,8 @@ impl RuntimeHost {
             }
             span.finish(&result);
         }
-        result
+        result?;
+        Ok((runtime_db, reader_config))
     }
 
     pub(super) fn deferrable_default_constructor_failure<'a>(
@@ -151,6 +209,35 @@ impl RuntimeHost {
             .then_some(failure)
     }
 
+    fn validate_prepared_storage(
+        config: &AppConfig,
+        prepared: &PreparedRuntimeStorage,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            prepared.runtime_db.path() == config.runtime_db_path(),
+            "prepared runtime database path mismatch"
+        );
+        anyhow::ensure!(
+            prepared.runtime_db.lock_path() == config.runtime_db_lock_path(),
+            "prepared runtime database lock path mismatch"
+        );
+        anyhow::ensure!(
+            prepared.maintenance_lease.path() == config.runtime_db_maintenance_lock_path(),
+            "runtime maintenance lease path mismatch"
+        );
+        let expected_readers = config.stored_config.runtime.db_readers.resolve()?;
+        anyhow::ensure!(
+            prepared.reader_config == expected_readers
+                && prepared.runtime_db.ordinary_reader_capacity()
+                    == expected_readers.ordinary_max_connections()
+                && prepared.runtime_db.preparation_reader_capacity()
+                    == expected_readers.preparation_max_connections(),
+            "prepared runtime database reader pool config mismatch"
+        );
+        prepared.runtime_db.verify_prepared_for_host_handoff()?;
+        Ok(())
+    }
+
     pub fn new(config: AppConfig) -> Result<Self> {
         if config.bootstrap_mode_enabled() {
             return Self::new_inner_with_bootstrap_provider(config);
@@ -171,6 +258,7 @@ impl RuntimeHost {
                 1024,
                 true,
                 Some(&scope),
+                None,
             )
         } else {
             build_provider_from_config(&config).and_then(|_| {
@@ -180,9 +268,50 @@ impl RuntimeHost {
                     1024,
                     false,
                     Some(&scope),
+                    None,
                 )
             })
         };
+        scope.finish(&result);
+        result
+    }
+
+    /// Construct the daemon `RuntimeHost` by consuming a one-shot
+    /// [`PreparedRuntimeStorage`] handed off from pre-server preparation in the
+    /// same process.
+    ///
+    /// Never falls back to reopening or re-migrating the database on error; if
+    /// validation or host construction fails, the handed-off database and
+    /// maintenance lease are dropped and released immediately.
+    pub fn new_for_daemon_startup_with_prepared_storage(
+        config: AppConfig,
+        startup: &crate::startup::StartupObservation,
+        prepared: PreparedRuntimeStorage,
+    ) -> Result<Self> {
+        let scope = startup.scope("host_init");
+        let result = Self::validate_prepared_storage(&config, &prepared).and_then(|()| {
+            if config.bootstrap_mode_enabled() {
+                Self::new_inner_with_event_bus_capacity_and_bootstrap_observed(
+                    config,
+                    Some(Arc::new(BootstrapProvider)),
+                    1024,
+                    true,
+                    Some(&scope),
+                    Some(prepared),
+                )
+            } else {
+                build_provider_from_config(&config).and_then(|_| {
+                    Self::new_inner_with_event_bus_capacity_and_bootstrap_observed(
+                        config,
+                        None,
+                        1024,
+                        false,
+                        Some(&scope),
+                        Some(prepared),
+                    )
+                })
+            }
+        });
         scope.finish(&result);
         result
     }
@@ -200,7 +329,30 @@ impl RuntimeHost {
             1024,
             false,
             Some(&scope),
+            None,
         );
+        let summary = scope.finish_with_summary(&result);
+        Ok((result?, summary))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_provider_for_daemon_startup_with_prepared_storage(
+        config: AppConfig,
+        provider: Arc<dyn AgentProvider>,
+        startup: &crate::startup::StartupObservation,
+        prepared: PreparedRuntimeStorage,
+    ) -> Result<(Self, crate::startup::StartupPhaseSummary)> {
+        let scope = startup.scope("host_init");
+        let result = Self::validate_prepared_storage(&config, &prepared).and_then(|()| {
+            Self::new_inner_with_event_bus_capacity_and_bootstrap_observed(
+                config,
+                Some(provider),
+                1024,
+                false,
+                Some(&scope),
+                Some(prepared),
+            )
+        });
         let summary = scope.finish_with_summary(&result);
         Ok((result?, summary))
     }
@@ -228,6 +380,7 @@ impl RuntimeHost {
             1024,
             false,
             None,
+            None,
         )
     }
 
@@ -242,6 +395,7 @@ impl RuntimeHost {
             event_bus_capacity,
             false,
             None,
+            None,
         )
     }
 
@@ -252,6 +406,7 @@ impl RuntimeHost {
             1024,
             true,
             None,
+            None,
         )
     }
 
@@ -261,18 +416,28 @@ impl RuntimeHost {
         event_bus_capacity: usize,
         bootstrap_provider_active: bool,
         scope: Option<&crate::startup::StartupPhase>,
+        prepared_storage: Option<PreparedRuntimeStorage>,
     ) -> Result<Self> {
         let input_evidence_budget =
             crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(
                 config.stored_config.runtime.state_memory.resolve()?,
             )?;
-        let runtime_db = RuntimeDb::open_and_migrate_with_reader_config_observed(
-            config.runtime_db_path(),
-            config.runtime_db_lock_path(),
-            config.stored_config.runtime.db_readers.resolve()?,
-            scope,
-            crate::runtime_db::RuntimeDbStartupCallSite::HostInit,
-        )?;
+        let (runtime_db, runtime_db_maintenance_lock) = match prepared_storage {
+            Some(prepared) => {
+                Self::validate_prepared_storage(&config, &prepared)?;
+                (prepared.runtime_db, Some(prepared.maintenance_lease))
+            }
+            None => (
+                RuntimeDb::open_and_migrate_with_reader_config_observed(
+                    config.runtime_db_path(),
+                    config.runtime_db_lock_path(),
+                    config.stored_config.runtime.db_readers.resolve()?,
+                    scope,
+                    crate::runtime_db::RuntimeDbStartupCallSite::HostInit,
+                )?,
+                None,
+            ),
+        };
         let registry = RuntimeRegistry::new(config, runtime_db.clone())?;
         registry.restore_default_agent_selection()?;
         let mutation_owners = MutationOwnerRegistry::with_agent_list(
@@ -309,7 +474,7 @@ impl RuntimeHost {
                 daemon_deletion_notify: Arc::new(Notify::new()),
                 daemon_deletion_handle: Mutex::new(None),
                 agent_home_cleanup_lock: AsyncMutex::new(()),
-                runtime_db_maintenance_lock: Mutex::new(None),
+                runtime_db_maintenance_lock: Mutex::new(runtime_db_maintenance_lock),
                 startup_recovery_report: Mutex::new(Default::default()),
                 startup_dispatch: Default::default(),
                 startup_progress: std::sync::RwLock::new(None),
@@ -738,15 +903,17 @@ mod startup_observation_tests {
     ) -> Result<()> {
         let home = tempfile::tempdir()?;
         let config = test_config(&home)?;
-        // Seed a current DB, then rewind the latest idempotent migration (v138) so
+        // Seed a current DB, then rewind the latest migration (v139) so
         // reopening triggers a real cross-version backup + migration.
         {
             let db = RuntimeDb::open_and_migrate(
                 config.runtime_db_path(),
                 config.runtime_db_lock_path(),
             )?;
-            db.connection()?
-                .execute("DELETE FROM schema_migrations WHERE version = 138", [])?;
+            db.connection()?.execute_batch(
+                "DROP TABLE acp_profile_model_choices;
+                 DELETE FROM schema_migrations WHERE version = 139;",
+            )?;
         }
 
         let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
@@ -781,7 +948,7 @@ mod startup_observation_tests {
         );
         assert!(
             logs.contains("finished runtime database migration")
-                && logs.contains("migration_version=138"),
+                && logs.contains("migration_version=139"),
             "cross-version upgrade must emit existing migration timing log:\n{logs}"
         );
         let schema_counters = find_line(&logs, "storage_prepare.schema_migrate", "counters")
@@ -1152,6 +1319,790 @@ mod startup_observation_tests {
                 && schema_counters.contains("failed=0"),
             "missing intermediate migration must not be misreported as skipped:\n{schema_counters}"
         );
+        Ok(())
+    }
+
+    fn count_phase_matches(logs: &str, phase: &str, state: &str) -> usize {
+        logs.lines()
+            .filter(|line| {
+                line.contains(&format!("phase=\"{phase}\""))
+                    && line.contains(&format!("state=\"{state}\""))
+            })
+            .count()
+    }
+
+    fn assert_no_host_init_db_open_phases(logs: &str) {
+        for phase in [
+            "host_init.db_open_lock",
+            "host_init.schema_migrate",
+            "host_init.legacy_dispatch_backfill",
+            "host_init.metadata_compat",
+            "host_init.observer_verify",
+            "host_init.protection_init",
+        ] {
+            assert_eq!(
+                count_phase_matches(logs, phase, "started"),
+                0,
+                "{phase} must not execute when reusing PreparedRuntimeStorage:\n{logs}"
+            );
+        }
+        assert_eq!(
+            logs.matches("runtime db reader pool limits initialized")
+                .count(),
+            0,
+            "host_init must not re-initialize reader pools when reusing PreparedRuntimeStorage:\n{logs}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prepared_storage_handoff_reuses_runtime_db_across_fresh_current_and_upgrade_paths(
+    ) -> Result<()> {
+        use crate::daemon::prepare_runtime_before_server_for_handoff_observed;
+        use crate::runtime_db::{RuntimeDbProtectionState, RuntimeDbReaderConfig};
+
+        let home = tempfile::tempdir()?;
+        fs::write(
+            home.path().join("config.json"),
+            r#"{"model":{"default":"openai/gpt-5.4"},"runtime":{"db_readers":{"ordinary_max_connections":12,"preparation_max_connections":3}}}"#,
+        )?;
+        let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+        config.workspace_dir = home.path().join("workspace");
+        fs::create_dir_all(&config.workspace_dir)?;
+        let expected_readers = RuntimeDbReaderConfig::new(12, 3)?;
+
+        // 1. Fresh database creation: 1 storage_prepare open, 0 host_init opens, 0 backups.
+        {
+            let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+            assert!(
+                RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path()).is_err(),
+                "maintenance lease must exclude concurrent writers before preparation"
+            );
+            let startup = StartupObservation::with_id("startup-handoff-fresh".into());
+            let (prep_res, prep_logs) = capture_tracing(|| {
+                prepare_runtime_before_server_for_handoff_observed(&config, &startup, lease)
+            });
+            let prepared = prep_res?;
+            assert_eq!(
+                count_phase_matches(&prep_logs, "storage_prepare.db_open_lock", "finished"),
+                1
+            );
+            assert_eq!(
+                count_phase_matches(&prep_logs, "storage_prepare.protection_init", "finished"),
+                1
+            );
+            assert_eq!(
+                prep_logs
+                    .matches("runtime db reader pool limits initialized")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                prep_logs.matches("runtime schema backup timings").count(),
+                0,
+                "fresh DB creation must not create an upgrade backup:\n{prep_logs}"
+            );
+            // Maintenance lease stays held across handoff; migration lock is NOT held persistently.
+            assert!(
+                RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path()).is_err(),
+                "maintenance lease must stay held during handoff"
+            );
+            assert!(
+                RuntimeDbLock::try_lock(config.runtime_db_lock_path()).is_ok(),
+                "migration lock must not be extended into a permanent daemon lock"
+            );
+            let prepared_db = prepared.runtime_db_for_tests().clone();
+            assert_eq!(prepared.reader_config(), expected_readers);
+
+            let (host_res, host_logs) = capture_tracing(|| {
+                RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                    config.clone(),
+                    Arc::new(StubProvider::new("unused")),
+                    &startup,
+                    prepared,
+                )
+            });
+            let (host, _) = host_res?;
+            assert_no_host_init_db_open_phases(&host_logs);
+            assert!(
+                host.runtime_db().writer_state_ptr_eq(&prepared_db),
+                "host must reuse the exact prepared RuntimeDb writer"
+            );
+            assert!(
+                host.runtime_db().reader_pools_ptr_eq(&prepared_db),
+                "host must reuse the exact prepared ordinary and preparation reader pools"
+            );
+            assert_eq!(host.runtime_db().ordinary_reader_capacity(), 12);
+            assert_eq!(host.runtime_db().preparation_reader_capacity(), 3);
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                host.runtime_db().protection_status().state,
+                RuntimeDbProtectionState::Protected
+            );
+            assert!(
+                RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path()).is_err(),
+                "maintenance lease must stay held after Host adoption"
+            );
+            // Attempting to install a second lease into the same Host must fail.
+            let other_home = tempfile::tempdir()?;
+            let other_lease = RuntimeDbLock::try_lock(other_home.path().join("other.lock"))?;
+            assert!(host
+                .adopt_runtime_db_maintenance_lease(other_lease)
+                .await
+                .is_err());
+
+            host.shutdown().await?;
+            assert!(
+                RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path()).is_ok(),
+                "maintenance lease must be released after Host shutdown"
+            );
+        }
+
+        // Seed default agent for current-schema and upgrade paths.
+        {
+            let db = RuntimeDb::open_and_migrate(
+                config.runtime_db_path(),
+                config.runtime_db_lock_path(),
+            )?;
+            let identity = AgentIdentityRecord::new(
+                &config.default_agent_id,
+                AgentKind::Named,
+                AgentVisibility::Public,
+                AgentOwnership::SelfOwned,
+                AgentProfilePreset::PublicNamed,
+                None,
+                None,
+            );
+            db.agent_identities()
+                .create_with_relations(&identity, &Default::default())?;
+        }
+
+        // 2. Current schema: 1 storage_prepare open (skipped migration, 0 backups, default agent prepared), 0 host_init opens.
+        {
+            let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+            let startup = StartupObservation::with_id("startup-handoff-current".into());
+            let (prep_res, prep_logs) = capture_tracing(|| {
+                prepare_runtime_before_server_for_handoff_observed(&config, &startup, lease)
+            });
+            let prepared = prep_res?;
+            assert_eq!(
+                count_phase_matches(&prep_logs, "storage_prepare.db_open_lock", "finished"),
+                1
+            );
+            assert_eq!(
+                count_phase_matches(
+                    &prep_logs,
+                    "storage_prepare.default_agent_prepare",
+                    "finished"
+                ),
+                1
+            );
+            assert_eq!(
+                prep_logs.matches("runtime schema backup timings").count(),
+                0,
+                "current schema must not create an upgrade backup:\n{prep_logs}"
+            );
+            assert_eq!(
+                prep_logs
+                    .matches("finished runtime database migration")
+                    .count(),
+                0
+            );
+            let prepared_db = prepared.runtime_db_for_tests().clone();
+            let (host_res, host_logs) = capture_tracing(|| {
+                RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                    config.clone(),
+                    Arc::new(StubProvider::new("unused")),
+                    &startup,
+                    prepared,
+                )
+            });
+            let (host, _) = host_res?;
+            assert_no_host_init_db_open_phases(&host_logs);
+            assert!(host.runtime_db().writer_state_ptr_eq(&prepared_db));
+            assert!(host.runtime_db().reader_pools_ptr_eq(&prepared_db));
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                host.runtime_db().protection_status().state,
+                RuntimeDbProtectionState::Protected
+            );
+            host.shutdown().await?;
+        }
+
+        // 3. Cross-version upgrade needed: rewind v139 -> exactly 1 backup + 1 migration during storage_prepare, 0 host_init opens.
+        {
+            {
+                let db = RuntimeDb::open_and_migrate(
+                    config.runtime_db_path(),
+                    config.runtime_db_lock_path(),
+                )?;
+                let conn = db.connection()?;
+                conn.execute_batch(
+                    "DROP TABLE acp_profile_model_choices;
+                     DELETE FROM schema_migrations WHERE version = 139;",
+                )?;
+            }
+            let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+            let startup = StartupObservation::with_id("startup-handoff-upgrade".into());
+            let (prep_res, prep_logs) = capture_tracing(|| {
+                prepare_runtime_before_server_for_handoff_observed(&config, &startup, lease)
+            });
+            let prepared = prep_res?;
+            assert_eq!(
+                prep_logs.matches("runtime schema backup timings").count(),
+                1,
+                "cross-version upgrade must create and verify exactly one backup:\n{prep_logs}"
+            );
+            assert_eq!(
+                prep_logs
+                    .matches("finished runtime database migration")
+                    .count(),
+                1,
+                "cross-version upgrade must apply migration v139 exactly once:\n{prep_logs}"
+            );
+            assert_eq!(
+                prep_logs
+                    .matches("runtime db reader pool limits initialized")
+                    .count(),
+                1
+            );
+            let prepared_db = prepared.runtime_db_for_tests().clone();
+            let (host_res, host_logs) = capture_tracing(|| {
+                RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                    config.clone(),
+                    Arc::new(StubProvider::new("unused")),
+                    &startup,
+                    prepared,
+                )
+            });
+            let (host, _) = host_res?;
+            assert_no_host_init_db_open_phases(&host_logs);
+            assert_eq!(
+                host_logs.matches("runtime schema backup timings").count(),
+                0
+            );
+            assert_eq!(
+                host_logs
+                    .matches("finished runtime database migration")
+                    .count(),
+                0
+            );
+            assert!(host.runtime_db().writer_state_ptr_eq(&prepared_db));
+            assert!(host.runtime_db().reader_pools_ptr_eq(&prepared_db));
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                host.runtime_db().protection_status().state,
+                RuntimeDbProtectionState::Protected
+            );
+            host.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_storage_handoff_rejects_mismatched_paths_lease_reader_config_and_quarantine(
+    ) -> Result<()> {
+        use crate::daemon::prepare_runtime_before_server_for_handoff_observed;
+
+        let home_a = tempfile::tempdir()?;
+        let config_a = test_config(&home_a)?;
+        let home_b = tempfile::tempdir()?;
+        let config_b = test_config(&home_b)?;
+
+        // 1. Database path mismatch (prepared for home_a, handed to config_b): rejected, lease released, no fallback open.
+        {
+            let lease_a = RuntimeDbLock::try_lock(config_a.runtime_db_maintenance_lock_path())?;
+            let startup = StartupObservation::with_id("startup-mismatch-db".into());
+            let prepared =
+                prepare_runtime_before_server_for_handoff_observed(&config_a, &startup, lease_a)?;
+            let (res, logs) = capture_tracing(|| {
+                RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                    config_b.clone(),
+                    Arc::new(StubProvider::new("unused")),
+                    &startup,
+                    prepared,
+                )
+            });
+            let err = res.err().expect("db path mismatch must fail").to_string();
+            assert!(
+                err.contains("prepared runtime database path mismatch"),
+                "{err}"
+            );
+            assert_no_host_init_db_open_phases(&logs);
+            assert!(
+                RuntimeDbLock::try_lock(config_a.runtime_db_maintenance_lock_path()).is_ok(),
+                "rejected handoff must release maintenance lease"
+            );
+        }
+
+        // 2. Migration lock path mismatch alone.
+        {
+            let lease_a = RuntimeDbLock::try_lock(config_a.runtime_db_maintenance_lock_path())?;
+            let readers = config_a.stored_config.runtime.db_readers.resolve()?;
+            let db_wrong_lock = RuntimeDb::open_and_migrate_with_reader_config(
+                config_a.runtime_db_path(),
+                config_b.runtime_db_lock_path(),
+                readers,
+            )?;
+            let prepared = PreparedRuntimeStorage::new(db_wrong_lock, lease_a, readers);
+            let startup = StartupObservation::with_id("startup-mismatch-lock".into());
+            let (res, logs) = capture_tracing(|| {
+                RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                    config_a.clone(),
+                    Arc::new(StubProvider::new("unused")),
+                    &startup,
+                    prepared,
+                )
+            });
+            let err = res
+                .err()
+                .expect("migration lock path mismatch must fail")
+                .to_string();
+            assert!(
+                err.contains("prepared runtime database lock path mismatch"),
+                "{err}"
+            );
+            assert_no_host_init_db_open_phases(&logs);
+            assert!(RuntimeDbLock::try_lock(config_a.runtime_db_maintenance_lock_path()).is_ok());
+        }
+
+        // 3. Maintenance lease path mismatch alone.
+        {
+            let lease_b = RuntimeDbLock::try_lock(config_b.runtime_db_maintenance_lock_path())?;
+            let readers = config_a.stored_config.runtime.db_readers.resolve()?;
+            let db_a = RuntimeDb::open_and_migrate_with_reader_config(
+                config_a.runtime_db_path(),
+                config_a.runtime_db_lock_path(),
+                readers,
+            )?;
+            let prepared = PreparedRuntimeStorage::new(db_a, lease_b, readers);
+            let startup = StartupObservation::with_id("startup-mismatch-lease".into());
+            let (res, logs) = capture_tracing(|| {
+                RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                    config_a.clone(),
+                    Arc::new(StubProvider::new("unused")),
+                    &startup,
+                    prepared,
+                )
+            });
+            let err = res
+                .err()
+                .expect("maintenance lease path mismatch must fail")
+                .to_string();
+            assert!(
+                err.contains("runtime maintenance lease path mismatch"),
+                "{err}"
+            );
+            assert_no_host_init_db_open_phases(&logs);
+            assert!(RuntimeDbLock::try_lock(config_b.runtime_db_maintenance_lock_path()).is_ok());
+        }
+
+        // 4. Ordinary reader pool config mismatch alone.
+        {
+            let lease_a = RuntimeDbLock::try_lock(config_a.runtime_db_maintenance_lock_path())?;
+            let startup = StartupObservation::with_id("startup-mismatch-ordinary-readers".into());
+            let prepared =
+                prepare_runtime_before_server_for_handoff_observed(&config_a, &startup, lease_a)?;
+            let mut config_changed = config_a.clone();
+            config_changed
+                .stored_config
+                .runtime
+                .db_readers
+                .ordinary_max_connections = Some(8);
+            let (res, logs) = capture_tracing(|| {
+                RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                    config_changed,
+                    Arc::new(StubProvider::new("unused")),
+                    &startup,
+                    prepared,
+                )
+            });
+            let err = res
+                .err()
+                .expect("ordinary reader config mismatch must fail")
+                .to_string();
+            assert!(
+                err.contains("prepared runtime database reader pool config mismatch"),
+                "{err}"
+            );
+            assert_no_host_init_db_open_phases(&logs);
+            assert!(RuntimeDbLock::try_lock(config_a.runtime_db_maintenance_lock_path()).is_ok());
+        }
+
+        // 5. Preparation reader pool config mismatch alone.
+        {
+            let lease_a = RuntimeDbLock::try_lock(config_a.runtime_db_maintenance_lock_path())?;
+            let startup = StartupObservation::with_id("startup-mismatch-prep-readers".into());
+            let prepared =
+                prepare_runtime_before_server_for_handoff_observed(&config_a, &startup, lease_a)?;
+            let mut config_changed = config_a.clone();
+            config_changed
+                .stored_config
+                .runtime
+                .db_readers
+                .preparation_max_connections = Some(2);
+            let (res, logs) = capture_tracing(|| {
+                RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                    config_changed,
+                    Arc::new(StubProvider::new("unused")),
+                    &startup,
+                    prepared,
+                )
+            });
+            let err = res
+                .err()
+                .expect("preparation reader config mismatch must fail")
+                .to_string();
+            assert!(
+                err.contains("prepared runtime database reader pool config mismatch"),
+                "{err}"
+            );
+            assert_no_host_init_db_open_phases(&logs);
+            assert!(RuntimeDbLock::try_lock(config_a.runtime_db_maintenance_lock_path()).is_ok());
+        }
+
+        // 6. Quarantined database / replaced file identity rejected at handoff without fallback open.
+        #[cfg(unix)]
+        {
+            let home_q = tempfile::tempdir()?;
+            let config_q = test_config(&home_q)?;
+            let lease_q = RuntimeDbLock::try_lock(config_q.runtime_db_maintenance_lock_path())?;
+            let startup = StartupObservation::with_id("startup-mismatch-quarantine".into());
+            let prepared =
+                prepare_runtime_before_server_for_handoff_observed(&config_q, &startup, lease_q)?;
+            // Replace the underlying DB file inode between prepare and host_init to trigger protection failure.
+            let replacement = config_q.runtime_db_path().with_extension("replacement");
+            fs::copy(config_q.runtime_db_path(), &replacement)?;
+            fs::rename(&replacement, config_q.runtime_db_path())?;
+
+            let (res, logs) = capture_tracing(|| {
+                RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                    config_q.clone(),
+                    Arc::new(StubProvider::new("unused")),
+                    &startup,
+                    prepared,
+                )
+            });
+            assert!(
+                res.is_err(),
+                "replaced DB inode / broken protection must fail handoff validation"
+            );
+            assert_no_host_init_db_open_phases(&logs);
+            assert!(RuntimeDbLock::try_lock(config_q.runtime_db_maintenance_lock_path()).is_ok());
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prepared_storage_handoff_failure_releases_resources_and_allows_clean_restart(
+    ) -> Result<()> {
+        use crate::daemon::prepare_runtime_before_server_for_handoff_observed;
+
+        // Case A: backup verification failure aborts before upgrade and releases lease; clean restart upgrades once.
+        {
+            let home = tempfile::tempdir()?;
+            let config = test_config(&home)?;
+            {
+                let db = RuntimeDb::open_and_migrate(
+                    config.runtime_db_path(),
+                    config.runtime_db_lock_path(),
+                )?;
+                db.connection()?.execute_batch(
+                    "DROP TABLE acp_profile_model_choices;
+                     DELETE FROM schema_migrations WHERE version = 139;",
+                )?;
+            }
+
+            let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+            let startup_fail = StartupObservation::with_id("startup-backup-verify-fail".into());
+            let (prep_err, fail_logs) = {
+                let _fault = holon_storage::maintenance::test_hooks::install(
+                    holon_storage::maintenance::test_hooks::Faults {
+                        integrity_result: Some("corrupt page 1".into()),
+                        ..Default::default()
+                    },
+                );
+                capture_tracing(|| {
+                    prepare_runtime_before_server_for_handoff_observed(
+                        &config,
+                        &startup_fail,
+                        lease,
+                    )
+                })
+            };
+            assert!(
+                prep_err.is_err(),
+                "failed backup verification must abort preparation"
+            );
+            assert_eq!(
+                fail_logs
+                    .matches("finished runtime database migration")
+                    .count(),
+                0,
+                "backup verification failure must not apply migration:\n{fail_logs}"
+            );
+            assert!(
+                RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path()).is_ok(),
+                "failed preparation must release maintenance lease"
+            );
+            // Verify schema remained at v138 and table was not created.
+            {
+                let conn = rusqlite::Connection::open_with_flags(
+                    config.runtime_db_path(),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                let max_ver: i64 =
+                    conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                        r.get(0)
+                    })?;
+                assert_eq!(max_ver, 138);
+                let table_exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='acp_profile_model_choices')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(!table_exists);
+            }
+
+            // Independent restart without fault succeeds cleanly with 1 backup, 1 migration, 0 host_init DB opens.
+            let lease_retry = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+            let startup_ok = StartupObservation::with_id("startup-backup-verify-retry".into());
+            let (prep_res, prep_logs) = capture_tracing(|| {
+                prepare_runtime_before_server_for_handoff_observed(
+                    &config,
+                    &startup_ok,
+                    lease_retry,
+                )
+            });
+            let prepared = prep_res?;
+            assert_eq!(
+                prep_logs.matches("runtime schema backup timings").count(),
+                1
+            );
+            assert_eq!(
+                prep_logs
+                    .matches("finished runtime database migration")
+                    .count(),
+                1
+            );
+            let (host_res, host_logs) = capture_tracing(|| {
+                RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                    config.clone(),
+                    Arc::new(StubProvider::new("unused")),
+                    &startup_ok,
+                    prepared,
+                )
+            });
+            let (host, _) = host_res?;
+            assert_no_host_init_db_open_phases(&host_logs);
+            host.shutdown().await?;
+        }
+
+        // Case B: Host construction fails after valid preparation (invalid provider config);
+        // lease and DB are released without fallback reopen, and next independent restart succeeds.
+        {
+            let home = tempfile::tempdir()?;
+            let mut bad_config = test_config(&home)?;
+            bad_config.providers.clear();
+            let lease = RuntimeDbLock::try_lock(bad_config.runtime_db_maintenance_lock_path())?;
+            let startup = StartupObservation::with_id("startup-host-fail".into());
+            let prepared =
+                prepare_runtime_before_server_for_handoff_observed(&bad_config, &startup, lease)?;
+            let (host_res, host_logs) = capture_tracing(|| {
+                RuntimeHost::new_for_daemon_startup_with_prepared_storage(
+                    bad_config.clone(),
+                    &startup,
+                    prepared,
+                )
+            });
+            assert!(
+                host_res.is_err(),
+                "invalid provider config must fail host_init"
+            );
+            assert_no_host_init_db_open_phases(&host_logs);
+            let host_finished =
+                find_line(&host_logs, "host_init", "finished").expect("host_init finished");
+            assert!(
+                host_finished.contains("outcome=\"error\""),
+                "{host_finished}"
+            );
+            assert!(
+                RuntimeDbLock::try_lock(bad_config.runtime_db_maintenance_lock_path()).is_ok(),
+                "failed host construction must release the handed-off maintenance lease"
+            );
+
+            // Fresh independent restart with valid config acquires the lease and recovers cleanly from persisted DB.
+            let good_config = test_config(&home)?;
+            let lease_restart =
+                RuntimeDbLock::try_lock(good_config.runtime_db_maintenance_lock_path())?;
+            let startup_restart = StartupObservation::with_id("startup-host-restart".into());
+            let prepared_restart = prepare_runtime_before_server_for_handoff_observed(
+                &good_config,
+                &startup_restart,
+                lease_restart,
+            )?;
+            let (host_res, restart_logs) = capture_tracing(|| {
+                RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                    good_config.clone(),
+                    Arc::new(StubProvider::new("unused")),
+                    &startup_restart,
+                    prepared_restart,
+                )
+            });
+            let (host, _) = host_res?;
+            assert_no_host_init_db_open_phases(&restart_logs);
+            host.shutdown().await?;
+        }
+
+        // Case C: Standalone Host construction without PreparedRuntimeStorage still performs full open & migrate.
+        {
+            let home = tempfile::tempdir()?;
+            let config = test_config(&home)?;
+            let startup = StartupObservation::with_id("startup-standalone".into());
+            let (host_res, host_logs) = capture_tracing(|| {
+                RuntimeHost::new_with_provider_for_daemon_startup(
+                    config.clone(),
+                    Arc::new(StubProvider::new("unused")),
+                    &startup,
+                )
+            });
+            let (host, _) = host_res?;
+            assert_eq!(
+                count_phase_matches(&host_logs, "host_init.db_open_lock", "finished"),
+                1
+            );
+            assert_eq!(
+                count_phase_matches(&host_logs, "host_init.protection_init", "finished"),
+                1
+            );
+            host.shutdown().await?;
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prepared_storage_handoff_preserves_deferrable_default_agent_isolation() -> Result<()> {
+        use crate::daemon::prepare_runtime_before_server_for_handoff_observed;
+        use crate::runtime::resident_input_evidence::InputEvidenceScope;
+        use crate::runtime_db::{
+            evidence::append_message_tx,
+            input_evidence_snapshot::{
+                register_committed_input_evidence_tx, CanonicalInputEvidence,
+            },
+            repositories::upsert_turn_record_tx,
+        };
+        use crate::types::{
+            AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
+            TurnRecord, TurnTerminalKind, TurnTerminalSummary, TurnTriggerSummary,
+        };
+
+        let home = tempfile::tempdir()?;
+        let config = test_config(&home)?;
+        let default_agent = config.default_agent_id.clone();
+
+        let incarnation = {
+            let db = RuntimeDb::open_and_migrate(
+                config.runtime_db_path(),
+                config.runtime_db_lock_path(),
+            )?;
+            for agent_id in ["a-healthy", default_agent.as_str()] {
+                let identity = AgentIdentityRecord::new(
+                    agent_id,
+                    AgentKind::Named,
+                    AgentVisibility::Public,
+                    AgentOwnership::SelfOwned,
+                    AgentProfilePreset::PublicNamed,
+                    None,
+                    None,
+                );
+                db.agent_identities()
+                    .create_with_relations(&identity, &Default::default())?;
+            }
+            let incarnation = db
+                .agent_identities()
+                .latest(&default_agent)?
+                .expect("default agent identity")
+                .incarnation;
+            let scope = InputEvidenceScope {
+                agent_id: default_agent.clone(),
+                identity_incarnation: incarnation,
+            };
+            let source = MessageEnvelope::new(
+                default_agent.clone(),
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: "original input".into(),
+                },
+            );
+            db.transaction(|tx| {
+                let (source, _) = append_message_tx(tx, &source)?;
+                let mut turn = TurnRecord::new(&default_agent, "turn-handoff-defer", 1);
+                turn.trigger = Some(TurnTriggerSummary::from_message(&source));
+                turn.input_message_ids = vec![source.id.clone()];
+                turn.terminal = Some(TurnTerminalSummary {
+                    kind: TurnTerminalKind::Completed,
+                    reason: None,
+                    no_brief_reason: None,
+                    completed_at: chrono::Utc::now(),
+                    duration_ms: 1,
+                });
+                upsert_turn_record_tx(tx, &turn)?;
+                register_committed_input_evidence_tx(
+                    tx,
+                    &scope,
+                    &[
+                        CanonicalInputEvidence::Message(source.clone()),
+                        CanonicalInputEvidence::Turn(turn),
+                    ],
+                )?;
+                Ok(())
+            })?;
+            db.connection()?.execute(
+                "DELETE FROM messages WHERE agent_id = ?1 AND evidence_id = ?2",
+                rusqlite::params![default_agent, source.id],
+            )?;
+            incarnation
+        };
+
+        let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+        let startup = StartupObservation::with_id("startup-handoff-defer-default".into());
+        let (prep_res, prep_logs) = capture_tracing(|| {
+            prepare_runtime_before_server_for_handoff_observed(&config, &startup, lease)
+        });
+        let prepared = prep_res?;
+        assert!(
+            prep_logs.contains("deferred to default_activation"),
+            "{prep_logs}"
+        );
+
+        let (host_res, host_logs) = capture_tracing(|| {
+            RuntimeHost::new_with_provider_for_daemon_startup_with_prepared_storage(
+                config,
+                Arc::new(StubProvider::new("done")),
+                &startup,
+                prepared,
+            )
+        });
+        let (host, _) = host_res?;
+        assert_no_host_init_db_open_phases(&host_logs);
+        host.begin_quarantine_report(&startup).await;
+        let (_, dispatch) = host.recover_startup_deferred_observed(&startup).await?;
+        host.prepare_default_runtime_for_serve_observed(&startup)
+            .await?;
+        assert!(host.try_get_loaded_runtime(&default_agent).await.is_none());
+        assert!(host.agent_is_quarantined(&default_agent, incarnation).await);
+        host.activate_agent("a-healthy", RuntimeActivationReason::AgentLifecycle)
+            .await?;
+        assert!(host.try_get_loaded_runtime("a-healthy").await.is_some());
+        dispatch.release();
+        host.shutdown().await?;
         Ok(())
     }
 }
