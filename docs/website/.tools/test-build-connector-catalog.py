@@ -72,6 +72,9 @@ class ConnectorCatalogTests(unittest.TestCase):
             "    post:\n      operationId: createInvoice\n      responses:\n"
             "        '201':\n          description: Created\n      responses:",
         ))
+        # 10.0.0 sorts after 2.0.0 semantically; lexicographic order would
+        # place it first and break the "last version is latest" invariant.
+        self.add_version("billing", "10.0.0", base_url="https://api.billing-v10.example.com")
 
     def write(self, path, value):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -97,7 +100,7 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.assertEqual(catalog["connectors"][0]["id"], "billing")
         self.assertEqual(
             [version["version"] for version in catalog["connectors"][0]["versions"]],
-            ["1.0.0", "2.0.0"],
+            ["1.0.0", "2.0.0", "10.0.0"],
         )
         for locale in ("", "zh-CN/"):
             directory = self.output / locale / "connectors/README.md"
@@ -110,8 +113,11 @@ class ConnectorCatalogTests(unittest.TestCase):
             self.assertIn("POST", text)
             self.assertIn("/connectors/billing/1.0.0/connector.yaml", text)
         index = json.loads((self.output / "connectors/index.json").read_text(encoding="utf-8"))
+        self.assertEqual(index["basePath"], "/connectors/")
         self.assertEqual(index["connectors"][0]["versions"][1]["baseUrl"],
                          "https://api.billing-v2.example.com")
+        self.assertEqual(index["connectors"][0]["versions"][2]["baseUrl"],
+                         "https://api.billing-v10.example.com")
         self.assertEqual(index["connectors"][0]["versions"][1]["auth"], {"type": "bearer"})
         self.assertEqual(index["connectors"][0]["versions"][1]["requires"]["capabilities"],
                          ["http", "openapi3"])
@@ -123,7 +129,7 @@ class ConnectorCatalogTests(unittest.TestCase):
 
     def test_resources_match_repository_bytes(self):
         self.build()
-        for version in ("1.0.0", "2.0.0"):
+        for version in ("1.0.0", "2.0.0", "10.0.0"):
             for name in ("connector.yaml", "README.md", "openapi.yaml"):
                 source = (self.connectors / "billing" / version / name).read_bytes()
                 published = (self.output / "connectors" / "billing" / version / name).read_bytes()

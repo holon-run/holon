@@ -46,18 +46,34 @@ async function fetchRoute(route, accept = "text/html") {
 
 assert.equal(index.schema, 1, "index must use schema version 1");
 assert.ok(index.source.sha.length === 40, "index must pin the catalog source SHA");
+assert.equal(index.basePath, "/connectors/", "index must declare the connectors basePath");
+
+// The index is the one artifact clients consume directly: serve it through
+// the Worker as well, byte-identical to the generated content copy.
+const servedIndex = await fetchRoute("/connectors/index.json", "application/json");
+assert.equal(
+  Buffer.from(await servedIndex.arrayBuffer()).toString("utf8"),
+  await readFile(path.join(here, "dist/content/connectors/index.json"), "utf8"),
+  "served /connectors/index.json must be byte-identical to the built index",
+);
 
 for (const prefix of ["", "/zh-CN"]) {
   const directory = await fetchRoute(`${prefix}/connectors/`);
   const directoryText = await directory.text();
   assert.ok(directoryText.includes("connector-directory"), `${prefix}: directory page renders`);
+  assert.ok(!directoryText.includes("connector-detail"), `${prefix}: directory must not render detail markup`);
   for (const connector of index.connectors) {
     const detail = await fetchRoute(`${prefix}/connectors/${connector.id}/`);
     const detailText = await detail.text();
-    assert.ok(detailText.includes(connector.id), `${prefix}: detail page mentions the connector id`);
+    // Strong detail-page assertions: the routing must not degrade to the
+    // directory page (which also lists ids and versions).
+    assert.ok(detailText.includes('class="connector-detail"'), `${prefix}: detail page renders detail markup`);
+    assert.ok(detailText.includes("connector-facts"), `${prefix}: detail page lists connector facts`);
     for (const version of connector.versions) {
       assert.ok(detailText.includes(version.version),
         `${prefix}: ${connector.id} detail lists version ${version.version}`);
+      assert.ok(detailText.includes(version.files[0].sha256.slice(0, 12)),
+        `${prefix}: ${connector.id} detail shows fixed-resource digest for ${version.version}`);
     }
   }
   const document = documents.find((entry) => entry.docId === `${prefix}/connectors/`);

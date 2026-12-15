@@ -11,6 +11,7 @@ the existing client supports the declared protocol and authentication.
 ```text
 connectors/
   connector.schema.json     # manifest format schema (format v1)
+  index.schema.json         # published /connectors/index.json schema (v1)
   <id>/
     <version>/              # stable three-part version, immutable once released
       connector.yaml        # manifest: id, version, protocol, baseUrl, auth, requires

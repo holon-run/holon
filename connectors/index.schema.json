@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://holon.run/connectors/index.schema.json",
+  "title": "Holon connector catalog index (schema v1)",
+  "description": "Published at /connectors/index.json by the website build. Versioned connector data is immutable; index fields are additive between minor revisions of schema v1. Distributes declarative data only.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "basePath", "source", "connectors"],
+  "properties": {
+    "schema": {
+      "const": 1,
+      "description": "Index schema version."
+    },
+    "basePath": {
+      "const": "/connectors/",
+      "description": "Same-origin absolute path prefix. Every per-file path is relative to this base, not to the site root or to the index URL's directory."
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "ref", "sha"],
+      "properties": {
+        "repo": { "const": "holon-run/holon" },
+        "ref": {
+          "type": "string",
+          "description": "Git ref the snapshot was built from."
+        },
+        "sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "Pinned commit; content is byte-identical to this tree."
+        }
+      }
+    },
+    "connectors": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name", "summary", "versions"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+          "name": { "type": "string", "minLength": 1 },
+          "summary": { "type": "string", "minLength": 1 },
+          "versions": {
+            "type": "array",
+            "minItems": 1,
+            "description": "Ascending semantic order (major.minor.patch, numeric compare); the last entry is the latest version.",
+            "items": { "$ref": "#/$defs/version" }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "version": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "protocol", "baseUrl", "auth", "requires", "description", "files", "operations", "sourcePath"],
+      "properties": {
+        "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+        "protocol": { "enum": ["openapi3"] },
+        "baseUrl": { "type": "string" },
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": { "type": { "enum": ["none", "bearer"] } }
+        },
+        "requires": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["capabilities"],
+          "properties": {
+            "capabilities": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+          }
+        },
+        "description": {
+          "type": "string",
+          "description": "Relative path of the human-readable description file inside the version directory."
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Byte-identical fixed resources; paths are relative to basePath.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "bytes", "sha256"],
+            "properties": {
+              "path": { "type": "string", "pattern": "^[a-z0-9-]+/[0-9]+\\.[0-9]+\\.[0-9]+/[A-Za-z0-9._/-]+$" },
+              "bytes": { "type": "integer", "minimum": 1 },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+          }
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["method", "path", "operationId"],
+            "properties": {
+              "method": { "enum": ["GET", "PUT", "POST", "DELETE", "OPTIONS", "HEAD", "PATCH"] },
+              "path": { "type": "string" },
+              "operationId": { "type": "string" }
+            }
+          }
+        },
+        "sourcePath": {
+          "type": "string",
+          "description": "Repository-relative path of this version's sources at the pinned SHA."
+        }
+      }
+    }
+  }
+}

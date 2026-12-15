@@ -52,8 +52,15 @@ then renders into the isolated content root:
 - `/connectors/<id>/` — bilingual service detail page (versions, target,
   auth, capabilities, operations, fixed-resource digests)
 - `/connectors/index.json` — index schema version 1; each version lists
-  protocol, base URL, auth, required capabilities, and per-file
-  same-origin-relative paths with byte sizes and SHA-256 digests
+  protocol, base URL, auth, required capabilities, and per-file paths
+  with byte sizes and SHA-256 digests. `connectors/index.schema.json`
+  declares the v1 field set. Every `files[].path` is relative to the
+  index's `basePath` (`/connectors/`), not to the site root; resolve a
+  file as `origin + basePath + path`. Versions are listed in ascending
+  semantic order (numeric major.minor.patch compare), so the last entry
+  is the latest version. `description` is the version-local path of the
+  human-readable description file, and `sourcePath` is the
+  repository-relative path of the version's sources at the pinned SHA.
 - `/connectors/<id>/<version>/<file>` — byte-identical fixed resources
 
 The site builds from a clean checkout: no state from a previous deployment or

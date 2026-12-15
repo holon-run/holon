@@ -68,6 +68,17 @@ def operations(schema: dict):
     return result
 
 
+def version_key(version: str):
+    """Sort key for three-part package versions (semantic, not lexicographic)."""
+    parts = []
+    for part in version.split("."):
+        try:
+            parts.append((0, int(part), ""))
+        except ValueError:
+            parts.append((1, 0, part))
+    return parts
+
+
 def read_catalog(repo: Path, sha: str) -> dict:
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("source SHA must be a full lowercase commit SHA")
@@ -77,7 +88,7 @@ def read_catalog(repo: Path, sha: str) -> dict:
     for connector_id in sorted(entry.name for entry in root.iterdir() if entry.is_dir()):
         versions = []
         manifests = {}
-        for version in sorted(path.name for path in (root / connector_id).iterdir()):
+        for version in sorted((path.name for path in (root / connector_id).iterdir()), key=version_key):
             version_dir = root / connector_id / version
             manifest = YAML.parse_file(version_dir / "connector.yaml")
             manifests[version] = manifest
@@ -114,7 +125,8 @@ def read_catalog(repo: Path, sha: str) -> dict:
         })
     if not connectors:
         raise ValueError("official connector catalog is empty")
-    return {"schema": 1, "source": {"repo": "holon-run/holon", "ref": sha, "sha": sha},
+    return {"schema": 1, "basePath": "/connectors/",
+            "source": {"repo": "holon-run/holon", "ref": sha, "sha": sha},
             "connectors": connectors}
 
 

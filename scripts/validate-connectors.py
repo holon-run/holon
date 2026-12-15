@@ -32,7 +32,7 @@ CATALOG = ROOT / "connectors"
 FORMAT_VERSION = 1
 CONNECTOR_ID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
-ALLOWED_ROOT_FILES = {"connector.schema.json", "README.md"}
+ALLOWED_ROOT_FILES = {"connector.schema.json", "index.schema.json", "README.md"}
 MANIFEST_KEYS = {
     "formatVersion", "id", "version", "name", "summary", "description",
     "protocol", "baseUrl", "apiSchema", "icon", "auth", "requires",
