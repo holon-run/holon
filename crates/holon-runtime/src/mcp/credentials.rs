@@ -461,7 +461,8 @@ pub(crate) async fn build_connect_options_with_fingerprint(
         }
         ConnectorTransportConfigFile::Openapi { .. }
         | ConnectorTransportConfigFile::Graphql { .. }
-        | ConnectorTransportConfigFile::Jsonrpc { .. } => {
+        | ConnectorTransportConfigFile::Jsonrpc { .. }
+        | ConnectorTransportConfigFile::Package { .. } => {
             return Err(McpHostError::UnsupportedCapability(
                 "non-MCP connector cannot use the MCP client".into(),
             ));

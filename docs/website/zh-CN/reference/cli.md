@@ -582,6 +582,49 @@ holon config connector remove team-events
 
 只有 MCP 传输支持事件。`--arg` 和 `--env KEY=TEMPLATE` 仅适用于 `--stdio`，会话池化参数（`--idle-ttl-secs`、`--session-scope`、`--exclusive-key`）仅适用于 MCP 传输。`add` 以事务方式写入配置，且仅为已启用的 MCP 实例尝试向 `$HOLON_HOME/connectors/<connector-id>/` 执行一次 schema 同步（同步失败只会警告，不会回滚写入）；重复执行 `add` 会替换存储的定义，同时保留 `enabled` 标志和既有绑定。`sync` 会将公开 schema 物化到 `$HOLON_HOME/connectors/<connector-id>/`（不带 ID 时同步所有已启用实例）。`remove` 会删除连接器实例、其绑定与 schema 缓存（包括旧版 `$HOLON_HOME/mcp/` 缓存）。完整工作流与配置细节见[接入 MCP 事件源与工具](/zh-CN/guides/connect-mcp-event-sources.md)和[连接器](/zh-CN/reference/configuration.md#connectors)。
 
+### 连接器包
+
+```bash
+# 发现目录中发布的连接器包
+holon config connector catalog
+holon config connector catalog --id billing
+
+# 下载并校验一个精确版本到本地包仓库
+holon config connector install billing --version 1.0.0
+
+# 列出已安装的包（只读本地仓库，不访问网络）
+holon config connector installed
+
+# 基于已安装的包注册实例，然后显式绑定 Agent
+holon config connector add billing-api \
+  --package billing@1.0.0 \
+  --credential billing-prod
+holon config connector bind --agent main --connector billing-api --tool listInvoices
+
+# 先查看升级差异，再确认提交
+holon config connector upgrade billing-api --to 2.0.0
+holon config connector upgrade billing-api --to 2.0.0 \
+  --confirm \
+  --confirm-target https://api.billing-v2.example.com \
+  --allow-operation createInvoice
+
+# 回退到已安装的旧版本
+holon config connector rollback billing-api --to 1.0.0 --confirm \
+  --confirm-target https://api.billing.example.com
+
+# 没有实例引用后删除已安装版本
+holon config connector uninstall billing --version 1.0.0
+```
+
+连接器包安装在 `$HOLON_HOME/connector-packages/<source>/<id>/<version>/`，
+本地 lock 文件固定来源、精确版本与逐文件摘要。安装本身不授予任何权限：
+注册实例、配置凭据 Profile、绑定 Agent 是三个独立步骤。不带 `--confirm`
+的 `upgrade` 只暂存目标版本并返回差异与所需确认项；目标地址变化、认证
+方式变化，以及既有绑定会覆盖的每个新增操作（含通配授权）都必须逐项确认。
+被拒绝或失败的切换保留旧版本继续生效，旧包也会保留在仓库中以便
+`rollback` 回退。只要仍有实例引用该版本，`uninstall` 就会被拒绝，并且
+不会删除共享的凭据 Profile。
+
 ### 自定义提供商
 
 ```bash

@@ -9,11 +9,14 @@
 
 use anyhow::{bail, Result};
 use holon::{
-    cli::{ConfigConnectorCommands, ConnectorBindingTarget, ConnectorSessionScope},
+    cli::{
+        ConfigConnectorCommands, ConnectorBindingTarget, ConnectorPackageSourceArg,
+        ConnectorSessionScope,
+    },
     client::LocalClient,
     config::{
-        AppConfig, ConnectorInstanceConfigFile, ConnectorTransportConfigFile,
-        McpEventBindingConfigFile, McpSessionScope,
+        AppConfig, ConnectorInstanceConfigFile, ConnectorPackageSource,
+        ConnectorTransportConfigFile, McpEventBindingConfigFile, McpSessionScope,
     },
 };
 use serde_json::{json, Value};
@@ -56,6 +59,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             openapi,
             graphql,
             jsonrpc,
+            package,
             schema_url,
             headers,
             disabled,
@@ -73,23 +77,42 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             exclusive_keys,
         } => {
             super::mcp::validate_segment(&installation_id, "connector ID")?;
-            let transport = match (mcp_stdio, mcp_http, openapi, graphql, jsonrpc) {
-                (Some(program), None, None, None, None) => {
+            let transport = match (mcp_stdio, mcp_http, openapi, graphql, jsonrpc, package) {
+                (Some(program), None, None, None, None, None) => {
                     ConnectorTransportConfigFile::Stdio { program, args }
                 }
-                (None, Some(url), None, None, None) => {
+                (None, Some(url), None, None, None, None) => {
                     ConnectorTransportConfigFile::StreamableHttp { url }
                 }
-                (None, None, Some(url), None, None) => ConnectorTransportConfigFile::Openapi {
-                    url,
-                    schema_url,
-                    headers: parse_pairs(&headers, "--header", str::to_owned)?,
-                },
-                (None, None, None, Some(url), None) => {
+                (None, None, Some(url), None, None, None) => {
+                    ConnectorTransportConfigFile::Openapi {
+                        url,
+                        schema_url,
+                        headers: parse_pairs(&headers, "--header", str::to_owned)?,
+                    }
+                }
+                (None, None, None, Some(url), None, None) => {
                     ConnectorTransportConfigFile::Graphql { url }
                 }
-                (None, None, None, None, Some(url)) => {
+                (None, None, None, None, Some(url), None) => {
                     ConnectorTransportConfigFile::Jsonrpc { url, schema_url }
+                }
+                (None, None, None, None, None, Some(package_spec)) => {
+                    let package_spec = package_spec.trim();
+                    let (package_id, version) = package_spec
+                        .split_once('@')
+                        .ok_or_else(|| anyhow::anyhow!("--package expects ID@VERSION"))?;
+                    if package_id.is_empty() || version.is_empty() {
+                        bail!("--package expects a non-empty ID and VERSION");
+                    }
+                    // The add path registers an instance from a package that
+                    // must already be installed; the daemon fails closed when
+                    // the exact version is missing or corrupted.
+                    ConnectorTransportConfigFile::Package {
+                        source: ConnectorPackageSource::Official,
+                        id: package_id.to_owned(),
+                        version: version.to_owned(),
+                    }
                 }
                 _ => bail!("specify exactly one connector transport"),
             };
@@ -178,7 +201,106 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                 .delete_control_json(&path, &json!({ "tools": tools, "events": events }))
                 .await
         }
+        ConfigConnectorCommands::Catalog { id } => {
+            let mut path = "/control/connector-packages/catalog".to_owned();
+            if let Some(id) = id.as_deref() {
+                super::mcp::validate_segment(id, "connector package id")?;
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("id", id)
+                    .finish();
+                path = format!("{path}?{query}");
+            }
+            client.get_control_json(&path).await
+        }
+        ConfigConnectorCommands::Install { id, version } => {
+            super::mcp::validate_segment(&id, "connector package id")?;
+            client
+                .post_control_json(
+                    "/control/connector-packages/install",
+                    &json!({ "id": id, "version": version }),
+                )
+                .await
+        }
+        ConfigConnectorCommands::Installed => {
+            client.get_control_json("/control/connector-packages").await
+        }
+        ConfigConnectorCommands::Uninstall {
+            id,
+            version,
+            source,
+        } => {
+            super::mcp::validate_segment(&id, "connector package id")?;
+            let source = match source {
+                ConnectorPackageSourceArg::Official => "official",
+                ConnectorPackageSourceArg::Custom => "custom",
+            };
+            super::mcp::validate_segment(&version, "connector package version")?;
+            let path = control_path(&["connector-packages", source, &id, &version]);
+            client.delete_control_json(&path, &json!({})).await
+        }
+        ConfigConnectorCommands::Upgrade {
+            connector_id,
+            to,
+            latest,
+            confirm,
+            confirm_target,
+            confirm_auth,
+            credential,
+            allow_operations,
+        } => {
+            super::mcp::validate_segment(&connector_id, "connector ID")?;
+            switch_request(
+                client,
+                "upgrade",
+                &connector_id,
+                &json!({
+                    "to": to,
+                    "latest": latest,
+                    "confirm": confirm,
+                    "confirm_target": confirm_target,
+                    "confirm_auth": confirm_auth,
+                    "credential": credential,
+                    "allow_operations": allow_operations,
+                }),
+            )
+            .await
+        }
+        ConfigConnectorCommands::Rollback {
+            connector_id,
+            to,
+            confirm,
+            confirm_target,
+            confirm_auth,
+            credential,
+            allow_operations,
+        } => {
+            super::mcp::validate_segment(&connector_id, "connector ID")?;
+            switch_request(
+                client,
+                "rollback",
+                &connector_id,
+                &json!({
+                    "to": to,
+                    "confirm": confirm,
+                    "confirm_target": confirm_target,
+                    "confirm_auth": confirm_auth,
+                    "credential": credential,
+                    "allow_operations": allow_operations,
+                }),
+            )
+            .await
+        }
     }
+}
+
+async fn switch_request(
+    client: &LocalClient,
+    operation: &str,
+    connector_id: &str,
+    body: &Value,
+) -> Result<Value> {
+    let path = control_path(&["connectors", connector_id, operation]);
+    client.post_control_json(&path, body).await
 }
 
 async fn set_enabled(client: &LocalClient, connector_id: &str, enabled: bool) -> Result<Value> {

@@ -76,6 +76,7 @@ mod auth;
 #[cfg(test)]
 mod authentication_tests;
 mod avatar;
+pub(crate) mod connector_packages;
 pub(crate) mod connectors;
 #[cfg(test)]
 mod connectors_tests;
@@ -794,6 +795,30 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/control/connectors/{connector_id}/enabled",
             put(connectors::definition_set_enabled),
+        )
+        .route(
+            "/control/connector-packages/catalog",
+            get(connector_packages::catalog_index),
+        )
+        .route(
+            "/control/connector-packages/install",
+            post(connector_packages::install),
+        )
+        .route(
+            "/control/connector-packages",
+            get(connector_packages::installed_list),
+        )
+        .route(
+            "/control/connector-packages/{source}/{id}/{version}",
+            delete(connector_packages::uninstall),
+        )
+        .route(
+            "/control/connectors/{connector_id}/upgrade",
+            post(connector_packages::upgrade),
+        )
+        .route(
+            "/control/connectors/{connector_id}/rollback",
+            post(connector_packages::rollback),
         )
         .route(
             "/control/connectors/{connector_id}/sessions",
