@@ -88,7 +88,7 @@ use holon::cli::{
     DeletionResolveDecision, DeletionStatusFilter, EventsCommands, MemoryIndexCommands,
     ModelOperationArg, ModelsDevCommands, QueueCommands, QueueDispositionFilter, ServeAccess,
     ServeOptions, SkillsCommands, TaskCommands, TemplateCommands, TimerCommands, TimerCreateArgs,
-    WorkItemCommands, WorkspaceCommands,
+    TimerOutputFormat, WorkItemCommands, WorkspaceCommands,
 };
 
 // Linux daemons swap in jemalloc so freed pages are purged back to the OS
@@ -105,6 +105,17 @@ fn allocator_label() -> &'static str {
         "system"
     }
 }
+
+#[derive(Debug)]
+struct CliDiagnosticReported;
+
+impl std::fmt::Display for CliDiagnosticReported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("diagnostic already reported")
+    }
+}
+
+impl std::error::Error for CliDiagnosticReported {}
 
 fn main() -> std::process::ExitCode {
     // Capture managed stdio before tracing, startup diagnostics or Tokio.
@@ -124,6 +135,8 @@ fn main() -> std::process::ExitCode {
             } else if let Some(error) = error.downcast_ref::<clap::Error>() {
                 let _ = error.print();
                 std::process::ExitCode::from(error.exit_code() as u8)
+            } else if error.downcast_ref::<CliDiagnosticReported>().is_some() {
+                std::process::ExitCode::FAILURE
             } else {
                 eprintln!("Error: {error:#}");
                 std::process::ExitCode::FAILURE
@@ -3253,6 +3266,37 @@ mod tests {
             matches!(parse("cancel", &["cancel", "timer-1"]), Commands::Timer {command:Some(TimerCommands::Cancel {timer_id, ..}), ..} if timer_id == "timer-1"),
             "case=cancel"
         );
+        let Commands::Timer {
+            command:
+                Some(TimerCommands::Get {
+                    timer_id,
+                    agent,
+                    output,
+                }),
+            ..
+        } = parse(
+            "get",
+            &["get", "timer-1", "--agent", "runner", "--output", "json"],
+        )
+        else {
+            panic!("case=get");
+        };
+        assert_eq!(timer_id, "timer-1", "case=get");
+        assert_eq!(agent.as_deref(), Some("runner"), "case=get");
+        assert_eq!(output, TimerOutputFormat::Json, "case=get");
+        assert!(
+            matches!(
+                parse("get_defaults", &["get", "timer-1"]),
+                Commands::Timer {
+                    command: Some(TimerCommands::Get {
+                        output: TimerOutputFormat::Auto,
+                        ..
+                    }),
+                    ..
+                }
+            ),
+            "case=get_defaults"
+        );
         assert_cli_rejected(
             prefix,
             &[
@@ -3270,6 +3314,10 @@ mod tests {
                 ("legacy and list", &["--after-ms", "100", "list"]),
                 ("missing schedule", &["create"]),
                 ("zero limit", &["list", "--limit", "0"]),
+                (
+                    "invalid get output",
+                    &["get", "timer-1", "--output", "yaml"],
+                ),
             ],
         );
     }
@@ -7194,6 +7242,11 @@ async fn handle_timer_command(config: &AppConfig, command: TimerCommands) -> Res
             let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
             print_json(&serde_json::to_value(client.timers(&agent, limit).await?)?)
         }
+        TimerCommands::Get {
+            timer_id,
+            agent,
+            output,
+        } => handle_timer_get(config, &timer_id, agent, output).await,
         TimerCommands::Edit {
             timer_id,
             agent,
@@ -7225,6 +7278,190 @@ async fn handle_timer_command(config: &AppConfig, command: TimerCommands) -> Res
             )?)
         }
     }
+}
+
+async fn handle_timer_get(
+    config: &AppConfig,
+    timer_id: &str,
+    explicit_agent: Option<String>,
+    output: TimerOutputFormat,
+) -> Result<()> {
+    let json_mode = timer_get_json_output(output, cli_caller_context_declared());
+    let caller = match control_caller() {
+        Ok(caller) => caller,
+        Err(error) => {
+            return report_timer_get_error(json_mode, "invalid_caller_context", &error, None);
+        }
+    };
+    let agent = match cli_target_agent(config, explicit_agent) {
+        Ok(agent) => agent,
+        Err(error) => {
+            return report_timer_get_error(json_mode, "invalid_caller_context", &error, None);
+        }
+    };
+    let client = match LocalClient::new(config.clone())
+        .and_then(|client| client.with_caller_agent_id(caller))
+    {
+        Ok(client) => client,
+        Err(error) => {
+            return report_timer_get_error(json_mode, "invalid_caller_context", &error, None);
+        }
+    };
+    let timer = match client.timer(&agent, timer_id).await {
+        Ok(timer) => timer,
+        Err(error) => {
+            return report_timer_get_error(
+                json_mode,
+                "timer_get_failed",
+                &error,
+                Some((&agent, timer_id)),
+            );
+        }
+    };
+    if json_mode {
+        let value = serde_json::to_value(&timer)?;
+        if output == TimerOutputFormat::Auto {
+            println!("{}", serde_json::to_string(&value)?);
+        } else {
+            print_json(&value)?;
+        }
+    } else {
+        print!("{}", render_timer_text(&timer));
+    }
+    Ok(())
+}
+
+fn timer_get_json_output(output: TimerOutputFormat, declared_context: bool) -> bool {
+    match output {
+        TimerOutputFormat::Json => true,
+        TimerOutputFormat::Text => false,
+        TimerOutputFormat::Auto => declared_context || !std::io::stdout().is_terminal(),
+    }
+}
+
+fn cli_caller_context_declared() -> bool {
+    use holon::types::{
+        HOLON_CALLER_AGENT_ID_ENV, HOLON_CALLER_AUTHORITY_CLASS_ENV,
+        HOLON_CALLER_SOURCE_ACTIVATION_ID_ENV, HOLON_CALLER_SOURCE_TASK_ID_ENV,
+        HOLON_CALLER_SOURCE_TURN_ID_ENV, HOLON_CALLER_SOURCE_WORK_ITEM_ID_ENV,
+    };
+    [
+        HOLON_CALLER_AGENT_ID_ENV,
+        HOLON_CALLER_AUTHORITY_CLASS_ENV,
+        HOLON_CALLER_SOURCE_TASK_ID_ENV,
+        HOLON_CALLER_SOURCE_TURN_ID_ENV,
+        HOLON_CALLER_SOURCE_WORK_ITEM_ID_ENV,
+        HOLON_CALLER_SOURCE_ACTIVATION_ID_ENV,
+    ]
+    .into_iter()
+    .any(|name| std::env::var_os(name).is_some())
+}
+
+fn report_timer_get_error(
+    json_mode: bool,
+    default_code: &str,
+    error: &anyhow::Error,
+    target: Option<(&str, &str)>,
+) -> Result<()> {
+    if !json_mode {
+        eprintln!("Error: {error:#}");
+        return Err(CliDiagnosticReported.into());
+    }
+    let http_error = error.downcast_ref::<LocalHttpError>();
+    let code = http_error
+        .and_then(|error| error.code.clone())
+        .unwrap_or_else(|| default_code.to_string());
+    let message = http_error
+        .map(|error| error.message.clone())
+        .unwrap_or_else(|| format!("{error:#}"));
+    let retryable = http_error
+        .and_then(|error| error.retryable)
+        .unwrap_or(false);
+    let mut details = serde_json::Map::new();
+    if let Some(http_error) = http_error {
+        details.insert("status".into(), serde_json::json!(http_error.status_code));
+        details.insert("path".into(), serde_json::json!(http_error.path));
+        if let Some(domain) = http_error.domain {
+            details.insert("domain".into(), serde_json::to_value(domain)?);
+        }
+        if !http_error.context.is_empty() {
+            details.insert("context".into(), serde_json::to_value(&http_error.context)?);
+        }
+        if !http_error.correlation.is_empty() {
+            details.insert(
+                "correlation".into(),
+                serde_json::to_value(&http_error.correlation)?,
+            );
+        }
+    }
+    if let Some((agent_id, timer_id)) = target {
+        details.insert("agent_id".into(), serde_json::json!(agent_id));
+        details.insert("timer_id".into(), serde_json::json!(timer_id));
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert("code".into(), serde_json::json!(code));
+    payload.insert("message".into(), serde_json::json!(message));
+    payload.insert("retryable".into(), serde_json::json!(retryable));
+    payload.insert("details".into(), serde_json::Value::Object(details));
+    if let Some(hint) = http_error.and_then(|error| error.hint.clone()) {
+        payload.insert("recovery_hint".into(), serde_json::json!(hint));
+    }
+    eprintln!(
+        "{}",
+        serde_json::to_string(&serde_json::Value::Object(payload))?
+    );
+    Err(CliDiagnosticReported.into())
+}
+
+fn render_timer_text(timer: &holon::types::TimerRecord) -> String {
+    use std::fmt::Write as _;
+    let status = match timer.status {
+        TimerStatus::Active => "active",
+        TimerStatus::Paused => "paused",
+        TimerStatus::Completed => "completed",
+        TimerStatus::Cancelled => "cancelled",
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "id: {}", timer.id);
+    let _ = writeln!(out, "agent_id: {}", timer.agent_id);
+    let _ = writeln!(out, "status: {status}");
+    let schedule = match &timer.calendar {
+        Some(calendar) => format!("calendar {} ({})", calendar.expression, calendar.timezone),
+        None => match timer.interval_ms {
+            Some(interval_ms) => format!("after {}ms, every {}ms", timer.duration_ms, interval_ms),
+            None => format!("after {}ms", timer.duration_ms),
+        },
+    };
+    let _ = writeln!(out, "schedule: {schedule}");
+    let _ = writeln!(out, "repeat: {}", timer.repeat);
+    let _ = writeln!(out, "created_at: {}", timer.created_at.to_rfc3339());
+    let _ = writeln!(
+        out,
+        "next_fire_at: {}",
+        timer
+            .next_fire_at
+            .map(|value| value.to_rfc3339())
+            .unwrap_or_else(|| "null".into())
+    );
+    let _ = writeln!(
+        out,
+        "last_fired_at: {}",
+        timer
+            .last_fired_at
+            .map(|value| value.to_rfc3339())
+            .unwrap_or_else(|| "null".into())
+    );
+    let _ = writeln!(out, "fire_count: {}", timer.fire_count);
+    if let Some(remaining) = timer.paused_remaining_ms {
+        let _ = writeln!(out, "paused_remaining_ms: {remaining}");
+    }
+    if let Some(title) = &timer.content.title {
+        let _ = writeln!(out, "title: {title}");
+    }
+    if let Some(instruction) = &timer.content.instruction {
+        let _ = writeln!(out, "instruction: {instruction}");
+    }
+    out
 }
 
 async fn handle_work_item_command(config: &AppConfig, command: WorkItemCommands) -> Result<()> {

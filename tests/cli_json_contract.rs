@@ -2296,3 +2296,111 @@ fn template_catalog_and_show_read_the_api_catalog_without_writing() {
         "unknown catalog id should report not found: {stderr}"
     );
 }
+
+#[test]
+fn timer_get_supports_output_formats_http_parity_and_structured_404() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let (_serve, addr) = spawn_local_serve(&home);
+    let envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "main"),
+    ];
+    run_json_with_env(&home, &["agent", "create", "main"], &envs);
+    let created = run_json_with_env(
+        &home,
+        &[
+            "timer",
+            "create",
+            "--after-ms",
+            "120000",
+            "--title",
+            "Display",
+            "--instruction",
+            "Before",
+        ],
+        &envs,
+    );
+    let id = created["id"].as_str().expect("timer ID");
+    let response = reqwest::blocking::Client::new()
+        .get(format!("http://{addr}/api/agents/main/timers/{id}"))
+        .send()
+        .expect("fetch timer detail from HTTP");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let http_record: Value = response.json().expect("decode HTTP timer record");
+    assert_eq!(http_record["id"], id);
+
+    let auto = run_json_with_env(&home, &["timer", "get", id], &envs);
+    assert_eq!(auto, http_record, "auto output should match HTTP");
+    let json_output = run_json_with_env(&home, &["timer", "get", id, "--output", "json"], &envs);
+    assert_eq!(json_output, http_record, "json output should match HTTP");
+    let explicit_agent = run_json_with_env(
+        &home,
+        &["timer", "get", id, "--agent", "main", "--output", "auto"],
+        &envs,
+    );
+    assert_eq!(explicit_agent, http_record);
+
+    let mut command = isolated_holon_command(&home);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command
+        .args(["timer", "get", id, "--output", "text"])
+        .output()
+        .expect("run holon timer get --output text");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(stderr.is_empty(), "stderr should stay empty: {stderr}");
+    assert!(stdout.contains(&format!("id: {id}")), "{stdout}");
+    assert!(stdout.contains("agent_id: main"), "{stdout}");
+    assert!(stdout.contains("status: active"), "{stdout}");
+    assert!(stdout.contains("schedule: after 120000ms"), "{stdout}");
+    assert!(stdout.contains("next_fire_at: "), "{stdout}");
+    assert!(stdout.contains("title: Display"), "{stdout}");
+    assert!(stdout.contains("instruction: Before"), "{stdout}");
+
+    let (stdout, stderr) = run_failure_with_env(&home, &["timer", "get", "timer-missing"], &envs);
+    assert!(
+        stdout.is_empty(),
+        "failed get should not emit stdout: {stdout}"
+    );
+    let error: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("stderr should be structured JSON: {error}\n{stderr}"));
+    assert_eq!(error["code"], "timer_not_found");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(error["details"]["status"], 404);
+    assert_eq!(error["details"]["agent_id"], "main");
+    assert_eq!(error["details"]["timer_id"], "timer-missing");
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("timer-missing")));
+
+    let (stdout, stderr) = run_failure_with_env(
+        &home,
+        &["timer", "get", "timer-missing", "--output", "text"],
+        &envs,
+    );
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("timer-missing"), "{stderr}");
+
+    let malformed = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "main"),
+        ("HOLON_CALLER_AGENT_ID", "bad/id"),
+        ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+    ];
+    let (stdout, stderr) =
+        run_failure_with_env(&home, &["timer", "get", id, "--agent", "main"], &malformed);
+    assert!(stdout.is_empty());
+    let error: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("stderr should be structured JSON: {error}\n{stderr}"));
+    assert_eq!(error["code"], "invalid_caller_context");
+    assert_eq!(error["retryable"], false);
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("HOLON_CALLER_AGENT_ID")));
+}

@@ -458,6 +458,15 @@ pub enum TimerCommands {
         #[arg(long)]
         agent: Option<String>,
     },
+    #[command(about = "Show one timer by id")]
+    Get {
+        timer_id: String,
+        #[arg(long)]
+        agent: Option<String>,
+        /// Output format (`auto`, `json`, or `text`)
+        #[arg(long, value_enum, default_value_t = TimerOutputFormat::Auto)]
+        output: TimerOutputFormat,
+    },
     #[command(about = "Pause a timer")]
     Pause {
         timer_id: String,
@@ -483,6 +492,17 @@ pub enum TimerCommands {
         #[arg(long)]
         agent: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum TimerOutputFormat {
+    /// Compact JSON for non-TTY or agent-mode invocations; human text otherwise
+    Auto,
+    /// JSON matching the HTTP `TimerRecord` payload
+    Json,
+    /// Human-readable summary
+    Text,
 }
 
 #[derive(Debug, Args)]
@@ -664,7 +684,7 @@ pub enum Commands {
         command: MemoryIndexCommands,
     },
     #[command(
-        about = "Create, list, edit, pause, resume, or cancel timers",
+        about = "Create, list, get, edit, pause, resume, or cancel timers",
         args_conflicts_with_subcommands = true
     )]
     Timer {

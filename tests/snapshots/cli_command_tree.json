@@ -5039,6 +5039,38 @@
     "aliases": []
   },
   {
+    "path": "timer.get",
+    "positionals": [
+      {
+        "name": "timer_id",
+        "value_name": "TIMER_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "timer.list",
     "positionals": [],
     "flags": [

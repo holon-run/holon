@@ -160,7 +160,7 @@ the caller default. Webhook management requires `ExternalTrigger` on the target.
 |---|---|---|
 | Create | `holon timer create --after-ms N [--every-ms N] [--title TITLE] [--instruction TEXT] [--agent ID]` or `holon timer create --calendar-expression "M H * * *" --timezone AREA/LOCATION` | `CreateTimer(duration_ms?, interval_ms?, calendar_expression?, timezone?, summary?)` |
 | List | `holon timer list [--limit N] [--agent ID]` | `ListTimers(limit?)` |
-| Read | HTTP detail route below | `GetTimer(timer_id)` |
+| Read | `holon timer get TIMER_ID [--agent ID] [--output auto\|json\|text]` | `GetTimer(timer_id)` |
 | Pause | `holon timer pause TIMER_ID [--agent ID]` | HTTP control route below |
 | Resume | `holon timer resume TIMER_ID [--agent ID]` | HTTP control route below |
 | Edit content | `holon timer edit TIMER_ID [--title TITLE \| --clear-title] [--instruction TEXT \| --clear-instruction] [--agent ID]` | `EditTimerContent(timer_id, title?, instruction?)` |

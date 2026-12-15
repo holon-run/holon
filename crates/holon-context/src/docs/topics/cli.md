@@ -15,6 +15,20 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 - For target-aware commands in agent mode, omit `--agent` for the current caller's self target, or pass `--agent <id>` for a cross-agent target.
 - Selecting `--agent` does not change the caller identity or upgrade authority. Preserve inherited authority and never use CLI flags or environment mutations to elevate it.
 
+## Timers
+
+- Use `holon timer get <timer_id> [--agent <id>] [--output auto|json|text]` to
+  read one timer by id. Omitted `--agent` targets the declared caller in agent
+  mode or the configured default in operator mode; explicit `--agent <id>`
+  selects that target without changing caller provenance.
+- `--output json` and `auto` return the same `TimerRecord` payload as
+  `GET /api/agents/{agent_id}/timers/{timer_id}` (`auto` chooses compact JSON
+  for non-TTY or agent-mode invocations and human text otherwise).
+- A missing timer exits `1`: JSON output modes (including `auto` when it selects
+  JSON) emit a structured error whose `code` is `timer_not_found` on stderr,
+  while text mode prints a human-readable error; malformed `HOLON_CALLER_*`
+  context fails closed before any request is sent.
+
 ## Output, Exit Codes, and Non-Recursion
 
 - Control-plane inspection commands emit JSON on stdout by default (or pass `--json` / `--output json` on dual-mode commands). Keep stdout for structured results and stderr for diagnostics.

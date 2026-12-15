@@ -700,7 +700,7 @@ impl LocalClient {
     }
 
     pub async fn timer(&self, agent_id: &str, timer_id: &str) -> Result<TimerRecord> {
-        self.get_json(&format!("/agents/{agent_id}/timers/{timer_id}"))
+        self.get_control_json(&format!("/agents/{agent_id}/timers/{timer_id}"))
             .await
     }
 
