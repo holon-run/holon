@@ -464,6 +464,14 @@ unsolicited wake turns). Under `notify_policy = 'coalesced'` (default):
   retain the cursor and use the scheduler's bounded backoff deadline.
   A legacy unstructured pending hint has no provable bounds and remains an
   ordinary one-shot signal, never authority to query or discharge the ledger.
+- **Pre-v6 upgrade**: Only the last eligible position proves a gate advance.
+  Earlier undischarged, unread, unsuppressed `immediate`/`windowed` candidates
+  have unknown eligibility (`NULL`); mutable binding policy and generation
+  cannot reconstruct it. They remain readable and appear alongside a proven
+  trigger. If only unknown candidates remain, settle once without a tick or
+  ACK and record `wake_hint_legacy_unproven` with the batch and first unknown
+  position. This can miss one legacy wake rather than let a quiet event wake
+  the agent. Settlement and its audit commit together, as for a stale batch.
 - **Read != Ack & no infinite re-wake loop**: Plain reads never set `acked_at`.
   Even if an agent finishes its turn without calling
   `holon inbox ack`, `eligible_wake_position <= discharged_position` prevents

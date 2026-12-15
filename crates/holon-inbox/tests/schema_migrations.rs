@@ -67,6 +67,58 @@ fn current_schema(conn: &Connection) -> Vec<String> {
 }
 
 #[test]
+fn v5_gate_proves_only_the_latest_eligible_position() {
+    use holon_inbox::WakeRefresh;
+
+    for (original, generation, ack_last) in [
+        ("coalesced", 2, true), // revoked generation, rows retained
+        ("quiet", 1, true),     // policy changed without rotating generation
+        ("quiet", 1, false),    // a proven trigger can still display both
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v5.db");
+        let conn = Connection::open(&path).unwrap();
+        legacy_database(&conn, 5);
+        let now = "2026-01-01T00:00:00Z";
+        conn.execute(
+            "INSERT INTO inbox_agent_state (owner_agent_id,head_position,eligible_wake_position,unread_count,updated_at)
+             VALUES ('alice',2,2,?1,?2)", rusqlite::params![if ack_last {1} else {2}, now],
+        ).unwrap();
+        for (position, id, policy) in [(1, "first", original), (2, "last", "coalesced")] {
+            conn.execute(
+                "INSERT INTO inbox_bindings (binding_id,owner_agent_id,kind,status,notify_policy,created_at,updated_at)
+                 VALUES (?1,'alice','mcp_subscription','active',?2,?3,?3)",
+                (id, policy, now),
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO inbox_entries (owner_agent_id,position,entry_id,binding_id,binding_generation,source,
+                     event_name,summary,provenance_json,occurred_at,received_at,acked_at)
+                 VALUES ('alice',?1,?2,?2,1,'mcp_subscription','changed','old event','{}',?3,?3,?4)",
+                (position, id, now, (ack_last && position == 2).then_some(now)),
+            ).unwrap();
+        }
+        conn.execute(
+            "UPDATE inbox_bindings SET notify_policy='coalesced',generation=?1 WHERE binding_id='first'",
+            [generation],
+        ).unwrap();
+        drop(conn);
+        let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+        let due = store.list_due_agent_wakes(Utc::now()).unwrap().remove(0);
+        let refresh = store
+            .refresh_wake("alice", &due.instance, 0, 2, 10)
+            .unwrap();
+        if ack_last {
+            assert!(matches!(
+                refresh,
+                WakeRefresh::LegacyUnproven { first_position: 1 }
+            ));
+        } else {
+            assert!(matches!(refresh, WakeRefresh::Ready((2, entries)) if entries.len() == 2));
+        }
+    }
+}
+
+#[test]
 fn historical_databases_upgrade_to_the_fresh_schema() {
     let dir = tempfile::tempdir().unwrap();
     let fresh_path = dir.path().join("fresh.db");

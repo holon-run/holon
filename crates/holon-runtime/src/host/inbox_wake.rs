@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::types::{InboxWakeBatch, PendingWakeHint};
-use holon_inbox::{DueWake, EntrySummary};
+use holon_inbox::{DueWake, EntrySummary, WakeRefresh};
 use std::fmt::Write;
 
 const INBOX_WAKE_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
@@ -155,7 +155,7 @@ impl RuntimeHostBridge {
         &self,
         owner: String,
         batch: &InboxWakeBatch,
-    ) -> Result<Option<PendingWakeHint>> {
+    ) -> Result<WakeRefresh<PendingWakeHint>> {
         let through = batch.through;
         let after = batch.after;
         let instance = batch.instance.clone();
@@ -168,21 +168,26 @@ impl RuntimeHostBridge {
                 }
             })
             .await?;
-        Ok(preview.map(|(unread, entries)| {
-            let (reason, body) = render_inbox_wake_hint(&owner, through, unread, &entries);
-            PendingWakeHint {
-                reason,
-                description: None,
-                source: Some("inbox_wake_bridge".into()),
-                scope: None,
-                external_trigger_id: None,
-                resource: None,
-                body: Some(MessageBody::Text { text: body }),
-                content_type: Some("text/plain".into()),
-                correlation_id: None,
-                causation_id: None,
-                created_at: batch.accepted_at,
+        let (unread, entries) = match preview {
+            WakeRefresh::Ready(entries) => entries,
+            WakeRefresh::Stale => return Ok(WakeRefresh::Stale),
+            WakeRefresh::LegacyUnproven { first_position } => {
+                return Ok(WakeRefresh::LegacyUnproven { first_position });
             }
+        };
+        let (reason, body) = render_inbox_wake_hint(&owner, through, unread, &entries);
+        Ok(WakeRefresh::Ready(PendingWakeHint {
+            reason,
+            description: None,
+            source: Some("inbox_wake_bridge".into()),
+            scope: None,
+            external_trigger_id: None,
+            resource: None,
+            body: Some(MessageBody::Text { text: body }),
+            content_type: Some("text/plain".into()),
+            correlation_id: None,
+            causation_id: None,
+            created_at: batch.accepted_at,
         }))
     }
 

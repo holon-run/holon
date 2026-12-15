@@ -2,7 +2,7 @@ use crate::{
     date, opt_date, parse_column, stamp, AgentStatus, BindingHealth, BindingKind, BindingStatus,
     BusinessKey, BusinessKeyPage, ContextBoundary, ContextScope, ContextWindow, EntryDetail,
     EntryRef, EntrySummary, InboxEntry, InboxError, InboxPayload, InboxStore, ReadPage, ReadQuery,
-    Result, WakeClass, MAX_CONTEXT_LIMIT, MCP_GROUP_KEY_MAX_CHARS,
+    Result, WakeClass, WakeRefresh, MAX_CONTEXT_LIMIT, MCP_GROUP_KEY_MAX_CHARS,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -109,20 +109,26 @@ impl InboxStore {
         after: u64,
         through: u64,
         limit: usize,
-    ) -> Result<Option<(u64, Vec<EntrySummary>)>> {
+    ) -> Result<WakeRefresh<(u64, Vec<EntrySummary>)>> {
         let tx = self.conn.transaction()?;
-        let eligible: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM inbox_agent_state a
+        let (eligible, unproven): (bool, Option<u64>) = tx.query_row(
+            "SELECT COALESCE(MAX(e.wake_eligible),0)=1,
+                    MIN(CASE WHEN e.wake_eligible IS NULL THEN e.position END)
+              FROM inbox_agent_state a
               JOIN inbox_entries e USING(owner_agent_id)
               WHERE a.owner_agent_id=?1 AND a.wake_instance=?2 AND e.position>?3
-                AND e.position<=?4 AND e.acked_at IS NULL AND e.wake_eligible=1
-                AND e.wake_filter_suppressed=0)",
+                AND e.position<=?4 AND e.acked_at IS NULL
+                AND e.wake_filter_suppressed=0",
             params![owner, instance, after, through],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let preview = eligible
-            .then(|| Self::wake_preview(&tx, owner, through, limit))
-            .transpose()?;
+        let preview = if eligible {
+            WakeRefresh::Ready(Self::wake_preview(&tx, owner, through, limit)?)
+        } else if let Some(first_position) = unproven {
+            WakeRefresh::LegacyUnproven { first_position }
+        } else {
+            WakeRefresh::Stale
+        };
         tx.commit()?;
         Ok(preview)
     }

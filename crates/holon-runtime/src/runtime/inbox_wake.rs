@@ -1,6 +1,7 @@
 //! Inbox acceptance and emission share a single durable, agent-local cursor.
 use super::*;
 use crate::types::InboxWakeBatch;
+use holon_inbox::WakeRefresh;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -116,27 +117,30 @@ impl RuntimeHandle {
             if guard.state.pending_inbox_wake() != Some(&batch) {
                 continue;
             }
+            let cursor = guard.state.inbox_wake.as_mut().expect("verified batch");
             let pending = match refreshed {
-                Ok(Some(pending)) => pending,
+                Ok(WakeRefresh::Ready(pending)) => pending,
                 result => {
-                    let cursor = guard.state.inbox_wake.as_mut().expect("verified batch");
-                    let kind = if let Err(error) = result {
+                    let (kind, first_unproven) = if let Err(error) = result {
                         tracing::warn!(%error, "inbox wake refresh deferred");
                         cursor.retry_at = Some(
                             self.now() + RuntimeHostBridge::inbox_refresh_backoff(cursor.attempts),
                         );
                         cursor.attempts = cursor.attempts.saturating_add(1);
-                        "wake_hint_refresh_deferred"
+                        ("wake_hint_refresh_deferred", None)
+                    } else if let Ok(WakeRefresh::LegacyUnproven { first_position }) = result {
+                        cursor.settle();
+                        ("wake_hint_legacy_unproven", Some(first_position))
                     } else {
                         cursor.settle();
-                        "wake_hint_dropped_stale"
+                        ("wake_hint_dropped_stale", None)
                     };
                     let retry_at = cursor.retry_at;
-                    guard.persist_state(&self.inner.storage).await?;
-                    drop(guard);
-                    self.append_original_audit_event(AuditEvent::legacy(kind, serde_json::json!({
-                        "source": "inbox_wake_bridge", "inbox_batch": batch, "retry_at": retry_at
+                    guard.persist_state_with_audit(AuditEvent::legacy(kind, serde_json::json!({
+                        "source": "inbox_wake_bridge", "inbox_batch": batch, "retry_at": retry_at,
+                        "first_unproven_position": first_unproven
                     }))).await?;
+                    drop(guard);
                     self.inner.notify.notify_one();
                     return Ok(false);
                 }

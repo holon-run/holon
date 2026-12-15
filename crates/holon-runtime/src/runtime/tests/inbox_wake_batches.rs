@@ -287,6 +287,65 @@ async fn inbox_previous_unread_cannot_trigger_an_acknowledged_batch() {
 }
 
 #[tokio::test]
+async fn inbox_settlement_and_audit_survive_or_roll_back_together() {
+    for (legacy, kind) in [
+        (false, "wake_hint_dropped_stale"),
+        (true, "wake_hint_legacy_unproven"),
+    ] {
+        let mut f = Fixture::new().await;
+        if legacy {
+            f.append("unknown", WakeClass::Immediate);
+            rusqlite::Connection::open(&f.path)
+                .unwrap()
+                .execute(
+                    "UPDATE inbox_entries SET wake_eligible=NULL WHERE position=1",
+                    [],
+                )
+                .unwrap();
+        }
+        let last = f.append("acked", WakeClass::Immediate);
+        let runtime = f.recover(None);
+        assert_eq!(
+            f.ledger
+                .ack_ids("default", &[&last], f.clock.now())
+                .unwrap(),
+            1
+        );
+        let persisted = || runtime.storage().read_agent().unwrap().unwrap();
+        let audits = || {
+            runtime
+                .all_events()
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.kind == kind)
+                .collect::<Vec<_>>()
+        };
+        let original = persisted();
+        assert!(original.pending_inbox_wake().is_some());
+        runtime.inject_next_transition_fault(TransitionFaultPoint::AfterAuditWrites);
+        runtime
+            .emit_recovered_pending_wake_hint()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            persisted().pending_inbox_wake(),
+            original.pending_inbox_wake()
+        );
+        assert!(audits().is_empty());
+        runtime.emit_recovered_pending_wake_hint().await.unwrap();
+        runtime.emit_recovered_pending_wake_hint().await.unwrap();
+        assert!(persisted().pending_inbox_wake().is_none());
+        let events = audits();
+        assert_eq!(events.len(), 1);
+        if legacy {
+            assert_eq!(events[0].data["first_unproven_position"], 1);
+            assert_eq!(f.ledger.agent_status("default").unwrap().unread_count, 1);
+        }
+        assert!(ticks(&runtime).is_empty());
+    }
+}
+
+#[tokio::test]
 async fn inbox_read_failure_retries_only_after_backoff() {
     let mut f = Fixture::new().await;
     f.append("visible", WakeClass::Immediate);

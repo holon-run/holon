@@ -1038,14 +1038,16 @@ fn quiet_and_record_only_do_not_wake_windowed_is_capped_and_immediate_flushes() 
     assert!(!instance.is_empty());
     // Neither field is proof of membership in an unfulfilled trigger set:
     // quiet and record-only rows remain readable, but cannot wake on their own.
-    assert!(store
-        .refresh_wake("alice", &instance, 0, 2, 10)
-        .unwrap()
-        .is_none());
-    assert!(store
-        .refresh_wake("alice", &instance, eligible, last.position, 10)
-        .unwrap()
-        .is_none());
+    assert!(matches!(
+        store.refresh_wake("alice", &instance, 0, 2, 10).unwrap(),
+        holon_inbox::WakeRefresh::Stale
+    ));
+    assert!(matches!(
+        store
+            .refresh_wake("alice", &instance, eligible, last.position, 10)
+            .unwrap(),
+        holon_inbox::WakeRefresh::Stale
+    ));
     assert_eq!(
         store.list_due_agent_wakes(at(240)).unwrap(),
         vec![DueWake {

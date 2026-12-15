@@ -495,6 +495,14 @@ pub struct DueWake {
     pub through_position: u64,
 }
 
+/// An unprovable pre-v6 candidate cannot independently authorize a wake.
+#[derive(Debug)]
+pub enum WakeRefresh<T> {
+    Ready(T),
+    Stale,
+    LegacyUnproven { first_position: u64 },
+}
+
 /// Generation and owner fence for a runtime wait lifecycle operation.
 #[derive(Debug, Clone, Copy)]
 pub struct WaitKey<'a> {

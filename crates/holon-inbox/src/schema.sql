@@ -75,7 +75,7 @@ CREATE TABLE inbox_entries (
     group_key           TEXT,
     wake_class          TEXT NOT NULL DEFAULT 'immediate', -- 'immediate' | 'windowed' | 'record_only'
     wake_filter_suppressed INTEGER NOT NULL DEFAULT 0,
-    wake_eligible       INTEGER NOT NULL DEFAULT 0,
+    wake_eligible       INTEGER DEFAULT 0, -- NULL only for unprovable legacy candidates
     summary             TEXT NOT NULL,
     payload_size        INTEGER NOT NULL DEFAULT 0,
     provenance_json     TEXT NOT NULL,
