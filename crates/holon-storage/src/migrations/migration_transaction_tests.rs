@@ -21,6 +21,10 @@ fn extended_code(error: &rusqlite::Error) -> Option<i32> {
 fn recovered_execution_index_upgrades_and_reopens_without_parsing_audits() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("runtime.sqlite");
+    let tombstones = MIGRATIONS
+        .iter()
+        .find(|migration| migration.name == "startup_tombstone_exceptions")
+        .unwrap();
     let migration = MIGRATIONS
         .iter()
         .find(|migration| migration.name == "startup_recovered_execution_audit_index")
@@ -28,14 +32,21 @@ fn recovered_execution_index_upgrades_and_reopens_without_parsing_audits() -> Re
     let mut db = file_connection(&path)?;
     ensure_migration_table(&db)?;
     db.execute_batch(
-        "CREATE TABLE audit_events(audit_event_id TEXT PRIMARY KEY, kind TEXT, data_json TEXT);
+        "CREATE TABLE agent_identities(agent_id TEXT PRIMARY KEY, status TEXT, payload_json TEXT, archived_at TEXT);
+         INSERT INTO agent_identities VALUES ('legacy','deleted','{',NULL);
+         CREATE TABLE audit_events(audit_event_id TEXT PRIMARY KEY, kind TEXT, data_json TEXT);
          INSERT INTO audit_events VALUES ('old','scheduler_execution_recovered','{');",
     )?;
+    apply_migration(&mut db, tombstones, unexpected_runtime_backfill)?;
+    assert_eq!(current_schema_version(&db)?, 140);
     apply_migration(&mut db, migration, unexpected_runtime_backfill)?;
+    assert_eq!(current_schema_version(&db)?, 141);
     drop(db);
 
     let mut db = file_connection(&path)?;
     apply_migration(&mut db, migration, unexpected_runtime_backfill)?;
+    let exception: String = db.query_row(STARTUP_TOMBSTONE_EXCEPTIONS, [], |r| r.get(0))?;
+    assert_eq!(exception, "legacy");
     db.execute(
         "INSERT INTO audit_events VALUES ('new','scheduler_execution_recovered','{')",
         [],
