@@ -87,6 +87,7 @@ async fn subscription_wakes_waiting_work_items(reasons: &'static [&'static str])
             close_timeout_ms: Some(2_000),
             idle_ttl_secs: None,
             session_scope: None,
+            poll_scope: None,
             exclusive_keys: Vec::new(),
         },
     );

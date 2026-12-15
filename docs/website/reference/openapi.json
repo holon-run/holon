@@ -9243,6 +9243,18 @@
                   "null"
                 ]
               },
+              "poll_scope": {
+                "description": "Permit coalescing replayable poll reads, independent of tool sessions.",
+                "enum": [
+                  "per_agent",
+                  "shared",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "request_timeout_ms": {
                 "format": "uint64",
                 "minimum": 0,
@@ -9657,6 +9669,18 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "poll_scope": {
+            "description": "Permit coalescing replayable poll reads, independent of tool sessions.",
+            "enum": [
+              "per_agent",
+              "shared",
+              null
+            ],
+            "type": [
+              "string",
               "null"
             ]
           },

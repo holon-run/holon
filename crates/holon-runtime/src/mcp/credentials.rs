@@ -25,7 +25,7 @@ use uxc_mcp::{
 };
 
 const OAUTH_REFRESH_SKEW_SECONDS: i64 = 60;
-const CREDENTIAL_STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const CREDENTIAL_STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 // Retain the previous live value only until its reload has succeeded.
 pub(crate) type PendingCredentials = HashMap<String, (u64, Option<CredentialProfileFile>)>;
@@ -333,7 +333,7 @@ impl CredentialProvider for HolonMcpCredentialProvider {
     }
 }
 
-fn credential_profile_fingerprint(profile: &CredentialProfileFile) -> String {
+pub(super) fn credential_profile_fingerprint(profile: &CredentialProfileFile) -> String {
     let bytes = serde_json::to_vec(profile).unwrap_or_default();
     let digest = Sha256::digest(&bytes);
     let mut hex = String::with_capacity(digest.len() * 2);

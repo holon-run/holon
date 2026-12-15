@@ -134,6 +134,10 @@ holon config connector show team-events
 
 请把示例中的连接器 ID、URL、程序路径、事件名称和工具名称替换成实际 MCP 服务器的值。
 
+### 共享轮询抓取
+
+添加 stdio 类型的 `agentinbox-github-mcp` 实例时，传入 `--poll-scope shared`，或在实例上设置 `"poll_scope": "shared"`。此设置与工具会话池无关。仅 `github.repo.events`、`github.repo.ci_runs`、`github.pr.activity` 和 `github.pr.checks_settled` 支持共享。同一实例上，事件、参数和分页设置相同的订阅可以在检查点一致时共享一次抓取。每个绑定仍独立接收副本、推进检查点。设置为 `per_agent`（默认值）可关闭共享。流式订阅不受影响。
+
 ### Schema 物化
 
 `holon config connector add` 在事务性保存配置后会尝试执行一次 schema 同步。之后可以随时用 `config connector sync` 刷新缓存：

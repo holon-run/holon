@@ -1138,6 +1138,9 @@ pub enum ConfigConnectorCommands {
         idle_ttl_secs: Option<u64>,
         #[arg(long, value_enum, conflicts_with_all = ["openapi", "graphql", "jsonrpc"])]
         session_scope: Option<ConnectorSessionScope>,
+        /// Allow shared fetches for eligible replayable poll events.
+        #[arg(long, value_enum, conflicts_with_all = ["openapi", "graphql", "jsonrpc"])]
+        poll_scope: Option<ConnectorSessionScope>,
         #[arg(long = "exclusive-key", value_name = "KEY", conflicts_with_all = ["openapi", "graphql", "jsonrpc"])]
         exclusive_keys: Vec<String>,
     },

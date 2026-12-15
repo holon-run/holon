@@ -168,6 +168,22 @@ binding with a revocation reason, including when its pinned delivery mode
 is no longer allowed but another mode still is. There is no automatic delivery
 mode switch. If the authorization check cannot complete, the worker commits
 nothing, records degraded health, and retries with backoff instead of retiring.
+
+`poll_scope` is independent of tool `session_scope`. It defaults to `per_agent`.
+`shared` permits a daemon-local dedicated poll connection only for audited,
+non-consuming, agent-independent reads with portable cursors. Initially these
+are the GitHub stdio plugin's `github.repo.events`, `github.repo.ci_runs`,
+`github.pr.activity` and `github.pr.checks_settled`. Other events, uncertain
+plugin identities and streams retain independent workers.
+
+Only identical installation, effective config and credential version, event,
+complete arguments (ignoring object key order only) and page size can share a
+read. Each request freezes a batch at one **equal opaque checkpoint**. New or
+lagging members read from their own persisted position; batches take turns one
+page at a time. Delivery rechecks the grant, worker epoch, identity, expiry and
+expected position for each binding separately. No shared cursor, receipts or
+group state survive a restart: a partially committed batch resumes independently
+from the per-binding ledger. This adds no recovery for upstream truncation.
 Restoring a grant does not restart a retired binding; the agent must subscribe
 explicitly.
 

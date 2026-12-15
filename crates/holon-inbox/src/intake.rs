@@ -28,6 +28,7 @@ impl InboxStore {
             progress.remote_checkpoint.map(Some),
             progress.gap_detected,
             false,
+            None,
             now,
         )
     }
@@ -48,6 +49,7 @@ impl InboxStore {
             progress.remote_checkpoint.map(Some),
             progress.gap_detected,
             true,
+            None,
             now,
         )
     }
@@ -62,6 +64,39 @@ impl InboxStore {
         truncated: bool,
         now: DateTime<Utc>,
     ) -> Result<Vec<Receipt>> {
+        self.ingest_poll_page_checked(scope, events, cursor, truncated, now, None)
+    }
+
+    /// Compare the request snapshot inside the same transaction as the receipts.
+    pub fn ingest_poll_page_if_current(
+        &mut self,
+        scope: BindingScope<'_>,
+        events: &[IncomingEvent<'_>],
+        cursor: Option<&str>,
+        truncated: bool,
+        now: DateTime<Utc>,
+        expected_checkpoint: Option<&str>,
+        expected_config: &serde_json::Value,
+    ) -> Result<Vec<Receipt>> {
+        self.ingest_poll_page_checked(
+            scope,
+            events,
+            cursor,
+            truncated,
+            now,
+            Some((expected_checkpoint, expected_config)),
+        )
+    }
+
+    fn ingest_poll_page_checked(
+        &mut self,
+        scope: BindingScope<'_>,
+        events: &[IncomingEvent<'_>],
+        cursor: Option<&str>,
+        truncated: bool,
+        now: DateTime<Utc>,
+        expected: Option<(Option<&str>, &serde_json::Value)>,
+    ) -> Result<Vec<Receipt>> {
         let checkpoint = match cursor {
             Some("") => None,
             cursor => Some(cursor),
@@ -72,6 +107,7 @@ impl InboxStore {
             checkpoint,
             truncated.then_some(true),
             true,
+            expected,
             now,
         )
     }
@@ -84,11 +120,18 @@ impl InboxStore {
         checkpoint: Option<Option<&str>>,
         gap_detected: Option<bool>,
         activate_opening: bool,
+        expected: Option<(Option<&str>, &serde_json::Value)>,
         now: DateTime<Utc>,
     ) -> Result<Vec<Receipt>> {
         let config = self.config.clone();
         let mut tx = self.write()?;
         let binding = scoped_binding(&tx, scope)?;
+        if let Some((checkpoint, config)) = expected {
+            if binding.remote_checkpoint.as_deref() != checkpoint || &binding.spec.config != config
+            {
+                return Err(InboxError::Invalid("stale poll request"));
+            }
+        }
         let allowed = match binding.spec.status {
             BindingStatus::Active | BindingStatus::Degraded => true,
             BindingStatus::Opening => activate_opening,

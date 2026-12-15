@@ -6367,6 +6367,11 @@ export interface components {
                 idle_ttl_secs?: number | null;
                 /** Format: uint64 */
                 min_poll_interval_ms?: number | null;
+                /**
+                 * @description Permit coalescing replayable poll reads, independent of tool sessions.
+                 * @enum {string|null}
+                 */
+                poll_scope?: "per_agent" | "shared" | null;
                 /** Format: uint64 */
                 request_timeout_ms?: number | null;
                 /**
@@ -6510,6 +6515,11 @@ export interface components {
             idle_ttl_secs?: number | null;
             /** Format: uint64 */
             min_poll_interval_ms?: number | null;
+            /**
+             * @description Permit coalescing replayable poll reads, independent of tool sessions.
+             * @enum {string|null}
+             */
+            poll_scope?: "per_agent" | "shared" | null;
             /** Format: uint64 */
             request_timeout_ms?: number | null;
             /**

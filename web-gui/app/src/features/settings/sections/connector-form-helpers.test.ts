@@ -57,6 +57,22 @@ describe("connector-form-helpers", () => {
     expect(hydrated.exclusiveKeysText).toBe("repo:a, repo:b");
   });
 
+  it("preserves poll scope independently of session scope on an unrelated edit", () => {
+    const draft = draftFromConnectorDefinition("github", {
+      enabled: true,
+      transport: "stdio",
+      program: "agentinbox-github-mcp",
+      session_scope: "per_agent",
+      poll_scope: "shared",
+    });
+    draft.description = "Edited";
+    expect(buildConnectorDefinitionFromDraft(draft).definition).toMatchObject({
+      description: "Edited",
+      session_scope: "per_agent",
+      poll_scope: "shared",
+    });
+  });
+
   it("strips MCP-only fields for non-MCP transports and requires endpoint URL", () => {
     const missingUrl = buildConnectorDefinitionFromDraft({
       ...emptyConnectorDraft("openapi"),

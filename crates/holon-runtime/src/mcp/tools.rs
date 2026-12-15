@@ -685,6 +685,7 @@ mod tests {
             close_timeout_ms: None,
             idle_ttl_secs: Some(300),
             session_scope: Some(McpSessionScope::PerAgent),
+            poll_scope: None,
             exclusive_keys: vec!["chrome:profile-a".into()],
         }
     }

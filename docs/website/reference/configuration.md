@@ -988,7 +988,7 @@ Connector instances and per-agent bindings live under `connectors` in
 `$HOLON_HOME/config.json`. Manage them with `holon config connector` (alias
 `config mcp`) through the running daemon. Existing `installations` and
 `grants` keys are accepted on read. Configure `idle_ttl_secs`,
-`session_scope`, and `exclusive_keys` using the corresponding `add` flags. The runtime
+`session_scope`, `poll_scope`, and `exclusive_keys` using the corresponding `add` flags. The runtime
 rechecks bindings for tool operations and subscription delivery. See
 [Connect MCP event sources and tools](/guides/connect-mcp-event-sources.md) for
 the MCP operator workflow.
@@ -1017,6 +1017,7 @@ control characters, and not `.` or `..`):
 | `close_timeout_ms` | integer | `5000` | Graceful shutdown and child-reap timeout in milliseconds (minimum `100`) |
 | `idle_ttl_secs` | integer | `0` | MCP transports only (`stdio`, `streamable_http`); rejected on `openapi`, `graphql`, and `jsonrpc`. `0` keeps tool calls ephemeral (connect, call, close); a positive value routes tool calls through a pooled MCP session kept alive for that many seconds after last use |
 | `session_scope` | string | `"per_agent"` | MCP transports only (`stdio`, `streamable_http`); rejected on `openapi`, `graphql`, and `jsonrpc`. Isolation scope for pooled tool sessions: `per_agent` or `shared` |
+| `poll_scope` | string | `"per_agent"` | MCP only. `shared` allows matching subscriptions to share eligible poll fetches independently of `session_scope`. Each binding keeps its own checkpoint and delivery. |
 | `exclusive_keys` | string_list | `[]` | MCP transports only (`stdio`, `streamable_http`); rejected on `openapi`, `graphql`, and `jsonrpc`. Optional conflict keys (each 1–256 bytes, no control characters); an existing pooled session holding an overlapping key is evicted before connecting |
 
 Only MCP transports (`stdio` and `streamable_http`) support inbox events;
@@ -1093,8 +1094,7 @@ Use `--graphql <URL>` for GraphQL and `--jsonrpc <URL> --schema-url <OPENRPC_DOC
 for JSON-RPC. Events are supported on MCP instances only.
 
 Equivalent `config.json` structure for the MCP example (`connector_id` references
-the key under `connectors.instances`; edit `config.json` directly if you also
-configure `idle_ttl_secs`, `session_scope`, or `exclusive_keys`):
+the key under `connectors.instances`):
 
 ```json
 {

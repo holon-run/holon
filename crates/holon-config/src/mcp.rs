@@ -349,6 +349,9 @@ pub struct ConnectorInstanceConfigFile {
     /// Isolation scope for pooled MCP tool sessions (`per_agent` by default, or `shared`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_scope: Option<McpSessionScope>,
+    /// Permit coalescing replayable poll reads, independent of tool sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_scope: Option<McpSessionScope>,
     /// Optional exclusive resource conflict keys forwarded to `uxc_mcp::McpSessionPolicy`.
     /// When another pooled session holds an overlapping key, it is evicted before connecting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -402,6 +405,7 @@ impl ConnectorInstanceConfigFile {
                 (self.idle_ttl_secs() > 0, "idle_ttl_secs"),
                 (!self.exclusive_keys.is_empty(), "exclusive_keys"),
                 (self.session_scope.is_some(), "session_scope"),
+                (self.poll_scope.is_some(), "poll_scope"),
             ] {
                 if present {
                     bail!("connector '{connector_id}' does not support {field} (MCP only)");
@@ -452,6 +456,10 @@ impl ConnectorInstanceConfigFile {
 
     pub fn session_scope(&self) -> McpSessionScope {
         self.session_scope.unwrap_or_default()
+    }
+
+    pub fn poll_scope(&self) -> McpSessionScope {
+        self.poll_scope.unwrap_or_default()
     }
 }
 
@@ -763,6 +771,7 @@ tools = ["list"]
             ("idle_ttl_secs", json!(1)),
             ("exclusive_keys", json!(["resource"])),
             ("session_scope", json!("shared")),
+            ("poll_scope", json!("shared")),
         ] {
             let mut raw = valid.clone();
             raw[field] = invalid;
@@ -796,6 +805,7 @@ tools = ["list"]
                 close_timeout_ms: None,
                 idle_ttl_secs: None,
                 session_scope: None,
+                poll_scope: None,
                 exclusive_keys: Vec::new(),
             },
         );
@@ -816,6 +826,7 @@ tools = ["list"]
                 close_timeout_ms: None,
                 idle_ttl_secs: None,
                 session_scope: None,
+                poll_scope: None,
                 exclusive_keys: Vec::new(),
             },
         );
@@ -1014,6 +1025,14 @@ tools = ["list"]
         let parsed: ConnectorInstanceConfigFile = serde_json::from_value(raw).unwrap();
         assert_eq!(parsed.idle_ttl_secs(), 0);
         assert_eq!(parsed.session_scope(), McpSessionScope::PerAgent);
+        assert_eq!(parsed.poll_scope(), McpSessionScope::PerAgent);
+        let mut poll_only = parsed.clone();
+        poll_only.poll_scope = Some(McpSessionScope::Shared);
+        assert_eq!(poll_only.session_scope(), McpSessionScope::PerAgent);
+        assert_eq!(
+            serde_json::to_value(poll_only).unwrap()["poll_scope"],
+            "shared"
+        );
         assert!(parsed.exclusive_keys.is_empty());
         assert!(parsed.validate("playwright").is_ok());
 
@@ -1027,6 +1046,7 @@ tools = ["list"]
         let pooled: ConnectorInstanceConfigFile = serde_json::from_value(pooled_raw).unwrap();
         assert_eq!(pooled.idle_ttl_secs(), 300);
         assert_eq!(pooled.session_scope(), McpSessionScope::Shared);
+        assert_eq!(pooled.poll_scope(), McpSessionScope::PerAgent);
         assert_eq!(pooled.exclusive_keys, vec!["chrome-profile:/tmp/profile-a"]);
         assert!(pooled.validate("playwright").is_ok());
 

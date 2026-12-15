@@ -38,6 +38,9 @@ const STREAM_AUTHORIZATION_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_SUMMARY_CHARS: usize = 240;
 const MAX_LABEL_CHARS: usize = 128;
 
+mod shared_poll;
+pub(crate) use shared_poll::PollGroups;
+
 pub(crate) async fn add_subscription(
     host: &RuntimeHost,
     agent_id: &str,
@@ -273,12 +276,13 @@ pub(crate) fn spawn_persisted_subscriptions(host: &RuntimeHost) {
                 return;
             }
         };
+        let lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
         for binding in bindings {
             if matches!(
                 binding.spec.status,
                 BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
             ) {
-                ensure_worker_running(&host, binding).await;
+                ensure_worker_running_locked(&host, binding, &lifecycle).await;
             }
         }
     });
@@ -423,6 +427,7 @@ async fn ensure_worker_running_locked(
             .unwrap_or_default();
     let generation = binding.generation;
     let config_snapshot = binding.spec.config.clone();
+    let shared = shared_poll::admit(host, &binding);
 
     loop {
         let existing_to_stop = {
@@ -442,9 +447,11 @@ async fn ensure_worker_running_locked(
                 let cancel = host.inner.mcp_host.shutdown_token.child_token();
                 let worker_cancel = cancel.clone();
                 let worker_host = host.clone();
-                let handle = tokio::spawn(async move {
-                    run_subscription_worker(worker_host, binding, worker_cancel).await;
-                });
+                let handle = if let Some(admission) = shared {
+                    shared_poll::register(worker_host, binding, worker_cancel, admission)
+                } else {
+                    tokio::spawn(run_subscription_worker(worker_host, binding, worker_cancel))
+                };
                 workers.insert(
                     binding_id,
                     ActiveWorker {
@@ -682,6 +689,7 @@ async fn run_poll_worker(
                         McpBatchProgress::Poll {
                             cursor: page.cursor.clone(),
                             truncated: page.truncated,
+                            fence: None,
                         },
                     )
                     .await;
@@ -1322,6 +1330,7 @@ enum McpBatchProgress {
     Poll {
         cursor: Option<String>,
         truncated: bool,
+        fence: Option<shared_poll::Fence>,
     },
     Stream {
         checkpoint: Option<String>,
@@ -1380,8 +1389,8 @@ async fn commit_mcp_items(
             let config_path = persisted_config_path(&auth_host.config().home_dir);
             // Linearize authorization and inbox commit against operator writes.
             with_persisted_config_read_lock(&config_path, || {
-                match authorize_subscription(&auth_host, &owner, &subscription) {
-                    Ok(_) => {}
+                let installation = match authorize_subscription(&auth_host, &owner, &subscription) {
+                    Ok(installation) => installation,
                     Err(AuthorizationError::Revoked(reason)) => {
                         store.retire_mcp_subscription_binding(scope, reason, Utc::now())?;
                         return Ok(None);
@@ -1389,15 +1398,47 @@ async fn commit_mcp_items(
                     Err(AuthorizationError::Unavailable) => {
                         return Err(InboxError::Invalid(AUTHORIZATION_UNAVAILABLE));
                     }
-                }
+                };
                 let receipts = match progress {
-                    McpBatchProgress::Poll { cursor, truncated } => store.ingest_poll_page(
-                        scope,
-                        &incoming,
-                        cursor.as_deref(),
+                    McpBatchProgress::Poll {
+                        cursor,
                         truncated,
-                        now,
-                    )?,
+                        fence,
+                    } => {
+                        if let Some(fence) = fence {
+                            if fence.cancel.is_cancelled() {
+                                return Ok(None);
+                            }
+                            if subscription.expires_at.is_some_and(|ttl| ttl <= Utc::now()) {
+                                store.retire_mcp_subscription_binding(
+                                    scope,
+                                    "retired: ttl expired",
+                                    Utc::now(),
+                                )?;
+                                return Ok(None);
+                            }
+                            // Lock order: persisted config, credential store, inbox transaction.
+                            let _credential_guard =
+                                fence.lock_identity(&auth_host, &installation)?;
+                            store.ingest_poll_page_if_current(
+                                scope,
+                                &incoming,
+                                cursor.as_deref(),
+                                truncated,
+                                now,
+                                fence.checkpoint.as_deref(),
+                                &fence.config,
+                            )?
+                        } else {
+                            store.ingest_poll_page(
+                                scope,
+                                &incoming,
+                                cursor.as_deref(),
+                                truncated,
+                                now,
+                            )?
+                        }
+                    }
                     McpBatchProgress::Stream {
                         checkpoint,
                         gap_detected,
