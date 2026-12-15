@@ -163,7 +163,8 @@ pub(super) async fn invoke(
             openapi_operation_parts(tool).map_err(McpHostError::InvalidArguments)?;
             let package = super::packages::load_package(home, *source, package_id, version)?;
             let document = package_openapi_document(&package).await?;
-            validate_openapi_operation(&document, tool).map_err(McpHostError::InvalidArguments)?;
+            validate_openapi_operation(&document, tool, &credential_header_names(&auth))
+                .map_err(McpHostError::InvalidArguments)?;
             let options =
                 UxcClientOptions::new(ClientProtocol::OpenApi, package.lock.base_url.as_str())
                     .with_timeout(timeout)
@@ -732,13 +733,19 @@ mod tests {
         write_profile(home.path(), profile)?;
         let endpoint = TcpListener::bind("127.0.0.1:0").await?;
         let schema = TcpListener::bind("127.0.0.1:0").await?;
-        for transport in ["openapi", "graphql", "jsonrpc"] {
+        for transport in ["openapi", "graphql", "jsonrpc", "package"] {
             let mut config = json!({
                 "transport": transport,
-                "url": format!("http://{}", endpoint.local_addr()?),
                 "credential_profile": "fixture-profile",
             });
-            if transport != "graphql" {
+            if transport == "package" {
+                config["source"] = json!("official");
+                config["id"] = json!("billing");
+                config["version"] = json!("1.0.0");
+            } else {
+                config["url"] = json!(format!("http://{}", endpoint.local_addr()?));
+            }
+            if matches!(transport, "openapi" | "jsonrpc") {
                 config["schema_url"] =
                     json!(format!("http://{}/schema.json", schema.local_addr()?));
             }

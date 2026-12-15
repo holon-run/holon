@@ -627,7 +627,7 @@ fn validate_credential_profile(
         .profiles
         .get(profile_id)
         .ok_or_else(|| anyhow::anyhow!("connector credential profile '{profile_id}' is missing"))?;
-    crate::config::validate_http_connector_credential_profile(profile)
+    crate::config::validate_http_connector_credential_profile(profile, &instance.transport)
 }
 
 /// `POST /control/connectors/{connector_id}/upgrade`: switch a package-backed
