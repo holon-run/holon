@@ -62,16 +62,13 @@ const TENCENT_TOKENHUB_RESPONSES_MODEL_IDS: &[&str] = &[
     "hy4",
     "hy4-flash",
     "deepseek/deepseek-flash",
-    "deepseek-v4-flash-202605",
-    // retired 2026-12-10: deepseek/deepseek-v4-flash left the TokenHub
-    // listing on the announced 2026-12-10 date; deepseek/deepseek-v4-pro
-    // stays listed upstream.
     "deepseek-v4-pro-202606",
     "deepseek/deepseek-v4-pro-0813",
     "deepseek/deepseek-v4-pro",
-    "deepseek/deepseek-v4-flash-vision-exp",
     "deepseek-v4.1-flash",
     "deepseek-v4.1-flash-1017",
+    "deepseek-v4.1-flash-1214",
+    "glm-5.4",
     "deepseek-v4-pro-0813",
     "deepseek-v4-pro",
     "glm-5.3",
@@ -84,6 +81,9 @@ const TENCENT_TOKENHUB_RESPONSES_MODEL_IDS: &[&str] = &[
     "kimi-k2.6",
     "minimax-m3",
     "minimax-m3.1-flash",
+    "minimax-m4",
+    "minimax-m4-highspeed",
+    "step-5",
     "mimo-v2.6-pro",
     "mimo-v2.6-flash",
 ];
@@ -96,21 +96,25 @@ const TENCENT_TOKENHUB_RESPONSES_MODEL_IDS: &[&str] = &[
 // https://cloud.tencent.com/document/product/1823/132232
 #[cfg(test)]
 fn reviewed_chat_capabilities(id: &str) -> (bool, bool) {
+    // The model table confirms both capabilities, but not effort levels.
+    // https://cloud.tencent.com/document/product/1823/130051
+    if matches!(
+        id,
+        "deepseek-v4.1-flash-1214" | "glm-5.4" | "minimax-m4" | "minimax-m4-highspeed" | "step-5"
+    ) {
+        return (true, true);
+    }
     let reasoning = matches!(
         id,
         "hy4"
             | "hy4-flash"
             | "deepseek/deepseek-flash"
-            | "deepseek-v4-flash-202605"
-            // retired 2026-12-10: deepseek/deepseek-v4-flash removed from
-            // the TokenHub listing
             | "deepseek-v4-pro-202606"
             | "deepseek/deepseek-v4-pro-0813"
             | "deepseek/deepseek-v4-pro"
             | "deepseek-v4-pro-0813"
             | "deepseek-v4.1-flash"
             | "deepseek-v4.1-flash-1017"
-            | "deepseek/deepseek-v4-flash-vision-exp"
             | "glm-5.3"
             | "glm-5.3-flash"
             | "glm-5.3-flashx"
@@ -185,7 +189,7 @@ fn unreviewed_protocol_policy(id: &str) -> BuiltInModelRoutePolicy {
     }
 }
 
-/// Reviewed per model on 2026-11-27 for the Anthropic Messages endpoint.
+/// Reviewed per model for the Anthropic Messages endpoint.
 ///
 /// TokenHub serves every language model through both OpenAI Chat Completions
 /// and Anthropic Messages, and the Messages guide documents thinking
@@ -197,8 +201,16 @@ fn unreviewed_protocol_policy(id: &str) -> BuiltInModelRoutePolicy {
 #[cfg(test)]
 fn reviewed_messages_policy(id: &str) -> BuiltInModelRoutePolicy {
     let mut policy = reviewed_chat_policy(id);
+    let date = match id {
+        "deepseek-v4.1-flash-1214"
+        | "glm-5.4"
+        | "minimax-m4"
+        | "minimax-m4-highspeed"
+        | "step-5" => "2026-12-16",
+        _ => "2026-11-27",
+    };
     policy.description = Some(format!(
-        "Tencent TokenHub Anthropic Messages route for {id}; reviewed per model on 2026-11-27."
+        "Tencent TokenHub Anthropic Messages route for {id}; reviewed per model on {date}."
     ));
     policy
 }
@@ -353,6 +365,8 @@ fn tokenhub_retirements_and_v41_chat_efforts_follow_exact_endpoint_evidence() {
         "deepseek-v4-flash",
         "deepseek/deepseek-v4-flash",
         "deepseek/deepseek-v4-flash-0731",
+        "deepseek-v4-flash-202605",
+        "deepseek/deepseek-v4-flash-vision-exp",
         "deepseek-v4-flash-0731",
         "glm-5",
         "glm-5-turbo",
@@ -383,7 +397,7 @@ fn tokenhub_retirements_and_v41_chat_efforts_follow_exact_endpoint_evidence() {
                 assert!(catalog.get_route(&route).is_none(), "{}", route.as_string());
             }
         }
-        for id in ["minimax-m3", "deepseek-v4-flash-202605"] {
+        for id in ["minimax-m3", "deepseek/deepseek-v4-pro"] {
             assert!(is_tencent_tokenhub_model_id(id), "{id} must remain");
             assert!(catalog
                 .get(&ModelRef::new(provider_id("tencent-tokenhub"), id))
@@ -444,7 +458,7 @@ fn tokenhub_retirements_and_v41_chat_efforts_follow_exact_endpoint_evidence() {
 #[test]
 fn tokenhub_responses_routes_follow_the_independent_protocol_matrix() {
     let catalog = BuiltInModelCatalog::from_legacy_definitions();
-    assert_eq!(TENCENT_TOKENHUB_RESPONSES_MODEL_IDS.len(), 25);
+    assert_eq!(TENCENT_TOKENHUB_RESPONSES_MODEL_IDS.len(), 28);
     for id in TENCENT_TOKENHUB_MODELS
         .iter()
         .map(|model| model.0)

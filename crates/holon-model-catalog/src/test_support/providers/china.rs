@@ -288,6 +288,7 @@ pub(super) fn route_definitions() -> Vec<BuiltInModelRouteDefinition> {
             "doubao-seed-2.0-mini",
             "glm-5.3-flash",
             "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1214",
             "deepseek-v4.1-flash-economy",
             "kimi-k2.8-preview",
             "kimi-k3.1-pro",
@@ -1263,13 +1264,19 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             ("glm-5.3-flash", "GLM-5.3 Flash", false, true),
             ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", true, true),
             (
+                "deepseek-v4.1-flash-1214",
+                "DeepSeek V4.1 Flash 1214",
+                true,
+                true,
+            ),
+            (
                 "deepseek-v4.1-flash-economy",
                 "DeepSeek V4.1 Flash Economy",
                 true,
                 true,
             ),
             ("kimi-k2.8-preview", "Kimi K2.8 Preview", true, true),
-            ("kimi-k3.1-pro", "Kimi K3.1 Pro", true, false),
+            ("kimi-k3.1-pro", "Kimi K3.1 Pro", true, true),
         ]
         .into_iter()
         .map(|(model, name, reasoning, image)| {
@@ -1321,6 +1328,14 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
         reviewed_subscription_model("volcengine", "plan", "glm-5.4", "GLM-5.4", false, true),
         reviewed_subscription_model(
             "volcengine",
+            "plan",
+            "minimax-m4",
+            "MiniMax M4",
+            false,
+            true,
+        ),
+        reviewed_subscription_model(
+            "volcengine",
             "coding",
             "glm-latest",
             "GLM-5.3 Latest",
@@ -1335,14 +1350,22 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             false,
             false,
         ),
-        reviewed_subscription_model(
-            "dashscope",
-            "token-plan",
-            "deepseek-v4.1-flash-1214",
-            "DeepSeek V4.1 Flash 1214",
-            true,
-            true,
-        ),
+        BuiltInModelMetadata {
+            context_window_tokens: Some(1_000_000),
+            max_output_tokens_upper_limit: Some(384_000),
+            description: "DashScope Beijing Token Plan DeepSeek V4.1 Flash 1214; \
+                reviewed advisory limits from models.dev alibaba-token-plan-cn, \
+                not a default output policy or other region's guarantee."
+                .into(),
+            ..reviewed_subscription_model(
+                "dashscope",
+                "token-plan",
+                "deepseek-v4.1-flash-1214",
+                "DeepSeek V4.1 Flash 1214",
+                true,
+                true,
+            )
+        },
         BuiltInModelMetadata {
             advertised_metadata: None,
             context_window_tokens: Some(1_000_000),
@@ -1468,6 +1491,18 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
         [
             ("doubao-seed-2-1-pro-260915", "Doubao Seed 2.1 Pro 260915"),
             ("doubao-seed-2-1-lite-260915", "Doubao Seed 2.1 Lite 260915"),
+            (
+                "doubao-seed-2-2-turbo-261215",
+                "Doubao Seed 2.2 Turbo 261215",
+            ),
+            (
+                "deepseek-v4-1-flash-1214-261214",
+                "DeepSeek V4.1 Flash 1214 261214",
+            ),
+            (
+                "deepseek-v4-1-flash-1214-economy-261214",
+                "DeepSeek V4.1 Flash 1214 Economy 261214",
+            ),
             ("deepseek-v4-1-flash-261017", "DeepSeek V4.1 Flash 261017"),
             ("deepseek-v4-1-flash-260910", "DeepSeek V4.1 Flash 260910"),
             (
@@ -1492,13 +1527,15 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             auto_compact_token_limit: None,
             // Responses documents an exact default, not an output hard limit.
             // Do not propagate it to the separately reviewed subscription IDs.
-            default_max_output_tokens: matches!(
-                model,
+            default_max_output_tokens: match model {
+                "doubao-seed-2-2-turbo-261215" => Some(262_144),
                 "deepseek-v4-1-flash-261017"
-                    | "deepseek-v4-1-flash-260910"
-                    | "deepseek-v4-1-flash-economy-261017"
-            )
-            .then_some(131_072),
+                | "deepseek-v4-1-flash-260910"
+                | "deepseek-v4-1-flash-economy-261017"
+                | "deepseek-v4-1-flash-1214-261214"
+                | "deepseek-v4-1-flash-1214-economy-261214" => Some(131_072),
+                _ => None,
+            },
             max_output_tokens_upper_limit: (model == "kimi-k3-1-pro").then_some(1_048_576),
             default_verbosity: None,
             tool_output_truncation_estimated_tokens: Some(
@@ -1578,6 +1615,9 @@ fn volcengine_native_responses_ids_keep_protocol_and_unknown_limits_scoped() {
     for model in [
         "doubao-seed-2-1-pro-260915",
         "doubao-seed-2-1-lite-260915",
+        "doubao-seed-2-2-turbo-261215",
+        "deepseek-v4-1-flash-1214-261214",
+        "deepseek-v4-1-flash-1214-economy-261214",
         "deepseek-v4-1-flash-261017",
         "deepseek-v4-1-flash-260910",
         "deepseek-v4-1-flash-economy-261017",
@@ -1593,13 +1633,13 @@ fn volcengine_native_responses_ids_keep_protocol_and_unknown_limits_scoped() {
             (model == "kimi-k3-1-pro").then_some(1_048_576)
         );
         assert_eq!(metadata.auto_compact_token_limit, None);
-        let default_output = matches!(
-            model,
-            "deepseek-v4-1-flash-261017"
-                | "deepseek-v4-1-flash-260910"
-                | "deepseek-v4-1-flash-economy-261017"
-        )
-        .then_some(131_072);
+        let default_output = if model.starts_with("deepseek-") {
+            Some(131_072)
+        } else if model.starts_with("doubao-seed-2-2-") {
+            Some(262_144)
+        } else {
+            None
+        };
         assert_eq!(metadata.default_max_output_tokens, default_output);
         assert_eq!(
             metadata.max_output_tokens_upper_limit,
@@ -1607,7 +1647,7 @@ fn volcengine_native_responses_ids_keep_protocol_and_unknown_limits_scoped() {
         );
         assert!(metadata.capabilities.supports_reasoning);
         assert!(metadata.capabilities.image_input);
-        let efforts: &[&str] = if model.starts_with("doubao-") {
+        let efforts: &[&str] = if model.starts_with("doubao-seed-2-1-") {
             &["minimal", "low", "medium", "high"]
         } else if model == "kimi-k3-1-pro" {
             &["low", "high", "max"]
@@ -1986,7 +2026,7 @@ fn reviewed_kimi_k31_subscription_metadata_does_not_inherit_k3_tier_or_api_limit
         .unwrap();
     assert_eq!(metadata.endpoint.as_ref().unwrap().as_str(), "coding");
     assert!(metadata.capabilities.supports_reasoning);
-    assert!(!metadata.capabilities.image_input);
+    assert!(metadata.capabilities.image_input);
     assert_eq!(metadata.context_window_tokens, None);
     assert_eq!(metadata.default_max_output_tokens, None);
     assert_eq!(metadata.max_output_tokens_upper_limit, None);

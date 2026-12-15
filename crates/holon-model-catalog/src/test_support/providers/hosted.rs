@@ -385,6 +385,19 @@ pub(super) fn early_entries() -> Vec<BuiltInModelMetadata> {
             true,
             false,
         ),
+        BuiltInModelMetadata {
+            // Chutes publishes max_output_length, not a request default.
+            default_max_output_tokens: None,
+            ..catalog_model(
+                "chutes",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+                1_048_576,
+                393_216,
+                true,
+                true,
+            )
+        },
         catalog_model(
             "chutes",
             "deepseek-ai/DeepSeek-V3.2-TEE",

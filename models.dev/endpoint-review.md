@@ -9,6 +9,45 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-16: endpoint review
+
+- Volcengine [Coding](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview.md)
+  and [Agent](https://ark.volcengine.com/region:cn-beijing/docs/agent-plan-personal-plan-overview.md)
+  list `deepseek-v4.1-flash-1214` alongside the rolling selector and confirm
+  image input for `kimi-k3.1-pro`. Only Agent lists `minimax-m4`. Do not
+  extend these findings to BytePlus. The three dated Ark IDs below are
+  separate Responses routes, not plan selectors.
+- Tencent's [protocol matrix](https://cloud.tencent.com/document/product/1823/130079)
+  lists Chat, Messages and Responses for `deepseek-v4.1-flash-1214`,
+  `glm-5.4`, `minimax-m4`, `minimax-m4-highspeed` and `step-5`. The
+  [model table](https://cloud.tencent.com/document/product/1823/130051)
+  supports reasoning and multimodal input; keep Responses conservative.
+  The table lists `deepseek-v4.1-flash-economy`, but the matrix's general
+  Chat statement lacks a model-specific row. Defer it pending confirmation.
+  [Notice 2568](https://cloud.tencent.com/announce/detail/2568) overrides
+  stale rows: remove `deepseek-v4-flash-202605` and
+  `deepseek/deepseek-v4-flash-vision-exp` on all three protocols effective
+  December 10. The other two Flash IDs are already absent. Keep V4 Pro;
+  conditional migration is not a local alias. Recheck 11 routes at
+  [December 30, 00:00 Beijing time](https://cloud.tencent.com/announce/detail/2602):
+  `hy3` on three protocols and four older vision/role IDs on two each.
+  Neither [domestic](https://cloud.tencent.com/document/product/1823/130060)
+  nor [international](https://www.tencentcloud.com/document/product/1300/81315)
+  Token Plan establishes general API aliases. The separate Coding Plan
+  lists only `tc-code-latest`.
+- The [Chutes listing](https://llm.chutes.ai/v1/models) confirms the exact
+  `deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE` ID, tools, reasoning and images.
+  [OpenCode Go](https://opencode.ai/inference/go/v1/models) resolves the
+  undated Flash ID to 1214 on native Chat through discovery. Do not copy
+  its limits into the Messages translation or add Zen-only variants.
+- Rechecked DashScope Coding and Token Plans, Xiaomi, GLM, Kimi Code,
+  MiniMax M Plan and Step Plan separately. No other supported selector
+  changes confirmed. The international GLM guide was unavailable; retain
+  prior evidence. Revisit [Kimi Code](https://www.kimi.com/code/docs/kimi-code/models.html)
+  `k3` and `k3-256k` on December 18 at 20:00 Beijing time, not Moonshot API.
+  Copilot's 34 entries matched. Keep Codex separate from OpenAI API:
+  no new entitlement evidence and no affirmative retirement of `gpt-5.6`.
+
 ## 2026-12-15 follow-up: DashScope Token Plan
 
 The [personal](https://help.aliyun.com/zh/model-studio/token-plan-personal-overview)

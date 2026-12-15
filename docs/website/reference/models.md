@@ -7,7 +7,7 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **394 static models**.
+across **54 endpoints** and **403 static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -152,6 +152,7 @@ and capabilities.
 | `chutes` | `Qwen/Qwen3.5-397B-A17B-TEE` | `chutes/Qwen/Qwen3.5-397B-A17B-TEE` | 262144 | 65536 | ✅ | ✅ |
 | `chutes` | `Qwen/Qwen3.6-27B-TEE` | `chutes/Qwen/Qwen3.6-27B-TEE` | 262144 | 65536 | ✅ | ✅ |
 | `chutes` | `deepseek-ai/DeepSeek-V3.2-TEE` | `chutes/deepseek-ai/DeepSeek-V3.2-TEE` | 131072 | 65536 | ✅ | — |
+| `chutes` | `deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE` | `chutes/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE` | 1048576 | — | ✅ | ✅ |
 | `chutes` | `google/gemma-4-31B-turbo-TEE` | `chutes/google/gemma-4-31B-turbo-TEE` | 131072 | 65536 | ✅ | ✅ |
 | `chutes` | `moonshotai/Kimi-K2.5-TEE` | `chutes/moonshotai/Kimi-K2.5-TEE` | 262144 | 65535 | ✅ | ✅ |
 | `chutes` | `moonshotai/Kimi-K2.6-TEE` | `chutes/moonshotai/Kimi-K2.6-TEE` | 262144 | 65535 | ✅ | ✅ |
@@ -171,7 +172,7 @@ and capabilities.
 | `dashscope` | `deepseek-v4-pro-0813` | `dashscope/deepseek-v4-pro-0813` | 1000000 | 384000 | ✅ | — |
 | `dashscope` | `deepseek-v4.1-flash` | `dashscope/deepseek-v4.1-flash` | 1000000 | 384000 | ✅ | ✅ |
 | `dashscope` | `deepseek-v4.1-flash-1017` | `dashscope/deepseek-v4.1-flash-1017` | 1000000 | — | ✅ | ✅ |
-| `dashscope` | `deepseek-v4.1-flash-1214` | `dashscope/deepseek-v4.1-flash-1214` | — | — | ✅ | ✅ |
+| `dashscope` | `deepseek-v4.1-flash-1214` | `dashscope/deepseek-v4.1-flash-1214` | 1000000 | — | ✅ | ✅ |
 | `dashscope` | `glm-4.7` | `dashscope/glm-4.7` | 202752 | 16384 | ✅ | — |
 | `dashscope` | `glm-5` | `dashscope/glm-5` | 202752 | 16384 | ✅ | — |
 | `dashscope` | `glm-5.1` | `dashscope/glm-5.1` | 202752 | 131072 | ✅ | — |
@@ -359,20 +360,20 @@ and capabilities.
 | `synthetic` | `syn:large:vision` | `synthetic/syn:large:vision` | 262144 | 65536 | ✅ | ✅ |
 | `synthetic` | `syn:small:text` | `synthetic/syn:small:text` | 196608 | 65536 | ✅ | — |
 | `synthetic` | `syn:small:vision` | `synthetic/syn:small:vision` | 262144 | 65536 | ✅ | ✅ |
-| `tencent-tokenhub` | `deepseek-v4-flash-202605` | `tencent-tokenhub/deepseek-v4-flash-202605` | — | — | ✅ | — |
 | `tencent-tokenhub` | `deepseek-v4-pro` | `tencent-tokenhub/deepseek-v4-pro` | 1000000 | 384000 | ✅ | — |
 | `tencent-tokenhub` | `deepseek-v4-pro-0813` | `tencent-tokenhub/deepseek-v4-pro-0813` | — | — | ✅ | — |
 | `tencent-tokenhub` | `deepseek-v4-pro-202606` | `tencent-tokenhub/deepseek-v4-pro-202606` | — | — | ✅ | — |
 | `tencent-tokenhub` | `deepseek-v4.1-flash` | `tencent-tokenhub/deepseek-v4.1-flash` | — | — | ✅ | — |
 | `tencent-tokenhub` | `deepseek-v4.1-flash-1017` | `tencent-tokenhub/deepseek-v4.1-flash-1017` | — | — | ✅ | — |
+| `tencent-tokenhub` | `deepseek-v4.1-flash-1214` | `tencent-tokenhub/deepseek-v4.1-flash-1214` | — | — | ✅ | ✅ |
 | `tencent-tokenhub` | `deepseek/deepseek-flash` | `tencent-tokenhub/deepseek/deepseek-flash` | — | — | ✅ | — |
-| `tencent-tokenhub` | `deepseek/deepseek-v4-flash-vision-exp` | `tencent-tokenhub/deepseek/deepseek-v4-flash-vision-exp` | — | — | ✅ | — |
 | `tencent-tokenhub` | `deepseek/deepseek-v4-pro` | `tencent-tokenhub/deepseek/deepseek-v4-pro` | — | — | ✅ | — |
 | `tencent-tokenhub` | `deepseek/deepseek-v4-pro-0813` | `tencent-tokenhub/deepseek/deepseek-v4-pro-0813` | — | — | ✅ | — |
 | `tencent-tokenhub` | `glm-5.2` | `tencent-tokenhub/glm-5.2` | 1000000 | 131072 | ✅ | — |
 | `tencent-tokenhub` | `glm-5.3` | `tencent-tokenhub/glm-5.3` | — | — | ✅ | — |
 | `tencent-tokenhub` | `glm-5.3-flash` | `tencent-tokenhub/glm-5.3-flash` | — | — | ✅ | ✅ |
 | `tencent-tokenhub` | `glm-5.3-flashx` | `tencent-tokenhub/glm-5.3-flashx` | — | — | ✅ | ✅ |
+| `tencent-tokenhub` | `glm-5.4` | `tencent-tokenhub/glm-5.4` | — | — | ✅ | ✅ |
 | `tencent-tokenhub` | `hunyuan-role-latest` | `tencent-tokenhub/hunyuan-role-latest` | — | — | — | — |
 | `tencent-tokenhub` | `hunyuan-t1-vision-20250916` | `tencent-tokenhub/hunyuan-t1-vision-20250916` | — | — | ✅ | ✅ |
 | `tencent-tokenhub` | `hy-mt2-lite` | `tencent-tokenhub/hy-mt2-lite` | — | — | — | — |
@@ -397,6 +398,9 @@ and capabilities.
 | `tencent-tokenhub` | `mimo-v2.6-pro` | `tencent-tokenhub/mimo-v2.6-pro` | — | — | — | — |
 | `tencent-tokenhub` | `minimax-m3` | `tencent-tokenhub/minimax-m3` | 1000000 | — | ✅ | ✅ |
 | `tencent-tokenhub` | `minimax-m3.1-flash` | `tencent-tokenhub/minimax-m3.1-flash` | — | — | — | — |
+| `tencent-tokenhub` | `minimax-m4` | `tencent-tokenhub/minimax-m4` | — | — | ✅ | ✅ |
+| `tencent-tokenhub` | `minimax-m4-highspeed` | `tencent-tokenhub/minimax-m4-highspeed` | — | — | ✅ | ✅ |
+| `tencent-tokenhub` | `step-5` | `tencent-tokenhub/step-5` | — | — | ✅ | ✅ |
 | `tencent-tokenhub` | `step-5-preview` | `tencent-tokenhub/step-5-preview` | — | — | — | — |
 | `together` | `MiniMaxAI/MiniMax-M2.7` | `together/MiniMaxAI/MiniMax-M2.7` | 202752 | — | ✅ | — |
 | `together` | `MiniMaxAI/MiniMax-M3` | `together/MiniMaxAI/MiniMax-M3` | 524288 | — | ✅ | ✅ |
@@ -424,6 +428,8 @@ and capabilities.
 | `volcengine` | `ark-code-latest` | `volcengine/ark-code-latest` | 256000 | 65536 | ✅ | — |
 | `volcengine` | `deepseek-latest` | `volcengine/deepseek-latest` | — | — | — | — |
 | `volcengine` | `deepseek-v3-2-251201` | `volcengine/deepseek-v3-2-251201` | 128000 | 4096 | — | — |
+| `volcengine` | `deepseek-v4-1-flash-1214-261214` | `volcengine/deepseek-v4-1-flash-1214-261214` | — | 131072 | ✅ | ✅ |
+| `volcengine` | `deepseek-v4-1-flash-1214-economy-261214` | `volcengine/deepseek-v4-1-flash-1214-economy-261214` | — | 131072 | ✅ | ✅ |
 | `volcengine` | `deepseek-v4-1-flash-260910` | `volcengine/deepseek-v4-1-flash-260910` | — | 131072 | ✅ | ✅ |
 | `volcengine` | `deepseek-v4-1-flash-261017` | `volcengine/deepseek-v4-1-flash-261017` | — | 131072 | ✅ | ✅ |
 | `volcengine` | `deepseek-v4-1-flash-economy-261017` | `volcengine/deepseek-v4-1-flash-economy-261017` | — | 131072 | ✅ | ✅ |
@@ -432,12 +438,14 @@ and capabilities.
 | `volcengine` | `deepseek-v4-pro` | `volcengine/deepseek-v4-pro` | 1000000 | 8192 | ✅ | — |
 | `volcengine` | `deepseek-v4-pro-ga-260813` | `volcengine/deepseek-v4-pro-ga-260813` | 1000000 | 384000 | ✅ | — |
 | `volcengine` | `deepseek-v4.1-flash` | `volcengine/deepseek-v4.1-flash` | — | — | ✅ | ✅ |
+| `volcengine` | `deepseek-v4.1-flash-1214` | `volcengine/deepseek-v4.1-flash-1214` | — | — | ✅ | ✅ |
 | `volcengine` | `deepseek-v4.1-flash-economy` | `volcengine/deepseek-v4.1-flash-economy` | — | — | ✅ | ✅ |
 | `volcengine` | `doubao-seed-2-0-pro-260215` | `volcengine/doubao-seed-2-0-pro-260215` | 256000 | 4096 | ✅ | ✅ |
 | `volcengine` | `doubao-seed-2-1-lite-260915` | `volcengine/doubao-seed-2-1-lite-260915` | — | — | ✅ | ✅ |
 | `volcengine` | `doubao-seed-2-1-pro-260628` | `volcengine/doubao-seed-2-1-pro-260628` | — | 256000 | ✅ | ✅ |
 | `volcengine` | `doubao-seed-2-1-pro-260915` | `volcengine/doubao-seed-2-1-pro-260915` | — | — | ✅ | ✅ |
 | `volcengine` | `doubao-seed-2-1-turbo-260628` | `volcengine/doubao-seed-2-1-turbo-260628` | 256000 | 256000 | ✅ | ✅ |
+| `volcengine` | `doubao-seed-2-2-turbo-261215` | `volcengine/doubao-seed-2-2-turbo-261215` | — | 262144 | ✅ | ✅ |
 | `volcengine` | `doubao-seed-2.0-mini` | `volcengine/doubao-seed-2.0-mini` | — | — | — | — |
 | `volcengine` | `doubao-seed-2.1-lite` | `volcengine/doubao-seed-2.1-lite` | — | — | — | — |
 | `volcengine` | `doubao-seed-2.1-pro` | `volcengine/doubao-seed-2.1-pro` | — | — | — | — |
@@ -453,9 +461,10 @@ and capabilities.
 | `volcengine` | `glm-latest` | `volcengine/glm-latest` | — | — | ✅ | — |
 | `volcengine` | `kimi-k2.8-preview` | `volcengine/kimi-k2.8-preview` | — | — | ✅ | ✅ |
 | `volcengine` | `kimi-k3-1-pro` | `volcengine/kimi-k3-1-pro` | 1048576 | — | ✅ | ✅ |
-| `volcengine` | `kimi-k3.1-pro` | `volcengine/kimi-k3.1-pro` | — | — | ✅ | — |
+| `volcengine` | `kimi-k3.1-pro` | `volcengine/kimi-k3.1-pro` | — | — | ✅ | ✅ |
 | `volcengine` | `kimi-latest` | `volcengine/kimi-latest` | — | — | — | — |
 | `volcengine` | `minimax-latest` | `volcengine/minimax-latest` | — | — | — | — |
+| `volcengine` | `minimax-m4` | `volcengine/minimax-m4` | — | — | — | ✅ |
 | `xai` | `grok-4.3` | `xai/grok-4.3` | 1000000 | — | ✅ | ✅ |
 | `xai` | `grok-4.5` | `xai/grok-4.5` | 500000 | — | ✅ | ✅ |
 | `xai` | `grok-4.6` | `xai/grok-4.6` | 500000 | 500000 | ✅ | ✅ |

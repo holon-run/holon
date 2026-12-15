@@ -1011,6 +1011,27 @@
       "source": "built_in_catalog"
     },
     {
+      "model_ref": "chutes/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+      "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+      "description": "Holon built-in runtime metadata for the chutes/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE compatible provider model.",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": 393216,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "built_in_catalog"
+    },
+    {
       "model_ref": "chutes/google/gemma-4-31B-turbo-TEE",
       "display_name": "google/gemma-4-31B-turbo-TEE",
       "description": "Holon built-in runtime metadata for the chutes/google/gemma-4-31B-turbo-TEE compatible provider model.",
@@ -1412,12 +1433,12 @@
     {
       "model_ref": "dashscope/deepseek-v4.1-flash-1214",
       "display_name": "DeepSeek V4.1 Flash 1214",
-      "description": "dashscope token-plan subscription DeepSeek V4.1 Flash 1214; exact token limits unconfirmed.",
-      "context_window_tokens": null,
+      "description": "DashScope Beijing Token Plan DeepSeek V4.1 Flash 1214; reviewed advisory limits from models.dev alibaba-token-plan-cn, not a default output policy or other region's guarantee.",
+      "context_window_tokens": 1000000,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": null,
       "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": null,
+      "max_output_tokens_upper_limit": 384000,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -5155,27 +5176,6 @@
       "source": "built_in_catalog"
     },
     {
-      "model_ref": "tencent-tokenhub/deepseek-v4-flash-202605",
-      "display_name": "deepseek-v4-flash-202605",
-      "description": "Official TokenHub language-model ID with Chat and Messages support; only independently reviewed Chat fields are populated.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": null,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
-    },
-    {
       "model_ref": "tencent-tokenhub/deepseek-v4-pro",
       "display_name": "DeepSeek V4 Pro",
       "description": "Holon conservative built-in metadata for the Tencent TokenHub deepseek-v4-pro model.",
@@ -5281,8 +5281,8 @@
       "source": "conservative_builtin"
     },
     {
-      "model_ref": "tencent-tokenhub/deepseek/deepseek-flash",
-      "display_name": "deepseek/deepseek-flash",
+      "model_ref": "tencent-tokenhub/deepseek-v4.1-flash-1214",
+      "display_name": "deepseek-v4.1-flash-1214",
       "description": "Official TokenHub language-model ID with Chat and Messages support; only independently reviewed Chat fields are populated.",
       "context_window_tokens": null,
       "effective_context_window_percent": 95,
@@ -5294,7 +5294,7 @@
       "capabilities": {
         "agent_turn": true,
         "parallel_tool_calls": false,
-        "image_input": false,
+        "image_input": true,
         "image_generation": false,
         "supports_reasoning": true,
         "interactive_exec": false
@@ -5302,8 +5302,8 @@
       "source": "conservative_builtin"
     },
     {
-      "model_ref": "tencent-tokenhub/deepseek/deepseek-v4-flash-vision-exp",
-      "display_name": "deepseek/deepseek-v4-flash-vision-exp",
+      "model_ref": "tencent-tokenhub/deepseek/deepseek-flash",
+      "display_name": "deepseek/deepseek-flash",
       "description": "Official TokenHub language-model ID with Chat and Messages support; only independently reviewed Chat fields are populated.",
       "context_window_tokens": null,
       "effective_context_window_percent": 95,
@@ -5430,6 +5430,27 @@
     {
       "model_ref": "tencent-tokenhub/glm-5.3-flashx",
       "display_name": "glm-5.3-flashx",
+      "description": "Official TokenHub language-model ID with Chat and Messages support; only independently reviewed Chat fields are populated.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "tencent-tokenhub/glm-5.4",
+      "display_name": "glm-5.4",
       "description": "Official TokenHub language-model ID with Chat and Messages support; only independently reviewed Chat fields are populated.",
       "context_window_tokens": null,
       "effective_context_window_percent": 95,
@@ -5948,6 +5969,69 @@
         "image_input": false,
         "image_generation": false,
         "supports_reasoning": false,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "tencent-tokenhub/minimax-m4",
+      "display_name": "minimax-m4",
+      "description": "Official TokenHub language-model ID with Chat and Messages support; only independently reviewed Chat fields are populated.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "tencent-tokenhub/minimax-m4-highspeed",
+      "display_name": "minimax-m4-highspeed",
+      "description": "Official TokenHub language-model ID with Chat and Messages support; only independently reviewed Chat fields are populated.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "tencent-tokenhub/step-5",
+      "display_name": "step-5",
+      "description": "Official TokenHub language-model ID with Chat and Messages support; only independently reviewed Chat fields are populated.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
         "interactive_exec": false
       },
       "source": "conservative_builtin"
@@ -6537,6 +6621,60 @@
       "source": "built_in_catalog"
     },
     {
+      "model_ref": "volcengine/deepseek-v4-1-flash-1214-261214",
+      "display_name": "DeepSeek V4.1 Flash 1214 261214",
+      "description": "Volcengine native Responses API DeepSeek V4.1 Flash 1214 261214; abbreviated token limits remain unknown; K3.1 output defaults conflict across official pages.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "volcengine/deepseek-v4-1-flash-1214-economy-261214",
+      "display_name": "DeepSeek V4.1 Flash 1214 Economy 261214",
+      "description": "Volcengine native Responses API DeepSeek V4.1 Flash 1214 Economy 261214; abbreviated token limits remain unknown; K3.1 output defaults conflict across official pages.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "conservative_builtin"
+    },
+    {
       "model_ref": "volcengine/deepseek-v4-1-flash-260910",
       "display_name": "DeepSeek V4.1 Flash 260910",
       "description": "Volcengine native Responses API DeepSeek V4.1 Flash 260910; abbreviated token limits remain unknown; K3.1 output defaults conflict across official pages.",
@@ -6681,6 +6819,27 @@
       "source": "conservative_builtin"
     },
     {
+      "model_ref": "volcengine/deepseek-v4.1-flash-1214",
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "description": "volcengine coding subscription DeepSeek V4.1 Flash 1214; exact token limits unconfirmed.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
       "model_ref": "volcengine/deepseek-v4.1-flash-economy",
       "display_name": "DeepSeek V4.1 Flash Economy",
       "description": "volcengine coding subscription DeepSeek V4.1 Flash Economy; exact token limits unconfirmed.",
@@ -6773,6 +6932,33 @@
         "low",
         "medium",
         "high"
+      ],
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "volcengine/doubao-seed-2-2-turbo-261215",
+      "display_name": "Doubao Seed 2.2 Turbo 261215",
+      "description": "Volcengine native Responses API Doubao Seed 2.2 Turbo 261215; abbreviated token limits remain unknown; K3.1 output defaults conflict across official pages.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": 262144,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "high",
+        "max"
       ],
       "source": "conservative_builtin"
     },
@@ -7047,7 +7233,7 @@
       "capabilities": {
         "agent_turn": true,
         "parallel_tool_calls": false,
-        "image_input": false,
+        "image_input": true,
         "image_generation": false,
         "supports_reasoning": true,
         "interactive_exec": false
@@ -7090,6 +7276,27 @@
         "agent_turn": true,
         "parallel_tool_calls": false,
         "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": false,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "volcengine/minimax-m4",
+      "display_name": "MiniMax M4",
+      "description": "volcengine plan subscription MiniMax M4; exact token limits unconfirmed.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
         "image_generation": false,
         "supports_reasoning": false,
         "interactive_exec": false
@@ -8179,6 +8386,16 @@
     },
     {
       "route_ref": "chutes@default/deepseek-ai/DeepSeek-V3.2-TEE",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "chutes@default/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
       "policy": {
         "display_name": null,
         "description": null,
@@ -11569,16 +11786,6 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@default/deepseek-v4-flash-202605",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
       "route_ref": "tencent-tokenhub@default/deepseek-v4-pro",
       "policy": {
         "display_name": null,
@@ -11642,7 +11849,7 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@default/deepseek/deepseek-flash",
+      "route_ref": "tencent-tokenhub@default/deepseek-v4.1-flash-1214",
       "policy": {
         "display_name": null,
         "description": null,
@@ -11652,7 +11859,7 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@default/deepseek/deepseek-v4-flash-vision-exp",
+      "route_ref": "tencent-tokenhub@default/deepseek/deepseek-flash",
       "policy": {
         "display_name": null,
         "description": null,
@@ -11739,6 +11946,16 @@
           "high",
           "max"
         ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@default/glm-5.4",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
       }
     },
     {
@@ -12017,7 +12234,7 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@default/step-5-preview",
+      "route_ref": "tencent-tokenhub@default/minimax-m4",
       "policy": {
         "display_name": null,
         "description": null,
@@ -12027,10 +12244,30 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@messages/deepseek-v4-flash-202605",
+      "route_ref": "tencent-tokenhub@default/minimax-m4-highspeed",
       "policy": {
         "display_name": null,
-        "description": "Tencent TokenHub Anthropic Messages route for deepseek-v4-flash-202605; reviewed per model on 2026-11-27.",
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@default/step-5",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@default/step-5-preview",
+      "policy": {
+        "display_name": null,
+        "description": null,
         "effective_context_window_percent": null,
         "capabilities": {},
         "reasoning_effort_options": null
@@ -12100,20 +12337,20 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-flash",
+      "route_ref": "tencent-tokenhub@messages/deepseek-v4.1-flash-1214",
       "policy": {
         "display_name": null,
-        "description": "Tencent TokenHub Anthropic Messages route for deepseek/deepseek-flash; reviewed per model on 2026-11-27.",
+        "description": "Tencent TokenHub Anthropic Messages route for deepseek-v4.1-flash-1214; reviewed per model on 2026-12-16.",
         "effective_context_window_percent": null,
         "capabilities": {},
         "reasoning_effort_options": null
       }
     },
     {
-      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-v4-flash-vision-exp",
+      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-flash",
       "policy": {
         "display_name": null,
-        "description": "Tencent TokenHub Anthropic Messages route for deepseek/deepseek-v4-flash-vision-exp; reviewed per model on 2026-11-27.",
+        "description": "Tencent TokenHub Anthropic Messages route for deepseek/deepseek-flash; reviewed per model on 2026-11-27.",
         "effective_context_window_percent": null,
         "capabilities": {},
         "reasoning_effort_options": null
@@ -12197,6 +12434,16 @@
           "high",
           "max"
         ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@messages/glm-5.4",
+      "policy": {
+        "display_name": null,
+        "description": "Tencent TokenHub Anthropic Messages route for glm-5.4; reviewed per model on 2026-12-16.",
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
       }
     },
     {
@@ -12415,24 +12662,42 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@messages/step-5-preview",
+      "route_ref": "tencent-tokenhub@messages/minimax-m4",
       "policy": {
         "display_name": null,
-        "description": "Tencent TokenHub Anthropic Messages route for step-5-preview; reviewed per model on 2026-11-27.",
+        "description": "Tencent TokenHub Anthropic Messages route for minimax-m4; reviewed per model on 2026-12-16.",
         "effective_context_window_percent": null,
         "capabilities": {},
         "reasoning_effort_options": null
       }
     },
     {
-      "route_ref": "tencent-tokenhub@responses/deepseek-v4-flash-202605",
+      "route_ref": "tencent-tokenhub@messages/minimax-m4-highspeed",
       "policy": {
         "display_name": null,
-        "description": null,
+        "description": "Tencent TokenHub Anthropic Messages route for minimax-m4-highspeed; reviewed per model on 2026-12-16.",
         "effective_context_window_percent": null,
-        "capabilities": {
-          "supports_reasoning": false
-        },
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@messages/step-5",
+      "policy": {
+        "display_name": null,
+        "description": "Tencent TokenHub Anthropic Messages route for step-5; reviewed per model on 2026-12-16.",
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@messages/step-5-preview",
+      "policy": {
+        "display_name": null,
+        "description": "Tencent TokenHub Anthropic Messages route for step-5-preview; reviewed per model on 2026-11-27.",
+        "effective_context_window_percent": null,
+        "capabilities": {},
         "reasoning_effort_options": null
       }
     },
@@ -12495,19 +12760,20 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@responses/deepseek/deepseek-flash",
+      "route_ref": "tencent-tokenhub@responses/deepseek-v4.1-flash-1214",
       "policy": {
         "display_name": null,
         "description": null,
         "effective_context_window_percent": null,
         "capabilities": {
+          "image_input": false,
           "supports_reasoning": false
         },
         "reasoning_effort_options": null
       }
     },
     {
-      "route_ref": "tencent-tokenhub@responses/deepseek/deepseek-v4-flash-vision-exp",
+      "route_ref": "tencent-tokenhub@responses/deepseek/deepseek-flash",
       "policy": {
         "display_name": null,
         "description": null,
@@ -12579,6 +12845,19 @@
     },
     {
       "route_ref": "tencent-tokenhub@responses/glm-5.3-flashx",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {
+          "image_input": false,
+          "supports_reasoning": false
+        },
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@responses/glm-5.4",
       "policy": {
         "display_name": null,
         "description": null,
@@ -12710,6 +12989,45 @@
         "description": null,
         "effective_context_window_percent": null,
         "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@responses/minimax-m4",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {
+          "image_input": false,
+          "supports_reasoning": false
+        },
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@responses/minimax-m4-highspeed",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {
+          "image_input": false,
+          "supports_reasoning": false
+        },
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@responses/step-5",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {
+          "image_input": false,
+          "supports_reasoning": false
+        },
         "reasoning_effort_options": null
       }
     },
@@ -12997,6 +13315,16 @@
       }
     },
     {
+      "route_ref": "volcengine@coding/deepseek-v4.1-flash-1214",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "volcengine@coding/deepseek-v4.1-flash-economy",
       "policy": {
         "display_name": null,
@@ -13153,6 +13481,26 @@
       }
     },
     {
+      "route_ref": "volcengine@default/deepseek-v4-1-flash-1214-261214",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "volcengine@default/deepseek-v4-1-flash-1214-economy-261214",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "volcengine@default/deepseek-v4-1-flash-260910",
       "policy": {
         "display_name": null,
@@ -13204,6 +13552,16 @@
     },
     {
       "route_ref": "volcengine@default/doubao-seed-2-1-pro-260915",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "volcengine@default/doubao-seed-2-2-turbo-261215",
       "policy": {
         "display_name": null,
         "description": null,
@@ -13284,6 +13642,16 @@
     },
     {
       "route_ref": "volcengine@plan/deepseek-v4.1-flash",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "volcengine@plan/deepseek-v4.1-flash-1214",
       "policy": {
         "display_name": null,
         "description": null,
@@ -13437,6 +13805,16 @@
     },
     {
       "route_ref": "volcengine@plan/minimax-latest",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "volcengine@plan/minimax-m4",
       "policy": {
         "display_name": null,
         "description": null,
@@ -13986,10 +14364,6 @@
       "target": "stepfun/step-3.7-flash"
     },
     {
-      "alias": "tencent-tokenhub-messages/deepseek-v4-flash-202605",
-      "target": "tencent-tokenhub/deepseek-v4-flash-202605"
-    },
-    {
       "alias": "tencent-tokenhub-messages/deepseek-v4-pro",
       "target": "tencent-tokenhub/deepseek-v4-pro"
     },
@@ -14010,12 +14384,12 @@
       "target": "tencent-tokenhub/deepseek-v4.1-flash-1017"
     },
     {
-      "alias": "tencent-tokenhub-messages/deepseek/deepseek-flash",
-      "target": "tencent-tokenhub/deepseek/deepseek-flash"
+      "alias": "tencent-tokenhub-messages/deepseek-v4.1-flash-1214",
+      "target": "tencent-tokenhub/deepseek-v4.1-flash-1214"
     },
     {
-      "alias": "tencent-tokenhub-messages/deepseek/deepseek-v4-flash-vision-exp",
-      "target": "tencent-tokenhub/deepseek/deepseek-v4-flash-vision-exp"
+      "alias": "tencent-tokenhub-messages/deepseek/deepseek-flash",
+      "target": "tencent-tokenhub/deepseek/deepseek-flash"
     },
     {
       "alias": "tencent-tokenhub-messages/deepseek/deepseek-v4-pro",
@@ -14040,6 +14414,10 @@
     {
       "alias": "tencent-tokenhub-messages/glm-5.3-flashx",
       "target": "tencent-tokenhub/glm-5.3-flashx"
+    },
+    {
+      "alias": "tencent-tokenhub-messages/glm-5.4",
+      "target": "tencent-tokenhub/glm-5.4"
     },
     {
       "alias": "tencent-tokenhub-messages/hunyuan-role-latest",
@@ -14114,12 +14492,20 @@
       "target": "tencent-tokenhub/minimax-m3.1-flash"
     },
     {
-      "alias": "tencent-tokenhub-messages/step-5-preview",
-      "target": "tencent-tokenhub/step-5-preview"
+      "alias": "tencent-tokenhub-messages/minimax-m4",
+      "target": "tencent-tokenhub/minimax-m4"
     },
     {
-      "alias": "tencent-tokenhub-responses/deepseek-v4-flash-202605",
-      "target": "tencent-tokenhub/deepseek-v4-flash-202605"
+      "alias": "tencent-tokenhub-messages/minimax-m4-highspeed",
+      "target": "tencent-tokenhub/minimax-m4-highspeed"
+    },
+    {
+      "alias": "tencent-tokenhub-messages/step-5",
+      "target": "tencent-tokenhub/step-5"
+    },
+    {
+      "alias": "tencent-tokenhub-messages/step-5-preview",
+      "target": "tencent-tokenhub/step-5-preview"
     },
     {
       "alias": "tencent-tokenhub-responses/deepseek-v4-pro",
@@ -14142,12 +14528,12 @@
       "target": "tencent-tokenhub/deepseek-v4.1-flash-1017"
     },
     {
-      "alias": "tencent-tokenhub-responses/deepseek/deepseek-flash",
-      "target": "tencent-tokenhub/deepseek/deepseek-flash"
+      "alias": "tencent-tokenhub-responses/deepseek-v4.1-flash-1214",
+      "target": "tencent-tokenhub/deepseek-v4.1-flash-1214"
     },
     {
-      "alias": "tencent-tokenhub-responses/deepseek/deepseek-v4-flash-vision-exp",
-      "target": "tencent-tokenhub/deepseek/deepseek-v4-flash-vision-exp"
+      "alias": "tencent-tokenhub-responses/deepseek/deepseek-flash",
+      "target": "tencent-tokenhub/deepseek/deepseek-flash"
     },
     {
       "alias": "tencent-tokenhub-responses/deepseek/deepseek-v4-pro",
@@ -14172,6 +14558,10 @@
     {
       "alias": "tencent-tokenhub-responses/glm-5.3-flashx",
       "target": "tencent-tokenhub/glm-5.3-flashx"
+    },
+    {
+      "alias": "tencent-tokenhub-responses/glm-5.4",
+      "target": "tencent-tokenhub/glm-5.4"
     },
     {
       "alias": "tencent-tokenhub-responses/hy3",
@@ -14218,6 +14608,18 @@
       "target": "tencent-tokenhub/minimax-m3.1-flash"
     },
     {
+      "alias": "tencent-tokenhub-responses/minimax-m4",
+      "target": "tencent-tokenhub/minimax-m4"
+    },
+    {
+      "alias": "tencent-tokenhub-responses/minimax-m4-highspeed",
+      "target": "tencent-tokenhub/minimax-m4-highspeed"
+    },
+    {
+      "alias": "tencent-tokenhub-responses/step-5",
+      "target": "tencent-tokenhub/step-5"
+    },
+    {
       "alias": "volcengine-agent/MiniMax-M3",
       "target": "volcengine/MiniMax-M3"
     },
@@ -14240,6 +14642,10 @@
     {
       "alias": "volcengine-agent/deepseek-v4.1-flash",
       "target": "volcengine/deepseek-v4.1-flash"
+    },
+    {
+      "alias": "volcengine-agent/deepseek-v4.1-flash-1214",
+      "target": "volcengine/deepseek-v4.1-flash-1214"
     },
     {
       "alias": "volcengine-agent/deepseek-v4.1-flash-economy",
@@ -14882,6 +15288,10 @@
     {
       "model_ref": "chutes/deepseek-ai/DeepSeek-V3.2-TEE",
       "route_ref": "chutes@default/deepseek-ai/DeepSeek-V3.2-TEE"
+    },
+    {
+      "model_ref": "chutes/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+      "route_ref": "chutes@default/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE"
     },
     {
       "model_ref": "chutes/google/gemma-4-31B-turbo-TEE",
@@ -15648,10 +16058,6 @@
       "route_ref": "synthetic@default/syn:small:vision"
     },
     {
-      "model_ref": "tencent-tokenhub/deepseek-v4-flash-202605",
-      "route_ref": "tencent-tokenhub@messages/deepseek-v4-flash-202605"
-    },
-    {
       "model_ref": "tencent-tokenhub/deepseek-v4-pro",
       "route_ref": "tencent-tokenhub@messages/deepseek-v4-pro"
     },
@@ -15672,12 +16078,12 @@
       "route_ref": "tencent-tokenhub@messages/deepseek-v4.1-flash-1017"
     },
     {
-      "model_ref": "tencent-tokenhub/deepseek/deepseek-flash",
-      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-flash"
+      "model_ref": "tencent-tokenhub/deepseek-v4.1-flash-1214",
+      "route_ref": "tencent-tokenhub@messages/deepseek-v4.1-flash-1214"
     },
     {
-      "model_ref": "tencent-tokenhub/deepseek/deepseek-v4-flash-vision-exp",
-      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-v4-flash-vision-exp"
+      "model_ref": "tencent-tokenhub/deepseek/deepseek-flash",
+      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-flash"
     },
     {
       "model_ref": "tencent-tokenhub/deepseek/deepseek-v4-pro",
@@ -15702,6 +16108,10 @@
     {
       "model_ref": "tencent-tokenhub/glm-5.3-flashx",
       "route_ref": "tencent-tokenhub@messages/glm-5.3-flashx"
+    },
+    {
+      "model_ref": "tencent-tokenhub/glm-5.4",
+      "route_ref": "tencent-tokenhub@messages/glm-5.4"
     },
     {
       "model_ref": "tencent-tokenhub/hunyuan-role-latest",
@@ -15798,6 +16208,18 @@
     {
       "model_ref": "tencent-tokenhub/minimax-m3.1-flash",
       "route_ref": "tencent-tokenhub@messages/minimax-m3.1-flash"
+    },
+    {
+      "model_ref": "tencent-tokenhub/minimax-m4",
+      "route_ref": "tencent-tokenhub@messages/minimax-m4"
+    },
+    {
+      "model_ref": "tencent-tokenhub/minimax-m4-highspeed",
+      "route_ref": "tencent-tokenhub@messages/minimax-m4-highspeed"
+    },
+    {
+      "model_ref": "tencent-tokenhub/step-5",
+      "route_ref": "tencent-tokenhub@messages/step-5"
     },
     {
       "model_ref": "tencent-tokenhub/step-5-preview",
@@ -15908,6 +16330,14 @@
       "route_ref": "volcengine@coding/deepseek-v3-2-251201"
     },
     {
+      "model_ref": "volcengine/deepseek-v4-1-flash-1214-261214",
+      "route_ref": "volcengine@default/deepseek-v4-1-flash-1214-261214"
+    },
+    {
+      "model_ref": "volcengine/deepseek-v4-1-flash-1214-economy-261214",
+      "route_ref": "volcengine@default/deepseek-v4-1-flash-1214-economy-261214"
+    },
+    {
       "model_ref": "volcengine/deepseek-v4-1-flash-260910",
       "route_ref": "volcengine@default/deepseek-v4-1-flash-260910"
     },
@@ -15932,6 +16362,10 @@
       "route_ref": "volcengine@coding/deepseek-v4.1-flash"
     },
     {
+      "model_ref": "volcengine/deepseek-v4.1-flash-1214",
+      "route_ref": "volcengine@coding/deepseek-v4.1-flash-1214"
+    },
+    {
       "model_ref": "volcengine/deepseek-v4.1-flash-economy",
       "route_ref": "volcengine@coding/deepseek-v4.1-flash-economy"
     },
@@ -15946,6 +16380,10 @@
     {
       "model_ref": "volcengine/doubao-seed-2-1-pro-260915",
       "route_ref": "volcengine@default/doubao-seed-2-1-pro-260915"
+    },
+    {
+      "model_ref": "volcengine/doubao-seed-2-2-turbo-261215",
+      "route_ref": "volcengine@default/doubao-seed-2-2-turbo-261215"
     },
     {
       "model_ref": "volcengine/doubao-seed-2.0-mini",
@@ -16006,6 +16444,10 @@
     {
       "model_ref": "volcengine/minimax-latest",
       "route_ref": "volcengine@coding/minimax-latest"
+    },
+    {
+      "model_ref": "volcengine/minimax-m4",
+      "route_ref": "volcengine@plan/minimax-m4"
     },
     {
       "model_ref": "xai/grok-4.3",
