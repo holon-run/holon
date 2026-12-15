@@ -228,11 +228,7 @@ fn resolve_single_episode_recovery(
     let (snapshot, domains) = match runtime {
         // A held runtime completes the recovered publication with the live
         // domains from the same fresh transaction that resolved the receipt.
-        Some(runtime)
-            if reservations[0]
-                .validate_owner(&runtime.inner.mutation_owner)
-                .is_ok() =>
-        {
+        Some(runtime) if reservations[0].matches_owner(&runtime.inner.mutation_owner) => {
             load_episode_recovery_with_domains(
                 db,
                 runtime,

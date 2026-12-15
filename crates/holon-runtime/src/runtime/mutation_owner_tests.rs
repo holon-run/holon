@@ -4,7 +4,7 @@
 use super::*;
 
 #[derive(Clone, Default)]
-struct DiagnosticEvents(Arc<std::sync::Mutex<Vec<BTreeMap<String, String>>>>);
+pub(super) struct DiagnosticEvents(pub(super) Arc<std::sync::Mutex<Vec<BTreeMap<String, String>>>>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DiagnosticEvents {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
@@ -30,6 +30,13 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DiagnosticEvents {
 
 #[tokio::test]
 async fn owner_epoch_diagnostics_distinguish_phases_and_slots() {
+    // Both runs must emit first occurrences for the same keys in a fresh window.
+    for _ in 0..2 {
+        rejections::isolated(assert_owner_epoch_diagnostics()).await;
+    }
+}
+
+async fn assert_owner_epoch_diagnostics() {
     use crate::host::RuntimeActivationReason;
     use tracing_subscriber::prelude::*;
 
@@ -52,12 +59,12 @@ async fn owner_epoch_diagnostics_distinguish_phases_and_slots() {
         .unwrap();
     assert!(matches!(
         OwnerDiagnosticPhase::PostCommitMonitorRegistration
-            .scope(async { reservation.validate_owner(&old) })
+            .scope(async { reservation.validate_owner(&old, "required_target") })
             .await,
         Err(MutationOwnerError::Replaced)
     ));
     assert!(matches!(
-        reservation.validate_owner(&different_incarnation),
+        reservation.validate_owner(&different_incarnation, "required_target"),
         Err(MutationOwnerError::Replaced)
     ));
     drop(reservation);
@@ -84,7 +91,7 @@ async fn owner_epoch_diagnostics_distinguish_phases_and_slots() {
             .map(|(key, value)| ((*key).into(), (*value).into()))
             .collect::<BTreeMap<String, String>>()
     };
-    let rejected = |operation, phase, checkpoint, incarnation, same_slot| {
+    let rejected = |operation, phase, checkpoint, incarnation, same_slot, site| {
         fields(&[
             ("event", "owner_rejected"),
             ("operation", operation),
@@ -95,10 +102,27 @@ async fn owner_epoch_diagnostics_distinguish_phases_and_slots() {
             ("expected_epoch", "1"),
             ("actual_epoch", "2"),
             ("same_slot", same_slot),
+            ("same_identity", same_slot),
+            ("site", site),
+            ("count", "1"),
+            ("suppressed", "0"),
+            ("overflow", "false"),
         ])
     };
+    let mut observed = events.0.lock().unwrap().clone();
+    for (index, event) in observed
+        .iter_mut()
+        .filter(|e| e["event"] == "owner_rejected")
+        .enumerate()
+    {
+        assert_eq!(event.remove("window").unwrap(), "0");
+        assert_eq!(
+            event.remove("rejected_total").unwrap(),
+            (index + 1).to_string()
+        );
+    }
     assert_eq!(
-        *events.0.lock().unwrap(),
+        observed,
         [
             fields(&[
                 ("event", "owner_replaced"),
@@ -114,17 +138,33 @@ async fn owner_epoch_diagnostics_distinguish_phases_and_slots() {
                 "post_commit_monitor_registration",
                 "validate_owner",
                 "7",
-                "true"
+                "true",
+                "required_target"
             ),
-            rejected("unknown", "unknown", "validate_owner", "8", "false"),
+            rejected(
+                "required_target",
+                "validate_owner",
+                "validate_owner",
+                "8",
+                "false",
+                "required_target"
+            ),
             rejected(
                 "worktree_schedule",
                 "before_task_created",
                 "reserve",
                 "7",
-                "true"
+                "true",
+                "reserve"
             ),
-            rejected("task_read", "task_read", "capture", "7", "true"),
+            rejected(
+                "task_read",
+                "task_read",
+                "capture",
+                "7",
+                "true",
+                "capture_with_token"
+            ),
             fields(&[
                 ("event", "owner_replaced"),
                 ("agent_id", "default"),
@@ -360,6 +400,55 @@ async fn known_commit_survives_publication_failure_and_reconciles_without_anothe
     assert!(recovery.recovery().unwrap().is_none());
     assert!(Arc::ptr_eq(&owner.capture().unwrap().unwrap(), &restored));
     assert_eq!(old.state.pending, 1);
+}
+
+#[tokio::test]
+async fn bound_attempts_stop_on_replacement_and_release_their_guards() {
+    let registry = MutationOwnerRegistry::default();
+    let first = registry.claim("bound", 1).unwrap();
+    drop(first.reserve().await.unwrap());
+    let target = registry.claim("bound", 1).unwrap();
+    let foreign = MutationOwnerRegistry::default();
+    let _previous = foreign.claim("bound", 1).unwrap();
+    let same_identity = foreign.claim("bound", 1).unwrap();
+    let other_incarnation = registry.claim("bound", 2).unwrap();
+    assert_eq!(target.owner_epoch(), 2);
+    assert_eq!(same_identity.owner_epoch(), 2);
+
+    let mut attempts = 0;
+    let mut commits = 0;
+    for source in [&same_identity, &other_incarnation, &first] {
+        let before = TEST_REJECTIONS.get();
+        let attempt = async {
+            attempts += 1;
+            let mut reservation = source.reserve().await?;
+            assert!(!reservation.matches_owner(&target));
+            let candidates = [&target, source];
+            assert_eq!(
+                candidates.iter().position(|o| reservation.matches_owner(o)),
+                Some(1)
+            );
+            assert_eq!(TEST_REJECTIONS.get(), before);
+            reservation.validate_owner(&target, "bound_attempt")?;
+            reservation.begin("bound".into())?;
+            reservation.committed(state(1), None)?;
+            commits += 1;
+            Ok::<_, MutationOwnerError>(())
+        };
+        // Even a single pending poll would leave a waiter behind here.
+        use futures_util::FutureExt;
+        assert!(matches!(
+            attempt.now_or_never(),
+            Some(Err(MutationOwnerError::Replaced))
+        ));
+        assert_eq!(TEST_REJECTIONS.get() - before, 1);
+        assert!(target.try_reserve().is_ok());
+        if source.owner_epoch() == 2 || source.incarnation != target.incarnation {
+            assert!(source.try_reserve().is_ok());
+        }
+        assert!(target.capture().unwrap().is_none());
+    }
+    assert_eq!((attempts, commits), (3, 0));
 }
 
 #[tokio::test]

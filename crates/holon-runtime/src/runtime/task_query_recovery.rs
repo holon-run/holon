@@ -23,10 +23,7 @@ impl super::super::RuntimeHandle {
             {
                 continue;
             }
-            let runtime = if reservation
-                .validate_owner(&self.inner.mutation_owner)
-                .is_ok()
-            {
+            let runtime = if reservation.matches_owner(&self.inner.mutation_owner) {
                 Some(self.clone())
             } else {
                 match &self.inner.host_bridge {

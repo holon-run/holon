@@ -1,5 +1,54 @@
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn mutation_lookup_skips_unrelated_draining_generations() -> Result<()> {
+    use crate::runtime::mutation_owner::{MutationOwnerRegistry, TEST_REJECTIONS};
+
+    let (_home, host) = test_host();
+    let bridge = host.bridge();
+    let mut leases = Vec::new();
+    for id in ["alpha", "beta", "gamma"] {
+        host.create_named_agent(id, None).await?;
+        let runtime = host.get_public_agent(id).await?;
+        let generation = host.inner.runtimes.read().await.agents[id].generation;
+        let lease = runtime.execution_admission_lease()?;
+        let owner = bridge.mutation_owner_for(id, runtime.instance_incarnation())?;
+        assert_eq!(owner.owner_epoch(), 2);
+        host.unload_runtime(id).await;
+        // A live admission prevents exit proof. The accepted mutation must
+        // still find the original generation, even after active removal.
+        let reservation = owner.reserve().await?;
+        assert!(bridge.runtime_for_mutation(&reservation).await?.is_some());
+        leases.push((id, generation, lease));
+    }
+
+    let foreign = MutationOwnerRegistry::default().claim("unrelated", 1)?;
+    let reservation = foreign.reserve().await?;
+    assert_eq!(reservation.owner_epoch(), 1);
+    let before = TEST_REJECTIONS.get();
+    for _ in 0..134 {
+        assert!(bridge.runtime_for_mutation(&reservation).await?.is_none());
+    }
+    assert_eq!(TEST_REJECTIONS.get() - before, 0);
+    for (id, generation, lease) in leases {
+        {
+            let registry = host.inner.runtimes.read().await;
+            assert!(registry.unloading_mutations.contains_key(&generation));
+            assert!(registry.unloading_exits.contains_key(&generation));
+        }
+        drop(lease);
+        // A subsequent unload drives the draining instance to exit proof.
+        host.unload_runtime(id).await;
+        let registry = host.inner.runtimes.read().await;
+        assert!(!registry.unloading_mutations.contains_key(&generation));
+        assert!(!registry.unloading_exits.contains_key(&generation));
+    }
+    assert!(bridge.runtime_for_mutation(&reservation).await?.is_none());
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn unload_runtime_only_removes_targeted_agent() {
     let (_home, host) = test_host();
     host.create_named_agent("alpha", None).await.unwrap();

@@ -474,7 +474,7 @@ impl super::RuntimeHandle {
         _record_limit: usize,
         _byte_limit: usize,
     ) -> Result<Option<TaskRecoveryQueries>> {
-        reservation.validate_owner(&self.inner.mutation_owner)?;
+        reservation.validate_owner(&self.inner.mutation_owner, "task_recovery_queries")?;
         let mut roles = self.inner.task_queries.recovery_snapshot(
             reservation.agent_id(),
             reservation.identity_incarnation(),
