@@ -192,7 +192,7 @@ test("Quick Switcher finds and switches agents, respects clear/option Tab+Enter 
   await expect(page).toHaveURL(/\/settings\?tab=providers/);
 });
 
-test("Quick Switcher message search fallback fires once and does not replay stale query after manual search B + leave + return", async ({ page }) => {
+test("Quick Switcher message search fallback handles consecutive searches without leaving /search and does not replay stale query after manual search + leave + return", async ({ page }) => {
   await setupMultiAgentFixture(page);
   const recordedSearchQueries: string[] = [];
   await page.route("**/api/search", async (route) => {
@@ -204,7 +204,19 @@ test("Quick Switcher message search fallback fires once and does not replay stal
       json: {
         query,
         limit: 20,
-        results: [],
+        results: [
+          {
+            agent_id: "bootstrap-agent",
+            result_type: "message",
+            kind: "message",
+            preview: `match for ${query}`,
+            created_at: "2026-12-15T10:00:00Z",
+            locator: {
+              evidence_id: `ev-${query}`,
+              source_ref: `message:${query}`,
+            },
+          },
+        ],
         index_status: {
           freshness: "fresh",
           cursor: 1,
@@ -223,10 +235,11 @@ test("Quick Switcher message search fallback fires once and does not replay stal
   await page.goto("/agents/bootstrap-agent/conversation");
   await expect(page.locator(".sidebar .agent-row")).toHaveCount(3);
 
-  // Trigger message search fallback for query A ("alpha-query") from Quick Switcher
+  // 1. Trigger message search fallback for query A ("alpha-query") from Quick Switcher
   await page.keyboard.press("ControlOrMeta+k");
   const dialog = page.getByRole("dialog", { name: "Quick switcher" });
   const switcherInput = dialog.getByRole("combobox");
+  await expect(switcherInput).toBeFocused();
   await switcherInput.fill("alpha-query");
   await expect(dialog.locator('[data-switcher-active="true"]')).toHaveAttribute("data-switcher-action", "search-messages");
   await page.keyboard.press("Enter");
@@ -235,26 +248,44 @@ test("Quick Switcher message search fallback fires once and does not replay stal
   await expect(page).toHaveURL(/\/search\?q=alpha-query/);
   const searchInput = page.locator(".search-query input");
   await expect(searchInput).toHaveValue("alpha-query");
+  await expect(page.locator(".search-result-card")).toContainText("match for alpha-query");
   await expect.poll(() => recordedSearchQueries.length).toBe(1);
   expect(recordedSearchQueries).toEqual(["alpha-query"]);
 
-  // Manually search B ("beta-query")
+  // 2. Without leaving /search, trigger a second consecutive Quick Switcher search ("omega-query")
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(dialog).toBeVisible();
+  await expect(switcherInput).toBeFocused();
+  await switcherInput.fill("omega-query");
+  await expect(dialog.locator('[data-switcher-active="true"]')).toHaveAttribute("data-switcher-action", "search-messages");
+  await page.keyboard.press("Enter");
+
+  await expect(dialog).toBeHidden();
+  await expect(page).toHaveURL(/\/search\?q=omega-query/);
+  await expect(searchInput).toHaveValue("omega-query");
+  await expect(page.locator(".search-result-card")).toContainText("match for omega-query");
+  await expect.poll(() => recordedSearchQueries.length).toBe(2);
+  expect(recordedSearchQueries).toEqual(["alpha-query", "omega-query"]);
+
+  // 3. Manually search B ("beta-query")
   await searchInput.fill("beta-query");
   await searchInput.press("Enter");
   await expect(page).toHaveURL(/\/search\?q=beta-query/);
-  await expect.poll(() => recordedSearchQueries.length).toBe(2);
-  expect(recordedSearchQueries).toEqual(["alpha-query", "beta-query"]);
+  await expect(page.locator(".search-result-card")).toContainText("match for beta-query");
+  await expect.poll(() => recordedSearchQueries.length).toBe(3);
+  expect(recordedSearchQueries).toEqual(["alpha-query", "omega-query", "beta-query"]);
 
-  // Leave SearchPage to an agent, then return via Cmd/Ctrl+Shift+F
+  // 4. Leave SearchPage to an agent, then return via Cmd/Ctrl+Shift+F -> no replay of earlier Quick Switcher queries
   await page.locator('.sidebar .agent-row[data-sidebar-agent-id="holon-qa"]').click();
   await expect(page).toHaveURL(/\/agents\/holon-qa\/conversation/);
 
   await page.keyboard.press("ControlOrMeta+Shift+f");
   await expect(page).toHaveURL(/\/search\?q=beta-query/);
   await expect(page.locator(".search-query input")).toHaveValue("beta-query");
-  // Wait briefly to confirm no delayed replay of "alpha-query" occurs
+  await expect(page.locator(".search-result-card")).toContainText("match for beta-query");
+  // Wait briefly to confirm no delayed replay of "alpha-query" or "omega-query" occurs
   await page.waitForTimeout(150);
-  expect(recordedSearchQueries).toEqual(["alpha-query", "beta-query"]);
+  expect(recordedSearchQueries).toEqual(["alpha-query", "omega-query", "beta-query"]);
 });
 
 test("Alt+Up/Down preserves editable native input, cycles agents outside inputs, sidebar filter guards modifiers & exposes active item, and dialogs block Cmd/Ctrl+K", async ({ page }) => {

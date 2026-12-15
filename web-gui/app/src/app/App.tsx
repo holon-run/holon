@@ -172,6 +172,7 @@ export function App() {
   const [recentAgentIds, setRecentAgentIds] = useState<string[]>(() => readRecentAgentIds());
   const [composerFocusRequest, setComposerFocusRequest] = useState<{ agentId: string; nonce: number } | undefined>();
   const [externalSearchQuery, setExternalSearchQuery] = useState<{ text: string; nonce: number } | undefined>();
+  const externalSearchNonceRef = useRef(0);
   const applePlatform = useMemo(() => isApplePlatform(), []);
   const [sidebarWorkspaceFilter, setSidebarWorkspaceFilter] = useState(ALL_WORKSPACES_FILTER);
   const [subtreeOpenByRootId, setSubtreeOpenByRootId] = useState<Record<string, boolean>>({});
@@ -631,7 +632,8 @@ export function App() {
       if (initialQuery !== undefined) {
         const trimmed = initialQuery.trim();
         searchRouteQuery.current = trimmed ? { q: trimmed } : {};
-        setExternalSearchQuery((prev) => ({ text: trimmed, nonce: (prev?.nonce ?? 0) + 1 }));
+        const nextNonce = ++externalSearchNonceRef.current;
+        setExternalSearchQuery({ text: trimmed, nonce: nextNonce });
       } else if (route === "search") {
         searchRouteQuery.current = searchQueryForLocation(window.location);
       }
