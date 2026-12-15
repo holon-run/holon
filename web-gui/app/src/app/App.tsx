@@ -16,13 +16,16 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
+  Boxes,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Copy,
   Check,
   Folder,
   LayoutDashboard,
+  LayoutTemplate,
   LoaderCircle,
   LogOut,
   Menu,
@@ -99,15 +102,6 @@ import { isPlainLeftClick, pathForRoute, pushBrowserRoute, replaceBrowserRoute, 
 const primaryGlobalRoutes: Array<{ key: RouteKey; activeRoutes: RouteKey[]; labelKey: string; icon: LucideIcon }> = [
   { key: "dashboard", activeRoutes: ["dashboard"], labelKey: "nav.dashboard", icon: LayoutDashboard },
   { key: "search", activeRoutes: ["search"], labelKey: "nav.search", icon: SearchIcon },
-];
-
-const secondaryGlobalRoutes: Array<{ key: RouteKey; activeRoutes: RouteKey[]; labelKey: string; icon: LucideIcon }> = [
-  {
-    key: "settings",
-    activeRoutes: ["settings", "skills", "skillDetail", "templates", "templateDetail"],
-    labelKey: "nav.settings",
-    icon: SettingsIcon,
-  },
 ];
 
 const APP_WINDOW_TITLE = "Holon";
@@ -1279,25 +1273,22 @@ export function App() {
         </section>
 
         <div className="sidebar-bottom">
-          <ConnectionStatus connection={bootstrap.connection} loading={loading} onRetry={() => refresh()} />
-          <nav className="global-nav secondary-global-nav" aria-label={t("app.systemNav")}>
-            {secondaryGlobalRoutes.map((item) => {
-              const isActive = item.activeRoutes.includes(route);
-              return (
-                <button
-                  className={isActive ? "is-active" : ""}
-                  key={item.key}
-                  type="button"
-                  aria-label={t(item.labelKey)}
-                  title={t(item.labelKey)}
-                  onClick={() => navigateRoute(item.key)}
-                >
-                  <item.icon size={15} />
-                  <strong>{t(item.labelKey)}</strong>
-                </button>
-              );
-            })}
-          </nav>
+          <ConnectionStatus
+            connection={bootstrap.connection}
+            loading={loading}
+            route={route}
+            activeSettingsTab={activeSettingsTab}
+            onRetry={() => refresh()}
+            onOpenSettings={() => {
+              if (route === "settings" && (activeSettingsTab === "skills" || activeSettingsTab === "templates")) {
+                openSettingsTab("general");
+              } else {
+                navigateRoute("settings");
+              }
+            }}
+            onOpenSkills={() => openSettingsTab("skills")}
+            onOpenTemplates={() => openSettingsTab("templates")}
+          />
         </div>
       </aside>
       {mobileNavOpen ? (
@@ -1866,10 +1857,24 @@ function BootstrappingPage() {
   );
 }
 
-function ConnectionStatus({ connection, loading, onRetry }: {
+function ConnectionStatus({
+  connection,
+  loading,
+  route,
+  activeSettingsTab,
+  onRetry,
+  onOpenSettings,
+  onOpenSkills,
+  onOpenTemplates,
+}: {
   connection: RuntimeConnection;
   loading: boolean;
+  route: RouteKey;
+  activeSettingsTab: SettingsTabKey;
   onRetry: () => Promise<void>;
+  onOpenSettings: () => void;
+  onOpenSkills: () => void;
+  onOpenTemplates: () => void;
 }) {
   const { t } = useTranslation();
   const currentUser = useRuntimeStore((state) => state.currentUser);
@@ -1885,6 +1890,10 @@ function ConnectionStatus({ connection, loading, onRetry }: {
   const addressLabel = location.loopback ? `${t("connection.localAddress")} · ${location.host}` : location.host;
   const status = loading ? t("connection.connecting")
     : connection.error ? t("connection.disconnected") : t("connection.connected");
+  const isSkillsActive = (route === "settings" && activeSettingsTab === "skills") || route === "skills" || route === "skillDetail";
+  const isTemplatesActive = (route === "settings" && activeSettingsTab === "templates") || route === "templates" || route === "templateDetail";
+  const isSettingsActive = route === "settings" && !isSkillsActive && !isTemplatesActive;
+  const isSystemRoute = isSettingsActive || isSkillsActive || isTemplatesActive;
 
   useEffect(() => {
     if (!open) return;
@@ -1907,35 +1916,80 @@ function ConnectionStatus({ connection, loading, onRetry }: {
 
   return (
     <div className="connection-switcher is-popover" ref={panelRef}>
-      <button className={`connection-status${connection.error ? " is-error" : ""}`} type="button" ref={triggerRef}
-        aria-expanded={open} aria-haspopup="dialog" aria-controls="connection-panel"
-        aria-label={`${t("connection.title")}: ${status} · ${addressLabel}`}
-        title={`${status} · ${addressLabel}`} onClick={() => setOpen(!open)}>
-        <span className={`runtime-dot ${loading ? "connecting" : connection.error ? "error" : ""}`} />
-        <span className="connection-status-label">{status}</span>
+      <button
+        className={`connection-status${connection.error ? " is-error" : ""}${isSystemRoute ? " is-active" : ""}`}
+        type="button"
+        ref={triggerRef}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        aria-controls="connection-panel"
+        aria-label={`${t("nav.settings")} · ${t("connection.title")}: ${status} · ${addressLabel}`}
+        title={`${t("nav.settings")} · ${status} · ${addressLabel}`}
+        onClick={() => setOpen(!open)}
+      >
+        <span className="connection-status-lead">
+          <SettingsIcon size={15} aria-hidden="true" />
+          <span className="connection-status-title">{t("nav.settings")}</span>
+        </span>
+        <span className="connection-status-tail">
+          <span className={`runtime-dot ${loading ? "connecting" : connection.error ? "error" : ""}`} />
+          {connection.error || loading ? (
+            <span className="connection-status-label">{status}</span>
+          ) : null}
+          <ChevronUp size={13} aria-hidden="true" className={`connection-status-chevron${open ? " is-open" : ""}`} />
+        </span>
       </button>
       {open ? (
         <div className="connection-panel" id="connection-panel" role="dialog" aria-label={t("connection.title")}>
-          <div className="connection-panel-head">
-            <div><strong>{t("connection.title")}</strong><span>{t("connection.locked")}</span></div>
-            <button type="button" ref={closeRef} aria-label={t("connection.closePanel")}
-              onClick={() => { setOpen(false); triggerRef.current?.focus(); }}>×</button>
+          <nav className="connection-panel-nav" aria-label={t("app.systemNav")}>
+            <button
+              type="button"
+              className={`connection-panel-nav-item${isSettingsActive ? " is-active" : ""}`}
+              onClick={() => { setOpen(false); onOpenSettings(); }}
+            >
+              <SettingsIcon size={15} aria-hidden="true" />
+              <span>{t("nav.settings")}</span>
+            </button>
+            <button
+              type="button"
+              className={`connection-panel-nav-item${isSkillsActive ? " is-active" : ""}`}
+              onClick={() => { setOpen(false); onOpenSkills(); }}
+            >
+              <Boxes size={15} aria-hidden="true" />
+              <span>{t("nav.skills")}</span>
+            </button>
+            <button
+              type="button"
+              className={`connection-panel-nav-item${isTemplatesActive ? " is-active" : ""}`}
+              onClick={() => { setOpen(false); onOpenTemplates(); }}
+            >
+              <LayoutTemplate size={15} aria-hidden="true" />
+              <span>{t("nav.templates")}</span>
+            </button>
+          </nav>
+
+          <div className="connection-panel-section">
+            <div className="connection-panel-head">
+              <div><strong>{t("connection.title")}</strong><span>{t("connection.locked")}</span></div>
+              <button type="button" ref={closeRef} aria-label={t("connection.closePanel")}
+                onClick={() => { setOpen(false); triggerRef.current?.focus(); }}>×</button>
+            </div>
+            <div className="connection-site">
+              <span>{t("connection.currentServer")}</span>
+              <strong>{location.origin}</strong>
+            </div>
+            <div className="connection-health" role="status">
+              <span className={`runtime-dot ${loading ? "connecting" : connection.error ? "error" : ""}`} />
+              <span>{status}</span>
+            </div>
+            {connection.error ? <p className="connection-error">{t("connection.unavailable")}</p> : null}
+            {retryError ? <p className="connection-error" role="alert">{t("connection.retryFailed")}</p> : null}
+            <Button variant="outline" size="sm" disabled={loading} onClick={() => {
+              setRetryError(false);
+              void onRetry().catch(() => setRetryError(true));
+            }}><RefreshCw size={14} />{t("connection.retry")}</Button>
+            {!unauthenticatedLocal ? <SessionLogout /> : null}
           </div>
-          <div className="connection-site">
-            <span>{t("connection.currentServer")}</span>
-            <strong>{location.origin}</strong>
-          </div>
-          <div className="connection-health" role="status">
-            <span className={`runtime-dot ${loading ? "connecting" : connection.error ? "error" : ""}`} />
-            <span>{status}</span>
-          </div>
-          {connection.error ? <p className="connection-error">{t("connection.unavailable")}</p> : null}
-          {retryError ? <p className="connection-error" role="alert">{t("connection.retryFailed")}</p> : null}
-          <Button variant="outline" size="sm" disabled={loading} onClick={() => {
-            setRetryError(false);
-            void onRetry().catch(() => setRetryError(true));
-          }}><RefreshCw size={14} />{t("connection.retry")}</Button>
-          {!unauthenticatedLocal ? <SessionLogout /> : null}
         </div>
       ) : null}
     </div>
