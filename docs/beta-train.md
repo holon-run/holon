@@ -87,6 +87,18 @@ keeps its `v` prefix, the GHCR image tag does not. Record the deployment's
 digest for that tag: the publish job's `docker buildx imagetools create` re-tag
 produces a fresh index digest, so compare the platform manifest, not the index.
 
+Which digest the deployment reports depends on how the image is referenced. A
+digest reference (`ghcr.io/holon-run/holon@sha256:...`) reports the
+`linux/amd64` manifest digest; a tag reference
+(`ghcr.io/holon-run/holon:0.64.0-beta.20261214`) reports the image index
+digest. Compare the reported value literally against the published tag: it
+must equal the published `linux/amd64` manifest digest for a digest
+reference, or the published index digest for a tag reference. In the
+tag-reference case, also confirm that the published index's `linux/amd64`
+child manifest equals the published `linux/amd64` manifest digest. Any other
+value fails the canary; a rebuilt or derived image always fails it, because
+it produces a digest that matches no published tag.
+
 ```bash
 scripts/demo-trial.sh discover            # project/environment/service for demo.holon.run
 scripts/demo-trial.sh upgrade --image ghcr.io/holon-run/holon:0.62.0-beta.20261124
