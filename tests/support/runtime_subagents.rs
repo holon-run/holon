@@ -445,7 +445,11 @@ pub async fn parent_continues_processing_while_private_child_runs() -> Result<()
 }
 
 pub async fn subagent_task_status_exposes_live_and_terminal_child_observability() -> Result<()> {
-    let host = RuntimeHost::new_with_provider(test_config(), Arc::new(DelegatedBoundaryProvider))?;
+    let provider = Arc::new(HeldChildProvider::new(&[
+        "slow child result",
+        "parent handled child result",
+    ]));
+    let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
 
     let task = runtime
@@ -456,6 +460,19 @@ pub async fn subagent_task_status_exposes_live_and_terminal_child_observability(
             holon::types::ChildAgentWorkspaceMode::Inherit,
         )
         .await?;
+    let release_guard = ReleaseFirstTurnGuard(provider.clone());
+
+    if let Err(error) = provider
+        .wait_for_first_turn_started(Duration::from_secs(10))
+        .await
+    {
+        return Err(error.context(format!(
+            "child did not reach provider; data_dir={:?}; task={:?}; parent={:?}",
+            runtime.storage().data_dir(),
+            runtime.task_status_snapshot(&task.id).await,
+            runtime.agent_summary().await,
+        )));
+    }
 
     wait_until_async_for(Duration::from_secs(30), || {
         let runtime = runtime.clone();
@@ -500,6 +517,8 @@ pub async fn subagent_task_status_exposes_live_and_terminal_child_observability(
         live_child.phase,
         ChildAgentPhase::Running | ChildAgentPhase::Waiting
     ));
+
+    drop(release_guard);
 
     wait_until_async_for(Duration::from_secs(30), || {
         let runtime = runtime.clone();

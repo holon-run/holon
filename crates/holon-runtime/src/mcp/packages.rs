@@ -1448,7 +1448,7 @@ pub async fn inspect_installed(
     Ok((package, document, operations))
 }
 
-#[cfg(test)]
+#[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests {
     use super::*;
     use axum::response::IntoResponse;
