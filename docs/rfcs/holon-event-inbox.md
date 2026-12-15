@@ -613,7 +613,8 @@ entirely by `inbox.db`:
     `"default"`) and returns its full `webhook_url`.
   - `holon inbox webhook [--agent <id>] list`
     (`GET /api/control/agents/{agent_id}/inbox/webhooks`): lists bindings with
-    `token_fingerprint`, window settings, health, and configured `filters`
+    `token_fingerprint`, window settings, health, optional UTC RFC 3339 binding
+    `created_at`/`updated_at` timestamps, and configured `filters`
     (`GET` never returns plain tokens or URLs).
   - `holon inbox webhook [--agent <id>] rotate [--name default]`
     (`POST /api/control/agents/{agent_id}/inbox/webhooks/rotate`, `Cache-Control: no-store`):

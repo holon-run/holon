@@ -10,7 +10,7 @@ import type { TaskSummary, TaskTargetRef } from "../../runtime/types";
 import { ArrowLeft, Minimize2, X } from "lucide-react";
 import { ActivityInspectorPanel, activityInspectorTitle } from "../inspector/ActivityInspectorPanel";
 import { AgentConnectorManagerPanel } from "./AgentConnectorManagerPanel";
-import { AgentWebhookManagerPanel } from "./AgentWebhookManagerPanel";
+import { AgentWebhookManagerPanel, getWebhookConnectionSessionKey } from "./AgentWebhookManagerPanel";
 import { AgentOverviewPanel, AgentSkillManagerPanel, ToolExecutionDetailPanel, WorkItemDetailPanel } from "./AgentOverviewPanel";
 import { TaskDetailPanel } from "./TaskDetailPanel";
 import { FileBrowserPanel, type FileBrowserSnapshot, type FileRevision } from "./FileBrowserPanel";
@@ -137,6 +137,8 @@ export function RightSidePanel({
 }: RightSidePanelProps) {
   const { t } = useTranslation();
   const resourceRefresh = useRuntimeStore((state) => state.sessionsByAgentId[agent.id]?.resourceRefresh);
+  const discoveryIdentity = useRuntimeStore((state) => state.discovery?.identity);
+  const connectionSessionKey = getWebhookConnectionSessionKey(connection, discoveryIdentity);
   useEffect(() => {
     if (open) refreshSelectedAgentResources(agent.id);
   }, [open, agent.id, agent.incarnation]);
@@ -346,7 +348,7 @@ export function RightSidePanel({
     setShowConnectorManager(false);
     setShowWebhookManager(false);
     setShowRuntimeTrace(false);
-  }, [agent.id, activeView.kind]);
+  }, [agent.id, activeView.kind, connectionSessionKey]);
 
   useEffect(() => {
     if (!runtimeTraceEnabled) setShowRuntimeTrace(false);
@@ -506,6 +508,7 @@ export function RightSidePanel({
           />
         ) : webhookManagerActive ? (
           <AgentWebhookManagerPanel
+            key={`${connectionSessionKey}::${agent.id}`}
             agentId={agent.id}
             connection={connection}
           />

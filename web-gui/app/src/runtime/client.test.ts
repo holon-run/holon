@@ -2602,6 +2602,36 @@ describe("connector and credential control client methods", () => {
                 callback_base_url_is_loopback: true,
                 gap_detected: false,
                 last_error: null,
+                created_at: "2026-12-14T11:14:53.123456Z",
+                updated_at: "2026-12-14T12:00:00Z",
+              },
+              {
+                binding_id: "wh:legacy",
+                webhook_name: "legacy-hook",
+                status: "active",
+                generation: 1,
+                notify_policy: "quiet",
+                quiet_window_ms: 0,
+                max_hold_ms: 0,
+                token_fingerprint: "iwh_legacy_fp001",
+                callback_base_url_is_loopback: true,
+                gap_detected: false,
+                last_error: null,
+              },
+              {
+                binding_id: "wh:bad-ts",
+                webhook_name: "bad-ts-hook",
+                status: "degraded",
+                generation: 1,
+                notify_policy: "coalesced",
+                quiet_window_ms: 0,
+                max_hold_ms: 0,
+                token_fingerprint: "iwh_badts_fp0001",
+                callback_base_url_is_loopback: true,
+                gap_detected: false,
+                last_error: "delivery failed",
+                created_at: "not-a-timestamp",
+                updated_at: "2026-02-30T10:00:00Z",
               },
             ],
           }),
@@ -2668,7 +2698,7 @@ describe("connector and credential control client methods", () => {
 
     const listed = await client.listAgentInboxWebhooks("agent-a");
     expect(listed.callbackBaseUrlIsLoopback).toBe(true);
-    expect(listed.items).toHaveLength(1);
+    expect(listed.items).toHaveLength(3);
     expect(listed.items[0]).toMatchObject({
       bindingId: "wh:1",
       webhookName: "ci-hook",
@@ -2676,6 +2706,20 @@ describe("connector and credential control client methods", () => {
       quietWindowMs: 2000,
       maxHoldMs: 10000,
       tokenFingerprint: "iwh_deadbeef1234",
+      createdAt: "2026-12-14T11:14:53.123456Z",
+      updatedAt: "2026-12-14T12:00:00Z",
+    });
+    // Older daemon without timestamp fields maps cleanly to null without inferring.
+    expect(listed.items[1]).toMatchObject({
+      bindingId: "wh:legacy",
+      createdAt: null,
+      updatedAt: null,
+    });
+    // Invalid or impossible RFC 3339 timestamps map to null.
+    expect(listed.items[2]).toMatchObject({
+      bindingId: "wh:bad-ts",
+      createdAt: null,
+      updatedAt: null,
     });
 
     const ensured = await client.ensureAgentInboxWebhook("agent-a", {
@@ -2686,6 +2730,7 @@ describe("connector and credential control client methods", () => {
     });
     expect(ensured.webhookUrl).toBe("https://runtime.example/api/inbox/webhooks/iwh_secret_created");
     expect(ensured.generation).toBe(1);
+    expect(ensured.rotated).toBe(false);
 
     const rotated = await client.rotateAgentInboxWebhook("agent-a", "ci-hook");
     expect(rotated.rotated).toBe(true);
@@ -2694,5 +2739,44 @@ describe("connector and credential control client methods", () => {
     const revoked = await client.revokeAgentInboxWebhook("agent-a", "ci-hook");
     expect(revoked.status).toBe("revoked");
     expect(revoked.generation).toBe(3);
+  });
+
+  it("propagates HTTP errors from inbox webhook list, ensure, rotate, and revoke", async () => {
+    const jsonHeaders = { "content-type": "application/json" };
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/inbox/webhooks")) {
+        return new Response(JSON.stringify({ ok: false, error: "list unavailable" }), {
+          status: 503,
+          headers: jsonHeaders,
+        });
+      }
+      if (url.endsWith("/inbox/webhooks/ensure")) {
+        return new Response(JSON.stringify({ ok: false, error: "forbidden" }), {
+          status: 403,
+          headers: jsonHeaders,
+        });
+      }
+      if (url.endsWith("/inbox/webhooks/rotate")) {
+        return new Response(JSON.stringify({ ok: false, error: "binding not found" }), {
+          status: 404,
+          headers: jsonHeaders,
+        });
+      }
+      if (url.endsWith("/inbox/webhooks/revoke")) {
+        return new Response(JSON.stringify({ ok: false, error: "already revoked" }), {
+          status: 409,
+          headers: jsonHeaders,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const client = createRuntimeClient({ mode: "remote", baseUrl: "http://example.test:7878", fetchImpl });
+
+    await expect(client.listAgentInboxWebhooks("agent-a")).rejects.toThrow(/503|list unavailable/i);
+    await expect(client.ensureAgentInboxWebhook("agent-a", { name: "ci" })).rejects.toThrow(/forbidden/i);
+    await expect(client.rotateAgentInboxWebhook("agent-a", "ci")).rejects.toThrow(/binding not found/i);
+    await expect(client.revokeAgentInboxWebhook("agent-a", "ci")).rejects.toThrow(/already revoked/i);
   });
 });

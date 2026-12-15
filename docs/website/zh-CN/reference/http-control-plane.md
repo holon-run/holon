@@ -834,13 +834,16 @@ Agent。需要标准控制平面认证。对非 ACP Agent 调用或传入格式�
 
 列出脱敏后的 Webhook 绑定元数据（`binding_id`、`webhook_name`、`status`、
 `generation`、`notify_policy`、`quiet_window_ms`、`max_hold_ms`、
-`token_fingerprint` 与 `callback_base_url_is_loopback`），不会返回明文 token。
+`token_fingerprint`、`callback_base_url_is_loopback`，以及可选的 UTC RFC 3339
+绑定时间戳 `created_at` 与 `updated_at`），不会返回明文 token。`created_at` 与
+`updated_at` 表示绑定的真实创建时间与最近更新时间，不代表 token 签发时间。
 
-**`POST /api/control/agents/:id/inbox/webhooks/ensure`** — 获取或按需创建收件箱 Webhook URL
+**`POST /api/control/agents/:id/inbox/webhooks/ensure`** — 创建或更新收件箱 Webhook URL
 
-幂等返回或创建指定名称的 Webhook 绑定（`name` 默认 `"default"`，`policy` 默认
+幂等创建或更新指定名称的 Webhook 绑定（`name` 默认 `"default"`，`policy` 默认
 `"coalesced"`，可选 `"coalesced"` 或 `"quiet"`，`quiet_window_ms` 与 `max_hold_ms`
-默认 `0`）。可传可选的 `filters` 对象，其中 `receive`（保留）与 `wake`（主动唤醒）
+默认 `0`）。提交已存在的活跃名称会更新其配置并复用现有 token（`rotated: false`），
+不能当作只读查询；首次创建或重新启用已吊销绑定时会签发新 token（`rotated: true`）。可传可选的 `filters` 对象，其中 `receive`（保留）与 `wake`（主动唤醒）
 各自是一条可选规则。每条规则可包含可选的 `include` 与 `exclude` 匹配对象，匹配对象可含
 `group_key` 与 `event_name` 字符串数组。匹配为精确匹配，区分大小写且不做裁剪：同一字段
 内的多个值按 OR 组合，匹配对象中出现的字段按 AND 组合，指定字段只有在事件携带对应元数据

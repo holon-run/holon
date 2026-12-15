@@ -1762,7 +1762,7 @@ export interface paths {
         };
         /**
          * List inbox webhooks
-         * @description Sanitized listing of the target agent's dedicated inbox webhook bindings: binding IDs, names, status, generation, window policy, token fingerprints, and health. Never returns tokens or webhook URLs.
+         * @description Sanitized listing of the target agent's dedicated inbox webhook bindings: binding IDs, names, status, generation, window policy, token fingerprints, optional UTC RFC 3339 binding created_at/updated_at timestamps, and health. Never returns tokens or webhook URLs.
          */
         get: operations["listInboxWebhooks"];
         put?: never;
@@ -1784,7 +1784,7 @@ export interface paths {
         put?: never;
         /**
          * Ensure inbox webhook
-         * @description Idempotently create or update a named inbox webhook binding and return its capability webhook_url. A previously revoked binding is reactivated with a generation bump and a fresh token. The response contains the sensitive webhook_url and uses Cache-Control: no-store.
+         * @description Idempotently create or update a named inbox webhook binding and return its capability webhook_url. Submitting an existing active binding updates its settings and reuses the current token (rotated=false); creating a new binding or reactivating a revoked binding issues a new token (rotated=true). The response contains the sensitive webhook_url and uses Cache-Control: no-store.
          */
         post: operations["ensureInboxWebhook"];
         delete?: never;
@@ -8801,6 +8801,8 @@ export interface components {
             items: {
                 binding_id: string;
                 callback_base_url_is_loopback: boolean;
+                /** Format: date-time */
+                created_at?: string | null;
                 /** @description Independent exact filters on the normalized metadata of one binding. */
                 filters?: {
                     receive?: {
@@ -8837,6 +8839,8 @@ export interface components {
                 /** @enum {string} */
                 status: "opening" | "active" | "paused" | "revoked" | "degraded";
                 token_fingerprint: string;
+                /** Format: date-time */
+                updated_at?: string | null;
                 webhook_name: string;
             }[];
             ok: boolean;

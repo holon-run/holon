@@ -872,6 +872,8 @@ export interface AgentInboxWebhookSummary {
   callbackBaseUrlIsLoopback: boolean;
   gapDetected: boolean;
   lastError: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
 }
 
 export interface AgentInboxWebhookListResult {

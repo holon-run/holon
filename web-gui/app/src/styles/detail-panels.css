@@ -1639,6 +1639,17 @@
   background: color-mix(in srgb, var(--warning, #d97706) 10%, var(--surface));
   color: var(--text);
 }
+.agent-webhook-notice.is-error {
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--line));
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+  color: var(--text);
+  flex-direction: column;
+}
+.agent-webhook-notice-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
 .agent-webhook-secret-card {
   display: flex;
   flex-direction: column;
@@ -1691,7 +1702,7 @@
 }
 .agent-webhook-meta {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
   gap: 8px;
   margin: 0;
   font-size: 11.5px;

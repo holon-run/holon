@@ -148,6 +148,27 @@ fn workspace_routes_declare_one_required_string_workspace_path_parameter() {
 }
 
 #[test]
+fn inbox_webhook_list_metadata_exposes_optional_rfc3339_timestamps() {
+    let openapi = holon::openapi::generate_openapi_json();
+    let item = &openapi["components"]["schemas"]["InboxWebhookListResponse"]["properties"]["items"]
+        ["items"];
+    let required = item["required"]
+        .as_array()
+        .expect("InboxWebhookMetadata required list");
+    for field in ["created_at", "updated_at"] {
+        let property = &item["properties"][field];
+        assert_eq!(
+            property["format"], "date-time",
+            "{field} must declare RFC 3339 date-time format"
+        );
+        assert!(
+            !required.iter().any(|name| name == field),
+            "{field} must remain optional for compatibility with older runtimes"
+        );
+    }
+}
+
+#[test]
 fn openapi_snapshot_matches_generated_schema() {
     let live = serde_json::to_string_pretty(&holon::openapi::generate_openapi_json())
         .expect("serialize generated OpenAPI");

@@ -569,6 +569,60 @@ type ConnectorBindingRemoveDto = components["schemas"]["ConnectorBindingRemoveRe
 type AgentConnectorListDto = components["schemas"]["McpInstallationListResponse"];
 type AgentConnectorToolListDto = components["schemas"]["McpToolListResponse"];
 type InboxSubscriptionListDto = components["schemas"]["InboxMcpSubscriptionListResponse"];
+const RFC3339_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+
+export function parseRfc3339Timestamp(value: unknown): Date | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  const match = RFC3339_TIMESTAMP_RE.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const offsetSign = match[8];
+  const offsetHours = match[9] ? Number(match[9]) : 0;
+  const offsetMinutes = match[10] ? Number(match[10]) : 0;
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    offsetHours > 23 ||
+    offsetMinutes > 59
+  ) {
+    return null;
+  }
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const milliseconds = match[7] ? Number(match[7].slice(0, 3).padEnd(3, "0")) : 0;
+  let epochMs = Date.UTC(year, month - 1, day, hour, minute, second, milliseconds);
+  if (offsetSign) {
+    const offsetMs = (offsetHours * 60 + offsetMinutes) * 60_000;
+    epochMs += offsetSign === "+" ? -offsetMs : offsetMs;
+  }
+  const parsed = new Date(epochMs);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+export function normalizeOptionalRfc3339Timestamp(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return parseRfc3339Timestamp(trimmed) ? trimmed : null;
+}
+
 type InboxWebhookListDto = components["schemas"]["InboxWebhookListResponse"];
 type InboxWebhookEnsureDto = components["schemas"]["InboxWebhookEnsureResponse"];
 type InboxWebhookRevokeDto = components["schemas"]["InboxWebhookRevokeResponse"];
@@ -1967,6 +2021,8 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
           callbackBaseUrlIsLoopback: item.callback_base_url_is_loopback,
           gapDetected: item.gap_detected,
           lastError: item.last_error ?? null,
+          createdAt: normalizeOptionalRfc3339Timestamp(item.created_at),
+          updatedAt: normalizeOptionalRfc3339Timestamp(item.updated_at),
         })),
       };
     },
