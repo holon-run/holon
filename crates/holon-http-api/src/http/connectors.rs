@@ -288,7 +288,7 @@ fn validate_credential_binding(
              granting the connector"
         )
     })?;
-    validate_http_connector_credential_profile(profile)
+    validate_http_connector_credential_profile(profile, &installation.transport)
 }
 
 fn get_installation<'a>(

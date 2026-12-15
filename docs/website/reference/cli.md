@@ -622,6 +622,16 @@ For local maintenance, stop the daemon first and use, for example,
 maintenance lock and never requests a reload. OAuth remains a local
 operator-only workflow and does not accept `--offline`.
 
+For manual OpenAPI credentials, use a dedicated profile and pipe JSON from a
+trusted secret manager into `holon config credentials --offline set billing-local
+--kind api_key --fields-json-stdin`. Supply `http_binding.target` (exact HTTPS
+base URL, or loopback HTTP), `http_binding.auth` (the complete `headers`
+declaration) and `fields` (one value per named field). Do not supply additional
+`headers`, material, or values on the command line. Check the target and
+templates on the controlling terminal before typing `yes`. Reconfirm whenever
+the target or mapping changes. Selecting the profile on an instance and
+granting agent access are separate steps.
+
 ```bash
 holon config credentials set --kind api_key --stdin deepseek
 # Paste key, press Enter, then Ctrl+D
