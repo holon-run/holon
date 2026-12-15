@@ -719,7 +719,9 @@ impl BuiltInModelCatalog {
         // A missing route policy must not turn them into a sibling-endpoint fallback.
         let reviewed_endpoint = match (model_ref.provider.as_str(), model_ref.model.as_str()) {
             ("opencode-go", "longcat-2.5") => Some("default"),
-            ("volcengine", "glm-5.4") => Some("plan"),
+            ("dashscope", "deepseek-v4.1-flash-1214") => Some("token-plan"),
+            ("volcengine", "glm-5.4" | "minimax-m4") => Some("plan"),
+            ("volcengine", "deepseek-v4.1-flash-1214" | "kimi-k3.1-pro") => Some("coding"),
             _ => None,
         };
         let model_builtin = model_builtin.filter(|_| {
@@ -1680,7 +1682,12 @@ fn borrowed_reasoning_effort_options(
                 matches!(endpoint.as_str(), "default" | "coding" | "plan")
             }) && !matches!(
                 model_ref.model.as_str(),
-                "kimi-k2.6" | "kimi-k2.7-code" | "kimi-k3.1-pro" | "deepseek-v4.1-flash-economy"
+                "kimi-k2.6"
+                    | "kimi-k2.7-code"
+                    | "kimi-k3.1-pro"
+                    | "deepseek-v4.1-flash-economy"
+                    | "deepseek-v4.1-flash-1214"
+                    | "minimax-m4"
             ) =>
         {
             &["low", "medium", "high"][..]

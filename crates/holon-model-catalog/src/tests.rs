@@ -964,6 +964,12 @@ fn chutes_catalog_tracks_the_public_live_model_directory() {
         ("moonshotai/Kimi-K2.6-TEE", 262_144, Some(65_535), true),
         ("zai-org/GLM-5.2-TEE", 1_048_576, Some(65_535), false),
         (
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+            1_048_576,
+            Some(393_216),
+            true,
+        ),
+        (
             "deepseek-ai/DeepSeek-V3.2-TEE",
             131_072,
             Some(65_536),
@@ -1956,13 +1962,10 @@ fn dashscope_plan_providers_share_canonical_models_with_exact_routes() {
         "dashscope@default/glm-5.3",
         "dashscope@default/deepseek-v4.1-flash",
         "dashscope@default/deepseek-v4.1-flash-1017",
-        "dashscope@default/deepseek-v4.1-flash-1214",
         "dashscope@default/deepseek-v4-pro-0813",
         "dashscope@coding-plan/deepseek-v4.1-flash",
         "dashscope@coding-plan/deepseek-v4.1-flash-1017",
         "dashscope@coding-plan-intl/deepseek-v4.1-flash-1017",
-        "dashscope@coding-plan/deepseek-v4.1-flash-1214",
-        "dashscope@coding-plan-intl/deepseek-v4.1-flash-1214",
         "dashscope@coding-plan/deepseek-v4-pro-0813",
         "dashscope@coding-plan/glm-5.2",
         "dashscope@coding-plan/glm-5.3",
@@ -2006,10 +2009,38 @@ fn dashscope_plan_providers_share_canonical_models_with_exact_routes() {
         .unwrap();
     assert!(december.capabilities.supports_reasoning);
     assert!(december.capabilities.image_input);
-    assert_eq!(december.context_window_tokens, None);
+    assert_eq!(december.context_window_tokens, Some(1_000_000));
     assert_eq!(december.default_max_output_tokens, None);
-    assert_eq!(december.max_output_tokens_upper_limit, None);
+    assert_eq!(december.max_output_tokens_upper_limit, Some(384_000));
     assert!(december.reasoning_effort_options.is_empty());
+
+    for endpoint in ["default", "coding-plan", "coding-plan-intl"] {
+        assert_no_plan_fallback(
+            &catalog,
+            &format!("dashscope@{endpoint}/deepseek-v4.1-flash-1214"),
+        );
+    }
+}
+
+fn assert_no_plan_fallback(catalog: &BuiltInModelCatalog, unsupported: &str) {
+    let route = ModelRouteRef::parse(unsupported).unwrap();
+    assert!(catalog.get_route(&route).is_none(), "{unsupported}");
+    let policy = catalog.resolve_route_policy(
+        &route,
+        &HashMap::new(),
+        &HashMap::new(),
+        None,
+        &base_context(),
+        8192,
+    );
+    assert_eq!(policy.context_window_tokens, None, "{unsupported}");
+    assert_eq!(policy.max_output_tokens_upper_limit, None, "{unsupported}");
+    assert!(!policy.capabilities.image_input, "{unsupported}");
+    assert_eq!(
+        policy.source,
+        ModelMetadataSource::UnknownFallback,
+        "{unsupported}"
+    );
 }
 
 #[test]
@@ -3033,6 +3064,9 @@ fn volcengine_reasoning_effort_options_follow_route_contract() {
     for route_ref in [
         "volcengine@coding/kimi-k3.1-pro",
         "volcengine@plan/kimi-k3.1-pro",
+        "volcengine@coding/deepseek-v4.1-flash-1214",
+        "volcengine@plan/deepseek-v4.1-flash-1214",
+        "volcengine@plan/minimax-m4",
     ] {
         let route = ModelRouteRef::parse(route_ref).unwrap();
         assert!(catalog.get_route(&route).is_some(), "{route_ref}");
@@ -3047,12 +3081,23 @@ fn volcengine_reasoning_effort_options_follow_route_contract() {
         assert_eq!(policy.context_window_tokens, None, "{route_ref}");
         assert_eq!(policy.max_output_tokens_upper_limit, None, "{route_ref}");
         assert_eq!(policy.runtime_max_output_tokens, 8192, "{route_ref}");
-        assert!(policy.capabilities.supports_reasoning, "{route_ref}");
+        assert!(policy.capabilities.image_input, "{route_ref}");
+        assert_eq!(
+            policy.capabilities.supports_reasoning,
+            !route_ref.ends_with("/minimax-m4"),
+            "{route_ref}"
+        );
         assert!(policy.reasoning_effort_options.is_empty(), "{route_ref}");
     }
-    assert!(catalog
-        .get_route(&ModelRouteRef::parse("volcengine@default/kimi-k3.1-pro").unwrap())
-        .is_none());
+    for unsupported in [
+        "volcengine@default/kimi-k3.1-pro",
+        "volcengine@default/deepseek-v4.1-flash-1214",
+        "volcengine@default/minimax-m4",
+        "volcengine@coding/minimax-m4",
+        "byteplus@coding/deepseek-v4.1-flash-1214",
+    ] {
+        assert_no_plan_fallback(&catalog, unsupported);
+    }
 }
 
 #[test]
@@ -3572,7 +3617,8 @@ fn tencent_tokenhub_catalog_tracks_current_language_and_image_understanding_mode
     // 2026-12-10: deepseek/deepseek-v4-flash-0731 (announcement 2496,
     // offline 2026-10-31) and deepseek/deepseek-v4-flash (announced listing
     // departure 2026-12-10) retired; deepseek/deepseek-v4-pro stays listed.
-    assert_eq!(models.len(), 39);
+    // 2026-12-16: five additions and two remaining Flash retirements.
+    assert_eq!(models.len(), 42);
     for model in &models {
         assert_eq!(model.source, ModelMetadataSource::ConservativeBuiltin);
         assert!(model.reasoning_effort_options.is_empty());

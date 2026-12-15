@@ -4239,6 +4239,77 @@
       "review": null
     },
     {
+      "route_ref": "chutes@default/deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+      "facts": {
+        "context_window_tokens": 1048576,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": 393216,
+        "prompt_budget_estimated_tokens": 996147,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": 1048576,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": 393216,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "model_builtin",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "derived",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "model_builtin",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "known",
+      "output_status": "known",
+      "review": null
+    },
+    {
       "route_ref": "chutes@default/google/gemma-4-31B-turbo-TEE",
       "facts": {
         "context_window_tokens": 131072,
@@ -10664,10 +10735,10 @@
     {
       "route_ref": "dashscope@token-plan/deepseek-v4.1-flash-1214",
       "facts": {
-        "context_window_tokens": null,
+        "context_window_tokens": 1000000,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
-        "prompt_budget_estimated_tokens": 128000,
+        "max_output_tokens_upper_limit": 384000,
+        "prompt_budget_estimated_tokens": 950000,
         "runtime_max_output_tokens": 8192,
         "capabilities": {
           "agent_turn": true,
@@ -10683,11 +10754,11 @@
       },
       "inputs": {
         "model": {
-          "context_window_tokens": null,
+          "context_window_tokens": 1000000,
           "effective_context_window_percent": 95,
           "auto_compact_token_limit": null,
           "default_max_output_tokens": null,
-          "max_output_tokens_upper_limit": null,
+          "max_output_tokens_upper_limit": 384000,
           "default_verbosity": null,
           "tool_output_truncation_estimated_tokens": 2500,
           "capabilities": {
@@ -10708,16 +10779,16 @@
           "fields": {
             "display_name": "model_builtin",
             "description": "model_builtin",
-            "context_window_tokens": "derived",
+            "context_window_tokens": "model_builtin",
             "effective_context_window_percent": "model_builtin",
             "auto_compact_token_limit": "derived",
-            "prompt_budget_estimated_tokens": "runtime_default",
+            "prompt_budget_estimated_tokens": "derived",
             "compaction_trigger_estimated_tokens": "derived",
             "compaction_keep_recent_estimated_tokens": "derived",
             "runtime_max_output_tokens": "runtime_default",
             "verbosity": "derived",
             "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "derived",
+            "max_output_tokens_upper_limit": "model_builtin",
             "agent_turn": "model_builtin",
             "parallel_tool_calls": "model_builtin",
             "image_input": "model_builtin",
@@ -10728,18 +10799,9 @@
           }
         }
       },
-      "context_status": "unknown",
-      "output_status": "unknown",
-      "review": {
-        "owner": "holon-model-provider",
-        "reviewed_at": "2026-12-15",
-        "reason": "Both Beijing Token Plan tiers list this exact snapshot but publish no plan-specific token limits. Neither the 1017 ceilings nor the generic API defaults apply as evidence.",
-        "recheck": "Check context and output independently when the plan publishes exact limits or alibaba-token-plan-cn adds this ID.",
-        "evidence": [
-          "models.dev/metadata-evidence.md",
-          "models.dev/endpoint-review.md"
-        ]
-      }
+      "context_status": "known",
+      "output_status": "known",
+      "review": null
     },
     {
       "route_ref": "dashscope@token-plan/glm-5",
@@ -29303,86 +29365,6 @@
       "review": null
     },
     {
-      "route_ref": "tencent-tokenhub@default/deepseek-v4-flash-202605",
-      "facts": {
-        "context_window_tokens": null,
-        "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
-        "prompt_budget_estimated_tokens": 128000,
-        "runtime_max_output_tokens": 8192,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": false,
-          "image_generation": false,
-          "supports_reasoning": true,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": []
-      },
-      "inputs": {
-        "model": {
-          "context_window_tokens": null,
-          "effective_context_window_percent": 95,
-          "auto_compact_token_limit": null,
-          "default_max_output_tokens": null,
-          "max_output_tokens_upper_limit": null,
-          "default_verbosity": null,
-          "tool_output_truncation_estimated_tokens": 2500,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": false,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          }
-        },
-        "route": {
-          "effective_context_window_percent": null,
-          "capabilities": {},
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "model_builtin",
-            "context_window_tokens": "derived",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "derived",
-            "prompt_budget_estimated_tokens": "runtime_default",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "runtime_default",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "derived",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "derived"
-          }
-        }
-      },
-      "context_status": "unknown",
-      "output_status": "unknown",
-      "review": {
-        "owner": "holon-model-provider",
-        "reviewed_at": "2026-12-01",
-        "reason": "Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment.",
-        "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
-        "evidence": [
-          "models.dev/endpoint-review.md",
-          "models.dev/metadata-evidence.md"
-        ]
-      }
-    },
-    {
       "route_ref": "tencent-tokenhub@default/deepseek-v4-pro",
       "facts": {
         "context_window_tokens": 1000000,
@@ -29802,7 +29784,7 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@default/deepseek/deepseek-flash",
+      "route_ref": "tencent-tokenhub@default/deepseek-v4.1-flash-1214",
       "facts": {
         "context_window_tokens": null,
         "default_max_output_tokens": null,
@@ -29812,7 +29794,7 @@
         "capabilities": {
           "agent_turn": true,
           "parallel_tool_calls": false,
-          "image_input": false,
+          "image_input": true,
           "image_generation": false,
           "supports_reasoning": true,
           "interactive_exec": false
@@ -29833,7 +29815,7 @@
           "capabilities": {
             "agent_turn": true,
             "image_generation": false,
-            "image_input": false,
+            "image_input": true,
             "interactive_exec": false,
             "parallel_tool_calls": false,
             "supports_reasoning": true
@@ -29872,8 +29854,8 @@
       "output_status": "unknown",
       "review": {
         "owner": "holon-model-provider",
-        "reviewed_at": "2026-12-01",
-        "reason": "Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment.",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@default/deepseek-v4.1-flash-1214: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
         "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
         "evidence": [
           "models.dev/endpoint-review.md",
@@ -29882,7 +29864,7 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@default/deepseek/deepseek-v4-flash-vision-exp",
+      "route_ref": "tencent-tokenhub@default/deepseek/deepseek-flash",
       "facts": {
         "context_window_tokens": null,
         "default_max_output_tokens": null,
@@ -30465,6 +30447,86 @@
         "owner": "holon-model-provider",
         "reviewed_at": "2026-12-01",
         "reason": "Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment.",
+        "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@default/glm-5.4",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@default/glm-5.4: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
         "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
         "evidence": [
           "models.dev/endpoint-review.md",
@@ -32434,6 +32496,246 @@
       }
     },
     {
+      "route_ref": "tencent-tokenhub@default/minimax-m4",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@default/minimax-m4: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
+        "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@default/minimax-m4-highspeed",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@default/minimax-m4-highspeed: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
+        "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@default/step-5",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@default/step-5: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
+        "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
       "route_ref": "tencent-tokenhub@default/step-5-preview",
       "facts": {
         "context_window_tokens": null,
@@ -32511,86 +32813,6 @@
           "models.dev/metadata-evidence.md",
           "models.dev/endpoint-review.md",
           "crates/holon-model-catalog/data/endpoint-mappings.json"
-        ]
-      }
-    },
-    {
-      "route_ref": "tencent-tokenhub@messages/deepseek-v4-flash-202605",
-      "facts": {
-        "context_window_tokens": null,
-        "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
-        "prompt_budget_estimated_tokens": 128000,
-        "runtime_max_output_tokens": 8192,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": false,
-          "image_generation": false,
-          "supports_reasoning": true,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": []
-      },
-      "inputs": {
-        "model": {
-          "context_window_tokens": null,
-          "effective_context_window_percent": 95,
-          "auto_compact_token_limit": null,
-          "default_max_output_tokens": null,
-          "max_output_tokens_upper_limit": null,
-          "default_verbosity": null,
-          "tool_output_truncation_estimated_tokens": 2500,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": false,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          }
-        },
-        "route": {
-          "effective_context_window_percent": null,
-          "capabilities": {},
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "route_builtin",
-            "context_window_tokens": "derived",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "derived",
-            "prompt_budget_estimated_tokens": "runtime_default",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "runtime_default",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "derived",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "derived"
-          }
-        }
-      },
-      "context_status": "unknown",
-      "output_status": "unknown",
-      "review": {
-        "owner": "holon-model-provider",
-        "reviewed_at": "2026-12-01",
-        "reason": "TokenHub serves these language models through Anthropic Messages with the same model table as Chat. Reviewed per model: documented thinking/effort support and the published Chat limits carry over instead of being narrowed as unconfirmed; capacities without affirmative evidence stay unknown.",
-        "recheck": "Recheck when the TokenHub Messages guide, model table, or reviewed Chat policy changes.",
-        "evidence": [
-          "models.dev/endpoint-review.md",
-          "models.dev/metadata-evidence.md"
         ]
       }
     },
@@ -33012,7 +33234,7 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-flash",
+      "route_ref": "tencent-tokenhub@messages/deepseek-v4.1-flash-1214",
       "facts": {
         "context_window_tokens": null,
         "default_max_output_tokens": null,
@@ -33022,7 +33244,7 @@
         "capabilities": {
           "agent_turn": true,
           "parallel_tool_calls": false,
-          "image_input": false,
+          "image_input": true,
           "image_generation": false,
           "supports_reasoning": true,
           "interactive_exec": false
@@ -33043,7 +33265,7 @@
           "capabilities": {
             "agent_turn": true,
             "image_generation": false,
-            "image_input": false,
+            "image_input": true,
             "interactive_exec": false,
             "parallel_tool_calls": false,
             "supports_reasoning": true
@@ -33082,8 +33304,8 @@
       "output_status": "unknown",
       "review": {
         "owner": "holon-model-provider",
-        "reviewed_at": "2026-12-01",
-        "reason": "TokenHub serves these language models through Anthropic Messages with the same model table as Chat. Reviewed per model: documented thinking/effort support and the published Chat limits carry over instead of being narrowed as unconfirmed; capacities without affirmative evidence stay unknown.",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@messages/deepseek-v4.1-flash-1214: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
         "recheck": "Recheck when the TokenHub Messages guide, model table, or reviewed Chat policy changes.",
         "evidence": [
           "models.dev/endpoint-review.md",
@@ -33092,7 +33314,7 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-v4-flash-vision-exp",
+      "route_ref": "tencent-tokenhub@messages/deepseek/deepseek-flash",
       "facts": {
         "context_window_tokens": null,
         "default_max_output_tokens": null,
@@ -33675,6 +33897,86 @@
         "owner": "holon-model-provider",
         "reviewed_at": "2026-12-01",
         "reason": "TokenHub serves these language models through Anthropic Messages with the same model table as Chat. Reviewed per model: documented thinking/effort support and the published Chat limits carry over instead of being narrowed as unconfirmed; capacities without affirmative evidence stay unknown.",
+        "recheck": "Recheck when the TokenHub Messages guide, model table, or reviewed Chat policy changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@messages/glm-5.4",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "route_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@messages/glm-5.4: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
         "recheck": "Recheck when the TokenHub Messages guide, model table, or reviewed Chat policy changes.",
         "evidence": [
           "models.dev/endpoint-review.md",
@@ -35148,6 +35450,246 @@
       }
     },
     {
+      "route_ref": "tencent-tokenhub@messages/minimax-m4",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "route_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@messages/minimax-m4: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
+        "recheck": "Recheck when the TokenHub Messages guide, model table, or reviewed Chat policy changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@messages/minimax-m4-highspeed",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "route_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@messages/minimax-m4-highspeed: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
+        "recheck": "Recheck when the TokenHub Messages guide, model table, or reviewed Chat policy changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@messages/step-5",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "route_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@messages/step-5: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
+        "recheck": "Recheck when the TokenHub Messages guide, model table, or reviewed Chat policy changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
       "route_ref": "tencent-tokenhub@messages/step-5-preview",
       "facts": {
         "context_window_tokens": null,
@@ -35221,97 +35763,6 @@
         "reviewed_at": "2026-12-01",
         "reason": "TokenHub serves these language models through Anthropic Messages with the same model table as Chat. Reviewed per model: documented thinking/effort support and the published Chat limits carry over instead of being narrowed as unconfirmed; capacities without affirmative evidence stay unknown.",
         "recheck": "Recheck when the TokenHub Messages guide, model table, or reviewed Chat policy changes.",
-        "evidence": [
-          "models.dev/endpoint-review.md",
-          "models.dev/metadata-evidence.md"
-        ]
-      }
-    },
-    {
-      "route_ref": "tencent-tokenhub@responses/deepseek-v4-flash-202605",
-      "facts": {
-        "context_window_tokens": null,
-        "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
-        "prompt_budget_estimated_tokens": 128000,
-        "runtime_max_output_tokens": 8192,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": false,
-          "image_generation": false,
-          "supports_reasoning": false,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": []
-      },
-      "inputs": {
-        "model": {
-          "context_window_tokens": null,
-          "effective_context_window_percent": 95,
-          "auto_compact_token_limit": null,
-          "default_max_output_tokens": null,
-          "max_output_tokens_upper_limit": null,
-          "default_verbosity": null,
-          "tool_output_truncation_estimated_tokens": 2500,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": false,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          }
-        },
-        "route": {
-          "effective_context_window_percent": null,
-          "capabilities": {
-            "supports_reasoning": false
-          },
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "model_builtin",
-            "context_window_tokens": "derived",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "derived",
-            "prompt_budget_estimated_tokens": "runtime_default",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "runtime_default",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "derived",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "derived"
-          },
-          "constraints": [
-            {
-              "field": "supports_reasoning",
-              "kind": "disabled",
-              "source": "endpoint_policy",
-              "requested": "true",
-              "effective": "false"
-            }
-          ]
-        }
-      },
-      "context_status": "unknown",
-      "output_status": "unknown",
-      "review": {
-        "owner": "holon-model-provider",
-        "reviewed_at": "2026-12-01",
-        "reason": "Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment.",
-        "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
         "evidence": [
           "models.dev/endpoint-review.md",
           "models.dev/metadata-evidence.md"
@@ -35756,7 +36207,7 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@responses/deepseek/deepseek-flash",
+      "route_ref": "tencent-tokenhub@responses/deepseek-v4.1-flash-1214",
       "facts": {
         "context_window_tokens": null,
         "default_max_output_tokens": null,
@@ -35787,7 +36238,7 @@
           "capabilities": {
             "agent_turn": true,
             "image_generation": false,
-            "image_input": false,
+            "image_input": true,
             "interactive_exec": false,
             "parallel_tool_calls": false,
             "supports_reasoning": true
@@ -35796,6 +36247,7 @@
         "route": {
           "effective_context_window_percent": null,
           "capabilities": {
+            "image_input": false,
             "supports_reasoning": false
           },
           "reasoning_effort_options": null
@@ -35824,6 +36276,13 @@
           },
           "constraints": [
             {
+              "field": "image_input",
+              "kind": "disabled",
+              "source": "endpoint_policy",
+              "requested": "true",
+              "effective": "false"
+            },
+            {
               "field": "supports_reasoning",
               "kind": "disabled",
               "source": "endpoint_policy",
@@ -35837,8 +36296,8 @@
       "output_status": "unknown",
       "review": {
         "owner": "holon-model-provider",
-        "reviewed_at": "2026-12-01",
-        "reason": "Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment.",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@responses/deepseek-v4.1-flash-1214: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
         "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
         "evidence": [
           "models.dev/endpoint-review.md",
@@ -35847,7 +36306,7 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@responses/deepseek/deepseek-v4-flash-vision-exp",
+      "route_ref": "tencent-tokenhub@responses/deepseek/deepseek-flash",
       "facts": {
         "context_window_tokens": null,
         "default_max_output_tokens": null,
@@ -36472,6 +36931,105 @@
         "owner": "holon-model-provider",
         "reviewed_at": "2026-12-01",
         "reason": "Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment.",
+        "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@responses/glm-5.4",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {
+            "image_input": false,
+            "supports_reasoning": false
+          },
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          },
+          "constraints": [
+            {
+              "field": "image_input",
+              "kind": "disabled",
+              "source": "endpoint_policy",
+              "requested": "true",
+              "effective": "false"
+            },
+            {
+              "field": "supports_reasoning",
+              "kind": "disabled",
+              "source": "endpoint_policy",
+              "requested": "true",
+              "effective": "false"
+            }
+          ]
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@responses/glm-5.4: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
         "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
         "evidence": [
           "models.dev/endpoint-review.md",
@@ -37423,6 +37981,303 @@
           "models.dev/metadata-evidence.md",
           "models.dev/endpoint-review.md",
           "crates/holon-model-catalog/data/endpoint-mappings.json"
+        ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@responses/minimax-m4",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {
+            "image_input": false,
+            "supports_reasoning": false
+          },
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          },
+          "constraints": [
+            {
+              "field": "image_input",
+              "kind": "disabled",
+              "source": "endpoint_policy",
+              "requested": "true",
+              "effective": "false"
+            },
+            {
+              "field": "supports_reasoning",
+              "kind": "disabled",
+              "source": "endpoint_policy",
+              "requested": "true",
+              "effective": "false"
+            }
+          ]
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@responses/minimax-m4: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
+        "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@responses/minimax-m4-highspeed",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {
+            "image_input": false,
+            "supports_reasoning": false
+          },
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          },
+          "constraints": [
+            {
+              "field": "image_input",
+              "kind": "disabled",
+              "source": "endpoint_policy",
+              "requested": "true",
+              "effective": "false"
+            },
+            {
+              "field": "supports_reasoning",
+              "kind": "disabled",
+              "source": "endpoint_policy",
+              "requested": "true",
+              "effective": "false"
+            }
+          ]
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@responses/minimax-m4-highspeed: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
+        "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@responses/step-5",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {
+            "image_input": false,
+            "supports_reasoning": false
+          },
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          },
+          "constraints": [
+            {
+              "field": "image_input",
+              "kind": "disabled",
+              "source": "endpoint_policy",
+              "requested": "true",
+              "effective": "false"
+            },
+            {
+              "field": "supports_reasoning",
+              "kind": "disabled",
+              "source": "endpoint_policy",
+              "requested": "true",
+              "effective": "false"
+            }
+          ]
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "tencent-tokenhub@responses/step-5: Protocol matrix and model table establish membership, not exact token counts. Responses controls remain unconfirmed.",
+        "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
         ]
       }
     },
@@ -39620,6 +40475,87 @@
       }
     },
     {
+      "route_ref": "volcengine@coding/deepseek-v4.1-flash-1214",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "volcengine@coding/deepseek-v4.1-flash-1214: Plan availability and image input confirmed. Abbreviated limits and client settings do not establish exact endpoint limits or defaults.",
+        "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
+        "evidence": [
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
+          "crates/holon-model-catalog/data/endpoint-mappings.json"
+        ]
+      }
+    },
+    {
       "route_ref": "volcengine@coding/deepseek-v4.1-flash-economy",
       "facts": {
         "context_window_tokens": null,
@@ -40578,7 +41514,7 @@
         "capabilities": {
           "agent_turn": true,
           "parallel_tool_calls": false,
-          "image_input": false,
+          "image_input": true,
           "image_generation": false,
           "supports_reasoning": true,
           "interactive_exec": false
@@ -40599,7 +41535,7 @@
           "capabilities": {
             "agent_turn": true,
             "image_generation": false,
-            "image_input": false,
+            "image_input": true,
             "interactive_exec": false,
             "parallel_tool_calls": false,
             "supports_reasoning": true
@@ -40638,8 +41574,8 @@
       "output_status": "unknown",
       "review": {
         "owner": "holon-model-provider",
-        "reviewed_at": "2026-12-01",
-        "reason": "volcengine@coding/kimi-k3.1-pro: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified.",
+        "reviewed_at": "2026-12-16",
+        "reason": "volcengine@coding/kimi-k3.1-pro: Plan availability and image input confirmed. Abbreviated limits and client settings do not establish exact endpoint limits or defaults.",
         "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
         "evidence": [
           "models.dev/metadata-evidence.md",
@@ -40807,6 +41743,188 @@
           "models.dev/metadata-evidence.md",
           "models.dev/endpoint-review.md",
           "crates/holon-model-catalog/data/endpoint-mappings.json"
+        ]
+      }
+    },
+    {
+      "route_ref": "volcengine@default/deepseek-v4-1-flash-1214-261214",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": 131072,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 131072,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": 131072,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          },
+          "reasoning_effort_options": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "model_builtin",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "model_builtin"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "volcengine@default/deepseek-v4-1-flash-1214-261214: Ark Responses specifies an output default, not a hard cap. Context and maximum output are abbreviated; leave exact limits unknown.",
+        "recheck": "Recheck exact native Responses context/output hard limits and lifecycle; do not infer an upper limit from the documented default.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
+      "route_ref": "volcengine@default/deepseek-v4-1-flash-1214-economy-261214",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": 131072,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 131072,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": 131072,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          },
+          "reasoning_effort_options": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "model_builtin",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "model_builtin"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "volcengine@default/deepseek-v4-1-flash-1214-economy-261214: Ark Responses specifies an output default, not a hard cap. Context and maximum output are abbreviated; leave exact limits unknown.",
+        "recheck": "Recheck exact native Responses context/output hard limits and lifecycle; do not infer an upper limit from the documented default.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
         ]
       }
     },
@@ -41690,6 +42808,97 @@
       "context_status": "known",
       "output_status": "known",
       "review": null
+    },
+    {
+      "route_ref": "volcengine@default/doubao-seed-2-2-turbo-261215",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": 262144,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 262144,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": 262144,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          },
+          "reasoning_effort_options": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "model_builtin",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "model_builtin"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "volcengine@default/doubao-seed-2-2-turbo-261215: Ark Responses specifies an output default, not a hard cap. Context and maximum output are abbreviated; leave exact limits unknown.",
+        "recheck": "Recheck exact native Responses context/output hard limits and lifecycle; do not infer an upper limit from the documented default.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
     },
     {
       "route_ref": "volcengine@default/doubao-seed-character-260628",
@@ -42725,6 +43934,87 @@
         "owner": "holon-model-provider",
         "reviewed_at": "2026-12-01",
         "reason": "volcengine@plan/deepseek-v4.1-flash: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified.",
+        "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
+        "evidence": [
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
+          "crates/holon-model-catalog/data/endpoint-mappings.json"
+        ]
+      }
+    },
+    {
+      "route_ref": "volcengine@plan/deepseek-v4.1-flash-1214",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "volcengine@plan/deepseek-v4.1-flash-1214: Plan availability and image input confirmed. Abbreviated limits and client settings do not establish exact endpoint limits or defaults.",
         "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
         "evidence": [
           "models.dev/metadata-evidence.md",
@@ -44136,7 +45426,7 @@
         "capabilities": {
           "agent_turn": true,
           "parallel_tool_calls": false,
-          "image_input": false,
+          "image_input": true,
           "image_generation": false,
           "supports_reasoning": true,
           "interactive_exec": false
@@ -44157,7 +45447,7 @@
           "capabilities": {
             "agent_turn": true,
             "image_generation": false,
-            "image_input": false,
+            "image_input": true,
             "interactive_exec": false,
             "parallel_tool_calls": false,
             "supports_reasoning": true
@@ -44196,8 +45486,8 @@
       "output_status": "unknown",
       "review": {
         "owner": "holon-model-provider",
-        "reviewed_at": "2026-12-01",
-        "reason": "volcengine@plan/kimi-k3.1-pro: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified.",
+        "reviewed_at": "2026-12-16",
+        "reason": "volcengine@plan/kimi-k3.1-pro: Plan availability and image input confirmed. Abbreviated limits and client settings do not establish exact endpoint limits or defaults.",
         "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
         "evidence": [
           "models.dev/metadata-evidence.md",
@@ -44360,6 +45650,87 @@
         "owner": "holon-model-provider",
         "reviewed_at": "2026-12-01",
         "reason": "volcengine@plan/minimax-latest: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified.",
+        "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
+        "evidence": [
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
+          "crates/holon-model-catalog/data/endpoint-mappings.json"
+        ]
+      }
+    },
+    {
+      "route_ref": "volcengine@plan/minimax-m4",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-16",
+        "reason": "volcengine@plan/minimax-m4: Plan availability and image input confirmed. Abbreviated limits and client settings do not establish exact endpoint limits or defaults.",
         "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
         "evidence": [
           "models.dev/metadata-evidence.md",

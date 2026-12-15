@@ -5,6 +5,26 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Capacity review: 2026-12-16
+
+Pinned models.dev SHA-256
+`2ef5e426a4525f6e4ef3e4975d771834bddde92f09cefad364df19c8d4f1603a`.
+Review the [endpoint decisions](endpoint-review.md#2026-12-16-endpoint-review)
+separately from the isolated refresh proposals. Coverage: 591 → 607 routes
+(22 additions, six retirements, three existing routes updated).
+
+- `alibaba-token-plan-cn` now lists `deepseek-v4.1-flash-1214` with
+  1,000,000 context and 384,000 maximum output. Use those advisory limits
+  only for Beijing Token Plan, not as a request default.
+- [Ark Responses](https://ark.volcengine.com/region:cn-beijing/docs/create-model-responses-api.md)
+  gives output defaults of 131,072 for `deepseek-v4-1-flash-1214-261214`
+  and `deepseek-v4-1-flash-1214-economy-261214`, and 262,144 for
+  `doubao-seed-2-2-turbo-261215`. These are neither hard caps nor plan
+  defaults. Leave abbreviated Ark and Tencent capacities unknown rather
+  than guessing integer units or importing another deployment's limits.
+- Chutes reports `context_length` 1,048,576 and `max_output_length`
+  393,216 for the new TEE route. No vendor request default is inferred.
+
 ## DashScope Token Plan follow-up: 2026-12-15
 
 The targeted refresh (SHA-256

@@ -104,20 +104,15 @@ pub const TENCENT_TOKENHUB_MODELS: &[TencentTokenHubModelSpec] = &[
 // https://cloud.tencent.com/document/product/1823/130079
 pub const TENCENT_TOKENHUB_ADDITIONAL_MODEL_IDS: &[&str] = &[
     "deepseek/deepseek-flash",
-    "deepseek-v4-flash-202605",
-    // 2026-12-10: retired per Tencent announcement 2496 (TokenHub/ADP/
-    // CloudBase offline effective 2026-10-31 Beijing) and the upstream
-    // models.dev removal; deepseek-v4.1-flash is the successor.
-    // 2026-12-10: deepseek/deepseek-v4-flash left the TokenHub listing on
-    // its announced 2026-12-10 date (12-09 Token Plan page reading; upstream
-    // removal confirmed this cycle); deepseek/deepseek-v4-pro stays listed.
+    // Announcement 2568 retires four V4 Flash IDs, not V4 Pro.
     "deepseek-v4-pro-202606",
     "deepseek/deepseek-v4-pro-0813",
     "deepseek/deepseek-v4-pro",
-    "deepseek/deepseek-v4-flash-vision-exp",
     "deepseek-v4-pro-0813",
     "deepseek-v4.1-flash",
     "deepseek-v4.1-flash-1017",
+    "deepseek-v4.1-flash-1214",
+    "glm-5.4",
     "glm-5.3",
     "glm-5.3-flash",
     "glm-5.3-flashx",
@@ -128,6 +123,9 @@ pub const TENCENT_TOKENHUB_ADDITIONAL_MODEL_IDS: &[&str] = &[
     "mimo-v2.6-pro",
     "mimo-v2.6-flash",
     "minimax-m3.1-flash",
+    "minimax-m4",
+    "minimax-m4-highspeed",
+    "step-5",
     "step-5-preview",
 ];
 
