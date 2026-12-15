@@ -59,24 +59,36 @@ test("settings sections support keyboard navigation with a single tab stop", asy
   await expect(panel).toBeFocused();
 });
 
-test("skills and templates live under Settings navigation and direct routes resolve into Settings tabs", async ({ page }) => {
+test("unified sidebar footer menu exposes Settings, Skills, and Agent Templates and resolves direct routes", async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem("holon.webGui.languageMode.v1", "en");
   });
   await page.goto("/");
-  const systemNavButtons = page.locator(".secondary-global-nav button");
-  await expect(systemNavButtons).toHaveCount(1);
-  await expect(systemNavButtons.first()).toContainText("Settings");
-  await systemNavButtons.first().click();
+  const footerButtons = page.locator(".sidebar-bottom > .connection-switcher > button");
+  await expect(footerButtons).toHaveCount(1);
+  await expect(footerButtons.first()).toContainText("Settings");
+  await footerButtons.first().click();
 
-  await expect(page).toHaveURL(/\/settings$/);
-  await page.locator("#settings-tab-skills").click();
+  const panel = page.getByRole("dialog", { name: "Connection", exact: true });
+  await expect(panel.getByRole("button", { name: "Settings", exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Skills", exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Agent Templates", exact: true })).toBeVisible();
+
+  await panel.getByRole("button", { name: "Skills", exact: true }).click();
+  await expect(page).toHaveURL(/\/settings\?tab=skills$/);
   await expect(page.locator("#settings-tab-skills")).toHaveAttribute("aria-selected", "true");
   await expect(page.locator("#settings-panel .skills-inner")).toBeVisible();
 
-  await page.locator("#settings-tab-templates").click();
+  await footerButtons.first().click();
+  await panel.getByRole("button", { name: "Agent Templates", exact: true }).click();
+  await expect(page).toHaveURL(/\/settings\?tab=templates$/);
   await expect(page.locator("#settings-tab-templates")).toHaveAttribute("aria-selected", "true");
   await expect(page.locator("#settings-panel .templates-inner")).toBeVisible();
+
+  await footerButtons.first().click();
+  await panel.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(page).toHaveURL(/\/settings\?tab=general$/);
+  await expect(page.locator("#settings-tab-general")).toHaveAttribute("aria-selected", "true");
 
   await page.goto("/skills");
   await expect(page).toHaveURL(/\/settings\?tab=skills$/);

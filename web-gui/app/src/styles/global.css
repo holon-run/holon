@@ -811,39 +811,6 @@ button {
   font: 10px/1.3 var(--mono);
 }
 
-.secondary-global-nav {
-  display: flex;
-  align-items: center;
-  flex: 0 0 auto;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-
-.secondary-global-nav button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 30px;
-  min-height: 30px;
-  padding: 0 10px;
-  border-radius: 7px;
-  color: var(--muted);
-  font-size: 12.5px;
-  white-space: nowrap;
-}
-
-.secondary-global-nav button strong {
-  font-weight: 560;
-}
-
-.secondary-global-nav button:hover,
-.secondary-global-nav button.is-active {
-  color: var(--text);
-}
-
 .agent-sidebar-filters {
   display: grid;
   gap: 6px;
@@ -950,28 +917,67 @@ button {
 }
 
 .sidebar-bottom .connection-status {
-  display: inline-flex;
+  position: relative;
+  display: flex;
   align-items: center;
-  gap: 7px;
-  width: auto;
-  max-width: 100%;
-  height: 30px;
-  min-height: 30px;
-  padding: 0 7px;
-  border-radius: 7px;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 8px;
+  border-radius: 8px;
   color: var(--muted);
+}
+
+.sidebar-bottom .connection-status:hover,
+.sidebar-bottom .connection-status.is-active,
+.sidebar-bottom .connection-status[aria-expanded="true"] {
+  background: var(--surface-soft);
+  color: var(--text);
 }
 
 .sidebar-bottom .connection-status.is-error {
   color: var(--danger);
 }
 
-.connection-status-label {
+.connection-status-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.connection-status-title {
   overflow: hidden;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 560;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.connection-status-tail {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
+.connection-status-label {
+  overflow: hidden;
+  font-size: 11.5px;
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connection-status-chevron {
+  opacity: 0.65;
+  transition: transform 140ms ease;
+}
+
+.connection-status-chevron.is-open {
+  transform: rotate(180deg);
 }
 
 .session-logout {
@@ -1043,19 +1049,64 @@ button {
 
 .connection-panel {
   position: absolute;
-  bottom: calc(100% + 10px);
+  bottom: calc(100% + 8px);
   left: 0;
   z-index: 21;
   display: grid;
-  gap: 16px;
-  width: min(304px, calc(100vw - 28px));
+  gap: 12px;
+  width: min(276px, calc(100vw - 28px));
   max-height: calc(100dvh - 100px);
   overflow-y: auto;
-  padding: 18px;
+  padding: 10px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--surface);
-  box-shadow: 0 8px 30px rgba(24, 34, 48, 0.1);
+  box-shadow: 0 10px 32px rgba(24, 34, 48, 0.12);
+}
+
+.connection-panel-nav {
+  display: grid;
+  gap: 2px;
+}
+
+.connection-panel-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 540;
+  text-align: left;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.connection-panel-nav-item:hover {
+  background: var(--surface-soft);
+  color: var(--text);
+}
+
+.connection-panel-nav-item.is-active {
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-soft));
+  color: var(--text);
+  font-weight: 600;
+}
+
+.connection-panel-nav-item.is-active svg {
+  color: var(--accent);
+}
+
+.connection-panel-section {
+  display: grid;
+  gap: 10px;
+  padding: 10px 6px 4px;
+  border-top: 1px solid var(--line);
 }
 
 .connection-panel-head {
@@ -1136,9 +1187,9 @@ button {
   line-height: 1.5;
 }
 
-.connection-panel>.session-logout {
+.connection-panel-section > .session-logout {
   margin: 0;
-  padding-top: 12px;
+  padding-top: 8px;
   border-top: 1px solid var(--line);
 }
 
@@ -1197,14 +1248,18 @@ button {
 .app-shell[data-nav-collapsed="true"] .agent-list-group-heading,
 .app-shell[data-nav-collapsed="true"] .agent-row-main,
 .app-shell[data-nav-collapsed="true"] .agent-row-status,
-.app-shell[data-nav-collapsed="true"] .connection-status span:last-child,
 .app-shell[data-nav-collapsed="true"] .side-heading {
   display: none;
 }
 
+.app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .connection-status-title,
+.app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .connection-status-label,
+.app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .connection-status-chevron {
+  display: none;
+}
+
 .app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .sidebar-bottom {
-  flex-direction: column-reverse;
-  gap: 4px;
+  justify-content: center;
 }
 
 .app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .sidebar-bottom .connection-switcher {
@@ -1212,21 +1267,17 @@ button {
 }
 
 .app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .sidebar-bottom .connection-status {
-  width: 32px;
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
   justify-content: center;
   padding: 0;
 }
 
-.app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .secondary-global-nav {
-  flex-direction: column;
-  gap: 4px;
-}
-
-.app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .secondary-global-nav button {
-  width: 32px;
-  height: 32px;
-  min-height: 32px;
-  padding: 0;
+.app-shell[data-nav-collapsed="true"]:not([data-mobile-nav-open="true"]) .sidebar-bottom .connection-status-tail {
+  position: absolute;
+  top: 6px;
+  right: 6px;
 }
 
 .topbar {
@@ -8879,7 +8930,9 @@ code {
   .sidebar .agent-row-main,
   .sidebar .agent-row-status,
   .sidebar .side-heading,
-  .sidebar .connection-status span:last-child {
+  .sidebar .connection-status-title,
+  .sidebar .connection-status-label,
+  .sidebar .connection-status-chevron {
     display: none;
   }
 
@@ -10555,8 +10608,10 @@ code {
     display: flex;
   }
 
-  .app-shell .sidebar .connection-status span:last-child {
-    display: block;
+  .app-shell .sidebar .connection-status-title,
+  .app-shell .sidebar .connection-status-label,
+  .app-shell .sidebar .connection-status-chevron {
+    display: inline;
   }
 
   .app-shell .sidebar .sidebar-brand {
@@ -10646,22 +10701,10 @@ code {
     padding-top: 6px;
   }
 
-  .app-shell .sidebar .secondary-global-nav {
-    margin-bottom: 0;
-    padding-bottom: 0;
-    border-bottom: 0;
-  }
-
-  .app-shell .sidebar .secondary-global-nav button {
-    justify-content: center;
-    width: auto;
-    height: 32px;
-    min-height: 32px;
-    padding: 0 10px;
-  }
-
   .app-shell .sidebar .connection-status {
-    min-height: 32px;
+    justify-content: space-between;
+    min-height: 34px;
+    padding-inline: 8px;
     padding-block: 0;
   }
 
