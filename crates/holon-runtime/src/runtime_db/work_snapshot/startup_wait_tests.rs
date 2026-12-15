@@ -141,6 +141,27 @@ async fn startup_qualified_wait_cleanup_preserves_pending_input_for_live_agent()
     db.queue_entries().upsert(&entry)?;
 
     let scopes = db.startup_input_recovery_scopes(std::slice::from_ref(&wait.agent_id))?;
+    let wait_revision = || -> Result<i64> {
+        Ok(db.connection()?.query_row(
+            "SELECT work_publication_revision FROM wait_conditions WHERE wait_condition_id = ?1",
+            [&wait.id],
+            |row| row.get(0),
+        )?)
+    };
+    let original = wait_revision()?;
+    assert!(cleanup(
+        &db,
+        dir.path(),
+        &scopes,
+        Some(TransitionFaultPoint::BeforeCommit)
+    )
+    .await
+    .is_err());
+    assert_eq!(wait_revision()?, original);
+    assert_eq!(
+        db.wait_conditions().latest_for_agent(&wait.agent_id)?[0].status,
+        WaitConditionStatus::Active
+    );
     let (count, states) = cleanup(&db, dir.path(), &scopes, None).await?;
     assert_eq!(count, 1);
     assert_eq!(states[&wait.agent_id].pending, 1);
@@ -149,6 +170,11 @@ async fn startup_qualified_wait_cleanup_preserves_pending_input_for_live_agent()
         db.wait_conditions().latest_for_agent(&wait.agent_id)?[0].status,
         WaitConditionStatus::Cancelled
     );
+    let published = wait_revision()?;
+    assert!(published > original);
+    let (again, _) = cleanup(&db, dir.path(), &scopes, None).await?;
+    assert_eq!(again, 0);
+    assert_eq!(wait_revision()?, published);
     Ok(())
 }
 
