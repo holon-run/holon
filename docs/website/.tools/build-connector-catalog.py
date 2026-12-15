@@ -91,6 +91,10 @@ def read_catalog(repo: Path, sha: str) -> dict:
         for version in sorted((path.name for path in (root / connector_id).iterdir()), key=version_key):
             version_dir = root / connector_id / version
             manifest = YAML.parse_file(version_dir / "connector.yaml")
+            # The restricted YAML reader returns strings. The validated
+            # `sensitive: true` flag must be a boolean in the public index.
+            for field in manifest["auth"].get("fields", []):
+                field["sensitive"] = field["sensitive"] == "true"
             manifests[version] = manifest
             schema_path = version_dir / str(manifest["apiSchema"])
             schema = YAML.parse_file(schema_path)

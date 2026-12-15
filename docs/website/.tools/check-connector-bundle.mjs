@@ -83,7 +83,11 @@ for (const prefix of ["", "/zh-CN"]) {
 for (const connector of index.connectors) {
   for (const version of connector.versions) {
     assert.ok(version.protocol === "openapi3", "first catalog release supports openapi3 only");
-    assert.ok(["none", "bearer"].includes(version.auth.type), "auth type must be declared");
+    assert.ok(["none", "bearer", "basic", "headers"].includes(version.auth.type), "auth type must be declared");
+    if (version.auth.type === "headers") {
+      assert.ok(version.auth.fields.length > 0 && version.auth.fields.every((field) => field.sensitive === true));
+      assert.equal(version.auth.headers.length, version.auth.fields.length);
+    }
     assert.ok(Array.isArray(version.requires.capabilities) && version.requires.capabilities.length > 0,
       "requires.capabilities must be a non-empty list");
     for (const file of version.files) {

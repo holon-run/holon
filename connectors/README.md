@@ -46,11 +46,54 @@ python3 scripts/validate-connectors.py --base origin/main
 1. Create `connectors/<id>/<version>/` starting at `0.1.0` (or the version you
    intend to publish).
 2. Fill in `connector.yaml`, a description, and the OpenAPI document. HTTPS
-   base URLs only. First catalog release supports `protocol: openapi3` with
-   `auth` of type `none` or `bearer`.
+   base URLs only. Use `protocol: openapi3` with `auth` of type `none`,
+   `bearer`, `basic` or `headers`. Older clients must reject unknown auth.
 3. Run the validator commands above and open a PR. CI also builds the website
    from a clean environment and verifies every published file's byte size and
    SHA-256 digest against the generated index.
 
 Client installation, custom schema import, and GUI integration are tracked
 separately in [#5351](https://github.com/holon-run/holon/issues/5351).
+
+## HTTP credential declarations
+
+`none`, `bearer` and `basic` take only `type`. Basic uses the host's username
+and password. For named credentials, copy this block into a new manifest:
+
+```yaml
+auth:
+  type: headers
+  fields:
+    - name: clientId
+      sensitive: true
+    - name: clientSecret
+      sensitive: true
+  headers:
+    - name: X-Client-Id
+      template: '{{clientId}}'
+    - name: X-Client-Secret
+      template: '{{clientSecret}}'
+```
+
+Declare one to sixteen distinct sensitive fields and map each exactly once.
+For a single API key use just one pair (`appKey` → `X-API-Key`). For combined
+authentication use `Authorization` with `template: 'Bearer {{appToken}}'`
+and a separate `X-App-Key` with `template: '{{appKey}}'`. No other prefix,
+literal, OAuth field, file or environment lookup is supported. Never put
+values in the definition or use static request headers for credentials.
+
+### Local binding before package UI support
+
+For a manual OpenAPI instance, use a dedicated local profile. Stop the daemon
+and pipe a JSON object from a trusted secret manager into
+`holon config credentials --offline set billing-local --kind api_key --fields-json-stdin`.
+The object has `http_binding` (a `target` equal to the exact instance URL and
+`auth` equal to the declaration above in JSON) and `fields` (the named values
+from the secret manager). Do not use shell arguments, files in the package or
+an interactive stdin for those values. The separate terminal prompt displays
+the target and mapping, not values. Confirm only if both are correct.
+
+Select `billing-local` as the instance's `credential_profile` and grant tools
+separately. Repeat confirmation to change the URL or mapping. Installation
+alone never provisions the profile. A package client without full mapping
+support must not be used to bind it.

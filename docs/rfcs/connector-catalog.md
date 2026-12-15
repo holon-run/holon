@@ -81,9 +81,27 @@ directory page is present in the search index.
   `requires.capabilities`; unknown values are rejected instead of silently
   skipped.
 
+### Host-confirmed HTTP credential groups
+
+The [catalog declaration](../../connectors/README.md#http-credential-declarations)
+is a request, not authorization. `headers` is a closed mapping of sensitive
+field names to request headers. It cannot supply values or select an existing
+profile. The host stores `http_binding` (exact target URL and auth declaration)
+in the existing credential profile alongside its fields and canonical templates.
+Neither package installation nor an agent grant creates this confirmation.
+Package clients must retain and compare the entire declaration, not just
+`auth.type`, across install, upgrade and rollback. Changes require new consent.
+
+Before discovery and invocation the runtime checks the whole group, including
+static header conflicts. OpenAPI input parameters cannot shadow the mapping.
+OpenAPI and OpenRPC discovery fetch anonymously; operation requests use one
+credential snapshot and the adapter's no-redirect origin guard. GraphQL
+introspection currently uses the authenticated client, so target-bound groups
+are rejected there rather than sent for discovery. MCP cannot consume a bound
+HTTP profile. Legacy unbound MCP templates and HTTP Basic/Bearer stay separate.
+
 ## Non-goals (stage 1)
 
 - Client install/upgrade/uninstall logic and package storage (stage 2)
 - custom schema import (stage 3)
 - GUI integration (stage 4)
-- multi-header authentication cases such as Tencent ima

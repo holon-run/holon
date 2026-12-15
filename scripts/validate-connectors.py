@@ -38,7 +38,13 @@ MANIFEST_KEYS = {
     "protocol", "baseUrl", "apiSchema", "icon", "auth", "requires",
 }
 PROTOCOLS = {"openapi3"}
-AUTH_TYPES = {"none", "bearer"}
+AUTH_TYPES = {"none", "bearer", "basic", "headers"}
+RESERVED_HEADERS = set("""
+    host content-length transfer-encoding connection upgrade te trailer proxy-authorization
+    accept accept-encoding cookie content-type content-encoding expect keep-alive proxy-connection
+    proxy-authenticate user-agent via forwarded
+""".split())
+RESERVED_FIELDS = {"secret", "material", "token", "username", "password", "access_token", "refresh_token"}
 KNOWN_CAPABILITIES = {"http", "openapi3"}
 CAPABILITY = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 BASE_URL = re.compile(r"^https://[a-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?$")
@@ -99,6 +105,45 @@ def scan_credentials(node, location: str) -> None:
             scan_credentials(item, location)
 
 
+def validate_auth(auth, location: str) -> None:
+    if not isinstance(auth, dict) or not isinstance(auth.get("type"), str) or auth["type"] not in AUTH_TYPES:
+        fail(location, "unsupported auth type")
+    if auth["type"] != "headers":
+        if set(auth) != {"type"}:
+            fail(location, "unexpected auth field")
+        return
+    if set(auth) != {"type", "fields", "headers"}:
+        fail(location, "expected auth fields and headers")
+    fields, headers = auth["fields"], auth["headers"]
+    if (not isinstance(fields, list) or not isinstance(headers, list)
+            or not 1 <= len(fields) == len(headers) <= 16):
+        fail(location, "expected one auth field per header")
+    unused = set()
+    for field in fields:
+        if not isinstance(field, dict) or set(field) != {"name", "sensitive"}:
+            fail(location, "invalid auth field")
+        name = field["name"]
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,63}", name)
+                or field["sensitive"] != "true" or name in unused or name in RESERVED_FIELDS):
+            fail(location, "invalid or duplicate auth field")
+        unused.add(name)
+    seen = set()
+    for header in headers:
+        if not isinstance(header, dict) or set(header) != {"name", "template"}:
+            fail(location, "invalid auth header")
+        name = require_text(header["name"], location, "auth header").lower()
+        if (not re.fullmatch(r"[!#$%&'*+.^_`|~0-9a-z-]+", name)
+                or name in seen or name in RESERVED_HEADERS or name.startswith("x-forwarded-")):
+            fail(location, "invalid, reserved or duplicate auth header")
+        seen.add(name)
+        prefix = "Bearer " if name == "authorization" else ""
+        template = require_text(header["template"], location, "auth header template")
+        match = re.fullmatch(prefix + r"\{\{([A-Za-z0-9_]+)\}\}", template)
+        if not match or match[1] not in unused:
+            fail(location, "invalid auth header template")
+        unused.remove(match[1])
+
+
 def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
     location = f"connectors/{connector_id}/{version}/connector.yaml"
     if not isinstance(manifest, dict):
@@ -137,13 +182,7 @@ def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
     if "icon" in manifest:
         validate_relative_path(manifest["icon"], location, "icon")
 
-    auth = manifest["auth"]
-    if not isinstance(auth, dict):
-        fail(location, "auth must be a mapping")
-    if set(auth) - {"type"}:
-        fail(location, "auth supports only a 'type' field")
-    if auth.get("type") not in AUTH_TYPES:
-        fail(location, f"unsupported auth type {auth.get('type')!r} (allowed: {sorted(AUTH_TYPES)})")
+    validate_auth(manifest["auth"], location)
 
     requires = manifest["requires"]
     if not isinstance(requires, dict):
