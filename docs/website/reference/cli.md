@@ -856,8 +856,10 @@ In agent mode, omitting `--agent` targets the declared caller; passing
 one timer through `/agents/:agent_id/timers/:timer_id` and returns the same
 `TimerRecord` JSON as that HTTP route (`--output auto` chooses compact JSON for
 non-TTY or agent-mode invocations and human text otherwise). A missing timer
-exits `1` with a structured `timer_not_found` error on stderr, and malformed
-caller context fails closed before any request.
+exits `1`: JSON output modes (including `--output auto` when it selects JSON)
+emit a structured `timer_not_found` error on stderr, while `--output text` and
+TTY `auto` print a human-readable error to stderr. Malformed caller context
+fails closed before any request.
 On `create`, `--title` sets an optional display label and `--instruction` sets
 the prompt delivered on future fires (`--summary` remains a legacy alias for
 `--instruction`). `edit` updates `--title` / `--clear-title` and

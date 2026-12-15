@@ -715,8 +715,10 @@ holon timer cancel <TIMER_ID>
 `holon timer get <TIMER_ID> [--agent <AGENT>] [--output auto|json|text]` 通过
 `/agents/:agent_id/timers/:timer_id` 读取单个定时器，并返回与该 HTTP 路由一致的
 `TimerRecord` JSON（`--output auto` 在非 TTY 或 Agent 模式下输出紧凑 JSON，否则输出
-人类可读文本）。定时器不存在时以退出码 `1` 结束，并在 stderr 输出结构化
-`timer_not_found` 错误；畸形调用方上下文会在发送任何请求前 fail-closed。
+人类可读文本）。定时器不存在时以退出码 `1` 结束：JSON 输出模式（含 `--output auto`
+选择 JSON 时）在 stderr 输出结构化 `timer_not_found` 错误，而 `--output text` 与
+TTY 下的 `auto` 在 stderr 输出人类可读错误；畸形调用方上下文会在发送任何请求前
+fail-closed。
 创建时，`--title` 设置可选展示标签，
 `--instruction` 设置后续触发时投递的提示词（`--summary` 保留为 `--instruction`
 的旧别名）。`edit` 支持通过 `--title` / `--clear-title` 与 `--instruction` /

@@ -24,9 +24,10 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 - `--output json` and `auto` return the same `TimerRecord` payload as
   `GET /api/agents/{agent_id}/timers/{timer_id}` (`auto` chooses compact JSON
   for non-TTY or agent-mode invocations and human text otherwise).
-- A missing timer exits `1` with a structured error whose `code` is
-  `timer_not_found`; malformed `HOLON_CALLER_*` context fails closed before any
-  request is sent.
+- A missing timer exits `1`: JSON output modes (including `auto` when it selects
+  JSON) emit a structured error whose `code` is `timer_not_found` on stderr,
+  while text mode prints a human-readable error; malformed `HOLON_CALLER_*`
+  context fails closed before any request is sent.
 
 ## Output, Exit Codes, and Non-Recursion
 
