@@ -720,6 +720,12 @@ impl BuiltInModelCatalog {
         let reviewed_endpoint = match (model_ref.provider.as_str(), model_ref.model.as_str()) {
             ("opencode-go", "longcat-2.5") => Some("default"),
             ("dashscope", "deepseek-v4.1-flash-1214") => Some("token-plan"),
+            (
+                "volcengine",
+                "doubao-seed-2-2-turbo-261215"
+                | "deepseek-v4-1-flash-1214-261214"
+                | "deepseek-v4-1-flash-1214-economy-261214",
+            ) => Some("default"),
             ("volcengine", "glm-5.4" | "minimax-m4") => Some("plan"),
             ("volcengine", "deepseek-v4.1-flash-1214" | "kimi-k3.1-pro") => Some("coding"),
             _ => None,

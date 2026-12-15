@@ -2033,6 +2033,7 @@ fn assert_no_plan_fallback(catalog: &BuiltInModelCatalog, unsupported: &str) {
         &base_context(),
         8192,
     );
+    assert_eq!(policy.runtime_max_output_tokens, 8192, "{unsupported}");
     assert_eq!(policy.context_window_tokens, None, "{unsupported}");
     assert_eq!(policy.max_output_tokens_upper_limit, None, "{unsupported}");
     assert!(!policy.capabilities.image_input, "{unsupported}");
@@ -3097,6 +3098,32 @@ fn volcengine_reasoning_effort_options_follow_route_contract() {
         "byteplus@coding/deepseek-v4.1-flash-1214",
     ] {
         assert_no_plan_fallback(&catalog, unsupported);
+    }
+}
+
+#[test]
+fn volcengine_dated_responses_defaults_do_not_apply_to_plans() {
+    let catalog = BuiltInModelCatalog::new();
+    for (model, output) in [
+        ("doubao-seed-2-2-turbo-261215", 262_144),
+        ("deepseek-v4-1-flash-1214-261214", 131_072),
+        ("deepseek-v4-1-flash-1214-economy-261214", 131_072),
+    ] {
+        let route = ModelRouteRef::parse(&format!("volcengine@default/{model}")).unwrap();
+        assert!(catalog.get_route(&route).is_some(), "{model}");
+        let policy = catalog.resolve_route_policy(
+            &route,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            &base_context(),
+            8192,
+        );
+        assert_eq!(policy.runtime_max_output_tokens, output, "{model}");
+        assert!(policy.capabilities.image_input, "{model}");
+        for endpoint in ["coding", "plan"] {
+            assert_no_plan_fallback(&catalog, &format!("volcengine@{endpoint}/{model}"));
+        }
     }
 }
 
