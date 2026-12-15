@@ -263,19 +263,16 @@ fn upgraded_work_load_write_and_prune_do_not_touch_retired_shadow_tables() -> Re
     )?;
     let ledger =
         crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(Default::default())?;
-    db.transaction(|tx| {
-        assert!(
-            crate::runtime_db::cold_summary::prepare_tx(tx, &scope(), &ledger)?
-                .domains
-                .is_some()
-        );
-        assert!(
-            crate::runtime_db::cold_summary::load_tx(tx, &scope(), &ledger)?
-                .domains
-                .is_some()
-        );
-        Ok(())
-    })?;
+    for _ in 0..2 {
+        db.with_read(|conn| {
+            let tx = conn.transaction()?;
+            let before = loader::current_coverage(&tx, &scope())?;
+            let read = crate::runtime_db::cold_summary::load_tx(&tx, &scope(), &ledger)?;
+            assert!(read.domains.is_some());
+            assert_eq!(loader::current_coverage(&tx, &scope())?, before);
+            Ok(())
+        })?;
+    }
     db.transaction(|tx| {
         let open = WorkKey::new(WorkFamily::Work, "fixed-open");
         let closed = WorkKey::new(WorkFamily::Work, "fixed-closed");

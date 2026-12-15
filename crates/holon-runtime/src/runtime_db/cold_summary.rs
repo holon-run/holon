@@ -9,11 +9,11 @@ use super::{
     context_inputs::ContextDurableRead,
     current_query::{scheduler_metadata, CurrentSchedulerMetadata},
     input_evidence_snapshot::{
-        prepare_input_evidence_with_scope_read_tx, InputEvidenceBootstrapSnapshot,
+        load_input_evidence_with_scope_read_tx, InputEvidenceBootstrapSnapshot,
         InputEvidenceLoadRequest,
     },
     scheduling_snapshot::{
-        prepare_cold_scheduling_query_tx, ColdSchedulingQuery, SchedulingDomainLoadRequest,
+        observe_cold_scheduling_tx, ColdSchedulingQuery, SchedulingDomainLoadRequest,
     },
 };
 use crate::runtime::{
@@ -21,10 +21,15 @@ use crate::runtime::{
     resident_input_evidence::InputEvidenceScope,
     resident_scheduling::SchedulingCaptureRequest,
     resident_work::{WorkCaptureRequest, WorkFamily, WorkKey},
-    versioned_domain::{ScopeLiveness, SnapshotLoadAccess},
+    versioned_domain::ScopeLiveness,
     SchedulerReadDomains,
 };
 use crate::types::{AgentIdentityRecord, OperatorNotificationRecord};
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+thread_local! {
+    pub(crate) static AFTER_TASKS: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
 
 pub(crate) struct ColdSummaryRead {
     pub identity: AgentIdentityRecord,
@@ -33,27 +38,10 @@ pub(crate) struct ColdSummaryRead {
     pub notifications: Vec<OperatorNotificationRecord>,
 }
 
-pub(crate) fn prepare_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<ColdSummaryRead> {
-    snapshot_tx(tx, scope, ledger, SnapshotLoadAccess::PublishCoverage)
-}
-
 pub(crate) fn load_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     ledger: &InputEvidenceBudgetLedger,
-) -> Result<ColdSummaryRead> {
-    snapshot_tx(tx, scope, ledger, SnapshotLoadAccess::ReadOnly)
-}
-
-fn snapshot_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    ledger: &InputEvidenceBudgetLedger,
-    access: SnapshotLoadAccess,
 ) -> Result<ColdSummaryRead> {
     let limits = ledger.limits();
     let records = usize::try_from(limits.record_limit)?;
@@ -63,10 +51,8 @@ fn snapshot_tx(
             .checked_add(limits.pending_per_agent_bytes)
             .context("cold Summary limit overflow")?,
     )?;
-    let scheduling = match access {
-        SnapshotLoadAccess::PublishCoverage => prepare_cold_scheduling_query_tx,
-        SnapshotLoadAccess::ReadOnly => super::scheduling_snapshot::load_cold_scheduling_query_tx,
-    }(
+    let start = std::time::Instant::now();
+    let scheduling = observe_cold_scheduling_tx(
         tx,
         scope,
         &SchedulingDomainLoadRequest {
@@ -76,6 +62,7 @@ fn snapshot_tx(
         },
         ledger,
     )?;
+    let scheduling_us = start.elapsed().as_micros() as u64;
     let metadata = scheduler_metadata(tx, scope)?;
     let current = match scheduling {
         ColdSchedulingQuery::Current(current) => current,
@@ -98,14 +85,9 @@ fn snapshot_tx(
         .context("cold Summary State missing")?;
     let mut work_request = WorkCaptureRequest::current();
     let task_request = crate::runtime::scheduler_task_request(&work_request, None, None)?;
-    let tasks = match access {
-        SnapshotLoadAccess::PublishCoverage => {
-            super::task_snapshot::prepare_task_domain_snapshot_with_budget_tx
-        }
-        SnapshotLoadAccess::ReadOnly => {
-            super::task_snapshot::load_task_domain_snapshot_with_budget_tx
-        }
-    }(
+    let start = std::time::Instant::now();
+    let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+    let tasks = super::task_snapshot::preflight_named_task_snapshot_tx(
         tx,
         scope,
         &super::task_snapshot::TaskDomainLoadRequest {
@@ -116,8 +98,15 @@ fn snapshot_tx(
             byte_limit: bytes,
         },
         ledger,
+        &scope_read,
     )?
     .require_current()?;
+    let task_us = start.elapsed().as_micros() as u64;
+    #[cfg(all(test, holon_lib_test_shard = "d"))]
+    if let Some(pause) = AFTER_TASKS.take() {
+        pause();
+    }
+    let start = std::time::Instant::now();
     work_request.mandatory_roots.extend(
         tasks
             .work_roots
@@ -127,12 +116,7 @@ fn snapshot_tx(
     work_request
         .latest_result_work_ids
         .extend(state.current_work_item_id.clone());
-    let work = match access {
-        SnapshotLoadAccess::PublishCoverage => {
-            super::work_snapshot::prepare_work_domain_snapshot_tx
-        }
-        SnapshotLoadAccess::ReadOnly => super::work_snapshot::load_work_domain_snapshot_tx,
-    }(
+    let work = super::work_snapshot::preflight_work_domain_snapshot_tx(
         tx,
         scope,
         &super::work_snapshot::WorkDomainLoadRequest {
@@ -142,6 +126,8 @@ fn snapshot_tx(
         },
     )?
     .require_current()?;
+    let work_us = start.elapsed().as_micros() as u64;
+    let start = std::time::Instant::now();
     ensure!(
         tasks.facts.identity == facts.identity
             && tasks.facts.state == facts.state
@@ -162,25 +148,20 @@ fn snapshot_tx(
         record_limit: records,
         byte_limit: bytes,
     };
-    let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-    let input = match access {
-        SnapshotLoadAccess::PublishCoverage => prepare_input_evidence_with_scope_read_tx(
-            tx,
-            scope,
-            request.borrowed(),
-            ScopeLiveness::ActiveOnly,
-            scope_read,
-        ),
-        SnapshotLoadAccess::ReadOnly => {
-            super::input_evidence_snapshot::load_input_evidence_with_scope_read_tx(
-                tx,
-                scope,
-                request.borrowed(),
-                ScopeLiveness::ActiveOnly,
-                scope_read,
-            )
-        }
-    }?;
+    let input = load_input_evidence_with_scope_read_tx(
+        tx,
+        scope,
+        request.borrowed(),
+        ScopeLiveness::ActiveOnly,
+        scope_read,
+    )?;
+    tracing::debug!(
+        scheduling_us,
+        task_us,
+        work_us,
+        input_us = start.elapsed().as_micros() as u64,
+        "cold Summary domain reads"
+    );
     let input = match input {
         InputEvidenceBootstrapSnapshot::Current(current) => current,
         InputEvidenceBootstrapSnapshot::Retired { .. } => {

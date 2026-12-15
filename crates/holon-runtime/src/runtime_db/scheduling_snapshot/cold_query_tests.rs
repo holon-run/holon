@@ -1,5 +1,50 @@
 use super::*;
 
+fn read_summary(db: &RuntimeDb) -> Result<crate::runtime_db::cold_summary::ColdSummaryRead> {
+    let budget = ledger()?;
+    db.with_read(|conn| {
+        let tx = conn.transaction()?;
+        crate::runtime_db::cold_summary::load_tx(&tx, &scope(), &budget)
+    })
+}
+
+#[test]
+fn cold_summary_legacy_discovery_never_acknowledges_membership() -> Result<()> {
+    let (_home, db) = legacy(true, |tx| {
+        repositories::upsert_timer_tx(tx, &timer("fixed", TimerStatus::Active))
+    })?;
+    let budget = ledger()?;
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM scheduling_domain_current WHERE agent_id=?1",
+            [&scope().agent_id],
+        )?;
+        Ok(())
+    })?;
+    for _ in 0..2 {
+        let domains = read_summary(&db)?.domains.context("legacy State")?;
+        assert_eq!(domains.scheduling.records.len(), 1);
+        assert!(db.with_read(|conn| Ok(conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM scheduling_domain_current WHERE agent_id=?1)",
+            [&scope().agent_id],
+            |r| r.get::<_, bool>(0),
+        )?))?);
+    }
+    // Publication remains a separate operation. Strict reads work afterwards.
+    db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget))?;
+    db.with_read(|conn| {
+        let tx = conn.transaction()?;
+        load_scheduling_domain_snapshot_tx(&tx, &scope(), &request(), &budget)?
+            .require_current()?;
+        Ok(())
+    })?;
+    assert_eq!(
+        read_summary(&db)?.domains.unwrap().scheduling.records.len(),
+        1
+    );
+    Ok(())
+}
+
 #[test]
 fn legacy_complete_empty_no_state_summary_requires_all_original_domain_proofs() -> Result<()> {
     let (_home, db) = legacy(true, |_| Ok(()))?;
@@ -7,9 +52,7 @@ fn legacy_complete_empty_no_state_summary_requires_all_original_domain_proofs() 
         "DELETE FROM agent_states WHERE agent_id=?1",
         [&scope().agent_id],
     )?;
-    let budget = ledger()?;
-    let read =
-        db.transaction(|tx| crate::runtime_db::cold_summary::prepare_tx(tx, &scope(), &budget))?;
+    let read = read_summary(&db)?;
     assert!(read.domains.is_none());
     assert_eq!(read.identity, identity());
     assert!(db.agent_states().latest(&scope().agent_id)?.is_none());
@@ -24,8 +67,7 @@ fn legacy_complete_empty_no_state_summary_requires_all_original_domain_proofs() 
         params![scope().agent_id, scope().identity_incarnation],
     )?;
     assert_eq!(updated, 1);
-    let error = db
-        .transaction(|tx| crate::runtime_db::cold_summary::prepare_tx(tx, &scope(), &budget))
+    let error = read_summary(&db)
         .err()
         .context("missing Task proof must refuse NoState Summary")?;
     assert!(
@@ -42,7 +84,6 @@ fn no_state_summary_rejects_pruned_or_foreign_incarnation_members_as_metadata() 
         "DELETE FROM agent_states WHERE agent_id=?1",
         [&scope().agent_id],
     )?;
-    let budget = ledger()?;
     // A leftover domain member is not absence, even when its body has been
     // pruned or it belongs to a different incarnation of this Agent ID.
     db.connection()?.execute(
@@ -50,8 +91,7 @@ fn no_state_summary_rejects_pruned_or_foreign_incarnation_members_as_metadata() 
          VALUES(?1,?2,'task','old-pruned-task',1)",
         params![scope().agent_id, scope().identity_incarnation + 1],
     )?;
-    let error = db
-        .transaction(|tx| crate::runtime_db::cold_summary::prepare_tx(tx, &scope(), &budget))
+    let error = read_summary(&db)
         .err()
         .context("foreign pruned membership must refuse NoState")?;
     assert!(

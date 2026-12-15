@@ -139,6 +139,39 @@ fn write_task(tx: &Transaction<'_>, value: &TaskRecord) -> Result<CommittedTaskF
 }
 
 #[cfg(holon_lib_test_shard = "b")]
+#[test]
+fn cold_summary_does_not_install_task_child_observers() -> Result<()> {
+    let (_home, db) = fresh()?;
+    let mut child = task("observer", TaskStatus::Running);
+    child.kind = crate::types::TaskKind::WorktreeSubagentTask;
+    child.detail = Some(serde_json::json!({"child_agent_id":"observed"}));
+    db.transaction(|tx| write_task(tx, &child))?;
+    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
+    let observer = || {
+        db.with_read(|conn| Ok(conn.query_row(
+        "SELECT task_revision FROM task_status_child_observers WHERE agent_id=?1 AND task_id=?2 AND child_agent_id='observed'",
+        params![scope().agent_id,child.id], |r| r.get::<_,u64>(0),
+    )?))
+    };
+    let revision = observer()?;
+    db.with_read(|conn| {
+        let tx = conn.transaction()?;
+        let summary = super::super::cold_summary::load_tx(&tx, &scope(), &ledger)?;
+        assert!(summary
+            .domains
+            .unwrap()
+            .tasks
+            .coverage
+            .status
+            .heads
+            .contains_key(&child.id));
+        Ok(())
+    })?;
+    assert_eq!(observer()?, revision);
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "b")]
 #[tokio::test]
 async fn upgraded_task_domain_reopens_and_prunes_without_retired_tables() -> Result<()> {
     use super::retired_tables_test_support::{
@@ -173,7 +206,7 @@ async fn upgraded_task_domain_reopens_and_prunes_without_retired_tables() -> Res
     db.transaction(|tx| {
         drop_retired_task_tables(tx)?;
         write_task(tx, &task(&key.id, TaskStatus::Running))?;
-        assert!(super::super::cold_summary::prepare_tx(tx, &scope, &ledger)?
+        assert!(super::super::cold_summary::load_tx(tx, &scope, &ledger)?
             .domains
             .is_some());
         Ok(())
