@@ -20,6 +20,18 @@ pub struct CredentialStoreFile {
     pub profiles: BTreeMap<String, CredentialProfileFile>,
 }
 
+impl CredentialStoreFile {
+    /// Secret consumers without a verified HTTP target and mapping must use
+    /// this lookup, including on reload. A matching kind is not authorization.
+    pub fn unbound_profile(&self, id: &str) -> Result<Option<&CredentialProfileFile>> {
+        let entry = self.profiles.get(id);
+        if entry.is_some_and(|profile| profile.http_binding.is_some()) {
+            return Err(anyhow!("credential profile is bound to an HTTP connector"));
+        }
+        Ok(entry)
+    }
+}
+
 /// Persisted OAuth2 token and refresh metadata stored inside
 /// `$HOLON_HOME/credentials.json` for host-managed integrations (such as MCP
 /// plugins) without touching `~/.uxc/`.

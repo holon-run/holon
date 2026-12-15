@@ -88,6 +88,8 @@ is a request, not authorization. `headers` is a closed mapping of sensitive
 field names to request headers. It cannot supply values or select an existing
 profile. The host stores `http_binding` (exact target URL and auth declaration)
 in the existing credential profile alongside its fields and canonical templates.
+This binding is exclusive: other consumers, including model and web providers
+and OAuth reload or refresh, must reject the profile even if its kind matches.
 Neither package installation nor an agent grant creates this confirmation.
 Package clients must retain and compare the entire declaration, not just
 `auth.type`, across install, upgrade and rollback. Changes require new consent.

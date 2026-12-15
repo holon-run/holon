@@ -1,5 +1,7 @@
 use super::*;
-use holon_config::{CredentialKind, CredentialProfileFile, HttpCredentialBinding};
+use holon_config::{
+    CredentialKind, CredentialProfileFile, HttpConnectorAuth, HttpCredentialBinding,
+};
 
 fn bound(target: &str, names: &[&str]) -> CredentialProfileFile {
     let mut profile = CredentialProfileFile::new(CredentialKind::ApiKey, String::new());
@@ -77,6 +79,27 @@ async fn confirmed_headers_only_reach_the_checked_operation() -> anyhow::Result<
             Arc::default(),
         )
     };
+    for (auth, expected) in [
+        (HttpConnectorAuth::Bearer {}, "Bearer fixture-private"),
+        (HttpConnectorAuth::Basic {}, "Basic dXNlcjpwYXNz"),
+    ] {
+        let mut profile = CredentialProfileFile::new(CredentialKind::ApiKey, String::new());
+        if matches!(auth, HttpConnectorAuth::Basic {}) {
+            profile.username = Some("user".into());
+            profile.password = Some("pass".into());
+        } else {
+            profile.material = "fixture-private".into();
+        }
+        profile.http_binding = Some(HttpCredentialBinding {
+            target: endpoint.clone(),
+            auth,
+        });
+        write_profile(home.path(), profile)?;
+        assert_eq!(call("get:/read").await?["data"]["ok"], true);
+        let received = rx.try_recv()?;
+        assert_eq!(received.get_all("authorization").iter().count(), 1);
+        assert_eq!(received["authorization"], expected);
+    }
     for names in [
         &["X-API-Key"][..],
         &["X-Client-Id", "X-Client-Secret"],

@@ -493,7 +493,7 @@ fn load_github_template_credential_profile_token(
 ) -> Result<String> {
     let store_path = credential_store_path(user_home);
     let store = load_credential_store_at(&store_path)?;
-    let entry = store.profiles.get(profile).ok_or_else(|| {
+    let entry = store.unbound_profile(profile)?.ok_or_else(|| {
         anyhow!("GitHub template credential profile '{profile}' is not configured")
     })?;
     if entry.kind != CredentialKind::BearerToken && entry.kind != CredentialKind::ApiKey {
