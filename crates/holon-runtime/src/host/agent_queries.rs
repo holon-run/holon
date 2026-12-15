@@ -314,10 +314,17 @@ impl RuntimeHost {
         &self,
         source_ref: &str,
         max_chars: Option<usize>,
-    ) -> Result<Option<crate::memory::MemoryGetResult>> {
-        let storage = self.agent_storage_read_only(&self.config().default_agent_id)?;
+        agent_id: Option<&str>,
+    ) -> std::result::Result<Option<crate::memory::MemoryGetResult>, PublicAgentError> {
+        let storage = match agent_id {
+            Some(agent_id) => self.operator_agent_read_storage(agent_id)?,
+            None => self
+                .agent_storage_read_only(&self.config().default_agent_id)
+                .map_err(PublicAgentError::Runtime)?,
+        };
         let active_workspace_id = storage
-            .read_agent()?
+            .read_agent()
+            .map_err(PublicAgentError::Runtime)?
             .and_then(|agent| agent.active_workspace_entry)
             .map(|entry| entry.workspace_id);
         let source_ref = source_ref.to_string();
@@ -329,7 +336,9 @@ impl RuntimeHost {
                 active_workspace_id.as_deref(),
             )
         })
-        .await?
+        .await
+        .map_err(|error| PublicAgentError::Runtime(error.into()))?
+        .map_err(PublicAgentError::Runtime)
     }
 
     pub fn public_agent_scheduler_repair_inspection(

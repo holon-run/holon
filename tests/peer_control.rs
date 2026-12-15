@@ -4,7 +4,9 @@ mod support;
 use anyhow::Result;
 use holon::{
     host::RuntimeHost,
+    memory::rebuild_memory_index,
     types::{
+        AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
         HOLON_CALLER_AGENT_ID_ENV, HOLON_CALLER_AGENT_ID_HEADER, HOLON_CALLER_AUTHORITY_CLASS_ENV,
     },
 };
@@ -93,6 +95,34 @@ impl Fixture {
             .error_for_status()?
             .json()
             .await?)
+    }
+
+    async fn post(&self, caller: Option<&str>, path: &str, body: &Value) -> Result<Value> {
+        Ok(self
+            .request(caller, Method::POST, path)
+            .bearer_auth(TOKEN)
+            .json(body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    async fn post_status(
+        &self,
+        caller: Option<&str>,
+        path: &str,
+        body: &Value,
+    ) -> Result<(StatusCode, Value)> {
+        let response = self
+            .request(caller, Method::POST, path)
+            .bearer_auth(TOKEN)
+            .json(body)
+            .send()
+            .await?;
+        let status = response.status();
+        Ok((status, response.json().await?))
     }
 }
 
@@ -953,5 +983,501 @@ async fn timer_get_preserves_peer_target_across_callers_and_fails_closed() -> Re
     assert!(out.stdout.is_empty());
     let error: Value = serde_json::from_slice(&out.stderr)?;
     assert_eq!(error["code"], "invalid_caller_context");
+    Ok(())
+}
+
+fn seed_memory_message(agent_id: &str, id: &str, text: &str) -> MessageEnvelope {
+    let mut message = MessageEnvelope::new(
+        agent_id,
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: Some("operator:test".into()),
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text { text: text.into() },
+    );
+    message.id = id.into();
+    message
+}
+
+#[tokio::test]
+async fn memory_commands_preserve_peer_scope_and_read_only_contract() -> Result<()> {
+    let f = Fixture::new().await?;
+    let default_agent = "default";
+    f.host.create_named_agent(default_agent, None).await?;
+    for agent in [default_agent, A, B] {
+        let runtime = f.host.get_or_create_agent(agent).await?;
+        runtime.storage().append_message(&seed_memory_message(
+            agent,
+            &format!("msg-memory-cli-{agent}"),
+            &format!("memorycli5424 sentinel owned by {agent}"),
+        ))?;
+        rebuild_memory_index(runtime.storage(), None)?;
+    }
+    let sentinel = "memorycli5424";
+    let ref_a = format!("message:msg-memory-cli-{A}");
+    let ref_b = format!("message:msg-memory-cli-{B}");
+    let ref_default = format!("message:msg-memory-cli-{default_agent}");
+
+    // Operator mode without --agent keeps the /api/search default scope.
+    let http_operator = f
+        .post(None, "search", &serde_json::json!({"query": sentinel}))
+        .await?;
+    let cli_operator = f.cli(None, &["memory", "search", sentinel]).await?;
+    assert_eq!(cli_operator, http_operator);
+    assert!(cli_operator["results"]
+        .as_array()
+        .expect("operator results")
+        .iter()
+        .all(|result| result["agent_id"] == default_agent));
+
+    // Agent mode defaults to caller-only instead of the configured default.
+    let http_caller_a = f
+        .post(
+            Some(A),
+            "search",
+            &serde_json::json!({"query": sentinel, "agent_ids": [A]}),
+        )
+        .await?;
+    let cli_caller_a = f.cli(Some(A), &["memory", "search", sentinel]).await?;
+    assert_eq!(cli_caller_a, http_caller_a);
+    assert_eq!(cli_caller_a["results"][0]["source_ref"], ref_a.as_str());
+    assert!(cli_caller_a["results"]
+        .as_array()
+        .expect("caller results")
+        .iter()
+        .all(|result| result["agent_id"] == A));
+
+    // Explicit --agent B is identical across operator, caller A, and caller B
+    // contexts and never appends the caller to the requested scope.
+    let http_explicit_b = f
+        .post(
+            None,
+            "search",
+            &serde_json::json!({"query": sentinel, "agent_ids": [B]}),
+        )
+        .await?;
+    for caller in CALLERS {
+        let cli = f
+            .cli(caller, &["memory", "search", sentinel, "--agent", B])
+            .await?;
+        assert_eq!(cli, http_explicit_b, "caller={caller:?}");
+        let results = cli["results"].as_array().expect("explicit results");
+        assert_eq!(results.len(), 1, "caller={caller:?}");
+        assert_eq!(
+            results[0]["source_ref"],
+            ref_b.as_str(),
+            "caller={caller:?}"
+        );
+        assert!(results.iter().all(|result| result["agent_id"] == B));
+    }
+
+    // Filters map to the HTTP request fields and preserve the HTTP payload.
+    let http_filtered = f
+        .post(
+            Some(A),
+            "search",
+            &serde_json::json!({
+                "query": sentinel,
+                "agent_ids": [B],
+                "types": ["message"],
+                "limit": 5,
+                "include_all_workspaces": true
+            }),
+        )
+        .await?;
+    let cli_filtered = f
+        .cli(
+            Some(A),
+            &[
+                "memory",
+                "search",
+                sentinel,
+                "--agent",
+                B,
+                "--type",
+                "message",
+                "--limit",
+                "5",
+                "--include-all-workspaces",
+                "--output",
+                "json",
+            ],
+        )
+        .await?;
+    assert_eq!(cli_filtered, http_filtered);
+    assert_eq!(cli_filtered["limit"], 5);
+
+    // Repeated --agent selects exactly the listed agents and never appends the
+    // declared caller.
+    let http_multi = f
+        .post(
+            Some(A),
+            "search",
+            &serde_json::json!({"query": sentinel, "agent_ids": [default_agent, B]}),
+        )
+        .await?;
+    let cli_multi = f
+        .cli(
+            Some(A),
+            &[
+                "memory",
+                "search",
+                sentinel,
+                "--agent",
+                default_agent,
+                "--agent",
+                B,
+            ],
+        )
+        .await?;
+    assert_eq!(cli_multi, http_multi);
+    let multi_results = cli_multi["results"].as_array().expect("multi results");
+    assert_eq!(multi_results.len(), 2);
+    assert!(multi_results
+        .iter()
+        .all(|result| result["agent_id"] == default_agent || result["agent_id"] == B));
+    assert!(!multi_results.iter().any(|result| result["agent_id"] == A));
+
+    // There is no all-agents flag.
+    let all_agents = f
+        .command(Some(A), &["memory", "search", sentinel, "--all-agents"])
+        .output()
+        .await?;
+    assert_eq!(all_agents.status.code(), Some(2));
+    assert!(all_agents.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&all_agents.stderr).contains("--all-agents"));
+
+    // Output formats: json/auto match HTTP; text is human-readable and clean.
+    let cli_json = f
+        .cli(
+            Some(A),
+            &[
+                "memory", "search", sentinel, "--agent", B, "--output", "json",
+            ],
+        )
+        .await?;
+    assert_eq!(cli_json, http_explicit_b);
+    let text = f
+        .command(
+            Some(A),
+            &[
+                "memory", "search", sentinel, "--agent", B, "--output", "text",
+            ],
+        )
+        .output()
+        .await?;
+    assert_eq!(
+        text.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert!(text.stderr.is_empty());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains(&format!("query: {sentinel}")), "{text}");
+    assert!(text.contains(&format!("source_ref: {ref_b}")), "{text}");
+    assert!(text.contains(&format!("agent_id: {B}")), "{text}");
+
+    // Operator mode without --agent keeps the default-agent get target and
+    // preserves the existing no-target HTTP behavior.
+    let http_get_default = f
+        .post(
+            None,
+            "memory/get",
+            &serde_json::json!({"source_ref": ref_default}),
+        )
+        .await?;
+    let cli_operator_get = f.cli(None, &["memory", "get", &ref_default]).await?;
+    assert_eq!(cli_operator_get, http_get_default);
+    assert_eq!(http_get_default["source_ref"], ref_default.as_str());
+    assert_eq!(http_get_default["agent_id"], default_agent);
+    assert!(http_get_default["content"]
+        .as_str()
+        .is_some_and(|content| content.contains(sentinel)));
+    for caller in [Some(A), Some(B)] {
+        let http = f
+            .post(
+                caller,
+                "memory/get",
+                &serde_json::json!({"source_ref": ref_default}),
+            )
+            .await?;
+        assert_eq!(http, http_get_default, "no-target http caller={caller:?}");
+    }
+
+    // Agent mode without --agent reads the declared caller's own source, so a
+    // non-default caller can fetch its own memory.
+    let mut http_self = Vec::new();
+    for (caller, owned_ref) in [(A, &ref_a), (B, &ref_b)] {
+        let http = f
+            .post(
+                Some(caller),
+                "memory/get",
+                &serde_json::json!({"source_ref": owned_ref, "agent_id": caller}),
+            )
+            .await?;
+        let cli = f.cli(Some(caller), &["memory", "get", owned_ref]).await?;
+        assert_eq!(cli, http, "self caller={caller}");
+        assert_eq!(cli["agent_id"], caller);
+        assert_eq!(cli["source_ref"], owned_ref.as_str());
+        http_self.push(http);
+    }
+    let http_get_a = http_self[0].clone();
+    let http_get_b = http_self[1].clone();
+
+    // Explicit --agent B is identical across operator, caller A, and caller B
+    // contexts, both through the CLI and through direct HTTP declarations.
+    for caller in CALLERS {
+        let cli = f
+            .cli(caller, &["memory", "get", &ref_b, "--agent", B])
+            .await?;
+        assert_eq!(cli, http_get_b, "get explicit caller={caller:?}");
+        assert_eq!(cli["agent_id"], B, "get explicit caller={caller:?}");
+        assert_eq!(
+            cli["source_ref"],
+            ref_b.as_str(),
+            "get explicit caller={caller:?}"
+        );
+        let http = f
+            .post(
+                caller,
+                "memory/get",
+                &serde_json::json!({"source_ref": ref_b, "agent_id": B}),
+            )
+            .await?;
+        assert_eq!(http, http_get_b, "get explicit http caller={caller:?}");
+    }
+
+    // Self-agent ownership: a valid target cannot read a source owned by
+    // another agent, and the caller-only default cannot read a foreign source.
+    for caller in CALLERS {
+        let (status, body) = f
+            .post_status(
+                caller,
+                "memory/get",
+                &serde_json::json!({"source_ref": ref_a, "agent_id": B}),
+            )
+            .await?;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "wrong owner caller={caller:?}"
+        );
+        assert_eq!(body["code"], "not_found", "wrong owner caller={caller:?}");
+    }
+    let wrong_owner_cli = f
+        .command(Some(A), &["memory", "get", &ref_a, "--agent", B])
+        .output()
+        .await?;
+    assert_eq!(wrong_owner_cli.status.code(), Some(1));
+    assert!(wrong_owner_cli.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&wrong_owner_cli.stderr)?;
+    assert_eq!(error["code"], "not_found");
+    assert_eq!(error["details"]["status"], 404);
+    let caller_default_foreign = f
+        .command(Some(A), &["memory", "get", &ref_b])
+        .output()
+        .await?;
+    assert_eq!(caller_default_foreign.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&caller_default_foreign.stderr)?;
+    assert_eq!(error["code"], "not_found");
+    assert_eq!(error["details"]["status"], 404);
+
+    // Unknown targets error before reading any storage.
+    let unknown_agent = "peer-missing-5424";
+    let (status, body) = f
+        .post_status(
+            None,
+            "memory/get",
+            &serde_json::json!({"source_ref": ref_a, "agent_id": unknown_agent}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "not_found");
+    assert!(body["error"]
+        .as_str()
+        .is_some_and(|message| message.contains(unknown_agent)));
+    let unknown_cli = f
+        .command(None, &["memory", "get", &ref_a, "--agent", unknown_agent])
+        .output()
+        .await?;
+    assert_eq!(unknown_cli.status.code(), Some(1));
+    assert!(unknown_cli.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&unknown_cli.stderr)?;
+    assert_eq!(error["code"], "not_found");
+    assert_eq!(error["details"]["status"], 404);
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains(unknown_agent)));
+
+    let http_limited = f
+        .post(
+            None,
+            "memory/get",
+            &serde_json::json!({"source_ref": ref_b, "agent_id": B, "max_chars": 10}),
+        )
+        .await?;
+    let cli_limited = f
+        .cli(
+            Some(A),
+            &["memory", "get", &ref_b, "--agent", B, "--max-chars", "10"],
+        )
+        .await?;
+    assert_eq!(cli_limited, http_limited);
+    assert_eq!(cli_limited["truncated"], true);
+
+    // max-chars boundary values accepted by the CLI map to the HTTP request.
+    for max_chars in [1usize, 50_000] {
+        let http = f
+            .post(
+                None,
+                "memory/get",
+                &serde_json::json!({
+                    "source_ref": ref_b,
+                    "agent_id": B,
+                    "max_chars": max_chars
+                }),
+            )
+            .await?;
+        let cli = f
+            .cli(
+                Some(A),
+                &[
+                    "memory",
+                    "get",
+                    &ref_b,
+                    "--agent",
+                    B,
+                    "--max-chars",
+                    &max_chars.to_string(),
+                ],
+            )
+            .await?;
+        assert_eq!(cli, http, "max_chars={max_chars}");
+    }
+
+    let get_text = f
+        .command(
+            Some(A),
+            &["memory", "get", &ref_b, "--agent", B, "--output", "text"],
+        )
+        .output()
+        .await?;
+    assert_eq!(
+        get_text.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&get_text.stderr)
+    );
+    assert!(get_text.stderr.is_empty());
+    let get_text = String::from_utf8_lossy(&get_text.stdout);
+    assert!(
+        get_text.contains(&format!("source_ref: {ref_b}")),
+        "{get_text}"
+    );
+    assert!(get_text.contains(&format!("agent_id: {B}")), "{get_text}");
+    assert!(get_text.contains(sentinel), "{get_text}");
+
+    // Missing source_ref remains a structured 404 in JSON modes.
+    let missing_ref = "message:msg-memory-cli-missing";
+    let missing = f
+        .command(Some(A), &["memory", "get", missing_ref, "--agent", B])
+        .output()
+        .await?;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&missing.stderr)?;
+    assert_eq!(error["code"], "not_found");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(error["details"]["status"], 404);
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains(missing_ref)));
+    let missing_text = f
+        .command(
+            Some(A),
+            &[
+                "memory",
+                "get",
+                missing_ref,
+                "--agent",
+                B,
+                "--output",
+                "text",
+            ],
+        )
+        .output()
+        .await?;
+    assert_eq!(missing_text.status.code(), Some(1));
+    assert!(missing_text.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing_text.stderr).contains(missing_ref));
+
+    // Malformed caller context fails closed before any request/activation.
+    for args in [
+        vec!["memory", "search", sentinel, "--agent", B],
+        vec!["memory", "get", ref_default.as_str()],
+        vec!["memory", "get", ref_b.as_str(), "--agent", B],
+    ] {
+        for caller in ["bad/id", "", " \t"] {
+            let out = f.command(Some(caller), &args).output().await?;
+            assert_eq!(out.status.code(), Some(1), "caller={caller:?}");
+            assert!(out.stdout.is_empty(), "caller={caller:?}");
+            let error: Value = serde_json::from_slice(&out.stderr)?;
+            assert_eq!(error["code"], "invalid_caller_context", "caller={caller:?}");
+            assert_eq!(error["retryable"], false, "caller={caller:?}");
+            assert!(error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("HOLON_CALLER_AGENT_ID")));
+        }
+    }
+    for args in [
+        vec!["memory", "search", sentinel, "--agent", B],
+        vec!["memory", "get", ref_b.as_str(), "--agent", B],
+    ] {
+        let mut missing_authority = f.command(None, &args);
+        missing_authority.env(HOLON_CALLER_AGENT_ID_ENV, A);
+        let out = missing_authority.output().await?;
+        assert_eq!(out.status.code(), Some(1), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["code"], "invalid_caller_context", "args={args:?}");
+    }
+
+    // Empty query/source_ref fail closed locally with the HTTP bad_request code.
+    for args in [
+        vec!["memory", "search", "   "],
+        vec!["memory", "get", "   "],
+    ] {
+        let out = f.command(Some(A), &args).output().await?;
+        assert_eq!(out.status.code(), Some(1), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["code"], "bad_request", "args={args:?}");
+    }
+
+    // Read-only CLI calls must not cold-activate unloaded agents.
+    for agent in [default_agent, A, B] {
+        f.host.unload_runtime(agent).await;
+        assert!(f.host.try_get_loaded_runtime(agent).await.is_none());
+    }
+    let ro_search = f
+        .cli(Some(A), &["memory", "search", sentinel, "--agent", B])
+        .await?;
+    assert_eq!(ro_search, http_explicit_b);
+    let ro_get_self = f.cli(Some(A), &["memory", "get", &ref_a]).await?;
+    assert_eq!(ro_get_self, http_get_a);
+    let ro_get_target = f
+        .cli(Some(A), &["memory", "get", &ref_b, "--agent", B])
+        .await?;
+    assert_eq!(ro_get_target, http_get_b);
+    for agent in [default_agent, A, B] {
+        assert!(
+            f.host.try_get_loaded_runtime(agent).await.is_none(),
+            "agent {agent} was cold-activated by a read-only memory command"
+        );
+    }
     Ok(())
 }

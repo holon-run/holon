@@ -2404,3 +2404,209 @@ fn timer_get_supports_output_formats_http_parity_and_structured_404() {
         .as_str()
         .is_some_and(|message| message.contains("HOLON_CALLER_AGENT_ID")));
 }
+
+#[test]
+fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let (_serve, addr) = spawn_local_serve(&home);
+    let envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "main"),
+    ];
+    run_json_with_env(&home, &["agent", "create", "main"], &envs);
+
+    let query = "issue5424 memory cli sentinel";
+    let http_search = |body: Value| -> Value {
+        let response = reqwest::blocking::Client::new()
+            .post(format!("http://{addr}/api/search"))
+            .json(&body)
+            .send()
+            .expect("POST /api/search");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        response.json().expect("decode search response")
+    };
+
+    let http_default = http_search(json!({"query": query}));
+    let cli_auto = run_json_with_env(&home, &["memory", "search", query], &envs);
+    assert_eq!(cli_auto, http_default, "auto output should match HTTP");
+    let cli_json = run_json_with_env(
+        &home,
+        &["memory", "search", query, "--output", "json"],
+        &envs,
+    );
+    assert_eq!(cli_json, http_default, "json output should match HTTP");
+    assert!(cli_auto.get("results").is_some());
+    assert!(cli_auto.get("index_status").is_some());
+    assert!(cli_auto.get("index_status_by_agent").is_none());
+
+    let http_agent = http_search(json!({"query": query, "agent_ids": ["main"]}));
+    let cli_agent = run_json_with_env(
+        &home,
+        &["memory", "search", query, "--agent", "main"],
+        &envs,
+    );
+    assert_eq!(cli_agent, http_agent);
+
+    let mut command = isolated_holon_command(&home);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let all_agents = command
+        .args(["memory", "search", query, "--all-agents"])
+        .output()
+        .expect("run holon memory search --all-agents");
+    assert_eq!(all_agents.status.code(), Some(2));
+    assert!(all_agents.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&all_agents.stderr).contains("--all-agents"));
+
+    let http_filtered = http_search(json!({
+        "query": query,
+        "agent_ids": ["main"],
+        "types": ["message"],
+        "limit": 5,
+        "include_all_workspaces": true
+    }));
+    let cli_filtered = run_json_with_env(
+        &home,
+        &[
+            "memory",
+            "search",
+            query,
+            "--agent",
+            "main",
+            "--type",
+            "message",
+            "--limit",
+            "5",
+            "--include-all-workspaces",
+        ],
+        &envs,
+    );
+    assert_eq!(cli_filtered, http_filtered);
+    assert_eq!(cli_filtered["limit"], 5);
+
+    let mut command = isolated_holon_command(&home);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command
+        .args(["memory", "search", query, "--output", "text"])
+        .output()
+        .expect("run holon memory search --output text");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(stderr.is_empty(), "stderr should stay empty: {stderr}");
+    assert!(stdout.contains(&format!("query: {query}")), "{stdout}");
+    assert!(stdout.contains("results: "), "{stdout}");
+    assert!(stdout.contains("index_status: "), "{stdout}");
+
+    let (stdout, stderr) = run_failure_with_env(&home, &["memory", "search", "   "], &envs);
+    assert!(stdout.is_empty(), "stdout should stay empty: {stdout}");
+    let error: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("stderr should be structured JSON: {error}\n{stderr}"));
+    assert_eq!(error["code"], "bad_request");
+    assert_eq!(error["retryable"], false);
+
+    let missing_ref = "message:msg-memory-cli-missing-5424";
+    let (stdout, stderr) = run_failure_with_env(&home, &["memory", "get", missing_ref], &envs);
+    assert!(
+        stdout.is_empty(),
+        "failed get should not emit stdout: {stdout}"
+    );
+    let error: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("stderr should be structured JSON: {error}\n{stderr}"));
+    assert_eq!(error["code"], "not_found");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(error["details"]["status"], 404);
+    assert_eq!(error["details"]["path"], "/api/memory/get");
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains(missing_ref)));
+
+    let mut command = isolated_holon_command(&home);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command
+        .args(["memory", "get", missing_ref, "--output", "text"])
+        .output()
+        .expect("run holon memory get --output text");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(missing_ref));
+
+    for max_chars in ["0", "50001"] {
+        let mut command = isolated_holon_command(&home);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let output = command
+            .args(["memory", "get", missing_ref, "--max-chars", max_chars])
+            .output()
+            .expect("run holon memory get with invalid max-chars");
+        assert_eq!(output.status.code(), Some(2), "max_chars={max_chars}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("1") && stderr.contains("50000"),
+            "max_chars={max_chars}: {stderr}"
+        );
+    }
+
+    for max_chars in ["1", "50000"] {
+        let mut command = isolated_holon_command(&home);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let output = command
+            .args(["memory", "get", missing_ref, "--max-chars", max_chars])
+            .output()
+            .expect("run holon memory get with valid max-chars");
+        assert_eq!(output.status.code(), Some(1), "max_chars={max_chars}");
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_str(String::from_utf8_lossy(&output.stderr).trim())
+            .unwrap_or_else(|error| panic!("max_chars={max_chars}: {error}"));
+        assert_eq!(error["code"], "not_found", "max_chars={max_chars}");
+        assert_eq!(error["details"]["status"], 404, "max_chars={max_chars}");
+    }
+
+    let (stdout, stderr) = run_failure_with_env(
+        &home,
+        &["memory", "get", missing_ref, "--agent", "missing-agent"],
+        &envs,
+    );
+    assert!(stdout.is_empty());
+    let error: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|error| panic!("stderr should be structured JSON: {error}\n{stderr}"));
+    assert_eq!(error["code"], "not_found");
+    assert_eq!(error["details"]["status"], 404);
+    assert!(error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("missing-agent")));
+
+    let malformed = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        ("HOLON_AGENT_ID", "main"),
+        ("HOLON_CALLER_AGENT_ID", "bad/id"),
+        ("HOLON_CALLER_AUTHORITY_CLASS", "runtime_instruction"),
+    ];
+    for args in [
+        vec!["memory", "search", query, "--agent", "main"],
+        vec!["memory", "get", missing_ref],
+        vec!["memory", "get", missing_ref, "--agent", "main"],
+    ] {
+        let (stdout, stderr) = run_failure_with_env(&home, &args, &malformed);
+        assert!(stdout.is_empty());
+        let error: Value = serde_json::from_str(stderr.trim())
+            .unwrap_or_else(|error| panic!("stderr should be structured JSON: {error}\n{stderr}"));
+        assert_eq!(error["code"], "invalid_caller_context", "args={args:?}");
+        assert_eq!(error["retryable"], false, "args={args:?}");
+        assert!(error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("HOLON_CALLER_AGENT_ID")));
+    }
+}

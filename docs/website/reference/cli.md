@@ -196,6 +196,9 @@ holon (v0.61.0)
 │   ├── exit     Exit current workspace
 │   └── detach   Detach from a workspace
 ├── tui          Launch interactive terminal UI
+├── memory       Search runtime memory sources and fetch bounded content
+│   ├── search   Search runtime memory sources
+│   └── get      Fetch bounded memory content by source_ref
 ├── memory-index Memory indexing management
 │   └── rebuild  Rebuild the memory search index
 ├── models-dev   models.dev snapshot refresh, validation, and audit
@@ -375,6 +378,40 @@ holon models-dev refresh         # fetch upstream and regenerate the artifact
 `refresh` and `validate` target the repository's checked-in `models.dev/`
 files and are intended for Holon development and release automation. See
 [Supported Models](./models.md) for the runtime model catalog.
+
+### Memory search and source fetch
+
+Search the read-only runtime memory index and fetch bounded content by `source_ref`:
+
+```bash
+holon memory search "goroutine" --limit 10
+holon memory search "goroutine" --agent agent-a --agent agent-b --type message
+holon memory search "goroutine" --include-all-workspaces
+holon memory get message:msg-123 --agent agent-a --max-chars 4000
+```
+
+`holon memory search` calls the same read-only `POST /api/search` route used by
+the HTTP API and prints the same JSON payload (`query`, `limit`, `results`,
+`index_status`, and `index_status_by_agent` when present). There is no
+all-agents flag: `/api/search` has no all-agents scope. In agent mode, omitting
+`--agent` searches only the declared caller; `--agent` may be repeated to
+search exactly those agents without appending the caller. Operator mode
+without `--agent` omits `agent_ids` and keeps the `/api/search` default scope
+of the default agent only. Workspace filtering follows the HTTP route: it uses
+the default agent's active workspace unless `--include-all-workspaces` is
+passed. `--type` maps to the `types` filter.
+`holon memory get <SOURCE_REF> [--agent <AGENT_ID>]` calls
+`POST /api/memory/get` and prints the same `MemoryGetResult` JSON payload. In
+agent mode, omitting `--agent` targets the declared caller; operator mode
+without `--agent` keeps the default-agent target; explicit `--agent` targets
+that agent's read-only storage with self-agent ownership, so unknown targets
+error and sources owned by another agent are reported as missing.
+`--max-chars` accepts `1..=50000`. Both commands support
+`--output auto|json|text` (`auto` chooses compact JSON for non-TTY or
+agent-mode invocations and human text otherwise), never cold-activate dormant
+agents or write memory state, and fail closed on malformed `HOLON_CALLER_*`
+context. A missing source exits `1` with a structured `not_found` error in JSON
+modes. `holon memory-index rebuild` remains available for index maintenance.
 
 ### Memory index management
 

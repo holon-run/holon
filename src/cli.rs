@@ -18,6 +18,18 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
     }
 }
 
+const MEMORY_GET_MAX_CHARS: usize = 50_000;
+
+fn parse_max_chars(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(parsed) if (1..=MEMORY_GET_MAX_CHARS).contains(&parsed) => Ok(parsed),
+        Ok(_) => Err(format!(
+            "value must be between 1 and {MEMORY_GET_MAX_CHARS}"
+        )),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 #[value(rename_all = "snake_case")]
 pub enum ConnectorSessionScope {
@@ -505,6 +517,17 @@ pub enum TimerOutputFormat {
     Text,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum MemoryOutputFormat {
+    /// Compact JSON for non-TTY or agent-mode invocations; human text otherwise
+    Auto,
+    /// JSON matching the HTTP search or memory-get payload
+    Json,
+    /// Human-readable summary
+    Text,
+}
+
 #[derive(Debug, Args)]
 #[command(group(
     ArgGroup::new("timer_content")
@@ -677,6 +700,11 @@ pub enum Commands {
     WorkItem {
         #[command(subcommand)]
         command: WorkItemCommands,
+    },
+    #[command(about = "Search runtime memory sources and fetch bounded content (read-only)")]
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommands,
     },
     #[command(name = "memory-index", about = "Manage the local memory search index")]
     MemoryIndex {
@@ -1642,6 +1670,36 @@ pub enum MemoryIndexCommands {
             help = "Run the rebuild directly instead of submitting it to the background indexer"
         )]
         offline: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryCommands {
+    #[command(about = "Search runtime memory sources (read-only)")]
+    Search {
+        #[arg(value_name = "QUERY")]
+        query: String,
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        #[arg(long)]
+        include_all_workspaces: bool,
+        #[arg(long = "agent", value_name = "AGENT_ID")]
+        agent: Vec<String>,
+        #[arg(long = "type", value_name = "SOURCE_KIND")]
+        types: Vec<String>,
+        #[arg(long, value_enum, default_value_t = MemoryOutputFormat::Auto)]
+        output: MemoryOutputFormat,
+    },
+    #[command(about = "Fetch bounded memory content by source_ref (read-only)")]
+    Get {
+        #[arg(value_name = "SOURCE_REF")]
+        source_ref: String,
+        #[arg(long = "agent", value_name = "AGENT_ID")]
+        agent: Option<String>,
+        #[arg(long, value_name = "N", value_parser = parse_max_chars)]
+        max_chars: Option<usize>,
+        #[arg(long, value_enum, default_value_t = MemoryOutputFormat::Auto)]
+        output: MemoryOutputFormat,
     },
 }
 

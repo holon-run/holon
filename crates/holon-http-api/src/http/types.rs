@@ -22,7 +22,7 @@ pub struct SearchRequest {
     pub limit: Option<usize>,
     #[serde(default)]
     pub include_all_workspaces: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_ids: Option<Vec<String>>,
     #[serde(default)]
     pub types: Vec<String>,
@@ -45,6 +45,8 @@ pub struct SearchResponse {
 pub struct MemoryGetRequest {
     pub source_ref: String,
     pub max_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]

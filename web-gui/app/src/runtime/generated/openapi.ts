@@ -9423,6 +9423,7 @@ export interface components {
         };
         /** MemoryGetRequest */
         MemoryGetRequest: {
+            agent_id?: string | null;
             /** Format: uint */
             max_chars?: number | null;
             source_ref: string;

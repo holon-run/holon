@@ -192,6 +192,9 @@ holon (v0.61.0)
 │   ├── exit     退出当前工作区
 │   └── detach   从工作区分离
 ├── tui          启动交互式终端 UI
+├── memory       搜索运行时记忆来源并按引用读取内容
+│   ├── search   搜索运行时记忆来源
+│   └── get      按 source_ref 读取有界记忆内容
 ├── memory-index 记忆索引管理
 │   └── rebuild  重建记忆搜索索引
 ├── models-dev   models.dev 快照刷新、校验与审计
@@ -349,6 +352,35 @@ holon models-dev refresh         # 拉取上游并重新生成产物
 
 `refresh` 和 `validate` 面向仓库中检入的 `models.dev/` 文件，供 Holon 开发和
 发布自动化使用。运行时模型目录见[支持的模型](/zh-CN/reference/models.md)。
+
+### 记忆检索与来源读取
+
+以只读方式检索运行时记忆索引，并按 `source_ref` 读取有界内容：
+
+```bash
+holon memory search "goroutine" --limit 10
+holon memory search "goroutine" --agent agent-a --agent agent-b --type message
+holon memory search "goroutine" --include-all-workspaces
+holon memory get message:msg-123 --agent agent-a --max-chars 4000
+```
+
+`holon memory search` 调用与 HTTP API 相同的只读 `POST /api/search` 路由，并输出
+相同的 JSON 结构（`query`、`limit`、`results`、`index_status`，以及在存在时的
+`index_status_by_agent`）。不提供 all-agents 标志：`/api/search` 没有全量 Agent
+范围。Agent 模式下未传 `--agent` 时仅检索声明的调用方；`--agent` 可重复指定，
+仅检索列出的 Agent 且不会隐式追加调用方。Operator 模式未传 `--agent` 时省略
+`agent_ids`，保持 `/api/search` 仅默认 Agent 的默认范围。工作区过滤遵循 HTTP
+现状：未传 `--include-all-workspaces` 时使用默认 Agent 的活跃工作区，传入时跨工作区
+检索。`--type` 映射到 `types` 过滤条件。
+`holon memory get <SOURCE_REF> [--agent <AGENT_ID>]` 调用 `POST /api/memory/get`
+并输出相同的 `MemoryGetResult` JSON 结构。Agent 模式下未传 `--agent` 时目标为声明
+的调用方；Operator 模式未传时保持默认 Agent 目标；显式 `--agent` 按目标 Agent 的
+只读存储读取并保持 self-agent 归属范围，因此未知目标会报错，属于其他 Agent 的来源
+会按不存在处理。`--max-chars` 取值范围为 `1..=50000`。两个命令都支持
+`--output auto|json|text`（`auto` 在非 TTY 或 Agent 模式下选择紧凑 JSON，否则输出
+人类可读文本），不会冷激活休眠 Agent 或写入记忆状态，并在 `HOLON_CALLER_*` 上下文
+畸形时 fail-closed。来源不存在时在 JSON 模式下以退出码 `1` 输出结构化 `not_found`
+错误。`holon memory-index rebuild` 继续用于索引维护。
 
 ### 记忆索引管理
 

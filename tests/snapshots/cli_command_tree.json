@@ -3710,6 +3710,12 @@
     "aliases": []
   },
   {
+    "path": "memory",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
     "path": "memory-index",
     "positionals": [],
     "flags": [],
@@ -3738,6 +3744,101 @@
       },
       {
         "long": "workspace",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "memory.get",
+    "positionals": [
+      {
+        "name": "source_ref",
+        "value_name": "SOURCE_REF",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "max-chars",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "memory.search",
+    "positionals": [
+      {
+        "name": "query",
+        "value_name": "QUERY",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "include-all-workspaces",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "limit",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "type",
         "short": null,
         "default_value": null,
         "possible_values": null,
