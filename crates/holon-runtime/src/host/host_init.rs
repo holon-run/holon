@@ -626,6 +626,8 @@ mod startup_observation_tests {
         types::{AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility},
     };
 
+    use crate::runtime_db::tracing_test_support::run_tracing_test_in_child;
+
     struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
 
     impl Write for CaptureWriter {
@@ -673,6 +675,10 @@ mod startup_observation_tests {
     #[test]
     fn storage_prepare_and_host_init_distinguish_call_sites_and_default_agent_execution(
     ) -> Result<()> {
+        if run_tracing_test_in_child()? {
+            return Ok(());
+        }
+
         let home = tempfile::tempdir()?;
         let config = test_config(&home)?;
         let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
@@ -901,6 +907,10 @@ mod startup_observation_tests {
     #[test]
     fn storage_prepare_migration_needed_reuses_backup_and_migration_timings_without_double_counting(
     ) -> Result<()> {
+        if run_tracing_test_in_child()? {
+            return Ok(());
+        }
+
         let home = tempfile::tempdir()?;
         let config = test_config(&home)?;
         // Seed a current DB, then rewind the latest migration (v141) so
@@ -976,6 +986,10 @@ mod startup_observation_tests {
     #[test]
     fn storage_prepare_injected_failures_locate_failing_step_and_skip_subsequent_steps(
     ) -> Result<()> {
+        if run_tracing_test_in_child()? {
+            return Ok(());
+        }
+
         // Case 1: migration failure (schema_migrations name mismatch on v138).
         {
             let home = tempfile::tempdir()?;
@@ -1099,6 +1113,10 @@ mod startup_observation_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn storage_prepare_deferrable_default_agent_failure_records_child_error_and_allows_activation(
     ) -> Result<()> {
+        if run_tracing_test_in_child()? {
+            return Ok(());
+        }
+
         use crate::runtime::resident_input_evidence::InputEvidenceScope;
         use crate::runtime_db::{
             evidence::append_message_tx,
@@ -1263,6 +1281,10 @@ mod startup_observation_tests {
     #[test]
     fn storage_prepare_missing_intermediate_migration_at_current_head_is_not_reported_skipped(
     ) -> Result<()> {
+        if run_tracing_test_in_child()? {
+            return Ok(());
+        }
+
         let home = tempfile::tempdir()?;
         let config = test_config(&home)?;
         // Seed a DB at the highest migration version, then remove intermediate migration v92
@@ -1605,6 +1627,10 @@ mod startup_observation_tests {
     #[test]
     fn prepared_storage_handoff_rejects_mismatched_paths_lease_reader_config_and_quarantine(
     ) -> Result<()> {
+        if run_tracing_test_in_child()? {
+            return Ok(());
+        }
+
         use crate::daemon::prepare_runtime_before_server_for_handoff_observed;
 
         let home_a = tempfile::tempdir()?;
@@ -1800,6 +1826,10 @@ mod startup_observation_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn prepared_storage_handoff_failure_releases_resources_and_allows_clean_restart(
     ) -> Result<()> {
+        if run_tracing_test_in_child()? {
+            return Ok(());
+        }
+
         use crate::daemon::prepare_runtime_before_server_for_handoff_observed;
 
         // Case A: backup verification failure aborts before upgrade and releases lease; clean restart upgrades once.
@@ -1987,6 +2017,10 @@ mod startup_observation_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn prepared_storage_handoff_preserves_deferrable_default_agent_isolation() -> Result<()> {
+        if run_tracing_test_in_child()? {
+            return Ok(());
+        }
+
         use crate::daemon::prepare_runtime_before_server_for_handoff_observed;
         use crate::runtime::resident_input_evidence::InputEvidenceScope;
         use crate::runtime_db::{
