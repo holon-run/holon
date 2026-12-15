@@ -9,6 +9,19 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-15 follow-up: DashScope Token Plan
+
+The [personal](https://help.aliyun.com/zh/model-studio/token-plan-personal-overview)
+and [team](https://help.aliyun.com/zh/model-studio/token-plan-team-overview)
+tables both list `deepseek-v4.1-flash-1214` alongside the undated and `1017`
+IDs, with reasoning, vision and text generation. Add the exact Beijing Token
+Plan selector only. The [DeepSeek API](https://help.aliyun.com/zh/model-studio/deepseek-api)
+documents Messages and implicit caching: omit explicit `cache_control` by
+default. General API availability does not establish a Holon default route;
+neither the [China](https://help.aliyun.com/zh/model-studio/coding-plan) nor
+[international](https://www.alibabacloud.com/help/en/model-studio/coding-plan)
+Coding Plan table lists this snapshot.
+
 ## 2026-12-15 incremental review
 
 The Beijing run pinned `99929d0f601b` (December 14 UTC). Of 15 drafts, adopt

@@ -1931,6 +1931,7 @@ fn dashscope_plan_providers_share_canonical_models_with_exact_routes() {
         "dashscope@token-plan/deepseek-v4-flash-0731",
         "dashscope@token-plan/deepseek-v4.1-flash",
         "dashscope@token-plan/deepseek-v4.1-flash-1017",
+        "dashscope@token-plan/deepseek-v4.1-flash-1214",
         "dashscope@token-plan/deepseek-v4-pro-0813",
         "dashscope@token-plan/kimi-k2.7-code",
         "dashscope@token-plan/glm-5.2",
@@ -1955,10 +1956,13 @@ fn dashscope_plan_providers_share_canonical_models_with_exact_routes() {
         "dashscope@default/glm-5.3",
         "dashscope@default/deepseek-v4.1-flash",
         "dashscope@default/deepseek-v4.1-flash-1017",
+        "dashscope@default/deepseek-v4.1-flash-1214",
         "dashscope@default/deepseek-v4-pro-0813",
         "dashscope@coding-plan/deepseek-v4.1-flash",
         "dashscope@coding-plan/deepseek-v4.1-flash-1017",
         "dashscope@coding-plan-intl/deepseek-v4.1-flash-1017",
+        "dashscope@coding-plan/deepseek-v4.1-flash-1214",
+        "dashscope@coding-plan-intl/deepseek-v4.1-flash-1214",
         "dashscope@coding-plan/deepseek-v4-pro-0813",
         "dashscope@coding-plan/glm-5.2",
         "dashscope@coding-plan/glm-5.3",
@@ -1996,6 +2000,16 @@ fn dashscope_plan_providers_share_canonical_models_with_exact_routes() {
     assert_eq!(dated.default_max_output_tokens, None);
     assert_eq!(dated.max_output_tokens_upper_limit, Some(384_000));
     assert!(dated.reasoning_effort_options.is_empty());
+
+    let december = catalog
+        .get(&ModelRef::parse("dashscope/deepseek-v4.1-flash-1214").unwrap())
+        .unwrap();
+    assert!(december.capabilities.supports_reasoning);
+    assert!(december.capabilities.image_input);
+    assert_eq!(december.context_window_tokens, None);
+    assert_eq!(december.default_max_output_tokens, None);
+    assert_eq!(december.max_output_tokens_upper_limit, None);
+    assert!(december.reasoning_effort_options.is_empty());
 }
 
 #[test]

@@ -7,7 +7,7 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **393 static models**.
+across **54 endpoints** and **394 static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -171,6 +171,7 @@ and capabilities.
 | `dashscope` | `deepseek-v4-pro-0813` | `dashscope/deepseek-v4-pro-0813` | 1000000 | 384000 | ✅ | — |
 | `dashscope` | `deepseek-v4.1-flash` | `dashscope/deepseek-v4.1-flash` | 1000000 | 384000 | ✅ | ✅ |
 | `dashscope` | `deepseek-v4.1-flash-1017` | `dashscope/deepseek-v4.1-flash-1017` | 1000000 | — | ✅ | ✅ |
+| `dashscope` | `deepseek-v4.1-flash-1214` | `dashscope/deepseek-v4.1-flash-1214` | — | — | ✅ | ✅ |
 | `dashscope` | `glm-4.7` | `dashscope/glm-4.7` | 202752 | 16384 | ✅ | — |
 | `dashscope` | `glm-5` | `dashscope/glm-5` | 202752 | 16384 | ✅ | — |
 | `dashscope` | `glm-5.1` | `dashscope/glm-5.1` | 202752 | 131072 | ✅ | — |
