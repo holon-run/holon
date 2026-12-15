@@ -30,6 +30,13 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DiagnosticEvents {
 
 #[tokio::test]
 async fn owner_epoch_diagnostics_distinguish_phases_and_slots() {
+    // Both runs must emit first occurrences for the same keys in a fresh window.
+    for _ in 0..2 {
+        rejections::isolated(assert_owner_epoch_diagnostics()).await;
+    }
+}
+
+async fn assert_owner_epoch_diagnostics() {
     use crate::host::RuntimeActivationReason;
     use tracing_subscriber::prelude::*;
 
@@ -103,18 +110,15 @@ async fn owner_epoch_diagnostics_distinguish_phases_and_slots() {
         ])
     };
     let mut observed = events.0.lock().unwrap().clone();
-    for event in observed
+    for (index, event) in observed
         .iter_mut()
         .filter(|e| e["event"] == "owner_rejected")
+        .enumerate()
     {
-        event.remove("window").unwrap().parse::<u64>().unwrap();
-        assert!(
-            event
-                .remove("rejected_total")
-                .unwrap()
-                .parse::<u64>()
-                .unwrap()
-                > 0
+        assert_eq!(event.remove("window").unwrap(), "0");
+        assert_eq!(
+            event.remove("rejected_total").unwrap(),
+            (index + 1).to_string()
         );
     }
     assert_eq!(

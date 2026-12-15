@@ -151,6 +151,16 @@ static REJECTIONS: LazyLock<Rejections> = LazyLock::new(|| {
     Rejections::default()
 });
 
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+tokio::task_local! {
+    static TEST_LIMITER: Rejections;
+}
+
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+pub(super) async fn isolated(future: impl std::future::Future<Output = ()>) {
+    TEST_LIMITER.scope(Rejections::default(), future).await;
+}
+
 pub(super) fn record(
     owner: &MutationOwner,
     checkpoint: OwnerCheckpoint,
@@ -162,25 +172,30 @@ pub(super) fn record(
     let (operation, phase) = OWNER_DIAGNOSTIC_PHASE
         .try_with(|phase| phase.labels())
         .unwrap_or((site, checkpoint.as_str()));
-    REJECTIONS.update(
-        || START.elapsed(),
-        Some(Bucket {
-            key: Key {
-                agent_id: owner.agent_id.clone(),
-                incarnation: owner.incarnation,
-                checkpoint: checkpoint.as_str(),
-                expected_epoch: owner.epoch,
-                actual_epoch,
-                same_slot,
-                site,
-            },
-            operation,
-            phase,
-            same_identity,
-            count: 1,
-            overflow: false,
-        }),
-    );
+    let sample = Bucket {
+        key: Key {
+            agent_id: owner.agent_id.clone(),
+            incarnation: owner.incarnation,
+            checkpoint: checkpoint.as_str(),
+            expected_epoch: owner.epoch,
+            actual_epoch,
+            same_slot,
+            site,
+        },
+        operation,
+        phase,
+        same_identity,
+        count: 1,
+        overflow: false,
+    };
+    #[cfg(all(test, holon_lib_test_shard = "a"))]
+    if TEST_LIMITER
+        .try_with(|limiter| limiter.update(|| Duration::ZERO, Some(sample.clone())))
+        .is_ok()
+    {
+        return;
+    }
+    REJECTIONS.update(|| START.elapsed(), Some(sample));
 }
 
 #[cfg(all(test, holon_lib_test_shard = "a"))]
