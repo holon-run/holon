@@ -18,7 +18,10 @@ struct StoppedFixture {
 }
 impl StoppedFixture {
     fn new() -> Result<Self> {
-        let f = Fixture::with_trigger(true, true)?;
+        Self::stop(Fixture::with_trigger(true, true)?)
+    }
+
+    fn stop(f: Fixture) -> Result<Self> {
         f.update("retired-memory-member", 1, false)?;
         f.db.transaction(|tx| {
             upsert_queue_entry_tx(
@@ -146,9 +149,11 @@ impl StoppedFixture {
     }
 }
 
-#[test]
-fn startup_inventory_requires_original_start_and_stop_for_filtered_handoff() -> Result<()> {
-    let stopped = StoppedFixture::new()?;
+#[tokio::test]
+async fn startup_inventory_requires_original_start_and_stop_for_filtered_handoff() -> Result<()> {
+    let (home, host) = crate::runtime::http_test_support::test_host();
+    let stopped =
+        StoppedFixture::stop(Fixture::in_db(home, host.runtime_db().clone(), true, true)?)?;
     let f = &stopped.f;
     let mut identity = f.db.agent_identities().latest(&f.scope.agent_id)?.unwrap();
     identity.status = AgentRegistryStatus::Deleted;
@@ -166,7 +171,9 @@ fn startup_inventory_requires_original_start_and_stop_for_filtered_handoff() -> 
          FROM agent_identities WHERE status='deleted'",
     )?;
     let inventory = || f.db.agent_states().startup_recovery_agent_ids();
-    assert!(!inventory()?.contains(&identity.agent_id));
+    assert_eq!(inventory()?, [host.config().default_agent_id.clone()]);
+    let (report, _) = host.durable_reconcile_for_fixture_observed().await?;
+    assert!(report.invariant_violations.is_empty());
     // Measure the per-handoff work separately from the fixed inventory cost.
     f.db.transaction(|tx| {
         let start = std::time::Instant::now();
@@ -193,6 +200,7 @@ fn startup_inventory_requires_original_start_and_stop_for_filtered_handoff() -> 
         1
     );
     assert!(inventory().is_err());
+    assert!(host.durable_reconcile_for_fixture_observed().await.is_err());
     conn.execute(
         "UPDATE control_command_receipts SET receipt_json=?1",
         [receipt],
@@ -206,6 +214,7 @@ fn startup_inventory_requires_original_start_and_stop_for_filtered_handoff() -> 
         1
     );
     assert!(inventory().is_err());
+    assert!(host.durable_reconcile_for_fixture_observed().await.is_err());
     Ok(())
 }
 
