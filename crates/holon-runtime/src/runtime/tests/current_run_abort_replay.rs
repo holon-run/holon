@@ -1739,16 +1739,21 @@ async fn exact_wake_fixture(wake: WaitForWakeKind, end: WakeEnd) {
             };
             if let Some(next) = fresh {
                 assert!(!runtime.maybe_emit_pending_system_tick(None).await.unwrap());
-                let poll = scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
-                    .poll()
-                    .await
-                    .unwrap();
-                let scheduler_executor::RunLoopPoll::Message(claim) = poll else {
-                    panic!("fresh input must be runnable");
-                };
-                assert_eq!(claim.message.id, next.id);
-                assert!(recovery_messages(&runtime).is_empty());
-                finish_claimed_test_run(&runtime).await;
+                // Keep input preparation off the large startup fixture's poll stack.
+                tokio::spawn(async move {
+                    let poll = scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+                        .poll()
+                        .await
+                        .unwrap();
+                    let scheduler_executor::RunLoopPoll::Message(claim) = poll else {
+                        panic!("fresh input must be runnable");
+                    };
+                    assert_eq!(claim.message.id, next.id);
+                    assert!(recovery_messages(&runtime).is_empty());
+                    finish_claimed_test_run(&runtime).await;
+                })
+                .await
+                .unwrap();
                 return;
             }
             if let Some(id) = reply {
