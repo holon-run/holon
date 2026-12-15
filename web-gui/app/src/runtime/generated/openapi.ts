@@ -11390,8 +11390,7 @@ export interface components {
         };
         /** SearchRequest */
         SearchRequest: {
-            /** @default null */
-            agent_ids: string[] | null;
+            agent_ids?: string[] | null;
             /** @default false */
             include_all_workspaces: boolean;
             /** Format: uint */
