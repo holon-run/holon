@@ -6,6 +6,18 @@ use holon_inbox::{
     McpSubscriptionOptions, NotifyPolicy, Receipt, WakeClass,
 };
 
+pub(super) fn inbox_host_config(home: &tempfile::TempDir) -> crate::config::AppConfig {
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )
+    .unwrap();
+    let mut config =
+        crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    config.user_home_dir = Some(home.path().to_path_buf());
+    config
+}
+
 struct Fixture {
     host: crate::host::RuntimeHost,
     ledger: InboxStore,
@@ -20,9 +32,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let home = tempdir().unwrap();
-        let mut config =
-            crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
-        config.user_home_dir = Some(home.path().to_path_buf());
+        let config = inbox_host_config(&home);
         let path = config.runtime_db_path().with_file_name("inbox.db");
         let host = crate::host::RuntimeHost::new_with_provider(
             config,

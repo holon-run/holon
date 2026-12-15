@@ -2530,9 +2530,7 @@ async fn inbox_wake_during_wait(final_report: bool, hint_round: usize, total: u6
         woke: Default::default(),
     });
     let home = tempdir().unwrap();
-    let mut config =
-        crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
-    config.user_home_dir = Some(home.path().to_path_buf());
+    let config = super::inbox_wake_batches::inbox_host_config(&home);
     let path = config.runtime_db_path().with_file_name("inbox.db");
     let host = crate::host::RuntimeHost::new_with_provider(config, provider.clone()).unwrap();
     host.mount_inbox().await.unwrap();
