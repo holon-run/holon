@@ -588,3 +588,176 @@ async fn follow_accumulates_truncation_after_an_untruncated_bootstrap() -> Resul
     host.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_for_final_brief_updates_tail_runtime_status_last_brief_at_across_reopen() -> Result<()>
+{
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct PriorThenWaitForFinalProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl holon::provider::AgentProvider for PriorThenWaitForFinalProvider {
+        async fn complete_turn(
+            &self,
+            _request: holon::provider::ProviderTurnRequest,
+        ) -> Result<holon::provider::ProviderTurnResponse> {
+            let round = self.calls.fetch_add(1, Ordering::SeqCst);
+            let blocks = match round {
+                0 => vec![holon::provider::ModelBlock::Text {
+                    text: "Prior round brief.".into(),
+                }],
+                1 => vec![holon::provider::ModelBlock::ToolUse {
+                    id: "tail-wait-final".into(),
+                    name: "WaitFor".into(),
+                    input: json!({
+                        "wake": "external",
+                        "resource": "github:holon-run/holon#3860-tail",
+                        "reason": "wait after delivering final brief",
+                        "delivery": "final",
+                    }),
+                    kind: holon::provider::ModelToolCallKind::Function,
+                    provider_data: None,
+                }],
+                2 => vec![holon::provider::ModelBlock::Text {
+                    text: "Final wait brief for tail observation.".into(),
+                }],
+                _ => panic!("unexpected provider round {round}"),
+            };
+            Ok(holon::provider::ProviderTurnResponse {
+                normalized_token_usage: None,
+                blocks,
+                stop_reason: None,
+                input_tokens: 10,
+                output_tokens: 10,
+                cache_usage: None,
+                provider_message_id: None,
+                provider_request_id: None,
+                request_diagnostics: None,
+            })
+        }
+    }
+
+    let _guard = REAL_SERVER.lock().await;
+    let test_config = support::TestConfigBuilder::new().build();
+    let config = test_config.config().clone();
+    let provider = Arc::new(PriorThenWaitForFinalProvider {
+        calls: AtomicUsize::new(0),
+    });
+    let (host, base, server) =
+        support::spawn_server_with_config_and_provider(config.clone(), provider).await?;
+    let runtime = host.default_runtime().await?;
+
+    let operator_prompt = |text: &str| {
+        MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: Some("control".into()),
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text { text: text.into() },
+        )
+        .with_admission(
+            holon::types::MessageDeliverySurface::HttpControlPrompt,
+            holon::types::AdmissionContext::ControlAuthenticated,
+        )
+    };
+
+    let first_msg = runtime
+        .enqueue(operator_prompt("deliver initial brief"))
+        .await?;
+    support::wait_until(|| {
+        Ok(runtime
+            .storage()
+            .read_recent_turns(10)?
+            .iter()
+            .any(|turn| turn.input_message_ids.contains(&first_msg.id) && turn.terminal.is_some()))
+    })
+    .await?;
+    let prior_brief = runtime
+        .storage()
+        .read_recent_briefs(10)?
+        .into_iter()
+        .find(|brief| brief.text == "Prior round brief.")
+        .expect("prior round brief should be committed");
+
+    let wait_msg = runtime
+        .enqueue(operator_prompt("deliver final wait brief"))
+        .await?;
+    support::wait_until(|| {
+        Ok(runtime
+            .storage()
+            .read_recent_turns(10)?
+            .iter()
+            .any(|turn| turn.input_message_ids.contains(&wait_msg.id) && turn.terminal.is_some()))
+    })
+    .await?;
+    let wait_brief = runtime
+        .storage()
+        .read_recent_briefs(10)?
+        .into_iter()
+        .find(|brief| brief.text == "Final wait brief for tail observation.")
+        .expect("WaitFor(final) brief should be committed");
+    assert!(wait_brief.created_at > prior_brief.created_at);
+
+    let client = LocalClient::remote(host.config().as_ref().clone(), base, "test-token")?;
+    let mut output = Vec::new();
+    observe(&client, "default", &options(), &mut output).await?;
+    let lines = records(&output);
+    assert!(lines
+        .iter()
+        .any(|line| line["text"] == "Final wait brief for tail observation."));
+    let end = lines.last().unwrap();
+    assert_eq!(
+        end["runtime_status"]["last_brief_at"],
+        json!(wait_brief.created_at)
+    );
+
+    server.abort();
+    host.shutdown().await?;
+
+    // Reopen storage on a fresh RuntimeHost + HTTP server without reinitializing
+    // the workspace repository, and verify tail still emits the exact WaitFor(final)
+    // brief timestamp.
+    let reopened_host = holon::host::RuntimeHost::new_with_provider(
+        config.clone(),
+        Arc::new(holon::provider::StubProvider::new("unused")),
+    )?;
+    let reopened_router =
+        holon::http::router(holon::http::AppState::for_tcp(reopened_host.clone()));
+    let listener = tokio::net::TcpListener::bind(&config.http_addr).await?;
+    let reopened_addr = listener.local_addr()?;
+    let reopened_base = format!("http://127.0.0.1:{}", reopened_addr.port());
+    let reopened_server = tokio::spawn(async move {
+        axum::serve(listener, reopened_router).await?;
+        Ok::<(), anyhow::Error>(())
+    });
+    let reopened_client = LocalClient::remote(
+        reopened_host.config().as_ref().clone(),
+        reopened_base,
+        "test-token",
+    )?;
+    output.clear();
+    observe(&reopened_client, "default", &options(), &mut output).await?;
+    let reopened_lines = records(&output);
+    assert!(reopened_lines
+        .iter()
+        .any(|line| line["text"] == "Final wait brief for tail observation."));
+    let reopened_end = reopened_lines.last().unwrap();
+    assert_eq!(
+        reopened_end["runtime_status"]["last_brief_at"],
+        json!(wait_brief.created_at)
+    );
+
+    reopened_server.abort();
+    reopened_host.shutdown().await?;
+    Ok(())
+}

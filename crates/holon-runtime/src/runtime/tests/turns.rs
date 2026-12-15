@@ -1529,6 +1529,10 @@ async fn run_atomic_wait_settlement_test(scenario: AtomicWaitScenario) {
     );
     assert!(runtime.storage().read_recent_briefs(10).unwrap().is_empty());
     assert_eq!(
+        runtime.agent_state().await.unwrap().last_brief_at,
+        state_before_preparation.last_brief_at
+    );
+    assert_eq!(
         runtime
             .inner
             .runtime_db
@@ -1655,10 +1659,16 @@ async fn run_atomic_wait_settlement_test(scenario: AtomicWaitScenario) {
             .peek_next_matching(|entry| entry.id == task_result.id)
             .is_some());
     }
-    assert_eq!(
-        runtime.storage().read_recent_briefs(10).unwrap().len(),
-        usize::from(task_ready)
-    );
+    let committed_briefs = runtime.storage().read_recent_briefs(10).unwrap();
+    assert_eq!(committed_briefs.len(), usize::from(task_ready));
+    if task_ready {
+        assert_eq!(
+            committed.last_brief_at,
+            Some(committed_briefs[0].created_at)
+        );
+    } else {
+        assert_eq!(committed.last_brief_at, state_before_commit.last_brief_at);
+    }
 }
 
 #[async_trait]
@@ -6828,3 +6838,6 @@ async fn failed_dispatch_publishes_failed_finish_without_success() {
         .iter()
         .any(|event| event.data["failure_kind"] == "auth_error"));
 }
+
+#[path = "turns/wait_for_last_brief_at.rs"]
+mod wait_for_last_brief_at;

@@ -927,10 +927,17 @@ pub async fn spawn_server_for_host(host: RuntimeHost) -> Result<(String, TestSer
 pub async fn spawn_server_with_config(
     config: AppConfig,
 ) -> Result<(RuntimeHost, String, TestServerHandle)> {
+    spawn_server_with_config_and_provider(config, Arc::new(StubProvider::new("route result"))).await
+}
+
+pub async fn spawn_server_with_config_and_provider(
+    config: AppConfig,
+    provider: Arc<dyn holon::provider::AgentProvider>,
+) -> Result<(RuntimeHost, String, TestServerHandle)> {
     std::fs::create_dir_all(&config.workspace_dir)?;
     init_git_repo(&config.workspace_dir)?;
     let bind_addr = config.http_addr.clone();
-    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("route result")))?;
+    let host = RuntimeHost::new_with_provider(config, provider)?;
     attach_default_workspace(&host).await?;
     let router: Router = http::router(AppState::for_tcp(host.clone()));
     let listener = TcpListener::bind(&bind_addr).await?;
