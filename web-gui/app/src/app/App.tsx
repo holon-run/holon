@@ -21,9 +21,11 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Command,
   Copy,
   Check,
   Folder,
+  Keyboard,
   LayoutDashboard,
   LayoutTemplate,
   LoaderCircle,
@@ -68,7 +70,21 @@ import {
   buildWorkspaceFilterOptions,
 } from "../lib/agent-workspaces";
 import { SearchPage } from "../features/search/SearchPage";
+import { QuickSwitcherModal } from "../features/shortcuts/QuickSwitcherModal";
+import { ShortcutHelpModal } from "../features/shortcuts/ShortcutHelpModal";
 import { SettingsPage } from "../features/settings/SettingsPage";
+import {
+  flattenSidebarNavigableAgents,
+  formatShortcutHint,
+  hasOpenDialog,
+  isApplePlatform,
+  isImeComposing,
+  matchGlobalShortcut,
+  readRecentAgentIds,
+  recordRecentAgentId,
+  stepAgentSelection,
+  stepAttentionAgentSelection,
+} from "../lib/keyboard-shortcuts";
 import {
   readSettingsTab,
   rememberSettingsTab,
@@ -143,6 +159,16 @@ export function App() {
   const [createAgentBusy, setCreateAgentBusy] = useState(false);
   const createAgentSubmitting = useRef(false);
   const [agentFilter, setAgentFilter] = useState("");
+  const [sidebarFilterActiveIndex, setSidebarFilterActiveIndex] = useState(0);
+  const [sidebarFilterFocused, setSidebarFilterFocused] = useState(false);
+  const [sidebarFilterKeyNav, setSidebarFilterKeyNav] = useState(false);
+  const agentFilterInputRef = useRef<HTMLInputElement>(null);
+  const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const [recentAgentIds, setRecentAgentIds] = useState<string[]>(() => readRecentAgentIds());
+  const [composerFocusRequest, setComposerFocusRequest] = useState<{ agentId: string; nonce: number } | undefined>();
+  const [externalSearchQuery, setExternalSearchQuery] = useState<{ text: string; nonce: number } | undefined>();
+  const applePlatform = useMemo(() => isApplePlatform(), []);
   const [sidebarWorkspaceFilter, setSidebarWorkspaceFilter] = useState(ALL_WORKSPACES_FILTER);
   const [subtreeOpenByRootId, setSubtreeOpenByRootId] = useState<Record<string, boolean>>({});
   const [subagentLimitByRootId, setSubagentLimitByRootId] = useState<Record<string, number>>({});
@@ -542,19 +568,186 @@ export function App() {
     subtreeOpenByRootId,
   ]);
 
+  const navigableSidebarAgents = useMemo(
+    () =>
+      flattenSidebarNavigableAgents(sidebarRoster, {
+        subtreeOpenByRootId,
+        subagentLimitByRootId,
+        navCompact: navCollapsed && !mobileNavOpen,
+      }),
+    [mobileNavOpen, navCollapsed, sidebarRoster, subagentLimitByRootId, subtreeOpenByRootId],
+  );
+
+  const orderedLiveAgents = useMemo(() => {
+    const out: AgentSummary[] = [];
+    const seen = new Set<string>();
+    const add = (agent: AgentSummary) => {
+      if (seen.has(agent.id)) return;
+      seen.add(agent.id);
+      out.push(agent);
+    };
+    for (const group of sidebarRoster.roots) {
+      add(group.root);
+      for (const child of group.activeChildren) add(child.agent);
+    }
+    for (const orphan of sidebarRoster.orphanSubagents) add(orphan.agent);
+    for (const agent of visibleAgents) add(agent);
+    return out;
+  }, [sidebarRoster, visibleAgents]);
+
+  useEffect(() => {
+    if (route === "agent" && selectedAgentId) {
+      setRecentAgentIds((current) => recordRecentAgentId(current, selectedAgentId));
+    }
+  }, [route, selectedAgentId]);
+
+  useEffect(() => {
+    setSidebarFilterActiveIndex(0);
+    setSidebarFilterKeyNav(false);
+  }, [agentFilter, sidebarWorkspaceFilter]);
+
+  useEffect(() => {
+    if (navigableSidebarAgents.length === 0) {
+      if (sidebarFilterActiveIndex !== 0) setSidebarFilterActiveIndex(0);
+      return;
+    }
+    if (sidebarFilterActiveIndex >= navigableSidebarAgents.length) {
+      setSidebarFilterActiveIndex(navigableSidebarAgents.length - 1);
+    }
+  }, [navigableSidebarAgents.length, sidebarFilterActiveIndex]);
+
+  const requestComposerFocus = useCallback((agentId: string) => {
+    setComposerFocusRequest((prev) => ({ agentId, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, []);
+
+  const openMessageSearch = useCallback(
+    (initialQuery?: string) => {
+      setMobileNavOpen(false);
+      setAgentNavigation(null);
+      if (initialQuery !== undefined) {
+        const trimmed = initialQuery.trim();
+        searchRouteQuery.current = trimmed ? { q: trimmed } : {};
+        setExternalSearchQuery((prev) => ({ text: trimmed, nonce: (prev?.nonce ?? 0) + 1 }));
+      }
+      setRoute("search");
+      pushBrowserRoute("search", selectedAgentId, undefined, searchRouteQuery.current);
+    },
+    [selectedAgentId, setRoute],
+  );
+
+  const handleToggleSidebarShortcut = useCallback(() => {
+    if (mobileNavOpen) setMobileNavOpen(false);
+    else if (panelLayout.full || (navCollapsed && !navPreference)) setRightPanelOpen(false);
+    else toggleNavCollapsed();
+  }, [mobileNavOpen, navCollapsed, navPreference, panelLayout.full, setRightPanelOpen, toggleNavCollapsed]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      const action = matchGlobalShortcut(event);
+      if (!action) return;
+
+      if (action === "quickSwitcher") {
         if (showCreateAgentModal || showOnboardingModal) return;
         event.preventDefault();
-        setMobileNavOpen(false);
-        setRoute("search");
-        pushBrowserRoute("search", selectedAgentId, undefined, searchRouteQuery.current);
+        setShortcutHelpOpen(false);
+        setQuickSwitcherOpen((prev) => !prev);
+        return;
+      }
+
+      if (action === "shortcutHelp") {
+        if (showCreateAgentModal || showOnboardingModal) return;
+        if (shortcutHelpOpen) {
+          event.preventDefault();
+          setShortcutHelpOpen(false);
+          return;
+        }
+        if (quickSwitcherOpen || hasOpenDialog()) return;
+        event.preventDefault();
+        setShortcutHelpOpen(true);
+        return;
+      }
+
+      if (showCreateAgentModal || showOnboardingModal || quickSwitcherOpen || shortcutHelpOpen || hasOpenDialog()) {
+        return;
+      }
+
+      if (action === "messageSearch") {
+        event.preventDefault();
+        openMessageSearch();
+        return;
+      }
+
+      if (action === "toggleSidebar") {
+        event.preventDefault();
+        handleToggleSidebarShortcut();
+        return;
+      }
+
+      if (action === "toggleRightPanel") {
+        if (route !== "agent") return;
+        event.preventDefault();
+        toggleRightPanel();
+        return;
+      }
+
+      if (action === "focusComposer") {
+        if (route !== "agent" || !selectedAgentId) return;
+        event.preventDefault();
+        requestComposerFocus(selectedAgentId);
+        return;
+      }
+
+      if (action === "prevAgent" || action === "nextAgent") {
+        const direction = action === "nextAgent" ? 1 : -1;
+        const target = stepAgentSelection(
+          navigableSidebarAgents,
+          route === "agent" ? selectedAgentId : undefined,
+          direction,
+        );
+        if (!target) return;
+        event.preventDefault();
+        navigateAgent(target.agentId, undefined, {
+          incarnation: target.incarnation,
+          fromAgentId: target.fromAgentId,
+          focusComposer: true,
+        });
+        return;
+      }
+
+      if (action === "prevAttentionAgent" || action === "nextAttentionAgent") {
+        const direction = action === "nextAttentionAgent" ? 1 : -1;
+        const target = stepAttentionAgentSelection(
+          orderedLiveAgents,
+          route === "agent" ? selectedAgentId : undefined,
+          direction,
+          briefReadStateByAgentId,
+        );
+        if (!target) return;
+        event.preventDefault();
+        navigateAgent(target.id, undefined, {
+          incarnation: target.incarnation,
+          fromAgentId: target.directSupervisorAgentId ?? target.rootSupervisorAgentId ?? undefined,
+          focusComposer: true,
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedAgentId, setRoute, showCreateAgentModal, showOnboardingModal]);
+  }, [
+    briefReadStateByAgentId,
+    handleToggleSidebarShortcut,
+    navigableSidebarAgents,
+    openMessageSearch,
+    orderedLiveAgents,
+    quickSwitcherOpen,
+    requestComposerFocus,
+    route,
+    selectedAgentId,
+    shortcutHelpOpen,
+    showCreateAgentModal,
+    showOnboardingModal,
+    toggleRightPanel,
+  ]);
 
   useEffect(() => {
     if (route !== "agent" || !selectedAgentId) return;
@@ -724,7 +917,11 @@ export function App() {
     pushBrowserRoute("templateDetail", undefined, catalogId);
   }
 
-  function navigateAgent(agentId: string, sourceRef?: string, context?: { incarnation?: number; fromAgentId?: string }) {
+  function navigateAgent(
+    agentId: string,
+    sourceRef?: string,
+    context?: { incarnation?: number; fromAgentId?: string; focusComposer?: boolean },
+  ) {
     if (route === "search") searchRouteQuery.current = searchQueryForLocation(window.location);
     setMobileNavOpen(false);
     if (computePanelLayout(window.innerWidth, true, false, navPreference, PANEL_DEFAULT).full) {
@@ -735,6 +932,9 @@ export function App() {
       navigation: { requestId: ++navigationRequestId.current, sourceRef, runtimeId: discovery.identity?.runtimeId },
     } : null);
     openAgent(agentId);
+    if (context?.focusComposer) {
+      requestComposerFocus(agentId);
+    }
     const query = {
       source_ref: sourceRef,
       runtime_id: sourceRef ? discovery.identity?.runtimeId : undefined,
@@ -895,6 +1095,10 @@ export function App() {
       ? { mode: "exact" as const, count: briefReadStateByAgentId[agent.id].unread_count }
       : null;
     const isSelected = route === "agent" && selectedAgentId === agent.id;
+    const isKbActive =
+      sidebarFilterFocused
+      && (agentFilter.trim().length > 0 || sidebarFilterKeyNav)
+      && navigableSidebarAgents[sidebarFilterActiveIndex]?.agentId === agent.id;
     const showSubtreeToggle = Boolean(entryOptions?.hasSubtree && entryOptions?.onToggleSubtree && !(navCollapsed && !mobileNavOpen));
     const toggleBaseLabel = entryOptions?.subtreeCollapsed
       ? t("app.expandSubagents", { count: entryOptions?.subagentCount ?? 0 })
@@ -923,7 +1127,8 @@ export function App() {
         key={agent.id}
       >
         <button
-          className={`agent-row${isSubagent ? " is-subagent" : ""} ${isSelected ? "is-selected" : ""} ${agent.lifecycle}`}
+          className={`agent-row${isSubagent ? " is-subagent" : ""}${isSelected ? " is-selected" : ""}${isKbActive ? " is-kb-active" : ""} ${agent.lifecycle}`}
+          data-sidebar-agent-id={agent.id}
           title={`${agent.name ? `${agent.name} (${agent.id})` : agent.id}${viaText ? ` · ${viaText}` : ""}${attentionText ? ` · ${attentionText}${attention?.reason ? `: ${attention.reason}` : ""}` : ""}${childAttentionText ? ` · ${childAttentionText}` : ""} · ${agent.focusSummary} · ${status.title}${workSummary ? ` · ${workSummary}` : ""}`}
           type="button"
           onClick={() =>
@@ -1048,19 +1253,15 @@ export function App() {
             className="nav-collapse"
             type="button"
             aria-label={mobileNavOpen ? t("app.collapseNav") : navCollapsed ? t("app.expandNav") : t("app.collapseNav")}
-            title={mobileNavOpen ? t("app.collapseNav") : navCollapsed ? t("app.expandNav") : t("app.collapseNav")}
-            onClick={() => {
-              if (mobileNavOpen) setMobileNavOpen(false);
-              else if (panelLayout.full || (navCollapsed && !navPreference)) setRightPanelOpen(false);
-              else toggleNavCollapsed();
-            }}
+            title={`${mobileNavOpen ? t("app.collapseNav") : navCollapsed ? t("app.expandNav") : t("app.collapseNav")} (${formatShortcutHint("toggleSidebar", applePlatform)})`}
+            onClick={handleToggleSidebarShortcut}
           >
             <ChevronLeft size={18} />
           </button>
         </div>
 
         <nav className="global-nav primary-global-nav" aria-label="Global navigation">
-          {primaryGlobalRoutes.map((item) => {
+          {primaryGlobalRoutes.filter((item) => item.key === "dashboard").map((item) => {
             const isActive = item.activeRoutes.includes(route);
             return (
               <button
@@ -1073,10 +1274,42 @@ export function App() {
               >
                 <item.icon size={16} />
                 <strong>{t(item.labelKey)}</strong>
-                {item.key === "dashboard" && effectiveAttentionCount > 0 ? (
+                {effectiveAttentionCount > 0 ? (
                   <span className="nav-attention-badge">{effectiveAttentionCount}</span>
-                ) : item.key === "search" ? (
-                  <kbd className="nav-shortcut" aria-hidden="true">⌘K</kbd>
+                ) : null}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            className="nav-quick-switcher-trigger"
+            aria-label={t("shortcuts.quickSwitcher")}
+            title={`${t("shortcuts.quickSwitcher")} (${formatShortcutHint("quickSwitcher", applePlatform)})`}
+            onClick={() => setQuickSwitcherOpen(true)}
+          >
+            <Command size={16} />
+            <strong>{t("shortcuts.quickSwitchNav")}</strong>
+            <kbd className="nav-shortcut" aria-hidden="true">{formatShortcutHint("quickSwitcher", applePlatform)}</kbd>
+          </button>
+          {primaryGlobalRoutes.filter((item) => item.key !== "dashboard").map((item) => {
+            const isActive = item.activeRoutes.includes(route);
+            return (
+              <button
+                className={isActive ? "is-active" : ""}
+                key={item.key}
+                type="button"
+                aria-label={t(item.labelKey)}
+                title={
+                  item.key === "search"
+                    ? `${t(item.labelKey)} (${formatShortcutHint("messageSearch", applePlatform)})`
+                    : t(item.labelKey)
+                }
+                onClick={() => navigateRoute(item.key)}
+              >
+                <item.icon size={16} />
+                <strong>{t(item.labelKey)}</strong>
+                {item.key === "search" ? (
+                  <kbd className="nav-shortcut" aria-hidden="true">{formatShortcutHint("messageSearch", applePlatform)}</kbd>
                 ) : null}
               </button>
             );
@@ -1104,11 +1337,75 @@ export function App() {
           </div>
           <div className="agent-sidebar-filters">
             <input
+              ref={agentFilterInputRef}
               className="agent-filter"
               aria-label={t("rightPanel.filterAgents")}
               placeholder={t("rightPanel.filterAgents")}
               value={agentFilter}
+              onFocus={() => setSidebarFilterFocused(true)}
+              onBlur={() => {
+                setSidebarFilterFocused(false);
+                setSidebarFilterKeyNav(false);
+              }}
               onChange={(event) => setAgentFilter(event.target.value)}
+              onKeyDown={(event) => {
+                if (isImeComposing(event)) return;
+                if (event.key === "ArrowDown") {
+                  if (navigableSidebarAgents.length === 0) return;
+                  event.preventDefault();
+                  const nextIdx = sidebarFilterKeyNav
+                    ? (sidebarFilterActiveIndex + 1) % navigableSidebarAgents.length
+                    : (agentFilter.trim() && navigableSidebarAgents.length > 1 ? 1 : 0);
+                  setSidebarFilterKeyNav(true);
+                  setSidebarFilterActiveIndex(nextIdx);
+                  const targetId = navigableSidebarAgents[nextIdx]?.agentId;
+                  if (targetId) {
+                    agentListRef.current
+                      ?.querySelector<HTMLElement>(`[data-sidebar-agent-id="${CSS.escape(targetId)}"]`)
+                      ?.scrollIntoView({ block: "nearest" });
+                  }
+                  return;
+                }
+                if (event.key === "ArrowUp") {
+                  if (navigableSidebarAgents.length === 0) return;
+                  event.preventDefault();
+                  const prevIdx = sidebarFilterKeyNav
+                    ? (sidebarFilterActiveIndex - 1 + navigableSidebarAgents.length) % navigableSidebarAgents.length
+                    : navigableSidebarAgents.length - 1;
+                  setSidebarFilterKeyNav(true);
+                  setSidebarFilterActiveIndex(prevIdx);
+                  const targetId = navigableSidebarAgents[prevIdx]?.agentId;
+                  if (targetId) {
+                    agentListRef.current
+                      ?.querySelector<HTMLElement>(`[data-sidebar-agent-id="${CSS.escape(targetId)}"]`)
+                      ?.scrollIntoView({ block: "nearest" });
+                  }
+                  return;
+                }
+                if (event.key === "Enter") {
+                  const target = navigableSidebarAgents[sidebarFilterActiveIndex];
+                  if (!target) return;
+                  event.preventDefault();
+                  navigateAgent(target.agentId, undefined, {
+                    incarnation: target.incarnation,
+                    fromAgentId: target.fromAgentId,
+                    focusComposer: true,
+                  });
+                  setAgentFilter("");
+                  setSidebarFilterKeyNav(false);
+                  agentFilterInputRef.current?.blur();
+                  return;
+                }
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  if (agentFilter) {
+                    setAgentFilter("");
+                    setSidebarFilterKeyNav(false);
+                  } else {
+                    agentFilterInputRef.current?.blur();
+                  }
+                }
+              }}
             />
             {sidebarWorkspaceOptions.length > 1 ? (
               <select
@@ -1207,11 +1504,16 @@ export function App() {
                             ]
                               .filter(Boolean)
                               .join(" · ");
-                            return (
+                              const isFoldedKbActive =
+                                sidebarFilterFocused
+                                && (agentFilter.trim().length > 0 || sidebarFilterKeyNav)
+                                && navigableSidebarAgents[sidebarFilterActiveIndex]?.agentId === item.agentId;
+                              return (
                               <button
                                 key={`folded:${item.agentId}`}
                                 type="button"
-                                className={`agent-folded-row${isSelected ? " is-selected" : ""}`}
+                                className={`agent-folded-row${isSelected ? " is-selected" : ""}${isFoldedKbActive ? " is-kb-active" : ""}`}
+                                data-sidebar-agent-id={item.agentId}
                                 data-subagent-depth="1"
                                 title={`${item.name ? `${item.name} (${item.agentId})` : item.agentId}${viaText ? ` · ${viaText}` : ""} · ${item.postureReason}`}
                                 onClick={() =>
@@ -1408,6 +1710,17 @@ export function App() {
                 </button>
               ) : null}
               {agentTopControls}
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="topbar-shortcut-help-btn"
+                aria-label={t("shortcuts.shortcutHelp")}
+                title={`${t("shortcuts.shortcutHelp")} (${formatShortcutHint("shortcutHelp", applePlatform)})`}
+                onClick={() => setShortcutHelpOpen(true)}
+              >
+                <Keyboard size={16} aria-hidden="true" />
+              </Button>
               {route === "agent" ? (
                 <Button
                   type="button"
@@ -1415,7 +1728,7 @@ export function App() {
                   variant={effectiveRightPanelOpen ? "secondary" : "ghost"}
                   aria-label={t("rightPanel.contextPanel")}
                   aria-pressed={effectiveRightPanelOpen}
-                  title={t("rightPanel.contextPanel")}
+                  title={`${t("rightPanel.contextPanel")} (${formatShortcutHint("toggleRightPanel", applePlatform)})`}
                   onClick={toggleRightPanel}
                 >
                   <PanelRight size={16} aria-hidden="true" />
@@ -1553,6 +1866,7 @@ export function App() {
             onOpenTask={(task) => {
               showTaskDetail(activeAgent.id, task);
             }}
+            composerFocusRequest={composerFocusRequest}
           />
         ) : null}
         {route === "agent" && !activeAgent && agentAccess.historyRead ? (
@@ -1593,6 +1907,7 @@ export function App() {
             onSearch={runSearch}
             onLoadResultContent={loadSearchResultContent}
             onOpenAgent={navigateAgent}
+            externalQuery={externalSearchQuery}
           />
         ) : null}
         {route === "skillDetail" ? (
@@ -1764,6 +2079,41 @@ export function App() {
           onRetry={agentAccess.retry}
         />
       ) : null}
+
+      <QuickSwitcherModal
+        open={quickSwitcherOpen}
+        agents={orderedLiveAgents}
+        agentStateIsCurrent={agentStateIsCurrent}
+        foldedByRootId={foldedSubagentsByRootId}
+        displayNameById={sidebarRoster.displayNameById}
+        briefReadStateByAgentId={briefReadStateByAgentId}
+        recentAgentIds={recentAgentIds}
+        currentAgentId={route === "agent" ? selectedAgentId : undefined}
+        onAgentPage={route === "agent"}
+        onSelectAgent={(agentId, context) => {
+          navigateAgent(agentId, undefined, { ...context, focusComposer: true });
+        }}
+        onSearchMessages={(query) => {
+          openMessageSearch(query);
+        }}
+        onNavigateDashboard={() => navigateRoute("dashboard")}
+        onOpenCreateAgent={() => {
+          if (templateCatalog.source === "fixture" && !templateCatalogLoading) {
+            void refreshTemplateCatalog();
+          }
+          setShowCreateAgentModal(true);
+        }}
+        onOpenSettingsTab={(tab) => openSettingsTab(tab)}
+        onToggleSidebar={handleToggleSidebarShortcut}
+        onToggleRightPanel={toggleRightPanel}
+        onOpenShortcutHelp={() => setShortcutHelpOpen(true)}
+        onClose={() => setQuickSwitcherOpen(false)}
+      />
+
+      <ShortcutHelpModal
+        open={shortcutHelpOpen}
+        onClose={() => setShortcutHelpOpen(false)}
+      />
 
       {showOnboardingModal || onboardingSuspended ? (
         <div hidden={!showOnboardingModal}>

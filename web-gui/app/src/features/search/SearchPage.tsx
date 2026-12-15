@@ -20,6 +20,7 @@ interface SearchPageProps {
   onSearch: (query: string, options?: RuntimeSearchOptions) => Promise<void>;
   onLoadResultContent: (sourceRef: string) => Promise<void>;
   onOpenAgent: (agentId: string, sourceRef?: string) => void;
+  externalQuery?: { text: string; nonce: number };
 }
 
 function extractMessageBodyPreview(value: string): string | undefined {
@@ -61,6 +62,7 @@ export function SearchPage({
   onSearch,
   onLoadResultContent,
   onOpenAgent,
+  externalQuery,
 }: SearchPageProps) {
   const { t } = useTranslation();
   const [query, setQuery] = useState(() => search?.query ?? readInitialQuery());
@@ -80,6 +82,16 @@ export function SearchPage({
     if (!canSearchSelection(defaultAgentId, agents)) return;
     void onSearch(initialQuery, searchOptionsForSelection(defaultAgentId, agents, limit, scope));
   }, [agents, defaultAgentId, limit, loading, onSearch, scope, search]);
+
+  useEffect(() => {
+    if (!externalQuery) return;
+    const next = externalQuery.text.trim();
+    setQuery(next);
+    writeQueryParam(next, scope);
+    if (next && canSearchSelection(agentId, agents)) {
+      void onSearch(next, searchOptionsForSelection(agentId, agents, limit, scope));
+    }
+  }, [externalQuery]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
