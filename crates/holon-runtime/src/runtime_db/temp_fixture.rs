@@ -111,6 +111,7 @@ mod tests {
         let settings = [
             "auto_vacuum",
             "busy_timeout",
+            "cache_size",
             "foreign_keys",
             "query_only",
             "synchronous",

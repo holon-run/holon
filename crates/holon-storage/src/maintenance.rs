@@ -48,6 +48,14 @@ pub struct RuntimeDbWalCheckpointReport {
     pub log_frames: u64,
     /// See `log_frames`: zero after a completed TRUNCATE pass.
     pub checkpointed_frames: u64,
+    /// Number of pooled reader leases checked out across registered reader
+    /// pools when the checkpoint pass finished.
+    #[serde(default)]
+    pub active_reader_leases: usize,
+    /// Age in milliseconds of the oldest checked-out pooled reader lease when
+    /// the checkpoint pass finished, if any reader lease was active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_active_reader_lease_ms: Option<u64>,
 }
 
 pub struct DatabasePageStats {
@@ -143,6 +151,8 @@ pub fn checkpoint_wal(
         busy: busy != 0,
         log_frames: log_frames.max(0) as u64,
         checkpointed_frames: checkpointed_frames.max(0) as u64,
+        active_reader_leases: 0,
+        oldest_active_reader_lease_ms: None,
     })
 }
 

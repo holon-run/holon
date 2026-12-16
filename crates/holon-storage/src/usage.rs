@@ -107,24 +107,7 @@ impl UsageAttemptRecord {
     }
 }
 
-/// Append attempt rows. `attempt_id` is the primary key, so a repeated write of
-/// the same attempt is ignored instead of duplicating the ledger entry; the
-/// writer derives that id from the attempt's own dispatch facts, so re-reporting
-/// one attempt through two paths cannot add a second row.
-pub fn append_usage_attempts(
-    connection: &Connection,
-    records: &[UsageAttemptRecord],
-) -> Result<()> {
-    for record in records {
-        insert_usage_attempt(connection, record)?;
-    }
-    Ok(())
-}
-
-pub fn insert_usage_attempt(connection: &Connection, record: &UsageAttemptRecord) -> Result<()> {
-    let usage = record.token_usage;
-    connection.execute(
-        "INSERT OR IGNORE INTO usage_attempts (
+const INSERT_USAGE_ATTEMPT_SQL: &str = "INSERT OR IGNORE INTO usage_attempts (
            attempt_id, agent_id, turn_id, work_item_id, task_id, round_index,
            attempt_index, started_at, day, provider, endpoint, model_id,
            model_ref, transport, service_tier, outcome, failure_category,
@@ -133,35 +116,63 @@ pub fn insert_usage_attempt(connection: &Connection, record: &UsageAttemptRecord
          ) VALUES (
            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
            ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25
-         )",
-        params![
-            record.attempt_id,
-            record.agent_id,
-            record.turn_id,
-            record.work_item_id,
-            record.task_id,
-            record.round_index.map(|value| value as i64),
-            record.attempt_index as i64,
-            crate::migrations::timestamp(record.started_at),
-            record.day().format("%Y-%m-%d").to_string(),
-            record.provider,
-            record.endpoint,
-            record.model_id,
-            record.model_ref,
-            record.transport,
-            record.service_tier,
-            record.outcome.as_str(),
-            record.failure_category,
-            usage.map(|usage| usage.uncached_input_tokens as i64),
-            usage.map(|usage| usage.cache_read_tokens as i64),
-            usage.map(|usage| usage.cache_write_tokens as i64),
-            usage.map(|usage| usage.output_tokens as i64),
-            usage.and_then(|usage| usage.reasoning_tokens.map(|value| value as i64)),
-            record.token_usage_source(),
-            record.trace_id,
-            record.span_id,
-        ],
-    )?;
+         )";
+
+/// Append attempt rows. `attempt_id` is the primary key, so a repeated write of
+/// the same attempt is ignored instead of duplicating the ledger entry; the
+/// writer derives that id from the attempt's own dispatch facts, so re-reporting
+/// one attempt through two paths cannot add a second row.
+pub fn append_usage_attempts(
+    connection: &Connection,
+    records: &[UsageAttemptRecord],
+) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut statement = connection.prepare_cached(INSERT_USAGE_ATTEMPT_SQL)?;
+    for record in records {
+        execute_usage_attempt_insert(&mut statement, record)?;
+    }
+    Ok(())
+}
+
+pub fn insert_usage_attempt(connection: &Connection, record: &UsageAttemptRecord) -> Result<()> {
+    let mut statement = connection.prepare_cached(INSERT_USAGE_ATTEMPT_SQL)?;
+    execute_usage_attempt_insert(&mut statement, record)
+}
+
+fn execute_usage_attempt_insert(
+    statement: &mut rusqlite::Statement<'_>,
+    record: &UsageAttemptRecord,
+) -> Result<()> {
+    let usage = record.token_usage;
+    statement.execute(params![
+        record.attempt_id,
+        record.agent_id,
+        record.turn_id,
+        record.work_item_id,
+        record.task_id,
+        record.round_index.map(|value| value as i64),
+        record.attempt_index as i64,
+        crate::migrations::timestamp(record.started_at),
+        record.day().format("%Y-%m-%d").to_string(),
+        record.provider,
+        record.endpoint,
+        record.model_id,
+        record.model_ref,
+        record.transport,
+        record.service_tier,
+        record.outcome.as_str(),
+        record.failure_category,
+        usage.map(|usage| usage.uncached_input_tokens as i64),
+        usage.map(|usage| usage.cache_read_tokens as i64),
+        usage.map(|usage| usage.cache_write_tokens as i64),
+        usage.map(|usage| usage.output_tokens as i64),
+        usage.and_then(|usage| usage.reasoning_tokens.map(|value| value as i64)),
+        record.token_usage_source(),
+        record.trace_id,
+        record.span_id,
+    ])?;
     Ok(())
 }
 

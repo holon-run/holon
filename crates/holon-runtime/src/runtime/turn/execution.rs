@@ -1210,7 +1210,7 @@ impl RuntimeHandle {
             trace.map(|trace| trace.trace_id.as_str()),
             timeline,
         );
-        self.runtime_db().append_usage_attempts(&records)
+        self.runtime_db().enqueue_usage_attempts(records)
     }
 
     /// Publishes the whitelisted `provider_switch` fact: the runtime moved the
