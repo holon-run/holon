@@ -1366,7 +1366,7 @@ impl RuntimeHandle {
         if self
             .inner
             .runtime_db
-            .next_provider_queue_recheck_at(&agent.state.id)?
+            .next_provider_queue_recheck_at_for_preparation(&agent.state.id)?
             .is_none()
         {
             return Ok(());

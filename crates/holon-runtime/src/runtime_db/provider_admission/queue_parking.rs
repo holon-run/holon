@@ -439,39 +439,62 @@ impl RuntimeDb {
             .map(|(deadline, _)| deadline))
     }
 
+    /// Cold runtime construction runs before the runtime is published and
+    /// must not consume an ordinary reader, which may be saturated.
+    pub(crate) fn next_provider_queue_recheck_at_for_preparation(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<DateTime<Utc>>> {
+        Ok(self
+            .provider_queue_wait_for_preparation(agent_id)?
+            .map(|(deadline, _)| deadline))
+    }
+
     pub(crate) fn provider_queue_wait(
         &self,
         agent_id: &str,
     ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
-        self.with_read(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT parking.not_before, source.updated_at
-                 FROM provider_queue_parking AS parking
-                 JOIN queue_entries AS source
-                   ON source.agent_id = parking.agent_id
-                  AND source.message_id = parking.message_id
-                 WHERE parking.agent_id = ?1 AND source.status IN ('queued', 'interrupted')",
-            )?;
-            let mut earliest = None;
-            // Parse every row: SQL MIN over text could hide a corrupt deadline
-            // behind a valid one, or order equivalent timestamp offsets wrongly.
-            for raw in statement.query_map([agent_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })? {
-                let (raw, updated) = raw?;
-                let deadline: DateTime<Utc> = raw
-                    .parse()
-                    .context("invalid provider queue parking deadline")?;
-                let wait = (deadline, updated.parse()?);
-                earliest = Some(
-                    earliest.map_or(wait, |current: (DateTime<Utc>, DateTime<Utc>)| {
-                        current.min(wait)
-                    }),
-                );
-            }
-            Ok(earliest)
-        })
+        self.with_read(|connection| provider_queue_wait_on(connection, agent_id))
     }
+
+    pub(crate) fn provider_queue_wait_for_preparation(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
+        self.read_for_preparation(|tx| provider_queue_wait_on(tx, agent_id))
+    }
+}
+
+fn provider_queue_wait_on(
+    connection: &Connection,
+    agent_id: &str,
+) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
+    let mut statement = connection.prepare(
+        "SELECT parking.not_before, source.updated_at
+         FROM provider_queue_parking AS parking
+         JOIN queue_entries AS source
+           ON source.agent_id = parking.agent_id
+          AND source.message_id = parking.message_id
+         WHERE parking.agent_id = ?1 AND source.status IN ('queued', 'interrupted')",
+    )?;
+    let mut earliest = None;
+    // Parse every row: SQL MIN over text could hide a corrupt deadline
+    // behind a valid one, or order equivalent timestamp offsets wrongly.
+    for raw in statement.query_map([agent_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (raw, updated) = raw?;
+        let deadline: DateTime<Utc> = raw
+            .parse()
+            .context("invalid provider queue parking deadline")?;
+        let wait = (deadline, updated.parse()?);
+        earliest = Some(
+            earliest.map_or(wait, |current: (DateTime<Utc>, DateTime<Utc>)| {
+                current.min(wait)
+            }),
+        );
+    }
+    Ok(earliest)
 }
 
 #[cfg(holon_lib_test_shard = "b")]
