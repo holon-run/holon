@@ -11,6 +11,9 @@ use tokio::sync::Notify;
 #[path = "acceptance_control_tests.rs"]
 mod acceptance_control_tests;
 
+#[path = "message_busy_tests.rs"]
+mod message_busy_tests;
+
 async fn ready_owner(runtime: &RuntimeHandle) -> WorkItemRecord {
     runtime
         .create_work_item(
@@ -65,6 +68,21 @@ async fn completed_command_with_delivery(
     evidence: &str,
     keep_original_delivery: bool,
 ) -> (TaskRecord, MessageEnvelope) {
+    run_command_with_delivery(
+        runtime,
+        owner,
+        format!("printf '{evidence}'"),
+        keep_original_delivery,
+    )
+    .await
+}
+
+async fn run_command_with_delivery(
+    runtime: &RuntimeHandle,
+    owner: Option<&WorkItemRecord>,
+    cmd: String,
+    keep_original_delivery: bool,
+) -> (TaskRecord, MessageEnvelope) {
     if let Some(owner) = owner {
         runtime.pick_work_item(owner.id.clone()).await.unwrap();
     }
@@ -72,7 +90,7 @@ async fn completed_command_with_delivery(
         .schedule_command_task(
             "real recovery command".into(),
             CommandTaskSpec {
-                cmd: format!("printf '{evidence}'"),
+                cmd,
                 workdir: None,
                 shell: Some("sh".into()),
                 login: false,

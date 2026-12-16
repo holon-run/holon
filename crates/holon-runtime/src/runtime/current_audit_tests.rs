@@ -985,6 +985,20 @@ async fn assert_external_command_settlement_reuses_original_result(tool_name: &s
         );
         Ok(())
     })?;
+    drop(_session);
+    drop(_refresh);
+    let (harness, _) = harness.recover_daemon_startup().await;
+    let runtime = harness.runtime();
+    runtime.recover_scheduler_bootstrap_claims().await?;
+    let db = runtime.runtime_db();
+    assert!(db.audit_events().has_event_by_id(&event.id)?);
+    assert_eq!(
+        db.evidence()
+            .tool_execution_by_id("default", &execution_id)?
+            .unwrap()
+            .output,
+        original_output
+    );
     assert_eq!(
         std::fs::read(&effect)?,
         if batch { &b"xy"[..] } else { &b"x"[..] }

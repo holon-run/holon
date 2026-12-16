@@ -49,6 +49,18 @@ Recovery errors report the recovery transaction's certainty; that certainty
 cannot establish absence of the original business receipt or release its
 frozen command descriptor.
 
+For plain `SQLITE_BUSY` (5/5), a successful outer rollback cannot replace an
+inner unknown outcome. `persistence_certainty=indeterminate` with a known
+commit/rollback phase is positive evidence of uncertainty; a bare lock instead
+has `missing_evidence` and a static `call_site`, not a guessed transaction
+phase. Recovery diagnostics identify the recovery attempt separately. Only
+static storage labels, result codes and outcome facts cross into message
+diagnostics, never the underlying SQLite or wrapper text. Specialized tool
+settlement errors keep their own code and replay prohibition.
+
+`retryable` describes the storage operation only. It is not authorization to
+repeat a message, tool, or callback. See the [scheduler contract](runtime-scheduler-contract.md#message-processing-failures).
+
 Storage failure context may include the static operation/table, transaction
 phase, certainty, `sqlite_code` and `sqlite_extended_code`. It contains no SQL
 parameters or payloads. Slow successful writes and failed callbacks report

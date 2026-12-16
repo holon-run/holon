@@ -256,7 +256,7 @@ impl RuntimeHandle {
         error: &anyhow::Error,
         context: RuntimeErrorContext,
     ) -> FailureArtifact {
-        let descriptor = describe_runtime_error(error);
+        let descriptor = crate::runtime_error::describe_message_error(error);
         if let Some(timeline) = provider_attempt_timeline(error)
             .filter(|_| !crate::provider::is_dispatch_guard_rejected(error))
         {
@@ -272,7 +272,12 @@ impl RuntimeHandle {
 
         let mut artifact =
             Self::failure_artifact_for_runtime_error(message, failure_text, &descriptor, context);
-        if error.is::<crate::runtime_error::IdleInputRecoveryRejection>()
+        if (descriptor.domain == crate::runtime_error::RuntimeErrorDomain::Storage
+            && descriptor
+                .safe_context
+                .get("sqlite_extended_code")
+                .is_some_and(|code| code == "5"))
+            || error.is::<crate::runtime_error::IdleInputRecoveryRejection>()
             || error.is::<crate::context::ContextPlanningError>()
             || crate::provider::is_dispatch_guard_rejected(error)
         {

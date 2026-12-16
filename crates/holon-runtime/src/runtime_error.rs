@@ -17,6 +17,8 @@ use crate::{
 const SOURCE_CHAIN_MAX_ENTRIES: usize = 8;
 
 mod idle_input_recovery;
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod message_busy_tests;
 mod round_limit;
 /// A retryable transient storage-busy failure (`runtime_db_busy`): a
 /// rolled-back definitely-not-committed SQLITE_BUSY/LOCKED condition that a
@@ -158,6 +160,39 @@ impl std::error::Error for RuntimeError {}
 pub(crate) const TOOL_RESULT_SETTLEMENT_PENDING: &str = "tool_result_settlement_pending";
 
 pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
+    describe_at(error, "describe_runtime_error")
+}
+
+pub(crate) fn describe_message_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
+    describe_at(error, "message_processing")
+}
+
+fn describe_at(error: &AnyhowError, call_site: &'static str) -> RuntimeErrorDescriptor {
+    let mut descriptor = classify_runtime_error(error);
+    if descriptor.domain == RuntimeErrorDomain::Storage
+        && crate::runtime_db::persistence::sqlite_extended_code(error)
+            == Some(rusqlite::ffi::SQLITE_BUSY)
+    {
+        descriptor.source_chain.clear();
+        descriptor
+            .safe_context
+            .extend(runtime_db_failure_context(error));
+        if descriptor.safe_context.contains_key("missing_evidence") {
+            descriptor
+                .safe_context
+                .insert("call_site".into(), call_site.into());
+        }
+        if matches!(
+            descriptor.code.as_str(),
+            "runtime_db_busy" | "runtime_db_locked" | "runtime_db_outcome_unknown"
+        ) {
+            descriptor.recovery_hint = Some("Check the original receipt, tool executions and external effects; do not resend without confirmation".into());
+        }
+    }
+    descriptor
+}
+
+fn classify_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
     if let Some(rejection) = error.downcast_ref::<IdleInputRecoveryRejection>() {
         // Do not copy outer error contexts that may contain rejected evidence.
         return rejection.descriptor();
@@ -256,8 +291,7 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
     }
 
     // Transaction certainty wins over retryable domain errors retained underneath it.
-    let nested_persistence_failure = error
-        .downcast_ref::<PersistenceFailure>()
+    let nested_persistence_failure = persistence_evidence(error)
         .or_else(|| {
             error
                 .chain()
@@ -492,8 +526,9 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
             .downcast_ref::<rusqlite::Error>()
             .is_some_and(crate::runtime_db::connection::is_sqlite_locked)
     }) {
-        let retryable = crate::runtime_db::persistence_certainty(error)
-            == Some(PersistenceCertainty::DefinitelyNotCommitted);
+        let retryable = persistence_evidence(error).is_some_and(|failure| {
+            failure.certainty() == PersistenceCertainty::DefinitelyNotCommitted
+        });
         let mut locked_safe_context = runtime_db_failure_context(error);
         locked_safe_context
             .entry("operation".into())
@@ -791,9 +826,15 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
     }
 }
 
+fn persistence_evidence(error: &AnyhowError) -> Option<&PersistenceFailure> {
+    holon_storage::persistence::busy_attempt(error)
+        .map(|(failure, _)| failure)
+        .or_else(|| error.downcast_ref::<PersistenceFailure>())
+}
+
 fn runtime_db_failure_context(error: &AnyhowError) -> BTreeMap<String, String> {
     let mut context = BTreeMap::new();
-    if let Some(failure) = error.downcast_ref::<PersistenceFailure>() {
+    if let Some(failure) = persistence_evidence(error) {
         context.insert("phase".into(), failure.phase().as_str().into());
         context.insert(
             "certainty".into(),
@@ -813,6 +854,21 @@ fn runtime_db_failure_context(error: &AnyhowError) -> BTreeMap<String, String> {
     if let Some(code) = crate::runtime_db::persistence::sqlite_extended_code(error) {
         context.insert("sqlite_code".into(), (code & 0xff).to_string());
         context.insert("sqlite_extended_code".into(), code.to_string());
+        if code == rusqlite::ffi::SQLITE_BUSY {
+            if let Some((_, recovery)) = holon_storage::persistence::busy_attempt(error) {
+                context.insert(
+                    "attempt".into(),
+                    if recovery { "recovery" } else { "original" }.into(),
+                );
+                context.insert("persistence_certainty".into(), context["certainty"].clone());
+            } else if !context.contains_key("certainty")
+                && !error
+                    .chain()
+                    .any(|source| source.is::<RuntimeDbRetryableError>())
+            {
+                context.insert("missing_evidence".into(), "no_transaction_marker".into());
+            }
+        }
     }
     context
 }

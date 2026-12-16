@@ -79,11 +79,35 @@ impl fmt::Display for PersistenceFailure {
 
 impl std::error::Error for PersistenceFailure {}
 
+// An anyhow context is downcastable by its owner but not via Error::source
+// once a different error type has taken ownership of that anyhow::Error.
+#[derive(Debug, thiserror::Error)]
+#[error("{failure}")]
+struct BusyAttempt {
+    failure: PersistenceFailure,
+    recovery: bool,
+    #[source]
+    source: anyhow::Error,
+}
+
+/// Diagnostic evidence only. A recovery rollback cannot authorize replay.
+pub fn busy_attempt(error: &anyhow::Error) -> Option<(&PersistenceFailure, bool)> {
+    error.chain().find_map(|source| {
+        let attempt = source.downcast_ref::<BusyAttempt>()?;
+        Some((&attempt.failure, attempt.recovery))
+    })
+}
+
 /// Untagged errors carry no persistence guarantee.
 ///
 /// This describes one transaction attempt, not external effects in its callback,
 /// enqueue acceptance, or durability across an OS or power failure.
 pub fn persistence_certainty(error: &anyhow::Error) -> Option<PersistenceCertainty> {
+    if busy_attempt(error)
+        .is_some_and(|(failure, _)| failure.certainty == PersistenceCertainty::Indeterminate)
+    {
+        return Some(PersistenceCertainty::Indeterminate);
+    }
     error
         .downcast_ref::<PersistenceFailure>()
         .map(PersistenceFailure::certainty)
@@ -95,7 +119,10 @@ struct OriginalInputRecoveryFailure {
     message: String,
 }
 
-pub fn mark_original_input_recovery_failure(error: anyhow::Error) -> anyhow::Error {
+pub fn mark_original_input_recovery_failure(mut error: anyhow::Error) -> anyhow::Error {
+    if let Some(attempt) = error.downcast_mut::<BusyAttempt>() {
+        attempt.recovery = true;
+    }
     let message = error.to_string();
     error.context(OriginalInputRecoveryFailure { message })
 }
@@ -103,7 +130,9 @@ pub fn mark_original_input_recovery_failure(error: anyhow::Error) -> anyhow::Err
 /// Recovery transaction certainty cannot release the original business capsule.
 /// Its receipt/owner protocol must resolve that original attempt first.
 pub fn original_input_attempt_certainty(error: &anyhow::Error) -> Option<PersistenceCertainty> {
-    if error.is::<OriginalInputRecoveryFailure>() {
+    if error.is::<OriginalInputRecoveryFailure>()
+        || busy_attempt(error).is_some_and(|(_, recovery)| recovery)
+    {
         None
     } else {
         persistence_certainty(error)
@@ -148,7 +177,28 @@ pub fn mark_persistence_failure(
         table: None,
         sqlite_extended_code: sqlite_extended_code(&error),
     };
-    error.context(failure)
+    if failure.sqlite_extended_code != Some(rusqlite::ffi::SQLITE_BUSY) {
+        return error.context(failure);
+    }
+    // Keep both the standard source chain and the existing direct SQLite
+    // downcast contract for callers that inspect the original result code.
+    let sqlite = match error.downcast_ref::<rusqlite::Error>() {
+        Some(rusqlite::Error::SqliteFailure(code, message)) => {
+            Some(rusqlite::Error::SqliteFailure(*code, message.clone()))
+        }
+        _ => None,
+    };
+    let attempt = anyhow::Error::new(BusyAttempt {
+        failure: failure.clone(),
+        recovery: error.is::<OriginalInputRecoveryFailure>()
+            || busy_attempt(&error).is_some_and(|(_, recovery)| recovery),
+        source: error,
+    });
+    match sqlite {
+        Some(sqlite) => attempt.context(sqlite),
+        None => attempt,
+    }
+    .context(failure)
 }
 
 pub fn sqlite_extended_code(error: &anyhow::Error) -> Option<i32> {
@@ -161,7 +211,7 @@ pub fn sqlite_extended_code(error: &anyhow::Error) -> Option<i32> {
 }
 
 pub(crate) fn attach_write_context(
-    error: anyhow::Error,
+    mut error: anyhow::Error,
     operation: &'static str,
     table: &'static str,
 ) -> anyhow::Error {
@@ -170,6 +220,9 @@ pub(crate) fn attach_write_context(
     };
     failure.operation.get_or_insert(operation);
     failure.table.get_or_insert(table);
+    if let Some(attempt) = error.downcast_mut::<BusyAttempt>() {
+        attempt.failure = failure.clone();
+    }
     error.context(failure)
 }
 
