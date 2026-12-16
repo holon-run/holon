@@ -11,6 +11,7 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{ffi::ErrorCode, Connection};
 use tokio::sync::Semaphore;
 
+use crate::connection::ActiveReaderLeaseSnapshot;
 use crate::diagnostics::{ReaderPoolEvent, ReaderPoolOutcome, ReaderPoolRole, StorageStage};
 
 mod observation;
@@ -36,7 +37,7 @@ struct ReaderPoolShared {
     capacity: u32,
 }
 
-struct ReaderPoolControl {
+pub(crate) struct ReaderPoolControl {
     writer: Arc<RuntimeDbWriterState>,
     owner: Weak<ReaderPoolShared>,
     closed: AtomicBool,
@@ -85,6 +86,8 @@ pub struct ReaderPoolStats {
     pub current_connections: u32,
     pub idle_connections: u32,
     pub available_admission: usize,
+    pub active_leases: usize,
+    pub oldest_active_lease_age: Option<Duration>,
 }
 
 struct ReaderManager {
@@ -217,6 +220,7 @@ impl RuntimeDbReaderPool {
                 capacity,
             }
         });
+        shared.control.writer.register_reader_pool(&shared.control);
         shared
             .control
             .observe(ReaderPoolEvent::Created { capacity });
@@ -235,6 +239,18 @@ impl RuntimeDbReaderPool {
 
     pub fn capacity(&self) -> u32 {
         self.shared.capacity
+    }
+
+    pub fn active_lease_snapshot(&self) -> ActiveReaderLeaseSnapshot {
+        self.shared.control.active_lease_snapshot()
+    }
+
+    pub fn active_leases(&self) -> usize {
+        self.active_lease_snapshot().active_leases
+    }
+
+    pub fn oldest_active_lease_age(&self) -> Option<Duration> {
+        self.active_lease_snapshot().oldest_active_lease_age
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -713,6 +729,7 @@ impl RuntimeDbReaderPool {
     #[cfg(any(test, feature = "test-support"))]
     pub fn stats(&self) -> ReaderPoolStats {
         let stats = &self.shared.control.stats;
+        let lease_snapshot = self.active_lease_snapshot();
         let state = self
             .shared
             .pool
@@ -736,6 +753,8 @@ impl RuntimeDbReaderPool {
             current_connections: state.as_ref().map_or(0, |state| state.connections),
             idle_connections: state.map_or(0, |state| state.idle_connections),
             available_admission: self.shared.admission.available_permits(),
+            active_leases: lease_snapshot.active_leases,
+            oldest_active_lease_age: lease_snapshot.oldest_active_lease_age,
         }
     }
 
@@ -857,6 +876,24 @@ impl ReaderPoolControl {
                     drop(connection);
                 }
             }
+        }
+    }
+
+    pub(crate) fn active_lease_snapshot(&self) -> ActiveReaderLeaseSnapshot {
+        let Ok(holders) = self.holders.lock() else {
+            return ActiveReaderLeaseSnapshot::default();
+        };
+        let now = Instant::now();
+        let mut active_leases = 0usize;
+        let mut oldest: Option<Duration> = None;
+        for (_, acquired) in holders.iter().flatten() {
+            active_leases += 1;
+            let age = now.saturating_duration_since(*acquired);
+            oldest = Some(oldest.map_or(age, |prev| prev.max(age)));
+        }
+        ActiveReaderLeaseSnapshot {
+            active_leases,
+            oldest_active_lease_age: oldest,
         }
     }
 

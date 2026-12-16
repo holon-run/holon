@@ -1,16 +1,314 @@
 //! Attempt-level usage ledger facade over `usage_attempts`.
 
-use anyhow::Result;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::NaiveDate;
 
 pub use holon_storage::usage::{
     UsageAttemptOutcome, UsageAttemptRecord, UsageDayTotal, UsageTokenCounts,
 };
+use holon_storage::write_queue::{RuntimeDbWriteContext, RuntimeDbWriter};
+use holon_storage::RUNTIME_DB_BUSY_TIMEOUT;
 
-use super::{write_queue::RuntimeDbWriteContext, RuntimeDb};
+use super::{blocking, RuntimeDb};
+
+const USAGE_BATCH_WINDOW: Duration = Duration::from_millis(250);
+const USAGE_BATCH_MAX_RECORDS: usize = 64;
+const USAGE_BATCH_FLUSH_CHUNK: usize = 256;
+const MAX_BUFFERED_USAGE_ATTEMPTS: usize = 16_384;
+
+pub(super) struct UsageAttemptBatcher {
+    shared: Arc<UsageBatcherShared>,
+}
+
+struct UsageBatcherShared {
+    writer: RuntimeDbWriter,
+    enqueued_generation: AtomicU64,
+    flushed_generation: AtomicU64,
+    state: Mutex<UsageBatcherState>,
+    wake_worker: Condvar,
+    wake_waiters: Condvar,
+}
+
+#[derive(Default)]
+struct UsageBatcherState {
+    pending: VecDeque<(u64, UsageAttemptRecord)>,
+    first_pending_at: Option<Instant>,
+    enqueued_generation: u64,
+    flushed_generation: u64,
+    flush_requested_generation: u64,
+    last_flush_error: Option<(u64, String)>,
+    closed: bool,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl UsageAttemptBatcher {
+    pub(super) fn new(writer: RuntimeDbWriter) -> Self {
+        Self {
+            shared: Arc::new(UsageBatcherShared {
+                writer,
+                enqueued_generation: AtomicU64::new(0),
+                flushed_generation: AtomicU64::new(0),
+                state: Mutex::new(UsageBatcherState::default()),
+                wake_worker: Condvar::new(),
+                wake_waiters: Condvar::new(),
+            }),
+        }
+    }
+
+    fn enqueue(&self, records: Vec<UsageAttemptRecord>, flush_now: bool) -> Result<u64> {
+        if records.is_empty() {
+            return Ok(self.shared.enqueued_generation.load(Ordering::Acquire));
+        }
+        self.shared.writer.ensure_protected()?;
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| anyhow!("runtime db usage batcher mutex poisoned"))?;
+        if state.closed {
+            bail!("runtime db usage batcher is closed");
+        }
+        if !state.pending.is_empty()
+            && state.pending.len().saturating_add(records.len()) > MAX_BUFFERED_USAGE_ATTEMPTS
+        {
+            state.flush_requested_generation = state.enqueued_generation;
+            self.shared.wake_worker.notify_one();
+            let deadline = Instant::now() + RUNTIME_DB_BUSY_TIMEOUT;
+            while !state.closed
+                && !state.pending.is_empty()
+                && state.pending.len().saturating_add(records.len()) > MAX_BUFFERED_USAGE_ATTEMPTS
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    bail!("runtime db usage attempt buffer is full");
+                }
+                let (next_state, _) = self
+                    .shared
+                    .wake_waiters
+                    .wait_timeout(state, remaining)
+                    .map_err(|_| anyhow!("runtime db usage batcher mutex poisoned"))?;
+                state = next_state;
+            }
+            if state.closed {
+                bail!("runtime db usage batcher is closed");
+            }
+        }
+        if state.worker.is_none() {
+            let shared = Arc::clone(&self.shared);
+            let handle = thread::Builder::new()
+                .name("holon-usage-batcher".to_string())
+                .spawn(move || shared.run_worker())
+                .context("spawning runtime db usage batcher thread")?;
+            state.worker = Some(handle);
+        }
+        let was_empty = state.pending.is_empty();
+        state.enqueued_generation += 1;
+        let generation = state.enqueued_generation;
+        self.shared
+            .enqueued_generation
+            .store(generation, Ordering::Release);
+        for record in records {
+            state.pending.push_back((generation, record));
+        }
+        if state.first_pending_at.is_none() {
+            state.first_pending_at = Some(Instant::now());
+        }
+        if flush_now {
+            state.flush_requested_generation = generation;
+        }
+        if flush_now || was_empty || state.pending.len() >= USAGE_BATCH_MAX_RECORDS {
+            self.shared.wake_worker.notify_one();
+        }
+        Ok(generation)
+    }
+
+    fn flush(&self) -> Result<()> {
+        let target = self.shared.enqueued_generation.load(Ordering::Acquire);
+        if target == 0 || self.shared.flushed_generation.load(Ordering::Acquire) >= target {
+            return Ok(());
+        }
+        let baseline = self.shared.flushed_generation.load(Ordering::Acquire);
+        self.wait_for_generation(baseline, target)
+    }
+
+    fn wait_for_generation(&self, error_after_generation: u64, target: u64) -> Result<()> {
+        if target == 0 {
+            return Ok(());
+        }
+        blocking::at_blocking_boundary(|| {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .map_err(|_| anyhow!("runtime db usage batcher mutex poisoned"))?;
+            if state.flushed_generation < target {
+                state.flush_requested_generation = state.flush_requested_generation.max(target);
+                self.shared.wake_worker.notify_one();
+                while state.flushed_generation < target {
+                    if state.closed && state.worker.is_none() {
+                        break;
+                    }
+                    state = self
+                        .shared
+                        .wake_waiters
+                        .wait(state)
+                        .map_err(|_| anyhow!("runtime db usage batcher mutex poisoned"))?;
+                }
+            }
+            if let Some((failed_gen, message)) = &state.last_flush_error {
+                if *failed_gen > error_after_generation && *failed_gen <= target {
+                    let message = message.clone();
+                    drop(state);
+                    self.shared.writer.ensure_protected()?;
+                    return Err(anyhow!(message));
+                }
+            }
+            if state.flushed_generation < target {
+                drop(state);
+                self.shared.writer.ensure_protected()?;
+                bail!("runtime db usage batcher stopped before flushing pending records");
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Drop for UsageAttemptBatcher {
+    fn drop(&mut self) {
+        let handle = {
+            let Ok(mut state) = self.shared.state.lock() else {
+                return;
+            };
+            state.closed = true;
+            state.flush_requested_generation = state.enqueued_generation;
+            self.shared.wake_worker.notify_all();
+            state.worker.take()
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl UsageBatcherShared {
+    fn run_worker(&self) {
+        loop {
+            let (batch, committed_generation) = {
+                let Ok(mut state) = self.state.lock() else {
+                    return;
+                };
+                loop {
+                    if state.pending.is_empty() {
+                        if state.closed {
+                            self.wake_waiters.notify_all();
+                            return;
+                        }
+                        let Ok(next_state) = self.wake_worker.wait(state) else {
+                            return;
+                        };
+                        state = next_state;
+                        continue;
+                    }
+                    let ready_by_flush = state.closed
+                        || state.flush_requested_generation > state.flushed_generation
+                        || state.pending.len() >= USAGE_BATCH_MAX_RECORDS;
+                    if ready_by_flush {
+                        break;
+                    }
+                    let elapsed = state
+                        .first_pending_at
+                        .map_or(USAGE_BATCH_WINDOW, |first| first.elapsed());
+                    if elapsed >= USAGE_BATCH_WINDOW {
+                        break;
+                    }
+                    let wait = USAGE_BATCH_WINDOW.saturating_sub(elapsed);
+                    let Ok((next_state, _)) = self.wake_worker.wait_timeout(state, wait) else {
+                        return;
+                    };
+                    state = next_state;
+                }
+                let take_count = state.pending.len().min(USAGE_BATCH_FLUSH_CHUNK);
+                let mut batch = Vec::with_capacity(take_count);
+                for _ in 0..take_count {
+                    if let Some((_, record)) = state.pending.pop_front() {
+                        batch.push(record);
+                    }
+                }
+                let committed_generation = match state.pending.front() {
+                    Some((next_generation, _)) => next_generation.saturating_sub(1),
+                    None => {
+                        state.first_pending_at = None;
+                        state.enqueued_generation
+                    }
+                };
+                (batch, committed_generation)
+            };
+
+            let write_result = self.write_batch(&batch);
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if let Err(error) = write_result {
+                let error_message = format!("{error:#}");
+                tracing::warn!(
+                    error = %error_message,
+                    records = batch.len(),
+                    "runtime db usage attempt batch write failed"
+                );
+                state.last_flush_error = Some((
+                    committed_generation.max(state.flushed_generation + 1),
+                    error_message,
+                ));
+            }
+            if committed_generation > state.flushed_generation {
+                state.flushed_generation = committed_generation;
+                self.flushed_generation
+                    .store(committed_generation, Ordering::Release);
+            }
+            self.wake_waiters.notify_all();
+        }
+    }
+
+    fn write_batch(&self, records: &[UsageAttemptRecord]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut context =
+            RuntimeDbWriteContext::background("runtime_db.usage_attempts", "usage_attempts");
+        if let Some(agent_id) = records.first().map(|record| record.agent_id.as_str()) {
+            if records.iter().all(|record| record.agent_id == agent_id) {
+                context = context.with_agent_id(agent_id);
+            }
+        }
+        self.writer.append_wait_with_context(context, |tx| {
+            holon_storage::usage::append_usage_attempts(tx, records)
+        })
+    }
+}
 
 impl RuntimeDb {
-    /// Append attempt rows to the usage ledger.
+    /// Non-blocking micro-batched enqueue for live turn attempt telemetry.
+    ///
+    /// Enqueued rows coalesce across concurrent turns (`250ms` or `64` rows)
+    /// and are drained automatically before usage reads, checkpoints, backups,
+    /// retention passes, host shutdown, and `RuntimeDb` drop.
+    pub fn enqueue_usage_attempts(&self, records: Vec<UsageAttemptRecord>) -> Result<()> {
+        self.usage_batcher.enqueue(records, false).map(|_| ())
+    }
+
+    /// Flush any micro-batched `usage_attempts` rows to `state/runtime.sqlite`.
+    /// O(1) atomic no-op when no buffered rows are pending.
+    pub fn flush_usage_attempts(&self) -> Result<()> {
+        self.usage_batcher.flush()
+    }
+
+    /// Append attempt rows to the usage ledger and wait for commit.
     ///
     /// The ledger is runtime state shared with the rest of `state/runtime.sqlite`,
     /// so it reuses the same writer, WAL, backup, and retention paths instead of
@@ -19,16 +317,9 @@ impl RuntimeDb {
         if records.is_empty() {
             return Ok(());
         }
-        let mut context =
-            RuntimeDbWriteContext::sync("runtime_db.usage_attempts", "usage_attempts");
-        if let Some(agent_id) = records.first().map(|record| record.agent_id.as_str()) {
-            if records.iter().all(|record| record.agent_id == agent_id) {
-                context = context.with_agent_id(agent_id);
-            }
-        }
-        self.transaction_with_context(context, |tx| {
-            holon_storage::usage::append_usage_attempts(tx, records)
-        })
+        let target = self.usage_batcher.enqueue(records.to_vec(), true)?;
+        self.usage_batcher
+            .wait_for_generation(target.saturating_sub(1), target)
     }
 
     pub fn usage_daily_totals(
@@ -37,12 +328,14 @@ impl RuntimeDb {
         from_day: NaiveDate,
         to_day: NaiveDate,
     ) -> Result<Vec<UsageDayTotal>> {
+        self.flush_usage_attempts()?;
         self.with_read(|connection| {
             holon_storage::usage::usage_daily_totals(connection, agent_id, from_day, to_day)
         })
     }
 
     pub fn usage_attempt_count(&self, agent_id: Option<&str>) -> Result<u64> {
+        self.flush_usage_attempts()?;
         self.with_read(|connection| holon_storage::usage::usage_attempt_count(connection, agent_id))
     }
 }

@@ -268,6 +268,8 @@ impl RuntimeHost {
                 if report.busy {
                     tracing::debug!(
                         wal_bytes = report.wal_bytes_before,
+                        active_reader_leases = report.active_reader_leases,
+                        oldest_active_reader_lease_ms = report.oldest_active_reader_lease_ms,
                         "runtime db wal checkpoint deferred: database busy"
                     );
                 } else {
@@ -276,6 +278,8 @@ impl RuntimeHost {
                         wal_bytes_after = report.wal_bytes_after,
                         log_frames = report.log_frames,
                         checkpointed_frames = report.checkpointed_frames,
+                        active_reader_leases = report.active_reader_leases,
+                        oldest_active_reader_lease_ms = report.oldest_active_reader_lease_ms,
                         elapsed_ms = report.elapsed_ms,
                         "runtime db wal checkpoint pass completed"
                     );

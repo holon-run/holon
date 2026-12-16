@@ -671,6 +671,8 @@ struct RecordedOutcomeFields {
     callback_ms: Option<u128>,
     held_write_lock_ms: Option<u128>,
     held_write_lock_us: Option<u128>,
+    active_reader_leases: Option<u64>,
+    oldest_active_reader_lease_ms: Option<u64>,
 }
 
 impl tracing::field::Visit for RecordedOutcomeFields {
@@ -693,6 +695,8 @@ impl tracing::field::Visit for RecordedOutcomeFields {
             "callback_ms" => self.callback_ms = Some(u128::from(value)),
             "held_write_lock_ms" => self.held_write_lock_ms = Some(u128::from(value)),
             "held_write_lock_us" => self.held_write_lock_us = Some(u128::from(value)),
+            "active_reader_leases" => self.active_reader_leases = Some(value),
+            "oldest_active_reader_lease_ms" => self.oldest_active_reader_lease_ms = Some(value),
             _ => {}
         }
     }
@@ -1121,5 +1125,50 @@ fn deferred_held_write_lock_is_zero_without_write_upgrade_and_measured_after_upg
         callback_ms >= 100 && callback_ms.saturating_sub(held_ms) >= 80,
         "post-upgrade rollback must exclude the pre-upgrade read sleep (callback_ms={callback_ms}, held_write_lock_ms={held_ms})"
     );
+    Ok(())
+}
+
+#[test]
+fn connection_cache_budgets_and_slow_write_reader_lease_diagnostics_are_applied() -> Result<()> {
+    use crate::write_queue::RuntimeDbTransactionBegin::Immediate;
+
+    let dir = tempdir()?;
+    let path = dir.path().join("cache-and-reader-diag.db");
+    let baseline = open_connection(&path)?;
+    let reader_cache: i64 = baseline.pragma_query_value(None, "cache_size", |row| row.get(0))?;
+    assert_eq!(reader_cache, RUNTIME_DB_READER_CACHE_SIZE_KIB);
+
+    configure_persistent_database(&baseline)?;
+    let writer_cache: i64 = baseline.pragma_query_value(None, "cache_size", |row| row.get(0))?;
+    assert_eq!(writer_cache, RUNTIME_DB_WRITER_CACHE_SIZE_KIB);
+
+    let recorder = WriteOutcomeRecorder::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(recorder.clone()));
+    let snapshot_fn = || ActiveReaderLeaseSnapshot {
+        active_leases: 3,
+        oldest_active_lease_age: Some(Duration::from_millis(4_321)),
+    };
+    run_transaction_on_connection_with_readers(
+        &baseline,
+        &path,
+        RuntimeDbWriteContext::sync("probe.reader_diag", "probe"),
+        Duration::from_secs(1),
+        Duration::ZERO,
+        Immediate,
+        None,
+        Some(&snapshot_fn),
+        |_tx| Ok(()),
+    )?;
+
+    let events = recorder.events.lock().unwrap();
+    let slow = events
+        .iter()
+        .find(|(level, fields)| {
+            *level == tracing::Level::WARN && fields.message.contains("slow runtime db write")
+        })
+        .expect("slow runtime db write warning");
+    assert_eq!(slow.1.active_reader_leases, Some(3));
+    assert_eq!(slow.1.oldest_active_reader_lease_ms, Some(4_321));
     Ok(())
 }

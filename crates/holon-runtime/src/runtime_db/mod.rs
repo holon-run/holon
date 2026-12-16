@@ -291,6 +291,8 @@ pub struct RuntimeDb {
     // Readers close before the append sender; physical readers also retain state.
     readers: reader_pool::RuntimeDbReaderPool,
     preparation_readers: reader_pool::RuntimeDbReaderPool,
+    // Drain any micro-batched usage attempts before dropping `writer`.
+    usage_batcher: std::sync::Arc<usage::UsageAttemptBatcher>,
     writer: RuntimeDbWriter,
     /// Unix millis of the last observer-sync read-side self-heal attempt.
     /// Throttles the heal so a failing capability gate does not re-run the
@@ -515,6 +517,7 @@ impl RuntimeDb {
                 readers.preparation_max_connections(),
                 "preparation",
             ),
+            usage_batcher: std::sync::Arc::new(usage::UsageAttemptBatcher::new(writer.clone())),
             writer,
             path,
             lock_path,
@@ -563,6 +566,7 @@ impl RuntimeDb {
             preparation_readers: reader_pool::RuntimeDbReaderPool::for_preparation(
                 std::sync::Arc::clone(writer.state()),
             ),
+            usage_batcher: std::sync::Arc::new(usage::UsageAttemptBatcher::new(writer.clone())),
             writer,
             path,
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
@@ -613,6 +617,7 @@ impl RuntimeDb {
             preparation_readers: reader_pool::RuntimeDbReaderPool::for_preparation(
                 std::sync::Arc::clone(writer.state()),
             ),
+            usage_batcher: std::sync::Arc::new(usage::UsageAttemptBatcher::new(writer.clone())),
             writer,
             path,
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
@@ -675,6 +680,7 @@ impl RuntimeDb {
             preparation_readers: reader_pool::RuntimeDbReaderPool::for_preparation(
                 std::sync::Arc::clone(writer.state()),
             ),
+            usage_batcher: std::sync::Arc::new(usage::UsageAttemptBatcher::new(writer.clone())),
             writer,
             path,
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
@@ -737,6 +743,7 @@ impl RuntimeDb {
             preparation_readers: reader_pool::RuntimeDbReaderPool::for_preparation(
                 std::sync::Arc::clone(writer.state()),
             ),
+            usage_batcher: std::sync::Arc::new(usage::UsageAttemptBatcher::new(writer.clone())),
             writer,
             path,
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
@@ -949,6 +956,12 @@ impl RuntimeDb {
         self.writer.protection_status()
     }
 
+    pub fn active_reader_lease_snapshot(
+        &self,
+    ) -> holon_storage::connection::ActiveReaderLeaseSnapshot {
+        self.writer.active_reader_lease_snapshot()
+    }
+
     pub fn ordinary_reader_capacity(&self) -> u32 {
         self.readers.capacity()
     }
@@ -988,6 +1001,7 @@ impl RuntimeDb {
     }
 
     pub(crate) fn create_verified_backup(&self, label: &str) -> Result<PathBuf> {
+        self.flush_usage_attempts()?;
         holon_storage::maintenance::create_verified_backup(
             self.path(),
             label,

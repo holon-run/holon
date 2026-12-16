@@ -147,6 +147,7 @@ impl RuntimeDb {
         now: DateTime<Utc>,
     ) -> Result<RuntimeDbRetentionReport> {
         let policy = policy.validate()?;
+        self.flush_usage_attempts()?;
         let connection = self.connection()?;
         build_retention_report(&connection, &policy, now, true, None)
     }
@@ -168,6 +169,7 @@ impl RuntimeDb {
         now: DateTime<Utc>,
     ) -> Result<RuntimeDbRetentionCommit> {
         let policy = policy.validate()?;
+        self.flush_usage_attempts()?;
         if !policy.enabled {
             let connection = self.connection()?;
             return build_retention_commit(&connection, &policy, now, true, None, None);
@@ -203,6 +205,7 @@ impl RuntimeDb {
         scopes: &[InputEvidenceScope],
     ) -> Result<ScopedRuntimeDbRetentionCommit> {
         let policy = policy.validate()?;
+        self.flush_usage_attempts()?;
         if !policy.enabled {
             return Ok(ScopedRuntimeDbRetentionCommit {
                 committed: self.commit_retention_pass(policy, now)?,
@@ -348,7 +351,12 @@ impl RuntimeDb {
     }
 
     pub fn run_wal_checkpoint_pass(&self) -> Result<RuntimeDbWalCheckpointReport> {
-        checkpoint_wal(self.path(), || self.connection())
+        self.flush_usage_attempts()?;
+        let mut report = checkpoint_wal(self.path(), || self.connection())?;
+        let reader_snapshot = self.active_reader_lease_snapshot();
+        report.active_reader_leases = reader_snapshot.active_leases;
+        report.oldest_active_reader_lease_ms = reader_snapshot.oldest_active_lease_ms();
+        Ok(report)
     }
 }
 
