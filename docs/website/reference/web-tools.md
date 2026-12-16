@@ -21,7 +21,7 @@ documentation, or API responses.
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `url` | yes | HTTP or HTTPS URL to fetch |
-| `max_chars` | no | Maximum characters to return (default: no hard limit) |
+| `max_chars` | no | Maximum characters to return (defaults to `web.fetch.max_chars`, 20000; larger values are capped at that limit) |
 | `extract_mode` | no | How to extract content from the response |
 | `provider` | no | Configured remote fetch provider ID; omitted means local HTTP (invalid overrides return `available_providers` in error details) |
 
@@ -29,8 +29,8 @@ documentation, or API responses.
 
 | Mode | Behavior |
 |------|----------|
-| `auto` (default) | Detect content type: render HTML to text, pass text through unchanged |
-| `text` | Strip HTML tags and return plain text |
+| `auto` (default) | Detect content type: convert HTML to readable text while skipping non-content elements (`script`, `style`, `noscript`, `template`, `svg`, `iframe`, `object`, `embed`, `canvas`), and pass plain text through unchanged |
+| `text` | Strip HTML tags and return plain text, skipping the same non-content elements |
 | `raw` | Return the raw response body without processing |
 
 ### What WebFetch returns
@@ -42,8 +42,14 @@ Each response includes provenance metadata:
 - Status source (`target_http` for local HTTP, `provider_api` for remote fetch)
 - Provider ID (`null` for local HTTP, or the configured remote provider ID)
 - Content type
-- Truncation flag and character count
+- Size and truncation fields:
+  - `bytes_read` and `truncated` (`true` when truncated for any reason)
+  - `response_truncated` (`true` when the response body exceeds `web.fetch.max_response_bytes`, default 750000 bytes)
+  - `output_truncated` (`true` when extracted text exceeds the active limit) and `effective_max_chars` (the active limit: the smaller of the requested `max_chars` and `web.fetch.max_chars`)
 - Content hash (SHA-256)
+
+Local HTTP fetches report all three detailed truncation fields; remote
+provider responses omit them because upstream truncation is unknown.
 
 Run `holon config web-providers` (or inspect `details.available_providers` on an invalid `provider` override) to see which fetch routes are available right now: the local HTTP route (`provider_id: null`) plus each
 callable remote provider ID with its `kind` and supported `extract_modes`.

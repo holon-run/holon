@@ -19,7 +19,7 @@ Holon Agent 内置两个网络工具，用于检索和搜索公开网络。它�
 | 参数 | 必填 | 说明 |
 |-----------|----------|-------------|
 | `url` | 是 | 要抓取的 HTTP 或 HTTPS URL |
-| `max_chars` | 否 | 返回的最大字符数（默认：无硬性上限） |
+| `max_chars` | 否 | 返回的最大字符数（默认使用 `web.fetch.max_chars`，即 20000；更大的请求值会被封顶到该上限） |
 | `extract_mode` | 否 | 如何从响应中提取内容 |
 | `provider` | 否 | 已配置的远程抓取提供商 ID；省略则走本地 HTTP（无效覆盖会在错误 `details` 中返回 `available_providers`） |
 
@@ -27,8 +27,8 @@ Holon Agent 内置两个网络工具，用于检索和搜索公开网络。它�
 
 | 模式 | 行为 |
 |------|----------|
-| `auto`（默认） | 检测内容类型：把 HTML 渲染为文本，文本原样传递 |
-| `text` | 剥离 HTML 标签，返回纯文本 |
+| `auto`（默认） | 检测内容类型：把 HTML 转换为可读文本，同时跳过非内容元素（`script`、`style`、`noscript`、`template`、`svg`、`iframe`、`object`、`embed`、`canvas`），纯文本则原样传递 |
+| `text` | 剥离 HTML 标签并返回纯文本，同样跳过这些非内容元素 |
 | `raw` | 返回未处理的原始响应体 |
 
 ### WebFetch 返回什么
@@ -40,8 +40,13 @@ Holon Agent 内置两个网络工具，用于检索和搜索公开网络。它�
 - 状态来源（本地 HTTP 为 `target_http`，远程抓取为 `provider_api`）
 - 提供商 ID（本地 HTTP 为 `null`，或所选的远程提供商 ID）
 - 内容类型
-- 截断标志和字符数
+- 大小与截断字段：
+  - `bytes_read` 与 `truncated`（因任何原因发生截断时为 `true`）
+  - `response_truncated`（响应体超过 `web.fetch.max_response_bytes`（默认 750000 字节）时为 `true`）
+  - `output_truncated`（提取后的文本超过生效上限时为 `true`）与 `effective_max_chars`（生效上限：请求的 `max_chars` 与 `web.fetch.max_chars` 中的较小值）
 - 内容哈希（SHA-256）
+
+本地 HTTP 抓取会返回上述三个详细截断字段；远程提供商响应会省略这些字段，因为无法得知上游截断情况。
 
 运行 `holon config web-providers`（或在显式 `provider` 覆盖失败时查看错误 `details.available_providers`）可查看当前可用的抓取路由：默认本地 HTTP
 路由（`provider_id: null`）以及各个可调用的远程提供商 ID、类型 `kind` 和支持的

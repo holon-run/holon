@@ -842,7 +842,17 @@ auth type, and every new operation an existing binding would cover
 failed switch keeps the old version active, and the old package stays
 installed so `rollback` can restore it. `uninstall` is refused while an
 instance still references that version and never deletes shared credential
-profiles.
+profiles. For package credentials, `bearer` packages require a token-only
+`bearer_token` profile, `none` packages cannot reference a profile, and
+`basic` or `headers` packages require an `api_key` profile confirmed against
+the package target and declaration; create it offline with
+`holon config credentials --offline set <PROFILE> --kind api_key --fields-json-stdin --package <ID>@<VERSION>`.
+Holon validates the profile against the verified package target when saving an
+instance or binding an agent, committing a version switch, and reading
+credentials at runtime. Before reusing a local package or switching versions,
+Holon re-verifies the installed files against the local lock file and fails
+with an explicit error if the copy is corrupted; reinstall the version to
+recover.
 
 ### Custom provider
 
