@@ -6,8 +6,10 @@ CREATE TABLE inbox_source_streams (
     recovery_mode            TEXT NOT NULL, -- 'offset' | 'live_only'
     intake_scope_digest      TEXT NOT NULL,
     stream_generation        INTEGER NOT NULL DEFAULT 1,
+    lease_token              TEXT NOT NULL,
     committed_cursor         TEXT,
     last_committed_seq       INTEGER NOT NULL DEFAULT 0,
+    source_dedup_count       INTEGER NOT NULL DEFAULT 0,
     pending_delivery_count   INTEGER NOT NULL DEFAULT 0,
     pending_payload_bytes    INTEGER NOT NULL DEFAULT 0,
     gap_detected             INTEGER NOT NULL DEFAULT 0,
@@ -80,11 +82,14 @@ CREATE TABLE inbox_source_pending_deliveries (
         REFERENCES inbox_source_events(stream_key, source_seq) ON DELETE CASCADE
 );
 
+CREATE INDEX idx_inbox_source_pending_stream_binding_order
+    ON inbox_source_pending_deliveries (stream_key, binding_id, binding_generation, source_seq);
+
 CREATE INDEX idx_inbox_source_pending_binding_order
-    ON inbox_source_pending_deliveries (binding_id, binding_generation, source_seq);
+    ON inbox_source_pending_deliveries (binding_id, binding_generation, stream_key, source_seq);
 
 CREATE INDEX idx_inbox_source_pending_owner
-    ON inbox_source_pending_deliveries (owner_agent_id, binding_id, binding_generation, source_seq);
+    ON inbox_source_pending_deliveries (owner_agent_id, binding_id, binding_generation, stream_key, source_seq);
 
 CREATE INDEX idx_inbox_source_pending_stream_seq
     ON inbox_source_pending_deliveries (stream_key, source_seq);

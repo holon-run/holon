@@ -1,6 +1,8 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use holon_inbox::*;
 use serde_json::{json, Value};
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 fn at(seconds: i64) -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(1_765_872_000 + seconds, 0).expect("valid timestamp")
@@ -111,7 +113,7 @@ fn target_a_succeeds_while_target_b_quota_full_then_reopen_drains_only_b_in_orde
         "sub_tg_b",
         json!({"event_name": "telegram.bot.updates"}),
     );
-    // Pre-fill agent_b's inbox unread quota with an unrelated webhook entry.
+    // Pre-fill agent_b's inbox unread quota with an unrelated entry.
     let filler = store
         .upsert_binding(
             &BindingSpec {
@@ -155,8 +157,8 @@ fn target_a_succeeds_while_target_b_quota_full_then_reopen_drains_only_b_in_orde
         other => panic!("unexpected receipt: {other:?}"),
     };
 
-    store
-        .ensure_source_stream(&tg_stream_spec(stream_key), at(3))
+    let stream = store
+        .acquire_source_stream_generation(&tg_stream_spec(stream_key), at(3))
         .unwrap();
 
     let prov_a = json!({"target": "a"});
@@ -216,8 +218,10 @@ fn target_a_succeeds_while_target_b_quota_full_then_reopen_drains_only_b_in_orde
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[scope_of(&sub_a), scope_of(&sub_b)],
                 events: &events,
                 cursor: CursorUpdate::Set("tg_v1_offset_9003"),
@@ -296,6 +300,35 @@ fn target_a_succeeds_while_target_b_quota_full_then_reopen_drains_only_b_in_orde
             supplied_source_seq: 2
         })
     ));
+    // Direct Tx #2 attempt on seq 1 before next_retry_at respects backoff.
+    assert_eq!(
+        store
+            .deliver_pending_source_delivery(
+                PendingDeliveryKey {
+                    stream_key,
+                    source_seq: 1,
+                    binding: scope_of(&sub_b),
+                },
+                TargetAuthorizationCheck::Authorized,
+                None,
+                at(40),
+            )
+            .unwrap(),
+        PendingDeliveryOutcome::DeferredBackoff {
+            next_retry_at: at(60),
+        }
+    );
+    // Verify attempts/next_retry_at/last_error metadata persisted and untouched by DeferredBackoff.
+    let b_rows = store
+        .list_pending_source_deliveries_for_binding(scope_of(&sub_b), 10)
+        .unwrap();
+    assert_eq!(b_rows[0].attempts, 1);
+    assert_eq!(b_rows[0].next_retry_at, Some(at(60)));
+    assert_eq!(
+        b_rows[0].last_error.as_deref(),
+        Some("max_unread_count exceeded")
+    );
+
     // Due head-of-line scan respects seq 1's backoff and does NOT leak seq 2.
     assert!(store
         .list_due_pending_source_deliveries(Some(stream_key), at(40), 10)
@@ -396,8 +429,8 @@ fn same_external_event_id_across_different_streams_stays_isolated() {
 
     let stream_1 = "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:111:updates";
     let stream_2 = "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:222:updates";
-    store
-        .ensure_source_stream(
+    let s1 = store
+        .acquire_source_stream_generation(
             &SourceStreamSpec {
                 stream_key: stream_1,
                 exclusive_host_key: "host:v1:telegram-mcp:api.telegram.org:telegram_bot:111",
@@ -408,8 +441,8 @@ fn same_external_event_id_across_different_streams_stays_isolated() {
             at(1),
         )
         .unwrap();
-    store
-        .ensure_source_stream(
+    let s2 = store
+        .acquire_source_stream_generation(
             &SourceStreamSpec {
                 stream_key: stream_2,
                 exclusive_host_key: "host:v1:telegram-mcp:api.telegram.org:telegram_bot:222",
@@ -465,8 +498,10 @@ fn same_external_event_id_across_different_streams_stays_isolated() {
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key: stream_1,
-                stream_generation: 1,
+                stream_generation: s1.stream_generation,
+                lease_token: &s1.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[scope_of(&sub_1)],
                 events: &e1,
                 cursor: CursorUpdate::Set("c1"),
@@ -479,8 +514,10 @@ fn same_external_event_id_across_different_streams_stays_isolated() {
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key: stream_2,
-                stream_generation: 1,
+                stream_generation: s2.stream_generation,
+                lease_token: &s2.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[scope_of(&sub_2)],
                 events: &e2,
                 cursor: CursorUpdate::Set("c2"),
@@ -489,6 +526,14 @@ fn same_external_event_id_across_different_streams_stays_isolated() {
             at(8),
         )
         .unwrap();
+
+    // Cross-stream due scan (`stream_key = None`) returns both head-of-line items.
+    let due_all = store
+        .list_due_pending_source_deliveries(None, at(8), 10)
+        .unwrap();
+    assert_eq!(due_all.len(), 2);
+    assert_eq!(due_all[0].stream_key, stream_1);
+    assert_eq!(due_all[1].stream_key, stream_2);
 
     assert!(
         !store
@@ -549,8 +594,8 @@ fn same_external_event_id_across_different_streams_stays_isolated() {
 fn zero_match_commits_dedup_without_payload_and_redelivery_never_recomputes_late_subscription() {
     let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
     let stream_key = "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:7700112233:updates";
-    store
-        .ensure_source_stream(&tg_stream_spec(stream_key), at(1))
+    let stream = store
+        .acquire_source_stream_generation(&tg_stream_spec(stream_key), at(1))
         .unwrap();
 
     // Commit zero-match event: records source dedup and advances cursor, stores 0 payloads.
@@ -569,8 +614,10 @@ fn zero_match_commits_dedup_without_payload_and_redelivery_never_recomputes_late
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[],
                 events: &no_match_events,
                 cursor: CursorUpdate::Set("tg_v1_offset_9002"),
@@ -620,8 +667,10 @@ fn zero_match_commits_dedup_without_payload_and_redelivery_never_recomputes_late
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
                 expected_committed_cursor: Some("tg_v1_offset_9002"),
+                expected_last_committed_seq: 1,
                 participants: &[scope_of(&sub_late)],
                 events: &redeliver_same,
                 cursor: CursorUpdate::from_wire(Some("")),
@@ -660,8 +709,10 @@ fn zero_match_commits_dedup_without_payload_and_redelivery_never_recomputes_late
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
                 expected_committed_cursor: Some("tg_v1_offset_9002"),
+                expected_last_committed_seq: 1,
                 participants: &[scope_of(&sub_late)],
                 events: &redeliver_conflict,
                 cursor: CursorUpdate::Unchanged,
@@ -715,8 +766,10 @@ fn zero_match_commits_dedup_without_payload_and_redelivery_never_recomputes_late
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
                 expected_committed_cursor: Some("tg_v1_offset_9002"),
+                expected_last_committed_seq: 1,
                 participants: &[scope_of(&sub_late)],
                 events: &same_batch,
                 cursor: CursorUpdate::Set("tg_v1_offset_9020"),
@@ -750,7 +803,7 @@ fn zero_match_commits_dedup_without_payload_and_redelivery_never_recomputes_late
 }
 
 #[test]
-fn stale_stream_generation_late_writes_and_stream_conflicts_are_rejected() {
+fn stale_stream_generation_lease_token_and_stream_conflicts_are_rejected() {
     let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
     let stream_key = "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:7700112233:updates";
     let sub_a = active_mcp_binding(&mut store, "agent_a", "sub_tg_a", json!({}));
@@ -759,6 +812,14 @@ fn stale_stream_generation_late_writes_and_stream_conflicts_are_rejected() {
         .ensure_source_stream(&tg_stream_spec(stream_key), at(1))
         .unwrap();
     assert_eq!(s1.stream_generation, 1);
+    assert!(!s1.lease_token.is_empty());
+
+    // Idempotent ensure does not bump generation or rotate lease_token.
+    let s1_again = store
+        .ensure_source_stream(&tg_stream_spec(stream_key), at(1))
+        .unwrap();
+    assert_eq!(s1_again.stream_generation, 1);
+    assert_eq!(s1_again.lease_token, s1.lease_token);
 
     // Incompatible recovery mode or intake_scope_digest is rejected.
     let bad_digest = SourceStreamSpec {
@@ -778,20 +839,28 @@ fn stale_stream_generation_late_writes_and_stream_conflicts_are_rejected() {
         Err(InboxError::SourceStreamConflict(_))
     ));
 
-    // Replace host lease: stream_generation advances 1 -> 2.
+    // Acquiring on an existing compatible stream bumps generation AND rotates lease_token.
     let s2 = store
-        .advance_source_stream_generation(stream_key, 1, at(3))
+        .acquire_source_stream_generation(&tg_stream_spec(stream_key), at(3))
         .unwrap();
     assert_eq!(s2.stream_generation, 2);
+    assert_ne!(s2.lease_token, s1.lease_token);
+
+    // Fenced advance bumps 2 -> 3 and rotates lease_token again.
+    let s3 = store
+        .advance_source_stream_generation(stream_key, 2, at(3))
+        .unwrap();
+    assert_eq!(s3.stream_generation, 3);
+    assert_ne!(s3.lease_token, s2.lease_token);
     assert!(matches!(
-        store.advance_source_stream_generation(stream_key, 1, at(3)),
+        store.advance_source_stream_generation(stream_key, 2, at(3)),
         Err(InboxError::StaleStreamGeneration {
-            expected: 2,
-            supplied: 1
+            expected: 3,
+            supplied: 2
         })
     ));
 
-    // Late write carrying stream_generation = 1 is rejected; cursor and dedup stay untouched.
+    // Late write carrying old stream_generation is rejected; cursor and dedup stay untouched.
     let prov = json!({});
     let targets = [target(
         scope_of(&sub_a),
@@ -815,8 +884,10 @@ fn stale_stream_generation_late_writes_and_stream_conflicts_are_rejected() {
         store.commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: s1.stream_generation,
+                lease_token: &s1.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[scope_of(&sub_a)],
                 events: &events,
                 cursor: CursorUpdate::Set("tg_v1_offset_9003"),
@@ -825,9 +896,27 @@ fn stale_stream_generation_late_writes_and_stream_conflicts_are_rejected() {
             at(5),
         ),
         Err(InboxError::StaleStreamGeneration {
-            expected: 2,
+            expected: 3,
             supplied: 1
         })
+    ));
+    // Matching generation with stale lease_token is also rejected.
+    assert!(matches!(
+        store.commit_source_batch(
+            &SourceBatchCommit {
+                stream_key,
+                stream_generation: s3.stream_generation,
+                lease_token: &s2.lease_token,
+                expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
+                participants: &[scope_of(&sub_a)],
+                events: &events,
+                cursor: CursorUpdate::Set("tg_v1_offset_9003"),
+                gap: None,
+            },
+            at(5),
+        ),
+        Err(InboxError::StaleStreamLease)
     ));
     assert_eq!(
         store
@@ -842,13 +931,15 @@ fn stale_stream_generation_late_writes_and_stream_conflicts_are_rejected() {
         .unwrap()
         .is_none());
 
-    // Stale expected cursor is also rejected.
+    // Stale expected cursor and stale expected sequence are rejected.
     assert!(matches!(
         store.commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 2,
+                stream_generation: s3.stream_generation,
+                lease_token: &s3.lease_token,
                 expected_committed_cursor: Some("wrong-cursor"),
+                expected_last_committed_seq: 0,
                 participants: &[scope_of(&sub_a)],
                 events: &events,
                 cursor: CursorUpdate::Set("tg_v1_offset_9003"),
@@ -857,6 +948,52 @@ fn stale_stream_generation_late_writes_and_stream_conflicts_are_rejected() {
             at(6),
         ),
         Err(InboxError::StaleStreamCursor)
+    ));
+    assert!(matches!(
+        store.commit_source_batch(
+            &SourceBatchCommit {
+                stream_key,
+                stream_generation: s3.stream_generation,
+                lease_token: &s3.lease_token,
+                expected_committed_cursor: None,
+                expected_last_committed_seq: 99,
+                participants: &[scope_of(&sub_a)],
+                events: &events,
+                cursor: CursorUpdate::Set("tg_v1_offset_9003"),
+                gap: None,
+            },
+            at(6),
+        ),
+        Err(InboxError::StaleStreamSequence {
+            expected: 0,
+            supplied: 99
+        })
+    ));
+
+    // Resetting and recreating at generation 1 mints a new lease_token, so
+    // old collector s1 (gen=1, old lease_token) remains fenced.
+    store.reset_exclusive_source_stream(stream_key).unwrap();
+    let s_recreated = store
+        .acquire_source_stream_generation(&tg_stream_spec(stream_key), at(7))
+        .unwrap();
+    assert_eq!(s_recreated.stream_generation, 1);
+    assert_ne!(s_recreated.lease_token, s1.lease_token);
+    assert!(matches!(
+        store.commit_source_batch(
+            &SourceBatchCommit {
+                stream_key,
+                stream_generation: s1.stream_generation,
+                lease_token: &s1.lease_token,
+                expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
+                participants: &[scope_of(&sub_a)],
+                events: &events,
+                cursor: CursorUpdate::Set("tg_v1_offset_9003"),
+                gap: None,
+            },
+            at(8),
+        ),
+        Err(InboxError::StaleStreamLease)
     ));
 }
 
@@ -867,8 +1004,8 @@ fn pause_resume_revoke_generation_bump_and_delete_recreate_isolate_pending_targe
         "stream:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_example_app_01:live_events";
     let sub_a = active_mcp_binding(&mut store, "agent_a", "sub_fs_a", json!({}));
     let sub_b = active_mcp_binding(&mut store, "agent_b", "sub_fs_b", json!({}));
-    store
-        .ensure_source_stream(&fs_stream_spec(stream_key), at(1))
+    let stream = store
+        .acquire_source_stream_generation(&fs_stream_spec(stream_key), at(1))
         .unwrap();
 
     let prov_a = json!({"binding": "sub_fs_a"});
@@ -904,8 +1041,10 @@ fn pause_resume_revoke_generation_bump_and_delete_recreate_isolate_pending_targe
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[scope_of(&sub_a), scope_of(&sub_b)],
                 events: &ev1,
                 cursor: CursorUpdate::Set("ep1_seq1"),
@@ -935,7 +1074,6 @@ fn pause_resume_revoke_generation_bump_and_delete_recreate_isolate_pending_targe
             .unwrap(),
         PendingDeliveryOutcome::DeferredPaused
     );
-    // Due list skips paused binding while surfacing healthy sub_b.
     let due = store
         .list_due_pending_source_deliveries(Some(stream_key), at(13), 10)
         .unwrap();
@@ -947,8 +1085,10 @@ fn pause_resume_revoke_generation_bump_and_delete_recreate_isolate_pending_targe
         store.commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
                 expected_committed_cursor: Some("ep1_seq1"),
+                expected_last_committed_seq: 1,
                 participants: &[scope_of(&sub_a)],
                 events: &[],
                 cursor: CursorUpdate::Unchanged,
@@ -959,7 +1099,6 @@ fn pause_resume_revoke_generation_bump_and_delete_recreate_isolate_pending_targe
         Err(InboxError::BindingInactive(BindingStatus::Paused))
     ));
 
-    // sub_b drains cleanly; payload remains staged because paused sub_a still holds seq 1.
     let db = store
         .deliver_pending_source_delivery(
             PendingDeliveryKey {
@@ -1022,8 +1161,10 @@ fn pause_resume_revoke_generation_bump_and_delete_recreate_isolate_pending_targe
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
                 expected_committed_cursor: Some("ep1_seq1"),
+                expected_last_committed_seq: 1,
                 participants: &[scope_of(&sub_a), scope_of(&sub_b)],
                 events: &ev2,
                 cursor: CursorUpdate::Set("ep1_seq2"),
@@ -1052,7 +1193,6 @@ fn pause_resume_revoke_generation_bump_and_delete_recreate_isolate_pending_targe
         )
         .unwrap()
         .is_empty());
-    // sub_b still holds seq 2 so payload is still staged.
     assert_eq!(store.count_staged_source_events(stream_key).unwrap(), 1);
 
     // 4. Authorization revocation at Tx #2 invalidates sub_b's pending row and frees payload.
@@ -1111,8 +1251,10 @@ fn pause_resume_revoke_generation_bump_and_delete_recreate_isolate_pending_targe
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
                 expected_committed_cursor: Some("ep1_seq2"),
+                expected_last_committed_seq: 2,
                 participants: &[scope_of(&sub_a_v2), scope_of(&sub_b)],
                 events: &ev3,
                 cursor: CursorUpdate::Set("ep1_seq3"),
@@ -1122,7 +1264,6 @@ fn pause_resume_revoke_generation_bump_and_delete_recreate_isolate_pending_targe
         )
         .unwrap();
 
-    // Revoke sub_a_v2, then recreate via ensure_mcp_subscription_binding.
     store
         .bump_or_revoke_binding_generation(scope_of(&sub_a_v2), BindingStatus::Revoked, at(32))
         .unwrap();
@@ -1152,13 +1293,11 @@ fn pause_resume_revoke_generation_bump_and_delete_recreate_isolate_pending_targe
         .unwrap()
         .is_empty());
 
-    // Delete agent_b via purge_agent: invalidates sub_b's pending row and frees payload.
     store.purge_agent("agent_b").unwrap();
     assert_eq!(store.count_staged_source_events(stream_key).unwrap(), 0);
     let stream = store.get_source_stream(stream_key).unwrap().unwrap();
     assert_eq!(stream.pending_delivery_count, 0);
     assert_eq!(stream.pending_payload_bytes, 0);
-    // Recreating agent_b with same binding_id at gen 1 inherits 0 stale pending rows.
     let recreated_b = active_mcp_binding(&mut store, "agent_b", "sub_fs_b", json!({}));
     assert_eq!(recreated_b.2, 1);
     assert!(store
@@ -1182,11 +1321,11 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
     let sub_b = active_mcp_binding(&mut store, "agent_b", "sub_b", json!({}));
     let tg_key = "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:7700112233:updates";
     let fs_key = "stream:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_example_app_01:live_events";
-    store
-        .ensure_source_stream(&tg_stream_spec(tg_key), at(0))
+    let tg = store
+        .acquire_source_stream_generation(&tg_stream_spec(tg_key), at(0))
         .unwrap();
-    store
-        .ensure_source_stream(&fs_stream_spec(fs_key), at(0))
+    let fs = store
+        .acquire_source_stream_generation(&fs_stream_spec(fs_key), at(0))
         .unwrap();
 
     let prov = json!({});
@@ -1214,7 +1353,7 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
         &prov,
     )];
 
-    // 1. Per-event max_payload_bytes exceeded -> SourceBackpressure(EventPayloadBytes).
+    // 1. Offset stream per-event max_payload_bytes exceeded -> SourceBackpressure(EventPayloadBytes).
     let huge = vec![b'x'; 200];
     let huge_ev = [SourceBatchEvent {
         source_event_id: "tg:huge",
@@ -1227,23 +1366,32 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
         },
         targets: &one_target,
     }];
+    assert!(matches!(
+        store.commit_source_batch(
+            &SourceBatchCommit {
+                stream_key: tg_key,
+                stream_generation: tg.stream_generation,
+                lease_token: &tg.lease_token,
+                expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
+                participants: &[scope_of(&sub_a)],
+                events: &huge_ev,
+                cursor: CursorUpdate::Set("c_huge"),
+                gap: None,
+            },
+            at(1),
+        ),
+        Err(InboxError::SourceBackpressure(
+            SourceBackpressure::EventPayloadBytes
+        ))
+    ));
     assert_eq!(
         store
-            .commit_source_batch(
-                &SourceBatchCommit {
-                    stream_key: tg_key,
-                    stream_generation: 1,
-                    expected_committed_cursor: None,
-                    participants: &[scope_of(&sub_a)],
-                    events: &huge_ev,
-                    cursor: CursorUpdate::Set("c_huge"),
-                    gap: None,
-                },
-                at(1),
-            )
-            .unwrap_err()
-            .to_string(),
-        InboxError::SourceBackpressure(SourceBackpressure::EventPayloadBytes).to_string()
+            .get_source_stream(tg_key)
+            .unwrap()
+            .unwrap()
+            .committed_cursor,
+        None
     );
 
     // 2. Offset stream: fill to 2 pending deliveries (limit = 2).
@@ -1262,8 +1410,10 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key: tg_key,
-                stream_generation: 1,
+                stream_generation: tg.stream_generation,
+                lease_token: &tg.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[scope_of(&sub_a), scope_of(&sub_b)],
                 events: &ev1,
                 cursor: CursorUpdate::Set("c1"),
@@ -1289,8 +1439,10 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
         store.commit_source_batch(
             &SourceBatchCommit {
                 stream_key: tg_key,
-                stream_generation: 1,
+                stream_generation: tg.stream_generation,
+                lease_token: &tg.lease_token,
                 expected_committed_cursor: Some("c1"),
+                expected_last_committed_seq: 1,
                 participants: &[scope_of(&sub_a)],
                 events: &ev2,
                 cursor: CursorUpdate::Set("c2"),
@@ -1346,8 +1498,10 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
         store.commit_source_batch(
             &SourceBatchCommit {
                 stream_key: tg_key,
-                stream_generation: 1,
+                stream_generation: tg.stream_generation,
+                lease_token: &tg.lease_token,
                 expected_committed_cursor: Some("c1"),
+                expected_last_committed_seq: 1,
                 participants: &[scope_of(&sub_a)],
                 events: &ev2_bytes,
                 cursor: CursorUpdate::Set("c2_bytes"),
@@ -1383,17 +1537,15 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
             targets: &[],
         }];
         let cur = format!("c_nm_{idx}");
-        let prev = store
-            .get_source_stream(tg_key)
-            .unwrap()
-            .unwrap()
-            .committed_cursor;
+        let prev = store.get_source_stream(tg_key).unwrap().unwrap();
         store
             .commit_source_batch(
                 &SourceBatchCommit {
                     stream_key: tg_key,
-                    stream_generation: 1,
-                    expected_committed_cursor: prev.as_deref(),
+                    stream_generation: prev.stream_generation,
+                    lease_token: &prev.lease_token,
+                    expected_committed_cursor: prev.committed_cursor.as_deref(),
+                    expected_last_committed_seq: prev.last_committed_seq,
                     participants: &[],
                     events: &nm,
                     cursor: CursorUpdate::Set(&cur),
@@ -1403,9 +1555,7 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
             )
             .unwrap();
     }
-    // Unsettled tg:1 MUST survive both count-cap pruning and TTL pruning!
     assert!(store.get_source_dedup(tg_key, "tg:1").unwrap().is_some());
-    // Older settled zero-match entries were pruned oldest-first to stay within cap 2.
     assert!(store
         .get_source_dedup(tg_key, "tg:nomatch:10")
         .unwrap()
@@ -1419,6 +1569,41 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
         .unwrap()
         .is_some());
 
+    // Cap-evicted tg:nomatch:10 can now be re-accepted with a fresh source_seq.
+    let prev = store.get_source_stream(tg_key).unwrap().unwrap();
+    let reaccept = [SourceBatchEvent {
+        source_event_id: "tg:nomatch:10",
+        event_type: "message",
+        occurred_at: at(15),
+        business_keys: BusinessKeys::default(),
+        payload: IncomingPayload {
+            content_type: "application/json",
+            bytes: b"{}",
+        },
+        targets: &[],
+    }];
+    let reaccept_out = store
+        .commit_source_batch(
+            &SourceBatchCommit {
+                stream_key: tg_key,
+                stream_generation: prev.stream_generation,
+                lease_token: &prev.lease_token,
+                expected_committed_cursor: prev.committed_cursor.as_deref(),
+                expected_last_committed_seq: prev.last_committed_seq,
+                participants: &[],
+                events: &reaccept,
+                cursor: CursorUpdate::Set("c_reaccept"),
+                gap: None,
+            },
+            at(15),
+        )
+        .unwrap();
+    assert!(matches!(
+        reaccept_out,
+        SourceBatchCommitOutcome::Committed { ref events, .. }
+            if events == &[SourceEventCommitOutcome::Committed { source_seq: 6, staged_targets: 0 }]
+    ));
+
     // Advance past TTL: settled rows expire, unsettled tg:1 is STILL preserved!
     let prune = store
         .prune_retained(at(500), TimeDelta::seconds(0))
@@ -1426,7 +1611,7 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
     assert!(prune.source_dedup_deleted >= 1);
     assert!(store.get_source_dedup(tg_key, "tg:1").unwrap().is_some());
 
-    // Once sub_a settles tg:1, TTL pruning can finally delete tg:1.
+    // Once sub_a settles tg:1, TTL pruning deletes tg:1 and allows re-acceptance at a new seq.
     store
         .deliver_pending_source_delivery(
             PendingDeliveryKey {
@@ -1441,6 +1626,40 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
         .unwrap();
     assert_eq!(store.prune_source_dedup(at(502)).unwrap(), 1);
     assert!(store.get_source_dedup(tg_key, "tg:1").unwrap().is_none());
+    let prev = store.get_source_stream(tg_key).unwrap().unwrap();
+    assert_eq!(prev.source_dedup_count, 0);
+    let tg1_again = [SourceBatchEvent {
+        source_event_id: "tg:1",
+        event_type: "message",
+        occurred_at: at(503),
+        business_keys: BusinessKeys::default(),
+        payload: IncomingPayload {
+            content_type: "application/json",
+            bytes: b"{}",
+        },
+        targets: &[],
+    }];
+    let reaccepted_tg1 = store
+        .commit_source_batch(
+            &SourceBatchCommit {
+                stream_key: tg_key,
+                stream_generation: prev.stream_generation,
+                lease_token: &prev.lease_token,
+                expected_committed_cursor: prev.committed_cursor.as_deref(),
+                expected_last_committed_seq: prev.last_committed_seq,
+                participants: &[],
+                events: &tg1_again,
+                cursor: CursorUpdate::Set("c_tg1_again"),
+                gap: None,
+            },
+            at(503),
+        )
+        .unwrap();
+    assert!(matches!(
+        reaccepted_tg1,
+        SourceBatchCommitOutcome::Committed { ref events, .. }
+            if events == &[SourceEventCommitOutcome::Committed { source_seq: 7, staged_targets: 0 }]
+    ));
 
     // 4. LiveOnly stream overflow preserves committed pending, advances cursor, records gap.
     let fs_targets = [
@@ -1474,8 +1693,10 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key: fs_key,
-                stream_generation: 1,
+                stream_generation: fs.stream_generation,
+                lease_token: &fs.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[scope_of(&sub_a), scope_of(&sub_b)],
                 events: &fs_ev1,
                 cursor: CursorUpdate::Set("fs_c1"),
@@ -1500,8 +1721,10 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key: fs_key,
-                stream_generation: 1,
+                stream_generation: fs.stream_generation,
+                lease_token: &fs.lease_token,
                 expected_committed_cursor: Some("fs_c1"),
+                expected_last_committed_seq: 1,
                 participants: &[scope_of(&sub_a), scope_of(&sub_b)],
                 events: &fs_ev2,
                 cursor: CursorUpdate::Set("fs_c2"),
@@ -1535,7 +1758,172 @@ fn capacity_backpressure_and_source_dedup_pruning_never_evict_unsettled_targets(
 }
 
 #[test]
-fn cursor_clear_structured_gaps_and_explicit_isolated_rebuild_preserve_unrelated_inbox_data() {
+fn live_only_single_event_oversize_and_mid_batch_overflow_advance_cursor_with_gap() {
+    let config = InboxConfig {
+        max_payload_bytes: 32,
+        max_pending_deliveries_per_stream: 2,
+        ..InboxConfig::default()
+    };
+    let mut store = InboxStore::open_in_memory(config).unwrap();
+    let sub_a = active_mcp_binding(&mut store, "agent_a", "sub_a", json!({}));
+    let fs_key = "stream:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_example_app_01:live_events";
+    let fs = store
+        .acquire_source_stream_generation(&fs_stream_spec(fs_key), at(0))
+        .unwrap();
+
+    let prov = json!({});
+    let one_target = [target(
+        scope_of(&sub_a),
+        "feishu.chat.messages",
+        WakeClass::Immediate,
+        "fs",
+        &prov,
+    )];
+
+    // 1. Seed 1 valid pending event so staging has 1/2 slots used.
+    let ev1 = [SourceBatchEvent {
+        source_event_id: "fs:seed",
+        event_type: "im.message.receive_v1",
+        occurred_at: at(1),
+        business_keys: BusinessKeys::default(),
+        payload: IncomingPayload {
+            content_type: "application/json",
+            bytes: b"seed",
+        },
+        targets: &one_target,
+    }];
+    store
+        .commit_source_batch(
+            &SourceBatchCommit {
+                stream_key: fs_key,
+                stream_generation: fs.stream_generation,
+                lease_token: &fs.lease_token,
+                expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
+                participants: &[scope_of(&sub_a)],
+                events: &ev1,
+                cursor: CursorUpdate::Set("fs_c1"),
+                gap: None,
+            },
+            at(1),
+        )
+        .unwrap();
+
+    // 2. Single oversized poison event (> 32 bytes) on live_only advances cursor
+    // and records host_backpressure_overflow instead of wedging the stream.
+    let oversized = vec![b'z'; 64];
+    let poison_ev = [SourceBatchEvent {
+        source_event_id: "fs:poison",
+        event_type: "im.message.receive_v1",
+        occurred_at: at(2),
+        business_keys: BusinessKeys::default(),
+        payload: IncomingPayload {
+            content_type: "application/json",
+            bytes: &oversized,
+        },
+        targets: &one_target,
+    }];
+    let out = store
+        .commit_source_batch(
+            &SourceBatchCommit {
+                stream_key: fs_key,
+                stream_generation: fs.stream_generation,
+                lease_token: &fs.lease_token,
+                expected_committed_cursor: Some("fs_c1"),
+                expected_last_committed_seq: 1,
+                participants: &[scope_of(&sub_a)],
+                events: &poison_ev,
+                cursor: CursorUpdate::Set("fs_c2"),
+                gap: None,
+            },
+            at(2),
+        )
+        .unwrap();
+    match out {
+        SourceBatchCommitOutcome::LiveOnlyBackpressureOverflow { stream, limit } => {
+            assert_eq!(limit, SourceBackpressure::EventPayloadBytes);
+            assert_eq!(stream.committed_cursor.as_deref(), Some("fs_c2"));
+            assert_eq!(stream.last_committed_seq, 1);
+            assert_eq!(stream.pending_delivery_count, 1);
+            let gap = stream.last_gap.expect("gap recorded");
+            assert_eq!(gap.kind, SourceGapKind::HostBackpressureOverflow);
+            assert_eq!(gap.reason, "max_payload_bytes exceeded");
+            assert_eq!(gap.since_cursor.as_deref(), Some("fs_c1"));
+            assert!(!gap.replayable);
+        }
+        other => panic!("expected live_only overflow, got {other:?}"),
+    }
+    assert!(store
+        .get_source_dedup(fs_key, "fs:poison")
+        .unwrap()
+        .is_none());
+
+    // 3. Multi-event batch mid-batch overflow: event 1 would fit (1+1<=2), event 2 overflows (2+1>2).
+    // Entire batch rolls back atomically; neither event 1 nor event 2 is stored in dedup/staging;
+    // prior seed event remains intact; cursor advances and gap is recorded.
+    let mid_batch = [
+        SourceBatchEvent {
+            source_event_id: "fs:mid_1",
+            event_type: "im.message.receive_v1",
+            occurred_at: at(3),
+            business_keys: BusinessKeys::default(),
+            payload: IncomingPayload {
+                content_type: "application/json",
+                bytes: b"m1",
+            },
+            targets: &one_target,
+        },
+        SourceBatchEvent {
+            source_event_id: "fs:mid_2",
+            event_type: "im.message.receive_v1",
+            occurred_at: at(4),
+            business_keys: BusinessKeys::default(),
+            payload: IncomingPayload {
+                content_type: "application/json",
+                bytes: b"m2",
+            },
+            targets: &one_target,
+        },
+    ];
+    let mid_out = store
+        .commit_source_batch(
+            &SourceBatchCommit {
+                stream_key: fs_key,
+                stream_generation: fs.stream_generation,
+                lease_token: &fs.lease_token,
+                expected_committed_cursor: Some("fs_c2"),
+                expected_last_committed_seq: 1,
+                participants: &[scope_of(&sub_a)],
+                events: &mid_batch,
+                cursor: CursorUpdate::Set("fs_c3"),
+                gap: None,
+            },
+            at(4),
+        )
+        .unwrap();
+    assert!(matches!(
+        mid_out,
+        SourceBatchCommitOutcome::LiveOnlyBackpressureOverflow {
+            ref stream,
+            limit: SourceBackpressure::PendingDeliveries { current: 2, needed: 1, limit: 2 }
+        } if stream.committed_cursor.as_deref() == Some("fs_c3")
+            && stream.pending_delivery_count == 1
+            && stream.last_committed_seq == 1
+    ));
+    assert!(store
+        .get_source_dedup(fs_key, "fs:mid_1")
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_source_dedup(fs_key, "fs:mid_2")
+        .unwrap()
+        .is_none());
+    assert!(store.get_source_dedup(fs_key, "fs:seed").unwrap().is_some());
+    assert_eq!(store.count_staged_source_events(fs_key).unwrap(), 1);
+}
+
+#[test]
+fn cursor_clear_structured_gaps_clear_gap_api_and_explicit_isolated_rebuild() {
     let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
 
     // Unrelated replayable MCP subscription with remote_checkpoint + webhook + entries + ACK.
@@ -1586,8 +1974,8 @@ fn cursor_clear_structured_gaps_and_explicit_isolated_rebuild_preserve_unrelated
     // Exclusive Telegram stream with structured gap + Clear cursor.
     let tg_key = "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:7700112233:updates";
     let sub_tg = active_mcp_binding(&mut store, "agent_tg", "sub_tg", json!({}));
-    store
-        .ensure_source_stream(&tg_stream_spec(tg_key), at(3))
+    let tg = store
+        .acquire_source_stream_generation(&tg_stream_spec(tg_key), at(3))
         .unwrap();
 
     // Reject replayable=true gap and reject HostBackpressureOverflow on offset stream.
@@ -1602,8 +1990,10 @@ fn cursor_clear_structured_gaps_and_explicit_isolated_rebuild_preserve_unrelated
         store.commit_source_batch(
             &SourceBatchCommit {
                 stream_key: tg_key,
-                stream_generation: 1,
+                stream_generation: tg.stream_generation,
+                lease_token: &tg.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[],
                 events: &[],
                 cursor: CursorUpdate::Clear,
@@ -1624,8 +2014,10 @@ fn cursor_clear_structured_gaps_and_explicit_isolated_rebuild_preserve_unrelated
         store.commit_source_batch(
             &SourceBatchCommit {
                 stream_key: tg_key,
-                stream_generation: 1,
+                stream_generation: tg.stream_generation,
+                lease_token: &tg.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[],
                 events: &[],
                 cursor: CursorUpdate::Clear,
@@ -1660,8 +2052,10 @@ fn cursor_clear_structured_gaps_and_explicit_isolated_rebuild_preserve_unrelated
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key: tg_key,
-                stream_generation: 1,
+                stream_generation: tg.stream_generation,
+                lease_token: &tg.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[scope_of(&sub_tg)],
                 events: &ev,
                 cursor: CursorUpdate::Set("tg_offset_100"),
@@ -1682,8 +2076,10 @@ fn cursor_clear_structured_gaps_and_explicit_isolated_rebuild_preserve_unrelated
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key: tg_key,
-                stream_generation: 1,
+                stream_generation: tg.stream_generation,
+                lease_token: &tg.lease_token,
                 expected_committed_cursor: Some("tg_offset_100"),
+                expected_last_committed_seq: 1,
                 participants: &[],
                 events: &[],
                 cursor: CursorUpdate::from_wire(None),
@@ -1701,6 +2097,18 @@ fn cursor_clear_structured_gaps_and_explicit_isolated_rebuild_preserve_unrelated
         other => panic!("unexpected outcome: {other:?}"),
     }
 
+    // Explicit clear_source_stream_gap requires current generation & lease_token and
+    // clears gap_detected while retaining last_gap diagnostic history.
+    assert!(matches!(
+        store.clear_source_stream_gap(tg_key, tg.stream_generation, "wrong-token", at(90_001)),
+        Err(InboxError::StaleStreamLease)
+    ));
+    let acked_gap = store
+        .clear_source_stream_gap(tg_key, tg.stream_generation, &tg.lease_token, at(90_001))
+        .unwrap();
+    assert!(!acked_gap.gap_detected);
+    assert_eq!(acked_gap.last_gap.as_ref(), Some(&retention_gap));
+
     // Explicit isolated rebuild clears ONLY exclusive stream tables and leaves
     // GitHub subscription cursor, webhook token, and ordinary entries untouched.
     let rebuilt = store.reset_exclusive_source_stream(tg_key).unwrap();
@@ -1716,7 +2124,6 @@ fn cursor_clear_structured_gaps_and_explicit_isolated_rebuild_preserve_unrelated
     assert!(store.get_source_stream(tg_key).unwrap().is_none());
     assert_eq!(store.count_staged_source_events(tg_key).unwrap(), 0);
 
-    // Verify unrelated inbox data is 100% intact.
     let gh_binding = store
         .get_binding("agent_gh", "sub_github")
         .unwrap()
@@ -1737,7 +2144,7 @@ fn cursor_clear_structured_gaps_and_explicit_isolated_rebuild_preserve_unrelated
     );
     assert_eq!(store.agent_status("agent_gh").unwrap().unread_count, 1);
     store
-        .ack_ids("agent_gh", &[&gh_entry.entry_id], at(90_001))
+        .ack_ids("agent_gh", &[&gh_entry.entry_id], at(90_002))
         .unwrap();
     assert_eq!(store.agent_status("agent_gh").unwrap().unread_count, 0);
 }
@@ -1747,11 +2154,10 @@ fn tx2_respects_binding_filters_business_keys_wait_claims_and_binding_dedup_key(
     let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
     let stream_key =
         "stream:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_example_app_01:live_events";
-    store
-        .ensure_source_stream(&fs_stream_spec(stream_key), at(0))
+    let fs = store
+        .acquire_source_stream_generation(&fs_stream_spec(stream_key), at(0))
         .unwrap();
 
-    // Binding A has receive filter excluding group_key "chat:muted" and wake filter excluding "chat:quiet".
     let sub_a = active_mcp_binding(
         &mut store,
         "agent_a",
@@ -1765,7 +2171,6 @@ fn tx2_respects_binding_filters_business_keys_wait_claims_and_binding_dedup_key(
     );
     let sub_b = active_mcp_binding(&mut store, "agent_b", "sub_plain", json!({}));
 
-    // Arm a WaitFor(external) claim on sub_b for subject "deploy".
     store
         .arm_wait_claim(
             ArmWait {
@@ -1848,8 +2253,10 @@ fn tx2_respects_binding_filters_business_keys_wait_claims_and_binding_dedup_key(
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: fs.stream_generation,
+                lease_token: &fs.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[scope_of(&sub_a), scope_of(&sub_b)],
                 events: &events,
                 cursor: CursorUpdate::Set("ep1_seq2"),
@@ -1859,7 +2266,6 @@ fn tx2_respects_binding_filters_business_keys_wait_claims_and_binding_dedup_key(
         )
         .unwrap();
 
-    // Seq 1 for sub_a is filtered by receive filter -> settled without inserting entry.
     assert_eq!(
         store
             .deliver_pending_source_delivery(
@@ -1880,7 +2286,6 @@ fn tx2_respects_binding_filters_business_keys_wait_claims_and_binding_dedup_key(
     );
     assert_eq!(store.agent_status("agent_a").unwrap().head_position, 0);
 
-    // Seq 1 for sub_b inserts entry, preserves business keys, matches wait claim, and frees payload.
     let db = store
         .deliver_pending_source_delivery(
             PendingDeliveryKey {
@@ -1909,7 +2314,6 @@ fn tx2_respects_binding_filters_business_keys_wait_claims_and_binding_dedup_key(
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].matched, Some(entry_b.clone()));
 
-    // Seq 2 for sub_a delivers entry but wake filter suppresses eligible_wake_position.
     let da2 = store
         .deliver_pending_source_delivery(
             PendingDeliveryKey {
@@ -1933,12 +2337,10 @@ fn tx2_respects_binding_filters_business_keys_wait_claims_and_binding_dedup_key(
     assert_eq!(st_a.head_position, 1);
     assert_eq!(st_a.eligible_wake_position, 0);
 
-    // Binding-level idempotency (binding_id, binding_generation, external_event_id):
-    // if a second stream targets sub_b with the same external_event_id + same payload -> Duplicate;
-    // with a different payload -> ConflictQuarantined and pending row settled cleanly.
+    // Binding-level idempotency (binding_id, binding_generation, external_event_id)
     let stream_other = "stream:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_other:live_events";
-    store
-        .ensure_source_stream(
+    let s_other = store
+        .acquire_source_stream_generation(
             &SourceStreamSpec {
                 stream_key: stream_other,
                 exclusive_host_key: "host:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_other",
@@ -1971,8 +2373,10 @@ fn tx2_respects_binding_filters_business_keys_wait_claims_and_binding_dedup_key(
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key: stream_other,
-                stream_generation: 1,
+                stream_generation: s_other.stream_generation,
+                lease_token: &s_other.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[scope_of(&sub_b)],
                 events: &same_payload_ev,
                 cursor: CursorUpdate::Set("other_c0"),
@@ -1996,15 +2400,15 @@ fn tx2_respects_binding_filters_business_keys_wait_claims_and_binding_dedup_key(
     assert_eq!(
         dup,
         PendingDeliveryOutcome::Delivered {
-            receipt: Receipt::Duplicate(entry_b.clone()),
+            receipt: Receipt::Duplicate(entry_b),
             event_payload_freed: true,
         }
     );
     assert_eq!(store.agent_status("agent_b").unwrap().head_position, 1);
 
     let stream_conflict = "stream:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_conflict:live_events";
-    store
-        .ensure_source_stream(
+    let s_conflict = store
+        .acquire_source_stream_generation(
             &SourceStreamSpec {
                 stream_key: stream_conflict,
                 exclusive_host_key: "host:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_conflict",
@@ -2030,8 +2434,10 @@ fn tx2_respects_binding_filters_business_keys_wait_claims_and_binding_dedup_key(
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key: stream_conflict,
-                stream_generation: 1,
+                stream_generation: s_conflict.stream_generation,
+                lease_token: &s_conflict.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[scope_of(&sub_b)],
                 events: &conflict_ev,
                 cursor: CursorUpdate::Set("other_c1"),
@@ -2064,7 +2470,6 @@ fn tx2_respects_binding_filters_business_keys_wait_claims_and_binding_dedup_key(
         0
     );
 
-    // Explicit invalidate_binding_pending_source_deliveries + reset_all_exclusive_source_streams.
     let inv = store
         .invalidate_binding_pending_source_deliveries(scope_of(&sub_b), at(14))
         .unwrap();
@@ -2072,4 +2477,310 @@ fn tx2_respects_binding_filters_business_keys_wait_claims_and_binding_dedup_key(
     let reset_all = store.reset_all_exclusive_source_streams().unwrap();
     assert_eq!(reset_all.streams_deleted, 3);
     assert!(store.list_source_streams().unwrap().is_empty());
+}
+
+#[test]
+fn concurrent_connections_enforce_stream_exclusivity_and_atomic_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("concurrent.db");
+    let stream_key = "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:7700112233:updates";
+
+    let mut setup = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    let sub_a = active_mcp_binding(&mut setup, "agent_a", "sub_tg_a", json!({}));
+    let stream = setup
+        .acquire_source_stream_generation(&tg_stream_spec(stream_key), at(0))
+        .unwrap();
+    drop(setup);
+
+    // 1. Two concurrent connections on the SAME (generation, lease_token) both attempt
+    // commit_source_batch with CursorUpdate::Unchanged -> exactly 1 commits, 1 fails with
+    // StaleStreamSequence (no interleaved source_seq).
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for worker in 0..2 {
+        let path = path.clone();
+        let barrier = Arc::clone(&barrier);
+        let sub_a = sub_a.clone();
+        let lease_token = stream.lease_token.clone();
+        handles.push(thread::spawn(move || {
+            let mut conn = InboxStore::open(&path, InboxConfig::default()).unwrap();
+            let prov = json!({"worker": worker});
+            let targets = [target(
+                scope_of(&sub_a),
+                "telegram.bot.updates",
+                WakeClass::Immediate,
+                "msg",
+                &prov,
+            )];
+            let event_id = format!("tg:race:{worker}");
+            let events = [SourceBatchEvent {
+                source_event_id: &event_id,
+                event_type: "message",
+                occurred_at: at(10),
+                business_keys: BusinessKeys::default(),
+                payload: IncomingPayload {
+                    content_type: "application/json",
+                    bytes: br#"{"race":true}"#,
+                },
+                targets: &targets,
+            }];
+            barrier.wait();
+            conn.commit_source_batch(
+                &SourceBatchCommit {
+                    stream_key,
+                    stream_generation: 1,
+                    lease_token: &lease_token,
+                    expected_committed_cursor: None,
+                    expected_last_committed_seq: 0,
+                    participants: &[scope_of(&sub_a)],
+                    events: &events,
+                    cursor: CursorUpdate::Unchanged,
+                    gap: None,
+                },
+                at(11),
+            )
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    let stale_seq_count = results
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Err(InboxError::StaleStreamSequence {
+                    expected: 1,
+                    supplied: 0
+                })
+            )
+        })
+        .count();
+    assert_eq!((ok_count, stale_seq_count), (1, 1));
+
+    // 2. Two concurrent connections attempt Tx #2 delivery for the exact same pending row ->
+    // exactly 1 delivers and frees the payload, 1 gets PendingDeliveryNotFound.
+    let barrier = Arc::new(Barrier::new(2));
+    let mut deliver_handles = Vec::new();
+    for _ in 0..2 {
+        let path = path.clone();
+        let barrier = Arc::clone(&barrier);
+        let sub_a = sub_a.clone();
+        deliver_handles.push(thread::spawn(move || {
+            let mut conn = InboxStore::open(&path, InboxConfig::default()).unwrap();
+            barrier.wait();
+            conn.deliver_pending_source_delivery(
+                PendingDeliveryKey {
+                    stream_key,
+                    source_seq: 1,
+                    binding: scope_of(&sub_a),
+                },
+                TargetAuthorizationCheck::Authorized,
+                None,
+                at(12),
+            )
+        }));
+    }
+    let d_results: Vec<_> = deliver_handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
+    let delivered = d_results
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Ok(PendingDeliveryOutcome::Delivered {
+                    receipt: Receipt::Inserted(_),
+                    event_payload_freed: true
+                })
+            )
+        })
+        .count();
+    let not_found = d_results
+        .iter()
+        .filter(|r| matches!(r, Err(InboxError::PendingDeliveryNotFound)))
+        .count();
+    assert_eq!((delivered, not_found), (1, 1));
+
+    // 3. Concurrent commit_source_batch vs bump_or_revoke_binding_generation on separate connections:
+    // regardless of SQLite serialization order, zero orphaned payloads remain and counters match.
+    let barrier = Arc::new(Barrier::new(2));
+    let p_commit = path.clone();
+    let b_commit = Arc::clone(&barrier);
+    let sub_commit = sub_a.clone();
+    let token_commit = stream.lease_token.clone();
+    let h_commit = thread::spawn(move || {
+        let mut conn = InboxStore::open(&p_commit, InboxConfig::default()).unwrap();
+        let prov = json!({});
+        let targets = [target(
+            scope_of(&sub_commit),
+            "telegram.bot.updates",
+            WakeClass::Immediate,
+            "after-race",
+            &prov,
+        )];
+        let events = [SourceBatchEvent {
+            source_event_id: "tg:race:revoke",
+            event_type: "message",
+            occurred_at: at(13),
+            business_keys: BusinessKeys::default(),
+            payload: IncomingPayload {
+                content_type: "application/json",
+                bytes: br#"{"revoke":true}"#,
+            },
+            targets: &targets,
+        }];
+        b_commit.wait();
+        conn.commit_source_batch(
+            &SourceBatchCommit {
+                stream_key,
+                stream_generation: 1,
+                lease_token: &token_commit,
+                expected_committed_cursor: None,
+                expected_last_committed_seq: 1,
+                participants: &[scope_of(&sub_commit)],
+                events: &events,
+                cursor: CursorUpdate::Set("c_after_revoke_race"),
+                gap: None,
+            },
+            at(13),
+        )
+    });
+    let p_revoke = path.clone();
+    let b_revoke = Arc::clone(&barrier);
+    let sub_revoke = sub_a.clone();
+    let h_revoke = thread::spawn(move || {
+        let mut conn = InboxStore::open(&p_revoke, InboxConfig::default()).unwrap();
+        b_revoke.wait();
+        conn.bump_or_revoke_binding_generation(
+            scope_of(&sub_revoke),
+            BindingStatus::Revoked,
+            at(13),
+        )
+    });
+    let commit_res = h_commit.join().unwrap();
+    let revoke_res = h_revoke.join().unwrap();
+    assert!(revoke_res.is_ok());
+    assert!(matches!(
+        commit_res,
+        Ok(SourceBatchCommitOutcome::Committed { .. })
+            | Err(InboxError::StaleGeneration { .. } | InboxError::BindingInactive(_))
+    ));
+
+    let mut verify = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    assert_eq!(verify.agent_status("agent_a").unwrap().head_position, 1);
+    assert_eq!(verify.count_staged_source_events(stream_key).unwrap(), 0);
+    let final_stream = verify.get_source_stream(stream_key).unwrap().unwrap();
+    assert_eq!(final_stream.pending_delivery_count, 0);
+    assert_eq!(final_stream.pending_payload_bytes, 0);
+}
+
+#[test]
+fn external_input_length_bounds_are_enforced() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let long_key = "k".repeat(600);
+    assert!(matches!(
+        store.ensure_source_stream(
+            &SourceStreamSpec {
+                stream_key: &long_key,
+                exclusive_host_key: "host:v1:p:e:k:id",
+                trusted_provider_id: "p",
+                recovery_mode: SourceRecoveryMode::Offset,
+                intake_scope_digest: "sha256:ok",
+            },
+            at(0),
+        ),
+        Err(InboxError::Invalid(_))
+    ));
+
+    let stream_key = "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:7700112233:updates";
+    let sub_a = active_mcp_binding(&mut store, "agent_a", "sub_a", json!({}));
+    let stream = store
+        .acquire_source_stream_generation(&tg_stream_spec(stream_key), at(1))
+        .unwrap();
+
+    // Oversized cursor rejected.
+    let long_cursor = "c".repeat(5000);
+    assert!(matches!(
+        store.commit_source_batch(
+            &SourceBatchCommit {
+                stream_key,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
+                expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
+                participants: &[],
+                events: &[],
+                cursor: CursorUpdate::Set(&long_cursor),
+                gap: None,
+            },
+            at(2),
+        ),
+        Err(InboxError::Invalid(_))
+    ));
+
+    // Oversized gap reason rejected.
+    let long_gap = SourceGap {
+        kind: SourceGapKind::UpstreamRetentionExceeded,
+        replayable: false,
+        reason: "r".repeat(600),
+        since_cursor: None,
+        observed_at: at(2),
+    };
+    assert!(matches!(
+        store.commit_source_batch(
+            &SourceBatchCommit {
+                stream_key,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
+                expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
+                participants: &[],
+                events: &[],
+                cursor: CursorUpdate::Unchanged,
+                gap: Some(&long_gap),
+            },
+            at(2),
+        ),
+        Err(InboxError::Invalid(_))
+    ));
+
+    // Oversized target summary rejected.
+    let long_summary = "s".repeat(5000);
+    let prov = json!({});
+    let bad_targets = [target(
+        scope_of(&sub_a),
+        "telegram.bot.updates",
+        WakeClass::Immediate,
+        &long_summary,
+        &prov,
+    )];
+    let bad_events = [SourceBatchEvent {
+        source_event_id: "tg:len",
+        event_type: "message",
+        occurred_at: at(3),
+        business_keys: BusinessKeys::default(),
+        payload: IncomingPayload {
+            content_type: "application/json",
+            bytes: b"{}",
+        },
+        targets: &bad_targets,
+    }];
+    assert!(matches!(
+        store.commit_source_batch(
+            &SourceBatchCommit {
+                stream_key,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
+                expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
+                participants: &[scope_of(&sub_a)],
+                events: &bad_events,
+                cursor: CursorUpdate::Set("c1"),
+                gap: None,
+            },
+            at(3),
+        ),
+        Err(InboxError::Invalid(_))
+    ));
 }

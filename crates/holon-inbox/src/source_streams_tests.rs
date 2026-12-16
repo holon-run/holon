@@ -1,5 +1,6 @@
 use crate::*;
 use chrono::{DateTime, TimeDelta, Utc};
+use rusqlite::params;
 use serde_json::json;
 
 fn at(seconds: i64) -> DateTime<Utc> {
@@ -70,7 +71,10 @@ fn crash_before_and_after_source_commit_preserves_retry_and_dedup_invariants() {
     let sub_a = active_mcp_binding(&mut store, "agent_a", "sub_a");
     let sub_b = active_mcp_binding(&mut store, "agent_b", "sub_b");
     let stream = store
-        .ensure_source_stream(&stream_spec(stream_key, SourceRecoveryMode::Offset), at(2))
+        .acquire_source_stream_generation(
+            &stream_spec(stream_key, SourceRecoveryMode::Offset),
+            at(2),
+        )
         .unwrap();
     assert_eq!(stream.stream_generation, 1);
 
@@ -88,8 +92,10 @@ fn crash_before_and_after_source_commit_preserves_retry_and_dedup_invariants() {
     }];
     let batch = SourceBatchCommit {
         stream_key,
-        stream_generation: 1,
+        stream_generation: stream.stream_generation,
+        lease_token: &stream.lease_token,
         expected_committed_cursor: None,
+        expected_last_committed_seq: 0,
         participants: &[sub_a, sub_b],
         events: &events,
         cursor: CursorUpdate::Set("tg_v1_offset_9001"),
@@ -109,6 +115,7 @@ fn crash_before_and_after_source_commit_preserves_retry_and_dedup_invariants() {
     let persisted = store.get_source_stream(stream_key).unwrap().unwrap();
     assert_eq!(persisted.committed_cursor, None);
     assert_eq!(persisted.last_committed_seq, 0);
+    assert_eq!(persisted.source_dedup_count, 0);
     assert_eq!(persisted.pending_delivery_count, 0);
     assert_eq!(persisted.pending_payload_bytes, 0);
     assert!(store
@@ -140,6 +147,7 @@ fn crash_before_and_after_source_commit_preserves_retry_and_dedup_invariants() {
     // and never duplicates or rebuilds targets.
     let redelivery = SourceBatchCommit {
         expected_committed_cursor: Some("tg_v1_offset_9001"),
+        expected_last_committed_seq: 1,
         cursor: CursorUpdate::Unchanged,
         ..batch
     };
@@ -176,8 +184,11 @@ fn crash_before_and_after_target_commit_recovers_only_unsettled_target_in_order(
     let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
     let sub_a = active_mcp_binding(&mut store, "agent_a", "sub_a");
     let sub_b = active_mcp_binding(&mut store, "agent_b", "sub_b");
-    store
-        .ensure_source_stream(&stream_spec(stream_key, SourceRecoveryMode::Offset), at(2))
+    let stream = store
+        .acquire_source_stream_generation(
+            &stream_spec(stream_key, SourceRecoveryMode::Offset),
+            at(2),
+        )
         .unwrap();
 
     let targets = [target_for(sub_a, &prov_a), target_for(sub_b, &prov_b)];
@@ -209,8 +220,10 @@ fn crash_before_and_after_target_commit_recovers_only_unsettled_target_in_order(
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[sub_a, sub_b],
                 events: &events,
                 cursor: CursorUpdate::Set("tg_v1_offset_9002"),
@@ -360,8 +373,8 @@ fn crash_before_live_only_backpressure_gap_commit_leaves_stream_unchanged() {
 
     let mut store = InboxStore::open(&path, config.clone()).unwrap();
     let sub_a = active_mcp_binding(&mut store, "agent_a", "sub_fs_a");
-    store
-        .ensure_source_stream(
+    let stream = store
+        .acquire_source_stream_generation(
             &SourceStreamSpec {
                 stream_key,
                 exclusive_host_key: "host:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_app",
@@ -390,8 +403,10 @@ fn crash_before_live_only_backpressure_gap_commit_leaves_stream_unchanged() {
         .commit_source_batch(
             &SourceBatchCommit {
                 stream_key,
-                stream_generation: 1,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
                 expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
                 participants: &[sub_a],
                 events: &ev1,
                 cursor: CursorUpdate::Set("ep1_seq1"),
@@ -415,8 +430,10 @@ fn crash_before_live_only_backpressure_gap_commit_leaves_stream_unchanged() {
     }];
     let overflow_batch = SourceBatchCommit {
         stream_key,
-        stream_generation: 1,
+        stream_generation: stream.stream_generation,
+        lease_token: &stream.lease_token,
         expected_committed_cursor: Some("ep1_seq1"),
+        expected_last_committed_seq: 1,
         participants: &[sub_a],
         events: &ev2,
         cursor: CursorUpdate::Set("ep1_seq2"),
@@ -460,4 +477,174 @@ fn crash_before_live_only_backpressure_gap_commit_leaves_stream_unchanged() {
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn tx2_directly_handles_all_persisted_binding_invalidation_reasons() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let stream_key = "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:7700112233:updates";
+    let stream = store
+        .acquire_source_stream_generation(
+            &stream_spec(stream_key, SourceRecoveryMode::Offset),
+            at(0),
+        )
+        .unwrap();
+    let prov = json!({});
+
+    // Helper to stage one pending row for a fresh active binding.
+    let mut seq = 0_u64;
+    let mut cursor: Option<String> = None;
+    let mut stage_one = |store: &mut InboxStore, owner: &'static str, binding_id: &'static str| {
+        let scope = active_mcp_binding(store, owner, binding_id);
+        let targets = [target_for(scope, &prov)];
+        let event_id = format!("tg:inv:{}", seq + 1);
+        let next_cursor = format!("c:{}", seq + 1);
+        let events = [SourceBatchEvent {
+            source_event_id: &event_id,
+            event_type: "message",
+            occurred_at: at(10 + seq as i64),
+            business_keys: BusinessKeys::default(),
+            payload: IncomingPayload {
+                content_type: "application/json",
+                bytes: b"{}",
+            },
+            targets: &targets,
+        }];
+        store
+            .commit_source_batch(
+                &SourceBatchCommit {
+                    stream_key,
+                    stream_generation: stream.stream_generation,
+                    lease_token: &stream.lease_token,
+                    expected_committed_cursor: cursor.as_deref(),
+                    expected_last_committed_seq: seq,
+                    participants: &[scope],
+                    events: &events,
+                    cursor: CursorUpdate::Set(&next_cursor),
+                    gap: None,
+                },
+                at(10 + seq as i64),
+            )
+            .unwrap();
+        seq += 1;
+        cursor = Some(next_cursor);
+        (seq, scope)
+    };
+
+    // 1. BindingMissing (row removed directly out-of-band)
+    let (seq1, b1) = stage_one(&mut store, "agent_1", "sub_missing");
+    store
+        .conn
+        .execute(
+            "DELETE FROM inbox_bindings WHERE binding_id = ?1",
+            [b1.binding_id],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .deliver_pending_source_delivery(
+                PendingDeliveryKey {
+                    stream_key,
+                    source_seq: seq1,
+                    binding: b1,
+                },
+                TargetAuthorizationCheck::Authorized,
+                None,
+                at(100),
+            )
+            .unwrap(),
+        PendingDeliveryOutcome::Invalidated {
+            invalidated_count: 1,
+            freed_events: 1,
+            reason: PendingInvalidationReason::BindingMissing,
+        }
+    );
+
+    // 2. BindingScopeMismatch (binding kind/owner drifted out-of-band)
+    let (seq2, b2) = stage_one(&mut store, "agent_2", "sub_scope");
+    store
+        .conn
+        .execute(
+            "UPDATE inbox_bindings SET kind = 'webhook' WHERE binding_id = ?1",
+            [b2.binding_id],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .deliver_pending_source_delivery(
+                PendingDeliveryKey {
+                    stream_key,
+                    source_seq: seq2,
+                    binding: b2,
+                },
+                TargetAuthorizationCheck::Authorized,
+                None,
+                at(101),
+            )
+            .unwrap(),
+        PendingDeliveryOutcome::Invalidated {
+            invalidated_count: 1,
+            freed_events: 1,
+            reason: PendingInvalidationReason::BindingScopeMismatch,
+        }
+    );
+
+    // 3. BindingGenerationStale (generation incremented out-of-band)
+    let (seq3, b3) = stage_one(&mut store, "agent_3", "sub_stale");
+    store
+        .conn
+        .execute(
+            "UPDATE inbox_bindings SET generation = generation + 1 WHERE binding_id = ?1",
+            [b3.binding_id],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .deliver_pending_source_delivery(
+                PendingDeliveryKey {
+                    stream_key,
+                    source_seq: seq3,
+                    binding: b3,
+                },
+                TargetAuthorizationCheck::Authorized,
+                None,
+                at(102),
+            )
+            .unwrap(),
+        PendingDeliveryOutcome::Invalidated {
+            invalidated_count: 1,
+            freed_events: 1,
+            reason: PendingInvalidationReason::BindingGenerationStale,
+        }
+    );
+
+    // 4. BindingRevoked (status flipped to revoked out-of-band)
+    let (seq4, b4) = stage_one(&mut store, "agent_4", "sub_revoked");
+    store
+        .conn
+        .execute(
+            "UPDATE inbox_bindings SET status = 'revoked' WHERE binding_id = ?1",
+            params![b4.binding_id],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .deliver_pending_source_delivery(
+                PendingDeliveryKey {
+                    stream_key,
+                    source_seq: seq4,
+                    binding: b4,
+                },
+                TargetAuthorizationCheck::Authorized,
+                None,
+                at(103),
+            )
+            .unwrap(),
+        PendingDeliveryOutcome::Invalidated {
+            invalidated_count: 1,
+            freed_events: 1,
+            reason: PendingInvalidationReason::BindingRevoked,
+        }
+    );
+    assert_eq!(store.count_staged_source_events(stream_key).unwrap(), 0);
 }

@@ -38,7 +38,12 @@ pub enum InboxError {
         expected: u64,
         supplied: u64,
     },
+    StaleStreamLease,
     StaleStreamCursor,
+    StaleStreamSequence {
+        expected: u64,
+        supplied: u64,
+    },
     SourceBackpressure(crate::SourceBackpressure),
     OutOfOrderPendingDelivery {
         expected_source_seq: u64,
@@ -90,7 +95,11 @@ impl fmt::Display for InboxError {
                     "stale stream generation {supplied} (current: {expected})"
                 )
             }
+            Self::StaleStreamLease => f.write_str("stale stream lease token"),
             Self::StaleStreamCursor => f.write_str("stale stream cursor"),
+            Self::StaleStreamSequence { expected, supplied } => {
+                write!(f, "stale stream sequence {supplied} (current: {expected})")
+            }
             Self::SourceBackpressure(limit) => write!(f, "source stream backpressure: {limit:?}"),
             Self::OutOfOrderPendingDelivery {
                 expected_source_seq,

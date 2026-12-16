@@ -11,12 +11,25 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
+const MAX_STREAM_KEY_BYTES: usize = 512;
+const MAX_HOST_KEY_BYTES: usize = 512;
+const MAX_PROVIDER_ID_BYTES: usize = 128;
+const MAX_SCOPE_DIGEST_BYTES: usize = 256;
+const MAX_CURSOR_BYTES: usize = 4096;
 const MAX_SOURCE_EVENT_ID_BYTES: usize = 256;
 const MAX_SOURCE_EVENT_TYPE_BYTES: usize = 128;
+const MAX_CONTENT_TYPE_BYTES: usize = 256;
+const MAX_TARGET_SOURCE_BYTES: usize = 128;
+const MAX_EVENT_NAME_BYTES: usize = 256;
+const MAX_SUBJECT_BYTES: usize = 1024;
+const MAX_GROUP_KEY_BYTES: usize = 512;
+const MAX_SUMMARY_BYTES: usize = 4096;
+const MAX_METADATA_JSON_BYTES: usize = 64 * 1024;
+const MAX_GAP_REASON_BYTES: usize = 512;
 
 const STREAM_COLUMNS: &str = "stream_key,exclusive_host_key,trusted_provider_id,recovery_mode,\
-    intake_scope_digest,stream_generation,committed_cursor,last_committed_seq,\
-    pending_delivery_count,pending_payload_bytes,gap_detected,last_gap_kind,\
+    intake_scope_digest,stream_generation,lease_token,committed_cursor,last_committed_seq,\
+    source_dedup_count,pending_delivery_count,pending_payload_bytes,gap_detected,last_gap_kind,\
     last_gap_replayable,last_gap_reason,last_gap_since_cursor,last_gap_observed_at,\
     created_at,updated_at";
 
@@ -127,8 +140,10 @@ pub struct SourceStream {
     pub recovery_mode: SourceRecoveryMode,
     pub intake_scope_digest: String,
     pub stream_generation: u64,
+    pub lease_token: String,
     pub committed_cursor: Option<String>,
     pub last_committed_seq: u64,
+    pub source_dedup_count: u64,
     pub pending_delivery_count: u64,
     pub pending_payload_bytes: u64,
     pub gap_detected: bool,
@@ -184,7 +199,9 @@ pub struct SourceBatchEvent<'a> {
 pub struct SourceBatchCommit<'a> {
     pub stream_key: &'a str,
     pub stream_generation: u64,
+    pub lease_token: &'a str,
     pub expected_committed_cursor: Option<&'a str>,
+    pub expected_last_committed_seq: u64,
     pub participants: &'a [BindingScope<'a>],
     pub events: &'a [SourceBatchEvent<'a>],
     pub cursor: CursorUpdate<'a>,
@@ -292,6 +309,9 @@ pub enum PendingDeliveryOutcome {
         limit: Backpressure,
     },
     DeferredPaused,
+    DeferredBackoff {
+        next_retry_at: DateTime<Utc>,
+    },
     Invalidated {
         invalidated_count: usize,
         freed_events: usize,
@@ -332,12 +352,18 @@ struct LoadedPendingRow {
     wake_class: WakeClass,
     summary: String,
     provenance: Value,
+    next_retry_at: Option<DateTime<Utc>>,
 }
 
 impl InboxStore {
     /// Idempotently register an exclusive source stream at generation 1, or
     /// return the existing stream after verifying host/provider/recovery/scope
-    /// compatibility.
+    /// compatibility without bumping generation.
+    ///
+    /// Active collectors MUST acquire a fresh writer fence via
+    /// [`Self::acquire_source_stream_generation`] (or
+    /// [`Self::advance_source_stream_generation`]) so superseded incarnations
+    /// are rejected by both `stream_generation` and `lease_token`.
     pub fn ensure_source_stream(
         &mut self,
         spec: &SourceStreamSpec<'_>,
@@ -346,9 +372,10 @@ impl InboxStore {
         self.open_source_stream(spec, false, now)
     }
 
-    /// Acquire a new stream generation lease: creates the stream at generation
-    /// 1 if absent, or verifies compatibility and bumps `stream_generation`
-    /// (`g -> g + 1`) if present so prior incarnations are fenced.
+    /// Acquire an exclusive collector lease for `spec`: creates the stream at
+    /// generation 1 with a fresh random `lease_token` if absent, or verifies
+    /// compatibility, bumps `stream_generation` (`g -> g + 1`), and rotates
+    /// `lease_token` if present so prior incarnations are fenced immediately.
     pub fn acquire_source_stream_generation(
         &mut self,
         spec: &SourceStreamSpec<'_>,
@@ -374,7 +401,9 @@ impl InboxStore {
                 }
                 tx.execute(
                     "UPDATE inbox_source_streams
-                     SET stream_generation = stream_generation + 1, updated_at = ?2
+                     SET stream_generation = stream_generation + 1,
+                         lease_token = lower(hex(randomblob(16))),
+                         updated_at = ?2
                      WHERE stream_key = ?1",
                     params![spec.stream_key, stamped],
                 )?;
@@ -389,8 +418,8 @@ impl InboxStore {
         tx.execute(
             "INSERT INTO inbox_source_streams (
                 stream_key,exclusive_host_key,trusted_provider_id,recovery_mode,
-                intake_scope_digest,created_at,updated_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?6)",
+                intake_scope_digest,lease_token,created_at,updated_at
+             ) VALUES (?1,?2,?3,?4,?5,lower(hex(randomblob(16))),?6,?6)",
             params![
                 spec.stream_key,
                 spec.exclusive_host_key,
@@ -407,7 +436,8 @@ impl InboxStore {
     }
 
     /// Fenced generation bump (`expected_generation -> expected_generation + 1`)
-    /// to reject late batches from a superseded collector incarnation.
+    /// with `lease_token` rotation to reject late batches from a superseded
+    /// collector incarnation.
     pub fn advance_source_stream_generation(
         &mut self,
         stream_key: &str,
@@ -427,7 +457,40 @@ impl InboxStore {
         }
         tx.execute(
             "UPDATE inbox_source_streams
-             SET stream_generation = stream_generation + 1, updated_at = ?2
+             SET stream_generation = stream_generation + 1,
+                 lease_token = lower(hex(randomblob(16))),
+                 updated_at = ?2
+             WHERE stream_key = ?1",
+            params![stream_key, stamp(now)],
+        )?;
+        let updated = source_stream_by_key(&tx, stream_key)?.ok_or(InboxError::StreamNotFound)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Explicitly clear `gap_detected` after an operator/diagnostic acknowledges
+    /// the discontinuity, while preserving `last_gap_*` metadata for history.
+    pub fn clear_source_stream_gap(
+        &mut self,
+        stream_key: &str,
+        stream_generation: u64,
+        lease_token: &str,
+        now: DateTime<Utc>,
+    ) -> Result<SourceStream> {
+        let tx = self.write()?;
+        let existing = source_stream_by_key(&tx, stream_key)?.ok_or(InboxError::StreamNotFound)?;
+        if existing.stream_generation != stream_generation {
+            return Err(InboxError::StaleStreamGeneration {
+                expected: existing.stream_generation,
+                supplied: stream_generation,
+            });
+        }
+        if existing.lease_token != lease_token {
+            return Err(InboxError::StaleStreamLease);
+        }
+        tx.execute(
+            "UPDATE inbox_source_streams
+             SET gap_detected = 0, updated_at = ?2
              WHERE stream_key = ?1",
             params![stream_key, stamp(now)],
         )?;
@@ -484,9 +547,10 @@ impl InboxStore {
         )?)
     }
 
-    /// Tx #1: Atomically validate stream generation, batch cursor boundary, and
-    /// frozen subscription versions, then commit source deduplication, bounded
-    /// staged payloads (only when targets exist), frozen pending targets,
+    /// Tx #1: Atomically validate `(stream_generation, lease_token,
+    /// expected_committed_cursor, expected_last_committed_seq)` and frozen
+    /// subscription versions, then commit source deduplication, bounded staged
+    /// payloads (only when targets exist), frozen pending targets,
     /// `committed_cursor`, and any structured gap.
     pub fn commit_source_batch(
         &mut self,
@@ -518,10 +582,16 @@ impl InboxStore {
     where
         F: FnOnce() -> Result<()>,
     {
-        if let CursorUpdate::Set("") = batch.cursor {
-            return Err(InboxError::Invalid(
-                "cursor update Set requires non-empty string; use Unchanged",
-            ));
+        match batch.cursor {
+            CursorUpdate::Set("") => {
+                return Err(InboxError::Invalid(
+                    "cursor update Set requires non-empty string; use Unchanged",
+                ));
+            }
+            CursorUpdate::Set(value) if value.len() > MAX_CURSOR_BYTES => {
+                return Err(InboxError::Invalid("stream cursor exceeds max length"));
+            }
+            _ => {}
         }
         let config = self.config.clone();
         let stamped = stamp(now);
@@ -536,8 +606,17 @@ impl InboxStore {
                 supplied: batch.stream_generation,
             });
         }
+        if stream.lease_token != batch.lease_token {
+            return Err(InboxError::StaleStreamLease);
+        }
         if stream.committed_cursor.as_deref() != batch.expected_committed_cursor {
             return Err(InboxError::StaleStreamCursor);
+        }
+        if stream.last_committed_seq != batch.expected_last_committed_seq {
+            return Err(InboxError::StaleStreamSequence {
+                expected: stream.last_committed_seq,
+                supplied: batch.expected_last_committed_seq,
+            });
         }
         if let Some(gap) = batch.gap {
             validate_source_gap(gap, stream.recovery_mode)?;
@@ -563,8 +642,11 @@ impl InboxStore {
             }
         }
 
-        // Validate every event and ensure every target belongs to the verified
-        // batch cut-point snapshot.
+        // Validate event envelope metadata and ensure every target belongs to
+        // the verified batch cut-point snapshot. Payload size limits are
+        // enforced inside the savepoint loop so `live_only` streams treat
+        // oversized payloads consistently as `host_backpressure_overflow`.
+        let mut serialized_targets = Vec::with_capacity(batch.events.len());
         for event in batch.events {
             if event.source_event_id.is_empty()
                 || event.source_event_id.len() > MAX_SOURCE_EVENT_ID_BYTES
@@ -574,19 +656,46 @@ impl InboxStore {
             if event.event_type.is_empty() || event.event_type.len() > MAX_SOURCE_EVENT_TYPE_BYTES {
                 return Err(InboxError::Invalid("invalid source event_type"));
             }
-            if event.payload.content_type.is_empty() {
-                return Err(InboxError::Invalid("empty source payload content_type"));
-            }
-            if event.payload.bytes.len() as u64 > config.max_payload_bytes {
-                return Err(InboxError::SourceBackpressure(
-                    SourceBackpressure::EventPayloadBytes,
-                ));
+            if event.payload.content_type.is_empty()
+                || event.payload.content_type.len() > MAX_CONTENT_TYPE_BYTES
+            {
+                return Err(InboxError::Invalid("invalid source payload content_type"));
             }
             let mut seen_targets = HashSet::with_capacity(event.targets.len());
+            let mut event_target_json = Vec::with_capacity(event.targets.len());
             for target in event.targets {
-                if target.source.is_empty() || target.event_name.is_empty() {
+                if target.source.is_empty()
+                    || target.source.len() > MAX_TARGET_SOURCE_BYTES
+                    || target.event_name.is_empty()
+                    || target.event_name.len() > MAX_EVENT_NAME_BYTES
+                {
+                    return Err(InboxError::Invalid("invalid target source or event_name"));
+                }
+                if target
+                    .subject
+                    .is_some_and(|value| value.len() > MAX_SUBJECT_BYTES)
+                {
+                    return Err(InboxError::Invalid("target subject exceeds max length"));
+                }
+                if target
+                    .group_key
+                    .is_some_and(|value| value.len() > MAX_GROUP_KEY_BYTES)
+                {
+                    return Err(InboxError::Invalid("target group_key exceeds max length"));
+                }
+                if target.summary.len() > MAX_SUMMARY_BYTES {
+                    return Err(InboxError::Invalid("target summary exceeds max length"));
+                }
+                let provenance_json = target.provenance.to_string();
+                if provenance_json.len() > MAX_METADATA_JSON_BYTES {
+                    return Err(InboxError::Invalid("target provenance exceeds max length"));
+                }
+                let hints_json = target
+                    .projected_hints
+                    .map_or_else(|| "{}".to_string(), ToString::to_string);
+                if hints_json.len() > MAX_METADATA_JSON_BYTES {
                     return Err(InboxError::Invalid(
-                        "target source and event_name must be nonempty",
+                        "target projected_hints exceeds max length",
                     ));
                 }
                 let matched_participant = batch.participants.iter().any(|p| {
@@ -600,17 +709,25 @@ impl InboxStore {
                 if !seen_targets.insert((target.binding.binding_id, target.binding.generation)) {
                     return Err(InboxError::Invalid("duplicate target in source event"));
                 }
+                event_target_json.push((provenance_json, hints_json));
             }
+            serialized_targets.push(event_target_json);
         }
 
         let mut next_seq = stream.last_committed_seq;
+        let mut source_dedup_count = stream.source_dedup_count;
         let mut pending_deliveries = stream.pending_delivery_count;
         let mut pending_payload_bytes = stream.pending_payload_bytes;
         let mut outcomes = Vec::with_capacity(batch.events.len());
         let mut page = tx.savepoint()?;
         let mut overflow: Option<SourceBackpressure> = None;
 
-        for event in batch.events {
+        for (event, target_json) in batch.events.iter().zip(serialized_targets.iter()) {
+            if event.payload.bytes.len() as u64 > config.max_payload_bytes {
+                overflow = Some(SourceBackpressure::EventPayloadBytes);
+                break;
+            }
+
             let digest = format!("{:x}", Sha256::digest(event.payload.bytes));
             let existing = page
                 .query_row(
@@ -676,6 +793,15 @@ impl InboxStore {
             }
             next_seq += 1;
 
+            let replaces_expired: bool = page.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM inbox_source_dedup
+                    WHERE stream_key = ?1 AND source_event_id = ?2
+                 )",
+                params![batch.stream_key, event.source_event_id],
+                |row| row.get(0),
+            )?;
+
             page.execute(
                 "INSERT INTO inbox_source_dedup (
                     stream_key,source_event_id,payload_sha256,source_seq,
@@ -696,6 +822,9 @@ impl InboxStore {
                     expires_at
                 ],
             )?;
+            if !replaces_expired {
+                source_dedup_count += 1;
+            }
 
             if !event.targets.is_empty() {
                 let payload_size = event.payload.bytes.len() as u64;
@@ -721,10 +850,9 @@ impl InboxStore {
                     ],
                 )?;
 
-                for target in event.targets {
-                    let hints_json = target
-                        .projected_hints
-                        .map_or_else(|| "{}".to_string(), ToString::to_string);
+                for (target, (provenance_json, hints_json)) in
+                    event.targets.iter().zip(target_json.iter())
+                {
                     page.execute(
                         "INSERT INTO inbox_source_pending_deliveries (
                             stream_key,source_seq,binding_id,binding_generation,owner_agent_id,
@@ -743,7 +871,7 @@ impl InboxStore {
                             target.group_key,
                             target.wake_class.sql(),
                             target.summary,
-                            target.provenance.to_string(),
+                            provenance_json,
                             hints_json,
                             stamped
                         ],
@@ -813,25 +941,37 @@ impl InboxStore {
             };
         }
 
+        if source_dedup_count > config.max_source_dedup_entries_per_stream {
+            let deleted = prune_source_dedup_cap_for_stream_tx(
+                &page,
+                batch.stream_key,
+                source_dedup_count,
+                config.max_source_dedup_entries_per_stream,
+            )?;
+            source_dedup_count = source_dedup_count.saturating_sub(deleted as u64);
+        }
+
         if let Some(gap) = batch.gap {
             page.execute(
                 "UPDATE inbox_source_streams
                  SET committed_cursor = ?2,
                      last_committed_seq = ?3,
-                     pending_delivery_count = ?4,
-                     pending_payload_bytes = ?5,
+                     source_dedup_count = ?4,
+                     pending_delivery_count = ?5,
+                     pending_payload_bytes = ?6,
                      gap_detected = 1,
-                     last_gap_kind = ?6,
+                     last_gap_kind = ?7,
                      last_gap_replayable = 0,
-                     last_gap_reason = ?7,
-                     last_gap_since_cursor = ?8,
-                     last_gap_observed_at = ?9,
-                     updated_at = ?10
+                     last_gap_reason = ?8,
+                     last_gap_since_cursor = ?9,
+                     last_gap_observed_at = ?10,
+                     updated_at = ?11
                  WHERE stream_key = ?1",
                 params![
                     batch.stream_key,
                     next_cursor,
                     next_seq,
+                    source_dedup_count,
                     pending_deliveries,
                     pending_payload_bytes,
                     gap.kind.sql(),
@@ -846,14 +986,16 @@ impl InboxStore {
                 "UPDATE inbox_source_streams
                  SET committed_cursor = ?2,
                      last_committed_seq = ?3,
-                     pending_delivery_count = ?4,
-                     pending_payload_bytes = ?5,
-                     updated_at = ?6
+                     source_dedup_count = ?4,
+                     pending_delivery_count = ?5,
+                     pending_payload_bytes = ?6,
+                     updated_at = ?7
                  WHERE stream_key = ?1",
                 params![
                     batch.stream_key,
                     next_cursor,
                     next_seq,
+                    source_dedup_count,
                     pending_deliveries,
                     pending_payload_bytes,
                     stamped
@@ -861,11 +1003,6 @@ impl InboxStore {
             )?;
         }
 
-        prune_source_dedup_cap_for_stream_tx(
-            &page,
-            batch.stream_key,
-            config.max_source_dedup_entries_per_stream,
-        )?;
         page.commit()?;
         before_commit()?;
         let updated =
@@ -923,21 +1060,24 @@ impl InboxStore {
             return Err(InboxError::Invalid("invalid pending delivery limit"));
         }
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {PENDING_SELECT}
-             FROM inbox_source_pending_deliveries p
+            "WITH head AS (
+                 SELECT stream_key, binding_id, binding_generation, MIN(source_seq) AS min_seq
+                 FROM inbox_source_pending_deliveries
+                 WHERE (?1 IS NULL OR stream_key = ?1)
+                 GROUP BY stream_key, binding_id, binding_generation
+             )
+             SELECT {PENDING_SELECT}
+             FROM head h
+             JOIN inbox_source_pending_deliveries p
+               ON p.stream_key = h.stream_key
+              AND p.binding_id = h.binding_id
+              AND p.binding_generation = h.binding_generation
+              AND p.source_seq = h.min_seq
              JOIN inbox_source_events e
                ON e.stream_key = p.stream_key AND e.source_seq = p.source_seq
              LEFT JOIN inbox_bindings b
                ON b.binding_id = p.binding_id
-             WHERE (?1 IS NULL OR p.stream_key = ?1)
-               AND p.source_seq = (
-                   SELECT MIN(p2.source_seq)
-                   FROM inbox_source_pending_deliveries p2
-                   WHERE p2.stream_key = p.stream_key
-                     AND p2.binding_id = p.binding_id
-                     AND p2.binding_generation = p.binding_generation
-               )
-               AND (b.binding_id IS NULL OR b.generation != p.binding_generation OR b.status != 'paused')
+             WHERE (b.binding_id IS NULL OR b.generation != p.binding_generation OR b.status != 'paused')
                AND (p.next_retry_at IS NULL OR p.next_retry_at <= ?2)
              ORDER BY p.stream_key, p.source_seq, p.binding_id, p.binding_generation
              LIMIT ?3"
@@ -1044,7 +1184,7 @@ impl InboxStore {
             return Err(InboxError::BindingInactive(BindingStatus::Opening));
         }
 
-        // Enforce strict per-subscription head-of-line order.
+        // Enforce strict per-subscription head-of-line order within the stream.
         let min_seq: u64 = tx.query_row(
             "SELECT MIN(source_seq) FROM inbox_source_pending_deliveries
              WHERE stream_key = ?1 AND binding_id = ?2 AND binding_generation = ?3",
@@ -1060,6 +1200,14 @@ impl InboxStore {
                 expected_source_seq: min_seq,
                 supplied_source_seq: key.source_seq,
             });
+        }
+
+        // Enforce recorded retry backoff even if the caller did not filter via
+        // `list_due_pending_source_deliveries`.
+        if let Some(next_retry_at) = loaded.next_retry_at {
+            if next_retry_at > now {
+                return Ok(PendingDeliveryOutcome::DeferredBackoff { next_retry_at });
+            }
         }
 
         let filters = BindingFilters::from_config(&binding.spec.config)?;
@@ -1234,15 +1382,18 @@ impl InboxStore {
         Ok(deleted)
     }
 
-    /// Explicit isolated test/operator rebuild path for one exclusive stream.
-    /// Never runs automatically, never migrates legacy cursors, and never
-    /// modifies unrelated inbox bindings, entries, payloads, or ACKs.
+    /// Explicit isolated test/operator rebuild helper for one exclusive stream.
+    ///
+    /// Never runs automatically on open/migration, never migrates legacy
+    /// cursors, and never modifies unrelated inbox bindings, entries, payloads,
+    /// or ACKs. Recreating the stream later mints a new random `lease_token`,
+    /// so stale collectors from before the reset remain fenced.
     pub fn reset_exclusive_source_stream(
         &mut self,
         stream_key: &str,
     ) -> Result<SourceStreamRebuildResult> {
-        if stream_key.is_empty() {
-            return Err(InboxError::Invalid("stream_key must be nonempty"));
+        if stream_key.is_empty() || stream_key.len() > MAX_STREAM_KEY_BYTES {
+            return Err(InboxError::Invalid("invalid stream_key"));
         }
         let tx = self.write()?;
         let pending_deliveries_deleted = tx.execute(
@@ -1270,7 +1421,7 @@ impl InboxStore {
         })
     }
 
-    /// Explicit isolated test/operator rebuild path clearing all exclusive
+    /// Explicit isolated test/operator rebuild helper clearing all exclusive
     /// stream staging tables without touching unrelated inbox data.
     pub fn reset_all_exclusive_source_streams(&mut self) -> Result<SourceStreamRebuildResult> {
         let tx = self.write()?;
@@ -1369,17 +1520,40 @@ pub(crate) fn prune_source_dedup_tx(
         [now],
     )?;
 
-    let streams = {
-        let mut stmt = conn.prepare(
-            "SELECT stream_key FROM inbox_source_dedup
-             GROUP BY stream_key
-             HAVING COUNT(*) > ?1",
+    if deleted > 0 {
+        conn.execute(
+            "UPDATE inbox_source_streams
+             SET source_dedup_count = (
+                 SELECT COUNT(*) FROM inbox_source_dedup d
+                 WHERE d.stream_key = inbox_source_streams.stream_key
+             )",
+            [],
         )?;
-        let rows = stmt.query_map([max_entries_per_stream], |row| row.get::<_, String>(0))?;
+    }
+
+    let over_cap = {
+        let mut stmt = conn.prepare(
+            "SELECT stream_key, source_dedup_count
+             FROM inbox_source_streams
+             WHERE source_dedup_count > ?1",
+        )?;
+        let rows = stmt.query_map([max_entries_per_stream], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+        })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for stream_key in streams {
-        deleted += prune_source_dedup_cap_for_stream_tx(conn, &stream_key, max_entries_per_stream)?;
+    for (stream_key, total) in over_cap {
+        let removed =
+            prune_source_dedup_cap_for_stream_tx(conn, &stream_key, total, max_entries_per_stream)?;
+        if removed > 0 {
+            conn.execute(
+                "UPDATE inbox_source_streams
+                 SET source_dedup_count = source_dedup_count - ?2
+                 WHERE stream_key = ?1",
+                params![stream_key, removed as u64],
+            )?;
+            deleted += removed;
+        }
     }
     Ok(deleted)
 }
@@ -1387,17 +1561,13 @@ pub(crate) fn prune_source_dedup_tx(
 fn prune_source_dedup_cap_for_stream_tx(
     conn: &Connection,
     stream_key: &str,
+    current_total: u64,
     max_entries_per_stream: u64,
 ) -> Result<usize> {
-    let total: u64 = conn.query_row(
-        "SELECT COUNT(*) FROM inbox_source_dedup WHERE stream_key = ?1",
-        [stream_key],
-        |row| row.get(0),
-    )?;
-    if total <= max_entries_per_stream {
+    if current_total <= max_entries_per_stream {
         return Ok(0);
     }
-    let excess = total - max_entries_per_stream;
+    let excess = current_total - max_entries_per_stream;
     let deleted = conn.execute(
         "DELETE FROM inbox_source_dedup
          WHERE stream_key = ?1 AND source_event_id IN (
@@ -1490,14 +1660,20 @@ fn sync_stream_staging_counters_tx(
 }
 
 fn validate_stream_spec(spec: &SourceStreamSpec<'_>) -> Result<()> {
-    if spec.stream_key.is_empty()
-        || spec.exclusive_host_key.is_empty()
-        || spec.trusted_provider_id.is_empty()
-        || spec.intake_scope_digest.is_empty()
+    if spec.stream_key.is_empty() || spec.stream_key.len() > MAX_STREAM_KEY_BYTES {
+        return Err(InboxError::Invalid("invalid stream_key"));
+    }
+    if spec.exclusive_host_key.is_empty() || spec.exclusive_host_key.len() > MAX_HOST_KEY_BYTES {
+        return Err(InboxError::Invalid("invalid exclusive_host_key"));
+    }
+    if spec.trusted_provider_id.is_empty() || spec.trusted_provider_id.len() > MAX_PROVIDER_ID_BYTES
     {
-        return Err(InboxError::Invalid(
-            "source stream identity fields must be nonempty",
-        ));
+        return Err(InboxError::Invalid("invalid trusted_provider_id"));
+    }
+    if spec.intake_scope_digest.is_empty()
+        || spec.intake_scope_digest.len() > MAX_SCOPE_DIGEST_BYTES
+    {
+        return Err(InboxError::Invalid("invalid intake_scope_digest"));
     }
     Ok(())
 }
@@ -1528,8 +1704,17 @@ fn validate_source_gap(gap: &SourceGap, recovery_mode: SourceRecoveryMode) -> Re
     if gap.replayable {
         return Err(InboxError::Invalid("v1 source gap must not be replayable"));
     }
-    if gap.reason.is_empty() {
-        return Err(InboxError::Invalid("source gap reason must be nonempty"));
+    if gap.reason.is_empty() || gap.reason.len() > MAX_GAP_REASON_BYTES {
+        return Err(InboxError::Invalid("invalid source gap reason"));
+    }
+    if gap
+        .since_cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.len() > MAX_CURSOR_BYTES)
+    {
+        return Err(InboxError::Invalid(
+            "source gap since_cursor exceeds max length",
+        ));
     }
     if recovery_mode == SourceRecoveryMode::Offset
         && gap.kind == SourceGapKind::HostBackpressureOverflow
@@ -1552,15 +1737,15 @@ fn source_stream_by_key(conn: &Connection, stream_key: &str) -> Result<Option<So
 }
 
 fn read_source_stream(row: &Row<'_>) -> rusqlite::Result<SourceStream> {
-    let last_gap = if matches!(row.get_ref(11)?, rusqlite::types::ValueRef::Null) {
+    let last_gap = if matches!(row.get_ref(13)?, rusqlite::types::ValueRef::Null) {
         None
     } else {
         Some(SourceGap {
-            kind: SourceGapKind::read(row, 11)?,
-            replayable: row.get(12)?,
-            reason: row.get(13)?,
-            since_cursor: row.get(14)?,
-            observed_at: date(row, 15)?,
+            kind: SourceGapKind::read(row, 13)?,
+            replayable: row.get(14)?,
+            reason: row.get(15)?,
+            since_cursor: row.get(16)?,
+            observed_at: date(row, 17)?,
         })
     };
     Ok(SourceStream {
@@ -1570,14 +1755,16 @@ fn read_source_stream(row: &Row<'_>) -> rusqlite::Result<SourceStream> {
         recovery_mode: SourceRecoveryMode::read(row, 3)?,
         intake_scope_digest: row.get(4)?,
         stream_generation: row.get(5)?,
-        committed_cursor: row.get(6)?,
-        last_committed_seq: row.get(7)?,
-        pending_delivery_count: row.get(8)?,
-        pending_payload_bytes: row.get(9)?,
-        gap_detected: row.get(10)?,
+        lease_token: row.get(6)?,
+        committed_cursor: row.get(7)?,
+        last_committed_seq: row.get(8)?,
+        source_dedup_count: row.get(9)?,
+        pending_delivery_count: row.get(10)?,
+        pending_payload_bytes: row.get(11)?,
+        gap_detected: row.get(12)?,
         last_gap,
-        created_at: date(row, 16)?,
-        updated_at: date(row, 17)?,
+        created_at: date(row, 18)?,
+        updated_at: date(row, 19)?,
     })
 }
 
@@ -1617,7 +1804,8 @@ fn load_pending_row(
         .query_row(
             "SELECT p.owner_agent_id, e.source_event_id, e.occurred_at, e.content_type,
                     e.payload_blob, e.entity_key, e.operation_key, p.source, p.event_name,
-                    p.subject, p.group_key, p.wake_class, p.summary, p.provenance_json
+                    p.subject, p.group_key, p.wake_class, p.summary, p.provenance_json,
+                    p.next_retry_at
              FROM inbox_source_pending_deliveries p
              JOIN inbox_source_events e
                ON e.stream_key = p.stream_key AND e.source_seq = p.source_seq
@@ -1645,6 +1833,7 @@ fn load_pending_row(
                     wake_class: WakeClass::read(row, 11)?,
                     summary: row.get(12)?,
                     provenance: parse_column(row, 13, |s| Ok(serde_json::from_str(s)?))?,
+                    next_retry_at: opt_date(row, 14)?,
                 })
             },
         )
