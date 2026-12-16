@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 const APPLICATION_ID: i64 = 0x4849_4e42;
-const CURRENT_VERSION: i64 = 6;
+const CURRENT_VERSION: i64 = 7;
 
 fn legacy_database(conn: &Connection, version: i64) {
     // Build actual historical schemas, never by stamping a current schema.
@@ -24,6 +24,10 @@ fn legacy_database(conn: &Connection, version: i64) {
     }
     if version >= 5 {
         conn.execute_batch("ALTER TABLE inbox_entries ADD COLUMN wake_filter_suppressed INTEGER NOT NULL DEFAULT 0").unwrap();
+    }
+    if version >= 6 {
+        conn.execute_batch(include_str!("../src/schema_wake_batches.sql"))
+            .unwrap();
     }
     conn.pragma_update(None, "application_id", APPLICATION_ID)
         .unwrap();
@@ -225,6 +229,12 @@ fn historical_databases_upgrade_to_the_fresh_schema() {
             .resolve_active_webhook_by_token(&webhook.token)
             .unwrap()
             .is_some());
+        // Upgrading to v7 must never auto-migrate legacy remote_checkpoint rows
+        // into inbox_source_streams.
+        assert!(
+            store.list_source_streams().unwrap().is_empty(),
+            "v{version}"
+        );
         drop(store);
         drop(InboxStore::open(&path, InboxConfig::default()).unwrap());
     }

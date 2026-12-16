@@ -249,7 +249,7 @@ impl InboxStore {
     }
 }
 
-fn backpressure_reason(limit: Backpressure) -> &'static str {
+pub(crate) fn backpressure_reason(limit: Backpressure) -> &'static str {
     match limit {
         Backpressure::PayloadBytes => "max_payload_bytes exceeded",
         Backpressure::UnreadCount => "max_unread_count exceeded",
@@ -257,7 +257,7 @@ fn backpressure_reason(limit: Backpressure) -> &'static str {
     }
 }
 
-fn ingest_one(
+pub(crate) fn ingest_one(
     conn: &Connection,
     config: &InboxConfig,
     binding: &InboxBinding,

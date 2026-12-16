@@ -14,14 +14,36 @@ pub enum InboxError {
     EntryNotFound,
     WaitNotFound,
     ScopeMismatch,
-    StaleGeneration { expected: u64, supplied: u64 },
+    StaleGeneration {
+        expected: u64,
+        supplied: u64,
+    },
     BindingInactive(BindingStatus),
-    ExternalIdConflict { first: EntryRef },
+    ExternalIdConflict {
+        first: EntryRef,
+    },
     BatchExternalIdConflict,
     Backpressure(Backpressure),
-    GapDetected { retained_floor_position: u64 },
-    PositionBeyondHead { head_position: u64 },
+    GapDetected {
+        retained_floor_position: u64,
+    },
+    PositionBeyondHead {
+        head_position: u64,
+    },
     InvalidWaitTransition(WaitStatus),
+    StreamNotFound,
+    PendingDeliveryNotFound,
+    SourceStreamConflict(&'static str),
+    StaleStreamGeneration {
+        expected: u64,
+        supplied: u64,
+    },
+    StaleStreamCursor,
+    SourceBackpressure(crate::SourceBackpressure),
+    OutOfOrderPendingDelivery {
+        expected_source_seq: u64,
+        supplied_source_seq: u64,
+    },
 }
 
 impl fmt::Display for InboxError {
@@ -59,6 +81,26 @@ impl fmt::Display for InboxError {
             Self::InvalidWaitTransition(status) => {
                 write!(f, "invalid wait transition from {status:?}")
             }
+            Self::StreamNotFound => f.write_str("source stream not found"),
+            Self::PendingDeliveryNotFound => f.write_str("pending source delivery not found"),
+            Self::SourceStreamConflict(reason) => write!(f, "source stream conflict: {reason}"),
+            Self::StaleStreamGeneration { expected, supplied } => {
+                write!(
+                    f,
+                    "stale stream generation {supplied} (current: {expected})"
+                )
+            }
+            Self::StaleStreamCursor => f.write_str("stale stream cursor"),
+            Self::SourceBackpressure(limit) => write!(f, "source stream backpressure: {limit:?}"),
+            Self::OutOfOrderPendingDelivery {
+                expected_source_seq,
+                supplied_source_seq,
+            } => {
+                write!(
+                    f,
+                    "out-of-order pending delivery seq {supplied_source_seq} (expected: {expected_source_seq})"
+                )
+            }
         }
     }
 }
@@ -93,6 +135,10 @@ pub struct InboxConfig {
     pub dedup_tombstone_ttl: TimeDelta,
     pub default_page_limit: u64,
     pub max_page_limit: u64,
+    pub max_pending_deliveries_per_stream: u64,
+    pub max_pending_payload_bytes_per_stream: u64,
+    pub source_dedup_tombstone_ttl: TimeDelta,
+    pub max_source_dedup_entries_per_stream: u64,
 }
 
 impl Default for InboxConfig {
@@ -104,6 +150,10 @@ impl Default for InboxConfig {
             dedup_tombstone_ttl: TimeDelta::days(7),
             default_page_limit: 50,
             max_page_limit: 200,
+            max_pending_deliveries_per_stream: 2048,
+            max_pending_payload_bytes_per_stream: 32 * 1024 * 1024,
+            source_dedup_tombstone_ttl: TimeDelta::days(7),
+            max_source_dedup_entries_per_stream: 50_000,
         }
     }
 }
@@ -542,4 +592,5 @@ pub struct PruneResult {
     pub entries_deleted: usize,
     pub tombstones_deleted: usize,
     pub floors_advanced: usize,
+    pub source_dedup_deleted: usize,
 }

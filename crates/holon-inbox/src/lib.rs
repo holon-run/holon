@@ -13,6 +13,9 @@ mod filters;
 mod intake;
 mod read;
 mod retention;
+mod source_streams;
+#[cfg(test)]
+mod source_streams_tests;
 mod subscriptions;
 mod types;
 mod waits;
@@ -21,6 +24,7 @@ mod webhooks;
 
 pub use business_keys::{BusinessKey, BusinessKeys};
 pub use filters::{BindingFilters, EventFilter, EventMatch};
+pub use source_streams::*;
 pub use subscriptions::mcp_subscription_binding_id;
 pub use types::*;
 
@@ -28,7 +32,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const V3_MIGRATION: &str = "ALTER TABLE inbox_bindings ADD COLUMN mcp_failure_kind TEXT";
 // SQLite application ID: ASCII "HINB". Refuse to initialize unrelated files.
 const APPLICATION_ID: i64 = 0x4849_4e42;
@@ -53,6 +57,8 @@ CREATE INDEX IF NOT EXISTS idx_inbox_webhook_tokens_owner
 const V4_MIGRATION: &str = include_str!("schema_business_keys.sql");
 const V5_MIGRATION: &str =
     "ALTER TABLE inbox_entries ADD COLUMN wake_filter_suppressed INTEGER NOT NULL DEFAULT 0";
+const V6_MIGRATION: &str = include_str!("schema_wake_batches.sql");
+const V7_MIGRATION: &str = include_str!("schema_source_streams.sql");
 
 pub struct InboxStore {
     conn: Connection,
@@ -82,6 +88,13 @@ impl InboxStore {
             || config.max_unread_bytes > i64::MAX as u64
             || config.max_payload_bytes > i64::MAX as u64
             || config.dedup_tombstone_ttl <= chrono::TimeDelta::zero()
+            || config.max_pending_deliveries_per_stream == 0
+            || config.max_pending_deliveries_per_stream > i64::MAX as u64
+            || config.max_pending_payload_bytes_per_stream == 0
+            || config.max_pending_payload_bytes_per_stream > i64::MAX as u64
+            || config.source_dedup_tombstone_ttl <= chrono::TimeDelta::zero()
+            || config.max_source_dedup_entries_per_stream == 0
+            || config.max_source_dedup_entries_per_stream > i64::MAX as u64
         {
             return Err(InboxError::Invalid("invalid inbox limits"));
         }
@@ -92,7 +105,7 @@ impl InboxStore {
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         match (app_id, version) {
             (APPLICATION_ID, SCHEMA_VERSION) => {}
-            (APPLICATION_ID, 1..=5) => {
+            (APPLICATION_ID, 1..=6) => {
                 if version == 1 {
                     tx.execute_batch(V2_MIGRATION)?;
                 }
@@ -105,7 +118,10 @@ impl InboxStore {
                 if version < 5 {
                     tx.execute_batch(V5_MIGRATION)?;
                 }
-                tx.execute_batch(include_str!("schema_wake_batches.sql"))?;
+                if version < 6 {
+                    tx.execute_batch(V6_MIGRATION)?;
+                }
+                tx.execute_batch(V7_MIGRATION)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             (0, 0) => {
