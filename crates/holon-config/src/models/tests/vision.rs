@@ -30,11 +30,11 @@ fn view_image_vision_selection_prefers_image_capable_primary_across_transports()
         ),
         (
             "gemini_native_primary",
-            "gemini/gemini-2.5-pro",
+            "gemini/gemini-3.5-flash",
             &[][..],
             &[][..],
             "gemini",
-            "gemini-2.5-pro",
+            "gemini-3.5-flash",
         ),
     ] {
         let mut fixture = catalog_fixture(primary, fallbacks);
@@ -147,12 +147,12 @@ fn view_image_vision_selection_auto_discovers_adapter_across_candidates_fallback
         ),
         (
             "skips_unsupported_transport",
-            "gemini/gemini-2.5-pro",
+            "gemini/gemini-3.5-flash",
             &[][..],
             &["openai/gpt-5.4-mini"][..],
             true,
             "gemini",
-            "gemini-2.5-pro",
+            "gemini-3.5-flash",
             true,
             Some("provider_transport_unsupported_for_view_image_observation"),
         ),
