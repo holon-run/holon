@@ -996,7 +996,7 @@ async fn custom_import_from_file_reads_regular_files_under_the_cap() {
         .unwrap_err();
     assert!(
         error.to_string().contains(&format!(
-            "is {} bytes, over the",
+            "is {} bytes, exceeds the",
             CUSTOM_IMPORT_MAX_BYTES + 1
         )),
         "expected the metadata size rejection: {error}"

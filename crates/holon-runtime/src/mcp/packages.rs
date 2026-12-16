@@ -1689,7 +1689,7 @@ fn read_import_file(path: &Path) -> Result<Vec<u8>> {
     }
     if metadata.len() > CUSTOM_IMPORT_MAX_BYTES {
         bail!(
-            "import file {} is {} bytes, over the {} byte cap",
+            "import file {} is {} bytes, exceeds the {} byte cap",
             path.display(),
             metadata.len(),
             CUSTOM_IMPORT_MAX_BYTES
