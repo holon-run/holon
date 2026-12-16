@@ -285,4 +285,50 @@ describe("QuickSwitcherModal keyboard focus and selection behavior", () => {
       await act(async () => root.unmount());
     }
   });
+
+  it("passes roster activity through to quick switch ranking", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const alpha = makeAgent("agent-alpha", "Alpha");
+    const zeta = makeAgent("agent-zeta", "Zeta");
+
+    try {
+      await act(async () => {
+        root.render(
+          <QuickSwitcherModal
+            open={true}
+            agents={[alpha, zeta]}
+            agentStateIsCurrent={true}
+            foldedByRootId={{}}
+            displayNameById={new Map([["agent-alpha", "Alpha"], ["agent-zeta", "Zeta"]])}
+            briefReadStateByAgentId={{
+              "agent-alpha": { unread_count: 1 },
+              "agent-zeta": { unread_count: 1 },
+            }}
+            recentAgentIds={[]}
+            rosterActivityByAgentId={{ "agent-zeta": { operatorAt: "2026-12-15T12:00:00Z" } }}
+            currentAgentId="current"
+            onAgentPage={true}
+            onSelectAgent={vi.fn()}
+            onSearchMessages={vi.fn()}
+            onNavigateDashboard={vi.fn()}
+            onOpenCreateAgent={vi.fn()}
+            onOpenSettingsTab={vi.fn()}
+            onToggleSidebar={vi.fn()}
+            onToggleRightPanel={vi.fn()}
+            onOpenShortcutHelp={vi.fn()}
+            onClose={vi.fn()}
+          />,
+        );
+      });
+      const optionIds = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('[role="option"][data-switcher-agent-id]'),
+      ).map((option) => option.getAttribute("data-switcher-agent-id"));
+      expect(optionIds).toEqual(["agent-zeta", "agent-alpha"]);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
 });

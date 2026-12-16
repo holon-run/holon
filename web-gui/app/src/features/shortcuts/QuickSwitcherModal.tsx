@@ -16,7 +16,10 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { resolveAgentDisplayName } from "../../app/sidebar-roster";
+import {
+  compareAgentsByRosterRank,
+  resolveAgentDisplayName,
+} from "../../app/sidebar-roster";
 import { AgentAvatar } from "../../components/ui/AgentAvatar";
 import { AgentStatusIndicator } from "../../components/ui/StatusChip";
 import {
@@ -28,7 +31,7 @@ import {
   type BriefReadSummary,
 } from "../../lib/keyboard-shortcuts";
 import { deriveAgentAvatarExpression, deriveAgentDisplayStatus } from "../../runtime/agent-status";
-import type { FoldedSubagentsState } from "../../runtime/runtime-store";
+import type { AgentRosterActivity, FoldedSubagentsState } from "../../runtime/runtime-store";
 import type { AgentSummary, SubagentSummary } from "../../runtime/types";
 import type { SettingsTabKey } from "../settings/settings-preferences";
 
@@ -89,6 +92,7 @@ interface QuickSwitcherModalProps {
   displayNameById: ReadonlyMap<string, string>;
   briefReadStateByAgentId: Readonly<Record<string, BriefReadSummary | undefined>>;
   recentAgentIds: readonly string[];
+  rosterActivityByAgentId?: Readonly<Record<string, AgentRosterActivity>>;
   currentAgentId?: string;
   onAgentPage: boolean;
   onSelectAgent: (agentId: string, context?: { incarnation?: number; fromAgentId?: string }) => void;
@@ -158,6 +162,7 @@ export function buildQuickSwitcherSections(params: {
   displayNameById: ReadonlyMap<string, string>;
   briefReadStateByAgentId: Readonly<Record<string, BriefReadSummary | undefined>>;
   recentAgentIds: readonly string[];
+  rosterActivityByAgentId?: Readonly<Record<string, AgentRosterActivity>>;
   currentAgentId?: string;
   commands: readonly QuickSwitcherCommandItem[];
   formatViaLabel: (parentName: string) => string;
@@ -227,7 +232,11 @@ export function buildQuickSwitcherSections(params: {
       .sort((a, b) => {
         const aAtt = a.operatorAttention ? 0 : 1;
         const bAtt = b.operatorAttention ? 0 : 1;
-        return aAtt - bAtt;
+        if (aAtt !== bAtt) return aAtt - bAtt;
+        // Without a total order here, rows jumped around whenever the input
+        // roster order shifted. Reuse the sidebar roster ranking so attention
+        // rows surface newest operator signal first and stay deterministic.
+        return compareAgentsByRosterRank(a, b, params.rosterActivityByAgentId ?? {});
       })
       .map((agent) => {
         placed.add(agent.id);
@@ -423,6 +432,7 @@ export function QuickSwitcherModal({
   displayNameById,
   briefReadStateByAgentId,
   recentAgentIds,
+  rosterActivityByAgentId,
   currentAgentId,
   onAgentPage,
   onSelectAgent,
@@ -593,6 +603,7 @@ export function QuickSwitcherModal({
         displayNameById,
         briefReadStateByAgentId,
         recentAgentIds,
+        rosterActivityByAgentId,
         currentAgentId,
         commands,
         formatViaLabel: (parentName) => t("app.viaAgent", { name: parentName }),
@@ -606,6 +617,7 @@ export function QuickSwitcherModal({
       foldedByRootId,
       query,
       recentAgentIds,
+      rosterActivityByAgentId,
       t,
     ],
   );

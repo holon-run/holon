@@ -264,10 +264,15 @@ function compareRank(
   return compareDisplayOrder(leftAgent, rightAgent);
 }
 
-function compareAgentsByActivity(
+/**
+ * Shared roster ranking for agent lists outside the sidebar (quick switch,
+ * attention navigation): operator-facing signal first, then coarse activity
+ * bucket, then display order. Keeps secondary lists consistent with the sidebar.
+ */
+export function compareAgentsByRosterRank(
   left: AgentSummary,
   right: AgentSummary,
-  activityByAgentId: Readonly<Record<string, AgentRosterActivity>>,
+  activityByAgentId: Readonly<Record<string, AgentRosterActivity>> = {},
 ): number {
   return compareRank(
     agentSortTier(left),
@@ -383,9 +388,13 @@ export function buildSidebarRosterModel(
   }
 
   for (const bucket of activeByRootId.values()) {
-    bucket.sort((left, right) => compareAgentsByActivity(left.agent, right.agent, activityByAgentId));
+    bucket.sort((left, right) =>
+      compareAgentsByRosterRank(left.agent, right.agent, activityByAgentId),
+    );
   }
-  orphanSubagents.sort((left, right) => compareAgentsByActivity(left.agent, right.agent, activityByAgentId));
+  orphanSubagents.sort((left, right) =>
+    compareAgentsByRosterRank(left.agent, right.agent, activityByAgentId),
+  );
 
   // Build Level 0 root groups with strictly 1-level children (active + on-demand folded),
   // then rank each root group by operator-facing signal first (attention or direct

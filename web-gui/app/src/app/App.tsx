@@ -748,6 +748,7 @@ export function App() {
           route === "agent" ? selectedAgentId : undefined,
           direction,
           briefReadStateByAgentId,
+          rosterActivityByAgentId,
         );
         if (!target) return;
         event.preventDefault();
@@ -767,6 +768,7 @@ export function App() {
     openMessageSearch,
     orderedLiveAgents,
     quickSwitcherOpen,
+    rosterActivityByAgentId,
     requestComposerFocus,
     route,
     selectedAgentId,
@@ -2147,6 +2149,7 @@ export function App() {
         displayNameById={sidebarRoster.displayNameById}
         briefReadStateByAgentId={briefReadStateByAgentId}
         recentAgentIds={recentAgentIds}
+        rosterActivityByAgentId={rosterActivityByAgentId}
         currentAgentId={route === "agent" ? selectedAgentId : undefined}
         onAgentPage={route === "agent"}
         onSelectAgent={(agentId, context) => {

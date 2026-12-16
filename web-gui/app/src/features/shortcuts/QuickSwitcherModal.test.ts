@@ -91,6 +91,53 @@ describe("buildQuickSwitcherSections", () => {
     expect(sections[2].items[0]).toMatchObject({ kind: "agent", agentId: "agent-a", isCurrent: true });
   });
 
+  it("orders attention rows by newest operator signal rather than input roster order", () => {
+    const older = makeAgent("agent-older", {
+      name: "Alpha",
+      operatorAttention: {
+        kind: "deletion_needs_attention",
+        reason: "agent deletion needs attention",
+        since: "2026-10-01T00:00:00Z",
+      },
+    });
+    const newer = makeAgent("agent-newer", {
+      name: "Zeta",
+      operatorAttention: {
+        kind: "waiting_for_operator",
+        reason: "Needs reply",
+        since: "2026-12-15T10:00:00Z",
+      },
+    });
+    const tied = makeAgent("agent-tied", {
+      name: "Beta",
+      operatorAttention: {
+        kind: "waiting_for_operator",
+        reason: "Needs reply",
+        since: "2026-10-01T00:00:00Z",
+      },
+    });
+    const unread = makeAgent("agent-unread", { name: "Unread" });
+
+    const sections = buildQuickSwitcherSections({
+      query: "",
+      agents: [newer, unread, tied, older],
+      foldedByRootId: {},
+      displayNameById: new Map(),
+      briefReadStateByAgentId: { "agent-unread": { unread_count: 2 } as BriefReadSummary },
+      recentAgentIds: [],
+      commands: sampleCommands,
+      formatViaLabel: (name) => `via ${name}`,
+    });
+
+    expect(sections[0].section).toBe("attention");
+    expect(sections[0].items.map((item) => item.kind === "agent" && item.agentId)).toEqual([
+      "agent-newer",
+      "agent-older",
+      "agent-tied",
+      "agent-unread",
+    ]);
+  });
+
   it("supports subsequence matching, folded subagent search, and message search fallback", () => {
     const root = makeAgent("holon-qa", { name: "Holon QA", workspaceSummary: { id: "ws1", name: "holon" } as AgentSummary["workspaceSummary"] });
     const foldedByRootId: Record<string, FoldedSubagentsState> = {
