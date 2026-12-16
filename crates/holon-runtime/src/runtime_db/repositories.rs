@@ -2520,6 +2520,7 @@ fn ensure_agent_deletion_inner_tx(
         updated_at: now,
         completed_at: None,
         residue_verified_at: None,
+        workspace_resume: None,
     };
     if identity.status == AgentRegistryStatus::Active {
         identity.status = AgentRegistryStatus::Deleting;

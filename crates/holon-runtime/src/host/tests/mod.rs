@@ -91,6 +91,8 @@ include!("supervised_invocation_monitor_tests.rs");
 include!("runtime_lifecycle_tests.rs");
 include!("deletion_coordinator_tests.rs");
 include!("retirement_and_reminder_tests.rs");
+#[cfg(holon_lib_test_shard = "d")]
+mod workspace_resume_tests;
 include!("parent_cleanup_and_deletion_policy_tests.rs");
 include!("legacy_residue_and_deletion_recovery_tests.rs");
 include!("identity_reincarnation_and_cleanup_tests.rs");

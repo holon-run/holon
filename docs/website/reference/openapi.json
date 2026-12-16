@@ -545,6 +545,55 @@
                 "updated_at": {
                   "format": "date-time",
                   "type": "string"
+                },
+                "workspace_resume": {
+                  "description": "Durable receipt, not authority to skip a root on any other job or stop.",
+                  "properties": {
+                    "consumed_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "decided_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "evidence_sha256": {
+                      "type": "string"
+                    },
+                    "execution_root_id": {
+                      "type": "string"
+                    },
+                    "incarnation": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "invalidated_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "stopped_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "incarnation",
+                    "execution_root_id",
+                    "stopped_at",
+                    "decided_at",
+                    "evidence_sha256"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -897,6 +946,55 @@
               "updated_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "workspace_resume": {
+                "description": "Durable receipt, not authority to skip a root on any other job or stop.",
+                "properties": {
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "execution_root_id": {
+                    "type": "string"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "execution_root_id",
+                  "stopped_at",
+                  "decided_at",
+                  "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -1215,6 +1313,55 @@
               "updated_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "workspace_resume": {
+                "description": "Durable receipt, not authority to skip a root on any other job or stop.",
+                "properties": {
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "execution_root_id": {
+                    "type": "string"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "execution_root_id",
+                  "stopped_at",
+                  "decided_at",
+                  "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -1523,6 +1670,55 @@
               "updated_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "workspace_resume": {
+                "description": "Durable receipt, not authority to skip a root on any other job or stop.",
+                "properties": {
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "execution_root_id": {
+                    "type": "string"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "execution_root_id",
+                  "stopped_at",
+                  "decided_at",
+                  "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -2401,6 +2597,55 @@
               "updated_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "workspace_resume": {
+                "description": "Durable receipt, not authority to skip a root on any other job or stop.",
+                "properties": {
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "execution_root_id": {
+                    "type": "string"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "execution_root_id",
+                  "stopped_at",
+                  "decided_at",
+                  "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -23450,6 +23695,37 @@
                 },
                 "required": [
                   "quarantine_worktree"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Resume this job only, retaining the unowned registration.",
+                "properties": {
+                  "resume_workspace": {
+                    "properties": {
+                      "deletion_id": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "deletion_id",
+                      "execution_root_id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "resume_workspace"
                 ],
                 "type": "object"
               }

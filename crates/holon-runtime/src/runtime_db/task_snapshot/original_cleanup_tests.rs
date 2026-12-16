@@ -555,6 +555,7 @@ fn original_task_cleanup_cannot_bypass_parent_cleanup_admission_fence() -> Resul
                 updated_at: id.updated_at,
                 completed_at: None,
                 residue_verified_at: None,
+                workspace_resume: None,
             },
         )?;
         Ok(())

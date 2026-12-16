@@ -244,6 +244,7 @@ fn deleting(f: &Fixture, parent: bool) -> Result<()> {
                     updated_at: id.updated_at,
                     completed_at: None,
                     residue_verified_at: None,
+                    workspace_resume: None,
                 },
             )?;
         }

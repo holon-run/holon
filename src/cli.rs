@@ -447,8 +447,10 @@ pub enum AgentDetailArg {
 pub enum DeletionResolveDecision {
     /// Give up on the stopped deletion and return the identity to active.
     Abandon,
-    /// Preserve the checkout and resolve one blocked worktree registration.
+    /// Resolve a registration with a durable owner, authorization or occupancy link.
     QuarantineWorktree,
+    /// Resume one verified Workspace stop without reclaiming the registration.
+    ResumeWorkspace,
 }
 
 /// Status filter for listing agent-deletion jobs (#4711).
@@ -2059,7 +2061,7 @@ pub enum AgentCommands {
         /// incarnations are rejected instead of deleting a recreated target.
         /// Defaults to the target's current incarnation for private
         /// parent-supervised child agents (#4845).
-        #[arg(long, value_name = "N")]
+        #[arg(long, value_name = "N", required_if_eq("resolve", "resume-workspace"))]
         expected_incarnation: Option<u64>,
         /// Also delete actively supervised, supervision-attached direct children
         #[arg(long, alias = "cascade-private-children")]
@@ -2076,11 +2078,19 @@ pub enum AgentCommands {
         /// Explicitly resolve a stopped deletion instead of starting a new one
         #[arg(long, value_enum, value_name = "DECISION")]
         resolve: Option<DeletionResolveDecision>,
-        /// Exact registration for --resolve quarantine-worktree.
+        /// Original deletion job for --resolve resume-workspace.
         #[arg(
             long,
             requires = "resolve",
-            required_if_eq("resolve", "quarantine-worktree")
+            required_if_eq("resolve", "resume-workspace")
+        )]
+        deletion_id: Option<String>,
+        /// Exact registration for quarantine-worktree or resume-workspace.
+        #[arg(
+            long,
+            requires = "resolve",
+            required_if_eq("resolve", "quarantine-worktree"),
+            required_if_eq("resolve", "resume-workspace")
         )]
         execution_root_id: Option<String>,
         /// Output structured JSON

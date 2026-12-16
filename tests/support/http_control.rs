@@ -1122,6 +1122,21 @@ pub async fn control_agent_deletion_abandon_resolves_needs_attention() -> Result
             .send()
             .await?;
         assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        let mut request = client.post(format!(
+            "{base}/api/control/agents/{agent_id}/deletion/resolve"
+        ));
+        if let Some(caller) = caller {
+            request = request.header("x-holon-caller-agent-id", caller);
+        }
+        let response = request
+            .json(&serde_json::json!({"decision": {"resume_workspace": {
+                "incarnation": 1, "deletion_id": status["job"]["deletion_id"],
+                "execution_root_id": "unrelated"
+            }}}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        assert!(response.text().await?.contains("workspace_resume"));
     }
 
     let resolved: serde_json::Value = client

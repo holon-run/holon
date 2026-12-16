@@ -655,6 +655,8 @@ fn detach_workspace_projection_tx(
     upsert_agent_state_tx(tx, &state)
 }
 
+#[path = "agent_deletion_cleanup/workspace_resume.rs"]
+mod workspace_resume;
 #[path = "agent_deletion_cleanup/worktree_resolution.rs"]
 mod worktree_resolution;
 

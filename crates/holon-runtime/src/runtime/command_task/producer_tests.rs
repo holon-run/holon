@@ -409,6 +409,7 @@ fn set_original_command_deleting(
                 updated_at: identity.updated_at,
                 completed_at: None,
                 residue_verified_at: None,
+                workspace_resume: None,
             },
         )
     })
