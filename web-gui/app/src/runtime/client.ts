@@ -27,15 +27,23 @@ import type {
   AgentTemplateRemoteSource,
   ConnectorBindingRemoveInput,
   ConnectorBindingUpsertInput,
+  ConnectorCatalog,
   ConnectorDefinitionConfig,
   ConnectorDetail,
+  ConnectorPackageInstallResult,
+  ConnectorPackageImportInput,
+  ConnectorPackageImportResult,
+  ConnectorPackageUninstallResult,
   ConnectorRemoveResult,
   ConnectorSummary,
   ConnectorSyncRow,
+  ConnectorSwitchRequest,
+  ConnectorSwitchResult,
   CredentialProfileStatus,
   CredentialMutationResult,
   CredentialStoreState,
   SetCredentialOptions,
+  InstalledConnectorPackage,
   CodexDeviceLoginResponse,
   DashboardMetric,
   MemorySourceContent,
@@ -564,6 +572,14 @@ type ConnectorDefinitionShowDto = components["schemas"]["ConnectorDefinitionShow
 type ConnectorDefinitionWriteDto = components["schemas"]["ConnectorDefinitionWriteResponse"];
 type ConnectorDefinitionRemoveDto = components["schemas"]["ConnectorDefinitionRemoveResponse"];
 type ConnectorSyncResponseDto = components["schemas"]["ConnectorSyncResponse"];
+type ConnectorCatalogListDto = components["schemas"]["ConnectorCatalogListResponse"];
+type ConnectorPackageInstallDto = components["schemas"]["ConnectorPackageInstallResponse"];
+type ConnectorPackageImportRequestDto = components["schemas"]["ConnectorPackageImportRequest"];
+type ConnectorPackageImportDto = components["schemas"]["ConnectorPackageImportResponse"];
+type ConnectorPackageListDto = components["schemas"]["ConnectorPackageListResponse"];
+type ConnectorPackageUninstallDto = components["schemas"]["ConnectorPackageUninstallResponse"];
+type ConnectorPackageSwitchRequestDto = components["schemas"]["ConnectorPackageSwitchRequest"];
+type ConnectorPackageSwitchDto = components["schemas"]["ConnectorPackageSwitchResponse"];
 type ConnectorBindingWriteDto = components["schemas"]["ConnectorBindingWriteResponse"];
 type ConnectorBindingRemoveDto = components["schemas"]["ConnectorBindingRemoveResponse"];
 type AgentConnectorListDto = components["schemas"]["McpInstallationListResponse"];
@@ -653,6 +669,147 @@ function mapConnectorSyncRows(dto: ConnectorSyncResponseDto): ConnectorSyncRow[]
     synced: row.synced,
     ...(row.skipped_operations ? { skippedOperations: row.skipped_operations } : {}),
   }));
+}
+
+function mapInstalledConnectorPackage(
+  dto: ConnectorPackageListDto["packages"][number],
+): InstalledConnectorPackage {
+  return {
+    source: dto.source === "custom" ? "custom" : "official",
+    id: dto.id,
+    version: dto.version,
+    name: dto.name,
+    summary: dto.summary,
+    protocol: dto.protocol,
+    baseUrl: dto.base_url,
+    authType: dto.auth_type,
+    capabilities: dto.capabilities ?? [],
+    files: dto.files,
+    installedAt: normalizeOptionalRfc3339Timestamp(dto.installed_at) ?? dto.installed_at ?? null,
+    lockError: dto.lock_error ?? null,
+  };
+}
+
+function mapConnectorCatalog(dto: ConnectorCatalogListDto): ConnectorCatalog {
+  return {
+    origin: dto.origin,
+    connectors: (dto.connectors ?? []).map((connector) => ({
+      id: connector.id,
+      name: connector.name,
+      summary: connector.summary,
+      latestVersion: connector.latest_version,
+      versions: (connector.versions ?? []).map((version) => ({
+        version: version.version,
+        protocol: version.protocol,
+        baseUrl: version.base_url,
+        authType: version.auth_type,
+        capabilities: version.capabilities ?? [],
+        ...(version.transport ? { transport: version.transport } : {}),
+        ...(version.plugin
+          ? { plugin: { id: version.plugin.id, version: version.plugin.version } }
+          : {}),
+        operations: (version.operations ?? []).map((operation) => ({
+          method: operation.method,
+          path: operation.path,
+          operationId: operation.operation_id,
+        })),
+      })),
+    })),
+  };
+}
+
+function connectorSwitchRequestDto(request: ConnectorSwitchRequest): ConnectorPackageSwitchRequestDto {
+  return {
+    to: request.to ?? null,
+    latest: request.latest ?? false,
+    confirm: request.confirm ?? false,
+    confirm_target: request.confirmTarget ?? null,
+    confirm_auth: request.confirmAuth ?? null,
+    credential: request.credential ?? null,
+    allow_operations: request.allowOperations ?? [],
+    // MCP stdio confirmations: the GUI cannot collect them yet and guards
+    // MCP packages from confirming switches, so they stay at defaults.
+    config: null,
+    confirm_plugin: null,
+    confirm_permissions: [],
+    confirm_credentials: false,
+    confirm_bindings: [],
+  };
+}
+
+function mapConnectorSwitchOperation(dto: {
+  method: string;
+  path: string;
+  parameters?: unknown;
+  request_body?: unknown;
+}) {
+  return {
+    method: dto.method,
+    path: dto.path,
+    parameters: dto.parameters,
+    requestBody: dto.request_body,
+  };
+}
+
+function mapConnectorPackageSwitch(dto: ConnectorPackageSwitchDto): ConnectorSwitchResult {
+  return {
+    committed: dto.committed,
+    diff: {
+      connectorId: dto.connector_id,
+      fromVersion: dto.from_version,
+      toVersion: dto.to_version,
+      targetChange: dto.target_change ?? null,
+      authChange: dto.auth_change ?? null,
+      pluginChange: dto.plugin_change
+        ? { from: dto.plugin_change.from, to: dto.plugin_change.to }
+        : null,
+      permissionsChange: dto.permissions_change
+        ? {
+            from: dto.permissions_change.from ?? [],
+            to: dto.permissions_change.to ?? [],
+            added: dto.permissions_change.added ?? [],
+            removed: dto.permissions_change.removed ?? [],
+          }
+        : null,
+      credentialSlotsChange: dto.credential_slots_change
+        ? {
+            from: dto.credential_slots_change.from ?? [],
+            to: dto.credential_slots_change.to ?? [],
+            added: dto.credential_slots_change.added ?? [],
+            removed: dto.credential_slots_change.removed ?? [],
+            mappingChanged: dto.credential_slots_change.mapping_changed ?? false,
+          }
+        : null,
+      configChange: dto.config_change
+        ? {
+            added: dto.config_change.added ?? [],
+            removed: dto.config_change.removed ?? [],
+            changed: dto.config_change.changed ?? [],
+          }
+        : null,
+      operationsAdded: (dto.operations_added ?? []).map(mapConnectorSwitchOperation),
+      operationsRemoved: (dto.operations_removed ?? []).map(mapConnectorSwitchOperation),
+      operationsChanged: (dto.operations_changed ?? []).map((change) => ({
+        operationId: change.operation_id,
+        fields: change.fields ?? [],
+      })),
+      newlyCoveredOperations: dto.newly_covered_operations ?? [],
+      grantsBecomingInert: dto.grants_becoming_inert ?? [],
+      bindings: (dto.bindings ?? []).map((binding) => ({
+        agentId: binding.agent_id,
+        tools: binding.tools ?? [],
+        wildcard: binding.wildcard,
+      })),
+    },
+    confirmationsRequired: dto.confirmations_required
+      ? {
+          target: dto.confirmations_required.target,
+          auth: dto.confirmations_required.auth,
+          credential: dto.confirmations_required.credential,
+          allowOperations: dto.confirmations_required.allow_operations ?? [],
+        }
+      : null,
+  };
 }
 
 interface CredentialListResponseDto {
@@ -1871,6 +2028,130 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
       );
       return mapConnectorSyncRows(response);
+    },
+    async getConnectorCatalog(id?: string): Promise<ConnectorCatalog> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const query = id ? `?id=${encodeURIComponent(id)}` : "";
+      const response = await getJson<ConnectorCatalogListDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/catalog${query}`,
+        { headers: requestHeaders, timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return mapConnectorCatalog(response);
+    },
+    async installConnectorPackage(input: {
+      id: string;
+      version?: string;
+    }): Promise<ConnectorPackageInstallResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ConnectorPackageInstallDto>(
+        fetchImpl,
+        baseUrl,
+        "/control/connector-packages/install",
+        { id: input.id, version: input.version ?? null },
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return { ...mapInstalledConnectorPackage(response), outcome: response.outcome };
+    },
+    async listConnectorPackages(): Promise<InstalledConnectorPackage[]> {
+      if (!baseUrl) {
+        return [];
+      }
+      const response = await getJson<ConnectorPackageListDto>(
+        fetchImpl,
+        baseUrl,
+        "/control/connector-packages",
+        { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
+      );
+      return (response.packages ?? []).map(mapInstalledConnectorPackage);
+    },
+    async importConnectorPackage(
+      input: ConnectorPackageImportInput,
+    ): Promise<ConnectorPackageImportResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const request: ConnectorPackageImportRequestDto = {
+        id: input.id,
+        version: input.version,
+        baseUrl: input.baseUrl,
+        authType: input.authType,
+        ...(input.entrance === "url" ? { url: input.url ?? null } : { document: input.document ?? null }),
+        ...(input.name ? { name: input.name } : { name: null }),
+        ...(input.summary ? { summary: input.summary } : { summary: null }),
+      };
+      const response = await postJson<ConnectorPackageImportDto>(
+        fetchImpl,
+        baseUrl,
+        "/control/connector-packages/import",
+        request,
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return { ...mapInstalledConnectorPackage(response), outcome: response.outcome };
+    },
+    async uninstallConnectorPackage(
+      source: string,
+      id: string,
+      version: string,
+    ): Promise<ConnectorPackageUninstallResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await deleteJson<ConnectorPackageUninstallDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/${encodeURIComponent(source)}/${encodeURIComponent(id)}/${encodeURIComponent(version)}`,
+        null,
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return {
+        source: response.source,
+        id: response.id,
+        version: response.version,
+        removed: response.removed,
+      };
+    },
+    async upgradeConnectorPackage(
+      connectorId: string,
+      request: ConnectorSwitchRequest = {},
+    ): Promise<ConnectorSwitchResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ConnectorPackageSwitchDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}/upgrade`,
+        connectorSwitchRequestDto(request),
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return mapConnectorPackageSwitch(response);
+    },
+    async rollbackConnectorPackage(
+      connectorId: string,
+      request: ConnectorSwitchRequest = {},
+    ): Promise<ConnectorSwitchResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await postJson<ConnectorPackageSwitchDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}/rollback`,
+        connectorSwitchRequestDto(request),
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return mapConnectorPackageSwitch(response);
     },
     async listAgentConnectors(agentId: string): Promise<AgentConnectorSummary[]> {
       if (!baseUrl) {

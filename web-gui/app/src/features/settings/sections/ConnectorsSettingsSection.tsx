@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { KeyRound, Link2, Pencil, Plug, Plus, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
+import { KeyRound, Library, Link2, Pencil, Plug, Plus, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "../../../components/ui/Badge";
@@ -18,9 +18,11 @@ import type {
   RuntimeConnection,
   SetCredentialOptions,
 } from "../../../runtime/types";
+import { ConnectorCatalogPanel } from "./ConnectorCatalogPanel";
 import { ConnectorBindingsModal } from "./ConnectorBindingsModal";
 import { ConnectorEditorModal } from "./ConnectorEditorModal";
 import { ConnectorPresetPickerModal } from "./ConnectorPresetPickerModal";
+import { ConnectorVersionSwitchModal } from "./ConnectorVersionSwitchModal";
 import {
   draftFromConnectorDefinition,
   emptyConnectorDraft,
@@ -28,6 +30,7 @@ import {
   type CredentialFormDraft,
 } from "./connector-form-helpers";
 import { identifyConnectorPreset, type ConnectorPreset } from "./connector-presets";
+import { packageDefinitionOf } from "./connector-package-helpers";
 
 interface ConnectorsSettingsSectionProps {
   connection: RuntimeConnection;
@@ -83,6 +86,8 @@ export function ConnectorsSettingsSection({
   const [bindingsSaving, setBindingsSaving] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<ConnectorSummary | null>(null);
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [versionTargetId, setVersionTargetId] = useState<string | null>(null);
 
   const configuredProfiles = useMemo(
     () => new Set(credentialStore.profiles.filter((p) => p.configured).map((p) => p.profile)),
@@ -284,6 +289,15 @@ export function ConnectorsSettingsSection({
             <Button
               type="button"
               variant="secondary"
+              aria-expanded={catalogOpen}
+              onClick={() => setCatalogOpen((open) => !open)}
+            >
+              <Library size={14} aria-hidden="true" />
+              {t("settings.connectors.catalog.toggle")}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
               disabled={syncingAll || connectors.length === 0}
               onClick={() => void handleSync()}
             >
@@ -348,6 +362,8 @@ export function ConnectorsSettingsSection({
               const detail = detailsById[connector.connectorId];
               const matchedPreset = identifyConnectorPreset(connector, detail);
               const bindings = detail?.bindings ?? [];
+              const packageDetail = packageDefinitionOf(detail?.definition);
+              const isPackageBacked = connector.transport === "package" || Boolean(packageDetail);
               const missingCredential = Boolean(
                 connector.credentialProfile && !configuredProfiles.has(connector.credentialProfile),
               );
@@ -365,6 +381,14 @@ export function ConnectorsSettingsSection({
                           defaultValue: connector.transport,
                         })}
                       </Badge>
+                      {packageDetail ? (
+                        <Badge tone="accent">
+                          {t("settings.connectors.package.badge", {
+                            id: packageDetail.id,
+                            version: packageDetail.version,
+                          })}
+                        </Badge>
+                      ) : null}
                       <Badge tone={connector.enabled ? "success" : "warning"}>
                         {connector.enabled ? t("common.enabled") : t("common.disabled")}
                       </Badge>
@@ -442,15 +466,27 @@ export function ConnectorsSettingsSection({
                       <Link2 size={14} aria-hidden="true" />
                       {t("settings.connectors.bindingsAction")}
                     </Button>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      disabled={isBusy}
-                      onClick={() => void openEditEditor(connector.connectorId)}
-                    >
-                      <Pencil size={14} aria-hidden="true" />
-                      {t("common.edit")}
-                    </Button>
+                    {isPackageBacked ? (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        disabled={isBusy}
+                        onClick={() => setVersionTargetId(connector.connectorId)}
+                      >
+                        <Library size={14} aria-hidden="true" />
+                        {t("settings.connectors.package.versionsAction")}
+                      </Button>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        disabled={isBusy}
+                        onClick={() => void openEditEditor(connector.connectorId)}
+                      >
+                        <Pencil size={14} aria-hidden="true" />
+                        {t("common.edit")}
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       variant="outline"
@@ -468,6 +504,29 @@ export function ConnectorsSettingsSection({
           </div>
         )}
       </Card>
+
+      {catalogOpen ? (
+        <ConnectorCatalogPanel
+          connection={connection}
+          existingConnectorIds={connectors.map((connector) => connector.connectorId)}
+          credentialStore={credentialStore}
+          onSetCredential={onSetCredential}
+          onRefreshConnectors={onRefreshConnectors}
+          onOpenCredentials={onOpenCredentials}
+          onOpenBindings={(connectorId) => void openBindings(connectorId)}
+        />
+      ) : null}
+
+      {versionTargetId ? (
+        <ConnectorVersionSwitchModal
+          key={versionTargetId}
+          connectorId={versionTargetId}
+          connection={connection}
+          credentialStore={credentialStore}
+          onCommitted={onRefreshConnectors}
+          onClose={() => setVersionTargetId(null)}
+        />
+      ) : null}
 
       <ConnectorPresetPickerModal
         open={presetPickerOpen}

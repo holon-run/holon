@@ -705,6 +705,8 @@ export type ConnectorTransportKind =
 
 export type ConnectorSessionScope = "per_agent" | "shared";
 
+export type ConnectorPackageSource = "official" | "custom";
+
 export type ConnectorDefinitionConfig = (
   | {
       transport: "stdio";
@@ -729,6 +731,18 @@ export type ConnectorDefinitionConfig = (
       transport: "jsonrpc";
       url: string;
       schema_url?: string | null;
+    }
+  | {
+      /**
+       * OpenAPI connector driven by an installed catalog package. The
+       * instance pins the exact locked version; upgrades and rollbacks switch
+       * it only through an explicit, confirmed configuration transaction.
+       */
+      transport: "package";
+      source: ConnectorPackageSource;
+      /** Connector package id from the catalog. */
+      id: string;
+      version: string;
     }
 ) & {
   enabled: boolean;
@@ -808,6 +822,170 @@ export interface ConnectorSyncRow {
   connectorId: string;
   synced: boolean;
   skippedOperations?: Record<string, string>;
+}
+
+export interface ConnectorCatalogOperation {
+  method: string;
+  path: string;
+  operationId: string;
+}
+
+export interface ConnectorCatalogVersion {
+  version: string;
+  protocol: string;
+  baseUrl: string;
+  authType: string;
+  capabilities: string[];
+  operations: ConnectorCatalogOperation[];
+  /** Transport declared by MCP catalog versions (`stdio` today). */
+  transport?: string | null;
+  /** Trusted plugin reference declared by MCP catalog versions. */
+  plugin?: { id: string; version: string } | null;
+}
+
+export interface ConnectorCatalogEntry {
+  id: string;
+  name: string;
+  summary: string;
+  latestVersion: string;
+  versions: ConnectorCatalogVersion[];
+}
+
+export interface ConnectorCatalog {
+  origin: string;
+  connectors: ConnectorCatalogEntry[];
+}
+
+export interface InstalledConnectorPackage {
+  source: ConnectorPackageSource;
+  id: string;
+  version: string;
+  name: string;
+  summary: string;
+  protocol: string;
+  baseUrl: string;
+  authType: string;
+  capabilities: string[];
+  files: number;
+  installedAt: string | null;
+  /** Present when the store directory exists but its lock is unreadable. */
+  lockError: string | null;
+}
+
+export interface ConnectorPackageInstallResult extends InstalledConnectorPackage {
+  /** `installed` or `already_present` (same digests; idempotent). */
+  outcome: string;
+}
+
+export type ConnectorPackageImportEntrance = "paste" | "file" | "url";
+
+export interface ConnectorPackageImportInput {
+  id: string;
+  version: string;
+  baseUrl: string;
+  authType: "none" | "bearer";
+  entrance: ConnectorPackageImportEntrance;
+  /** Full document text (paste entrance or a browser-read file). */
+  document?: string;
+  /** Anonymous HTTPS (or loopback HTTP) URL fetched once by the host. */
+  url?: string;
+  name?: string;
+  summary?: string;
+}
+
+export interface ConnectorPackageImportResult extends InstalledConnectorPackage {
+  /** `installed` or `already_present` (same content; idempotent). */
+  outcome: string;
+}
+
+export interface ConnectorPackageUninstallResult {
+  source: string;
+  id: string;
+  version: string;
+  removed: boolean;
+}
+
+export interface ConnectorSwitchRequest {
+  to?: string;
+  latest?: boolean;
+  confirm?: boolean;
+  confirmTarget?: string | null;
+  confirmAuth?: string | null;
+  credential?: string | null;
+  allowOperations?: string[];
+}
+
+export interface ConnectorSwitchEndpointChange {
+  from: string;
+  to: string;
+}
+
+export interface ConnectorSwitchBindingEffect {
+  agentId: string;
+  tools: string[];
+  wildcard: boolean;
+}
+
+export interface ConnectorSwitchOperation {
+  method: string;
+  path: string;
+  parameters?: unknown;
+  requestBody?: unknown;
+}
+
+export interface ConnectorSwitchOperationChange {
+  operationId: string;
+  fields: string[];
+}
+
+export interface ConnectorSwitchConfirmations {
+  target: boolean;
+  auth: boolean;
+  credential: boolean;
+  allowOperations: string[];
+}
+
+export interface ConnectorSwitchDiff {
+  connectorId: string;
+  fromVersion: string;
+  toVersion: string;
+  targetChange: ConnectorSwitchEndpointChange | null;
+  authChange: ConnectorSwitchEndpointChange | null;
+  /** Trusted plugin id or version change, if any (MCP stdio packages). */
+  pluginChange: { from: string; to: string } | null;
+  /** Requested MCP permissions change, if any (MCP stdio packages). */
+  permissionsChange: {
+    from: string[];
+    to: string[];
+    added: string[];
+    removed: string[];
+  } | null;
+  /** Declared MCP credential slot or host mapping change, if any. */
+  credentialSlotsChange: {
+    from: string[];
+    to: string[];
+    added: string[];
+    removed: string[];
+    mappingChanged: boolean;
+  } | null;
+  /** Declared typed MCP config schema change, if any. */
+  configChange: {
+    added: string[];
+    removed: string[];
+    changed: string[];
+  } | null;
+  operationsAdded: ConnectorSwitchOperation[];
+  operationsRemoved: ConnectorSwitchOperation[];
+  operationsChanged: ConnectorSwitchOperationChange[];
+  newlyCoveredOperations: string[];
+  grantsBecomingInert: string[];
+  bindings: ConnectorSwitchBindingEffect[];
+}
+
+export interface ConnectorSwitchResult {
+  committed: boolean;
+  diff: ConnectorSwitchDiff;
+  confirmationsRequired: ConnectorSwitchConfirmations | null;
 }
 
 export interface ConnectorBindingEventInput {
