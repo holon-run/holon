@@ -268,9 +268,15 @@ pub(super) async fn schema_http_auth(
         source,
         id,
         version,
+        ..
     } = &installation.transport
     {
         let package = Arc::new(super::packages::load_package(home, *source, id, version)?);
+        if package.lock.is_mcp() {
+            return Err(McpHostError::UnsupportedCapability(
+                "MCP stdio package cannot use the HTTP schema adapter".into(),
+            ));
+        }
         let auth = if let Some(profile_id) = &installation.credential_profile {
             let mut provider = HolonMcpCredentialProvider::new(home, profile_id.clone(), lock)?;
             provider.purpose = ProfilePurpose::Package(package.clone());
@@ -508,10 +514,74 @@ pub(crate) async fn build_connect_options_with_fingerprint(
                 fingerprint,
             )
         }
+        ConnectorTransportConfigFile::Package {
+            source,
+            id,
+            version,
+            protocol,
+            config,
+            allow_launch,
+        } => {
+            let package = Arc::new(super::packages::load_package(
+                home_dir, *source, id, version,
+            )?);
+            if !package.lock.is_mcp() {
+                return Err(McpHostError::UnsupportedCapability(
+                    "non-MCP connector cannot use the MCP client".into(),
+                ));
+            }
+            if *protocol != Some(holon_config::ConnectorPackageProtocol::Mcp) {
+                return Err(McpHostError::InvalidArguments(format!(
+                    "MCP package connector '{installation_id}' must declare protocol 'mcp'"
+                )));
+            }
+            if !*allow_launch {
+                return Err(McpHostError::UnsupportedCapability(format!(
+                    "MCP package connector '{installation_id}' has not been approved to launch; \
+                     approve launch explicitly before starting the plugin"
+                )));
+            }
+            let mcp_spec = package
+                .lock
+                .mcp_spec()
+                .map_err(|error| McpHostError::SourceUnavailable(error.to_string()))?;
+            let profile = match &installation.credential_profile {
+                Some(profile_id) => {
+                    let mut provider = HolonMcpCredentialProvider::new(
+                        home_dir,
+                        profile_id.clone(),
+                        credential_lock,
+                    )?;
+                    provider.purpose = ProfilePurpose::Package(package.clone());
+                    let loaded = provider
+                        .load_and_refresh_profile()
+                        .await
+                        .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
+                    Some(loaded)
+                }
+                None => None,
+            };
+            let fingerprint = profile.as_ref().map(credential_profile_fingerprint);
+            let mut launch = super::packages::trusted_plugins::resolve_mcp_package_launch(
+                home_dir,
+                mcp_spec,
+                config,
+                profile.as_ref(),
+            )
+            .map_err(|error| McpHostError::SourceUnavailable(error.to_string()))?;
+            temp_dir::configure_stdio(home_dir, installation_id, &mut launch.env_overrides)?;
+            (
+                McpEndpoint::Stdio {
+                    program: launch.program,
+                    args: launch.args,
+                    env_overrides: launch.env_overrides,
+                },
+                fingerprint,
+            )
+        }
         ConnectorTransportConfigFile::Openapi { .. }
         | ConnectorTransportConfigFile::Graphql { .. }
-        | ConnectorTransportConfigFile::Jsonrpc { .. }
-        | ConnectorTransportConfigFile::Package { .. } => {
+        | ConnectorTransportConfigFile::Jsonrpc { .. } => {
             return Err(McpHostError::UnsupportedCapability(
                 "non-MCP connector cannot use the MCP client".into(),
             ));

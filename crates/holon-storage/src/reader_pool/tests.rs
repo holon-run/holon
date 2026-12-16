@@ -908,3 +908,55 @@ fn reader_pool_diagnostics_keep_roles_bounded() -> Result<()> {
     )));
     Ok(())
 }
+
+#[test]
+fn pooled_readers_keep_reader_cache_budget_and_track_oldest_active_lease_age() -> Result<()> {
+    let (_directory, db) = fixture()?;
+    assert_eq!(db.readers.active_leases(), 0);
+    assert_eq!(db.readers.oldest_active_lease_age(), None);
+    assert_eq!(db.writer.active_reader_lease_snapshot().active_leases, 0);
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let pool = db.readers.clone();
+    let holder = std::thread::spawn(move || -> Result<i64> {
+        pool.with_read(|connection| {
+            connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            let cache_size: i64 =
+                connection.pragma_query_value(None, "cache_size", |row| row.get(0))?;
+            connection.authorizer(Some(read_authorizer));
+            entered_tx.send(())?;
+            release_rx.recv_timeout(Duration::from_secs(5))?;
+            Ok(cache_size)
+        })
+    });
+
+    entered_rx.recv_timeout(Duration::from_secs(5))?;
+    std::thread::sleep(Duration::from_millis(25));
+
+    let pool_stats = db.readers.stats();
+    assert_eq!(pool_stats.active_leases, 1);
+    assert!(
+        pool_stats
+            .oldest_active_lease_age
+            .is_some_and(|age| age >= Duration::from_millis(15)),
+        "expected oldest_active_lease_age >= 15ms, got {:?}",
+        pool_stats.oldest_active_lease_age
+    );
+    let writer_snapshot = db.writer.active_reader_lease_snapshot();
+    assert_eq!(writer_snapshot.active_leases, 1);
+    assert!(writer_snapshot
+        .oldest_active_lease_ms()
+        .is_some_and(|ms| ms >= 15));
+
+    release_tx.send(())?;
+    let reader_cache_size = holder.join().expect("reader holder thread")?;
+    assert_eq!(
+        reader_cache_size,
+        crate::connection::RUNTIME_DB_READER_CACHE_SIZE_KIB
+    );
+    assert_eq!(db.readers.active_leases(), 0);
+    assert_eq!(db.readers.oldest_active_lease_age(), None);
+    assert_eq!(db.writer.active_reader_lease_snapshot().active_leases, 0);
+    Ok(())
+}

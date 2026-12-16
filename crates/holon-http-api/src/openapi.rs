@@ -7,8 +7,8 @@ use crate::http::connectors::{
     ConnectorBindingRemoveRequest, ConnectorBindingRemoveResponse, ConnectorBindingUpsertRequest,
     ConnectorBindingWriteResponse, ConnectorDefinitionListResponse,
     ConnectorDefinitionRemoveResponse, ConnectorDefinitionShowResponse,
-    ConnectorDefinitionWriteResponse, ConnectorEnabledRequest, ConnectorSyncRequest,
-    ConnectorSyncResponse,
+    ConnectorDefinitionWriteResponse, ConnectorEnabledRequest, ConnectorLaunchApprovalRequest,
+    ConnectorSyncRequest, ConnectorSyncResponse,
 };
 use crate::http::inbox::{
     InboxAckRequest, InboxAckResponse, InboxAgentStatus, InboxBusinessKeyPage, InboxContextWindow,
@@ -168,6 +168,10 @@ fn component_schemas() -> Map<String, Value> {
     schemas.insert(
         "ConnectorEnabledRequest".into(),
         component_schema::<ConnectorEnabledRequest>(),
+    );
+    schemas.insert(
+        "ConnectorLaunchApprovalRequest".into(),
+        component_schema::<ConnectorLaunchApprovalRequest>(),
     );
     schemas.insert(
         "ConnectorBindingUpsertRequest".into(),

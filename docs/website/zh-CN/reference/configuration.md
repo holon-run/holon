@@ -687,7 +687,7 @@ DeepSeek、Z.AI 与 BigModel 的独立搜索服务同样支持零配置发现。
 
 | 键 | 类型 | 默认值 | 说明 |
 |-----|------|---------|-------------|
-| `runtime.retention.enabled` | boolean | `false` | 启用有界运行时 SQLite 保留清理。除非显式配置，否则默认禁用。 |
+| `runtime.retention.enabled` | boolean | `true` | 启用有界运行时 SQLite 保留清理。默认启用；设为 `false` 可显式关闭。 |
 | `runtime.retention.interval_hours` | positive integer | `6` | 启用保留时，daemon 执行保留清理轮次的间隔小时数。 |
 | `runtime.retention.audit_events_days` | positive integer | `30` | 审计事件保留的天数窗口。 |
 | `runtime.retention.audit_events_min_rows_per_scope` | positive integer | `4096` | 每个 Agent 或 host scope 独立保留的最小审计事件行数。 |

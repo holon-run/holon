@@ -221,3 +221,98 @@ fn automatic_command_ownership_uses_receipt_scope_index_and_rejects_mismatches()
     purge_private_history(&db, "a", 1, Utc::now())?;
     Ok(())
 }
+
+#[test]
+fn batched_purge_prepares_every_table_and_drains_without_rowid_fts_and_resumed_batches(
+) -> Result<()> {
+    let (_dir, db) = fixture()?;
+    for idx in 0..7 {
+        insert_message(&db, "a", &format!("msg-a-{idx}"))?;
+    }
+    insert_message(&db, "b", "msg-b-keep")?;
+    db.transaction(|tx| {
+        for idx in 0..5 {
+            tx.execute(
+                "INSERT INTO current_read_prune_tombstones
+                    (agent_id, identity_incarnation, family, record_id, prune_revision)
+                 VALUES ('a', 1, 'event', ?1, ?2)",
+                rusqlite::params![format!("rec-{idx}"), idx + 1],
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE TABLE memory_documents (
+                document_key TEXT PRIMARY KEY, agent_id TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE VIRTUAL TABLE memory_documents_fts USING fts5(document_key UNINDEXED, body);
+             CREATE TABLE memory_documents_fts_rows(document_key TEXT PRIMARY KEY, fts_rowid INTEGER);",
+        )?;
+        for idx in 0..3 {
+            let key = format!("doc-a-{idx}");
+            tx.execute(
+                "INSERT INTO memory_documents VALUES (?1, 'a', 'secret body')",
+                [&key],
+            )?;
+            tx.execute(
+                "INSERT INTO memory_documents_fts(document_key, body) VALUES (?1, 'secret body')",
+                [&key],
+            )?;
+            tx.execute(
+                "INSERT INTO memory_documents_fts_rows VALUES (?1, ?2)",
+                rusqlite::params![key, idx + 1],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO memory_documents VALUES ('doc-b-keep', 'b', 'keep body')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO memory_documents_fts(document_key, body) VALUES ('doc-b-keep', 'keep body')",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    // Every existing purge selection (normal, WITHOUT ROWID, and FTS5) must
+    // prepare cleanly under batched_delete_sql.
+    db.transaction(|tx| {
+        let mut selections = Vec::new();
+        for &(table, predicate) in PURGE_ONLY_TABLES {
+            if table_exists(tx, table)? {
+                selections.push((table, predicate.to_owned()));
+            }
+        }
+        selections.extend(private_history_selections_tx(tx)?);
+        for (table, predicate) in selections {
+            let sql = batched_delete_sql(table, &predicate);
+            tx.prepare(&sql)
+                .with_context(|| format!("preparing batched delete SQL for {table}"))?;
+        }
+        Ok(())
+    })?;
+
+    fence(&db)?;
+    settle_execution(&db, "a", 1, Utc::now())?;
+
+    // Run with batch_rows = 2 to force multiple committed transactions across
+    // FTS5 children, WITHOUT ROWID tables, and normal private tables.
+    purge_private_history_with_batch_rows(&db, "a", 1, Utc::now(), 2)?;
+
+    db.with_read(|conn| {
+        let raw_proof: String = conn.query_row(
+            "SELECT value FROM runtime_metadata WHERE key = 'agent_deletion_cleanup:a'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            raw_proof,
+            r#"{"incarnation":1,"settled":true,"purged":true}"#
+        );
+        let remaining_b: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE agent_id = 'b'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(remaining_b, 1);
+        Ok(())
+    })?;
+    Ok(())
+}

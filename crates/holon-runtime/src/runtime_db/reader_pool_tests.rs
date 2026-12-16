@@ -1519,3 +1519,64 @@ fn preparation_reader_capacity_is_reserved_and_bounded_across_clones() -> Result
     clone.read_for_preparation(|_| Ok(()))?;
     Ok(())
 }
+
+#[test]
+fn wal_checkpoint_report_captures_active_reader_lease_age_when_reader_pins_snapshot() -> Result<()>
+{
+    let (_directory, db) = fixture_with_budget(2, Duration::from_secs(5))?;
+    db.transaction(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS checkpoint_probe (id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO checkpoint_probe (body) VALUES ('before-reader');",
+        )?;
+        Ok(())
+    })?;
+
+    let (pinned_tx, pinned_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let reader_db = db.clone();
+    let pinned_reader = std::thread::spawn(move || -> Result<()> {
+        reader_db.read_for_preparation(|tx| {
+            let count: i64 = tx.query_row("SELECT COUNT(*) FROM checkpoint_probe", [], |row| {
+                row.get(0)
+            })?;
+            assert_eq!(count, 1);
+            pinned_tx.send(())?;
+            release_rx.recv_timeout(Duration::from_secs(10))?;
+            Ok(())
+        })
+    });
+
+    pinned_rx.recv_timeout(Duration::from_secs(5))?;
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO checkpoint_probe (body) VALUES ('after-reader-snapshot')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    std::thread::sleep(Duration::from_millis(20));
+
+    let busy_report = db.run_wal_checkpoint_pass()?;
+    assert!(
+        busy_report.busy,
+        "pinned reader snapshot with newer WAL frame must block TRUNCATE checkpoint"
+    );
+    assert_eq!(busy_report.active_reader_leases, 1);
+    assert!(
+        busy_report
+            .oldest_active_reader_lease_ms
+            .is_some_and(|ms| ms >= 15),
+        "expected oldest_active_reader_lease_ms >= 15, got {:?}",
+        busy_report.oldest_active_reader_lease_ms
+    );
+
+    release_tx.send(())?;
+    pinned_reader.join().expect("pinned reader thread")?;
+
+    let idle_report = db.run_wal_checkpoint_pass()?;
+    assert!(!idle_report.busy);
+    assert_eq!(idle_report.active_reader_leases, 0);
+    assert_eq!(idle_report.oldest_active_reader_lease_ms, None);
+    Ok(())
+}

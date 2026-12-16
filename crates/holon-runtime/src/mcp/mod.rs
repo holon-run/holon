@@ -556,7 +556,7 @@ impl RuntimeHost {
             subscriptions::restart_connector_subscriptions_locked(
                 self,
                 connector_id,
-                installation.enabled,
+                installation.enabled && installation.transport.launch_permitted(),
                 &lifecycle,
             )
             .await?;
@@ -588,3 +588,6 @@ impl RuntimeHost {
         self.inner.mcp_host.session_pool.shutdown().await;
     }
 }
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod exclusive_transport_tests;

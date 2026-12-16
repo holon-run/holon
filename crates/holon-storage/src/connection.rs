@@ -527,13 +527,26 @@ pub fn ensure_runtime_db_sidecars_are_consistent(
     Ok(())
 }
 
+pub const RUNTIME_DB_READER_CACHE_SIZE_KIB: i64 = -8_192;
+pub const RUNTIME_DB_WRITER_CACHE_SIZE_KIB: i64 = -64_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActiveReaderLeaseSnapshot {
+    pub active_leases: usize,
+    pub oldest_active_lease_age: Option<Duration>,
+}
+
+impl ActiveReaderLeaseSnapshot {
+    pub fn oldest_active_lease_ms(self) -> Option<u64> {
+        self.oldest_active_lease_age
+            .map(|age| age.as_millis().try_into().unwrap_or(u64::MAX))
+    }
+}
+
 fn configure_connection(connection: &Connection) -> Result<()> {
     connection.busy_timeout(RUNTIME_DB_BUSY_TIMEOUT)?;
-    connection.execute_batch(
-        r#"
-PRAGMA foreign_keys = ON;
-"#,
-    )?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "cache_size", RUNTIME_DB_READER_CACHE_SIZE_KIB)?;
     Ok(())
 }
 
@@ -546,6 +559,7 @@ PRAGMA wal_autocheckpoint = 10000;
 PRAGMA mmap_size = 268435456;
 "#,
     )?;
+    connection.pragma_update(None, "cache_size", RUNTIME_DB_WRITER_CACHE_SIZE_KIB)?;
     Ok(())
 }
 
@@ -562,6 +576,7 @@ pub fn configure_new_database_auto_vacuum(connection: &Connection) -> Result<()>
     Ok(())
 }
 
+#[cfg(test)]
 #[track_caller]
 pub(crate) fn run_transaction_on_connection<T>(
     connection: &Connection,
@@ -573,6 +588,32 @@ pub(crate) fn run_transaction_on_connection<T>(
     callback_phases: Option<&WriteCallbackPhases>,
     f: impl FnOnce(&Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
+    run_transaction_on_connection_with_readers(
+        connection,
+        path,
+        context,
+        queue_wait,
+        mutex_wait,
+        begin,
+        callback_phases,
+        None,
+        f,
+    )
+}
+
+#[track_caller]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_transaction_on_connection_with_readers<T>(
+    connection: &Connection,
+    path: &Path,
+    context: RuntimeDbWriteContext,
+    queue_wait: Duration,
+    mutex_wait: Duration,
+    begin: RuntimeDbTransactionBegin,
+    callback_phases: Option<&WriteCallbackPhases>,
+    reader_leases: Option<&dyn Fn() -> ActiveReaderLeaseSnapshot>,
+    f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
     let context = context.with_caller();
     run_transaction_attempt(
         connection,
@@ -582,11 +623,13 @@ pub(crate) fn run_transaction_on_connection<T>(
         mutex_wait,
         begin,
         callback_phases,
+        reader_leases,
         f,
     )
     .map_err(|error| attach_write_context(error, context.operation, context.table))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_transaction_attempt<T>(
     connection: &Connection,
     path: &Path,
@@ -595,6 +638,7 @@ fn run_transaction_attempt<T>(
     mutex_wait: Duration,
     begin: RuntimeDbTransactionBegin,
     callback_phases: Option<&WriteCallbackPhases>,
+    reader_leases: Option<&dyn Fn() -> ActiveReaderLeaseSnapshot>,
     f: impl FnOnce(&Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
     let (origin_file, origin_line) = context.origin();
@@ -617,7 +661,7 @@ fn run_transaction_attempt<T>(
     );
     let (transaction, begin_retry_count, begin_wait) = match begin {
         RuntimeDbTransactionBegin::Immediate => {
-            begin_immediate_transaction_with_retry(connection, path, &context)
+            begin_immediate_transaction_with_retry(connection, path, &context, reader_leases)
         }
         RuntimeDbTransactionBegin::Deferred => begin_deferred_transaction(connection, path),
     }
@@ -683,6 +727,7 @@ fn run_transaction_attempt<T>(
                 .saturating_add(elapsed)
                 >= Duration::from_secs(1)
             {
+                let reader_snapshot = reader_leases.map(|snapshot| snapshot()).unwrap_or_default();
                 tracing::warn!(
                     operation = context.operation,
                     table = context.table,
@@ -700,6 +745,8 @@ fn run_transaction_attempt<T>(
                     callback_ms = callback_elapsed.as_millis(),
                     commit_ms = commit_elapsed.as_millis(),
                     elapsed_ms = elapsed.as_millis(),
+                    active_reader_leases = reader_snapshot.active_leases,
+                    oldest_active_reader_lease_ms = reader_snapshot.oldest_active_lease_ms(),
                     callback_phases_us = callback_phases.and_then(WriteCallbackPhases::log_value),
                     "slow runtime db write"
                 );
@@ -887,6 +934,7 @@ fn begin_immediate_transaction_with_retry<'connection>(
     connection: &'connection Connection,
     path: &Path,
     context: &RuntimeDbWriteContext,
+    reader_leases: Option<&dyn Fn() -> ActiveReaderLeaseSnapshot>,
 ) -> Result<(Transaction<'connection>, u32, Duration)> {
     let (origin_file, origin_line) = context.origin();
     let started_at = Instant::now();
@@ -915,6 +963,8 @@ fn begin_immediate_transaction_with_retry<'connection>(
                     "runtime db begin immediate transaction retrying"
                 );
                 if elapsed >= next_warn_at {
+                    let reader_snapshot =
+                        reader_leases.map(|snapshot| snapshot()).unwrap_or_default();
                     tracing::warn!(
                         error = %error,
                         agent_id = context.agent_id_field(),
@@ -928,6 +978,8 @@ fn begin_immediate_transaction_with_retry<'connection>(
                         retry_count,
                         elapsed_ms = elapsed.as_millis(),
                         retry_delay_ms = retry_delay.as_millis(),
+                        active_reader_leases = reader_snapshot.active_leases,
+                        oldest_active_reader_lease_ms = reader_snapshot.oldest_active_lease_ms(),
                         "runtime db begin immediate transaction still locked"
                     );
                     next_warn_at += RUNTIME_DB_BEGIN_RETRY_WARN_INTERVAL;

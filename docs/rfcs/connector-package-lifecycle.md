@@ -1,7 +1,7 @@
 ---
-title: RFC: Connector Package Install And Instance Lifecycle (Stage 2 — Package Store, Version Switching)
+title: RFC: Connector Package Install And Instance Lifecycle (Stages 2, 3, 5 — Store, Import, MCP stdio)
 date: 2026-12-15
-status: accepted (stage 2 of #5351)
+status: accepted (stages 2, 3, and 5 of #5351)
 ---
 
 # RFC: Connector Package Install And Instance Lifecycle
@@ -20,7 +20,9 @@ upgrade/rollback with diffs, re-confirmation, atomic commit, and old-version
 retention.
 
 It also covers the stage 3 custom schema import and secret-free export
-([#5455](https://github.com/holon-run/holon/issues/5455)).
+([#5455](https://github.com/holon-run/holon/issues/5455)) and stage 5 MCP stdio
+packages, host-owned trusted plugin resolution, explicit launch approval, and
+lifecycle rules ([#5460](https://github.com/holon-run/holon/issues/5460)).
 
 The GUI panel (stage 4) remains out of scope. Source spec: issue #5351 and
 the "规格定稿 · A" and "拆分口径" comments (2026-12-14/15, jolestar).
@@ -40,8 +42,12 @@ the "规格定稿 · A" and "拆分口径" comments (2026-12-14/15, jolestar).
   HTTPS origin; per-file SHA-256 digests from the index protect integrity
   after the first fetch and pin repository content, not the website itself.
 - Unknown protocol, auth type, or required capability is rejected instead of
-  being silently skipped. This client build supports `openapi3` with `none`,
-  `bearer`, `basic` or `headers` auth and the `http` and `openapi3` capabilities.
+  being silently skipped. This client build supports `openapi3` (with `none`,
+  `bearer`, `basic`, or `headers` auth and `{http, openapi3}` capabilities) and
+  `mcp` (`transport: stdio` with exact `{mcp, mcp-stdio}` capabilities).
+- `/connectors/index.json` keeps `schema: 1` with a single non-empty
+  `connectors` array where every entry declares its `protocol` explicitly; a
+  top-level `mcp` array or per-version protocol switching is rejected.
 
 ## Package store
 
@@ -192,6 +198,59 @@ never falls back to the catalog origin and never re-downloads implicitly.
 - Uninstall removes only that version directory. It never deletes credential
   profiles, other instances, or other packages.
 
+## MCP stdio packages and host-owned trusted plugin resolution (stage 5)
+
+Stage 5 ([#5460](https://github.com/holon-run/holon/issues/5460)) extends the
+official package store and lifecycle to `protocol: mcp` + `transport: stdio`
+packages while keeping stage 3 custom import strictly OpenAPI-only:
+
+- **Trust is decided by the host.** Only the client's built-in audited mapping
+  resolves `(plugin.id, plugin.version)` into a verified local executable,
+  fixed startup arguments, SHA-256 artifact integrity digest, permitted typed
+  config keys/types/values, permitted credential slot targets, and permitted
+  MCP feature areas (`tools`, `resources`, `prompts`). Catalog data never
+  carries commands, scripts, arguments, download URLs, environment variables,
+  or floating plugin versions.
+- **Fail closed with zero subprocesses.** Unknown or untrusted plugins/versions,
+  over-privileged config/credential/permission declarations, command-injection
+  fields, tampered digests, missing local plugin binaries, or local plugin
+  SHA-256 mismatches are all rejected with explicit errors and zero subprocesses.
+  When a trusted local plugin is missing or corrupted, the error tells the
+  operator to prepare the dependency independently; the host never downloads
+  executable code or falls back to `npx -y`.
+- **Separated lifecycle steps.** Browsing (`catalog`), installing (`install`),
+  and configuring (`add --package ID@VERSION --config KEY=VALUE --credential PROFILE`)
+  never launch the plugin or grant agent access. MCP package instances default
+  to `allow_launch: false` and reject raw `--env` overrides.
+- **Explicit launch approval.** `PUT /control/connectors/{connector_id}/launch-approval`
+  (`holon config connector approve-launch <id> [--revoke]`) verifies the local
+  package lock, audited plugin mapping, local plugin SHA-256 integrity, typed
+  config, and credential profile before enabling launch (`allow_launch: true`).
+  Editing `config` or `credential_profile` revokes prior launch approval.
+  Revoking approval evicts active pooled sessions.
+- **Credential isolation.** MCP stdio packages reference host credential
+  profiles by name and inject only audited slots into audited child env targets.
+  Credential profiles bound to an HTTP target (`http_binding` or custom HTTP
+  `headers`) or OAuth profiles are explicitly rejected.
+- **Dynamic tool discovery and grants.** After launch approval, `sync`,
+  `list_tools`, and `call_tool` connect to the verified local plugin for MCP
+  handshake and tool discovery. Unbound agents cannot list or call tools (zero
+  subprocesses), and dynamically discovered tools never expand an agent's
+  explicit grant list.
+- **Upgrade, rollback, offline, and uninstall.** Switching an MCP package
+  version reports `plugin_change`, `permissions_change`,
+  `credential_slots_change` (including audited env-target changes),
+  `config_change`, and affected `bindings`. Changes to plugin, permissions, or
+  credential mapping require explicit confirmation (`confirm_plugin`,
+  `confirm_permissions`, `confirm_credentials`, and `confirm_bindings` for
+  every affected agent). Rejected confirmations, stale state, or missing/tampered
+  target plugin binaries leave the previous version and authorization boundary
+  intact. After restart or when the catalog origin is offline, installed local
+  definitions and trusted local plugins continue to work with zero origin
+  requests; missing or corrupted copies never fall back to the origin.
+  Uninstalling a version removes only that version directory and preserves
+  shared credential profiles and other instances.
+
 ## Control-plane and CLI surface
 
 For a package with named headers, install the exact version, stop the local
@@ -221,11 +280,13 @@ possible. Saving a profile does not create an instance or authorize an agent.
   `POST /control/connector-packages/install`,
   `GET /control/connector-packages`,
   `DELETE /control/connector-packages/{source}/{id}/{version}`,
+  `PUT /control/connectors/{connector_id}/launch-approval`,
   `POST /control/connectors/{connector_id}/upgrade`, and
   `POST /control/connectors/{connector_id}/rollback`.
 - CLI entry points: `holon config connector catalog`, `install`, `installed`,
-  `uninstall`, `upgrade`, and `rollback`, plus
-  `holon config connector add --package ID@VERSION` to register an instance.
+  `uninstall`, `approve-launch`, `upgrade`, and `rollback`, plus
+  `holon config connector add --package ID@VERSION [--config KEY=VALUE]` to
+  register an instance.
 - The GUI reuses these host operations in stage 4; the CLI is the first
   consumer and defines no separate state.
 
@@ -240,5 +301,7 @@ possible. Saving a profile does not create an instance or authorize an agent.
 
 ## Non-goals
 
-- GUI panels and dual-endpoint consistency (stage 4).
-- Executable plugins or downloaded commands.
+- GUI panels and dual-endpoint consistency (stage 4, #5456).
+- Real official MCP plugin presets (stage 6, #5461).
+- Third-party plugin marketplaces, remote command execution, or automatic
+  executable downloads.

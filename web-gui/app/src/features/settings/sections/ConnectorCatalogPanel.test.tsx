@@ -1,0 +1,777 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+
+import "../../../i18n";
+import type {
+  CredentialMutationResult,
+  CredentialStoreState,
+  RuntimeConnection,
+} from "../../../runtime/types";
+import { ConnectorCatalogPanel } from "./ConnectorCatalogPanel";
+
+const connection: RuntimeConnection = {
+  mode: "remote",
+  source: "http",
+  summary: "remote",
+  baseUrl: "https://runtime.example",
+};
+
+const control = "https://runtime.example/api/control";
+
+const catalogResponse = {
+  origin: "https://holon.run",
+  connectors: [
+    {
+      id: "billing",
+      name: "Billing API",
+      summary: "Invoices and payments",
+      latest_version: "2.0.0",
+      versions: [
+        {
+          version: "1.0.0",
+          protocol: "openapi3",
+          base_url: "https://billing.example",
+          auth_type: "bearer",
+          capabilities: ["http", "openapi3"],
+          operations: [{ method: "GET", path: "/invoices", operation_id: "listInvoices" }],
+        },
+        {
+          version: "2.0.0",
+          protocol: "openapi3",
+          base_url: "https://billing-v2.example",
+          auth_type: "bearer",
+          capabilities: ["http", "openapi3"],
+          operations: [
+            { method: "GET", path: "/invoices", operation_id: "listInvoices" },
+            { method: "POST", path: "/invoices", operation_id: "createInvoice" },
+          ],
+        },
+      ],
+    },
+    {
+      id: "public-feed",
+      name: "Public Feed",
+      summary: "Anonymous read-only feed",
+      latest_version: "1.0.0",
+      versions: [
+        {
+          version: "1.0.0",
+          protocol: "openapi3",
+          base_url: "https://feed.example",
+          auth_type: "none",
+          capabilities: ["http", "openapi3"],
+          operations: [{ method: "GET", path: "/items", operation_id: "listItems" }],
+        },
+      ],
+    },
+  ],
+};
+
+function packageDto(overrides: Record<string, unknown> = {}) {
+  return {
+    source: "official",
+    id: "billing",
+    version: "1.0.0",
+    name: "Billing API",
+    summary: "Invoices and payments",
+    protocol: "openapi3",
+    base_url: "https://billing.example",
+    auth_type: "bearer",
+    capabilities: ["http", "openapi3"],
+    files: 3,
+    installed_at: "2026-12-15T10:00:00Z",
+    lock_error: null,
+    ...overrides,
+  };
+}
+
+interface RecordedRequest {
+  method: string;
+  url: string;
+  body: unknown;
+}
+
+interface HarnessOptions {
+  catalog?: Record<string, unknown>;
+  packages?: Record<string, unknown>[];
+  existingConnectorIds?: string[];
+  credentialStore?: CredentialStoreState;
+  onInstall?: (body: { id: string; version?: string | null }) => { status?: number; body: unknown };
+  onUninstall?: (url: string) => { status?: number; body: unknown };
+  onImport?: (body: Record<string, unknown>) => { status?: number; body: unknown };
+  onPutConnector?: (connectorId: string, body: Record<string, unknown>) => unknown;
+}
+
+async function mountPanel(options: HarnessOptions = {}) {
+  const state = { packages: [...(options.packages ?? [])] };
+  const requests: RecordedRequest[] = [];
+  const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push({ method, url, body });
+    if (url === `${control}/connector-packages/catalog` && method === "GET") {
+      return Response.json(options.catalog ?? catalogResponse);
+    }
+    if (url === `${control}/connector-packages` && method === "GET") {
+      return Response.json({ packages: state.packages });
+    }
+    if (url === `${control}/connector-packages/install` && method === "POST") {
+      const result = options.onInstall?.(body as { id: string; version?: string | null });
+      if (result) {
+        return Response.json(result.body, { status: result.status ?? 200 });
+      }
+      const version = (body as { version: string }).version;
+      const base =
+        version === "2.0.0"
+          ? { base_url: "https://billing-v2.example" }
+          : version === "1.0.0"
+            ? { base_url: "https://billing.example" }
+            : { base_url: "https://feed.example", auth_type: "none", id: "public-feed", name: "Public Feed" };
+      const installed = packageDto({
+        ...base,
+        version,
+        ...((body as { id: string }).id !== "billing" ? { id: (body as { id: string }).id } : {}),
+      });
+      state.packages.push(installed);
+      return Response.json({ ...installed, outcome: "installed" });
+    }
+    if (url === `${control}/connector-packages/import` && method === "POST") {
+      const result = options.onImport?.(body as Record<string, unknown>);
+      if (result) {
+        if ((result.status ?? 200) < 300) {
+          state.packages.push(result.body as Record<string, unknown>);
+        }
+        return Response.json(result.body, { status: result.status ?? 200 });
+      }
+      const imported = packageDto({
+        source: "custom",
+        id: (body as Record<string, unknown>).id as string,
+        version: (body as Record<string, unknown>).version as string,
+        base_url: (body as Record<string, unknown>).baseUrl as string,
+        auth_type: ((body as Record<string, unknown>).authType as string) ?? "none",
+        protocol: "openapi3",
+      });
+      state.packages.push(imported);
+      return Response.json({ ...imported, outcome: "installed" });
+    }
+    if (url.startsWith(`${control}/connector-packages/`) && method === "DELETE") {
+      const result = options.onUninstall?.(url);
+      if (result) {
+        if ((result.status ?? 200) < 300) {
+          const parts = url.split("/");
+          const source = parts[6];
+          const id = parts[7];
+          const version = parts[8];
+          state.packages = state.packages.filter(
+            (pkg) => !(pkg.source === source && pkg.id === id && pkg.version === version),
+          );
+        }
+        return Response.json(result.body, { status: result.status ?? 200 });
+      }
+      return Response.json({ source: "official", id: "billing", version: "1.0.0", removed: true });
+    }
+    if (url.startsWith(`${control}/connectors/`) && method === "PUT") {
+      const connectorId = decodeURIComponent(url.slice(`${control}/connectors/`.length));
+      const response = options.onPutConnector?.(connectorId, body as Record<string, unknown>) ?? {
+        connector_id: connectorId,
+        enabled: true,
+        transport: (body as Record<string, unknown>)?.transport ?? "package",
+      };
+      return Response.json(response);
+    }
+    return Response.json({ error: `unexpected fixture request: ${method} ${url}` }, { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+  const refresh = vi.fn(async (): Promise<void> => {});
+  const onSetCredential = vi.fn(
+    async (): Promise<CredentialMutationResult> => ({ reloadGeneration: 1 }),
+  );
+  const onOpenCredentials = vi.fn();
+  const onOpenBindings = vi.fn();
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  onTestFinished(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  await act(async () => {
+    root.render(
+      <ConnectorCatalogPanel
+        connection={connection}
+        existingConnectorIds={options.existingConnectorIds ?? []}
+        credentialStore={
+          options.credentialStore ?? {
+            profiles: [
+              { profile: "billing-bearer", kind: "bearer_token", configured: true, hasMaterial: true },
+            ],
+          }
+        }
+        onSetCredential={onSetCredential}
+        onRefreshConnectors={refresh}
+        onOpenCredentials={onOpenCredentials}
+        onOpenBindings={onOpenBindings}
+      />,
+    );
+  });
+  await flush();
+
+  async function flush() {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  async function click(text: string, scope: ParentNode = container) {
+    const buttons = Array.from(scope.querySelectorAll("button")).filter(
+      (button) => button.textContent?.trim() === text,
+    );
+    expect(buttons, text).toHaveLength(1);
+    await act(async () => {
+      buttons[0].click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  async function fill(selector: string, value: string) {
+    const input = container.querySelector<HTMLInputElement>(selector);
+    expect(input, selector).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  async function select(value: string, scope: ParentNode = container) {
+    const option = Array.from(scope.querySelectorAll("option")).find(
+      (item) => item.value === value,
+    );
+    expect(option, value).toBeTruthy();
+    const selectElement = option!.closest("select")!;
+    await act(async () => {
+      selectElement.value = value;
+      selectElement.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+
+  async function clickInRow(marker: string, text: string) {
+    const rows = Array.from(container.querySelectorAll(".settings-provider-row")).filter(
+      (row) => row.textContent?.includes(marker),
+    );
+    const buttons = rows
+      .flatMap((row) => Array.from(row.querySelectorAll("button")))
+      .filter((button) => button.textContent?.trim() === text);
+    expect(buttons, `${marker} / ${text}`).toHaveLength(1);
+    await act(async () => {
+      buttons[0].click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  return {
+    container,
+    fetchMock,
+    requests,
+    refresh,
+    onSetCredential,
+    onOpenCredentials,
+    onOpenBindings,
+    click,
+    fill,
+    select,
+    clickInRow,
+    flush,
+  };
+}
+
+beforeEach(() => {
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+});
+
+afterEach(() => {
+  document.body.innerHTML = "";
+});
+
+describe("ConnectorCatalogPanel", () => {
+  it("discovers the official catalog, installs an exact version, and refresh never upgrades", async () => {
+    const panel = await mountPanel();
+    expect(panel.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      `GET ${control}/connector-packages/catalog`,
+      `GET ${control}/connector-packages`,
+    ]);
+    expect(panel.container.textContent).toContain("Official connector catalog");
+    expect(panel.container.textContent).toContain("Catalog origin: https://holon.run");
+    expect(panel.container.textContent).toContain("Billing API");
+    expect(panel.container.textContent).toContain("No connector packages are installed yet.");
+    expect(panel.container.textContent).toContain("GET /invoices (listInvoices)");
+    expect(panel.container.textContent).toContain("POST /invoices (createInvoice)");
+
+    await panel.clickInRow("Billing API", "Install v1.0.0");
+    const installRequests = panel.requests.filter(
+      (request) => request.url === `${control}/connector-packages/install`,
+    );
+    expect(installRequests).toHaveLength(1);
+    expect(installRequests[0].method).toBe("POST");
+    expect(installRequests[0].body).toEqual({ id: "billing", version: "1.0.0" });
+    expect(JSON.stringify(installRequests[0].body)).not.toMatch(/token|secret|credential|profile/i);
+    expect(panel.container.textContent).toContain("billing v1.0.0: installed");
+    expect(panel.container.textContent).toContain("Installed");
+    // Installing stored only the package: no instance registration and no grant.
+    expect(panel.requests.some((request) => request.url.startsWith(`${control}/connectors`))).toBe(false);
+    expect(panel.requests.some((request) => request.url.includes("/binding"))).toBe(false);
+    expect(panel.refresh).not.toHaveBeenCalled();
+
+    const beforeRefresh = panel.requests.length;
+    await panel.click("Refresh catalog");
+    const refreshRequests = panel.requests.slice(beforeRefresh);
+    expect(refreshRequests.every((request) => request.method === "GET")).toBe(true);
+    expect(refreshRequests.some((request) => request.url.endsWith("/connector-packages/catalog"))).toBe(true);
+    expect(refreshRequests.some((request) => request.url.endsWith("/connector-packages/install"))).toBe(false);
+    expect(refreshRequests.some((request) => request.url.includes("/upgrade"))).toBe(false);
+    // v1.0.0 remains installed; v2.0.0 is still an explicit install option.
+    const billingRow = Array.from(panel.container.querySelectorAll(".settings-provider-row")).find(
+      (row) =>
+        row.textContent?.includes("Billing API") &&
+        row.textContent?.includes("Invoices and payments"),
+    )!;
+    const billingButtons = Array.from(billingRow.querySelectorAll("button")).map((button) =>
+      button.textContent?.trim(),
+    );
+    expect(billingButtons).toContain("Install v2.0.0");
+    expect(billingButtons).not.toContain("Install v1.0.0");
+    expect(billingRow.textContent).toContain("Installed");
+    expect(
+      Array.from(panel.container.querySelectorAll("button")).filter(
+        (button) => button.textContent?.trim() === "Install v1.0.0",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("registers an anonymous package instance without a credential profile", async () => {
+    const panel = await mountPanel({
+      packages: [
+        packageDto({
+          id: "public-feed",
+          name: "Public Feed",
+          summary: "Anonymous read-only feed",
+          base_url: "https://feed.example",
+          auth_type: "none",
+          version: "1.0.0",
+        }),
+      ],
+    });
+
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog).toBeTruthy();
+    expect(dialog.textContent).toContain("Configure connector instance");
+    expect(dialog.textContent).toContain("No auth");
+    expect(dialog.textContent).toContain("must not reference a credential profile");
+    expect(dialog.querySelector("select")).toBeNull();
+
+    await panel.click("Register instance", dialog);
+    const put = panel.requests.filter((request) => request.method === "PUT");
+    expect(put).toHaveLength(1);
+    expect(put[0].url).toBe(`${control}/connectors/public-feed`);
+    expect(put[0].body).toEqual({
+      transport: "package",
+      source: "official",
+      id: "public-feed",
+      version: "1.0.0",
+      enabled: true,
+    });
+    expect(JSON.stringify(put[0].body)).not.toContain("credential_profile");
+    expect(panel.container.querySelector('[role="dialog"]')).toBeNull();
+    expect(panel.container.textContent).toContain(
+      "Connector instance public-feed registered for public-feed v1.0.0. No agent is authorized yet.",
+    );
+    expect(panel.refresh).toHaveBeenCalledTimes(1);
+    expect(panel.requests.some((request) => request.url === `${control}/connector-packages/install`)).toBe(false);
+    expect(panel.requests.some((request) => request.url.includes("/binding"))).toBe(false);
+  });
+
+  it("requires a bearer credential profile in a separate step before registration", async () => {
+    const panel = await mountPanel({
+      packages: [packageDto()],
+      credentialStore: {
+        profiles: [{ profile: "other-oauth", kind: "oauth", configured: true }],
+      },
+    });
+
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("Bearer packages require a bearer_token profile");
+
+    await panel.click("Register instance", dialog);
+    expect(dialog.textContent).toContain(
+      "A bearer token credential profile is required for bearer packages.",
+    );
+    expect(panel.requests.some((request) => request.method === "PUT")).toBe(false);
+
+    await panel.fill('input[type="password"]', "billing-secret-token");
+    await panel.click("Save credential profile", dialog);
+    expect(panel.onSetCredential).toHaveBeenCalledTimes(1);
+    expect(panel.onSetCredential).toHaveBeenCalledWith(
+      "billing-bearer",
+      "bearer_token",
+      "billing-secret-token",
+    );
+    expect(dialog.textContent).toContain("Credential profile billing-bearer saved and selected.");
+    expect(panel.requests.some((request) => request.method === "PUT")).toBe(false);
+
+    await panel.click("Register instance", dialog);
+    const put = panel.requests.filter((request) => request.method === "PUT");
+    expect(put).toHaveLength(1);
+    expect(put[0].url).toBe(`${control}/connectors/billing`);
+    expect(put[0].body).toEqual({
+      transport: "package",
+      source: "official",
+      id: "billing",
+      version: "1.0.0",
+      enabled: true,
+      credential_profile: "billing-bearer",
+    });
+    // The credential value itself never enters the instance definition.
+    expect(JSON.stringify(put[0].body)).not.toContain("billing-secret-token");
+    expect(panel.container.textContent).toContain(
+      "Connector instance billing registered for billing v1.0.0. No agent is authorized yet.",
+    );
+  });
+
+  it("does not report a credential profile as saved when saving fails", async () => {
+    const panel = await mountPanel({
+      packages: [packageDto()],
+      credentialStore: { profiles: [] },
+    });
+
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    // The runtime store resolves with undefined when saving fails.
+    panel.onSetCredential.mockResolvedValueOnce(
+      undefined as unknown as CredentialMutationResult,
+    );
+    await panel.fill('input[type="password"]', "billing-secret-token");
+    await panel.click("Save credential profile", dialog);
+    expect(panel.onSetCredential).toHaveBeenCalledTimes(1);
+    expect(dialog.textContent).toContain("Saving the credential profile failed");
+    expect(dialog.textContent).not.toContain("saved and selected");
+
+    // Registration stays blocked: the profile was never configured.
+    await panel.click("Register instance", dialog);
+    expect(dialog.textContent).toContain(
+      "A bearer token credential profile is required for bearer packages.",
+    );
+    expect(panel.requests.some((request) => request.method === "PUT")).toBe(false);
+  });
+
+  it("clears the Manage bindings action when import or uninstall replaces the status message", async () => {
+    const panel = await mountPanel({
+      packages: [packageDto()],
+    });
+
+    function bindNowButtons(): HTMLButtonElement[] {
+      return Array.from(panel.container.querySelectorAll("button")).filter(
+        (button) => button.textContent?.trim() === "Manage bindings",
+      );
+    }
+
+    // Register an instance: the status message offers to manage bindings.
+    await panel.click("Configure instance");
+    let dialog = panel.container.querySelector('[role="dialog"]')!;
+    await panel.fill('input[type="password"]', "billing-secret-token");
+    await panel.click("Save credential profile", dialog);
+    await panel.click("Register instance", dialog);
+    expect(panel.container.textContent).toContain(
+      "Connector instance billing registered for billing v1.0.0.",
+    );
+    expect(bindNowButtons()).toHaveLength(1);
+
+    // An import replaces the status message without keeping the stale
+    // binding action of the just-registered instance.
+    await panel.click("Import custom package");
+    dialog = panel.container.querySelector('[role="dialog"]')!;
+    async function setByLabel(label: string, value: string) {
+      const element = Array.from(dialog.querySelectorAll("label")).find((item) =>
+        item.textContent?.includes(label),
+      );
+      expect(element, label).toBeTruthy();
+      const field = element!.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+        "input, textarea",
+      )!;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(
+          field instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype,
+          "value",
+        )!.set!;
+        setter.call(field, value);
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+    await setByLabel("Package id", "billing");
+    await setByLabel("Version", "1.0.1");
+    await setByLabel("Base URL", "https://billing-custom.example");
+    await setByLabel("OpenAPI document", '{ "openapi": "3.0.0" }');
+    await act(async () => {
+      dialog.querySelector("form")!.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await panel.flush();
+    expect(panel.container.textContent).toContain("billing v1.0.1: installed");
+    expect(bindNowButtons()).toHaveLength(0);
+    // The import modal stays open to show the result; close it before the
+    // uninstall step.
+    await panel.click("Close", dialog);
+
+    // The same applies to uninstall.
+    await panel.clickInRow("v1.0.0", "Uninstall");
+    dialog = panel.container.querySelector('[role="dialog"]')!;
+    await panel.click("Uninstall", dialog);
+    expect(panel.container.textContent).toContain("Uninstalled billing v1.0.0.");
+    expect(bindNowButtons()).toHaveLength(0);
+  });
+
+  it("rejects configuring an unsupported auth type instead of treating it as none", async () => {
+    const panel = await mountPanel({
+      packages: [packageDto({ id: "social", auth_type: "oauth", name: "Social API" })],
+    });
+
+    // Read-only display of the installed package stays available.
+    expect(panel.container.textContent).toContain("social");
+
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain(
+      "This GUI cannot configure auth type oauth during the transition",
+    );
+    expect(dialog.textContent).toContain(
+      "Only none and bearer packages can register instances"
+    );
+
+    const register = Array.from(dialog.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Register instance",
+    )!;
+    expect(register.disabled).toBe(true);
+
+    // A direct form submission (e.g. Enter key) never reaches the host.
+    const form = dialog.querySelector("form")!;
+    expect(dialog.querySelectorAll(".settings-error-banner")).toHaveLength(1);
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // The submit handler ran and surfaced the mapped rejection error.
+    expect(dialog.querySelectorAll(".settings-error-banner")).toHaveLength(2);
+    expect(panel.requests.some((request) => request.method === "PUT")).toBe(false);
+  });
+
+  it("suggests a non-conflicting instance id instead of taking over an existing connector", async () => {
+    const panel = await mountPanel({
+      packages: [packageDto()],
+      existingConnectorIds: ["billing"],
+    });
+
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    const instanceInput = dialog.querySelector<HTMLInputElement>('input[placeholder="billing"]')!;
+    expect(instanceInput.value).toBe("billing-2");
+    await panel.select("billing-bearer", dialog);
+    await panel.click("Register instance", dialog);
+
+    const put = panel.requests.filter((request) => request.method === "PUT");
+    expect(put.map((request) => request.url)).toEqual([`${control}/connectors/billing-2`]);
+    expect(put[0].body).toMatchObject({
+      transport: "package",
+      source: "official",
+      id: "billing",
+      version: "1.0.0",
+      credential_profile: "billing-bearer",
+    });
+  });
+
+  it("blocks uninstall while an instance references the package and removes only after release", async () => {
+    let blocked = true;
+    const panel = await mountPanel({
+      packages: [
+        packageDto({ version: "1.0.0" }),
+        packageDto({ version: "2.0.0", base_url: "https://billing-v2.example" }),
+      ],
+      onUninstall: (url) => {
+        if (blocked && url.endsWith("/official/billing/1.0.0")) {
+          return {
+            status: 409,
+            body: {
+              error:
+                "package official/billing/1.0.0 is referenced by connector instance(s) billing; remove or re-point them before uninstalling",
+              code: "package_in_use",
+            },
+          };
+        }
+        return { body: { source: "official", id: "billing", version: "1.0.0", removed: true } };
+      },
+    });
+
+    await panel.clickInRow("v1.0.0", "Uninstall");
+    let dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("Uninstall official/billing/1.0.0?");
+    await panel.click("Uninstall", dialog);
+    expect(panel.requests.filter((request) => request.method === "DELETE")).toHaveLength(1);
+    expect(dialog.textContent).toContain("referenced by connector instance(s) billing");
+    expect(panel.container.textContent).toContain("v1.0.0");
+    expect(panel.refresh).not.toHaveBeenCalled();
+
+    blocked = false;
+    await panel.click("Uninstall", dialog);
+    expect(panel.requests.filter((request) => request.method === "DELETE")).toHaveLength(2);
+    expect(panel.container.querySelector('[role="dialog"]')).toBeNull();
+    expect(panel.container.textContent).toContain("Uninstalled billing v1.0.0.");
+    const installedCard = panel.container.querySelectorAll(".settings-card")[1];
+    expect(installedCard.textContent).not.toContain("v1.0.0");
+    expect(installedCard.textContent).toContain("v2.0.0");
+  });
+
+  it("reports a damaged local package copy and disables registration for it", async () => {
+    const panel = await mountPanel({
+      packages: [packageDto({ lock_error: "package lock is unreadable" })],
+    });
+    expect(panel.container.textContent).toContain(
+      "Package copy is damaged: package lock is unreadable",
+    );
+    const configureButtons = Array.from(panel.container.querySelectorAll("button")).filter(
+      (button) => button.textContent?.trim() === "Configure instance",
+    );
+    expect(configureButtons).toHaveLength(1);
+    expect(configureButtons[0].disabled).toBe(true);
+  });
+
+  it("imports a same-name custom package without touching instances or the official catalog", async () => {
+    const panel = await mountPanel({
+      packages: [packageDto({ version: "1.0.0" })],
+    });
+    await panel.click("Import custom package");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("Import custom package");
+
+    async function setByLabel(label: string, value: string) {
+      const element = Array.from(dialog.querySelectorAll("label")).find((item) =>
+        item.textContent?.includes(label),
+      );
+      expect(element, label).toBeTruthy();
+      const field = element!.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+        "input, textarea",
+      )!;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(
+          field instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype,
+          "value",
+        )!.set!;
+        setter.call(field, value);
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+
+    await setByLabel("Package id", "billing");
+    await setByLabel("Version", "1.0.1");
+    await setByLabel("Base URL", "https://billing-custom.example");
+    await setByLabel("OpenAPI document", '{ "openapi": "3.0.0" }');
+    await act(async () => {
+      dialog.querySelector("form")!.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await panel.flush();
+
+    const importRequests = panel.requests.filter(
+      (request) => request.url === `${control}/connector-packages/import`,
+    );
+    expect(importRequests).toHaveLength(1);
+    expect(importRequests[0].method).toBe("POST");
+    expect(importRequests[0].body).toEqual({
+      id: "billing",
+      version: "1.0.1",
+      baseUrl: "https://billing-custom.example",
+      authType: "none",
+      document: '{ "openapi": "3.0.0" }',
+      name: null,
+      summary: null,
+    });
+
+    const installedCard = panel.container.querySelectorAll(".settings-card")[1];
+    expect(installedCard.textContent).toContain("Custom");
+    expect(installedCard.textContent).toContain("billing");
+    expect(installedCard.textContent).toContain("v1.0.1");
+    // The import never registers or refreshes instances, and the official
+    // catalog row keeps its own install entry.
+    expect(panel.refresh).not.toHaveBeenCalled();
+    expect(panel.requests.filter((request) => request.method === "PUT")).toHaveLength(0);
+  });
+
+  it("lists MCP stdio catalog entries with plugin metadata and rejects their GUI configuration", async () => {
+    const panel = await mountPanel({
+      catalog: {
+        origin: "https://holon.run",
+        connectors: [
+          {
+            id: "filesystem-tools",
+            name: "Filesystem Tools",
+            summary: "MCP stdio filesystem tools",
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "mcp",
+                base_url: "stdio://filesystem-tools",
+                auth_type: "none",
+                capabilities: ["mcp", "stdio"],
+                operations: [],
+                transport: "stdio",
+                plugin: { id: "holon-filesystem", version: "1.2.0" },
+              },
+            ],
+          },
+        ],
+      },
+      packages: [
+        packageDto({
+          source: "official",
+          id: "filesystem-tools",
+          protocol: "mcp",
+          base_url: "stdio://filesystem-tools",
+          auth_type: "none",
+        }),
+      ],
+    });
+
+    const catalogCard = panel.container.querySelectorAll(".settings-card")[0];
+    expect(catalogCard.textContent).toContain("mcp");
+    expect(catalogCard.textContent).toContain("stdio");
+    expect(catalogCard.textContent).toContain("holon-filesystem@1.2.0");
+
+    const installedCard = panel.container.querySelectorAll(".settings-card")[1];
+    expect(installedCard.textContent).toContain("MCP");
+
+    await panel.clickInRow("filesystem-tools", "Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain(
+      "MCP stdio packages need typed config and launch approval this GUI cannot drive yet",
+    );
+    const submitButton = Array.from(dialog.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Register instance",
+    );
+    expect(submitButton!.disabled).toBe(true);
+    expect(panel.requests.filter((request) => request.method === "PUT")).toHaveLength(0);
+  });
+});

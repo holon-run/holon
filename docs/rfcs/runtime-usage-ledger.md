@@ -98,11 +98,18 @@ still be deleted without an ownership decision.
 
 ## Read surface
 
-`RuntimeDb::append_usage_attempts` writes rows; `RuntimeDb::usage_daily_totals`
-returns per-day totals with `attempts`, `reported_attempts`,
-`missing_attempts`, and per-field token sums restricted to reported rows.
-`RuntimeDb::usage_attempt_count` reports row counts. Presentation, pricing, and
-cross-instance aggregation are out of scope for this contract.
+`RuntimeDb::enqueue_usage_attempts` micro-batches live turn attempt writes off
+the synchronous turn commit path (`250ms` window or `64` rows) so provider
+telemetry does not serialize behind foreground turn transactions on the writer
+queue; `RuntimeDb::append_usage_attempts` enqueues and waits for commit; and
+`RuntimeDb::flush_usage_attempts` drains any buffered rows before
+`usage_daily_totals`, `usage_attempt_count`, WAL checkpoints, verified backups,
+retention passes, host shutdown, and `RuntimeDb` drop.
+`RuntimeDb::usage_daily_totals` returns per-day totals with `attempts`,
+`reported_attempts`, `missing_attempts`, and per-field token sums restricted to
+reported rows. `RuntimeDb::usage_attempt_count` reports row counts.
+Presentation, pricing, and cross-instance aggregation are out of scope for this
+contract.
 
 ## Verification
 

@@ -180,12 +180,18 @@ export function ConnectorEditorModal({
         } else {
           setCredSaving(true);
           try {
-            await onCreateCredential(
+            const result = await onCreateCredential(
               credPayload.profile,
               credPayload.kind,
               credPayload.material,
               credPayload.options,
             );
+            if (!result) {
+              // The runtime store records the failure globally and resolves
+              // with undefined; the profile was not saved.
+              setFormError(t("settings.connectors.package.profileSaveFailed"));
+              return;
+            }
             effectiveDraft = { ...draft, credentialProfile: credPayload.profile };
           } catch (error) {
             setFormError(error instanceof Error ? error.message : String(error));
@@ -230,7 +236,13 @@ export function ConnectorEditorModal({
     }
     setCredSaving(true);
     try {
-      await onCreateCredential(built.profile, built.kind, built.material, built.options);
+      const result = await onCreateCredential(built.profile, built.kind, built.material, built.options);
+      if (!result) {
+        // The runtime store records the failure globally and resolves with
+        // undefined; the profile was not saved.
+        setCredError(t("settings.connectors.package.profileSaveFailed"));
+        return;
+      }
       setDraft((prev) => ({ ...prev, credentialProfile: built.profile }));
       setInlineCredOpen(false);
     } catch (error) {

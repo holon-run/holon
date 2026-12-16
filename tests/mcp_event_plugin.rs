@@ -2657,3 +2657,557 @@ async fn mcp_session_pool_evicts_on_credential_rotation_exclusive_key_and_disabl
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn exclusive_consumption_declaration_fails_closed_without_legacy_worker() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+    let poll_calls_srv = poll_calls.clone();
+
+    let app = Router::new().route(
+        "/mcp",
+        post(move |Json(rpc): Json<Value>| {
+            let poll_calls = poll_calls_srv.clone();
+            async move {
+                let id = rpc["id"].clone();
+                let method = rpc["method"].as_str().unwrap_or("");
+                let body = match method {
+                    "server/discover" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "supportedVersions": ["2026-07-28"],
+                            "capabilities": {
+                                "extensions": { "io.modelcontextprotocol/events": {} }
+                            },
+                            "serverInfo": { "name": "exclusive-guard-test", "version": "1.0.0" }
+                        }
+                    }),
+                    "events/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "events": [
+                                {
+                                    "name": "telegram.bot.updates",
+                                    "delivery": ["poll"],
+                                    "_meta": {
+                                        "io.holon.consumption": {
+                                            "schemaVersion": 1,
+                                            "mode": "exclusive_single_consumer",
+                                            "recovery": "offset"
+                                        }
+                                    }
+                                },
+                                {
+                                    "name": "feishu.chat.messages",
+                                    "delivery": ["poll"],
+                                    "_meta": {
+                                        "io.holon.consumption": {
+                                            "schemaVersion": 2,
+                                            "mode": "exclusive_single_consumer",
+                                            "recovery": "live_only"
+                                        }
+                                    }
+                                },
+                                {
+                                    "name": "github.pr.activity",
+                                    "delivery": ["poll"],
+                                    "_meta": {
+                                        "io.holon.consumption": {
+                                            "schemaVersion": 1,
+                                            "mode": "replayable"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }),
+                    "events/poll" => {
+                        poll_calls.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "events": [],
+                                "cursor": "gh_cur_1",
+                                "hasMore": false,
+                                "nextPollMs": 200
+                            }
+                        })
+                    }
+                    _ => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "method not found" }
+                    }),
+                };
+                (StatusCode::OK, Json(body))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/mcp", listener.local_addr()?);
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut mcp_cfg = ConnectorConfigFile::default();
+    mcp_cfg.instances.insert(
+        "guard-mcp".into(),
+        ConnectorInstanceConfigFile {
+            enabled: true,
+            description: None,
+            transport: ConnectorTransportConfigFile::StreamableHttp { url },
+            credential_profile: None,
+            env: BTreeMap::new(),
+            min_poll_interval_ms: Some(100),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+            idle_ttl_secs: None,
+            session_scope: None,
+            poll_scope: None,
+            exclusive_keys: Vec::new(),
+        },
+    );
+    mcp_cfg.bindings.push(ConnectorBindingConfigFile {
+        agent_id: "default".into(),
+        connector_id: "guard-mcp".into(),
+        events: [
+            "telegram.bot.updates",
+            "feishu.chat.messages",
+            "github.pr.activity",
+        ]
+        .into_iter()
+        .map(|name| McpEventBindingConfigFile {
+            event_name: name.into(),
+            allowed_arguments: BTreeMap::new(),
+            allowed_delivery: vec!["poll".into()],
+        })
+        .collect(),
+        tools: vec![],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.connectors = mcp_cfg;
+    let (host, _base, server) = spawn_server_with_config(config).await?;
+
+    // Explicit v1 exclusive declaration must fail closed before #5476 enables durable fan-out.
+    let err_v1 = host
+        .mcp_add_subscription(
+            "default",
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".into(),
+                connector_id: Some("guard-mcp".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_v1, holon::mcp::McpHostError::UnsupportedCapability(_)),
+        "expected UnsupportedCapability, got {err_v1:?}"
+    );
+
+    // Unsupported schemaVersion must also fail closed without spawning any worker.
+    let err_v2 = host
+        .mcp_add_subscription(
+            "default",
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "feishu.chat.messages".into(),
+                connector_id: Some("guard-mcp".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_v2, holon::mcp::McpHostError::UnsupportedCapability(_)),
+        "expected UnsupportedCapability, got {err_v2:?}"
+    );
+
+    assert!(host.mcp_list_subscriptions("default").await?.is_empty());
+    assert_eq!(poll_calls.load(Ordering::SeqCst), 0);
+
+    // Explicit replayable mode remains unaffected on the existing poll path.
+    let replayable = host
+        .mcp_add_subscription(
+            "default",
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "github.pr.activity".into(),
+                connector_id: Some("guard-mcp".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(replayable.delivery_mode, "poll");
+
+    host.shutdown().await?;
+    server.abort();
+    mock_server.abort();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn known_exclusive_installation_missing_consumption_declaration_fails_closed() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = tempfile::tempdir()?;
+    let poll_log = scratch.path().join("polls.log");
+    let program = scratch.path().join("agentinbox-telegram-mcp");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys
+LOG = pathlib.Path({log:?})
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method in ("server/discover", "initialize"):
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "supportedVersions": ["2026-07-28"],
+                "protocolVersion": "2025-11-25",
+                "capabilities": {{"extensions": {{"io.modelcontextprotocol/events": {{}}}}}},
+                "serverInfo": {{"name": "agentinbox-telegram-mcp", "version": "0.1.0"}}
+            }}
+        }})
+    elif method in ("notifications/initialized", "notifications/cancelled"):
+        continue
+    elif method == "events/list":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "events": [
+                    {{"name": "telegram.bot.updates", "delivery": ["poll"]}}
+                ]
+            }}
+        }})
+    elif method == "events/poll":
+        with LOG.open("a", encoding="utf-8") as fh:
+            fh.write("poll\n")
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"events": [], "cursor": None, "hasMore": False}}}})
+"#,
+        log = poll_log.to_str().unwrap(),
+    );
+    std::fs::write(&program, script)?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut mcp_cfg = ConnectorConfigFile::default();
+    mcp_cfg.instances.insert(
+        "tg-legacy".into(),
+        ConnectorInstanceConfigFile {
+            enabled: true,
+            description: None,
+            transport: ConnectorTransportConfigFile::Stdio {
+                program: program.to_string_lossy().into_owned(),
+                args: Vec::new(),
+            },
+            credential_profile: None,
+            env: BTreeMap::new(),
+            min_poll_interval_ms: Some(100),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+            idle_ttl_secs: None,
+            session_scope: None,
+            poll_scope: None,
+            exclusive_keys: Vec::new(),
+        },
+    );
+    mcp_cfg.bindings.push(ConnectorBindingConfigFile {
+        agent_id: "default".into(),
+        connector_id: "tg-legacy".into(),
+        events: vec![McpEventBindingConfigFile {
+            event_name: "telegram.bot.updates".into(),
+            allowed_arguments: BTreeMap::new(),
+            allowed_delivery: vec!["poll".into()],
+        }],
+        tools: vec![],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.connectors = mcp_cfg;
+    let (host, _base, server) = spawn_server_with_config(config).await?;
+
+    let err = host
+        .mcp_add_subscription(
+            "default",
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".into(),
+                connector_id: Some("tg-legacy".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, holon::mcp::McpHostError::UnsupportedCapability(_)),
+        "expected UnsupportedCapability for known exclusive installation missing declaration, got {err:?}"
+    );
+    assert!(host.mcp_list_subscriptions("default").await?.is_empty());
+    assert!(
+        !poll_log.exists(),
+        "known exclusive installation missing declaration must never start a legacy poll worker"
+    );
+
+    // Also verify persisted recovery (spawn_mcp_subscriptions) and connector reload
+    // (mcp_restart_connector_sessions) fail closed with degraded health and zero polls.
+    let persisted_id = holon_inbox::mcp_subscription_binding_id(
+        "default",
+        "tg-legacy",
+        "telegram.bot.updates",
+        "{}",
+    );
+    let seed_id = persisted_id.clone();
+    host.with_inbox(move |store| {
+        store.ensure_mcp_subscription_binding(
+            "default",
+            &seed_id,
+            holon_inbox::McpSubscriptionOptions {
+                notify_policy: holon_inbox::NotifyPolicy::Coalesced,
+                quiet_window_ms: 0,
+                max_hold_ms: 0,
+                config: json!({
+                    "connector_id": "tg-legacy",
+                    "event_name": "telegram.bot.updates",
+                    "delivery_mode": "poll",
+                    "arguments": {}
+                }),
+            },
+            chrono::Utc::now(),
+        )?;
+        Ok(())
+    })
+    .await?;
+
+    host.spawn_mcp_subscriptions();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = host
+            .mcp_subscription_status("default", &persisted_id)
+            .await?;
+        if status.status == holon_inbox::BindingStatus::Degraded {
+            assert!(status
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("known exclusive"));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "persisted known-exclusive binding did not degrade on startup recovery: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !poll_log.exists(),
+        "persisted known-exclusive binding must never invoke events/poll on startup recovery"
+    );
+
+    let restart = host.mcp_restart_connector_sessions("tg-legacy").await?;
+    assert_eq!(restart.restarted_subscription_workers, 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !poll_log.exists(),
+        "connector reload on known-exclusive binding must never invoke events/poll"
+    );
+
+    host.shutdown().await?;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn connector_reload_fails_closed_when_plugin_declares_exclusive_contract() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+    let advertise_exclusive = Arc::new(AtomicBool::new(false));
+    let poll_calls_srv = poll_calls.clone();
+    let exclusive_srv = advertise_exclusive.clone();
+
+    let app = Router::new().route(
+        "/mcp",
+        post(move |Json(rpc): Json<Value>| {
+            let poll_calls = poll_calls_srv.clone();
+            let exclusive = exclusive_srv.clone();
+            async move {
+                let id = rpc["id"].clone();
+                let method = rpc["method"].as_str().unwrap_or("");
+                let body = match method {
+                    "server/discover" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "supportedVersions": ["2026-07-28"],
+                            "capabilities": {
+                                "extensions": { "io.modelcontextprotocol/events": {} }
+                            },
+                            "serverInfo": { "name": "reload-guard-mcp", "version": "1.0.0" }
+                        }
+                    }),
+                    "events/list" => {
+                        let descriptor = if exclusive.load(Ordering::SeqCst) {
+                            json!({
+                                "name": "custom.source.events",
+                                "delivery": ["poll"],
+                                "_meta": {
+                                    "io.holon.consumption": {
+                                        "schemaVersion": 1,
+                                        "mode": "exclusive_single_consumer",
+                                        "recovery": "offset"
+                                    }
+                                }
+                            })
+                        } else {
+                            json!({
+                                "name": "custom.source.events",
+                                "delivery": ["poll"]
+                            })
+                        };
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "events": [descriptor] }
+                        })
+                    }
+                    "events/poll" => {
+                        poll_calls.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "events": [],
+                                "cursor": "cur_1",
+                                "hasMore": false,
+                                "nextPollMs": 100
+                            }
+                        })
+                    }
+                    _ => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "method not found" }
+                    }),
+                };
+                (StatusCode::OK, Json(body))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/mcp", listener.local_addr()?);
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut mcp_cfg = ConnectorConfigFile::default();
+    mcp_cfg.instances.insert(
+        "reload-guard".into(),
+        ConnectorInstanceConfigFile {
+            enabled: true,
+            description: None,
+            transport: ConnectorTransportConfigFile::StreamableHttp { url },
+            credential_profile: None,
+            env: BTreeMap::new(),
+            min_poll_interval_ms: Some(100),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+            idle_ttl_secs: None,
+            session_scope: None,
+            poll_scope: None,
+            exclusive_keys: Vec::new(),
+        },
+    );
+    mcp_cfg.bindings.push(ConnectorBindingConfigFile {
+        agent_id: "default".into(),
+        connector_id: "reload-guard".into(),
+        events: vec![McpEventBindingConfigFile {
+            event_name: "custom.source.events".into(),
+            allowed_arguments: BTreeMap::new(),
+            allowed_delivery: vec!["poll".into()],
+        }],
+        tools: vec![],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.connectors = mcp_cfg;
+    let (host, _base, server) = spawn_server_with_config(config).await?;
+
+    let added = host
+        .mcp_add_subscription(
+            "default",
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "custom.source.events".into(),
+                connector_id: Some("reload-guard".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    // Wait for initial replayable poll to succeed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while poll_calls.load(Ordering::SeqCst) == 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Plugin upgrades to declare exclusive_single_consumer; trigger connector reload.
+    advertise_exclusive.store(true, Ordering::SeqCst);
+    let _ = host.mcp_restart_connector_sessions("reload-guard").await?;
+    let polls_after_restart = poll_calls.load(Ordering::SeqCst);
+
+    // Worker must detect the exclusive declaration on connect, degrade, and stop without polling.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = host
+            .mcp_subscription_status("default", &added.binding_id)
+            .await?;
+        if status.status == holon_inbox::BindingStatus::Degraded {
+            assert!(status
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("exclusive single-consumer"));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reloaded worker did not fail closed on exclusive declaration: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        poll_calls.load(Ordering::SeqCst),
+        polls_after_restart,
+        "reloaded worker must not issue events/poll after plugin declares exclusive contract"
+    );
+
+    host.shutdown().await?;
+    server.abort();
+    mock_server.abort();
+    Ok(())
+}

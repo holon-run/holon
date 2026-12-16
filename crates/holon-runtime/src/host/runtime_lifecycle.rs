@@ -189,6 +189,26 @@ impl RuntimeHost {
             mutation_error.get_or_insert(error);
         }
         self.inner.context_resources.join_writers().await?;
+        let usage_flush = tokio::task::spawn_blocking({
+            let db = self.inner.runtime_db.clone();
+            move || db.flush_usage_attempts()
+        })
+        .await;
+        match usage_flush {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    error = %error,
+                    "runtime usage attempt batch flush failed during host shutdown"
+                );
+                mutation_error.get_or_insert(error);
+            }
+            Err(error) => {
+                let error = anyhow::Error::from(error)
+                    .context("joining runtime usage attempt flush during host shutdown");
+                mutation_error.get_or_insert(error);
+            }
+        }
         {
             let mut registry = self.inner.runtimes.write().await;
             registry.phase = HostRuntimePhase::Closed;

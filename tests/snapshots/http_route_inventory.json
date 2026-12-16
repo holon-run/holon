@@ -4702,6 +4702,28 @@
   },
   {
     "method": "put",
+    "path": "/api/control/connectors/{connector_id}/launch-approval",
+    "handler": "definition_set_launch_approval",
+    "operation_id": "setConnectorLaunchApproval",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorLaunchApprovalRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "put",
     "path": "/api/control/runtime/credentials/{profile}",
     "handler": "set_credential",
     "operation_id": "setRuntimeCredential",

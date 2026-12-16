@@ -1,0 +1,483 @@
+import type {
+  ConnectorCatalogEntry,
+  ConnectorCatalogVersion,
+  ConnectorDefinitionConfig,
+  ConnectorPackageSource,
+  ConnectorSwitchConfirmations,
+  ConnectorSwitchDiff,
+  ConnectorSwitchRequest,
+  CredentialProfileStatus,
+  InstalledConnectorPackage,
+} from "../../../runtime/types";
+import { validateConnectorId } from "./connector-form-helpers";
+
+export function isAnonymousPackageAuth(authType: string): boolean {
+  return authType === "none";
+}
+
+/**
+ * Transition guard: auth types this GUI can configure and confirm today.
+ * Any other auth type must be rejected explicitly instead of silently
+ * behaving like an anonymous package.
+ */
+export const SUPPORTED_PACKAGE_AUTH_TYPES: readonly string[] = ["none", "bearer"];
+
+export function isSupportedPackageAuth(authType: string): boolean {
+  return SUPPORTED_PACKAGE_AUTH_TYPES.includes(authType);
+}
+
+/**
+ * Transition guard: MCP stdio packages (S5) need plugin launch approval and
+ * typed config this GUI cannot drive yet. Their instances and version
+ * switches stay CLI-managed; the GUI still lists and installs them.
+ */
+export function isMcpPackageProtocol(protocol: string | null | undefined): boolean {
+  return protocol === "mcp";
+}
+
+/** Sentinel error for packages whose auth type the GUI cannot configure yet. */
+export const UNSUPPORTED_PACKAGE_AUTH_ERROR = "unsupported_package_auth_type";
+
+/** Mirror of the host's package id segment rules; the host stays authoritative. */
+export function validateImportPackageId(id: string): string | null {
+  const valid =
+    id.length > 0 &&
+    id.length <= 128 &&
+    /^[a-z0-9-]+$/.test(id) &&
+    !id.startsWith("-") &&
+    !id.endsWith("-") &&
+    !id.includes("--");
+  return valid ? null : "invalid_import_package_id";
+}
+
+/** Mirror of the host's locked MAJOR.MINOR.PATCH rule; the host stays authoritative. */
+export function validateImportPackageVersion(version: string): string | null {
+  const parts = version.split(".");
+  const valid =
+    parts.length === 3 &&
+    parts.every((part) => part.length > 0 && part.length <= 9 && /^\d+$/.test(part));
+  return valid ? null : "invalid_import_package_version";
+}
+
+function parseAnonymousHttpUrl(value: string): URL | null {
+  if (!value || !/^[\x21-\x7E]+$/.test(value)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname;
+  const loopback =
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "[::1]" ||
+    /^127\.\d+\.\d+\.\d+$/.test(host);
+  const anonymousHttp =
+    (parsed.protocol === "https:" || (parsed.protocol === "http:" && loopback)) &&
+    parsed.username === "" &&
+    parsed.password === "";
+  return anonymousHttp ? parsed : null;
+}
+
+/**
+ * Package base URL: anonymous HTTPS (or loopback HTTP) with no query or
+ * fragment, mirroring the host's `validate_package_target` rule for
+ * imported package targets. Client-side pre-check only; the host decides
+ * finally.
+ */
+export function validateImportHttpUrl(value: string): string | null {
+  const parsed = parseAnonymousHttpUrl(value);
+  return parsed && !parsed.search && !parsed.hash ? null : "invalid_import_url";
+}
+
+/**
+ * Import (document fetch) URL: anonymous HTTPS (or loopback HTTP) without
+ * embedded credentials, mirroring the host's `fetch_anonymous_document`.
+ * Query and fragment are allowed — the host uses them only for the one-shot
+ * fetch and strips them before anything is persisted. Client-side pre-check
+ * only; the host decides finally.
+ */
+export function validateImportDocumentUrl(value: string): string | null {
+  return parseAnonymousHttpUrl(value) ? null : "invalid_import_document_url";
+}
+
+/**
+ * Build the custom import request from a validated draft, or an error key.
+ * Exactly one entrance is sent; the browser file entrance is submitted as
+ * the document text because the daemon never receives a browser file path.
+ */
+export function buildCustomImportRequest(input: {
+  id: string;
+  version: string;
+  baseUrl: string;
+  authType: "none" | "bearer";
+  entrance: "paste" | "file" | "url";
+  document?: string;
+  url?: string;
+  name?: string;
+  summary?: string;
+}):
+  | {
+      id: string;
+      version: string;
+      baseUrl: string;
+      authType: "none" | "bearer";
+      entrance: "paste" | "file" | "url";
+      document?: string;
+      url?: string;
+      name?: string;
+      summary?: string;
+    }
+  | { error: string } {
+  const id = input.id.trim();
+  const version = input.version.trim();
+  const baseUrl = input.baseUrl.trim();
+  const idError = validateImportPackageId(id);
+  if (idError) return { error: idError };
+  const versionError = validateImportPackageVersion(version);
+  if (versionError) return { error: versionError };
+  const baseUrlError = validateImportHttpUrl(baseUrl);
+  if (baseUrlError) return { error: baseUrlError };
+  if (input.entrance === "url") {
+    const url = (input.url ?? "").trim();
+    const urlError = validateImportDocumentUrl(url);
+    if (urlError) return { error: urlError };
+    return {
+      id,
+      version,
+      baseUrl,
+      authType: input.authType,
+      entrance: "url",
+      url,
+      ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+      ...(input.summary?.trim() ? { summary: input.summary.trim() } : {}),
+    };
+  }
+  const document = (input.document ?? "").trim();
+  if (!document) return { error: "import_document_required" };
+  return {
+    id,
+    version,
+    baseUrl,
+    authType: input.authType,
+    entrance: input.entrance,
+    document,
+    ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+    ...(input.summary?.trim() ? { summary: input.summary.trim() } : {}),
+  };
+}
+
+/**
+ * Transition guard for version switches: both the pinned current version and
+ * the selected target must use GUI-configurable auth before a confirming
+ * request can be built. Returns the offending auth type, or null when the
+ * switch is confirmable. A same-type switch without an authChange is checked
+ * the same way; auth types the GUI cannot observe stay backend-authoritative.
+ */
+export function unsupportedSwitchAuthType(
+  currentAuthType: string | null | undefined,
+  targetAuthType: string | null | undefined,
+): string | null {
+  if (currentAuthType && !isSupportedPackageAuth(currentAuthType)) return currentAuthType;
+  if (targetAuthType && !isSupportedPackageAuth(targetAuthType)) return targetAuthType;
+  return null;
+}
+
+export function packageRequiresBearerAuth(authType: string): boolean {
+  return authType === "bearer";
+}
+
+/** Configured bearer_token profiles a package instance may reference. */
+export function compatibleBearerProfiles(
+  profiles: readonly CredentialProfileStatus[],
+): CredentialProfileStatus[] {
+  return profiles.filter((profile) => profile.configured && profile.kind === "bearer_token");
+}
+
+export function packageDefinitionOf(
+  definition: ConnectorDefinitionConfig | null | undefined,
+): { source: ConnectorPackageSource; id: string; version: string } | null {
+  if (definition?.transport === "package") {
+    return { source: definition.source, id: definition.id, version: definition.version };
+  }
+  return null;
+}
+
+/** Suggest an unused instance id; the host rejects conflicting instances. */
+export function defaultPackageInstanceId(
+  packageId: string,
+  existingConnectorIds: readonly string[],
+): string {
+  const taken = new Set(existingConnectorIds);
+  if (!taken.has(packageId)) return packageId;
+  for (let index = 2; index < 100; index += 1) {
+    const candidate = `${packageId}-${index}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${packageId}-${existingConnectorIds.length + 1}`;
+}
+
+export interface PackageInstanceBuildResult {
+  connectorId: string;
+  definition?: ConnectorDefinitionConfig;
+  error?: string;
+}
+
+/**
+ * Build the instance registration definition for an installed package.
+ * Installing or registering never grants tools; credentials stay referenced
+ * by profile name only, and anonymous packages must not reference a profile.
+ */
+export function buildPackageInstanceDefinition(input: {
+  connectorId: string;
+  pkg: Pick<InstalledConnectorPackage, "source" | "id" | "version" | "authType">;
+  credentialProfile?: string;
+  enabled?: boolean;
+  description?: string;
+}): PackageInstanceBuildResult {
+  const connectorId = input.connectorId.trim();
+  const idError = validateConnectorId(connectorId);
+  if (idError) return { connectorId, error: idError };
+  // Unsupported auth must never fall through as an anonymous registration.
+  if (!isSupportedPackageAuth(input.pkg.authType)) {
+    return { connectorId, error: UNSUPPORTED_PACKAGE_AUTH_ERROR };
+  }
+  const profile = (input.credentialProfile ?? "").trim();
+  if (packageRequiresBearerAuth(input.pkg.authType) && !profile) {
+    return {
+      connectorId,
+      error: "A bearer token credential profile is required for bearer packages.",
+    };
+  }
+  if (isAnonymousPackageAuth(input.pkg.authType) && profile) {
+    return { connectorId, error: "An anonymous package cannot reference a credential profile." };
+  }
+  const description = input.description?.trim();
+  return {
+    connectorId,
+    definition: {
+      transport: "package",
+      source: input.pkg.source,
+      id: input.pkg.id,
+      version: input.pkg.version,
+      enabled: input.enabled ?? true,
+      ...(description ? { description } : {}),
+      ...(profile ? { credential_profile: profile } : {}),
+    },
+  };
+}
+
+function parseSemver(version: string): [number, number, number] | null {
+  const parts = version.split(".");
+  if (parts.length !== 3 || parts.some((part) => !/^\d+$/.test(part))) return null;
+  return [Number(parts[0]), Number(parts[1]), Number(parts[2])];
+}
+
+function compareVersions(left: string, right: string): number {
+  const l = parseSemver(left);
+  const r = parseSemver(right);
+  if (l && r) {
+    for (let index = 0; index < 3; index += 1) {
+      if (l[index] !== r[index]) return l[index] - r[index];
+    }
+    return 0;
+  }
+  return left.localeCompare(right);
+}
+
+/** Newer catalog versions only; refreshing the catalog never upgrades by itself. */
+export function upgradeTargets(
+  currentVersion: string,
+  catalogEntry: ConnectorCatalogEntry | undefined,
+): ConnectorCatalogVersion[] {
+  if (!catalogEntry) return [];
+  return catalogEntry.versions
+    .filter((version) => compareVersions(version.version, currentVersion) > 0)
+    .slice()
+    .sort((a, b) => compareVersions(b.version, a.version));
+}
+
+/**
+ * Locally imported versions of the same package newer than the current one.
+ * A custom-source switch never consults the official catalog (host
+ * semantics: the target must already be imported), so its upgrade targets
+ * come from the local store.
+ */
+export function localUpgradeTargets(
+  current: { source: string; id: string; version: string } | null,
+  packages: readonly InstalledConnectorPackage[],
+): InstalledConnectorPackage[] {
+  if (!current) return [];
+  return packages
+    .filter(
+      (pkg) =>
+        pkg.source === current.source &&
+        pkg.id === current.id &&
+        compareVersions(pkg.version, current.version) > 0 &&
+        !pkg.lockError,
+    )
+    .slice()
+    .sort((a, b) => compareVersions(b.version, a.version));
+}
+
+/** Already installed versions of the same package that can be rolled back to. */
+export function rollbackTargets(
+  current: { source: string; id: string; version: string } | null,
+  packages: readonly InstalledConnectorPackage[],
+): InstalledConnectorPackage[] {
+  if (!current) return [];
+  // Custom packages roll back to older imported versions only (newer
+  // imported versions are offered as upgrades); official packages roll back
+  // to any other installed version, mirroring the host.
+  const custom = current.source === "custom";
+  return packages
+    .filter(
+      (pkg) =>
+        pkg.source === current.source &&
+        pkg.id === current.id &&
+        (custom
+          ? compareVersions(pkg.version, current.version) < 0
+          : pkg.version !== current.version) &&
+        !pkg.lockError,
+    )
+    .slice()
+    .sort((a, b) => compareVersions(b.version, a.version));
+}
+
+export interface SwitchConfirmationDraft {
+  confirmTarget: boolean;
+  confirmAuth: boolean;
+  credentialProfile: string;
+  allowedOperations: string[];
+}
+
+export function emptySwitchConfirmationDraft(): SwitchConfirmationDraft {
+  return { confirmTarget: false, confirmAuth: false, credentialProfile: "", allowedOperations: [] };
+}
+
+export interface RequiredSwitchConfirmations {
+  target: boolean;
+  auth: boolean;
+  credential: boolean;
+  allowOperations: string[];
+}
+
+export function requiredSwitchConfirmations(
+  confirmations: ConnectorSwitchConfirmations | null | undefined,
+): RequiredSwitchConfirmations {
+  return {
+    target: confirmations?.target ?? false,
+    auth: confirmations?.auth ?? false,
+    credential: confirmations?.credential ?? false,
+    allowOperations: confirmations?.allowOperations ?? [],
+  };
+}
+
+export function canCommitSwitch(
+  confirmations: ConnectorSwitchConfirmations | null | undefined,
+  draft: SwitchConfirmationDraft,
+): boolean {
+  const required = requiredSwitchConfirmations(confirmations);
+  if (required.target && !draft.confirmTarget) return false;
+  if (required.auth && !draft.confirmAuth) return false;
+  if (required.credential && !draft.credentialProfile.trim()) return false;
+  if (required.allowOperations.length > 0) {
+    const selected = new Set(draft.allowedOperations);
+    if (!required.allowOperations.every((operation) => selected.has(operation))) return false;
+  }
+  return true;
+}
+
+export function buildSwitchRequest(input: {
+  targetVersion: string;
+  latest?: boolean;
+  confirm: boolean;
+  diff?: ConnectorSwitchDiff | null;
+  confirmations?: ConnectorSwitchConfirmations | null;
+  draft: SwitchConfirmationDraft;
+  currentAuthType?: string | null;
+  targetAuthType?: string | null;
+}): ConnectorSwitchRequest | null {
+  // A confirming request is never built for auth the GUI cannot confirm;
+  // previews stay read-only and unaffected.
+  if (input.confirm && unsupportedSwitchAuthType(input.currentAuthType, input.targetAuthType)) {
+    return null;
+  }
+  if (!input.confirm) {
+    return { to: input.targetVersion, latest: input.latest ?? false, confirm: false };
+  }
+  const required = requiredSwitchConfirmations(input.confirmations);
+  const request: ConnectorSwitchRequest = {
+    to: input.targetVersion,
+    latest: input.latest ?? false,
+    confirm: true,
+    allowOperations: required.allowOperations.filter((operation) =>
+      input.draft.allowedOperations.includes(operation),
+    ),
+  };
+  if (required.target) {
+    request.confirmTarget = input.diff?.targetChange?.to ?? null;
+  }
+  if (required.auth) {
+    request.confirmAuth = input.diff?.authChange?.to ?? null;
+  }
+  if (required.credential) {
+    request.credential = input.draft.credentialProfile.trim();
+  }
+  return request;
+}
+
+export interface SwitchPlanSnapshot {
+  connectorVersion: string;
+  credentialProfile: string | null;
+  bindingsSignature: string;
+}
+
+export function switchBindingsSignature(
+  bindings: readonly {
+    agentId: string;
+    tools: readonly string[];
+    events?: readonly { eventName: string }[];
+  }[],
+): string {
+  return bindings
+    .map(
+      (binding) =>
+        `${binding.agentId}|${[...binding.tools].sort().join(",")}|${(binding.events ?? [])
+          .map((event) => event.eventName)
+          .sort()
+          .join(",")}`,
+    )
+    .sort()
+    .join(";");
+}
+
+export function switchPlanSnapshot(input: {
+  version: string;
+  credentialProfile: string | null;
+  bindings: readonly {
+    agentId: string;
+    tools: readonly string[];
+    events?: readonly { eventName: string }[];
+  }[];
+}): SwitchPlanSnapshot {
+  return {
+    connectorVersion: input.version,
+    credentialProfile: input.credentialProfile,
+    bindingsSignature: switchBindingsSignature(input.bindings),
+  };
+}
+
+/** A reviewed plan is stale when the instance moved since it was computed. */
+export function isSwitchPlanStale(
+  planned: SwitchPlanSnapshot | null,
+  current: SwitchPlanSnapshot,
+): boolean {
+  if (!planned) return false;
+  return (
+    planned.connectorVersion !== current.connectorVersion ||
+    planned.credentialProfile !== current.credentialProfile ||
+    planned.bindingsSignature !== current.bindingsSignature
+  );
+}

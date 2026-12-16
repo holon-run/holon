@@ -17,8 +17,10 @@
 //! HTTPS origin; digests protect integrity after the first fetch and pin
 //! repository content, not the website itself.
 
+pub mod trusted_plugins;
+
 use super::McpHostError;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use holon_config::{
     http_auth_templates, validate_bound_profile, ConnectorBindingConfigFile,
@@ -53,8 +55,127 @@ const MAX_PACKAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Cap on the fetched index document itself.
 const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Capabilities required by OpenAPI 3 HTTP packages.
+pub const OPENAPI3_CAPABILITIES: [&str; 2] = ["http", "openapi3"];
+/// Capabilities required by MCP stdio packages (both required).
+pub const MCP_CAPABILITIES: [&str; 2] = ["mcp", "mcp-stdio"];
 /// Capabilities this client build can execute (compatibility check input).
-pub const CLIENT_CAPABILITIES: [&str; 2] = ["http", "openapi3"];
+pub const CLIENT_CAPABILITIES: [&str; 4] = ["http", "openapi3", "mcp", "mcp-stdio"];
+
+/// Keys forbidden anywhere in catalog manifests or index entries because the
+/// catalog distributes declarative data only and never commands or downloads.
+const FORBIDDEN_MANIFEST_KEYS: &[&str] = &[
+    "command",
+    "cmd",
+    "script",
+    "shell",
+    "exec",
+    "executable",
+    "binary",
+    "args",
+    "argv",
+    "env",
+    "environment",
+    "url",
+    "download",
+    "downloadUrl",
+    "install",
+    "installer",
+    "npm",
+    "npx",
+    "package",
+    "image",
+    "container",
+    "pull",
+    "path",
+];
+
+const RESERVED_FIELD_NAMES: &[&str] = &[
+    "secret",
+    "material",
+    "token",
+    "username",
+    "password",
+    "access_token",
+    "refresh_token",
+];
+
+/// Trusted MCP plugin reference declared in an `mcp` manifest/index entry.
+/// Only the host's built-in audited mapping may resolve `(id, version)` to an
+/// executable and fixed startup arguments.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpPluginRef {
+    pub id: String,
+    pub version: String,
+}
+
+/// Allowed typed configuration field kinds for MCP stdio packages.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpConfigFieldType {
+    String,
+    Integer,
+    Boolean,
+    Enum,
+}
+
+/// One typed configuration field declared by an MCP stdio package.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfigFieldSpec {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub field_type: McpConfigFieldType,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+/// One credential slot declared by an MCP stdio package (names only; values
+/// stay in the host credential store).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpCredentialSlotSpec {
+    pub name: String,
+    pub sensitive: bool,
+}
+
+/// MCP feature areas an MCP stdio package may request.
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPermission {
+    Tools,
+    Resources,
+    Prompts,
+}
+
+impl McpPermission {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tools => "tools",
+            Self::Resources => "resources",
+            Self::Prompts => "prompts",
+        }
+    }
+}
+
+/// Protocol-specific declarative metadata for an `mcp` + `stdio` package.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpPackageSpec {
+    pub transport: String,
+    pub plugin: McpPluginRef,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config: Vec<McpConfigFieldSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<McpCredentialSlotSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<McpPermission>,
+}
 
 fn mcp_error(message: impl std::fmt::Display) -> McpHostError {
     McpHostError::SourceUnavailable(message.to_string())
@@ -115,44 +236,49 @@ pub fn package_dir(
 }
 
 // ---------------------------------------------------------------------------
-// Catalog index (schema v1, published by stage 1)
+// Catalog index (schema v1, protocol-branched single array since stage 5)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawIndex {
-    schema: Value,
-    #[serde(default)]
-    base_path: Value,
-    connectors: Vec<RawConnectorEntry>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RawConnectorEntry {
-    id: String,
-    name: String,
-    summary: String,
-    #[serde(default)]
-    versions: Vec<RawVersionEntry>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawVersionEntry {
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawOpenApiVersionEntry {
     version: String,
-    protocol: String,
-    #[serde(default)]
     base_url: Value,
     auth: HttpConnectorAuth,
-    #[serde(default)]
     requires: Value,
+    #[serde(default)]
+    description: Option<String>,
     #[serde(default)]
     files: Vec<RawIndexFile>,
     #[serde(default)]
     operations: Vec<RawIndexOperation>,
+    #[serde(default)]
+    source_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawMcpVersionEntry {
+    version: String,
+    transport: String,
+    plugin: McpPluginRef,
+    requires: Value,
+    #[serde(default)]
+    config: Vec<McpConfigFieldSpec>,
+    #[serde(default)]
+    credentials: Vec<McpCredentialSlotSpec>,
+    #[serde(default)]
+    permissions: Vec<McpPermission>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    files: Vec<RawIndexFile>,
+    #[serde(default)]
+    source_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawIndexFile {
     path: String,
     bytes: u64,
@@ -160,7 +286,7 @@ struct RawIndexFile {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawIndexOperation {
     method: String,
     path: String,
@@ -180,6 +306,7 @@ pub struct CatalogConnectorEntry {
     pub id: String,
     pub name: String,
     pub summary: String,
+    pub protocol: String,
     pub versions: Vec<CatalogVersionEntry>,
 }
 
@@ -189,10 +316,11 @@ pub struct CatalogVersionEntry {
     pub version: String,
     pub protocol: String,
     pub base_url: String,
-    pub auth: HttpConnectorAuth,
+    pub auth: Option<HttpConnectorAuth>,
     pub capabilities: Vec<String>,
     pub files: Vec<CatalogFileEntry>,
     pub operations: Vec<CatalogOperationSummary>,
+    pub mcp: Option<McpPackageSpec>,
 }
 
 /// One operation advertised by a catalog version entry.
@@ -265,35 +393,308 @@ fn auth_type(auth: &HttpConnectorAuth) -> &'static str {
 
 impl CatalogVersionEntry {
     pub fn auth_type(&self) -> &'static str {
-        auth_type(&self.auth)
+        self.auth.as_ref().map(auth_type).unwrap_or("")
     }
 
-    /// Client compatibility check: unknown protocol, auth, or a capability
-    /// this client lacks is rejected, never silently skipped.
-    pub fn check_compatibility(&self) -> Result<()> {
-        if self.protocol != "openapi3" {
-            bail!(
-                "connector package requires unsupported protocol '{}' \
-                 (this client supports openapi3)",
-                self.protocol
-            );
+    /// Client compatibility check: unknown protocol, auth, capability, or
+    /// untrusted MCP plugin / over-privileged mapping is rejected with zero
+    /// subprocesses, never silently skipped.
+    pub fn check_compatibility(&self, home: &Path) -> Result<()> {
+        validate_protocol_capabilities(&self.protocol, &self.capabilities)?;
+        match self.protocol.as_str() {
+            "openapi3" => {
+                let auth = self
+                    .auth
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("openapi3 package is missing auth declaration"))?;
+                http_auth_templates(auth).context("invalid package auth declaration")?;
+                Ok(())
+            }
+            "mcp" => {
+                let mcp = self
+                    .mcp
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("mcp package is missing mcp stdio declaration"))?;
+                validate_mcp_spec_shape(mcp)?;
+                trusted_plugins::validate_mcp_spec_against_trusted(home, mcp)?;
+                Ok(())
+            }
+            other => bail!(
+                "connector package requires unsupported protocol '{other}' \
+                 (this client supports openapi3 and mcp)"
+            ),
         }
-        http_auth_templates(&self.auth).context("invalid package auth declaration")?;
-        let supported: BTreeSet<&str> = CLIENT_CAPABILITIES.iter().copied().collect();
-        let missing: Vec<&str> = self
-            .capabilities
-            .iter()
-            .map(String::as_str)
-            .filter(|capability| !supported.contains(capability))
-            .collect();
-        if !missing.is_empty() {
-            bail!(
-                "connector package requires capabilities this client lacks: {missing:?} \
-                 (supported: {CLIENT_CAPABILITIES:?})"
-            );
-        }
-        Ok(())
     }
+}
+
+fn validate_identifier_name(name: &str, subject: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_alphabetic()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && !RESERVED_FIELD_NAMES.contains(&name);
+    ensure!(valid, "invalid or reserved {subject} name '{name}'");
+    Ok(())
+}
+
+fn validate_protocol_capabilities(protocol: &str, capabilities: &[String]) -> Result<()> {
+    ensure!(
+        !capabilities.is_empty(),
+        "package declares no required capabilities"
+    );
+    let mut seen = BTreeSet::new();
+    match protocol {
+        "openapi3" => {
+            let allowed: BTreeSet<&str> = OPENAPI3_CAPABILITIES.iter().copied().collect();
+            for capability in capabilities {
+                ensure!(
+                    seen.insert(capability.as_str()),
+                    "duplicate required capability '{capability}'"
+                );
+                if !allowed.contains(capability.as_str()) {
+                    bail!(
+                        "capability '{capability}' is not allowed for openapi3 packages \
+                         (allowed: {OPENAPI3_CAPABILITIES:?})"
+                    );
+                }
+            }
+        }
+        "mcp" => {
+            let allowed: BTreeSet<&str> = MCP_CAPABILITIES.iter().copied().collect();
+            for capability in capabilities {
+                ensure!(
+                    seen.insert(capability.as_str()),
+                    "duplicate required capability '{capability}'"
+                );
+                if !allowed.contains(capability.as_str()) {
+                    bail!(
+                        "capability '{capability}' is not allowed for mcp packages \
+                         (allowed: {MCP_CAPABILITIES:?})"
+                    );
+                }
+            }
+            ensure!(
+                seen == allowed,
+                "mcp packages must require exactly the capabilities {MCP_CAPABILITIES:?}"
+            );
+        }
+        other => bail!(
+            "connector package requires unsupported protocol '{other}' \
+             (this client supports openapi3 and mcp)"
+        ),
+    }
+    Ok(())
+}
+
+fn validate_mcp_spec_shape(spec: &McpPackageSpec) -> Result<()> {
+    ensure!(
+        spec.transport == "stdio",
+        "unsupported MCP transport '{}' (expected 'stdio')",
+        spec.transport
+    );
+    ConnectorPackageSource::validate_package_id(&spec.plugin.id)
+        .context("invalid MCP plugin id")?;
+    ConnectorPackageSource::validate_package_version(&spec.plugin.version).context(
+        "MCP plugin version must be an exact three-part number (floating versions are not allowed)",
+    )?;
+    let mut seen_config = BTreeSet::new();
+    for field in &spec.config {
+        validate_identifier_name(&field.name, "MCP config field")?;
+        ensure!(
+            seen_config.insert(field.name.as_str()),
+            "duplicate MCP config field '{}'",
+            field.name
+        );
+        match field.field_type {
+            McpConfigFieldType::Enum => {
+                ensure!(
+                    !field.values.is_empty(),
+                    "enum config field '{}' must declare non-empty values",
+                    field.name
+                );
+                let mut seen_values = BTreeSet::new();
+                for value in &field.values {
+                    ensure!(
+                        !value.trim().is_empty() && !value.chars().any(char::is_control),
+                        "enum config field '{}' contains an invalid value",
+                        field.name
+                    );
+                    ensure!(
+                        seen_values.insert(value.as_str()),
+                        "enum config field '{}' contains duplicate value '{value}'",
+                        field.name
+                    );
+                }
+            }
+            _ => {
+                ensure!(
+                    field.values.is_empty(),
+                    "config field '{}' must declare values only for enum type",
+                    field.name
+                );
+            }
+        }
+        if let Some(default) = &field.default {
+            ensure!(
+                !default.trim().is_empty() && !default.chars().any(char::is_control),
+                "config field '{}' has an invalid default value",
+                field.name
+            );
+            match field.field_type {
+                McpConfigFieldType::Boolean => ensure!(
+                    matches!(default.as_str(), "true" | "false"),
+                    "boolean config field '{}' default must be true or false",
+                    field.name
+                ),
+                McpConfigFieldType::Integer => {
+                    default.parse::<i64>().map_err(|_| {
+                        anyhow!(
+                            "integer config field '{}' default must be an integer",
+                            field.name
+                        )
+                    })?;
+                }
+                McpConfigFieldType::Enum => ensure!(
+                    field.values.iter().any(|value| value == default),
+                    "enum config field '{}' default must be one of its values",
+                    field.name
+                ),
+                McpConfigFieldType::String => {}
+            }
+        }
+    }
+    let mut seen_creds = BTreeSet::new();
+    for slot in &spec.credentials {
+        validate_identifier_name(&slot.name, "MCP credential slot")?;
+        ensure!(
+            slot.sensitive,
+            "MCP credential slot '{}' must declare sensitive: true",
+            slot.name
+        );
+        ensure!(
+            seen_creds.insert(slot.name.as_str()),
+            "duplicate MCP credential slot '{}'",
+            slot.name
+        );
+    }
+    let mut seen_perms = BTreeSet::new();
+    for permission in &spec.permissions {
+        ensure!(
+            seen_perms.insert(*permission),
+            "duplicate MCP permission '{}'",
+            permission.as_str()
+        );
+    }
+    Ok(())
+}
+
+fn reject_forbidden_json_keys(value: &Value, context_label: &str) -> Result<()> {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if FORBIDDEN_MANIFEST_KEYS.contains(&key.as_str()) {
+                    // `path` is legal inside `files[]` and `operations[]`, never on manifest/version/plugin/config/credentials objects.
+                    if key == "path" && matches!(context_label, "file" | "operation") {
+                        continue;
+                    }
+                    bail!(
+                        "{context_label} must not declare command, script, argument, environment, \
+                         or download field '{key}'"
+                    );
+                }
+                let child_label = match key.as_str() {
+                    "files" => "file",
+                    "operations" => "operation",
+                    other => other,
+                };
+                reject_forbidden_json_keys(child, child_label)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                reject_forbidden_json_keys(item, context_label)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_required_capabilities(
+    requires: &Value,
+    connector_id: &str,
+    version: &str,
+) -> Result<Vec<String>> {
+    let Some(obj) = requires.as_object() else {
+        bail!("catalog entry {connector_id}/{version} requires must be an object");
+    };
+    if obj.keys().any(|key| key != "capabilities") {
+        bail!("catalog entry {connector_id}/{version} requires supports only 'capabilities'");
+    }
+    let Some(items) = obj.get("capabilities").and_then(Value::as_array) else {
+        bail!("catalog entry {connector_id}/{version} declares no required capabilities");
+    };
+    let mut capabilities = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(cap) = item.as_str().filter(|s| !s.is_empty()) else {
+            bail!("catalog entry {connector_id}/{version} contains an invalid capability");
+        };
+        capabilities.push(cap.to_owned());
+    }
+    if capabilities.is_empty() {
+        bail!("catalog entry {connector_id}/{version} declares no required capabilities");
+    }
+    Ok(capabilities)
+}
+
+fn validate_index_files(
+    connector_id: &str,
+    version: &str,
+    raw_files: Vec<RawIndexFile>,
+) -> Result<Vec<CatalogFileEntry>> {
+    if raw_files.is_empty() {
+        bail!("catalog entry {connector_id}/{version} lists no files");
+    }
+    if raw_files.len() > MAX_PACKAGE_FILES {
+        bail!(
+            "catalog entry {connector_id}/{version} lists too many files (max {MAX_PACKAGE_FILES})"
+        );
+    }
+    let prefix = format!("{connector_id}/{version}/");
+    let mut total_bytes = 0u64;
+    let mut files = Vec::with_capacity(raw_files.len());
+    for file in raw_files {
+        if !file.path.starts_with(&prefix)
+            || file.path.len() == prefix.len()
+            || file.path.contains('\\')
+            || file.sha256.len() != 64
+            || !file.sha256.chars().all(|c| c.is_ascii_hexdigit())
+            || file.bytes == 0
+            || file.bytes > MAX_PACKAGE_FILE_BYTES
+        {
+            bail!(
+                "catalog entry {connector_id}/{version} has an invalid file record '{}'",
+                file.path
+            );
+        }
+        for segment in file.path[prefix.len()..].split('/') {
+            validate_path_segment(segment)?;
+        }
+        total_bytes += file.bytes;
+        files.push(CatalogFileEntry {
+            path: file.path,
+            bytes: file.bytes,
+            sha256: file.sha256.to_ascii_lowercase(),
+        });
+    }
+    if total_bytes > MAX_PACKAGE_TOTAL_BYTES {
+        bail!(
+            "catalog entry {connector_id}/{version} is too large ({total_bytes} bytes, max {MAX_PACKAGE_TOTAL_BYTES})"
+        );
+    }
+    Ok(files)
 }
 
 fn validate_index_string(value: &Value, field: &str) -> Result<String> {
@@ -338,128 +739,181 @@ fn validate_package_target(target: &str) -> Result<()> {
     Ok(())
 }
 
-/// Parse and validate a fetched index document against the v1 contract.
+/// Parse and validate a fetched index document against the single-array
+/// protocol-branched v1 contract (stage 5 of #5351).
 pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
-    let raw: RawIndex = serde_json::from_slice(bytes)
-        .map_err(|_| anyhow!("invalid catalog index or unsupported auth declaration"))?;
-    if raw.schema.as_i64() != Some(1) {
+    let root: Value =
+        serde_json::from_slice(bytes).map_err(|_| anyhow!("invalid catalog index JSON"))?;
+    let Some(root_obj) = root.as_object() else {
+        bail!("catalog index must be a JSON object");
+    };
+    if root_obj.contains_key("mcp") {
         bail!(
-            "catalog index schema {} is unsupported (expected 1)",
-            raw.schema
+            "catalog index must not carry a top-level 'mcp' array; use the single \
+             protocol-branched 'connectors' array"
         );
     }
-    if raw.base_path.as_str() != Some(CATALOG_BASE_PATH) {
-        bail!(
-            "catalog index basePath {} is unsupported (expected {CATALOG_BASE_PATH})",
-            raw.base_path
-        );
-    }
-    let mut connectors = BTreeMap::new();
-    for mut connector in raw.connectors {
-        ConnectorPackageSource::validate_package_id(&connector.id)?;
-        if connector.versions.is_empty() {
-            bail!("catalog connector '{}' has no versions", connector.id);
+    for key in root_obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "schema" | "basePath" | "source" | "connectors"
+        ) {
+            bail!("catalog index contains unknown top-level field '{key}'");
         }
-        let mut versions = Vec::with_capacity(connector.versions.len());
-        for mut entry in connector.versions.drain(..) {
-            ConnectorPackageSource::validate_package_version(&entry.version)?;
-            let base_url = validate_index_string(&entry.base_url, "baseUrl")?;
-            validate_package_target(&base_url)?;
-            http_auth_templates(&entry.auth).context("invalid catalog auth declaration")?;
-            let capabilities: Vec<String> = entry
-                .requires
-                .get("capabilities")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if capabilities.is_empty() {
-                bail!(
-                    "catalog entry {}/{} declares no required capabilities",
-                    connector.id,
-                    entry.version
-                );
-            }
-            if entry.files.is_empty() {
-                bail!(
-                    "catalog entry {}/{} lists no files",
-                    connector.id,
-                    entry.version
-                );
-            }
-            if entry.files.len() > MAX_PACKAGE_FILES {
-                bail!(
-                    "catalog entry {}/{} lists too many files (max {MAX_PACKAGE_FILES})",
-                    connector.id,
-                    entry.version
-                );
-            }
-            let prefix = format!("{}/{}/", connector.id, entry.version);
-            let mut total_bytes = 0u64;
-            let mut files = Vec::with_capacity(entry.files.len());
-            for file in entry.files.drain(..) {
-                if !file.path.starts_with(&prefix)
-                    || file.path.len() == prefix.len()
-                    || file.path.contains('\\')
-                    || file.sha256.len() != 64
-                    || !file.sha256.chars().all(|c| c.is_ascii_hexdigit())
-                    || file.bytes == 0
-                    || file.bytes > MAX_PACKAGE_FILE_BYTES
-                {
+    }
+    let schema = root_obj.get("schema").unwrap_or(&Value::Null);
+    if schema.as_i64() != Some(1) {
+        bail!("catalog index schema {schema} is unsupported (expected 1)");
+    }
+    let base_path = root_obj.get("basePath").unwrap_or(&Value::Null);
+    if base_path.as_str() != Some(CATALOG_BASE_PATH) {
+        bail!("catalog index basePath {base_path} is unsupported (expected {CATALOG_BASE_PATH})");
+    }
+    let Some(raw_connectors) = root_obj.get("connectors").and_then(Value::as_array) else {
+        bail!("catalog index must contain a non-empty 'connectors' array");
+    };
+    if raw_connectors.is_empty() {
+        bail!("catalog index 'connectors' array must not be empty");
+    }
+
+    let mut connectors = BTreeMap::new();
+    for raw_connector in raw_connectors {
+        let Some(conn_obj) = raw_connector.as_object() else {
+            bail!("catalog connector entry must be a JSON object");
+        };
+        for key in conn_obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "id" | "name" | "summary" | "protocol" | "versions"
+            ) {
+                if FORBIDDEN_MANIFEST_KEYS.contains(&key.as_str()) {
                     bail!(
-                        "catalog entry {}/{} has an invalid file record '{}'",
-                        connector.id,
-                        entry.version,
-                        file.path
+                        "catalog connector entry must not declare command, script, argument, \
+                         environment, or download field '{key}'"
                     );
                 }
-                for segment in file.path[prefix.len()..].split('/') {
-                    validate_path_segment(segment)?;
-                }
-                total_bytes += file.bytes;
-                files.push(CatalogFileEntry {
-                    path: file.path,
-                    bytes: file.bytes,
-                    sha256: file.sha256.to_ascii_lowercase(),
-                });
+                bail!("catalog connector entry contains unknown field '{key}'");
             }
-            if total_bytes > MAX_PACKAGE_TOTAL_BYTES {
+        }
+        let id = validate_index_string(conn_obj.get("id").unwrap_or(&Value::Null), "id")?;
+        ConnectorPackageSource::validate_package_id(&id)?;
+        if connectors.contains_key(&id) {
+            bail!("catalog index contains duplicate connector id '{id}'");
+        }
+        let name = validate_index_string(conn_obj.get("name").unwrap_or(&Value::Null), "name")?;
+        let summary =
+            validate_index_string(conn_obj.get("summary").unwrap_or(&Value::Null), "summary")?;
+        let protocol =
+            validate_index_string(conn_obj.get("protocol").unwrap_or(&Value::Null), "protocol")?;
+        if !matches!(protocol.as_str(), "openapi3" | "mcp") {
+            bail!(
+                "catalog connector '{id}' declares unsupported protocol '{protocol}' \
+                 (allowed: openapi3, mcp)"
+            );
+        }
+        let Some(raw_versions) = conn_obj.get("versions").and_then(Value::as_array) else {
+            bail!("catalog connector '{id}' has no versions");
+        };
+        if raw_versions.is_empty() {
+            bail!("catalog connector '{id}' has no versions");
+        }
+
+        let mut versions = Vec::with_capacity(raw_versions.len());
+        let mut seen_versions = BTreeSet::new();
+        for raw_version in raw_versions {
+            let Some(ver_obj) = raw_version.as_object() else {
+                bail!("catalog connector '{id}' version entry must be a JSON object");
+            };
+            if let Some(version_protocol) = ver_obj.get("protocol") {
                 bail!(
-                    "catalog entry {}/{} is too large ({total_bytes} bytes, max {MAX_PACKAGE_TOTAL_BYTES})",
-                    connector.id,
-                    entry.version
+                    "catalog connector '{id}' version entry must not declare its own protocol \
+                     ({version_protocol}); protocol is fixed per connector id"
                 );
             }
-            versions.push(CatalogVersionEntry {
-                version: entry.version,
-                protocol: entry.protocol,
-                base_url,
-                auth: entry.auth,
-                capabilities,
-                files,
-                operations: entry
-                    .operations
-                    .into_iter()
-                    .map(|operation| CatalogOperationSummary {
-                        method: operation.method,
-                        path: operation.path,
-                        operation_id: operation.operation_id,
-                    })
-                    .collect(),
-            });
+            reject_forbidden_json_keys(raw_version, "catalog version")?;
+
+            let parsed_version = match protocol.as_str() {
+                "openapi3" => {
+                    let entry: RawOpenApiVersionEntry = serde_json::from_value(raw_version.clone())
+                        .map_err(|_| {
+                            anyhow!(
+                                "invalid openapi3 catalog entry or unsupported auth declaration"
+                            )
+                        })?;
+                    let _ = (&entry.description, &entry.source_path);
+                    ConnectorPackageSource::validate_package_version(&entry.version)?;
+                    let base_url = validate_index_string(&entry.base_url, "baseUrl")?;
+                    validate_package_target(&base_url)?;
+                    http_auth_templates(&entry.auth).context("invalid catalog auth declaration")?;
+                    let capabilities =
+                        parse_required_capabilities(&entry.requires, &id, &entry.version)?;
+                    validate_protocol_capabilities("openapi3", &capabilities)?;
+                    let files = validate_index_files(&id, &entry.version, entry.files)?;
+                    CatalogVersionEntry {
+                        version: entry.version,
+                        protocol: protocol.clone(),
+                        base_url,
+                        auth: Some(entry.auth),
+                        capabilities,
+                        files,
+                        operations: entry
+                            .operations
+                            .into_iter()
+                            .map(|operation| CatalogOperationSummary {
+                                method: operation.method,
+                                path: operation.path,
+                                operation_id: operation.operation_id,
+                            })
+                            .collect(),
+                        mcp: None,
+                    }
+                }
+                "mcp" => {
+                    let entry: RawMcpVersionEntry = serde_json::from_value(raw_version.clone())
+                        .map_err(|error| anyhow!("invalid mcp catalog entry: {error}"))?;
+                    let _ = (&entry.description, &entry.source_path);
+                    ConnectorPackageSource::validate_package_version(&entry.version)?;
+                    let capabilities =
+                        parse_required_capabilities(&entry.requires, &id, &entry.version)?;
+                    validate_protocol_capabilities("mcp", &capabilities)?;
+                    let spec = McpPackageSpec {
+                        transport: entry.transport,
+                        plugin: entry.plugin,
+                        config: entry.config,
+                        credentials: entry.credentials,
+                        permissions: entry.permissions,
+                    };
+                    validate_mcp_spec_shape(&spec)?;
+                    let files = validate_index_files(&id, &entry.version, entry.files)?;
+                    CatalogVersionEntry {
+                        version: entry.version,
+                        protocol: protocol.clone(),
+                        base_url: String::new(),
+                        auth: None,
+                        capabilities,
+                        files,
+                        operations: Vec::new(),
+                        mcp: Some(spec),
+                    }
+                }
+                _ => unreachable!("protocol checked above"),
+            };
+            if !seen_versions.insert(parsed_version.version.clone()) {
+                bail!(
+                    "catalog connector '{id}' lists duplicate version '{}'",
+                    parsed_version.version
+                );
+            }
+            versions.push(parsed_version);
         }
         versions.sort_by(|a, b| compare_versions(&a.version, &b.version));
         connectors.insert(
-            connector.id.clone(),
+            id.clone(),
             CatalogConnectorEntry {
-                id: connector.id,
-                name: connector.name,
-                summary: connector.summary,
+                id,
+                name,
+                summary,
+                protocol,
                 versions,
             },
         );
@@ -521,11 +975,16 @@ pub struct PackageLock {
     pub name: String,
     pub summary: String,
     pub protocol: String,
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default)]
     pub auth_type: String,
     /// Original v1 locks only carried the type for anonymous and bearer packages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<HttpConnectorAuth>,
+    /// Protocol-specific declarative metadata for `protocol: mcp` packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpPackageSpec>,
     pub capabilities: Vec<String>,
     /// Version-local path of the human-readable description file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -544,7 +1003,31 @@ pub struct LockFileEntry {
 }
 
 impl PackageLock {
+    pub fn is_mcp(&self) -> bool {
+        self.protocol == "mcp"
+    }
+
+    pub fn mcp_spec(&self) -> Result<&McpPackageSpec> {
+        ensure!(
+            self.is_mcp(),
+            "package {}/{} is not an MCP package",
+            self.id,
+            self.version
+        );
+        self.mcp.as_ref().ok_or_else(|| {
+            anyhow!(
+                "MCP package lock {}/{} is missing its mcp declaration",
+                self.id,
+                self.version
+            )
+        })
+    }
+
     fn declaration(&self) -> Result<&HttpConnectorAuth> {
+        ensure!(
+            self.protocol == "openapi3",
+            "HTTP auth declaration is only valid for openapi3 packages"
+        );
         let auth = match (&self.auth, self.auth_type.as_str()) {
             (None, "none") => &HttpConnectorAuth::None {},
             (None, "bearer") => &HttpConnectorAuth::Bearer {},
@@ -557,6 +1040,10 @@ impl PackageLock {
 
     /// Metadata for a local consent prompt; never a grant to read credentials.
     pub fn credential_binding(&self) -> Result<HttpCredentialBinding> {
+        ensure!(
+            self.protocol == "openapi3",
+            "HTTP credential binding is only valid for openapi3 packages"
+        );
         Ok(HttpCredentialBinding {
             target: self.base_url.clone(),
             auth: self.declaration()?.clone(),
@@ -566,6 +1053,23 @@ impl PackageLock {
     /// Validate the actual profile against the verified target. None means
     /// no reference, not a missing entry in the credential store.
     pub fn validate_credential(&self, profile: Option<&CredentialProfileFile>) -> Result<()> {
+        if self.is_mcp() {
+            let spec = self.mcp_spec()?;
+            if let Some(profile) = profile {
+                ensure!(
+                    profile.http_binding.is_none() && profile.headers.is_empty(),
+                    "MCP stdio package cannot reuse a credential profile bound to an HTTP target"
+                );
+                ensure!(
+                    profile.oauth.is_none(),
+                    "MCP stdio package does not accept an OAuth credential profile"
+                );
+                if spec.credentials.is_empty() {
+                    bail!("MCP package declares no credential slots and cannot attach a credential profile");
+                }
+            }
+            return Ok(());
+        }
         self.declaration()?;
         match (self.auth_type.as_str(), profile) {
             ("none", None) => Ok(()),
@@ -669,6 +1173,8 @@ pub struct InstalledPackageSummary {
     pub base_url: String,
     pub auth_type: String,
     pub capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpPackageSpec>,
     pub files: usize,
     pub installed_at: Option<DateTime<Utc>>,
     /// Present when the directory exists but its lock is unreadable.
@@ -698,7 +1204,8 @@ fn lock_from_entries(
         protocol: entry.protocol.clone(),
         base_url: entry.base_url.clone(),
         auth_type: entry.auth_type().to_owned(),
-        auth: Some(entry.auth.clone()),
+        auth: entry.auth.clone(),
+        mcp: entry.mcp.clone(),
         capabilities: entry.capabilities.clone(),
         description: None,
         files,
@@ -803,9 +1310,18 @@ fn read_lock(dir: &Path) -> Result<PackageLock> {
 
 /// True when the local lock pins exactly the index entry's file set.
 fn lock_matches_entry(lock: &PackageLock, entry: &CatalogVersionEntry) -> bool {
+    let protocol_match = match lock.protocol.as_str() {
+        "openapi3" => {
+            lock.base_url == entry.base_url
+                && lock.declaration().ok() == entry.auth.as_ref()
+                && lock.mcp.is_none()
+                && entry.mcp.is_none()
+        }
+        "mcp" => lock.mcp == entry.mcp && lock.auth.is_none() && entry.auth.is_none(),
+        _ => false,
+    };
     lock.protocol == entry.protocol
-        && lock.base_url == entry.base_url
-        && lock.declaration().ok() == Some(&entry.auth)
+        && protocol_match
         && lock.capabilities == entry.capabilities
         && lock.files.len() == entry.files.len()
         && lock
@@ -843,12 +1359,14 @@ pub async fn install_version(
     connector: &CatalogConnectorEntry,
     entry: &CatalogVersionEntry,
 ) -> Result<(InstallOutcome, PackageLock)> {
-    entry.check_compatibility()?;
+    entry.check_compatibility(home)?;
     let target = package_dir(home, source, &connector.id, &entry.version);
     if target.try_exists().context("package store")? {
         let package = load_package(home, source, &connector.id, &entry.version)?;
         if lock_matches_entry(&package.lock, entry) {
-            load_package_document(&package).await.map_err(mcp_error)?;
+            if !package.lock.is_mcp() {
+                load_package_document(&package).await.map_err(mcp_error)?;
+            }
             return Ok((InstallOutcome::AlreadyPresent, package.lock));
         }
         bail!(
@@ -861,6 +1379,23 @@ pub async fn install_version(
     let staged = stage_version(http, home, origin, source, connector, entry).await?;
     let (outcome, lock, _) = commit_staged_package(home, &staged)?;
     Ok((outcome, lock))
+}
+
+/// Best-effort read of a package's persisted `lock.json` without hashing local
+/// files or validating against the trusted plugin table. Used only by fail-safe
+/// downgrade paths (such as revoking launch approval) that must still succeed
+/// when local package files are missing, corrupted, or no longer trusted.
+pub fn read_lock_best_effort(
+    home: &Path,
+    source: ConnectorPackageSource,
+    id: &str,
+    version: &str,
+) -> Option<PackageLock> {
+    ConnectorPackageSource::validate_package_id(id).ok()?;
+    ConnectorPackageSource::validate_package_version(version).ok()?;
+    let dir = package_dir(home, source, id, version);
+    let lock = read_lock(&dir).ok()?;
+    (lock.source == source && lock.id == id && lock.version == version).then_some(lock)
 }
 
 /// Load a package from the store and verify its local integrity.
@@ -897,8 +1432,17 @@ pub fn load_package(
             lock.version
         )));
     }
+    validate_protocol_capabilities(&lock.protocol, &lock.capabilities).map_err(mcp_error)?;
     verify_lock_files(&dir, &lock).map_err(|error| mcp_error(error))?;
-    checked_manifest(&dir, &lock).map_err(mcp_error)?;
+    let manifest = checked_manifest(&dir, &lock).map_err(mcp_error)?;
+    if let CheckedManifest::Mcp(spec) = manifest {
+        if lock.source != ConnectorPackageSource::Official {
+            return Err(mcp_error(
+                "custom packages cannot declare executable MCP stdio plugins",
+            ));
+        }
+        trusted_plugins::validate_mcp_spec_against_trusted(home, &spec).map_err(mcp_error)?;
+    }
     Ok(VerifiedPackage { dir, lock })
 }
 
@@ -1014,6 +1558,7 @@ pub fn list_installed(home: &Path) -> Result<Vec<InstalledPackageSummary>> {
                         base_url: lock.base_url.clone(),
                         auth_type: lock.auth_type.clone(),
                         capabilities: lock.capabilities.clone(),
+                        mcp: lock.mcp.clone(),
                         files: lock.files.len(),
                         installed_at: Some(lock.installed_at),
                         lock_error: None,
@@ -1028,6 +1573,7 @@ pub fn list_installed(home: &Path) -> Result<Vec<InstalledPackageSummary>> {
                         base_url: String::new(),
                         auth_type: String::new(),
                         capabilities: Vec::new(),
+                        mcp: None,
                         files: 0,
                         installed_at: None,
                         lock_error: Some(error.to_string()),
@@ -1097,44 +1643,150 @@ impl StagedPackage {
 /// pinned by digest; we locate it by asking the manifest.
 const DEFAULT_SCHEMA_FILE: &str = "openapi.yaml";
 
+#[derive(Debug, Clone)]
+enum CheckedManifest {
+    OpenApi { api_schema: String },
+    Mcp(McpPackageSpec),
+}
+
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Manifest {
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ManifestRequires {
+    capabilities: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OpenApiManifest {
     format_version: u32,
     id: String,
     version: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
     protocol: String,
     base_url: String,
     auth: HttpConnectorAuth,
     api_schema: Option<String>,
+    #[serde(default)]
+    requires: Option<ManifestRequires>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct McpManifest {
+    format_version: u32,
+    id: String,
+    version: String,
+    name: String,
+    summary: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+    protocol: String,
+    transport: String,
+    plugin: McpPluginRef,
+    #[serde(default)]
+    config: Vec<McpConfigFieldSpec>,
+    #[serde(default)]
+    credentials: Vec<McpCredentialSlotSpec>,
+    #[serde(default)]
+    permissions: Vec<McpPermission>,
+    requires: ManifestRequires,
+}
+
+fn reject_forbidden_manifest_yaml(value: &serde_yaml::Value) -> Result<()> {
+    let json = yaml_value_to_json(value.clone())?;
+    reject_forbidden_json_keys(&json, "manifest")
 }
 
 /// Never derive consent from the lock's type alone, even for an old v1 lock.
-fn checked_manifest(dir: &Path, lock: &PackageLock) -> Result<String> {
-    validate_package_target(&lock.base_url)?;
+fn checked_manifest(dir: &Path, lock: &PackageLock) -> Result<CheckedManifest> {
     let bytes = std::fs::read(dir.join("connector.yaml")).context("missing package manifest")?;
-    let manifest: Manifest = serde_yaml::from_slice(&bytes)
-        .map_err(|_| anyhow!("invalid package manifest or auth declaration"))?;
-    if manifest.format_version != 1
-        || manifest.id != lock.id
-        || manifest.version != lock.version
-        || manifest.protocol != "openapi3"
-        || manifest.protocol != lock.protocol
-        || manifest.base_url != lock.base_url
-        || &manifest.auth != lock.declaration()?
-    {
-        bail!("package manifest does not match the locked identity, target or auth");
+    let raw_yaml: serde_yaml::Value =
+        serde_yaml::from_slice(&bytes).map_err(|_| anyhow!("invalid package manifest YAML"))?;
+    reject_forbidden_manifest_yaml(&raw_yaml)?;
+    match lock.protocol.as_str() {
+        "openapi3" => {
+            validate_package_target(&lock.base_url)?;
+            let manifest: OpenApiManifest = serde_yaml::from_slice(&bytes)
+                .map_err(|_| anyhow!("invalid package manifest or auth declaration"))?;
+            let _ = (
+                &manifest.name,
+                &manifest.summary,
+                &manifest.description,
+                &manifest.icon,
+            );
+            if manifest.format_version != 1
+                || manifest.id != lock.id
+                || manifest.version != lock.version
+                || manifest.protocol != "openapi3"
+                || manifest.protocol != lock.protocol
+                || manifest.base_url != lock.base_url
+                || &manifest.auth != lock.declaration()?
+            {
+                bail!("package manifest does not match the locked identity, target or auth");
+            }
+            if let Some(requires) = &manifest.requires {
+                validate_protocol_capabilities("openapi3", &requires.capabilities)?;
+                if requires.capabilities != lock.capabilities {
+                    bail!("package manifest capabilities do not match the lock");
+                }
+            }
+            let schema = manifest
+                .api_schema
+                .unwrap_or_else(|| DEFAULT_SCHEMA_FILE.into());
+            for segment in schema.split('/') {
+                validate_path_segment(segment)?;
+            }
+            if schema.eq_ignore_ascii_case(PACKAGE_LOCK_FILE) {
+                bail!("manifest apiSchema collides with the local lock file name");
+            }
+            Ok(CheckedManifest::OpenApi { api_schema: schema })
+        }
+        "mcp" => {
+            let locked_spec = lock.mcp_spec()?;
+            let manifest: McpManifest = serde_yaml::from_slice(&bytes)
+                .map_err(|error| anyhow!("invalid MCP package manifest: {error}"))?;
+            let _ = (
+                &manifest.name,
+                &manifest.summary,
+                &manifest.description,
+                &manifest.icon,
+            );
+            if manifest.format_version != 1
+                || manifest.id != lock.id
+                || manifest.version != lock.version
+                || manifest.protocol != "mcp"
+                || manifest.protocol != lock.protocol
+            {
+                bail!("MCP package manifest does not match the locked identity or protocol");
+            }
+            validate_protocol_capabilities("mcp", &manifest.requires.capabilities)?;
+            if manifest.requires.capabilities != lock.capabilities {
+                bail!("MCP package manifest capabilities do not match the lock");
+            }
+            let spec = McpPackageSpec {
+                transport: manifest.transport,
+                plugin: manifest.plugin,
+                config: manifest.config,
+                credentials: manifest.credentials,
+                permissions: manifest.permissions,
+            };
+            validate_mcp_spec_shape(&spec)?;
+            if &spec != locked_spec {
+                bail!("MCP package manifest does not match the locked plugin, config, credentials, or permissions");
+            }
+            Ok(CheckedManifest::Mcp(spec))
+        }
+        other => bail!("unsupported package protocol '{other}'"),
     }
-    let schema = manifest
-        .api_schema
-        .unwrap_or_else(|| DEFAULT_SCHEMA_FILE.into());
-    for segment in schema.split('/') {
-        validate_path_segment(segment)?;
-    }
-    if schema.eq_ignore_ascii_case(PACKAGE_LOCK_FILE) {
-        bail!("manifest apiSchema collides with the local lock file name");
-    }
-    Ok(schema)
 }
 
 /// Convert a parsed YAML value into the JSON value the runtime and the UXC
@@ -1222,7 +1874,16 @@ pub async fn load_package_document(package: &VerifiedPackage) -> Result<Value> {
 }
 
 fn read_package_document(package: &VerifiedPackage) -> Result<Value> {
-    let schema_relative = checked_manifest(&package.dir, &package.lock)?;
+    let CheckedManifest::OpenApi {
+        api_schema: schema_relative,
+    } = checked_manifest(&package.dir, &package.lock)?
+    else {
+        bail!(
+            "package {}/{} is an MCP stdio package and has no OpenAPI document",
+            package.lock.id,
+            package.lock.version
+        );
+    };
     let path = package.schema_locator(&schema_relative)?;
     let bytes = std::fs::read(&path).with_context(|| {
         format!(
@@ -1300,12 +1961,24 @@ pub struct PackageSwitchDiff {
     pub connector_id: String,
     pub from_version: String,
     pub to_version: String,
-    /// Target address change, if any.
+    /// Target address change, if any (OpenAPI packages).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_change: Option<TargetChange>,
-    /// Auth type change, if any.
+    /// Auth type change, if any (OpenAPI packages).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_change: Option<AuthChange>,
+    /// Trusted plugin id or version change, if any (MCP stdio packages).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_change: Option<PluginChange>,
+    /// Requested MCP permissions change, if any (MCP stdio packages).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions_change: Option<PermissionsChange>,
+    /// Declared MCP credential slot or host mapping change, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_slots_change: Option<CredentialSlotsChange>,
+    /// Declared typed MCP config schema change, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_change: Option<ConfigSchemaChange>,
     pub operations_added: Vec<OperationFacts>,
     pub operations_removed: Vec<OperationFacts>,
     pub operations_changed: Vec<ChangedOperation>,
@@ -1329,6 +2002,36 @@ pub struct TargetChange {
 pub struct AuthChange {
     pub from: String,
     pub to: String,
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, PartialEq)]
+pub struct PluginChange {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, PartialEq)]
+pub struct PermissionsChange {
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, PartialEq)]
+pub struct CredentialSlotsChange {
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub mapping_changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, PartialEq)]
+pub struct ConfigSchemaChange {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, PartialEq)]
@@ -1376,8 +2079,10 @@ fn facts_fields_changed(
 
 /// Compute the diff for switching one instance from its current package
 /// (lock + operation inventory) to a target (lock + operation inventory),
-/// given the instance's effective bindings. Pure: callers load the documents.
+/// given the instance's effective bindings. Pure for OpenAPI; consults the
+/// host's audited plugin mapping for MCP credential-mapping changes.
 pub fn compute_switch_diff(
+    home: &Path,
     connector_id: &str,
     current_lock: &PackageLock,
     current_ops: &BTreeMap<String, OperationFacts>,
@@ -1385,6 +2090,134 @@ pub fn compute_switch_diff(
     target_ops: &BTreeMap<String, OperationFacts>,
     bindings: &[ConnectorBindingConfigFile],
 ) -> PackageSwitchDiff {
+    let mut binding_effects = Vec::new();
+    for binding in bindings
+        .iter()
+        .filter(|binding| binding.connector_id == connector_id)
+    {
+        let wildcard = binding.tools.iter().any(|tool| tool == "*");
+        binding_effects.push(BindingEffect {
+            agent_id: binding.agent_id.clone(),
+            tools: binding.tools.clone(),
+            wildcard,
+        });
+    }
+
+    if current_lock.is_mcp() || target_lock.is_mcp() {
+        let (plugin_change, permissions_change, credential_slots_change, config_change) =
+            match (current_lock.mcp.as_ref(), target_lock.mcp.as_ref()) {
+                (Some(current_mcp), Some(target_mcp)) => {
+                    let from_plugin =
+                        format!("{}@{}", current_mcp.plugin.id, current_mcp.plugin.version);
+                    let to_plugin =
+                        format!("{}@{}", target_mcp.plugin.id, target_mcp.plugin.version);
+                    let plugin_change = (from_plugin != to_plugin).then_some(PluginChange {
+                        from: from_plugin,
+                        to: to_plugin,
+                    });
+
+                    let from_perms: BTreeSet<String> = current_mcp
+                        .permissions
+                        .iter()
+                        .map(|p| p.as_str().to_owned())
+                        .collect();
+                    let to_perms: BTreeSet<String> = target_mcp
+                        .permissions
+                        .iter()
+                        .map(|p| p.as_str().to_owned())
+                        .collect();
+                    let permissions_change = (from_perms != to_perms).then(|| PermissionsChange {
+                        added: to_perms.difference(&from_perms).cloned().collect(),
+                        removed: from_perms.difference(&to_perms).cloned().collect(),
+                        from: from_perms.into_iter().collect(),
+                        to: to_perms.into_iter().collect(),
+                    });
+
+                    let from_slots: BTreeSet<String> = current_mcp
+                        .credentials
+                        .iter()
+                        .map(|slot| slot.name.clone())
+                        .collect();
+                    let to_slots: BTreeSet<String> = target_mcp
+                        .credentials
+                        .iter()
+                        .map(|slot| slot.name.clone())
+                        .collect();
+                    let mapping_changed =
+                        trusted_plugins::credential_mapping_changed(home, current_mcp, target_mcp);
+                    let credential_slots_change =
+                        (from_slots != to_slots || mapping_changed).then(|| {
+                            CredentialSlotsChange {
+                                added: to_slots.difference(&from_slots).cloned().collect(),
+                                removed: from_slots.difference(&to_slots).cloned().collect(),
+                                from: from_slots.into_iter().collect(),
+                                to: to_slots.into_iter().collect(),
+                                mapping_changed,
+                            }
+                        });
+
+                    let current_cfg: BTreeMap<&str, &McpConfigFieldSpec> = current_mcp
+                        .config
+                        .iter()
+                        .map(|field| (field.name.as_str(), field))
+                        .collect();
+                    let target_cfg: BTreeMap<&str, &McpConfigFieldSpec> = target_mcp
+                        .config
+                        .iter()
+                        .map(|field| (field.name.as_str(), field))
+                        .collect();
+                    let mut added = Vec::new();
+                    let mut removed = Vec::new();
+                    let mut changed = Vec::new();
+                    for (name, field) in &target_cfg {
+                        match current_cfg.get(name) {
+                            None => added.push((*name).to_owned()),
+                            Some(prev) if prev != field => changed.push((*name).to_owned()),
+                            Some(_) => {}
+                        }
+                    }
+                    for name in current_cfg.keys() {
+                        if !target_cfg.contains_key(name) {
+                            removed.push((*name).to_owned());
+                        }
+                    }
+                    let config_change =
+                        (!added.is_empty() || !removed.is_empty() || !changed.is_empty())
+                            .then_some(ConfigSchemaChange {
+                                added,
+                                removed,
+                                changed,
+                            });
+
+                    (
+                        plugin_change,
+                        permissions_change,
+                        credential_slots_change,
+                        config_change,
+                    )
+                }
+                _ => (None, None, None, None),
+            };
+
+        return PackageSwitchDiff {
+            connector_id: connector_id.to_owned(),
+            from_version: current_lock.version.clone(),
+            to_version: target_lock.version.clone(),
+            target_change: None,
+            auth_change: None,
+            plugin_change,
+            permissions_change,
+            credential_slots_change,
+            config_change,
+            operations_added: Vec::new(),
+            operations_removed: Vec::new(),
+            operations_changed: Vec::new(),
+            newly_covered_operations: Vec::new(),
+            grants_becoming_inert: Vec::new(),
+            bindings: binding_effects,
+        };
+    }
+
     let mut operations_added = Vec::new();
     let mut operations_removed = Vec::new();
     let mut operations_changed = Vec::new();
@@ -1408,17 +2241,10 @@ pub fn compute_switch_diff(
     // operation id. Each must be confirmed item by item.
     let mut newly_covered: BTreeSet<String> = BTreeSet::new();
     let mut inert: BTreeSet<String> = BTreeSet::new();
-    let mut binding_effects = Vec::new();
     for binding in bindings
         .iter()
         .filter(|binding| binding.connector_id == connector_id)
     {
-        let wildcard = binding.tools.iter().any(|tool| tool == "*");
-        binding_effects.push(BindingEffect {
-            agent_id: binding.agent_id.clone(),
-            tools: binding.tools.clone(),
-            wildcard,
-        });
         for tool in &binding.tools {
             if tool == "*" {
                 for operation_id in target_ops.keys() {
@@ -1447,6 +2273,10 @@ pub fn compute_switch_diff(
                 to: target_lock.auth_type.clone(),
             },
         ),
+        plugin_change: None,
+        permissions_change: None,
+        credential_slots_change: None,
+        config_change: None,
         operations_added,
         operations_removed,
         operations_changed,
@@ -1457,9 +2287,9 @@ pub fn compute_switch_diff(
 }
 
 /// Stage one catalog version into a temporary directory: download and verify
-/// every file, parse the OpenAPI document, and extract the operation
-/// inventory. Stage beside the target for atomic rename, without publishing
-/// a version or using credentials.
+/// every file, validate the manifest (and parse the OpenAPI document when
+/// `protocol == openapi3`). Stage beside the target for atomic rename, without
+/// publishing a version, starting any plugin, or using credentials.
 pub async fn stage_version(
     http: &reqwest::Client,
     home: &Path,
@@ -1468,26 +2298,36 @@ pub async fn stage_version(
     connector: &CatalogConnectorEntry,
     entry: &CatalogVersionEntry,
 ) -> Result<StagedPackage> {
-    entry.check_compatibility()?;
+    entry.check_compatibility(home)?;
     let staging = staging_directory(&package_dir(home, source, &connector.id, &entry.version))?;
     let files = download_version_files(http, origin, entry, staging.path()).await?;
     let lock = lock_from_entries(origin, source, connector, entry, files);
     let lock_bytes = serde_json::to_vec_pretty(&lock).context("serialize package lock")?;
     write_package_file(staging.path(), PACKAGE_LOCK_FILE, &lock_bytes)?;
-    let schema_relative = checked_manifest(staging.path(), &lock)?;
-    let schema_path = std::fs::canonicalize(staging.path().join(&schema_relative))
-        .with_context(|| format!("staged schema '{schema_relative}' is missing"))?;
-    let schema_bytes = std::fs::read(&schema_path)
-        .with_context(|| format!("staged schema '{schema_relative}' is missing"))?;
-    let document =
-        parse_package_schema(&schema_bytes, &schema_relative, &lock.base_url).map_err(|error| {
-            anyhow!(
-                "staged package {}/{} OpenAPI schema is unreadable: {error}",
-                connector.id,
-                entry.version
-            )
-        })?;
-    let operations = operation_inventory(&document);
+    let (document, operations) = match checked_manifest(staging.path(), &lock)? {
+        CheckedManifest::OpenApi {
+            api_schema: schema_relative,
+        } => {
+            let schema_path = std::fs::canonicalize(staging.path().join(&schema_relative))
+                .with_context(|| format!("staged schema '{schema_relative}' is missing"))?;
+            let schema_bytes = std::fs::read(&schema_path)
+                .with_context(|| format!("staged schema '{schema_relative}' is missing"))?;
+            let document = parse_package_schema(&schema_bytes, &schema_relative, &lock.base_url)
+                .map_err(|error| {
+                    anyhow!(
+                        "staged package {}/{} OpenAPI schema is unreadable: {error}",
+                        connector.id,
+                        entry.version
+                    )
+                })?;
+            let operations = operation_inventory(&document);
+            (document, operations)
+        }
+        CheckedManifest::Mcp(spec) => {
+            trusted_plugins::validate_mcp_spec_against_trusted(home, &spec)?;
+            (Value::Null, BTreeMap::new())
+        }
+    };
     Ok(StagedPackage {
         staging,
         lock,
@@ -1536,16 +2376,30 @@ pub fn commit_staged_package(
             staged.lock.version
         );
     }
-    let document = read_package_document(&package).map_err(mcp_error)?;
-    Ok((outcome, package.lock, operation_inventory(&document)))
+    let operations = if package.lock.is_mcp() {
+        BTreeMap::new()
+    } else {
+        let document = read_package_document(&package).map_err(mcp_error)?;
+        operation_inventory(&document)
+    };
+    Ok((outcome, package.lock, operations))
 }
 
 fn lock_files_equal(left: &PackageLock, right: &PackageLock) -> bool {
+    let protocol_match = match left.protocol.as_str() {
+        "openapi3" => {
+            left.base_url == right.base_url
+                && left.declaration().ok() == right.declaration().ok()
+                && left.mcp.is_none()
+                && right.mcp.is_none()
+        }
+        "mcp" => left.mcp == right.mcp && left.auth.is_none() && right.auth.is_none(),
+        _ => false,
+    };
     left.id == right.id
         && left.version == right.version
         && left.protocol == right.protocol
-        && left.base_url == right.base_url
-        && left.declaration().ok() == right.declaration().ok()
+        && protocol_match
         && left.capabilities == right.capabilities
         && left.files.len() == right.files.len()
         && left
@@ -1926,7 +2780,7 @@ pub async fn import_custom_package(
         api_schema: DEFAULT_SCHEMA_FILE.to_owned(),
         auth: auth.clone(),
         requires: CustomManifestRequires {
-            capabilities: CLIENT_CAPABILITIES.to_vec(),
+            capabilities: OPENAPI3_CAPABILITIES.to_vec(),
         },
     };
     let manifest_bytes = serde_yaml::to_string(&manifest).context("serialize custom manifest")?;
@@ -1964,7 +2818,8 @@ pub async fn import_custom_package(
         base_url: manifest.base_url.clone(),
         auth_type: auth_type(&auth).to_owned(),
         auth: Some(auth),
-        capabilities: CLIENT_CAPABILITIES
+        mcp: None,
+        capabilities: OPENAPI3_CAPABILITIES
             .iter()
             .map(|value| value.to_string())
             .collect(),
@@ -2024,8 +2879,9 @@ pub async fn export_package(
     Ok(files)
 }
 
-/// Inspect an installed package for planning: verify it, load its document,
-/// and extract the operation inventory.
+/// Inspect an installed package for planning: verify it, and for OpenAPI
+/// packages load its document and extract the operation inventory. MCP
+/// packages never launch a plugin during planning.
 pub async fn inspect_installed(
     home: &Path,
     source: ConnectorPackageSource,
@@ -2033,10 +2889,15 @@ pub async fn inspect_installed(
     version: &str,
 ) -> Result<(VerifiedPackage, Value, BTreeMap<String, OperationFacts>), McpHostError> {
     let package = load_package(home, source, id, version)?;
+    if package.lock.is_mcp() {
+        return Ok((package, Value::Null, BTreeMap::new()));
+    }
     let document = load_package_document(&package).await.map_err(mcp_error)?;
     let operations = operation_inventory(&document);
     Ok((package, document, operations))
 }
 
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod mcp_stdio_tests;
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests;

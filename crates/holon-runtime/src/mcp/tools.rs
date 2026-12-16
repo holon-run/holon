@@ -414,7 +414,7 @@ pub(crate) async fn list_tools(
     };
     let installation_id = installation_id.trim();
 
-    if !installation.transport.is_mcp() {
+    if !installation.transport.supports_mcp() {
         let home = &host.config().home_dir;
         let http_catalog::Discovery {
             service, mut tools, ..
@@ -553,7 +553,7 @@ pub(crate) async fn call_tool(
     };
     let installation_id = installation_id.trim();
 
-    if !installation.transport.is_mcp() {
+    if !installation.transport.supports_mcp() {
         let home = &host.config().home_dir;
         let result = http_catalog::invoke(
             home,

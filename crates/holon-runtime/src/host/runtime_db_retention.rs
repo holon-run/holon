@@ -127,6 +127,12 @@ impl RuntimeHost {
                             audit_deleted = report.audit_events.deleted_rows,
                             transcript_deleted = report.transcript_entries.deleted_rows,
                             tool_deleted = report.tool_executions.deleted_rows,
+                            usage_deleted = report.usage_attempts.deleted_rows,
+                            receipt_deleted = report.input_mutation_receipts.deleted_rows,
+                            source_revision_deleted =
+                                report.conversation_source_revisions.deleted_rows,
+                            model_request_deleted = report.model_requests.deleted_rows,
+                            queue_deleted = report.queue_entries.deleted_rows,
                             elapsed_ms = report.elapsed_ms,
                             freelist_pages = report.freelist_pages_after,
                             "daemon runtime db retention pass completed"
@@ -268,6 +274,8 @@ impl RuntimeHost {
                 if report.busy {
                     tracing::debug!(
                         wal_bytes = report.wal_bytes_before,
+                        active_reader_leases = report.active_reader_leases,
+                        oldest_active_reader_lease_ms = report.oldest_active_reader_lease_ms,
                         "runtime db wal checkpoint deferred: database busy"
                     );
                 } else {
@@ -276,6 +284,8 @@ impl RuntimeHost {
                         wal_bytes_after = report.wal_bytes_after,
                         log_frames = report.log_frames,
                         checkpointed_frames = report.checkpointed_frames,
+                        active_reader_leases = report.active_reader_leases,
+                        oldest_active_reader_lease_ms = report.oldest_active_reader_lease_ms,
                         elapsed_ms = report.elapsed_ms,
                         "runtime db wal checkpoint pass completed"
                     );

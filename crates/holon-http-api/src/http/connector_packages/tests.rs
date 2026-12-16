@@ -28,23 +28,23 @@ const V2_README: &str = include_str!("../../../../../connectors/billing/2.0.0/RE
 
 static ORIGIN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-async fn lock_origin() -> MutexGuard<'static, ()> {
+pub(super) async fn lock_origin() -> MutexGuard<'static, ()> {
     ORIGIN_LOCK.get_or_init(|| Mutex::new(())).lock().await
 }
 
 /// Sets the test catalog origin override and restores the previous value.
-struct OriginGuard {
+pub(super) struct OriginGuard {
     previous: Option<String>,
 }
 
 impl OriginGuard {
-    fn new(origin: &str) -> Self {
+    pub(super) fn new(origin: &str) -> Self {
         let previous = std::env::var("HOLON_CONNECTOR_CATALOG_ORIGIN").ok();
         std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", origin);
         Self { previous }
     }
 
-    fn update(&self, origin: &str) {
+    pub(super) fn update(&self, origin: &str) {
         std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", origin);
     }
 }
@@ -58,14 +58,14 @@ impl Drop for OriginGuard {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
 
-fn billing_files() -> Vec<(&'static str, Vec<u8>)> {
+pub(super) fn billing_files() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         (
             "billing/1.0.0/connector.yaml",
@@ -82,10 +82,9 @@ fn billing_files() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-fn version_entry(version: &str, files: &[(&str, Vec<u8>)]) -> Value {
+pub(super) fn version_entry(version: &str, files: &[(&str, Vec<u8>)]) -> Value {
     json!({
         "version": version,
-        "protocol": "openapi3",
         "baseUrl": if version == "1.0.0" {
             "https://api.billing.example.com"
         } else {
@@ -120,6 +119,7 @@ fn billing_index() -> Value {
             "id": "billing",
             "name": "Billing",
             "summary": "Example billing service.",
+            "protocol": "openapi3",
             "versions": [
                 version_entry("1.0.0", &v1),
                 version_entry("2.0.0", &v2),
@@ -129,7 +129,7 @@ fn billing_index() -> Value {
 }
 
 /// Serve a fixture catalog; returns origin URL, request counter, and task handle.
-async fn serve_catalog(
+pub(super) async fn serve_catalog(
     index: Value,
     files: Vec<(&'static str, Vec<u8>)>,
 ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
@@ -169,7 +169,7 @@ async fn serve_catalog(
     (format!("http://{addr}"), counter, handle)
 }
 
-fn test_state(home: &std::path::Path) -> AppState {
+pub(super) fn test_state(home: &std::path::Path) -> AppState {
     // A restart must observe the persisted connector configuration, so
     // the minimal seed is only written for a fresh home.
     let config_path = home.join("config.json");
@@ -183,7 +183,7 @@ fn test_state(home: &std::path::Path) -> AppState {
     AppState::for_unix(host)
 }
 
-async fn request_json(
+pub(super) async fn request_json(
     app: &Router,
     method: &str,
     uri: &str,

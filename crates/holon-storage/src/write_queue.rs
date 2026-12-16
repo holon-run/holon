@@ -21,7 +21,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use crate::connection::RuntimeDbSidecarGuard;
 use crate::connection::{
     ensure_runtime_db_sidecars_are_consistent, is_retryable_transaction_error,
-    next_runtime_db_retry_delay, open_connection, run_transaction_on_connection,
+    next_runtime_db_retry_delay, open_connection, run_transaction_on_connection_with_readers,
+    ActiveReaderLeaseSnapshot,
 };
 use crate::persistence::{mark_persistence_failure, PersistenceCertainty, PersistenceFailurePhase};
 use crate::{
@@ -48,6 +49,7 @@ pub struct RuntimeDbWriterState {
     #[cfg(target_os = "linux")]
     pub(crate) sidecar_guard: Mutex<Option<RuntimeDbSidecarGuard>>,
     protection: Mutex<RuntimeDbProtectionStatus>,
+    reader_pools: Mutex<Vec<Weak<super::reader_pool::ReaderPoolControl>>>,
 }
 
 #[cfg(unix)]
@@ -202,7 +204,7 @@ impl RuntimeDbWriteContext {
         Self::new(operation, table, RuntimeDbWriteMode::Sync)
     }
 
-    pub(crate) const fn background(operation: &'static str, table: &'static str) -> Self {
+    pub const fn background(operation: &'static str, table: &'static str) -> Self {
         Self::new(operation, table, RuntimeDbWriteMode::Background)
     }
 
@@ -270,6 +272,13 @@ impl RuntimeDbWriter {
         connection: Connection,
         diagnostics: &'static StorageDiagnostics,
     ) -> Result<Self> {
+        // Connection-local page cache budget applies immediately without writing
+        // page 1 before `configure_new_database_auto_vacuum` can run on fresh DBs.
+        connection.pragma_update(
+            None,
+            "cache_size",
+            crate::connection::RUNTIME_DB_WRITER_CACHE_SIZE_KIB,
+        )?;
         #[cfg(unix)]
         let database_identity = RuntimeDbFileIdentity::bind(&path, &connection)?;
         let queue = runtime_db_write_queue(&path)?;
@@ -294,6 +303,7 @@ impl RuntimeDbWriter {
                 state: RuntimeDbProtectionState::Starting,
                 evidence: None,
             }),
+            reader_pools: Mutex::new(Vec::new()),
         });
         let (append_tx, append_rx) =
             mpsc::sync_channel::<RuntimeDbWriteRequest>(RUNTIME_DB_WRITE_QUEUE_CAPACITY);
@@ -383,6 +393,10 @@ impl RuntimeDbWriter {
 
     pub fn state(&self) -> &Arc<RuntimeDbWriterState> {
         &self.state
+    }
+
+    pub fn active_reader_lease_snapshot(&self) -> ActiveReaderLeaseSnapshot {
+        self.state.active_reader_lease_snapshot()
     }
 
     pub fn workspace_context(&self) -> &RwLock<WorkspaceContextPublication> {
@@ -558,6 +572,41 @@ impl RuntimeDbWriter {
 }
 
 impl RuntimeDbWriterState {
+    pub(crate) fn register_reader_pool(
+        &self,
+        control: &Arc<super::reader_pool::ReaderPoolControl>,
+    ) {
+        if let Ok(mut pools) = self.reader_pools.lock() {
+            pools.retain(|weak| weak.strong_count() > 0);
+            pools.push(Arc::downgrade(control));
+        }
+    }
+
+    pub fn active_reader_lease_snapshot(&self) -> ActiveReaderLeaseSnapshot {
+        let Ok(mut pools) = self.reader_pools.lock() else {
+            return ActiveReaderLeaseSnapshot::default();
+        };
+        let mut combined = ActiveReaderLeaseSnapshot::default();
+        pools.retain(|weak| {
+            let Some(control) = weak.upgrade() else {
+                return false;
+            };
+            let snapshot = control.active_lease_snapshot();
+            combined.active_leases = combined
+                .active_leases
+                .saturating_add(snapshot.active_leases);
+            if let Some(age) = snapshot.oldest_active_lease_age {
+                combined.oldest_active_lease_age = Some(
+                    combined
+                        .oldest_active_lease_age
+                        .map_or(age, |prev| prev.max(age)),
+                );
+            }
+            true
+        });
+        combined
+    }
+
     fn activate_sidecar_protection(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -711,6 +760,7 @@ impl RuntimeDbWriterState {
                         "runtime db transaction retrying"
                     );
                     if elapsed >= next_warn_at {
+                        let reader_snapshot = self.active_reader_lease_snapshot();
                         tracing::warn!(
                             error = %error,
                             path = %self.path.display(),
@@ -722,6 +772,8 @@ impl RuntimeDbWriterState {
                             retry_count,
                             elapsed_ms = elapsed.as_millis(),
                             retry_delay_ms = retry_delay.as_millis(),
+                            active_reader_leases = reader_snapshot.active_leases,
+                            oldest_active_reader_lease_ms = reader_snapshot.oldest_active_lease_ms(),
                             "runtime db transaction still locked"
                         );
                         next_warn_at += RUNTIME_DB_TRANSACTION_RETRY_WARN_INTERVAL;
@@ -807,10 +859,19 @@ impl RuntimeDbWriterState {
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let observations = TransactionObservation::begin(&self.queue);
+        let reader_leases = || self.active_reader_lease_snapshot();
         let result = self.finish_transaction_attempt(
             connection,
-            run_transaction_on_connection(
-                connection, &self.path, context, queue_wait, mutex_wait, begin, phases, f,
+            run_transaction_on_connection_with_readers(
+                connection,
+                &self.path,
+                context,
+                queue_wait,
+                mutex_wait,
+                begin,
+                phases,
+                Some(&reader_leases),
+                f,
             ),
         );
         let (mut writes, pending_activity_seq) = observations.finish();
