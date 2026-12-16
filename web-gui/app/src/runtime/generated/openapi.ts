@@ -9423,6 +9423,7 @@ export interface components {
         };
         /** MemoryGetRequest */
         MemoryGetRequest: {
+            agent_id?: string | null;
             /** Format: uint */
             max_chars?: number | null;
             source_ref: string;
@@ -11389,8 +11390,7 @@ export interface components {
         };
         /** SearchRequest */
         SearchRequest: {
-            /** @default null */
-            agent_ids: string[] | null;
+            agent_ids?: string[] | null;
             /** @default false */
             include_all_workspaces: boolean;
             /** Format: uint */

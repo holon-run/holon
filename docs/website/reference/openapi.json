@@ -20018,6 +20018,12 @@
       },
       "MemoryGetRequest": {
         "properties": {
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "max_chars": {
             "format": "uint",
             "minimum": 0,
@@ -25860,7 +25866,6 @@
       "SearchRequest": {
         "properties": {
           "agent_ids": {
-            "default": null,
             "items": {
               "type": "string"
             },

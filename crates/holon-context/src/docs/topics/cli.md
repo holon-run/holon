@@ -29,6 +29,13 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
   while text mode prints a human-readable error; malformed `HOLON_CALLER_*`
   context fails closed before any request is sent.
 
+## Memory Search and Source Fetch
+
+- `holon memory search <query> [--limit <n>] [--include-all-workspaces] [--agent <agent_id>]... [--type <source_kind>]... [--output auto|json|text]` calls the read-only `POST /api/search` endpoint and returns the same payload (`query`, `limit`, `results`, `index_status`, and `index_status_by_agent` when present). There is no all-agents flag: `/api/search` has no all-agents scope.
+- In agent mode, omitting `--agent` sends the declared caller as the only agent id. Explicit `--agent <agent_id>` may be repeated and searches exactly the listed agents without appending the caller. Operator mode without `--agent` omits `agent_ids`, preserving the `/api/search` default scope of the default agent only. Workspace filtering follows the HTTP route: omit `--include-all-workspaces` to use the default agent's active workspace, or pass `--include-all-workspaces` to search across workspaces. `--type` maps to `types`.
+- `holon memory get <source_ref> [--agent <agent_id>] [--max-chars <1..=50000>] [--output auto|json|text]` calls the read-only `POST /api/memory/get` endpoint and returns the same `MemoryGetResult` payload. In agent mode, omitting `--agent` targets the declared caller; operator mode without `--agent` keeps the default-agent target; explicit `--agent <agent_id>` targets that agent. The route reads the target agent's read-only storage with self-agent source ownership, so unknown targets error and sources owned by another agent are reported as missing. `--max-chars` outside `1..=50000` is rejected as a usage error.
+- JSON output modes return the HTTP payload; `auto` selects compact JSON for non-TTY or agent-mode invocations and human text otherwise. A missing memory source exits `1` with a structured `not_found` error in JSON modes; malformed `HOLON_CALLER_*` context fails closed before any request. These read-only commands never cold-activate dormant agents or write memory state, and `holon memory-index rebuild` remains available for index maintenance.
+
 ## Output, Exit Codes, and Non-Recursion
 
 - Control-plane inspection commands emit JSON on stdout by default (or pass `--json` / `--output json` on dual-mode commands). Keep stdout for structured results and stderr for diagnostics.

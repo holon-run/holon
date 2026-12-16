@@ -13,6 +13,9 @@ mod config_mcp;
 mod inbox;
 mod mcp;
 
+#[cfg(test)]
+mod main_tests;
+
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use clap::ValueEnum;
@@ -43,8 +46,8 @@ use holon::{
     host::{PreparedRuntimeStorage, RuntimeHost},
     http::{
         self, AppState, CompleteWorkItemRequest, ControlRequest, CreateCommandTaskRequest,
-        CreateWorkItemRequest, PickWorkItemRequest, TaskInputRequest, TaskStopRequest,
-        UpdateWorkItemRequest,
+        CreateWorkItemRequest, MemoryGetRequest, PickWorkItemRequest, SearchRequest,
+        TaskInputRequest, TaskStopRequest, UpdateWorkItemRequest,
     },
     memory::{rebuild_memory_index, request_memory_index_rebuild},
     model_discovery::{
@@ -85,10 +88,11 @@ use holon::cli::{
     AgentTriggerCommands, Cli, Commands, ConfigCommands, ConfigModelCommands,
     ConfigModelProviderCommands, ConfigProviderCommands, ConfigProviderHeaderCommands,
     ControlCommandAction, DaemonCommands, DeadLetterCommands, DebugCommands,
-    DeletionResolveDecision, DeletionStatusFilter, EventsCommands, MemoryIndexCommands,
-    ModelOperationArg, ModelsDevCommands, QueueCommands, QueueDispositionFilter, ServeAccess,
-    ServeOptions, SkillsCommands, TaskCommands, TemplateCommands, TimerCommands, TimerCreateArgs,
-    TimerOutputFormat, WorkItemCommands, WorkspaceCommands,
+    DeletionResolveDecision, DeletionStatusFilter, EventsCommands, MemoryCommands,
+    MemoryIndexCommands, MemoryOutputFormat, ModelOperationArg, ModelsDevCommands, QueueCommands,
+    QueueDispositionFilter, ServeAccess, ServeOptions, SkillsCommands, TaskCommands,
+    TemplateCommands, TimerCommands, TimerCreateArgs, TimerOutputFormat, WorkItemCommands,
+    WorkspaceCommands,
 };
 
 // Linux daemons swap in jemalloc so freed pages are purged back to the OS
@@ -384,6 +388,7 @@ async fn run_runtime_command(
         Commands::Queue { command } => handle_queue_command(&config, command).await,
         Commands::Task { command } => handle_task_command(&config, command).await,
         Commands::WorkItem { command } => handle_work_item_command(&config, command).await,
+        Commands::Memory { command } => handle_memory_command(&config, command).await,
         Commands::MemoryIndex { command } => handle_memory_index_command(&config, command).await,
         Commands::Timer { command, legacy } => {
             let command = match command {
@@ -564,6 +569,337 @@ async fn handle_memory_index_command(
             Ok(())
         }
     }
+}
+
+async fn handle_memory_command(config: &AppConfig, command: MemoryCommands) -> Result<()> {
+    match command {
+        MemoryCommands::Search {
+            query,
+            limit,
+            include_all_workspaces,
+            agent,
+            types,
+            output,
+        } => {
+            handle_memory_search(
+                config,
+                query,
+                limit,
+                include_all_workspaces,
+                agent,
+                types,
+                output,
+            )
+            .await
+        }
+        MemoryCommands::Get {
+            source_ref,
+            agent,
+            max_chars,
+            output,
+        } => handle_memory_get(config, source_ref, agent, max_chars, output).await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_memory_search(
+    config: &AppConfig,
+    query: String,
+    limit: Option<usize>,
+    include_all_workspaces: bool,
+    agents: Vec<String>,
+    types: Vec<String>,
+    output: MemoryOutputFormat,
+) -> Result<()> {
+    let json_mode = memory_json_output(output, cli_caller_context_declared());
+    let caller = match control_caller() {
+        Ok(caller) => caller,
+        Err(error) => {
+            return report_memory_error(json_mode, "invalid_caller_context", &error, &[]);
+        }
+    };
+    let client = match LocalClient::new(config.clone())
+        .and_then(|client| client.with_caller_agent_id(caller.clone()))
+    {
+        Ok(client) => client,
+        Err(error) => {
+            return report_memory_error(json_mode, "invalid_caller_context", &error, &[]);
+        }
+    };
+    let query = query.trim().to_string();
+    if query.is_empty() {
+        let error = anyhow!("query must not be empty");
+        return report_memory_error(
+            json_mode,
+            "bad_request",
+            &error,
+            &[("field", serde_json::json!("query"))],
+        );
+    }
+    let agent_ids = resolve_memory_search_agent_ids(caller.as_deref(), &agents);
+    let request = SearchRequest {
+        query: query.clone(),
+        limit,
+        include_all_workspaces,
+        agent_ids,
+        types,
+    };
+    let response = match client.search_memory(&request).await {
+        Ok(response) => response,
+        Err(error) => {
+            let mut details = vec![("query", serde_json::json!(query))];
+            if let Some(agent_ids) = &request.agent_ids {
+                details.push(("agent_ids", serde_json::json!(agent_ids)));
+            }
+            return report_memory_error(json_mode, "memory_search_failed", &error, &details);
+        }
+    };
+    if json_mode {
+        if output == MemoryOutputFormat::Auto {
+            println!("{}", serde_json::to_string(&response)?);
+        } else {
+            print_json(&response)?;
+        }
+    } else {
+        print!("{}", render_memory_search_text(&response));
+    }
+    Ok(())
+}
+
+async fn handle_memory_get(
+    config: &AppConfig,
+    source_ref: String,
+    explicit_agent: Option<String>,
+    max_chars: Option<usize>,
+    output: MemoryOutputFormat,
+) -> Result<()> {
+    let json_mode = memory_json_output(output, cli_caller_context_declared());
+    let caller = match control_caller() {
+        Ok(caller) => caller,
+        Err(error) => {
+            return report_memory_error(json_mode, "invalid_caller_context", &error, &[]);
+        }
+    };
+    let client = match LocalClient::new(config.clone())
+        .and_then(|client| client.with_caller_agent_id(caller.clone()))
+    {
+        Ok(client) => client,
+        Err(error) => {
+            return report_memory_error(json_mode, "invalid_caller_context", &error, &[]);
+        }
+    };
+    let source_ref = source_ref.trim().to_string();
+    if source_ref.is_empty() {
+        let error = anyhow!("source_ref must not be empty");
+        return report_memory_error(
+            json_mode,
+            "bad_request",
+            &error,
+            &[("field", serde_json::json!("source_ref"))],
+        );
+    }
+    // Explicit target wins; in agent mode the declared caller is the default
+    // target, while operator mode leaves the target unset so the route keeps
+    // its default-agent behavior.
+    let target_agent_id = explicit_agent
+        .as_deref()
+        .or(caller.as_deref())
+        .map(|agent_id| agent_id.trim().to_string());
+    let request = MemoryGetRequest {
+        source_ref: source_ref.clone(),
+        max_chars,
+        agent_id: target_agent_id.clone(),
+    };
+    let response = match client.get_memory(&request).await {
+        Ok(response) => response,
+        Err(error) => {
+            let mut details = vec![("source_ref", serde_json::json!(source_ref))];
+            if let Some(agent_id) = &target_agent_id {
+                details.push(("agent_id", serde_json::json!(agent_id)));
+            }
+            return report_memory_error(json_mode, "memory_get_failed", &error, &details);
+        }
+    };
+    if let Some(target_agent_id) = target_agent_id.as_deref() {
+        // Older daemons ignore unknown `agent_id` request fields and always
+        // read the default agent, so verify the response owner before
+        // printing any content.
+        let response_agent_id = response
+            .get("agent_id")
+            .and_then(|value| value.as_str())
+            .map(str::trim);
+        if response_agent_id != Some(target_agent_id) {
+            let message = match response_agent_id {
+                Some(actual) => format!(
+                    "memory get response agent `{actual}` does not match target `{target_agent_id}`"
+                ),
+                None => {
+                    format!("memory get response omitted agent_id for target `{target_agent_id}`")
+                }
+            };
+            let error = anyhow!(message);
+            let details = vec![
+                ("source_ref", serde_json::json!(source_ref)),
+                ("expected_agent_id", serde_json::json!(target_agent_id)),
+                ("actual_agent_id", serde_json::json!(response_agent_id)),
+            ];
+            return report_memory_error(json_mode, "memory_get_target_mismatch", &error, &details);
+        }
+    }
+    if json_mode {
+        if output == MemoryOutputFormat::Auto {
+            println!("{}", serde_json::to_string(&response)?);
+        } else {
+            print_json(&response)?;
+        }
+    } else {
+        print!("{}", render_memory_get_text(&response));
+    }
+    Ok(())
+}
+
+fn memory_json_output(output: MemoryOutputFormat, declared_context: bool) -> bool {
+    match output {
+        MemoryOutputFormat::Json => true,
+        MemoryOutputFormat::Text => false,
+        MemoryOutputFormat::Auto => declared_context || !std::io::stdout().is_terminal(),
+    }
+}
+
+fn resolve_memory_search_agent_ids(
+    caller: Option<&str>,
+    explicit_agents: &[String],
+) -> Option<Vec<String>> {
+    if !explicit_agents.is_empty() {
+        return Some(explicit_agents.to_vec());
+    }
+    caller.map(|caller| vec![caller.to_string()])
+}
+
+fn report_memory_error(
+    json_mode: bool,
+    default_code: &str,
+    error: &anyhow::Error,
+    extra_details: &[(&str, serde_json::Value)],
+) -> Result<()> {
+    if !json_mode {
+        eprintln!("Error: {error:#}");
+        return Err(CliDiagnosticReported.into());
+    }
+    let http_error = error.downcast_ref::<LocalHttpError>();
+    let code = http_error
+        .and_then(|error| error.code.clone())
+        .unwrap_or_else(|| default_code.to_string());
+    let message = http_error
+        .map(|error| error.message.clone())
+        .unwrap_or_else(|| format!("{error:#}"));
+    let retryable = http_error
+        .and_then(|error| error.retryable)
+        .unwrap_or(false);
+    let mut details = serde_json::Map::new();
+    if let Some(http_error) = http_error {
+        details.insert("status".into(), serde_json::json!(http_error.status_code));
+        details.insert("path".into(), serde_json::json!(http_error.path));
+        if let Some(domain) = http_error.domain {
+            details.insert("domain".into(), serde_json::to_value(domain)?);
+        }
+        if !http_error.context.is_empty() {
+            details.insert("context".into(), serde_json::to_value(&http_error.context)?);
+        }
+        if !http_error.correlation.is_empty() {
+            details.insert(
+                "correlation".into(),
+                serde_json::to_value(&http_error.correlation)?,
+            );
+        }
+    }
+    for (key, value) in extra_details {
+        details.insert((*key).to_string(), value.clone());
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert("code".into(), serde_json::json!(code));
+    payload.insert("message".into(), serde_json::json!(message));
+    payload.insert("retryable".into(), serde_json::json!(retryable));
+    payload.insert("details".into(), serde_json::Value::Object(details));
+    if let Some(hint) = http_error.and_then(|error| error.hint.clone()) {
+        payload.insert("recovery_hint".into(), serde_json::json!(hint));
+    }
+    eprintln!(
+        "{}",
+        serde_json::to_string(&serde_json::Value::Object(payload))?
+    );
+    Err(CliDiagnosticReported.into())
+}
+
+fn render_memory_search_text(response: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let query = response
+        .get("query")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let limit = response
+        .get("limit")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let results = response
+        .get("results")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let freshness = response
+        .pointer("/index_status/freshness")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let mut out = String::new();
+    let _ = writeln!(out, "query: {query}");
+    let _ = writeln!(out, "limit: {limit}");
+    let _ = writeln!(out, "results: {}", results.len());
+    let _ = writeln!(out, "index_status: {freshness}");
+    for (index, result) in results.iter().enumerate() {
+        let field = |name: &str| {
+            result
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        };
+        let _ = writeln!(out, "[{index}] source_ref: {}", field("source_ref"));
+        let _ = writeln!(out, "    kind: {}", field("kind"));
+        let _ = writeln!(out, "    agent_id: {}", field("agent_id"));
+        if !field("title").is_empty() {
+            let _ = writeln!(out, "    title: {}", field("title"));
+        }
+        if !field("snippet").is_empty() {
+            let _ = writeln!(out, "    snippet: {}", field("snippet"));
+        }
+    }
+    out
+}
+
+fn render_memory_get_text(response: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for key in ["source_ref", "kind", "agent_id", "workspace_id", "title"] {
+        if let Some(value) = response.get(key).and_then(serde_json::Value::as_str) {
+            let _ = writeln!(out, "{key}: {value}");
+        }
+    }
+    if let Some(updated_at) = response
+        .get("updated_at")
+        .and_then(serde_json::Value::as_str)
+    {
+        let _ = writeln!(out, "updated_at: {updated_at}");
+    }
+    if let Some(truncated) = response
+        .get("truncated")
+        .and_then(serde_json::Value::as_bool)
+    {
+        let _ = writeln!(out, "truncated: {truncated}");
+    }
+    if let Some(content) = response.get("content").and_then(serde_json::Value::as_str) {
+        let _ = writeln!(out, "content:");
+        let _ = writeln!(out, "{content}");
+    }
+    out
 }
 
 async fn resolve_agent_id(client: &LocalClient, agent: Option<String>) -> Result<String> {
@@ -3139,13 +3475,13 @@ mod tests {
         ));
     }
 
-    fn parse_cli(case: &str, prefix: &[&str], options: &[&str]) -> Commands {
+    pub(super) fn parse_cli(case: &str, prefix: &[&str], options: &[&str]) -> Commands {
         Cli::try_parse_from(prefix.iter().chain(options).copied())
             .unwrap_or_else(|err| panic!("case={case}: {err}"))
             .command
     }
 
-    fn assert_cli_rejected(prefix: &[&str], cases: &[(&str, &[&str])]) {
+    pub(super) fn assert_cli_rejected(prefix: &[&str], cases: &[(&str, &[&str])]) {
         for (case, options) in cases {
             Cli::try_parse_from(prefix.iter().chain(options.iter()).copied())
                 .expect_err(&format!("case={case}: unexpectedly accepted {options:?}"));

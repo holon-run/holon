@@ -629,11 +629,21 @@ pub async fn memory_get(
     if source_ref.is_empty() {
         return Err(bad_request("source_ref must not be empty"));
     }
+    let agent_id = match request.agent_id.as_deref() {
+        Some(agent_id) => {
+            let agent_id = agent_id.trim();
+            if agent_id.is_empty() {
+                return Err(bad_request("agent_id must not be empty"));
+            }
+            Some(agent_id.to_string())
+        }
+        None => None,
+    };
     let memory = state
         .host
-        .get_memory_read_only(source_ref, request.max_chars)
+        .get_memory_read_only(source_ref, request.max_chars, agent_id.as_deref())
         .await
-        .map_err(error_response)?
+        .map_err(agent_access_error)?
         .ok_or_else(|| not_found(format!("memory source {source_ref} not found")))?;
     traced_json("/memory/get", started_at, memory)
 }

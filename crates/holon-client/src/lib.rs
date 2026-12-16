@@ -1509,6 +1509,16 @@ impl LocalClient {
         .await
     }
 
+    /// Read-only memory search via `POST /api/search`.
+    pub async fn search_memory<B: Serialize>(&self, request: &B) -> Result<Value> {
+        self.post_control_json("/search", request).await
+    }
+
+    /// Read-only memory source fetch via `POST /api/memory/get`.
+    pub async fn get_memory<B: Serialize>(&self, request: &B) -> Result<Value> {
+        self.post_control_json("/memory/get", request).await
+    }
+
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         let path = api_path(path);
         let body = self.send(RequestSpec::get(&path), false).await?;
