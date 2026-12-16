@@ -63,6 +63,24 @@ holon config connector bind --agent main --connector billing-api --tool listInvo
   `holon config connector rollback billing-api --to 1.0.0 --confirm`.
 - `holon config connector uninstall billing --version 1.0.0` succeeds only when
   no connector instance references that version.
+- Packages using `bearer` auth require a `bearer_token` profile that contains
+  only a token (no username/password, OAuth credentials, extra fields, custom
+  headers, or HTTP target binding); `none` packages cannot reference a
+  credential profile.
+- Packages using `basic` or `headers` auth require an `api_key` profile
+  confirmed against the package target and declaration. Create it offline
+  from the installed official package by piping the requested credential
+  values as JSON into
+  `holon config credentials --offline set <PROFILE> --kind api_key --fields-json-stdin --package <ID>@<VERSION>`,
+  then confirm the displayed target and mapping on the terminal.
+- Holon validates the referenced profile against the verified package target
+  when saving an instance or binding an agent, committing an `upgrade` or
+  `rollback`, and reading credentials at runtime, rejecting any profile that
+  does not match. Confirming a switch to a `none` version clears the
+  credential reference on the instance without deleting the shared profile.
+- Before reusing a local package or switching versions, Holon re-verifies its
+  file digests against the local lock file. Missing, modified, or undeclared
+  extra files fail immediately; reinstall that version to restore it.
 
 For all package commands and confirmation flags, see
 [CLI reference: Connector packages](/reference/cli.md#connector-packages).
@@ -79,8 +97,17 @@ For all package commands and confirmation flags, see
   holon config credentials set --kind bearer_token --stdin billing-api
   ```
 
-  HTTP connectors support credentials such as bearer tokens and basic auth.
-  Profiles with custom header templates are rejected.
+  HTTP connectors work with standard profiles such as bearer tokens and basic
+  auth. An OpenAPI or JSON-RPC connector whose credential profile uses custom
+  `headers` needs a dedicated target-bound profile. Create it offline with
+  `holon config credentials --offline set <PROFILE> --kind api_key --fields-json-stdin`,
+  piping JSON from a trusted secret manager with `http_binding.target` (the
+  exact connector URL: HTTPS, or loopback HTTP), `http_binding.auth` (the
+  complete `headers` declaration), and `fields` (the sensitive field values).
+  The controlling terminal shows the target and header mapping for
+  confirmation; see
+  [CLI reference: Credential setup](/reference/cli.md#credential-setup).
+  Unbound custom header template profiles are still rejected.
 
 ## 1. Register a connector
 
@@ -249,8 +276,13 @@ holon config connector remove billing
 - **Fail-closed bindings:** Unbound calls fail with `403 mcp_grant_denied`
   before any upstream HTTP request is sent.
 - **Host-side credentials:** Profiles from `$HOLON_HOME/credentials.json` are
-  applied on the host without exposing secrets to agent shells. Custom header
-  template profiles are rejected for HTTP connectors.
+  applied on the host without exposing secrets to agent shells. For HTTP
+  connectors, unbound custom header template profiles are rejected. A
+  host-confirmed, target-bound header profile works only with the confirmed
+  target and mapping; changing either requires reconfirmation. The binding is
+  exclusive: MCP connectors, model providers, and web providers reject
+  target-bound profiles, and GraphQL connectors do not yet support
+  target-bound credential groups.
 - **Anonymous, same-origin schema fetches:** Remote OpenAPI and OpenRPC schemas
   are fetched without credentials and must match the connector URL's scheme,
   host, and port; Holon uses the validated local snapshot thereafter.

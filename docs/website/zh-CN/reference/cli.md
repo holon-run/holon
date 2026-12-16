@@ -695,7 +695,13 @@ holon config connector uninstall billing --version 1.0.0
 方式变化，以及既有绑定会覆盖的每个新增操作（含通配授权）都必须逐项确认。
 被拒绝或失败的切换保留旧版本继续生效，旧包也会保留在仓库中以便
 `rollback` 回退。只要仍有实例引用该版本，`uninstall` 就会被拒绝，并且
-不会删除共享的凭据 Profile。
+不会删除共享的凭据 Profile。对于包凭据，`bearer` 包需要仅含 token 的
+`bearer_token` profile，`none` 包不能引用 profile，`basic` 或 `headers` 包需要
+与包目标和声明匹配的 `api_key` profile，可使用
+`holon config credentials --offline set <PROFILE> --kind api_key --fields-json-stdin --package <ID>@<VERSION>` 离线创建。
+Holon 会在保存实例或绑定 Agent、提交版本切换以及运行时读取凭据时按校验过的
+包目标校验该 profile。复用本地包或切换版本前，Holon 会按本地 lock 文件
+重新校验已安装文件，副本损坏时明确报错；重新安装该版本即可恢复。
 
 ### 自定义提供商
 

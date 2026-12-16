@@ -38,6 +38,12 @@ holon config connector bind --agent main --connector billing-api --tool listInvo
 - 安装包不会授予任何权限：注册实例、配置凭据 profile、绑定 Agent 是三个独立步骤。
 - 用 `holon config connector upgrade billing-api --to 2.0.0` 切换版本（先省略 `--confirm` 查看差异与所需确认项），再用 `holon config connector rollback billing-api --to 1.0.0 --confirm` 回退。
 - 仅当没有任何连接器实例引用该版本时，`holon config connector uninstall billing --version 1.0.0` 才会成功。
+- 使用 `bearer` 认证的包需要仅含 token 的 `bearer_token` profile（不得包含用户名/密码、OAuth 凭据、额外字段、自定义请求头或 HTTP 目标绑定）；使用 `none` 认证的包不能引用凭据 profile。
+- 使用 `basic` 或 `headers` 认证的包需要与包目标和声明匹配的 `api_key` profile。请基于已安装的官方包离线创建：将所需凭据值以 JSON 管道传入
+  `holon config credentials --offline set <PROFILE> --kind api_key --fields-json-stdin --package <ID>@<VERSION>`，
+  然后在终端核对显示的目标和映射并确认。
+- Holon 会在保存实例或绑定 Agent、提交 `upgrade` 或 `rollback`，以及运行时读取凭据时，按校验过的包目标校验所引用的 profile，不匹配即拒绝。确认切换到 `none` 版本会清除实例上的凭据引用，但不会删除共享 profile。
+- 复用本地包或切换版本前，Holon 会按本地 lock 文件重新校验文件摘要。文件缺失、被修改或存在未声明的额外文件时会立即失败；重新安装该版本即可恢复。
 
 全部包命令与确认参数见 [CLI 参考：连接器包](/zh-CN/reference/cli.md#连接器包)。
 
@@ -51,7 +57,11 @@ holon config connector bind --agent main --connector billing-api --tool listInvo
   holon config credentials set --kind bearer_token --stdin billing-api
   ```
 
-  HTTP 连接器支持 bearer token、basic auth 等凭据。使用自定义请求头模板的凭据 profile 会被拒绝。
+  HTTP 连接器可直接使用 bearer token、basic auth 等标准 profile。OpenAPI 或 JSON-RPC 连接器的凭据 profile 若使用自定义 `headers`，需要单独创建目标绑定 profile：通过受信任的密码管理器将 JSON 管道传入
+  `holon config credentials --offline set <PROFILE> --kind api_key --fields-json-stdin`，
+  其中包含 `http_binding.target`（精确的连接器 URL：HTTPS，或回环 HTTP）、`http_binding.auth`（完整的 `headers` 声明）和 `fields`（敏感字段值）。
+  控制终端会显示目标与请求头映射供确认；详见 [CLI 参考：凭据设置](/zh-CN/reference/cli.md#凭据设置)。
+  未绑定目标的自定义请求头模板 profile 仍会被拒绝。
 
 ## 1. 注册连接器
 
@@ -180,7 +190,7 @@ holon config connector remove billing
 
 - **daemon 控制面：** `holon config connector` 将请求转发给运行中的 daemon。修改共享定义须走受信管理入口；Agent 绑定使用通用控制平面准入。
 - **fail-closed 绑定：** 未绑定的调用在发送任何上游 HTTP 请求之前即失败并返回 `403 mcp_grant_denied`。
-- **宿主侧凭据：** 来自 `$HOLON_HOME/credentials.json` 的凭据 profile 在宿主侧生效，不会向 Agent 的 shell 暴露密钥。HTTP 连接器拒绝使用自定义请求头模板的凭据 profile。
+- **宿主侧凭据：** 来自 `$HOLON_HOME/credentials.json` 的凭据 profile 在宿主侧生效，不会向 Agent 的 shell 暴露密钥。对于 HTTP 连接器，未绑定目标的自定义请求头模板 profile 会被拒绝。经宿主确认、绑定目标的请求头 profile 仅在已确认的目标和映射下生效；目标或映射发生变化时必须重新确认。该绑定是排他的：MCP 连接器、模型提供商与 web 提供商都会拒绝目标绑定 profile，GraphQL 连接器目前尚不支持目标绑定凭据组。
 - **匿名、同源 schema 拉取：** 远程 OpenAPI 和 OpenRPC schema 在不带凭据的情况下拉取，且必须与连接器 URL 的协议、主机和端口匹配；此后 Holon 使用校验通过的本地快照。
 - **脱敏的 GraphQL 错误：** 上游 GraphQL 错误以 `502 mcp_transport_error` 返回，不泄露上游详情。
 
