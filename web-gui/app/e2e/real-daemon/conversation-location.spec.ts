@@ -218,7 +218,7 @@ test("in-app return to search restores query and advanced scope across agent nav
   await expect(page.locator(".search-page select").nth(1)).toHaveValue("all");
   await page.locator(".agent-row").first().click();
   await expect(page).toHaveURL(/\/agents\/default\/conversation$/);
-  await page.locator(".global-nav button").nth(1).click();
+  await page.locator(".primary-global-nav").getByRole("button", { name: "Search" }).click();
   await expect(page).toHaveURL(searchUrl);
   await expect(page.locator(".search-page input").first()).toHaveValue("location");
   await expect(page.locator(".search-page select").nth(1)).toHaveValue("all");
