@@ -11,8 +11,10 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
 if __package__:
+    from . import ci_rust_layout
     from . import ci_test_shards as test_shards
 else:
+    import ci_rust_layout
     import ci_test_shards as test_shards
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,13 +33,7 @@ def test_only(path):
     # Exported test-support features can be used by other packages.
     if "test_support" in path.parts or path.name == "test_support.rs":
         return False
-    if path.parts[0] == "tests":
-        return True
-    if path.parts[0] != "src":
-        return False
-    return any(part == "tests" or part.endswith("_tests") for part in path.parts[:-1]) or (
-        path.suffix == ".rs" and (path.stem == "tests" or path.stem.endswith("_tests"))
-    )
+    return ci_rust_layout.test_file(path)
 
 
 def reverse_dependencies(manifests):
@@ -149,7 +145,7 @@ def outside_image(path):
         or path.parts[:2] == (".github", "workflows")
         or (path.parts[0] == "docs" and path.suffix == ".md")
         or str(path) in {"scripts/ci_rust_selection.py", "scripts/ci_test_shards.py",
-                         "scripts/ci_timing.py"}
+                         "scripts/ci_timing.py", "scripts/ci_rust_layout.py"}
     )
 
 
@@ -177,39 +173,13 @@ def runtime_test_group(path):
     relative = PurePosixPath(*path.parts[2:])
     if relative.suffix != ".rs" or relative.name == "mod.rs" or not test_only(relative):
         return None
-    source = ROOT / path
-    if not source.is_file():
+    if relative.parts[0] != "src":
         return None
-
-    group = rf'holon_lib_test_shard = "([{"".join(LIB_GROUPS)}])"'
-    # A compact build adds a second selector without changing full ownership.
-    group = rf'(?:{group}|any\({group}, holon_lib_test_shard = "core-[ab]"\))'
-    gates = [
-        rf'#\[cfg\(all\(test, {group}\)\)\]',
-        rf'#\[cfg\({group}\)\]\s*#\[cfg\(test\)\]',
-        rf'#\[cfg\(test\)\]\s*#\[cfg\({group}\)\]',
-    ]
-    # runtime::tests is itself test-only, but some of its fixture modules
-    # are shared across compile groups. Only a gated child can be selected.
-    if relative.parent == PurePosixPath("src/runtime/tests"):
-        gates.append(rf'#\[cfg\({group}\)\]')
-    declaration = re.compile(
-        rf'(?m)^(?:{"|".join(gates)})\s*mod {re.escape(source.stem)};[ \t]*$'
+    return ci_rust_layout.runtime_group(
+        ROOT / path, ROOT / "crates/holon-runtime/src",
+        {group: test_shards.CORE_BUILDS[job]
+         for job, groups in LIB_COMPILE_GROUPS.items() for group in groups},
     )
-    parents = [source.parent / "mod.rs", source.parent.with_suffix(".rs")]
-    if relative.parent == PurePosixPath("src"):
-        parents.append(source.parent / "lib.rs")
-    groups = {
-        group
-        for parent in parents
-        if parent.is_file()
-        for match in declaration.finditer(parent.read_text(encoding="utf-8"))
-        for group in match.groups()
-        if group is not None
-    }
-    if len(groups) == 1:
-        return groups.pop()
-    return None
 
 
 def build_checks(paths):
@@ -522,6 +492,7 @@ def main():
     subcommands.add_parser("scheduled")
     subcommands.add_parser("check-diagnostics")
     subcommands.add_parser("main-image").add_argument("base")
+    subcommands.add_parser("check-layout").add_argument("base")
     plan_parser = subcommands.add_parser("plan")
     plan_parser.add_argument("base")
     run_parser = subcommands.add_parser("run")
@@ -534,6 +505,8 @@ def main():
         scheduled()
     elif args.action == "main-image":
         emit_outputs({"skip": skip_main_image(args.base)})
+    elif args.action == "check-layout":
+        ci_rust_layout.check_layout(ROOT, args.base)
     elif args.action == "plan":
         plan(args.base)
     elif args.action == "run":

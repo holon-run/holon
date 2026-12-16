@@ -22,6 +22,38 @@ sleep. Asserting that an internal `emit` method was called also passes if all
 updates are buffered until the end. Here ordering is the contract; the choice
 of queue is not.
 
+## Rust test files
+
+For a unit test of `src/foo.rs`, declare the child module in that file and put
+the test body in `src/foo/tests.rs`. The child can use `super::` to access
+private items. A large suite can declare further modules in `tests.rs` and
+place their bodies in `src/foo/tests/`. Keep private helpers there too.
+
+```rust
+#[cfg(test)]
+mod tests;
+```
+
+In `holon-runtime`, preserve the existing shard and compact Core gates on the
+declaration. For example, extracting an inline `mod acp_driver_tests` from
+`runtime/acp.rs` keeps the name `acp_driver_tests` and places the body in
+`runtime/acp/acp_driver_tests.rs`. Keep nested modules, relative fixture
+paths, and test names working. Check the [runtime tiers](core-test-tiers.md)
+and [selection rules](../implementation-decisions/ci-rust-dependency-selection.md)
+before changing ownership. Shared fixtures may need broader visibility across
+shards. Keep exported `test_support` features in the dependency graph.
+
+PR CI checks inline `tests` and `*_tests` modules and explicit `#[test]` and `#[tokio::test]` functions.
+It compares names and counts per source file against the merge commit's first parent.
+Existing inline tests can be edited or removed. New names, including renames
+and moves to other implementation files, must use dedicated files. The check
+covers root and crate `src/` trees and does not expand macros. The convention
+also applies to generated cases. Run it locally after committing changes.
+
+```sh
+python3 scripts/ci_rust_selection.py check-layout "$(git merge-base origin/main HEAD)"
+```
+
 ## Review existing tests as a group
 
 1. Pick one behavior in one module. Run its focused tests on the baseline and

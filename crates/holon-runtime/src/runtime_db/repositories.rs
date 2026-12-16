@@ -558,30 +558,38 @@ impl AgentStateRepository<'_> {
                     .map(|row| decode_timer_payload(&row?)).collect::<Result<Vec<_>>>()?;
                 records
             };
+            let mut task_status = BTreeMap::new();
+            for task in &tasks {
+                task_status.entry((task.agent_id.as_str(), task.id.as_str())).or_insert(&task.status);
+            }
+            let active_triggers = external_triggers.iter()
+                .filter(|trigger| trigger.status == ExternalTriggerStatus::Active)
+                .map(|trigger| (trigger.target_agent_id.as_str(), trigger.external_trigger_id.as_str()))
+                .collect::<BTreeSet<_>>();
+            let live_timers = timers.iter()
+                .filter(|timer| timer.status.is_live())
+                .map(|timer| (timer.agent_id.as_str(), timer.id.as_str()))
+                .collect::<BTreeSet<_>>();
             let mut stale_waits = Vec::new();
             for wait in waits {
+                let owner = wait.agent_id.as_str();
                 let stopped = states.get(&wait.agent_id)
                     .is_some_and(|state| state.status == AgentStatus::Stopped);
                 let task_stale = wait.wake_sources.iter().any(|source| {
                     let WakeSource::TaskResult { task_id } = source else { return false; };
-                    tasks.iter().find(|task| task.id == *task_id && task.agent_id == wait.agent_id)
-                        .is_none_or(|task| matches!(task.status,
+                    task_status.get(&(owner, task_id.as_str()))
+                        .is_none_or(|status| matches!(status,
                             TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted))
                 });
                 let external_stale = wait.wake_sources.iter().any(|source| {
                     let WakeSource::ExternalIngress { external_trigger_id } = source else { return false; };
                     external_trigger_id.as_ref().is_none_or(|trigger_id| {
-                        !external_triggers.iter().any(|trigger| {
-                            trigger.external_trigger_id == *trigger_id
-                                && trigger.target_agent_id == wait.agent_id
-                                && trigger.status == ExternalTriggerStatus::Active
-                        })
+                        !active_triggers.contains(&(owner, trigger_id.as_str()))
                     })
                 });
                 let timer_stale = wait.kind == WaitConditionKind::Timer
                     && wait.subject_ref.as_ref().is_none_or(|timer_id| {
-                        !timers.iter().any(|timer| timer.id == *timer_id
-                            && timer.agent_id == wait.agent_id && timer.status.is_live())
+                        !live_timers.contains(&(owner, timer_id.as_str()))
                     });
                 let wait_recheck_survives_stop =
                     wait.work_item_id.is_none() && wait.recheck_at().is_some();
