@@ -385,6 +385,116 @@
       },
       "expectedOutcome": "reject",
       "expectedError": "invalid_verified_identity"
+    },
+    {
+      "id": "lease_reject_resolve_request_with_owner_agent_id",
+      "coverage": ["invalid_declaration"],
+      "description": "events/resolve request MUST NOT carry host-private ownerAgentId or connectorAlias.",
+      "left": {
+        "trustedProviderId": "telegram-mcp",
+        "connectorAlias": "tg-bad-req",
+        "resolveRequest": {
+          "schemaVersion": 1,
+          "name": "telegram.bot.updates",
+          "arguments": { "chatId": "-1001001" },
+          "ownerAgentId": "agent_a"
+        },
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "offset" },
+          "verifiedUpstream": {
+            "environment": "api.telegram.org",
+            "principalKind": "telegram_bot",
+            "principalId": "7700112233"
+          },
+          "stream": {
+            "streamId": "updates",
+            "intakeScopeDigest": "sha256:tg_scope_msg",
+            "intakeArguments": {}
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "invalid_resolve_request"
+    },
+    {
+      "id": "lease_reject_intake_arguments_with_per_subscription_chat_id",
+      "coverage": ["invalid_declaration"],
+      "description": "stream.intakeArguments MUST NOT embed per-subscription chatId filter.",
+      "left": {
+        "trustedProviderId": "telegram-mcp",
+        "connectorAlias": "tg-bad-intake",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "offset" },
+          "verifiedUpstream": {
+            "environment": "api.telegram.org",
+            "principalKind": "telegram_bot",
+            "principalId": "7700112233"
+          },
+          "stream": {
+            "streamId": "updates",
+            "intakeScopeDigest": "sha256:tg_scope_bad",
+            "intakeArguments": { "chatId": "-1001001" }
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "invalid_intake_arguments"
+    },
+    {
+      "id": "lease_reject_multibyte_identity_exceeding_128_utf8_bytes",
+      "coverage": ["invalid_declaration"],
+      "description": "verifiedUpstream.principalId exceeding 128 UTF-8 bytes (even if <128 Unicode chars) MUST be rejected.",
+      "left": {
+        "trustedProviderId": "feishu-mcp",
+        "connectorAlias": "feishu-long-id",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "live_only" },
+          "verifiedUpstream": {
+            "environment": "open.feishu.cn",
+            "principalKind": "feishu_app",
+            "principalId": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中"
+          },
+          "stream": {
+            "streamId": "live_events",
+            "intakeScopeDigest": "sha256:default",
+            "intakeArguments": {}
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "invalid_verified_identity"
+    },
+    {
+      "id": "lease_reject_credential_marker_in_principal_id",
+      "coverage": ["invalid_declaration"],
+      "description": "verifiedUpstream.principalId containing credential-like marker MUST be rejected.",
+      "left": {
+        "trustedProviderId": "telegram-mcp",
+        "connectorAlias": "tg-marker",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "offset" },
+          "verifiedUpstream": {
+            "environment": "api.telegram.org",
+            "principalKind": "telegram_bot",
+            "principalId": "bot7700112233:raw-credential-marker"
+          },
+          "stream": {
+            "streamId": "updates",
+            "intakeScopeDigest": "sha256:default",
+            "intakeArguments": {}
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "invalid_verified_identity"
     }
   ]
 }

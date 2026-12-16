@@ -11,7 +11,7 @@ validate-connectors: ## Validate checked-in connector catalog without Rust (Pyth
 	$(PYTHON) scripts/validate-connectors-test.py
 	$(PYTHON) scripts/validate-connectors.py
 
-validate-exclusive-event-contract: ## Validate exclusive event source contract v1 vectors offline (Python 3.11+)
+validate-exclusive-event-contract: ## Validate exclusive event source contract v1 vectors offline (Python 3.9+)
 	$(PYTHON) scripts/validate-exclusive-event-contract-test.py
 	$(PYTHON) scripts/validate-exclusive-event-contract.py
 

@@ -10,15 +10,15 @@ three-layer `Source Host / Stream / Subscription` contract defined in:
 
 - `manifest.json` — contract version (`1`), vector file index, and required coverage categories.
 - `declarations.json` — `events/list` consumption declarations (valid Telegram/Feishu exclusive declarations, GitHub replayable + unknown `_meta` control vectors, and fail-closed invalid declarations).
-- `identity-and-leases.json` — `events/resolve` identity verification, deterministic `exclusive_host_key` / `stream_key` relations (same-source aliases, distinct sources, cross-descriptor sharing, intake-scope conflict rejection, and GitHub replayable bypass).
-- `routing-and-auth.json` — bounded generic `RoutePredicate` evaluation and rejection (same group, split groups, cross-descriptor overlap, multi-value AND/OR, missing-field fail-closed, explicit `match_all` + authorization intersection, zero-match, illegal predicates, and forbidden target-agent fields).
-- `telegram-offset-scenarios.json` — Telegram `offset` commit-before-confirm timing, crash before/after Tx #1, cursor update edge cases (`""` vs `null` vs invalid type), zero-match dedup, partial target quota exhaustion + restart recovery, stale `stream_generation` and `binding_generation` fencing, 409 conflict, and `upstream_retention_exceeded` non-replayable gap.
-- `feishu-live-scenarios.json` — Feishu `live_only` cross-descriptor single-stream intake, `live_disconnect` / `buffer_overflow` / `process_restart` / `host_backpressure_overflow` non-replayable gaps, pause/resume/revoke/creator-removal lifecycle, and missing `sourceEventId` rejection.
-- `github-control-vectors.json` — Ordinary replayable GitHub source control vectors proving existing `events/poll` / `shared_poll` behavior and unknown `_meta` safety remain unchanged.
+- `identity-and-leases.json` — `events/resolve` request/response checks, UTF-8 byte-bounded credential-free identity validation, `intakeArguments` hygiene, deterministic `exclusive_host_key` / `stream_key` relations (same-source aliases, distinct sources, cross-descriptor sharing, and intake-scope conflict rejection).
+- `routing-and-auth.json` — bounded generic `RoutePredicate` evaluation and rejection (same group, split groups, cross-descriptor overlap, multi-value AND/OR, missing-field fail-closed, explicit `match_all`, full 5-condition authorization intersection including structured grants, generation snapshots, and local `filters.receive`), invalid envelope/gap/RPC-error cases, and Agent-Visible Entry projection isolation.
+- `telegram-offset-scenarios.json` — Telegram `offset` commit-before-confirm timing, simulated crash before Tx #1, cursor update edge cases (`""` vs `null` vs invalid type), zero-match dedup, source-level `conflict_quarantined` and same-batch duplicates, partial target quota exhaustion + recovery, stale `stream_generation` and `binding_generation` fencing, 409 conflict, `upstream_retention_exceeded` non-replayable gap, and staging row/byte backpressure.
+- `feishu-live-scenarios.json` — Feishu `live_only` cross-descriptor single-stream intake, `live_disconnect` / `buffer_overflow` / `process_restart` / `host_backpressure_overflow` non-replayable gaps (preserving committed pending deliveries while advancing cursor without deduping unbuffered events), and pause / stop-host-on-zero-active / resume / creator-removal / revoke lifecycle transitions.
+- `github-control-vectors.json` — Ordinary replayable GitHub descriptor, unknown `_meta` non-recognition, and independent per-binding cursor control vectors asserting zero exclusive leases, `events/resolve`, or `events/collect` calls.
 
 ## Offline Verification
 
-Run without Rust, network access, or credentials (Python 3.11+ stdlib only):
+Run without Rust, network access, or credentials (Python 3.9+ stdlib only):
 
 ```sh
 make validate-exclusive-event-contract

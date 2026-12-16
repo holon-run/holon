@@ -832,7 +832,7 @@ State transitions across normal operation and failure/control boundaries:
 | :--- | :--- |
 | **Subscription add (batch cut point)** | After `events/resolve` succeeds and attaches to a compatible `stream_key`, the new `(binding_id, binding_generation)` enters the frozen participant set starting on the **next** collection batch. Previously committed events are never replayed to it. |
 | **Filter / argument edit** | Bumps `inbox_bindings.generation` (`g -> g + 1`) and compiles a new `RoutePredicate`. Pending deliveries tagged with generation `g` are invalidated and never transferred to `g + 1`; generation `g + 1` begins matching from the next batch cut point. |
-| **Pause (`paused`)** | Excluded from future batch cut points; Tx #2 stops draining its pending rows while paused (without deleting committed pending rows or blocking healthy peers). Resuming re-enables ordered draining of retained pending rows and rejoins future batch cut points. |
+| **Pause (`paused`)** | Excluded from future batch cut points; Tx #2 stops draining its pending rows while paused (without deleting committed pending rows or blocking healthy peers). If pausing leaves **zero** `active` bindings on the `stream_key` (even if paused bindings still hold retained pending rows), the Source Host stops the upstream collector and releases the active lease so no idle collector runs without an active consumer. Resuming a binding to `active` re-acquires the Source Host lease (incrementing `stream_generation`), rejoins future batch cut points, and resumes ordered draining of retained pending rows. |
 | **Revoke / Remove / Agent `Stopped` or `Deleting`** | Immediately fences `binding_generation` and invalidates all pending delivery rows for that `(binding_id, generation)` (never transferring them to another agent or new generation). When the last active binding on a `stream_key` exits, the Source Host stops the collector cleanly. Deleting the first binding that created the lease does **not** stop the host while other active bindings remain. |
 | **Source Host replace / hot reload** | Holon MUST confirm the prior collector has stopped before starting a replacement; if stop cannot be confirmed, it refuses to open a concurrent consumer. The replacement increments `stream_generation` in `inbox_source_streams`; any late result carrying an older `stream_generation` is rejected by Tx #1. |
 | **Crash before Tx #1 commits** | `committed_cursor` is unchanged. For `offset` (Telegram), restart calls `events/collect` with the prior committed cursor and receives the unconfirmed updates without loss. For `live_only` (Feishu), unpersisted live events cannot be replayed; restart starts a new plugin epoch and reports an explicit `process_restart` gap (`replayable: false`). |
@@ -882,9 +882,14 @@ State transitions across normal operation and failure/control boundaries:
      `source_backpressure` diagnostics until pending rows drain below the resume
      watermark. Zero recoverable events are skipped.
    - **Stream staging full (`live_only` sources)**: Committed pending deliveries
-     remain intact; new unbufferable live events cannot be paused upstream and
-     therefore record an explicit `host_backpressure_overflow` gap
-     (`gap_detected = 1`, `replayable: false`).
+     and their staging payloads remain intact (never evicted). Overflowing
+     events from the unbufferable batch are **not** stored in
+     `inbox_source_events`, `inbox_source_pending_deliveries`, or
+     `inbox_source_dedup` (since they were not durably received); instead,
+     `committed_cursor` advances per `result.cursor` atomically with recording
+     `gap_detected = 1`, `last_gap_kind = "host_backpressure_overflow"`, and
+     `last_gap_replayable = false` so the live stream does not stall forever on
+     an unbufferable tail while surfacing the explicit non-replayable gap.
 4. **Upstream confirmation & non-replayable gap semantics**:
    - **Telegram (`offset`)**: Upstream updates `<= last_update_id` are
      confirmed strictly when the **next** `events/collect` sends the committed

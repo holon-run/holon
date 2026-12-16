@@ -733,8 +733,16 @@ Key and sharing invariants:
   MUST reject the conflicting attachment (`source_conflict`) rather than opening
   a second consumer or silently merging/widening installation scopes.
 - **Identity validation**: `verifiedUpstream.environment`, `principalKind`, and
-  `principalId` must each be non-empty, bounded (`<= 128` bytes), and free of
-  whitespace, userinfo (`@`), query strings, or credential markers.
+  `principalId` must each be non-empty, `1..=128` UTF-8 bytes, and free of
+  whitespace, userinfo (`@`), query/fragment delimiters (`?`, `#`), or
+  credential markers.
+- **`events/resolve` & `intakeArguments` hygiene**: `events/resolve` requests
+  carry only `{ "schemaVersion", "name", "arguments", "installationScope" }`
+  (never `ownerAgentId`, `bindingId`, or `connectorId` aliases).
+  `stream.intakeArguments` carries only installation-wide intake parameters and
+  MUST NOT contain per-subscription filter keys (such as `chatId`, `chatIds`,
+  `allChats`, `openId`, `mentionOpenId`, `agentId`, `ownerAgentId`, or
+  `bindingId`).
 
 ### 4. Exclusive Intake (`events/collect`), Event Envelope, Cursor, and Gap
 
@@ -830,7 +838,9 @@ healthy empty page:
 }
 ```
 
-Allowed `gap.kind` values:
+Allowed `gap.kind` values (all defined v1 gap kinds MUST carry
+`replayable: false`; any `replayable: true` for a defined v1 gap kind is
+rejected as an invalid gap object):
 
 - `"upstream_retention_exceeded"` — `offset` source checkpoint aged past
   upstream retention (e.g., Telegram >24h); `replayable: false`.
@@ -846,8 +856,10 @@ Allowed `gap.kind` values:
   hits hard staging capacity and cannot pause upstream without dropping live
   events; `replayable: false` (never used to skip events on `offset` sources).
 
-Plugins MUST NOT fabricate replay or invent exact dropped-event counts for
-non-replayable gaps.
+`result.gap` is a closed object containing only `{ "kind", "replayable",
+"reason", "sinceCursor", "observedAt" }` (`sinceCursor` is string or `null`;
+`observedAt` is RFC 3339 UTC). Plugins MUST NOT fabricate replay or invent
+exact dropped-event counts for non-replayable gaps.
 
 **Collected Event Envelope vs. Agent-Visible Event**:
 
@@ -873,10 +885,14 @@ Every item in `events[]` is an internal **Collected Event Envelope**:
   [Business identity and delivery identity](./holon-event-inbox.md#business-identity-and-delivery-identity)).
 - `inboxHints` and optional `descriptorHints[descriptorName]`: advisory
   `subject`, `groupKey`, `summary`, `wakeClass`, `lifecycle.terminal`.
-- **Forbidden fields**: A collected event envelope MUST NOT contain
-  `ownerAgentId`, `targetAgentId`, `targetAgents`, `bindingId`, `bindingIds`,
-  or `authorityClass`. Presence of any target-agent or authority-override field
-  is a contract violation (`forbidden_target_field`) and MUST be rejected.
+- **Forbidden fields**: The `CollectedEvent` envelope top level (and
+  `inboxHints` / `descriptorHints`) MUST NOT contain `ownerAgentId`,
+  `targetAgentId`, `targetAgents`, `bindingId`, `bindingIds`, or
+  `authorityClass`. Presence of any target-agent or authority-override field in
+  envelope metadata is a contract violation (`forbidden_target_field`) and MUST
+  be rejected. Nested keys inside opaque provider `payload` are treated
+  strictly as untrusted external data and are never interpreted by Holon as
+  routing targets or authority.
 
 When Holon projects a matched event into a subscription's `inbox_entries` row,
 the **Agent-Visible Event** contains ONLY that binding's projected `event_name`,
@@ -922,10 +938,10 @@ Evaluation and validation rules:
    or `event.routingKeys[key]` is empty `[]`, **every** atomic operator (`eq`,
    `in`, `not_in`) evaluates to `false`. Missing fields never relax a filter.
 4. **Explicit match-all**: Matching all events for a descriptor requires
-   `"mode": "match_all"` with `anyOf` omitted (combining `mode: "match_all"`
-   with `anyOf` is invalid). Plugins emit `mode: "match_all"` only when the
-   subscription explicitly requests it (e.g., Feishu `allChats: true`, or
-   Telegram without a `chatId` filter).
+   `"mode": "match_all"` with `anyOf` omitted (supplying `anyOf`, including
+   `anyOf: null`, with `mode: "match_all"` is invalid). Plugins emit
+   `mode: "match_all"` only when the subscription explicitly requests it (e.g.,
+   Feishu `allChats: true`, or Telegram without a `chatId` filter).
 5. **Hard bounds**:
    - `1 <= len(anyOf) <= 16`
    - `1 <= len(allOf) <= 16` per branch
@@ -967,6 +983,9 @@ optional `error.data` carries a closed, sanitized classification:
 }
 ```
 
+`error.data` is a closed object accepting only `{ "schemaVersion", "code",
+"scope", "retryable", "retryAfterMs" }` (`schemaVersion` must be integer `1`,
+never boolean; `retryAfterMs`, when present, must be a non-negative integer).
 Allowlisted `error.data.code` values: `GET_UPDATES_CONFLICT`,
 `AUTHENTICATION_FAILED`, `PERMISSION_DENIED`, `INVALID_ARGUMENTS`,
 `INVALID_CURSOR`, `CURSOR_EXPIRED`, `UNSUPPORTED_CONTRACT_VERSION`,
