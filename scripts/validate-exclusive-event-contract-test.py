@@ -277,6 +277,72 @@ class ExclusiveEventContractValidatorTests(unittest.TestCase):
         self.assertNotIn("eligibleDescriptors", vis)
         self.assertNotIn("descriptorHints", vis)
 
+    def test_accepts_rfc3339_fractional_seconds_on_python_39(self) -> None:
+        for ts in (
+            "2026-12-16T09:00:00Z",
+            "2026-12-16T09:00:00.1Z",
+            "2026-12-16T09:00:00.12Z",
+            "2026-12-16T09:00:00.12345Z",
+            "2026-12-16T09:00:00.123456789Z",
+        ):
+            VALIDATOR["validate_rfc3339_utc"](ts, "timestamp", "invalid_event_envelope")
+
+    def test_rejects_host_private_fields_in_resolve_scope_and_arguments(self) -> None:
+        err_cls = VALIDATOR["ContractError"]
+        for bad_req in (
+            {
+                "schemaVersion": 1,
+                "name": "feishu.chat.messages",
+                "arguments": {},
+                "installationScope": {"ownerAgentId": "a"},
+            },
+            {
+                "schemaVersion": 1,
+                "name": "feishu.chat.messages",
+                "arguments": {},
+                "installationScope": {"binding_id": "b"},
+            },
+            {
+                "schemaVersion": 1,
+                "name": "feishu.chat.messages",
+                "arguments": {"nested": {"connector_id": "x"}},
+                "installationScope": {},
+            },
+        ):
+            with self.assertRaises(err_cls) as ctx:
+                VALIDATOR["validate_resolve_request"](bad_req)
+            self.assertEqual(ctx.exception.code, "invalid_resolve_request")
+
+    def test_structured_grant_enforces_connector_id_match(self) -> None:
+        sub = {
+            "bindingId": "b_conn",
+            "bindingGeneration": 1,
+            "ownerAgentId": "agent_a",
+            "connectorId": "feishu-main",
+            "eventName": "feishu.chat.messages",
+            "deliveryMode": "poll",
+            "status": "active",
+            "agentAlive": True,
+            "grant": {
+                "installationEnabled": True,
+                "connectorId": "feishu-other",
+                "allowedEvents": ["feishu.chat.messages"],
+                "allowedDeliveryModes": ["poll"],
+            },
+            "route": {"schemaVersion": 1, "mode": "match_all"},
+        }
+        ev = {
+            "sourceEventId": "feishu:event:ev_conn",
+            "eventType": "im.message.receive_v1",
+            "eligibleDescriptors": ["feishu.chat.messages"],
+            "timestamp": "2026-12-16T09:00:00.1Z",
+            "routingKeys": {"chat_id": ["oc_alpha"]},
+            "payload": {},
+        }
+        self.assertFalse(VALIDATOR["subscription_matches_event"](sub, ev))
+        sub["grant"]["connectorId"] = "feishu-main"
+        self.assertTrue(VALIDATOR["subscription_matches_event"](sub, ev))
+
 
 if __name__ == "__main__":
     unittest.main()

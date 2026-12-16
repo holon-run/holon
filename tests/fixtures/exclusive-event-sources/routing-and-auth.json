@@ -208,12 +208,14 @@
           "bindingId": "sub_fs_all_chats_blocked_by_receive_filter",
           "bindingGeneration": 1,
           "ownerAgentId": "agent_filtered",
+          "connectorId": "feishu-main",
           "eventName": "feishu.chat.messages",
           "deliveryMode": "poll",
           "status": "active",
           "agentAlive": true,
           "grant": {
             "installationEnabled": true,
+            "connectorId": "feishu-main",
             "allowedEvents": ["feishu.chat.messages"],
             "allowedDeliveryModes": ["poll"]
           },
@@ -231,14 +233,36 @@
           "bindingId": "sub_fs_wrong_delivery_mode_grant",
           "bindingGeneration": 1,
           "ownerAgentId": "agent_wrong_mode",
+          "connectorId": "feishu-main",
           "eventName": "feishu.chat.messages",
           "deliveryMode": "poll",
           "status": "active",
           "agentAlive": true,
           "grant": {
             "installationEnabled": true,
+            "connectorId": "feishu-main",
             "allowedEvents": ["feishu.chat.messages"],
             "allowedDeliveryModes": ["webhook"]
+          },
+          "route": {
+            "schemaVersion": 1,
+            "mode": "match_all"
+          }
+        },
+        {
+          "bindingId": "sub_fs_wrong_connector_grant",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_wrong_connector",
+          "connectorId": "feishu-main",
+          "eventName": "feishu.chat.messages",
+          "deliveryMode": "poll",
+          "status": "active",
+          "agentAlive": true,
+          "grant": {
+            "installationEnabled": true,
+            "connectorId": "feishu-other",
+            "allowedEvents": ["feishu.chat.messages"],
+            "allowedDeliveryModes": ["poll"]
           },
           "route": {
             "schemaVersion": 1,
@@ -281,7 +305,7 @@
           "sourceEventId": "feishu:event:ev_102_descriptor_restricted",
           "eventType": "im.message.receive_v1",
           "eligibleDescriptors": ["feishu.chat.messages"],
-          "timestamp": "2026-12-16T08:20:05Z",
+          "timestamp": "2026-12-16T08:20:05.12345Z",
           "routingKeys": {
             "event_type": ["im.message.receive_v1"],
             "chat_id": ["oc_group_gamma"],

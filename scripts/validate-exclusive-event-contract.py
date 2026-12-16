@@ -89,6 +89,18 @@ FORBIDDEN_INTAKE_ARGUMENT_KEYS = {
     "connectorId",
     "connectorAlias",
 }
+FORBIDDEN_RESOLVE_PRIVATE_KEYS = {
+    "ownerAgentId",
+    "owner_agent_id",
+    "bindingId",
+    "binding_id",
+    "connectorId",
+    "connector_id",
+    "connectorAlias",
+    "connector_alias",
+    "agentId",
+    "agent_id",
+}
 FORBIDDEN_TARGET_FIELDS = {
     "ownerAgentId",
     "targetAgentId",
@@ -157,11 +169,11 @@ def serialized_json_bytes(value: Any) -> int:
 def validate_rfc3339_utc(value: Any, field_name: str, error_code: str) -> None:
     if not isinstance(value, str) or not RFC3339_UTC_RE.fullmatch(value):
         raise ContractError(error_code, f"{field_name} must be an RFC 3339 UTC timestamp")
-    # Strip fractional seconds to 6 digits max for Python <3.11 fromisoformat compatibility
+    # Pad/truncate fractional seconds to 6 digits for Python 3.9/3.10 fromisoformat compatibility.
     base = value[:-1]
     if "." in base:
         head, frac = base.split(".", 1)
-        base = f"{head}.{frac[:6]}"
+        base = f"{head}.{frac.ljust(6, '0')[:6]}"
     try:
         datetime.fromisoformat(base)
     except ValueError as exc:
@@ -478,6 +490,32 @@ def validate_identity_segment(val: Any, field_name: str) -> None:
         raise ContractError("invalid_verified_identity", f"{field_name} contains credential-like marker")
 
 
+def _scan_forbidden_resolve_fields(obj: Any, path: str) -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            child = f"{path}.{k}"
+            if k in FORBIDDEN_RESOLVE_PRIVATE_KEYS:
+                raise ContractError(
+                    "invalid_resolve_request",
+                    f"host-private key '{k}' is forbidden at {child}",
+                )
+            if FORBIDDEN_CREDENTIAL_KEY_RE.search(k):
+                raise ContractError(
+                    "invalid_resolve_request",
+                    f"credential-like key '{k}' is forbidden at {child}",
+                )
+            _scan_forbidden_resolve_fields(v, child)
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _scan_forbidden_resolve_fields(item, f"{path}[{idx}]")
+    elif isinstance(obj, str):
+        if FORBIDDEN_CREDENTIAL_VALUE_RE.search(obj):
+            raise ContractError(
+                "invalid_resolve_request",
+                f"credential-like value is forbidden at {path}",
+            )
+
+
 def validate_resolve_request(req: Any) -> None:
     """Validate events/resolve request params per RFC section 3."""
     if not isinstance(req, dict):
@@ -492,9 +530,11 @@ def validate_resolve_request(req: Any) -> None:
         raise ContractError("invalid_resolve_request", "resolveRequest.name must be a non-empty string")
     if not isinstance(req.get("arguments"), dict):
         raise ContractError("invalid_resolve_request", "resolveRequest.arguments must be a JSON object")
+    _scan_forbidden_resolve_fields(req["arguments"], "resolveRequest.arguments")
     if "installationScope" in req and req["installationScope"] is not None:
         if not isinstance(req["installationScope"], dict):
             raise ContractError("invalid_resolve_request", "resolveRequest.installationScope must be a JSON object")
+        _scan_forbidden_resolve_fields(req["installationScope"], "resolveRequest.installationScope")
 
 
 def derive_keys_from_resolve(trusted_provider_id: str, resolve_resp: dict[str, Any]) -> tuple[str, str, str, str]:
@@ -583,12 +623,16 @@ def eval_receive_filter(receive_filter: dict[str, Any] | None, *, group_key: str
 
 
 def _has_effective_grant(sub: dict[str, Any]) -> bool:
-    """Check structured operator grant (if provided) or boolean hasGrant."""
+    """Check structured operator grant (connector_id, event_name, delivery_mode) or boolean hasGrant."""
     if "grant" in sub and sub["grant"] is not None:
         g = sub["grant"]
         if not isinstance(g, dict):
             return False
         if not g.get("installationEnabled", False):
+            return False
+        sub_connector = sub.get("connectorId")
+        grant_connector = g.get("connectorId")
+        if not isinstance(sub_connector, str) or not sub_connector or grant_connector != sub_connector:
             return False
         if sub.get("eventName") not in g.get("allowedEvents", []):
             return False

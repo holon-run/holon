@@ -495,6 +495,38 @@
       },
       "expectedOutcome": "reject",
       "expectedError": "invalid_verified_identity"
+    },
+    {
+      "id": "lease_reject_installation_scope_with_host_private_fields",
+      "coverage": ["invalid_declaration"],
+      "description": "resolveRequest.installationScope MUST NOT carry host-private connector_id, binding_id, or ownerAgentId.",
+      "left": {
+        "trustedProviderId": "feishu-mcp",
+        "connectorAlias": "feishu-bad-scope",
+        "resolveRequest": {
+          "schemaVersion": 1,
+          "name": "feishu.chat.messages",
+          "arguments": { "chatId": "oc_group_alpha" },
+          "installationScope": { "connector_id": "feishu-main" }
+        },
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "live_only" },
+          "verifiedUpstream": {
+            "environment": "open.feishu.cn",
+            "principalKind": "feishu_app",
+            "principalId": "cli_example_app_01"
+          },
+          "stream": {
+            "streamId": "live_events",
+            "intakeScopeDigest": "sha256:default",
+            "intakeArguments": {}
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "invalid_resolve_request"
     }
   ]
 }
