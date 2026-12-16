@@ -745,6 +745,16 @@
           "shared"
         ],
         "required": false
+      },
+      {
+        "long": "source",
+        "short": null,
+        "default_value": "official",
+        "possible_values": [
+          "official",
+          "custom"
+        ],
+        "required": false
       }
     ],
     "aliases": []
@@ -852,6 +862,120 @@
       }
     ],
     "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.export",
+    "positionals": [
+      {
+        "name": "id",
+        "value_name": "ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "out",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "source",
+        "short": null,
+        "default_value": "custom",
+        "possible_values": [
+          "official",
+          "custom"
+        ],
+        "required": false
+      },
+      {
+        "long": "version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.import",
+    "positionals": [
+      {
+        "name": "id",
+        "value_name": "ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "auth",
+        "short": null,
+        "default_value": "none",
+        "possible_values": [
+          "none",
+          "bearer"
+        ],
+        "required": false
+      },
+      {
+        "long": "base-url",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "file",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "name",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "summary",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "url",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
     "aliases": []
   },
   {

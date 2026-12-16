@@ -809,6 +809,16 @@ pub fn router(state: AppState) -> Router {
             post(connector_packages::install),
         )
         .route(
+            "/control/connector-packages/import",
+            post(connector_packages::import_custom).layer(DefaultBodyLimit::max(
+                connector_packages::IMPORT_BODY_LIMIT_BYTES,
+            )),
+        )
+        .route(
+            "/control/connector-packages/{source}/{id}/{version}/export",
+            get(connector_packages::export),
+        )
+        .route(
             "/control/connector-packages",
             get(connector_packages::installed_list),
         )

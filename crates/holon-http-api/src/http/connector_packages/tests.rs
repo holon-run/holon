@@ -1051,3 +1051,33 @@ async fn uninstall_is_blocked_while_referenced_and_keeps_shared_profile() {
         .expect("shared credential profile remains");
     assert_eq!(profile["configured"], true);
 }
+
+#[tokio::test]
+async fn import_paste_accepts_documents_over_the_default_body_limit() {
+    let home = tempdir().unwrap();
+    let state = test_state(home.path());
+    let app = router(state.clone());
+    // A valid document padded past the framework's default 2 MiB body
+    // limit with ignored YAML comments: the paste entrance must accept up
+    // to the document cap like the file and URL entrances.
+    let padding = "x".repeat(3 * 1024 * 1024);
+    let padded = format!("{V1_SCHEMA}\n# padding {padding}\n");
+    assert!(padded.len() > 2 * 1024 * 1024);
+    let body = json!({
+        "id": "billing-custom",
+        "version": "1.0.0",
+        "baseUrl": "https://api.billing.example.com",
+        "authType": "bearer",
+        "document": padded,
+    })
+    .to_string();
+    let (status, value) = request_json(
+        &app,
+        "POST",
+        "/api/control/connector-packages/import",
+        Some(body.as_str()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["outcome"], "installed", "{value}");
+}

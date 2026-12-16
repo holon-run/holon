@@ -499,3 +499,578 @@ async fn switch_diff_covers_target_auth_operations_and_bindings() {
     assert_eq!(diff.bindings.len(), 1);
     assert!(diff.bindings[0].wildcard);
 }
+
+// ---------------------------------------------------------------------------
+// Custom import and export (stage 3 of #5351)
+// ---------------------------------------------------------------------------
+
+fn custom_import_request(input: CustomImportInput) -> CustomImportRequest {
+    CustomImportRequest {
+        id: "billing-custom".to_owned(),
+        version: "1.0.0".to_owned(),
+        name: None,
+        summary: None,
+        base_url: "https://api.billing.example.com".to_owned(),
+        auth: HttpConnectorAuth::Bearer {},
+        input,
+    }
+}
+
+#[tokio::test]
+async fn custom_import_stores_a_verified_local_version() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    let request = custom_import_request(CustomImportInput::Document {
+        bytes: V1_SCHEMA.as_bytes().to_vec(),
+    });
+    let (outcome, lock) = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, InstallOutcome::Installed));
+    assert_eq!(lock.source, ConnectorPackageSource::Custom);
+    assert_eq!(lock.origin, "custom:paste");
+    assert_eq!(lock.auth_type, "bearer");
+    assert_eq!(lock.name, "Billing API", "name defaults to info.title");
+    assert_eq!(
+        lock.summary, "Example billing service for the Holon connector catalog.",
+        "summary defaults to info.description"
+    );
+
+    // The full local copy and the digest lock live in the custom store.
+    let dir = home
+        .path()
+        .join("connector-packages/custom/billing-custom/1.0.0");
+    assert_eq!(
+        std::fs::read(dir.join("openapi.yaml")).unwrap(),
+        V1_SCHEMA.as_bytes()
+    );
+    let manifest = std::fs::read_to_string(dir.join("connector.yaml")).unwrap();
+    assert!(manifest.contains("formatVersion: 1"));
+    assert!(manifest.contains("id: billing-custom"));
+    assert!(manifest.contains("type: bearer"));
+    assert!(dir.join("package-lock.json").exists());
+
+    // The imported version loads offline through the instance path.
+    let package = load_package(
+        home.path(),
+        ConnectorPackageSource::Custom,
+        "billing-custom",
+        "1.0.0",
+    )
+    .unwrap();
+    let document = load_package_document(&package).await.unwrap();
+    assert!(document.pointer("/paths/~1invoices/get").is_some());
+
+    // Re-importing the same content is an idempotent no-op.
+    let (outcome, repeat) = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, InstallOutcome::AlreadyPresent));
+    assert_eq!(repeat.files, lock.files);
+}
+
+#[tokio::test]
+async fn custom_import_rejects_external_references_with_position() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    let external = concat!(
+        "openapi: 3.0.3\n",
+        "info:\n",
+        "  title: Broken\n",
+        "  version: 1.0.0\n",
+        "servers:\n",
+        "  - url: https://api.billing.example.com\n",
+        "paths:\n",
+        "  /invoices:\n",
+        "    get:\n",
+        "      operationId: listInvoices\n",
+        "      responses:\n",
+        "        '200':\n",
+        "          description: ok\n",
+        "          content:\n",
+        "            application/json:\n",
+        "              schema:\n",
+        "                $ref: 'https://schemas.example.com/invoice.json'\n",
+        "components:\n",
+        "  schemas:\n",
+        "    local:\n",
+        "      $ref: '#/components/schemas/other'\n",
+        "    other:\n",
+        "      type: object\n",
+    );
+    let request = custom_import_request(CustomImportInput::Document {
+        bytes: external.as_bytes().to_vec(),
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("paths//invoices/get/responses/200/content/application/json/schema/$ref"),
+        "error names the reference position: {message}"
+    );
+    assert!(message.contains("https://schemas.example.com/invoice.json"));
+    // Nothing is left behind by a rejected import.
+    assert!(
+        !home
+            .path()
+            .join("connector-packages/custom/billing-custom")
+            .exists(),
+        "a rejected import leaves no half-finished package"
+    );
+
+    // An in-document reference alone imports fine.
+    let local_only = external.replace(
+        "$ref: 'https://schemas.example.com/invoice.json'",
+        "type: object",
+    );
+    let request = custom_import_request(CustomImportInput::Document {
+        bytes: local_only.as_bytes().to_vec(),
+    });
+    let (outcome, _) = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, InstallOutcome::Installed));
+}
+
+#[tokio::test]
+async fn custom_import_rejects_same_version_with_different_content() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    let request = custom_import_request(CustomImportInput::Document {
+        bytes: V1_SCHEMA.as_bytes().to_vec(),
+    });
+    import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap();
+
+    // Same version, different document bytes: rejected, not overwritten.
+    let changed = V1_SCHEMA.replace(
+        "List invoices for the authenticated account",
+        "List invoices",
+    );
+    let request = custom_import_request(CustomImportInput::Document {
+        bytes: changed.as_bytes().to_vec(),
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("already installed with different content"),
+        "{}",
+        error
+    );
+    // The store still holds the first content.
+    let package = load_package(
+        home.path(),
+        ConnectorPackageSource::Custom,
+        "billing-custom",
+        "1.0.0",
+    )
+    .unwrap();
+    let document = load_package_document(&package).await.unwrap();
+    assert_eq!(
+        document
+            .pointer("/paths/~1invoices/get/summary")
+            .and_then(Value::as_str),
+        Some("List invoices for the authenticated account")
+    );
+
+    // The change imports as a new version instead.
+    let request = CustomImportRequest {
+        version: "1.0.1".to_owned(),
+        input: CustomImportInput::Document {
+            bytes: changed.as_bytes().to_vec(),
+        },
+        ..request
+    };
+    let (outcome, _) = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, InstallOutcome::Installed));
+    assert!(
+        load_package(
+            home.path(),
+            ConnectorPackageSource::Custom,
+            "billing-custom",
+            "1.0.0",
+        )
+        .is_ok()
+            && load_package(
+                home.path(),
+                ConnectorPackageSource::Custom,
+                "billing-custom",
+                "1.0.1",
+            )
+            .is_ok(),
+        "both versions remain installed"
+    );
+}
+
+#[tokio::test]
+async fn custom_import_supports_only_none_and_bearer_auth() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    for auth in [
+        HttpConnectorAuth::Basic {},
+        HttpConnectorAuth::Headers {
+            fields: Vec::new(),
+            headers: Vec::new(),
+        },
+    ] {
+        let request = custom_import_request(CustomImportInput::Document {
+            bytes: V1_SCHEMA.as_bytes().to_vec(),
+        });
+        let request = CustomImportRequest { auth, ..request };
+        let error = import_custom_package(&http, home.path(), &request)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("custom packages support none or bearer auth only"),
+            "{error}"
+        );
+    }
+    // Anonymous imports load with no credential reference.
+    let request = custom_import_request(CustomImportInput::Document {
+        bytes: V1_SCHEMA.as_bytes().to_vec(),
+    });
+    let request = CustomImportRequest {
+        auth: HttpConnectorAuth::None {},
+        ..request
+    };
+    let (outcome, lock) = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, InstallOutcome::Installed));
+    assert_eq!(lock.auth_type, "none");
+    lock.validate_credential(None).unwrap();
+}
+
+#[tokio::test]
+async fn custom_export_returns_secret_free_files_only() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    let request = custom_import_request(CustomImportInput::Document {
+        bytes: V1_SCHEMA.as_bytes().to_vec(),
+    });
+    import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap();
+    let files = export_package(
+        home.path(),
+        ConnectorPackageSource::Custom,
+        "billing-custom",
+        "1.0.0",
+    )
+    .await
+    .unwrap();
+    let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["openapi.yaml", "connector.yaml"]);
+    assert!(!paths.contains(&"package-lock.json"));
+    assert_eq!(files[0].bytes, V1_SCHEMA.as_bytes());
+    for file in &files {
+        assert!(
+            !String::from_utf8_lossy(&file.bytes)
+                .to_lowercase()
+                .contains("credential"),
+            "declarative files only"
+        );
+    }
+
+    // A corrupted copy cannot export.
+    std::fs::write(
+        home.path()
+            .join("connector-packages/custom/billing-custom/1.0.0/openapi.yaml"),
+        "tampered",
+    )
+    .unwrap();
+    let error = export_package(
+        home.path(),
+        ConnectorPackageSource::Custom,
+        "billing-custom",
+        "1.0.0",
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("corrupted"), "{error}");
+}
+
+#[tokio::test]
+async fn custom_import_from_url_bounds_and_sanitizes_the_fetch() {
+    let home = tempfile::tempdir().unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_for_doc = counter.clone();
+    let app = Router::new()
+        .route(
+            "/doc",
+            get(move || {
+                let counter = counter_for_doc.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    V1_SCHEMA.to_owned()
+                }
+            }),
+        )
+        .route(
+            "/redirect",
+            get(|| async { axum::response::Redirect::to("/doc") }),
+        )
+        .route(
+            "/hang",
+            get(|| async {
+                std::future::pending::<()>().await;
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let origin = format!("http://{addr}");
+
+    let http = catalog_http_client().unwrap();
+    // A happy fetch through a URL carrying a sensitive parameter.
+    let request = custom_import_request(CustomImportInput::Url {
+        url: format!("{origin}/doc?token=seekrit"),
+    });
+    let (outcome, lock) = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, InstallOutcome::Installed));
+    assert_eq!(lock.origin, format!("{origin}/doc"), "query stripped");
+    assert!(!lock.origin.contains("seekrit"));
+    let lock_text = std::fs::read_to_string(
+        home.path()
+            .join("connector-packages/custom/billing-custom/1.0.0/package-lock.json"),
+    )
+    .unwrap();
+    assert!(
+        !lock_text.contains("seekrit"),
+        "no sensitive URL params on disk"
+    );
+    assert!(counter.load(Ordering::SeqCst) >= 1);
+
+    // Redirects are never followed.
+    let request = custom_import_request(CustomImportInput::Url {
+        url: format!("{origin}/redirect"),
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("redirect"), "{error}");
+
+    // Non-loopback plain HTTP and embedded credentials are rejected before
+    // any connection.
+    for url in ["http://10.0.0.1/doc", "https://user:pass@example.com/doc"] {
+        let request = custom_import_request(CustomImportInput::Url {
+            url: url.to_owned(),
+        });
+        let error = import_custom_package(&http, home.path(), &request)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("credentials"), "{url}: {error}");
+    }
+
+    // A hanging origin times out within the client bounds.
+    let bounded = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(1))
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let request = custom_import_request(CustomImportInput::Url {
+        url: format!("{origin}/hang"),
+    });
+    let started = std::time::Instant::now();
+    let error = import_custom_package(&bounded, home.path(), &request)
+        .await
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "bounded fetch took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        error.to_string().contains("timed out"),
+        "timeout reason missing from the error chain: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn custom_import_rejects_documents_over_the_size_cap() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    let mut bytes = vec![b' '; CUSTOM_IMPORT_MAX_BYTES as usize + 1];
+    bytes[..V1_SCHEMA.len()].copy_from_slice(V1_SCHEMA.as_bytes());
+    let request = custom_import_request(CustomImportInput::Document { bytes });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("exceeds the"), "{error}");
+}
+
+#[tokio::test]
+async fn custom_import_url_connect_failure_omits_the_query_from_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    // Reserve a port, then close it: the fetch fails at connect, the
+    // branch where the raw transport error used to carry the full URL.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = listener.local_addr().unwrap();
+    drop(listener);
+    let request = custom_import_request(CustomImportInput::Url {
+        url: format!("http://{closed}/doc.json?token=seekrit"),
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    let chain = format!("{error:#}");
+    assert!(chain.contains("unreachable"), "{chain}");
+    assert!(
+        !chain.contains("seekrit") && !chain.contains("token="),
+        "query parameters leaked into the error chain: {chain}"
+    );
+}
+
+#[tokio::test]
+async fn custom_import_url_body_failure_omits_the_query_from_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    // A hand-rolled origin that answers 200 with a Content-Length it never
+    // delivers: the fetch fails while reading the body, after the URL has
+    // been attached to the transport error.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buffer = [0u8; 2048];
+            let _ = socket.read(&mut buffer).await;
+            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\npartial";
+            let _ = socket.write_all(response).await;
+        }
+    });
+    let request = custom_import_request(CustomImportInput::Url {
+        url: format!("http://{addr}/doc.json?token=seekrit"),
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    let chain = format!("{error:#}");
+    assert!(
+        chain.contains("import document read failed"),
+        "expected the body-read failure branch: {chain}"
+    );
+    assert!(
+        !chain.contains("seekrit") && !chain.contains("token="),
+        "query parameters leaked into the error chain: {chain}"
+    );
+}
+
+#[tokio::test]
+async fn custom_import_from_file_reads_regular_files_under_the_cap() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    let file_path = home.path().join("document.yaml");
+    std::fs::write(&file_path, V1_SCHEMA).unwrap();
+    let request = custom_import_request(CustomImportInput::File { path: file_path });
+    let (outcome, lock) = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, InstallOutcome::Installed));
+    assert_eq!(lock.origin, "custom:file");
+
+    // A file over the cap is rejected from metadata, before any byte is
+    // read into memory: the error names the actual file size.
+    let oversized_path = home.path().join("oversized.yaml");
+    let oversized = std::fs::File::create(&oversized_path).unwrap();
+    oversized.set_len(CUSTOM_IMPORT_MAX_BYTES + 1).unwrap();
+    drop(oversized);
+    let request = custom_import_request(CustomImportInput::File {
+        path: oversized_path,
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains(&format!(
+            "is {} bytes, exceeds the",
+            CUSTOM_IMPORT_MAX_BYTES + 1
+        )),
+        "expected the metadata size rejection: {error}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_import_from_file_rejects_special_files_without_blocking() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+
+    // A FIFO would block the open forever: it must be rejected from
+    // metadata before any read.
+    let fifo_path = home.path().join("fifo.yaml");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let request = custom_import_request(CustomImportInput::File { path: fifo_path });
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        import_custom_package(&http, home.path(), &request),
+    )
+    .await
+    .expect("importing a FIFO must fail fast, not block")
+    .unwrap_err();
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+
+    // Device files stream without end and are rejected the same way.
+    let request = custom_import_request(CustomImportInput::File {
+        path: "/dev/zero".into(),
+    });
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        import_custom_package(&http, home.path(), &request),
+    )
+    .await
+    .expect("importing a device file must fail fast, not stream")
+    .unwrap_err();
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+}
+
+#[tokio::test]
+async fn custom_import_rejects_empty_and_duplicate_operation_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    // An empty operationId is present but names no operation; a duplicate
+    // would silently overwrite the first in the manifest inventory.
+    let empty = V1_SCHEMA.replace("operationId: listInvoices", "operationId: ''");
+    let request = custom_import_request(CustomImportInput::Document {
+        bytes: empty.as_bytes().to_vec(),
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("empty operationId"), "{error}");
+
+    let duplicated = V1_SCHEMA.replacen(
+        "paths:",
+        "paths:\n  /duplicates:\n    get:\n      operationId: listInvoices\n      responses:\n        '200':\n          description: ok",
+        1,
+    );
+    let request = custom_import_request(CustomImportInput::Document {
+        bytes: duplicated.as_bytes().to_vec(),
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("used by more than one operation"),
+        "{error}"
+    );
+}

@@ -2585,6 +2585,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/connector-packages/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import a custom connector package
+         * @description Import a custom OpenAPI 3 document from a file, paste, or anonymous HTTPS URL into the custom package store. The document is validated (single document, in-document references only, one of none or bearer auth), the manifest is completed, and the full local copy is digest-locked; the URL fetch follows host outbound rules, never follows redirects, never sends credentials, and never persists URL parameters. Importing grants no permissions; a same version with different content is rejected.
+         */
+        post: operations["importConnectorPackage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/connector-packages/install": {
         parameters: {
             query?: never;
@@ -2620,6 +2640,26 @@ export interface paths {
          * @description Remove one installed package. Blocked with 409 package_in_use while any connector instance still references the exact version; credential profiles and other packages are never touched.
          */
         delete: operations["uninstallConnectorPackage"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/{source}/{id}/{version}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export connector package files
+         * @description Return the secret-free declarative files of an installed package for contribution: exactly the files recorded in the package lock, for example the manifest, document, and any extra files such as a README, each re-verified against the lock first. Credential profiles, grants, bindings, and the local lock file are never exported.
+         */
+        get: operations["exportConnectorPackage"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -6857,6 +6897,72 @@ export interface components {
              */
             version: string;
         });
+        /** PackageExportResponse */
+        ConnectorPackageExportResponse: {
+            files: {
+                /**
+                 * @description File bytes, base64-encoded. Declarative content only: no credential
+                 *      material, profiles, grants, or bindings are ever exported.
+                 */
+                bytes: string;
+                /** @description Version-local file path inside the package. */
+                path: string;
+            }[];
+            id: string;
+            source: string;
+            version: string;
+        };
+        /** PackageImportRequest */
+        ConnectorPackageImportRequest: {
+            /**
+             * @description Auth the package requires: `none` or `bearer` (custom packages only).
+             * @default none
+             */
+            authType: string;
+            /** @description Base URL the imported connector targets. */
+            baseUrl: string;
+            /** @description Import a pasted document (full text). */
+            document?: string | null;
+            /** @description Import the document from a host-local file path. */
+            file?: string | null;
+            id: string;
+            /**
+             * @description Display name recorded in the package; defaults to the document's
+             *      `info.title`.
+             */
+            name?: string | null;
+            /** @description Short summary; defaults to the document's `info.description`. */
+            summary?: string | null;
+            /**
+             * @description Import from an anonymous HTTPS (or loopback HTTP) URL. Redirects are
+             *      never followed; sensitive URL parameters are never persisted.
+             */
+            url?: string | null;
+            version: string;
+        };
+        /**
+         * PackageImportResponse
+         * @description Summary row for `list installed` responses.
+         */
+        ConnectorPackageImportResponse: {
+            auth_type: string;
+            base_url: string;
+            capabilities: string[];
+            /** Format: uint */
+            files: number;
+            id: string;
+            /** Format: date-time */
+            installed_at?: string | null;
+            /** @description Present when the directory exists but its lock is unreadable. */
+            lock_error?: string | null;
+            name: string;
+            /** @description `installed` or `already_present` (same content; idempotent). */
+            outcome: string;
+            protocol: string;
+            source: string;
+            summary: string;
+            version: string;
+        };
         /** PackageInstallRequest */
         ConnectorPackageInstallRequest: {
             id: string;
@@ -18909,6 +19015,48 @@ export interface operations {
             };
         };
     };
+    importConnectorPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPackageImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageImportResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     installConnectorPackage: {
         parameters: {
             query?: never;
@@ -18967,6 +19115,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConnectorPackageUninstallResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    exportConnectorPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageExportResponse"];
                 };
             };
             /** @description Client error JSON response. */

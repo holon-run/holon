@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     collections::BTreeSet,
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -1552,6 +1553,475 @@ fn lock_files_equal(left: &PackageLock, right: &PackageLock) -> bool {
             .iter()
             .zip(right.files.iter())
             .all(|(a, b)| a.path == b.path && a.bytes == b.bytes && a.sha256 == b.sha256)
+}
+
+// ---------------------------------------------------------------------------
+// Custom import and export (stage 3 of #5351)
+// ---------------------------------------------------------------------------
+
+/// Import entrance for a custom package: a local file, a pasted document,
+/// or an anonymous HTTPS URL. The import path decides the `custom` source;
+/// a manifest never declares its own origin.
+#[derive(Debug, Clone)]
+pub enum CustomImportInput {
+    /// Host-local file read by the daemon.
+    File { path: PathBuf },
+    /// Full document bytes supplied by the caller (paste or stdin).
+    Document { bytes: Vec<u8> },
+    /// Anonymous HTTPS (or loopback HTTP) URL fetched once with size and
+    /// timeout caps; redirects are never followed.
+    Url { url: String },
+}
+
+/// Operator request to import one custom package version.
+#[derive(Debug, Clone)]
+pub struct CustomImportRequest {
+    pub id: String,
+    pub version: String,
+    pub name: Option<String>,
+    pub summary: Option<String>,
+    pub base_url: String,
+    /// Only `none` and `bearer` are accepted for custom packages.
+    pub auth: HttpConnectorAuth,
+    pub input: CustomImportInput,
+}
+
+/// Cap for one imported OpenAPI document, matching the per-file catalog cap.
+/// Public so HTTP route wiring can align its body limit with the same cap.
+pub const CUSTOM_IMPORT_MAX_BYTES: u64 = MAX_PACKAGE_FILE_BYTES;
+/// Longest accepted display name and summary in the generated manifest.
+const CUSTOM_NAME_MAX_CHARS: usize = 128;
+const CUSTOM_SUMMARY_MAX_CHARS: usize = 512;
+
+/// Fetch one anonymous document. The client never sends credentials and
+/// never follows redirects; the URL's query and fragment serve this fetch
+/// only and are stripped from the persisted origin.
+async fn fetch_anonymous_document(http: &reqwest::Client, url: &str) -> Result<(Vec<u8>, String)> {
+    let parsed = url::Url::parse(url).map_err(|_| anyhow!("invalid import URL"))?;
+    let loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    };
+    if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback)) {
+        bail!("import URL must be HTTPS (or loopback HTTP) with no embedded credentials");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("import URL must not embed credentials");
+    }
+    let mut response = http.get(parsed.as_str()).send().await.map_err(|error| {
+        let sanitized = sanitized_url(&parsed);
+        let timeout = error.is_timeout();
+        let connect = error.is_connect();
+        let reason = sanitized_transport_reason(error);
+        if timeout {
+            anyhow!("import URL {sanitized} timed out")
+        } else if connect {
+            anyhow!("import URL {sanitized} is unreachable: {reason}")
+        } else {
+            anyhow!("import URL {sanitized} fetch failed: {reason}")
+        }
+    })?;
+    let status = response.status();
+    if status.is_redirection() {
+        bail!("import URL returned a redirect (HTTP {status}); redirects are never followed");
+    }
+    if !status.is_success() {
+        bail!("import URL fetch failed: HTTP {status}");
+    }
+    if let Some(declared) = response.content_length() {
+        if declared > CUSTOM_IMPORT_MAX_BYTES {
+            bail!(
+                "import document declares {} bytes, over the {} byte cap",
+                declared,
+                CUSTOM_IMPORT_MAX_BYTES
+            );
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        anyhow!(
+            "import document read failed: {}",
+            sanitized_transport_reason(error)
+        )
+    })? {
+        if bytes.len() as u64 + chunk.len() as u64 > CUSTOM_IMPORT_MAX_BYTES {
+            bail!(
+                "import document exceeds the {} byte cap",
+                CUSTOM_IMPORT_MAX_BYTES
+            );
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((bytes, sanitized_url(&parsed)))
+}
+
+/// Render one transport error's cause chain without the request URL: the
+/// reqwest `Display` embeds the full URL, query included, and these
+/// messages can reach HTTP responses and CLI stderr. The lifecycle RFC
+/// requires sanitized URLs in error messages.
+fn sanitized_transport_reason(error: reqwest::Error) -> String {
+    let stripped = error.without_url();
+    let mut reason = stripped.to_string();
+    let mut source = std::error::Error::source(&stripped);
+    while let Some(cause) = source {
+        reason.push_str(": ");
+        reason.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    reason
+}
+
+/// Read one import file under the shared document cap. Only regular files
+/// are accepted: a FIFO or device file would block the open forever or
+/// stream without end. The size is checked from metadata before the read,
+/// and the read itself is capped so a file that grows after the check
+/// still cannot load more than the cap into memory.
+fn read_import_file(path: &Path) -> Result<Vec<u8>> {
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("import file {}", path.display()))?;
+    if metadata.is_dir() {
+        bail!("import file {} is a directory", path.display());
+    }
+    if !metadata.is_file() {
+        bail!("import file {} is not a regular file", path.display());
+    }
+    if metadata.len() > CUSTOM_IMPORT_MAX_BYTES {
+        bail!(
+            "import file {} is {} bytes, exceeds the {} byte cap",
+            path.display(),
+            metadata.len(),
+            CUSTOM_IMPORT_MAX_BYTES
+        );
+    }
+    let file =
+        std::fs::File::open(path).with_context(|| format!("import file {}", path.display()))?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(CUSTOM_IMPORT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("import file {}", path.display()))?;
+    if bytes.len() as u64 > CUSTOM_IMPORT_MAX_BYTES {
+        bail!(
+            "import file {} exceeds the {} byte cap",
+            path.display(),
+            CUSTOM_IMPORT_MAX_BYTES
+        );
+    }
+    Ok(bytes)
+}
+
+/// Strip userinfo, query, and fragment: the persisted origin never carries
+/// sensitive URL parameters.
+fn sanitized_url(url: &url::Url) -> String {
+    let mut sanitized = url.clone();
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    sanitized.set_query(None);
+    sanitized.set_fragment(None);
+    sanitized.to_string()
+}
+
+/// Reject every reference that is not an in-document JSON pointer. The
+/// position of the offending `$ref` is named so the operator can fix the
+/// document; external files and network resources are never read.
+fn reject_external_references(document: &Value) -> Result<()> {
+    fn walk(value: &Value, location: &mut String) -> Result<()> {
+        match value {
+            Value::Object(map) => {
+                for (key, item) in map {
+                    if key == "$ref" {
+                        let target = item
+                            .as_str()
+                            .with_context(|| format!("$ref at '{location}' is not a string"))?;
+                        if !target.starts_with('#') {
+                            bail!(
+                                "external reference at '{location}/$ref' ('{target}') is \
+                                 rejected: custom packages accept one document with \
+                                 in-document references only"
+                            );
+                        }
+                    } else {
+                        location.push('/');
+                        location.push_str(key);
+                        walk(item, location)?;
+                        let keep = location.len() - key.len() - 1;
+                        location.truncate(keep);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    let label = index.to_string();
+                    location.push('/');
+                    location.push_str(&label);
+                    walk(item, location)?;
+                    let keep = location.len() - label.len() - 1;
+                    location.truncate(keep);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut location = String::new();
+    walk(document, &mut location)
+}
+
+/// Reject OpenAPI operations without an `operationId`: nothing importable
+/// can be built from them, mirroring stage-1 catalog validation. Ids must
+/// also be non-empty and unique: the generated manifest, bindings, and
+/// grants all key operations by `operationId`, so an empty or duplicated
+/// id would silently drop or misname operations.
+fn reject_operations_without_ids(document: &Value) -> Result<()> {
+    let Some(paths) = document.get("paths").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (path, item) in paths {
+        let Some(operations) = item.as_object() else {
+            continue;
+        };
+        for (method, operation) in operations {
+            if !HTTP_METHODS.contains(&method.as_str()) {
+                continue;
+            }
+            let Some(operation_id) = operation
+                .get("operationId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                bail!(
+                    "operation {method} {path} has no operationId; the document has no \
+                     importable operations"
+                );
+            };
+            if operation_id.trim().is_empty() {
+                bail!(
+                    "operation {method} {path} has an empty operationId; operation ids \
+                     must be non-empty"
+                );
+            }
+            if !seen.insert(operation_id.clone()) {
+                bail!(
+                    "operationId '{operation_id}' is used by more than one operation; \
+                     operation ids must be unique"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The manifest generated for an imported custom package. It completes the
+/// stage-1 layout from the import request and the verified document.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomManifest {
+    format_version: u32,
+    id: String,
+    version: String,
+    name: String,
+    summary: String,
+    protocol: String,
+    base_url: String,
+    api_schema: String,
+    auth: HttpConnectorAuth,
+    requires: CustomManifestRequires,
+}
+
+#[derive(Serialize)]
+struct CustomManifestRequires {
+    capabilities: Vec<&'static str>,
+}
+
+/// Import one custom package version into the local store.
+///
+/// The three entrances share the stage-1 document validator and the stage-2
+/// package lifecycle: the document is parsed and checked, the manifest is
+/// completed from the request, the full local copy is digest-locked beside
+/// it, and the staged directory is committed atomically. Importing grants
+/// nothing: instances, credential profiles, and agent bindings stay separate
+/// explicit steps. A same version with different content is rejected; a
+/// re-import of the same content is an idempotent no-op.
+pub async fn import_custom_package(
+    http: &reqwest::Client,
+    home: &Path,
+    request: &CustomImportRequest,
+) -> Result<(InstallOutcome, PackageLock)> {
+    ConnectorPackageSource::validate_package_id(&request.id)?;
+    ConnectorPackageSource::validate_package_version(&request.version)?;
+    validate_package_target(&request.base_url)?;
+    let auth = match &request.auth {
+        HttpConnectorAuth::None {} | HttpConnectorAuth::Bearer {} => request.auth.clone(),
+        _ => bail!(
+            "custom packages support none or bearer auth only; official packages keep \
+             basic and headers"
+        ),
+    };
+    let (document_bytes, origin) = match &request.input {
+        CustomImportInput::File { path } => {
+            // Bounded read on the blocking pool: the size is checked from
+            // metadata before any byte is read, and the async worker is
+            // never blocked on filesystem IO.
+            let path = path.clone();
+            let bytes = tokio::task::spawn_blocking(move || read_import_file(&path))
+                .await
+                .map_err(|error| anyhow!("import file read task failed: {error}"))??;
+            (bytes, "custom:file".to_owned())
+        }
+        CustomImportInput::Document { bytes } => (bytes.clone(), "custom:paste".to_owned()),
+        CustomImportInput::Url { url } => fetch_anonymous_document(http, url).await?,
+    };
+
+    if document_bytes.len() as u64 > CUSTOM_IMPORT_MAX_BYTES {
+        bail!(
+            "import document exceeds the {} byte cap",
+            CUSTOM_IMPORT_MAX_BYTES
+        );
+    }
+    let document = parse_package_schema(&document_bytes, DEFAULT_SCHEMA_FILE, &request.base_url)?;
+    reject_external_references(&document)?;
+    reject_operations_without_ids(&document)?;
+    let operations = operation_inventory(&document);
+    if operations.is_empty() {
+        bail!(
+            "the document defines no operations; a custom package must expose at least \
+             one operationId"
+        );
+    }
+    let name = match &request.name {
+        Some(name) => name.trim().to_owned(),
+        None => document
+            .pointer("/info/title")
+            .and_then(Value::as_str)
+            .unwrap_or(&request.id)
+            .trim()
+            .to_owned(),
+    };
+    let summary = match &request.summary {
+        Some(summary) => summary.trim().to_owned(),
+        None => document
+            .pointer("/info/description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+    };
+    if name.is_empty() || name.chars().count() > CUSTOM_NAME_MAX_CHARS {
+        bail!("package name must be 1..={CUSTOM_NAME_MAX_CHARS} characters");
+    }
+    if summary.chars().count() > CUSTOM_SUMMARY_MAX_CHARS {
+        bail!("package summary must be at most {CUSTOM_SUMMARY_MAX_CHARS} characters");
+    }
+
+    let manifest = CustomManifest {
+        format_version: 1,
+        id: request.id.clone(),
+        version: request.version.clone(),
+        name,
+        summary,
+        protocol: "openapi3".to_owned(),
+        base_url: request.base_url.clone(),
+        api_schema: DEFAULT_SCHEMA_FILE.to_owned(),
+        auth: auth.clone(),
+        requires: CustomManifestRequires {
+            capabilities: CLIENT_CAPABILITIES.to_vec(),
+        },
+    };
+    let manifest_bytes = serde_yaml::to_string(&manifest).context("serialize custom manifest")?;
+
+    // Stage beside the target for the atomic rename; staging publishes
+    // nothing and authorizes nothing.
+    let staging = staging_directory(&package_dir(
+        home,
+        ConnectorPackageSource::Custom,
+        &request.id,
+        &request.version,
+    ))?;
+    let prefix = format!("{}/{}/", request.id, request.version);
+    let mut files = Vec::with_capacity(2);
+    for (relative, bytes) in [
+        (DEFAULT_SCHEMA_FILE, document_bytes.as_slice()),
+        ("connector.yaml", manifest_bytes.as_bytes()),
+    ] {
+        write_package_file(staging.path(), relative, bytes)?;
+        files.push(LockFileEntry {
+            path: format!("{prefix}{relative}"),
+            bytes: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+        });
+    }
+    let lock = PackageLock {
+        schema: 1,
+        source: ConnectorPackageSource::Custom,
+        origin,
+        id: request.id.clone(),
+        version: request.version.clone(),
+        name: manifest.name.clone(),
+        summary: manifest.summary.clone(),
+        protocol: manifest.protocol.clone(),
+        base_url: manifest.base_url.clone(),
+        auth_type: auth_type(&auth).to_owned(),
+        auth: Some(auth),
+        capabilities: CLIENT_CAPABILITIES
+            .iter()
+            .map(|value| value.to_string())
+            .collect(),
+        description: None,
+        files,
+        installed_at: Utc::now(),
+    };
+    let lock_bytes = serde_json::to_vec_pretty(&lock).context("serialize package lock")?;
+    write_package_file(staging.path(), PACKAGE_LOCK_FILE, &lock_bytes)?;
+    // The staged copy must pass the same checks every load performs.
+    checked_manifest(staging.path(), &lock)?;
+    let staged = StagedPackage {
+        staging,
+        lock,
+        document,
+        operations,
+    };
+    let (outcome, lock, _) = commit_staged_package(home, &staged)?;
+    Ok((outcome, lock))
+}
+
+/// One file of a package export: version-local path plus bytes. Exports
+/// carry declarative files only; the local lock file, credential profiles,
+/// grants, and bindings are never included.
+#[derive(Debug, Clone)]
+pub struct ExportedPackageFile {
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Export the secret-free files of an installed package for contribution.
+/// The package is fully re-verified first; a corrupted copy cannot export.
+pub async fn export_package(
+    home: &Path,
+    source: ConnectorPackageSource,
+    id: &str,
+    version: &str,
+) -> Result<Vec<ExportedPackageFile>, McpHostError> {
+    let package = load_package(home, source, id, version)?;
+    let mut files = Vec::with_capacity(package.lock.files.len());
+    for entry in &package.lock.files {
+        let relative = package
+            .lock
+            .local_relative_path(entry)
+            .map_err(|error| mcp_error(error))?;
+        let bytes = std::fs::read(package.local_path(&relative)).map_err(|error| {
+            mcp_error(format!(
+                "package file '{relative}' of {}/{} is unreadable: {error}",
+                package.lock.id, package.lock.version
+            ))
+        })?;
+        files.push(ExportedPackageFile {
+            path: relative,
+            bytes,
+        });
+    }
+    Ok(files)
 }
 
 /// Inspect an installed package for planning: verify it, load its document,
