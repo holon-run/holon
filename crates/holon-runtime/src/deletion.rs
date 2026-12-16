@@ -2148,7 +2148,13 @@ impl RuntimeHost {
             )
             .await?;
         info!(agent_id = %job.agent_id, "agent identity finalized as Deleted");
-        self.dispatch_deletion_resources(Some(job.deletion_id.clone()));
+        // Avoid scheduling a worker for a legacy job or an empty handoff.
+        // A failed read must not undo completion or suppress dispatch.
+        match self.runtime_db().deletion_resource_counts(&job.deletion_id) {
+            Ok(None) => {}
+            Ok(Some(counts)) if counts.pending == 0 => {}
+            _ => self.dispatch_deletion_resources(Some(job.deletion_id.clone())),
+        }
         Ok(completed_job)
     }
 

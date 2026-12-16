@@ -19,6 +19,7 @@ CREATE TABLE deletion_resources (
         ('pending','checking','removed','retained','resolved_elsewhere')),
     reason TEXT,
     attempt_id TEXT,
+    checking_owner TEXT,
     intent_at TEXT,
     version INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL,

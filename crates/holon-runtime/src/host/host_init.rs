@@ -471,6 +471,7 @@ impl RuntimeHost {
                 daemon_retention_token: CancellationToken::new(),
                 daemon_retention_handle: Mutex::new(None),
                 daemon_deletion_token: CancellationToken::new(),
+                deletion_worker_epoch: uuid::Uuid::new_v4().to_string(),
                 daemon_deletion_notify: Arc::new(Notify::new()),
                 daemon_deletion_handle: Mutex::new(None),
                 agent_home_cleanup_lock: AsyncMutex::new(()),

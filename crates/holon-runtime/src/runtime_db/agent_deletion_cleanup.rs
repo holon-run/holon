@@ -3233,6 +3233,7 @@ mod tests {
             fence(&db)?;
             let job = db.agent_deletions().latest_for_agent("a")?.unwrap();
             settle_execution(&db, "a", 1, Utc::now())?;
+            handoff::transfer_fixture(&db, &job)?;
             purge_private_history(&db, "a", 1, Utc::now())?;
             assert_private_history_cleared(&db, "a")?;
 
@@ -3545,7 +3546,12 @@ mod tests {
             detail: None,
             recovery: None,
         };
-        assert!(db.tasks().upsert(&task).unwrap_err().to_string().contains("agent_cleanup_fenced"));
+        assert!(db
+            .tasks()
+            .upsert(&task)
+            .unwrap_err()
+            .to_string()
+            .contains("agent_cleanup_fenced"));
         // Simulate pre-existing inconsistent storage without bypassing admission in production.
         db.transaction(|tx| holon_storage::task::write_task_row_tx(tx, &task))?;
         assert!(purge_private_history(&db, "a", 1, Utc::now())

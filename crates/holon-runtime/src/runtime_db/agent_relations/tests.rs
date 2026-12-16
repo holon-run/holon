@@ -545,6 +545,7 @@ fn deletion_fence_and_finalize_transition_supervision_atomically() -> Result<()>
         child.incarnation,
         Utc::now(),
     )?;
+    crate::runtime_db::agent_deletion_cleanup::handoff::transfer_fixture(&db, &job)?;
     crate::runtime_db::agent_deletion_cleanup::purge_private_history(
         &db,
         &child.agent_id,

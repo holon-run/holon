@@ -155,10 +155,12 @@ impl Attempt {
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let claimed = host.runtime_db().transaction(|tx| Ok(tx.execute(
-            "UPDATE deletion_resources SET status='checking',version=version+1,attempt_id=?5,updated_at=?6
+            "UPDATE deletion_resources SET status='checking',version=version+1,attempt_id=?5,updated_at=?6,
+                 checking_owner=?7
              WHERE deletion_id=?1 AND incarnation=?2 AND execution_root_id=?3 AND version=?4
-               AND (status='pending' OR (status='checking' AND attempt_id=?5))",
-            params![self.deletion,self.incarnation,self.root,self.version,id,Utc::now().to_rfc3339()])?==1))?;
+               AND (status='pending' OR (status='checking' AND attempt_id=?5 AND checking_owner IS NOT ?7))",
+            params![self.deletion,self.incarnation,self.root,self.version,id,Utc::now().to_rfc3339(),
+                host.inner.deletion_worker_epoch])?==1))?;
         if !claimed {
             return Ok(());
         }
@@ -174,12 +176,13 @@ impl Attempt {
         };
         host.runtime_db().transaction(|tx| {
             ensure!(tx.execute(
-                "UPDATE deletion_resources SET status=?5,reason=?6,version=version+1,updated_at=?7,
+                "UPDATE deletion_resources SET status=?5,reason=?6,version=version+1,updated_at=?7,checking_owner=NULL,
                     registration_hash=CASE WHEN ?5='retained' THEN registration_hash END,
                     generation_token=CASE WHEN ?5='retained' THEN generation_token END
                  WHERE deletion_id=?1 AND incarnation=?2 AND execution_root_id=?3
-                   AND attempt_id=?4 AND status='checking'",
-                params![self.deletion,self.incarnation,self.root,id,status,reason,Utc::now().to_rfc3339()])?==1,
+                   AND attempt_id=?4 AND status='checking' AND checking_owner=?8",
+                params![self.deletion,self.incarnation,self.root,id,status,reason,Utc::now().to_rfc3339(),
+                    host.inner.deletion_worker_epoch])?==1,
                 "cleanup attempt changed");
             Ok(())
         })
@@ -244,7 +247,7 @@ impl Attempt {
                         "UPDATE deletion_resources SET intent_at=?5,updated_at=?5,version=version+1
                      WHERE deletion_id=?1 AND incarnation=?2 AND execution_root_id=?3
                        AND attempt_id=?4 AND status='checking' AND intent_at IS NULL
-                       AND registration_hash=?6 AND generation_token=?7",
+                       AND registration_hash=?6 AND generation_token=?7 AND checking_owner=?8",
                         params![
                             self.deletion,
                             self.incarnation,
@@ -252,7 +255,8 @@ impl Attempt {
                             id,
                             Utc::now().to_rfc3339(),
                             self.registration,
-                            self.generation
+                            self.generation,
+                            host.inner.deletion_worker_epoch
                         ]
                     )? == 1,
                     "lost resource attempt"

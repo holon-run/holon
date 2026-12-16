@@ -2,7 +2,7 @@ use super::super::*;
 use super::support::*;
 
 use crate::runtime::workspace_control::{ExistingWorktreePolicy, WorkspaceSwitchTarget};
-use crate::types::{AgentDeletionPhase, AgentDeletionStatus, AgentIdentityRecord};
+use crate::types::{AgentDeletionStatus, AgentIdentityRecord};
 
 #[tokio::test]
 async fn lifecycle_rejections_preserve_agent_receipts_and_state() -> Result<()> {
@@ -206,22 +206,31 @@ async fn deleting_agent_detaches_only_its_own_worktree_projection() -> Result<()
         let (_, job, _) = host
             .begin_public_agent_deletion(target, false, "test-operator")
             .await?;
-        let result = host.execute_deletion_job(job).await;
+        host.execute_deletion_job(job).await?;
         let checkpoint = db
             .agent_deletions()
             .latest_for_agent(target)?
             .expect("deletion checkpoint");
+        assert_eq!(checkpoint.status, AgentDeletionStatus::Completed);
+        let counts = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let counts = db
+                    .deletion_resource_counts(&checkpoint.deletion_id)
+                    .unwrap()
+                    .unwrap();
+                if counts.pending + counts.checking == 0 {
+                    break counts;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
         let registration = db
             .execution_root_entries()
             .get(&root_id)?
             .expect("registration is retained for audit");
         if foreign_projection {
-            let error = result.expect_err("the foreign projection must block reclamation");
-            assert!(
-                error.to_string().contains("still has a live projection"),
-                "{error:#}"
-            );
-            assert_eq!(checkpoint.phase, AgentDeletionPhase::Workspace);
+            assert_eq!(counts.retained, 1);
             assert!(registration.removed_at.is_none());
             assert!(registration
                 .worktree
@@ -239,8 +248,7 @@ async fn deleting_agent_detaches_only_its_own_worktree_projection() -> Result<()
                 root_id
             );
         } else {
-            result?;
-            assert_eq!(checkpoint.status, AgentDeletionStatus::Completed);
+            assert_eq!(counts.removed, 1);
             assert!(registration.removed_at.is_some());
             assert!(!root.filesystem_path.exists());
         }
