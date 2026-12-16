@@ -79,13 +79,16 @@ fn turn_barrier_updates_only_flag_and_replays_original_after_later_turn_write() 
         expected.clone(),
     )?;
     f.db.evidence().commit_prepared_input_evidence(&later)?;
-    let InputMutationExecution::Replayed {
-        receipt: replay, ..
-    } = f.db.evidence().commit_prepared_input_evidence(&prepared)?
-    else {
-        panic!("exact original must replay")
-    };
-    assert_eq!(replay, receipt);
+    let _ = receipt;
+    let error =
+        f.db.evidence()
+            .commit_prepared_input_evidence(&prepared)
+            .expect_err("receiptless TurnBarrier rejects stale prior after later turn write");
+    assert!(
+        format!("{error:#}").contains("Turn barrier prior changed"),
+        "{error:#}"
+    );
+    assert_eq!(f.count("input_mutation_receipts")?, 0);
     assert_eq!(
         f.db.turn_records()
             .by_id(Some(&f.scope.agent_id), &prior.turn_id)?

@@ -87,7 +87,20 @@ struct ToolResultBarrier {
     event: AuditEvent,
 }
 
+const RECEIPTLESS_COMMAND_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 impl EvidenceCommand {
+    fn persists_receipt(&self) -> bool {
+        matches!(self, Self::ToolResult { .. } | Self::BriefCreated { .. })
+            || matches!(
+                self,
+                Self::Tool { record, .. }
+                    if record.status == crate::types::ToolExecutionStatus::Pending
+                        || record.call_binding.is_some()
+            )
+    }
+
     fn identity(&self) -> (&str, &str, Family, ResultFamily) {
         match self {
             #[cfg(test)]
@@ -154,6 +167,7 @@ pub(crate) struct PreparedInputEvidence {
     descriptor: PreparedInputMutation,
     primary_scope: InputEvidenceScope,
     command: Box<EvidenceCommand>,
+    persists_receipt: bool,
 }
 // Exhaustive destructuring makes every non-batch Turn field part of the fence.
 fn idle_batch_invariants(record: &TurnRecord) -> impl PartialEq + '_ {
@@ -249,7 +263,12 @@ impl PreparedInputEvidence {
             command.identity().0 == scope.agent_id,
             "prepared evidence belongs to another scope"
         );
-        let command_digest = digest(&command)?;
+        let persists_receipt = command.persists_receipt();
+        let command_digest = if persists_receipt {
+            digest(&command)?
+        } else {
+            RECEIPTLESS_COMMAND_DIGEST.to_owned()
+        };
         let descriptor = PreparedInputMutation::new(
             InputMutationFamily::Evidence,
             nonce,
@@ -261,6 +280,7 @@ impl PreparedInputEvidence {
             descriptor,
             primary_scope: scope,
             command: Box::new(command),
+            persists_receipt,
         })
     }
     #[cfg(test)]
@@ -506,6 +526,9 @@ impl PreparedInputEvidence {
     pub(crate) fn descriptor(&self) -> &PreparedInputMutation {
         &self.descriptor
     }
+    pub(crate) fn persists_receipt(&self) -> bool {
+        self.persists_receipt
+    }
     pub(crate) fn primary_scope(&self) -> &InputEvidenceScope {
         &self.primary_scope
     }
@@ -651,8 +674,10 @@ impl EvidenceRepository<'_> {
                     )?;
                 }
             }
-            if let Some(receipt) = lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)? {
-                return Ok(InputMutationExecution::Replayed { receipt });
+            if prepared.persists_receipt {
+                if let Some(receipt) = lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)? {
+                    return Ok(InputMutationExecution::Replayed { receipt });
+                }
             }
             let fallback_ledger;
             let ledger = if let Some((_, ledger)) = task_budget {
@@ -991,58 +1016,72 @@ impl EvidenceRepository<'_> {
                 // Registration inserts a fresh attempt. Settlement acknowledges its execution Event.
                 begins_external_command || !audit_events.is_empty()
             };
-            let mut receipt_events = super::transitions::AuditEventAck::clone_batch(&audit_events)?;
-            let outcome = InputMutationOutcome {
-                result: InputMutationResult::Evidence {
-                    family: result_family,
-                    id: id.to_owned(),
-                    actual_seq,
-                    created_event_seq,
-                    created_at: match &value.record {
-                        PreparedEvidenceValue::BriefCreated(actual) => {
-                            Some(actual.brief.created_at)
-                        }
-                        _ => None,
-                    },
+            let result = InputMutationResult::Evidence {
+                family: result_family,
+                id: id.to_owned(),
+                actual_seq,
+                created_event_seq,
+                created_at: match &value.record {
+                    PreparedEvidenceValue::BriefCreated(actual) => Some(actual.brief.created_at),
+                    _ => None,
                 },
-                applied,
-                delivery_receipt: None,
-                scopes: prepared
-                    .descriptor
-                    .scopes()
-                    .iter()
-                    .map(|reserved_scope| {
-                        let primary = reserved_scope == scope;
-                        InputMutationScopeOutcome {
-                            install_keys: super::input_recovery_install::InputMutationInstallKeys {
-                                input_roots: if primary && (tool_result || begins_external_command)
-                                {
-                                    facts.iter().map(Fact::key).collect()
-                                } else {
-                                    Default::default()
-                                },
-                                work_items: if primary {
-                                    result_work_ids.clone()
-                                } else {
-                                    Default::default()
-                                },
-                                ..Default::default()
-                            },
-                            scope: reserved_scope.clone(),
-                            audit_events: if primary {
-                                std::mem::take(&mut receipt_events)
-                            } else {
-                                Vec::new()
-                            },
-                            // Matches the original standalone runtime installation.
-                            notify_memory_index: primary && !begins_external_command,
-                            notify_scheduler: primary && !begins_external_command,
-                        }
-                    })
-                    .collect(),
             };
-            let receipt =
-                insert_input_mutation_receipt_tx(tx, &prepared.descriptor, &outcome, Utc::now())?;
+            let receipt = if prepared.persists_receipt {
+                let mut receipt_events =
+                    super::transitions::AuditEventAck::clone_batch(&audit_events)?;
+                let outcome = InputMutationOutcome {
+                    result,
+                    applied,
+                    delivery_receipt: None,
+                    scopes: prepared
+                        .descriptor
+                        .scopes()
+                        .iter()
+                        .map(|reserved_scope| {
+                            let primary = reserved_scope == scope;
+                            InputMutationScopeOutcome {
+                                install_keys:
+                                    super::input_recovery_install::InputMutationInstallKeys {
+                                        input_roots: if primary
+                                            && (tool_result || begins_external_command)
+                                        {
+                                            facts.iter().map(Fact::key).collect()
+                                        } else {
+                                            Default::default()
+                                        },
+                                        work_items: if primary {
+                                            result_work_ids.clone()
+                                        } else {
+                                            Default::default()
+                                        },
+                                        ..Default::default()
+                                    },
+                                scope: reserved_scope.clone(),
+                                audit_events: if primary {
+                                    std::mem::take(&mut receipt_events)
+                                } else {
+                                    Vec::new()
+                                },
+                                // Matches the original standalone runtime installation.
+                                notify_memory_index: primary && !begins_external_command,
+                                notify_scheduler: primary && !begins_external_command,
+                            }
+                        })
+                        .collect(),
+                };
+                insert_input_mutation_receipt_tx(tx, &prepared.descriptor, &outcome, Utc::now())?
+            } else {
+                super::input_mutation_receipts::InputMutationReceipt {
+                    prepared: prepared.descriptor.clone(),
+                    outcome: InputMutationOutcome {
+                        result,
+                        applied,
+                        delivery_receipt: None,
+                        scopes: Vec::new(),
+                    },
+                    committed_at: Utc::now(),
+                }
+            };
             Ok(InputMutationExecution::Committed { value, receipt })
         };
         self.db
@@ -1104,6 +1143,12 @@ impl PreparedExternalInputEvidence {
             Self::Retention(p) => p.descriptor(),
         }
     }
+    pub(crate) fn persists_receipt(&self) -> bool {
+        match self {
+            Self::BriefCreated(p) => p.persists_receipt(),
+            Self::Retention(_) => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1129,7 +1174,7 @@ impl PreparedInputRetention {
             InputMutationFamily::Retention,
             nonce,
             scopes,
-            canonical_command_digest(&serde_json::json!({"policy":policy,"now":now}))?,
+            RECEIPTLESS_COMMAND_DIGEST.to_owned(),
             at,
         )?;
         Ok(Self {
@@ -1140,6 +1185,9 @@ impl PreparedInputRetention {
     }
     pub(crate) fn descriptor(&self) -> &PreparedInputMutation {
         &self.descriptor
+    }
+    pub(crate) fn persists_receipt(&self) -> bool {
+        false
     }
 }
 
@@ -1224,13 +1272,6 @@ impl RuntimeDb {
                     for scope in prepared.descriptor.scopes() {
                         validate_input_evidence_scope_tx(tx, scope, &scope.agent_id)?;
                     }
-                    if let Some(receipt) =
-                        lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)?
-                    {
-                        return Ok(InputMutationExecution::Replayed { receipt });
-                    }
-                    // Recheck actual reservation inventory only for a new command;
-                    // previously pruned rows cannot invalidate exact original replay.
                     let completion = prepared
                         .descriptor
                         .scopes()
@@ -1276,39 +1317,22 @@ impl RuntimeDb {
                             }
                         }
                     }
-                    let scopes = prepared
-                        .descriptor
-                        .scopes()
-                        .iter()
-                        .map(|scope| {
-                            let affected = value.input_deltas.iter().any(|(s, _)| s == scope);
-                            InputMutationScopeOutcome {
-                                install_keys: Default::default(),
-                                scope: scope.clone(),
-                                audit_events: Vec::new(),
-                                notify_memory_index: affected,
-                                notify_scheduler: affected,
-                            }
-                        })
-                        .collect();
                     let report = &value.committed.report;
                     let applied = report.audit_events.deleted_rows > 0
                         || report.transcript_entries.deleted_rows > 0
                         || report.tool_executions.deleted_rows > 0;
-                    let outcome = InputMutationOutcome {
-                        result: InputMutationResult::Retention {
-                            report: Box::new(report.clone()),
+                    let receipt = super::input_mutation_receipts::InputMutationReceipt {
+                        prepared: prepared.descriptor.clone(),
+                        outcome: InputMutationOutcome {
+                            result: InputMutationResult::Retention {
+                                report: Box::new(report.clone()),
+                            },
+                            applied,
+                            delivery_receipt: None,
+                            scopes: Vec::new(),
                         },
-                        applied,
-                        delivery_receipt: None,
-                        scopes,
+                        committed_at: Utc::now(),
                     };
-                    let receipt = insert_input_mutation_receipt_tx(
-                        tx,
-                        &prepared.descriptor,
-                        &outcome,
-                        Utc::now(),
-                    )?;
                     Ok(InputMutationExecution::Committed {
                         value: PreparedExternalInputValue::Retention(value),
                         receipt,

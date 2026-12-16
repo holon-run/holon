@@ -94,27 +94,35 @@ pub(in crate::runtime_db) fn active_input_scope_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
 ) -> Result<Option<InputEvidenceScope>> {
-    let payload: Option<String> = tx
+    let row: Option<(bool, bool, Option<i64>)> = tx
         .query_row(
-            "SELECT payload_json FROM agent_identities WHERE agent_id=?1",
+            "SELECT
+                json_type(payload_json) = 'object',
+                status = 'active'
+                  AND json_extract(payload_json, '$.agent_id') = ?1
+                  AND json_extract(payload_json, '$.status') = 'active',
+                CASE
+                  WHEN json_type(payload_json, '$.incarnation') IS NULL THEN 1
+                  WHEN json_type(payload_json, '$.incarnation') = 'integer'
+                    AND json_extract(payload_json, '$.incarnation') > 0
+                  THEN json_extract(payload_json, '$.incarnation')
+                END
+             FROM agent_identities
+             WHERE agent_id = ?1",
             [agent_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some(payload) = payload else {
+    let Some((is_object, is_active, incarnation)) = row else {
         return Ok(None);
     };
-    let identity: crate::types::AgentIdentityRecord = serde_json::from_str(&payload)?;
-    if identity.agent_id == agent_id
-        && identity.incarnation > 0
-        && identity.status == crate::types::AgentRegistryStatus::Active
-    {
-        Ok(Some(InputEvidenceScope {
+    anyhow::ensure!(is_object, "invalid agent identity payload");
+    match (is_active, incarnation) {
+        (true, Some(incarnation)) => Ok(Some(InputEvidenceScope {
             agent_id: agent_id.to_string(),
-            identity_incarnation: identity.incarnation,
-        }))
-    } else {
-        Ok(None)
+            identity_incarnation: u64::try_from(incarnation)?,
+        })),
+        _ => Ok(None),
     }
 }
 

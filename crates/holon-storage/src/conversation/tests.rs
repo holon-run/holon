@@ -69,38 +69,19 @@ fn bump_source_revision_uses_partial_activity_seq_index_and_assigns_monotonic_se
             .map_err(Into::into)
     };
 
-    let insert_params: &[&dyn rusqlite::ToSql] = &[
-        &"tool",
-        &"exec-1",
-        &"agent-a",
-        &"turn-1",
-        &"2026-12-16T00:00:00.000Z",
-    ];
-    let update_params: &[&dyn rusqlite::ToSql] = &[
-        &"tool",
-        &"exec-1",
-        &"turn-1",
-        &2_i64,
-        &"2026-12-16T00:00:01.000Z",
-    ];
-    for (label, sql, bind) in [
-        ("insert", INSERT_SOURCE_REVISION_SQL, insert_params),
-        ("update", UPDATE_SOURCE_REVISION_SQL, update_params),
-    ] {
-        let details = plan_details(sql, bind)?;
-        assert!(
-            details
-                .iter()
-                .any(|detail| detail.contains("idx_conversation_sources_activity_seq")),
-            "{label}: expected partial index idx_conversation_sources_activity_seq in plan: {details:?}"
-        );
-        assert!(
-            !details
-                .iter()
-                .any(|detail| detail.contains("idx_conversation_sources_agent_turn_activity")),
-            "{label}: must not full-scan idx_conversation_sources_agent_turn_activity: {details:?}"
-        );
-    }
+    let details = plan_details(crate::write_queue::MAX_ACTIVITY_SEQ_SQL, &[])?;
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.contains("idx_conversation_sources_activity_seq")),
+        "expected partial index idx_conversation_sources_activity_seq in seed plan: {details:?}"
+    );
+    assert!(
+        !details
+            .iter()
+            .any(|detail| detail.contains("idx_conversation_sources_agent_turn_activity")),
+        "must not full-scan idx_conversation_sources_agent_turn_activity: {details:?}"
+    );
 
     let writes = RevisionWrites::new(|_| Ok(()));
     let now = Utc::now();
@@ -146,6 +127,55 @@ fn bump_source_revision_uses_partial_activity_seq_index_and_assigns_monotonic_se
             ("t-1".to_string(), Some(1)),
             ("null-seq".to_string(), Some(2)),
             ("t-2".to_string(), Some(3)),
+        ]
+    );
+
+    // Verify RuntimeDbWriter in-memory activity_seq allocation preserves strict
+    // monotonicity across commits and leaves zero gaps on rolled-back attempts.
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("activity_seq_writer.sqlite");
+    let mut disk_conn =
+        crate::connection::open_connection(&db_path, &crate::diagnostics::NO_DIAGNOSTICS)?;
+    crate::connection::configure_persistent_database(&disk_conn)?;
+    crate::migrations::migrate(&mut disk_conn, |_, _| Ok(()))?;
+    let writer = crate::write_queue::RuntimeDbWriter::open(db_path, disk_conn)?;
+    writer.append_wait(|wtx| {
+        writes.bump_source_revision_tx(wtx, "tool", "w-1", "agent-a", Some("turn-1"), now)?;
+        writes.bump_source_revision_tx(wtx, "tool", "w-2", "agent-a", Some("turn-1"), now)?;
+        Ok(())
+    })?;
+    let _ = writer.append_wait::<()>(|wtx| {
+        writes.bump_source_revision_tx(
+            wtx,
+            "tool",
+            "w-rolled-back",
+            "agent-a",
+            Some("turn-1"),
+            now,
+        )?;
+        anyhow::bail!("rollback test")
+    });
+    writer.append_wait(|wtx| {
+        writes.bump_source_revision_tx(wtx, "tool", "w-3", "agent-a", Some("turn-1"), now)?;
+        // Updating an existing source keeps its original activity_seq.
+        writes.bump_source_revision_tx(wtx, "tool", "w-1", "agent-a", Some("turn-1"), now)?;
+        Ok(())
+    })?;
+    let writer_seqs: Vec<(String, Option<i64>, i64)> = writer.append_wait(|wtx| {
+        let mut stmt = wtx.prepare(
+            "SELECT source_id, activity_seq, revision
+             FROM conversation_source_revisions
+             ORDER BY activity_seq ASC",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    assert_eq!(
+        writer_seqs,
+        vec![
+            ("w-1".to_string(), Some(1), 2),
+            ("w-2".to_string(), Some(2), 1),
+            ("w-3".to_string(), Some(3), 1),
         ]
     );
     Ok(())

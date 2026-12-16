@@ -2480,24 +2480,37 @@ fn append_bootstrap_audit_event(
         record_limit,
         byte_limit,
     };
-    let witness = super::mutation_witness::MutationWitness::input_mutation(
-        prepared.descriptor().command_nonce().to_owned(),
-        OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-    )?;
+    let witness = if prepared.persists_receipt() {
+        Some(super::mutation_witness::MutationWitness::input_mutation(
+            prepared.descriptor().command_nonce().to_owned(),
+            OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
+        )?)
+    } else {
+        None
+    };
     if let Some(reservation) = reservation.as_deref_mut() {
         finish_bootstrap_metadata_ack(reservation, prior.clone())?;
-        super::mutation_owner::MutationReservation::begin_all_with_witness(
-            std::slice::from_mut(reservation),
-            prepared.descriptor().command_nonce().to_owned(),
-            witness.clone(),
-        )?;
+        if let Some(witness) = &witness {
+            super::mutation_owner::MutationReservation::begin_all_with_witness(
+                std::slice::from_mut(reservation),
+                prepared.descriptor().command_nonce().to_owned(),
+                witness.clone(),
+            )?;
+        } else {
+            super::mutation_owner::MutationReservation::begin_all(
+                std::slice::from_mut(reservation),
+                prepared.descriptor().command_nonce().to_owned(),
+            )?;
+        }
     }
     let result = db
         .transitions_in_scope(scope)
         .commit_prepared_transition_with_work_request_and_memory_budget(
             &prepared, &work, budget, &tasks,
         );
-    witness.finish_original_attempt();
+    if let Some(witness) = &witness {
+        witness.finish_original_attempt();
+    }
     let execution = match result {
         Ok(execution) => execution,
         Err(error) => {
@@ -2513,11 +2526,13 @@ fn append_bootstrap_audit_event(
             return Err(error);
         }
     };
-    let receipt = match &execution {
-        InputMutationExecution::Committed { receipt, .. }
-        | InputMutationExecution::Replayed { receipt, .. } => receipt,
-    };
-    witness.mark_original_input_receipt_pending(receipt, false)?;
+    if let Some(witness) = &witness {
+        let receipt = match &execution {
+            InputMutationExecution::Committed { receipt, .. }
+            | InputMutationExecution::Replayed { receipt, .. } => receipt,
+        };
+        witness.mark_original_input_receipt_pending(receipt, false)?;
+    }
     if let Some(reservation) = reservation.as_deref_mut() {
         // Audit cannot change the prior durable identity/State. Its original
         // body proof is durable; complete bootstrap domains are prepared later.

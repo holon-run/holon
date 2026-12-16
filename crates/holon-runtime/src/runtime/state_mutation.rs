@@ -1183,6 +1183,13 @@ impl RuntimeMutation {
                 command,
                 intent,
             )?
+        } else if started_turn.is_none() && dispatch_start.is_none() && original_claim.is_none() {
+            crate::runtime_db::transitions::PreparedInputTransition::plain_posture(
+                self.input_evidence_scope(),
+                event.id,
+                Utc::now(),
+                command,
+            )?
         } else {
             crate::runtime_db::transitions::PreparedInputTransition::posture(
                 self.input_evidence_scope(),
@@ -1764,14 +1771,20 @@ impl RuntimeMutation {
             let input_query_source = self.owner_input_query_source()?;
             let current_query_source = self.owner_current_query_source()?;
             let operation_id = prepared.descriptor().command_nonce().to_owned();
-            let witness = super::mutation_witness::MutationWitness::input_mutation(
-                operation_id.clone(),
-                OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-            )
-            .and_then(|witness| witness.with_input_runtime(saved_runtime))
-            .and_then(|witness| {
-                witness.with_initial_task_stop_readonly(self.task_stop_readonly.clone())
-            })?;
+            let witness = if prepared.persists_receipt() {
+                Some(
+                    super::mutation_witness::MutationWitness::input_mutation(
+                        operation_id.clone(),
+                        OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
+                    )
+                    .and_then(|witness| witness.with_input_runtime(saved_runtime))
+                    .and_then(|witness| {
+                        witness.with_initial_task_stop_readonly(self.task_stop_readonly.clone())
+                    })?,
+                )
+            } else {
+                None
+            };
             let db = self.runtime.inner.runtime_db.clone();
             let scope = self.input_evidence_scope();
             let replay_observation = witness.clone();
@@ -1779,7 +1792,7 @@ impl RuntimeMutation {
             let measure_defer = prepared.is_task_result_defer();
             let mut defer_publication = None;
             let result = self
-                .commit_transition_with_witness(operation_id, witness, || {
+                .commit_transition_inner(operation_id, witness, || {
                     match db
                         .transitions_in_scope(&scope)
                         .commit_prepared_transition_with_input_query_and_task_bases(
@@ -1796,13 +1809,16 @@ impl RuntimeMutation {
                                 crate::diagnostics::attribution::TASK_RESULT_DEFER_PUBLICATION
                                     .start()
                             });
-                            replay_observation
-                                .mark_original_input_receipt_pending(&receipt, false)?;
+                            if let Some(obs) = &replay_observation {
+                                obs.mark_original_input_receipt_pending(&receipt, false)?;
+                            }
                             original_result = Some(receipt.outcome.result);
                             Ok(value)
                         }
                         InputMutationExecution::Replayed { receipt } => {
-                            replay_observation.mark_input_storage_replayed()?;
+                            if let Some(obs) = &replay_observation {
+                                obs.mark_input_storage_replayed()?;
+                            }
                             Err(PreparedInputReplay(receipt).into())
                         }
                     }

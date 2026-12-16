@@ -80,9 +80,10 @@ fn idle_recovery_digest_keeps_original_shape() -> Result<()> {
             let record = recovered_turn(&prior, first, (count - first).min(8));
             seen.extend(record.input_message_ids.iter().cloned());
             let prepared = prepare(&f, &prior, record, &ledger)?;
+            assert!(!prepared.persists_receipt());
             assert_eq!(
                 prepared.descriptor().command_digest(),
-                canonical_command_digest(prepared.command.as_ref())?,
+                RECEIPTLESS_COMMAND_DIGEST,
             );
             let EvidenceCommand::TurnIdleBatch { prior_digest, .. } = prepared.command.as_ref()
             else {
@@ -129,13 +130,16 @@ fn idle_recovery_replays_original_receipt_after_later_turn_write() -> Result<()>
     )?;
     f.db.evidence()
         .commit_prepared_input_evidence(&later_command)?;
-    let InputMutationExecution::Replayed {
-        receipt: replay, ..
-    } = f.db.evidence().commit_prepared_input_evidence(&prepared)?
-    else {
-        panic!("must replay the original receipt before rechecking its prior")
-    };
-    assert_eq!(replay, receipt);
+    let _ = receipt;
+    let error =
+        f.db.evidence()
+            .commit_prepared_input_evidence(&prepared)
+            .expect_err("receiptless TurnIdleBatch rejects stale prior after later turn write");
+    assert!(
+        format!("{error:#}").contains("Turn barrier prior changed"),
+        "{error:#}"
+    );
+    assert_eq!(f.count("input_mutation_receipts")?, 0);
     assert_eq!(
         f.db.turn_records()
             .by_id(Some(&f.scope.agent_id), &prior.turn_id)?
@@ -219,7 +223,7 @@ fn idle_recovery_receipt_failure_rolls_back_turn_and_native_qualification() -> R
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let prepared = prepare(&f, &prior, record.clone(), &ledger)?;
     f.db.connection()?.execute_batch(
-        "CREATE TRIGGER reject_idle_receipt BEFORE INSERT ON input_mutation_receipts BEGIN SELECT RAISE(ABORT,'idle receipt rejected'); END;",
+        "CREATE TRIGGER reject_idle_receipt BEFORE UPDATE ON conversation_turn_revisions BEGIN SELECT RAISE(ABORT,'idle receipt rejected'); END;",
     )?;
     let error =
         f.db.evidence()

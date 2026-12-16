@@ -14,8 +14,11 @@ fn prepare(
 fn independent_audit_batch_receipt_replays_original_order_without_recreating_pruned_body(
 ) -> Result<()> {
     let f = Fixture::new()?;
+    let mut first_event =
+        AuditEvent::legacy("original_batch_first", serde_json::json!({"position": 1}));
+    first_event.id = "audit:operator-provider-entry:batch-1".into();
     let events = vec![
-        AuditEvent::legacy("original_batch_first", serde_json::json!({"position": 1})),
+        first_event,
         AuditEvent::legacy("original_batch_second", serde_json::json!({"position": 2})),
     ];
     let prepared = PreparedInputTransition::audit_many(
@@ -83,10 +86,11 @@ fn independent_audit_batch_receipt_replays_original_order_without_recreating_pru
 #[test]
 fn independent_audit_original_receipt_replay_never_rewrites_state_or_pruned_event() -> Result<()> {
     let f = Fixture::new()?;
-    let event = AuditEvent::legacy(
+    let mut event = AuditEvent::legacy(
         "independent_audit",
         serde_json::json!({"value": "original"}),
     );
+    event.id = "audit:operator-provider-entry:single-1".into();
     let prepared = prepare(&f, event.clone(), None)?;
     let state = f.state()?;
     f.db.transaction(|tx| {
@@ -334,6 +338,50 @@ fn retiring_audit_observation_is_scope_checked_raw_and_never_a_command() -> Resu
     assert!(!f.db.audit_events().has_event_by_id(&rejected.id)?);
     assert_eq!(f.receipt_count()?, receipts);
     assert_eq!(f.state()?, state);
+    Ok(())
+}
+
+#[test]
+fn ordinary_audit_and_plain_posture_skip_receipts_while_preserving_canonical_writes() -> Result<()>
+{
+    let f = Fixture::new()?;
+    let event = AuditEvent::legacy(
+        "ordinary_receiptless_audit",
+        serde_json::json!({"ok": true}),
+    );
+    let prepared = prepare(&f, event.clone(), None)?;
+    assert!(!prepared.persists_receipt());
+    match f
+        .db
+        .transitions_in_scope(&f.scope)
+        .commit_prepared_transition(&prepared)?
+    {
+        InputMutationExecution::Committed { value, receipt } => {
+            assert!(value.applied);
+            assert_eq!(value.effects.audit_events.len(), 1);
+            assert!(receipt.outcome.scopes.is_empty());
+        }
+        _ => panic!("expected receiptless ordinary Audit commit"),
+    }
+    assert!(f.db.audit_events().has_event_by_id(&event.id)?);
+    assert_eq!(f.receipt_count()?, 0);
+
+    let mut state = f.state()?;
+    state.total_model_rounds += 1;
+    let posture = PreparedInputTransition::plain_posture(
+        f.scope.clone(),
+        "plain-posture-1".into(),
+        f.at,
+        f.posture(state.clone(), None)?,
+    )?;
+    assert!(!posture.persists_receipt());
+    assert!(matches!(
+        f.db.transitions_in_scope(&f.scope)
+            .commit_prepared_transition(&posture)?,
+        InputMutationExecution::Committed { .. }
+    ));
+    assert_eq!(f.state()?.total_model_rounds, state.total_model_rounds);
+    assert_eq!(f.receipt_count()?, 0);
     Ok(())
 }
 

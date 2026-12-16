@@ -2510,24 +2510,27 @@ pub fn table_exists_tx(tx: &Transaction<'_>, table: &str) -> Result<bool> {
 const INSERT_SOURCE_REVISION_SQL: &str = "INSERT INTO conversation_source_revisions (
        source_kind, source_id, agent_id, turn_id, activity_seq, revision, updated_at
      ) VALUES (
-       ?1, ?2, ?3, ?4,
-       (SELECT COALESCE(MAX(activity_seq), 0) + 1
-        FROM conversation_source_revisions
-        WHERE activity_seq IS NOT NULL),
-       1, ?5
+       ?1, ?2, ?3, ?4, ?5, 1, ?6
      )";
 
-const UPDATE_SOURCE_REVISION_SQL: &str = "UPDATE conversation_source_revisions
+const UPDATE_SOURCE_REVISION_KEEP_SEQ_SQL: &str = "UPDATE conversation_source_revisions
      SET turn_id = COALESCE(turn_id, ?3),
-         activity_seq = COALESCE(
-           activity_seq,
-           (SELECT COALESCE(MAX(activity_seq), 0) + 1
-            FROM conversation_source_revisions
-            WHERE activity_seq IS NOT NULL)
-         ),
          revision = ?4,
          updated_at = ?5
      WHERE source_kind = ?1 AND source_id = ?2";
+
+const UPDATE_SOURCE_REVISION_ASSIGN_SEQ_SQL: &str = "UPDATE conversation_source_revisions
+     SET turn_id = COALESCE(turn_id, ?3),
+         activity_seq = ?4,
+         revision = ?5,
+         updated_at = ?6
+     WHERE source_kind = ?1 AND source_id = ?2";
+
+fn is_unique_constraint_error(error: &rusqlite::Error) -> bool {
+    error
+        .sqlite_error()
+        .is_some_and(|err| err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+}
 
 /// Durable conversation revisions preserve the caller's timestamp admission.
 pub struct RevisionWrites {
@@ -2641,7 +2644,7 @@ impl RevisionWrites {
         }
         let existing = tx
             .query_row(
-                "SELECT agent_id, turn_id, revision
+                "SELECT agent_id, turn_id, revision, activity_seq
                  FROM conversation_source_revisions
                  WHERE source_kind = ?1 AND source_id = ?2",
                 params![source_kind, source_id],
@@ -2652,21 +2655,42 @@ impl RevisionWrites {
                             turn_id.is_none_or(|incoming| existing == incoming)
                         }),
                         row.get::<_, i64>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((agent_matches, turn_matches, revision)) = existing else {
-            tx.execute(
+        let timestamp = self.revision_sql_timestamp(updated_at)?;
+        let Some((agent_matches, turn_matches, revision, existing_activity_seq)) = existing else {
+            let mut next_seq = crate::write_queue::allocate_next_activity_seq_tx(tx)?;
+            match tx.execute(
                 INSERT_SOURCE_REVISION_SQL,
                 params![
                     source_kind,
                     source_id,
                     agent_id,
                     turn_id,
-                    self.revision_sql_timestamp(updated_at)?,
+                    next_seq,
+                    &timestamp
                 ],
-            )?;
+            ) {
+                Ok(_) => {}
+                Err(error) if is_unique_constraint_error(&error) => {
+                    next_seq = crate::write_queue::reseed_next_activity_seq_from_db_tx(tx)?;
+                    tx.execute(
+                        INSERT_SOURCE_REVISION_SQL,
+                        params![
+                            source_kind,
+                            source_id,
+                            agent_id,
+                            turn_id,
+                            next_seq,
+                            &timestamp
+                        ],
+                    )?;
+                }
+                Err(error) => return Err(error.into()),
+            }
             return Ok(1);
         };
         if !agent_matches {
@@ -2676,16 +2700,43 @@ impl RevisionWrites {
             bail!("conversation source identity changed turn: kind={source_kind} id={source_id}");
         }
         let next = u64::try_from(revision)?.saturating_add(1);
-        tx.execute(
-            UPDATE_SOURCE_REVISION_SQL,
-            params![
-                source_kind,
-                source_id,
-                turn_id,
-                i64::try_from(next)?,
-                self.revision_sql_timestamp(updated_at)?,
-            ],
-        )?;
+        let next_revision = i64::try_from(next)?;
+        if existing_activity_seq.is_some() {
+            tx.execute(
+                UPDATE_SOURCE_REVISION_KEEP_SEQ_SQL,
+                params![source_kind, source_id, turn_id, next_revision, &timestamp],
+            )?;
+        } else {
+            let mut next_seq = crate::write_queue::allocate_next_activity_seq_tx(tx)?;
+            match tx.execute(
+                UPDATE_SOURCE_REVISION_ASSIGN_SEQ_SQL,
+                params![
+                    source_kind,
+                    source_id,
+                    turn_id,
+                    next_seq,
+                    next_revision,
+                    &timestamp,
+                ],
+            ) {
+                Ok(_) => {}
+                Err(error) if is_unique_constraint_error(&error) => {
+                    next_seq = crate::write_queue::reseed_next_activity_seq_from_db_tx(tx)?;
+                    tx.execute(
+                        UPDATE_SOURCE_REVISION_ASSIGN_SEQ_SQL,
+                        params![
+                            source_kind,
+                            source_id,
+                            turn_id,
+                            next_seq,
+                            next_revision,
+                            &timestamp,
+                        ],
+                    )?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         Ok(next)
     }
 
