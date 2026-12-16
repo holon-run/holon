@@ -326,15 +326,17 @@ test("Alt+Up/Down preserves editable native input, cycles agents outside inputs,
   expect(recordedAltKeys).toHaveLength(4);
   expect(recordedAltKeys.every((entry) => entry.defaultPrevented === false)).toBe(true);
 
-  // Outside editable targets, Alt+ArrowDown and Alt+Shift+ArrowDown cycle agents normally
+  // Outside editable targets, Alt+ArrowDown and Alt+Shift+ArrowDown cycle agents normally.
+  // Sidebar root order ranks operator attention first, then coarse brief activity buckets:
+  // holon-qa (attention) -> bootstrap-agent (10:00) -> ops-runner (09:00).
   await composer.blur();
   await page.keyboard.press("Alt+ArrowDown");
-  await expect(page).toHaveURL(/\/agents\/holon-qa\/conversation/);
+  await expect(page).toHaveURL(/\/agents\/ops-runner\/conversation/);
   await expect(composer).toBeFocused();
 
   await composer.blur();
   await page.keyboard.press("Alt+ArrowDown");
-  await expect(page).toHaveURL(/\/agents\/ops-runner\/conversation/);
+  await expect(page).toHaveURL(/\/agents\/holon-qa\/conversation/);
 
   await composer.blur();
   await page.keyboard.press("Alt+Shift+ArrowDown");

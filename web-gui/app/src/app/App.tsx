@@ -519,7 +519,8 @@ export function App() {
   }, [sidebarWorkspaceFilter, sidebarWorkspaceOptions]);
 
   // Build the unified activity-ordered sidebar roster:
-  // 1) Level 0 independent roots sorted monotonically by recent operator-facing activity/attention -> display name -> stopped last
+  // 1) Level 0 independent roots sorted by operator-facing signal (attention or direct operator chat) first,
+  //    then a coarse routine-activity bucket -> display name -> stopped last
   //    (running state renders in-place without reordering; no hardcoded default pinning)
   // 2) Strictly max 1-level active subagents + 1-click on-demand folded subagents per root
   // 3) Inline attention indicators instead of a duplicated floating Needs You section

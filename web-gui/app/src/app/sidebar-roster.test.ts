@@ -45,7 +45,7 @@ function makeFolded(agentId: string, overrides: Partial<SubagentSummary> = {}): 
 }
 
 describe("buildSidebarRosterModel", () => {
-  it("orders Level 0 roots monotonically by recent activity/attention descending, then stopped last, without promoting running or pinning default", () => {
+  it("orders Level 0 roots by operator signal first, then coarse activity bucket, then display name, with stopped last, without promoting running or pinning default", () => {
     const model = buildSidebarRosterModel(
       [
         makeAgent("default", { latestBriefAt: "2026-12-10T00:00:00Z" }),
@@ -88,12 +88,47 @@ describe("buildSidebarRosterModel", () => {
     expect(model.roots.map((g) => g.root.id)).toEqual([
       "fresh-attention",
       "recent-idle",
+      "old-attention",
       "default",
       "running-now",
-      "old-attention",
       "never-used",
       "stopped-recent",
     ]);
+  });
+
+  it("keeps routine brief activity inside the same coarse bucket from reordering rows", () => {
+    const model = buildSidebarRosterModel([
+      makeAgent("z-root", { name: "Alpha", latestBriefAt: "2026-12-13T12:01:00Z" }),
+      makeAgent("a-root", { name: "Charlie", latestBriefAt: "2026-12-13T12:02:00Z" }),
+      makeAgent("m-root", { name: "Bravo", latestBriefAt: "2026-12-13T12:09:00Z" }),
+    ]);
+
+    expect(model.roots.map((g) => g.root.id)).toEqual(["z-root", "m-root", "a-root"]);
+  });
+
+  it("moves a row ahead only when routine activity enters a newer coarse bucket", () => {
+    const model = buildSidebarRosterModel([
+      makeAgent("zeta", { name: "Alpha", latestBriefAt: "2026-12-13T12:09:00Z" }),
+      makeAgent("alpha", { name: "Zeta", latestBriefAt: "2026-12-13T12:11:00Z" }),
+    ]);
+
+    expect(model.roots.map((g) => g.root.id)).toEqual(["alpha", "zeta"]);
+  });
+
+  it("keeps direct operator chat ahead of newer routine brief activity", () => {
+    const model = buildSidebarRosterModel(
+      [
+        makeAgent("chatted", { name: "Chatted", latestBriefAt: "2026-12-13T12:00:00Z" }),
+        makeAgent("busy", { name: "Busy", latestBriefAt: "2026-12-13T15:00:00Z" }),
+      ],
+      {
+        rosterActivityByAgentId: {
+          chatted: { operatorAt: "2026-12-13T10:00:00Z" },
+        },
+      },
+    );
+
+    expect(model.roots.map((g) => g.root.id)).toEqual(["chatted", "busy"]);
   });
 
   it("bubbles a Level 0 root up for child attention/operator chat, but keeps roots stable when a subagent only runs or emits an ephemeral brief", () => {

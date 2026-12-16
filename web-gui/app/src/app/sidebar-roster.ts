@@ -178,17 +178,46 @@ function agentSortTier(agent: AgentSummary): number {
   return isStoppedAgent(agent) ? 1 : 0;
 }
 
-function agentActivityMs(
+/**
+ * Coarse bucket for routine agent activity (ephemeral turn briefs). Comparing
+ * timestamps inside a bucket would reorder the roster on every brief, so only
+ * crossing into a newer bucket may move a non-operator row.
+ */
+const ROSTER_ACTIVITY_BUCKET_MS = 10 * 60 * 1000;
+
+interface RosterRankKey {
+  /** Operator-facing signal: direct operator chat or an outstanding attention item. */
+  operatorMs: number;
+  /** Coarse bucket of routine brief activity; only used for non-operator rows. */
+  activityBucket: number;
+}
+
+function operatorSignalMs(
   agent: AgentSummary,
   activityByAgentId: Readonly<Record<string, AgentRosterActivity>>,
 ): number {
   const activity = activityByAgentId[agent.id];
   return Math.max(
     parseTimestampMs(activity?.operatorAt),
-    parseTimestampMs(activity?.briefAt),
-    parseTimestampMs(agent.latestBriefAt),
     parseTimestampMs(agent.operatorAttention?.since),
   );
+}
+
+function agentRankKey(
+  agent: AgentSummary,
+  activityByAgentId: Readonly<Record<string, AgentRosterActivity>>,
+): RosterRankKey {
+  const activity = activityByAgentId[agent.id];
+  const latestBriefMs = Math.max(
+    parseTimestampMs(activity?.briefAt),
+    parseTimestampMs(agent.latestBriefAt),
+  );
+  return {
+    operatorMs: operatorSignalMs(agent, activityByAgentId),
+    activityBucket: Number.isFinite(latestBriefMs)
+      ? Math.floor(latestBriefMs / ROSTER_ACTIVITY_BUCKET_MS)
+      : Number.NEGATIVE_INFINITY,
+  };
 }
 
 /**
@@ -196,15 +225,11 @@ function agentActivityMs(
  * from active children to their Level 0 root. Ignoring ephemeral child briefs avoids
  * bouncing the root up right before a subagent folds back into the idle list.
  */
-function childBubbledActivityMs(
+function childBubbledOperatorMs(
   child: AgentSummary,
   activityByAgentId: Readonly<Record<string, AgentRosterActivity>>,
 ): number {
-  const activity = activityByAgentId[child.id];
-  return Math.max(
-    parseTimestampMs(activity?.operatorAt),
-    parseTimestampMs(child.operatorAttention?.since),
-  );
+  return operatorSignalMs(child, activityByAgentId);
 }
 
 function compareDisplayOrder(
@@ -220,14 +245,22 @@ function compareDisplayOrder(
 
 function compareRank(
   leftTier: number,
-  leftActivityMs: number,
+  leftKey: RosterRankKey,
   leftAgent: Pick<AgentSummary, "id" | "name">,
   rightTier: number,
-  rightActivityMs: number,
+  rightKey: RosterRankKey,
   rightAgent: Pick<AgentSummary, "id" | "name">,
 ): number {
   if (leftTier !== rightTier) return leftTier - rightTier;
-  if (leftActivityMs !== rightActivityMs) return leftActivityMs > rightActivityMs ? -1 : 1;
+  const leftHasOperator = Number.isFinite(leftKey.operatorMs);
+  const rightHasOperator = Number.isFinite(rightKey.operatorMs);
+  if (leftHasOperator !== rightHasOperator) return leftHasOperator ? -1 : 1;
+  if (leftKey.operatorMs !== rightKey.operatorMs) {
+    return leftKey.operatorMs > rightKey.operatorMs ? -1 : 1;
+  }
+  if (leftKey.activityBucket !== rightKey.activityBucket) {
+    return leftKey.activityBucket > rightKey.activityBucket ? -1 : 1;
+  }
   return compareDisplayOrder(leftAgent, rightAgent);
 }
 
@@ -238,10 +271,10 @@ function compareAgentsByActivity(
 ): number {
   return compareRank(
     agentSortTier(left),
-    agentActivityMs(left, activityByAgentId),
+    agentRankKey(left, activityByAgentId),
     left,
     agentSortTier(right),
-    agentActivityMs(right, activityByAgentId),
+    agentRankKey(right, activityByAgentId),
     right,
   );
 }
@@ -355,9 +388,10 @@ export function buildSidebarRosterModel(
   orphanSubagents.sort((left, right) => compareAgentsByActivity(left.agent, right.agent, activityByAgentId));
 
   // Build Level 0 root groups with strictly 1-level children (active + on-demand folded),
-  // then rank each root group monotonically by recent operator-facing activity/attention
-  // (stopped last; running state stays in-place to avoid list oscillation).
-  const rankedRoots: Array<{ group: SidebarRootGroup; tier: number; activityMs: number }> = [];
+  // then rank each root group by operator-facing signal first (attention or direct
+  // operator chat, newest first), then by a coarse routine-activity bucket, then by
+  // display name (stopped last; running state stays in-place to avoid list oscillation).
+  const rankedRoots: Array<{ group: SidebarRootGroup; tier: number; rankKey: RosterRankKey }> = [];
   for (const root of independentRoots) {
     const allActive = activeByRootId.get(root.id) ?? [];
     const activeIds = new Set(allActive.map((entry) => entry.agent.id));
@@ -392,10 +426,13 @@ export function buildSidebarRosterModel(
 
     const activeChildren = rootMatchesDirect ? allActive : matchingActive;
     let tier = agentSortTier(root);
-    let activityMs = agentActivityMs(root, activityByAgentId);
+    const rankKey = agentRankKey(root, activityByAgentId);
     for (const child of activeChildren) {
       tier = Math.min(tier, agentSortTier(child.agent));
-      activityMs = Math.max(activityMs, childBubbledActivityMs(child.agent, activityByAgentId));
+      rankKey.operatorMs = Math.max(
+        rankKey.operatorMs,
+        childBubbledOperatorMs(child.agent, activityByAgentId),
+      );
     }
 
     rankedRoots.push({
@@ -408,12 +445,12 @@ export function buildSidebarRosterModel(
         matchedByChild: !rootMatchesDirect,
       },
       tier,
-      activityMs,
+      rankKey,
     });
   }
 
   rankedRoots.sort((left, right) =>
-    compareRank(left.tier, left.activityMs, left.group.root, right.tier, right.activityMs, right.group.root),
+    compareRank(left.tier, left.rankKey, left.group.root, right.tier, right.rankKey, right.group.root),
   );
 
   const filteredOrphans = orphanSubagents.filter(
