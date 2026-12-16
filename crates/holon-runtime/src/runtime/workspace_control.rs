@@ -22,20 +22,20 @@ tokio::task_local! {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum WorkspaceSwitchTarget {
+pub enum WorkspaceSwitchTarget {
     WorkspaceId(String),
     ExecutionRootId(String),
     Path(PathBuf),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExistingWorktreePolicy {
+pub enum ExistingWorktreePolicy {
     Reuse,
     Error,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WorktreeBranchPolicy {
+pub enum WorktreeBranchPolicy {
     Keep,
     DeleteIfMerged,
 }
@@ -84,6 +84,52 @@ impl WorkspaceGitInventory {
 }
 
 impl RuntimeHandle {
+    /// Control-plane workspace state read, aligned with the `GetWorkspaceState`
+    /// built-in tool. Exposed for the HTTP control surface and CLI.
+    pub async fn workspace_state(&self) -> Result<WorkspaceStateResult> {
+        self.workspace_state_result().await
+    }
+
+    /// Control-plane workspace switch, aligned with the `SwitchWorkspace`
+    /// built-in tool. `operator_instruction` reflects the authenticated
+    /// control-plane principal, never a declared caller agent, so peer
+    /// callers observe the same admission and business effects.
+    pub async fn switch_workspace(
+        &self,
+        target: WorkspaceSwitchTarget,
+        requested_cwd: Option<PathBuf>,
+        operator_instruction: bool,
+    ) -> Result<SwitchWorkspaceResult> {
+        self.switch_workspace_target_with_project_recovery(
+            target,
+            requested_cwd,
+            operator_instruction,
+        )
+        .await
+    }
+
+    /// Control-plane registered-worktree removal, aligned with the
+    /// `RemoveWorktree` built-in tool. Exactly one selector must be set; the
+    /// registered-worktree validation and unmerged-branch protection of the
+    /// shared removal path apply unchanged.
+    pub async fn remove_worktree(
+        &self,
+        execution_root_id: Option<&str>,
+        path: Option<&Path>,
+        return_to: Option<&str>,
+        branch_policy: WorktreeBranchPolicy,
+        merged_into: Option<&str>,
+    ) -> Result<RemoveWorktreeResult> {
+        self.remove_registered_worktree_selector(
+            execution_root_id,
+            path,
+            return_to,
+            branch_policy,
+            merged_into,
+        )
+        .await
+    }
+
     pub(crate) async fn workspace_state_result(&self) -> Result<WorkspaceStateResult> {
         let _total = attribution::WORKSPACE_STATE_TOTAL.start();
         let state = {
@@ -607,7 +653,7 @@ impl RuntimeHandle {
         })
     }
 
-    pub(crate) async fn create_worktree_for_workspace(
+    pub async fn create_worktree_for_workspace(
         &self,
         workspace_id: &str,
         branch: &str,

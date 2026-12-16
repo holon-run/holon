@@ -2605,6 +2605,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/workspace/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Workspace state
+         * @description Read the target agent's active workspace, execution root, cwd, attached workspaces, registered worktrees, and occupancy. Contract parity with the GetWorkspaceState built-in tool; the tool is not removed. Declared caller headers are traces, not authorization.
+         */
+        get: operations["workspaceState"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/workspace/switch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Switch workspace
+         * @description Switch the target agent's active workspace projection. Body aligned with SwitchWorkspaceArgs: exactly one of workspace_id, execution_root_id, or path, with optional cwd. Reuses the SwitchWorkspace runtime validation and switch logic; the built-in tool is not removed.
+         */
+        post: operations["switchWorkspace"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/worktrees": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create worktree
+         * @description Create or safely reuse a managed worktree from an attached workspace. Body aligned with CreateWorktreeArgs; registered-worktree and unmerged-branch protections of the shared runtime path apply unchanged.
+         */
+        post: operations["createWorktree"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/worktrees/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Remove worktree
+         * @description Remove a registered worktree. Body aligned with RemoveWorktreeArgs: exactly one of execution_root_id or path. Removal refuses dirty, locked, unregistered, canonical, or occupied roots and keeps unmerged branches; the built-in tool is not removed.
+         */
+        post: operations["removeWorktree"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/connector-packages": {
         parameters: {
             query?: never;
@@ -9082,6 +9162,98 @@ export interface components {
         CreateWorkItemRequest: {
             [key: string]: unknown;
         };
+        /**
+         * CreateWorktreeRequest
+         * @description Worktree creation request aligned with the `CreateWorktreeArgs` contract.
+         */
+        CreateWorktreeRequest: {
+            /** @default true */
+            activate: boolean;
+            base_ref: string;
+            branch: string;
+            label?: string | null;
+            /**
+             * @description Existing-worktree policy aligned with `CreateWorktreeArgs.on_existing`.
+             * @enum {string|null}
+             */
+            on_existing?: "reuse" | "error" | null;
+            path?: string | null;
+            workspace_id: string;
+        };
+        /** CreateWorktreeResult */
+        CreateWorktreeResult: {
+            activated: boolean;
+            activation_error?: string | null;
+            base_ref_applied: boolean;
+            branch: string;
+            branch_ref: string;
+            branch_tip?: string | null;
+            candidates?: {
+                /** Format: date-time */
+                created_at: string;
+                execution_root_id: string;
+                filesystem_path: string;
+                /** Format: date-time */
+                removed_at?: string | null;
+                /** @enum {string} */
+                root_kind: "canonical_root" | "git_worktree_root";
+                workspace_id: string;
+                worktree?: {
+                    authorized_agent_ids?: string[];
+                    branch?: string | null;
+                    branch_ref?: string | null;
+                    /** @default false */
+                    detached: boolean;
+                    /**
+                     * @description Identity collected when registering both the checkout and its Git
+                     *      administrative state. A Git path or branch can be reused by a new checkout.
+                     */
+                    generation?: {
+                        /** Format: date-time */
+                        checkout_birth: string;
+                        /** Format: date-time */
+                        repository_birth: string;
+                        token: string;
+                    } | null;
+                    git_common_dir?: string | null;
+                    git_dir?: string | null;
+                    head_commit?: string | null;
+                    last_cleanup?: {
+                        changed_files?: string[];
+                        error?: string | null;
+                        /** Format: date-time */
+                        inspected_at: string;
+                        status: string;
+                    } | null;
+                    /** @enum {string} */
+                    provenance: "runtime_created" | "discovered";
+                    registered_by_agent_id?: string | null;
+                    /**
+                     * Format: uint64
+                     * @description Creating agent's identity generation captured at registration. Reclaim
+                     *      retains it with the registration provenance while validating the current
+                     *      Git identity and authorized owner before removal.
+                     */
+                    registered_by_incarnation?: number | null;
+                    /**
+                     * @description A generation token for historical cleanup, or a non-replayable
+                     *      `explicit:` operation ID (never proof of the original checkout).
+                     */
+                    removal_intent?: string | null;
+                    requested_base_ref?: string | null;
+                    resolved_base_commit?: string | null;
+                } | null;
+            }[];
+            conflict?: string | null;
+            created: boolean;
+            disposition: string;
+            execution_root_id?: string | null;
+            requested_base_ref: string;
+            resolved_base_commit: string;
+            reused: boolean;
+            summary_text?: string | null;
+            worktree_path?: string | null;
+        };
         /** CurrentUserResponse */
         CurrentUserResponse: {
             auth_method: string;
@@ -11451,6 +11623,36 @@ export interface components {
         RemoveTemplateRequest: {
             [key: string]: unknown;
         };
+        /**
+         * RemoveWorktreeRequest
+         * @description Registered-worktree removal request aligned with the `RemoveWorktreeArgs`
+         *      contract: exactly one of `execution_root_id` or `path`.
+         */
+        RemoveWorktreeRequest: {
+            /**
+             * @description Branch policy aligned with `RemoveWorktreeArgs.branch_policy`.
+             * @enum {string|null}
+             */
+            branch_policy?: "keep" | "delete_if_merged" | null;
+            execution_root_id?: string | null;
+            merged_into?: string | null;
+            path?: string | null;
+            return_to?: string | null;
+        };
+        /** RemoveWorktreeResult */
+        RemoveWorktreeResult: {
+            branch?: string | null;
+            branch_deleted: boolean;
+            branch_retained_reason?: string | null;
+            branch_tip?: string | null;
+            changed_files?: string[];
+            disposition: string;
+            error?: string | null;
+            execution_root_id: string;
+            removed: boolean;
+            summary_text?: string | null;
+            switched: boolean;
+        };
         /** RenameAgentRequest */
         RenameAgentRequest: {
             /** @description Display name: after trimming, 1–64 Unicode scalar values and no control characters. */
@@ -12485,6 +12687,31 @@ export interface components {
             limit: number;
             next_cursor: string | null;
             subagents: components["schemas"]["SubagentListItem"][];
+        };
+        /**
+         * SwitchWorkspaceRequest
+         * @description Workspace switch request aligned with the `SwitchWorkspaceArgs` contract:
+         *      exactly one of `workspace_id`, `execution_root_id`, or `path`.
+         */
+        SwitchWorkspaceRequest: {
+            cwd?: string | null;
+            execution_root_id?: string | null;
+            path?: string | null;
+            workspace_id?: string | null;
+        };
+        /** SwitchWorkspaceResult */
+        SwitchWorkspaceResult: {
+            /** @enum {string} */
+            access_mode: "shared_read" | "exclusive_write";
+            cwd: string;
+            disposition: string;
+            execution_root: string;
+            execution_root_id: string;
+            /** @enum {string} */
+            projection_kind: "canonical_root" | "git_worktree_root";
+            summary_text?: string | null;
+            workspace_anchor: string;
+            workspace_id: string;
         };
         /** SyncTemplateRemoteSourcesRequest */
         SyncTemplateRemoteSourcesRequest: {
@@ -13593,6 +13820,112 @@ export interface components {
             reason?: string | null;
             /** @enum {string} */
             status: "repaired" | "unchanged" | "blocked";
+        };
+        /** WorkspaceStateResult */
+        WorkspaceStateResult: {
+            active?: {
+                /** @enum {string} */
+                access_mode: "shared_read" | "exclusive_write";
+                cwd: string;
+                execution_root: string;
+                execution_root_id: string;
+                occupancy_id?: string | null;
+                /** @enum {string} */
+                projection_kind: "canonical_root" | "git_worktree_root";
+                projection_metadata?: ({
+                    original_branch: string;
+                    original_cwd: string;
+                    worktree_branch: string;
+                    worktree_path: string;
+                } | {
+                    worktree_root: string;
+                }) | null;
+                workspace_anchor: string;
+                workspace_id: string;
+            } | null;
+            agent_id: string;
+            attached_workspace_ids: string[];
+            execution_roots: {
+                /** Format: date-time */
+                created_at: string;
+                execution_root_id: string;
+                filesystem_path: string;
+                /** Format: date-time */
+                removed_at?: string | null;
+                /** @enum {string} */
+                root_kind: "canonical_root" | "git_worktree_root";
+                workspace_id: string;
+                worktree?: {
+                    authorized_agent_ids?: string[];
+                    branch?: string | null;
+                    branch_ref?: string | null;
+                    /** @default false */
+                    detached: boolean;
+                    /**
+                     * @description Identity collected when registering both the checkout and its Git
+                     *      administrative state. A Git path or branch can be reused by a new checkout.
+                     */
+                    generation?: {
+                        /** Format: date-time */
+                        checkout_birth: string;
+                        /** Format: date-time */
+                        repository_birth: string;
+                        token: string;
+                    } | null;
+                    git_common_dir?: string | null;
+                    git_dir?: string | null;
+                    head_commit?: string | null;
+                    last_cleanup?: {
+                        changed_files?: string[];
+                        error?: string | null;
+                        /** Format: date-time */
+                        inspected_at: string;
+                        status: string;
+                    } | null;
+                    /** @enum {string} */
+                    provenance: "runtime_created" | "discovered";
+                    registered_by_agent_id?: string | null;
+                    /**
+                     * Format: uint64
+                     * @description Creating agent's identity generation captured at registration. Reclaim
+                     *      retains it with the registration provenance while validating the current
+                     *      Git identity and authorized owner before removal.
+                     */
+                    registered_by_incarnation?: number | null;
+                    /**
+                     * @description A generation token for historical cleanup, or a non-replayable
+                     *      `explicit:` operation ID (never proof of the original checkout).
+                     */
+                    removal_intent?: string | null;
+                    requested_base_ref?: string | null;
+                    resolved_base_commit?: string | null;
+                } | null;
+            }[];
+            occupancies: {
+                /** @enum {string} */
+                access_mode: "shared_read" | "exclusive_write";
+                /** Format: date-time */
+                acquired_at: string;
+                execution_root_id: string;
+                holder_agent_id: string;
+                occupancy_id: string;
+                /** Format: date-time */
+                released_at?: string | null;
+                workspace_id: string;
+            }[];
+            summary_text?: string | null;
+            workspaces: {
+                /** Format: date-time */
+                created_at: string;
+                owner_agent_id?: string | null;
+                repo_name?: string | null;
+                /** Format: date-time */
+                updated_at: string;
+                workspace_alias?: string | null;
+                workspace_anchor: string;
+                workspace_id: string;
+                workspace_kind?: string | null;
+            }[];
         };
     };
     responses: never;
@@ -19570,6 +19903,182 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    workspaceState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceStateResult"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    switchWorkspace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SwitchWorkspaceRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SwitchWorkspaceResult"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    createWorktree: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateWorktreeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateWorktreeResult"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    removeWorktree: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoveWorktreeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoveWorktreeResult"];
                 };
             };
             /** @description Client error JSON response. */

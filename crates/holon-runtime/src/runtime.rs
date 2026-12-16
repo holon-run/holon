@@ -204,6 +204,9 @@ pub use repair::{
     SchedulerRepairInspection, SchedulerRepairOperation, SchedulerRepairRequest,
     SchedulerRepairResult,
 };
+// Workspace control selectors shared with the HTTP control plane and CLI
+// (#5425). The module itself stays crate-private; only the selector and
+// policy types are part of the public runtime surface.
 pub(crate) use scheduler::include_scheduler_brief_window;
 pub(crate) use scheduler::is_terminal_task_status;
 pub(crate) use scheduler::{SchedulerAgentSnapshot, SchedulerObservations, SchedulerProjection};
@@ -219,6 +222,7 @@ pub(crate) use waiting::{
     PrepareWaitForOutcome, PreparedWaitForSettlement, WaitForBriefPublicationScope,
     WaitForContinuation, WaitForRegistrationOutcome, WaitForScope, WaitForWakeKind,
 };
+pub use workspace_control::{ExistingWorktreePolicy, WorkspaceSwitchTarget, WorktreeBranchPolicy};
 pub(crate) use worktree::format_worktree_task_summary;
 
 #[cfg(test)]

@@ -15,6 +15,30 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 - For target-aware commands in agent mode, omit `--agent` for the current caller's self target, or pass `--agent <id>` for a cross-agent target.
 - Selecting `--agent` does not change the caller identity or upgrade authority. Preserve inherited authority and never use CLI flags or environment mutations to elevate it.
 
+## Workspace Status, Switch, and Worktrees
+
+- `holon workspace status [--agent <id>] [--output auto|json|text]` returns the
+  same `WorkspaceStateResult` payload as
+  `GET /api/control/agents/{agent_id}/workspace/state` (bindings, active
+  projection, execution roots, occupancy). Omitted `--agent` targets the
+  declared caller in agent mode or the configured default in operator mode.
+- `holon workspace switch [--agent <id>] (--workspace-id <id> | --execution-root-id <id> | --path <dir>) [--cwd <dir>] [--output auto|json|text]`
+  mirrors `SwitchWorkspace` over `POST /api/control/agents/{agent_id}/workspace/switch`:
+  exactly one selector, `--cwd` optional, and the runtime validation and
+  recovery-pause gating apply unchanged.
+- `holon workspace worktree list [--agent <id>] [--output auto|json|text]` reads
+  `GET /api/agents/{agent_id}/worktree-summary` (`{agent_id, summary}`).
+- `holon workspace worktree create [--agent <id>] --workspace-id <id> --branch <name> --base-ref <ref> [--label <label>] [--path <dir>] [--no-activate] [--on-existing reuse|error] [--output auto|json|text]`
+  mirrors `CreateWorktree` over `POST /api/control/agents/{agent_id}/worktrees`.
+  Creation activates by default; `--on-existing reuse` (default) reuses one
+  unambiguous live worktree without resetting it.
+- `holon workspace worktree remove [--agent <id>] (--execution-root-id <id> | --path <dir>) [--return-to <id|path>] [--branch-policy keep|delete-if-merged] [--merged-into <ref>] [--output auto|json|text]`
+  mirrors `RemoveWorktree` over `POST /api/control/agents/{agent_id}/worktrees/remove`
+  with unchanged registered-worktree, occupancy, and unmerged-branch protections.
+- These are peer control-plane commands: declared caller context is a trace,
+  not authorization; malformed `HOLON_CALLER_*` context fails closed before any
+  request is sent; the built-in tools are not removed.
+
 ## Timers
 
 - Use `holon timer get <timer_id> [--agent <id>] [--output auto|json|text]` to

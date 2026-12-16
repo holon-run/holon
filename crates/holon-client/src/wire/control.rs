@@ -395,6 +395,82 @@ pub struct DetachWorkspaceRequest {
     pub authority_class: Option<AuthorityClass>,
 }
 
+/// Workspace switch request aligned with the `SwitchWorkspaceArgs` contract:
+/// exactly one of `workspace_id`, `execution_root_id`, or `path`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchWorkspaceRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// Existing-worktree policy aligned with `CreateWorktreeArgs.on_existing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CreateWorktreeExistingPolicy {
+    Reuse,
+    Error,
+}
+
+/// Worktree creation request aligned with the `CreateWorktreeArgs` contract.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateWorktreeRequest {
+    pub workspace_id: String,
+    pub branch: String,
+    pub base_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default = "default_create_worktree_activate")]
+    pub activate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_existing: Option<CreateWorktreeExistingPolicy>,
+}
+
+fn default_create_worktree_activate() -> bool {
+    true
+}
+
+/// Branch policy aligned with `RemoveWorktreeArgs.branch_policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoveWorktreeBranchPolicy {
+    Keep,
+    DeleteIfMerged,
+}
+
+/// Registered-worktree removal request aligned with the `RemoveWorktreeArgs`
+/// contract: exactly one of `execution_root_id` or `path`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveWorktreeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_policy: Option<RemoveWorktreeBranchPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<String>,
+}
+
+/// Response of the read-only agent worktree summary route.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct WorktreeSummaryResponse {
+    pub agent_id: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceListQuery {

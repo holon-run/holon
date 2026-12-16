@@ -776,6 +776,58 @@ Removes a workspace registration without switching. Request body:
 { "workspace_id": "ws-abc123", "authority_class": "operator_instruction" }
 ```
 
+**`GET /api/control/agents/:id/workspace/state`** — Workspace state
+
+Reads the target agent's active workspace, execution root, cwd, attached
+workspaces, registered worktrees, and occupancy. Returns the same
+`WorkspaceStateResult` payload as the `GetWorkspaceState` built-in tool; the
+tool is not removed.
+
+**`POST /api/control/agents/:id/workspace/switch`** — Switch workspace
+
+Activates an attached workspace, registered execution root, or path inside an
+attached workspace with the `SwitchWorkspace` tool's runtime validation.
+Exactly one selector:
+
+```json
+{ "workspace_id": "ws-abc123" }
+```
+
+`execution_root_id` or `path` replace `workspace_id` as the selector;
+optional `cwd` narrows the working directory.
+
+**`POST /api/control/agents/:id/worktrees`** — Create worktree
+
+Mirrors the `CreateWorktree` built-in tool:
+
+```json
+{
+  "workspace_id": "ws-abc123",
+  "branch": "fix-issue",
+  "base_ref": "origin/main",
+  "label": "optional label",
+  "path": "/absolute/optional/path",
+  "activate": true,
+  "on_existing": "reuse"
+}
+```
+
+`activate` defaults to `true`; `on_existing` is `reuse` (default) or `error`.
+
+**`POST /api/control/agents/:id/worktrees/remove`** — Remove worktree
+
+Mirrors the `RemoveWorktree` built-in tool. Exactly one of `execution_root_id`
+or `path`:
+
+```json
+{ "execution_root_id": "git_worktree_root:ws-abc123:/repo/path" }
+```
+
+Optional `return_to` (required when removing the active root),
+`branch_policy` (`keep` default, or `delete_if_merged`), and `merged_into`.
+Registered-worktree validation, occupancy checks, and unmerged-branch
+protection apply unchanged.
+
 **`POST /api/control/agents/:id/model`** — Set agent model
 
 ```json

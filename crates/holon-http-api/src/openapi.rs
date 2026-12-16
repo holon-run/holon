@@ -94,6 +94,34 @@ fn component_schemas() -> Map<String, Value> {
         component_schema::<holon_client::wire::WorkspaceRepairResponse>(),
     );
     schemas.insert(
+        "SwitchWorkspaceRequest".into(),
+        component_schema::<holon_client::wire::SwitchWorkspaceRequest>(),
+    );
+    schemas.insert(
+        "CreateWorktreeRequest".into(),
+        component_schema::<holon_client::wire::CreateWorktreeRequest>(),
+    );
+    schemas.insert(
+        "RemoveWorktreeRequest".into(),
+        component_schema::<holon_client::wire::RemoveWorktreeRequest>(),
+    );
+    schemas.insert(
+        "WorkspaceStateResult".into(),
+        component_schema::<holon_domain::WorkspaceStateResult>(),
+    );
+    schemas.insert(
+        "SwitchWorkspaceResult".into(),
+        component_schema::<holon_domain::SwitchWorkspaceResult>(),
+    );
+    schemas.insert(
+        "CreateWorktreeResult".into(),
+        component_schema::<holon_domain::CreateWorktreeResult>(),
+    );
+    schemas.insert(
+        "RemoveWorktreeResult".into(),
+        component_schema::<holon_domain::RemoveWorktreeResult>(),
+    );
+    schemas.insert(
         "WorkspaceReconcileRequest".into(),
         component_schema::<holon_domain::WorkspaceReconcileRequest>(),
     );

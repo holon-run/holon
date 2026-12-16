@@ -196,12 +196,18 @@ holon (v0.61.0)
 │   └── show       显示单个模板的完整详情
 ├── run          单次 Agent 交互
 ├── solve        处理 GitHub issue 或类似目标
-├── workspace    工作区管理（list、repair、attach、exit、detach）
+├── workspace    工作区管理（status、switch、list、repair、attach、exit、detach、worktree）
 │   ├── list     列出绑定或可见的 daemon 工作区登记
 │   ├── repair   修复一条未被引用的旧工作区登记
 │   ├── attach   附加到已有工作区
 │   ├── exit     退出当前工作区
-│   └── detach   从工作区分离
+│   ├── detach   从工作区分离
+│   ├── status   查看目标 Agent 的工作区状态
+│   ├── switch   切换目标 Agent 的活动工作区投影
+│   └── worktree 受管 Worktree 操作
+│       ├── list     查看受管 Worktree 摘要
+│       ├── create   创建或安全复用受管 Worktree
+│       └── remove   移除一条已登记的 Worktree
 ├── tui          启动交互式终端 UI
 ├── memory       搜索运行时记忆来源并按引用读取内容
 │   ├── search   搜索运行时记忆来源
@@ -852,6 +858,47 @@ fail-closed。
 `active` 并重新设置 `next_fire_at`。对已暂停的定时器重复执行 `pause` 会保留
 冻结的剩余延迟；对活跃定时器重复执行 `resume` 会保留原有调度。对已取消或已完成
 的定时器执行这两个命令会返回冲突并以非零状态退出。
+
+### Workspace 管理
+
+```bash
+holon workspace status --agent reviewer
+holon workspace switch --agent reviewer --workspace-id ws_1234567890
+holon workspace switch --agent reviewer --execution-root-id git_worktree_root:ws_1:/repo/path
+holon workspace switch --agent reviewer --path /home/user/src/project --cwd /home/user/src/project/crates
+holon workspace worktree list --agent reviewer
+holon workspace worktree create --agent reviewer --workspace-id ws_1234567890 --branch fix-issue --base-ref origin/main
+holon workspace worktree create --agent reviewer --workspace-id ws_1234567890 --branch fix-issue --base-ref origin/main --no-activate --on-existing error
+holon workspace worktree remove --agent reviewer --execution-root-id git_worktree_root:ws_1:/repo/path --return-to agent_home
+holon workspace worktree remove --agent reviewer --path /home/user/worktrees/project/fix-issue --branch-policy delete-if-merged --merged-into origin/main
+```
+
+`holon workspace status` 通过 `GET /api/control/agents/{agent_id}/workspace/state`
+读取目标 Agent 的工作区状态，并输出与内置工具 `GetWorkspaceState` 一致的
+`WorkspaceStateResult` 载荷（已附加工作区、活动投影、执行根、占用情况）。
+`holon workspace switch` 通过 `POST /api/control/agents/{agent_id}/workspace/switch`
+激活已附加的 Workspace、已登记的执行根或其内部路径，并完整复用 `SwitchWorkspace`
+工具的运行时校验：`--workspace-id`、`--execution-root-id`、`--path` 三者恰好
+选一，可选 `--cwd`。这些命令不会移除内置工具。
+
+`holon workspace worktree list` 读取只读摘要路由
+`GET /api/agents/{agent_id}/worktree-summary`（`{agent_id, summary}`）。
+`holon workspace worktree create` 通过 `POST /api/control/agents/{agent_id}/worktrees`
+复刻 `CreateWorktree` 工具语义：`--workspace-id`、`--branch`、`--base-ref` 必填；
+默认创建后立即激活（`--no-activate` 关闭）；`--on-existing reuse`（默认）安全
+复用该分支唯一且明确的活动 Worktree 且不执行 reset，`--on-existing error` 则
+对任何已存在 Worktree fail-closed。`holon workspace worktree remove` 通过
+`POST /api/control/agents/{agent_id}/worktrees/remove` 复刻 `RemoveWorktree`
+工具语义：`--execution-root-id` 与 `--path` 恰好选一，移除活动根时必须提供
+`--return-to`，`--branch-policy keep`（默认）或 `delete-if-merged`（后者可配
+`--merged-into`）。移除依旧拒绝脏、锁定、未登记、规范根或被占用的根，并保留
+未合并分支。
+
+五个命令均接受 `--agent <AGENT_ID>`（Agent 模式下省略时默认指向声明调用方
+自身）与 `--output auto|json|text`（`auto` 在非 TTY 或 Agent 模式下选择 JSON，
+否则输出人类可读文本）。它们属于 peer 控制面命令：声明调用方只是审计线索，
+不是授权凭据，准入决策与声明无关；畸形 `HOLON_CALLER_*` 上下文会在发送任何
+请求前 fail-closed。
 
 ### 事件
 

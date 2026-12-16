@@ -1785,6 +1785,28 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agents/{agent_id}/workspace/state",
+    "handler": "workspace_state",
+    "operation_id": "workspaceState",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/connector-packages",
     "handler": "installed_list",
     "operation_id": "listConnectorPackages",
@@ -4063,6 +4085,72 @@
       }
     ],
     "request_schema": "ExitWorkspaceRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/workspace/switch",
+    "handler": "workspace_switch",
+    "operation_id": "switchWorkspace",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "SwitchWorkspaceRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/worktrees",
+    "handler": "worktree_create",
+    "operation_id": "createWorktree",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "CreateWorktreeRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/worktrees/remove",
+    "handler": "worktree_remove",
+    "operation_id": "removeWorktree",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "RemoveWorktreeRequest",
     "request_strict": true,
     "response_content_types": [
       "application/json"

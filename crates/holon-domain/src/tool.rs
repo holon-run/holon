@@ -426,7 +426,7 @@ pub struct UseWorkspaceResult {
     pub summary_text: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct WorkspaceStateResult {
     pub agent_id: String,
     pub attached_workspace_ids: Vec<String>,
@@ -461,7 +461,7 @@ pub struct DetachWorkspaceResult {
     pub summary_text: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct SwitchWorkspaceResult {
     pub disposition: String,
     pub workspace_id: String,
@@ -475,7 +475,7 @@ pub struct SwitchWorkspaceResult {
     pub summary_text: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CreateWorktreeResult {
     pub disposition: String,
     pub created: bool,
@@ -502,7 +502,7 @@ pub struct CreateWorktreeResult {
     pub summary_text: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct RemoveWorktreeResult {
     pub execution_root_id: String,
     pub disposition: String,

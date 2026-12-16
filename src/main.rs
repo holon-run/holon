@@ -92,7 +92,8 @@ use holon::cli::{
     EventsCommands, MemoryCommands, MemoryIndexCommands, MemoryOutputFormat, ModelOperationArg,
     ModelsDevCommands, QueueCommands, QueueDispositionFilter, ServeAccess, ServeOptions,
     SkillsCommands, TaskCommands, TemplateCommands, TimerCommands, TimerCreateArgs,
-    TimerOutputFormat, WorkItemCommands, WorkspaceCommands,
+    TimerOutputFormat, WorkItemCommands, WorkspaceCommands, WorkspaceOutputFormat,
+    WorktreeCommands,
 };
 
 // Linux daemons swap in jemalloc so freed pages are purged back to the OS
@@ -7436,6 +7437,259 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
                 .reconcile_workspace_roots(&workspace_id, apply)
                 .await?,
         )?),
+        WorkspaceCommands::Status { agent, output } => {
+            let agent = cli_target_agent(config, agent)?;
+            let state = client.workspace_state(&agent).await?;
+            emit_workspace_command_output(
+                output,
+                caller.as_deref(),
+                &serde_json::to_value(&state)?,
+                &workspace_status_text(&state),
+            )
+        }
+        WorkspaceCommands::Switch {
+            agent,
+            workspace_id,
+            execution_root_id,
+            path,
+            cwd,
+            output,
+        } => {
+            let agent = cli_target_agent(config, agent)?;
+            let request = holon::client::wire::SwitchWorkspaceRequest {
+                workspace_id: workspace_id
+                    .clone()
+                    .filter(|value| !value.trim().is_empty()),
+                execution_root_id: execution_root_id
+                    .clone()
+                    .filter(|value| !value.trim().is_empty()),
+                path: path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .filter(|value| !value.trim().is_empty()),
+                cwd: cwd.map(|cwd| cwd.display().to_string()),
+            };
+            ensure_exactly_one_selector(
+                "workspace switch",
+                &[
+                    request.workspace_id.is_some(),
+                    request.execution_root_id.is_some(),
+                    request.path.is_some(),
+                ],
+            )?;
+            let result = client.switch_workspace(&agent, request).await?;
+            emit_workspace_command_output(
+                output,
+                caller.as_deref(),
+                &serde_json::to_value(&result)?,
+                &workspace_result_text(&result.summary_text, "switched active workspace"),
+            )
+        }
+        WorkspaceCommands::Worktree { command } => {
+            handle_worktree_command(config, command, caller.as_deref()).await
+        }
+    }
+}
+
+async fn handle_worktree_command(
+    config: &AppConfig,
+    command: WorktreeCommands,
+    caller: Option<&str>,
+) -> Result<()> {
+    let client =
+        LocalClient::new(config.clone())?.with_caller_agent_id(caller.map(str::to_owned))?;
+    match command {
+        WorktreeCommands::List { agent, output } => {
+            let agent = cli_target_agent(config, agent)?;
+            let summary = client.worktree_summary(&agent).await?;
+            emit_workspace_command_output(
+                output,
+                caller,
+                &serde_json::to_value(&summary)?,
+                &summary.summary,
+            )
+        }
+        WorktreeCommands::Create {
+            agent,
+            workspace_id,
+            branch,
+            base_ref,
+            label,
+            path,
+            no_activate,
+            on_existing,
+            output,
+        } => {
+            let agent = cli_target_agent(config, agent)?;
+            let request = holon::client::wire::CreateWorktreeRequest {
+                workspace_id,
+                branch,
+                base_ref,
+                label,
+                path: path.map(|path| path.display().to_string()),
+                activate: !no_activate,
+                on_existing: on_existing.map(|policy| match policy {
+                    holon::cli::CreateWorktreeOnExistingArg::Reuse => {
+                        holon::client::wire::CreateWorktreeExistingPolicy::Reuse
+                    }
+                    holon::cli::CreateWorktreeOnExistingArg::Error => {
+                        holon::client::wire::CreateWorktreeExistingPolicy::Error
+                    }
+                }),
+            };
+            let result = client.create_worktree(&agent, request).await?;
+            emit_workspace_command_output(
+                output,
+                caller,
+                &serde_json::to_value(&result)?,
+                &workspace_result_text(&result.summary_text, "created worktree"),
+            )
+        }
+        WorktreeCommands::Remove {
+            agent,
+            execution_root_id,
+            path,
+            return_to,
+            branch_policy,
+            merged_into,
+            output,
+        } => {
+            let agent = cli_target_agent(config, agent)?;
+            ensure_exactly_one_selector(
+                "worktree remove",
+                &[execution_root_id.is_some(), path.is_some()],
+            )?;
+            let request = holon::client::wire::RemoveWorktreeRequest {
+                execution_root_id,
+                path: path.map(|path| path.display().to_string()),
+                return_to,
+                branch_policy: branch_policy.map(|policy| match policy {
+                    holon::cli::RemoveWorktreeBranchPolicyArg::Keep => {
+                        holon::client::wire::RemoveWorktreeBranchPolicy::Keep
+                    }
+                    holon::cli::RemoveWorktreeBranchPolicyArg::DeleteIfMerged => {
+                        holon::client::wire::RemoveWorktreeBranchPolicy::DeleteIfMerged
+                    }
+                }),
+                merged_into,
+            };
+            let result = client.remove_worktree(&agent, request).await?;
+            emit_workspace_command_output(
+                output,
+                caller,
+                &serde_json::to_value(&result)?,
+                &workspace_result_text(&result.summary_text, "removed worktree"),
+            )
+        }
+    }
+}
+
+fn emit_workspace_command_output(
+    output: WorkspaceOutputFormat,
+    caller: Option<&str>,
+    value: &serde_json::Value,
+    text_line: &str,
+) -> Result<()> {
+    match output {
+        WorkspaceOutputFormat::Json => print_json(value),
+        WorkspaceOutputFormat::Text => {
+            println!("{text_line}");
+            Ok(())
+        }
+        WorkspaceOutputFormat::Auto => {
+            if caller.is_some() || !std::io::stdout().is_terminal() {
+                print_json(value)
+            } else {
+                println!("{text_line}");
+                Ok(())
+            }
+        }
+    }
+}
+
+fn workspace_status_text(state: &holon::types::WorkspaceStateResult) -> String {
+    match &state.active {
+        Some(active) => format!(
+            "agent {} active workspace {} ({} {}) at {}; {} attached, {} execution roots, {} occupancies",
+            state.agent_id,
+            active.workspace_id,
+            workspace_projection_label(&active.projection_kind),
+            workspace_access_label(&active.access_mode),
+            active.execution_root.display(),
+            state.workspaces.len(),
+            state.execution_roots.len(),
+            state.occupancies.len(),
+        ),
+        None => format!(
+            "agent {} has no active workspace; {} attached, {} execution roots, {} occupancies",
+            state.agent_id,
+            state.workspaces.len(),
+            state.execution_roots.len(),
+            state.occupancies.len(),
+        ),
+    }
+}
+
+fn workspace_projection_label(
+    kind: &holon::types::execution_types::WorkspaceProjectionKind,
+) -> &'static str {
+    match kind {
+        holon::types::execution_types::WorkspaceProjectionKind::CanonicalRoot => "canonical_root",
+        holon::types::execution_types::WorkspaceProjectionKind::GitWorktreeRoot => {
+            "git_worktree_root"
+        }
+    }
+}
+
+fn workspace_access_label(
+    mode: &holon::types::execution_types::WorkspaceAccessMode,
+) -> &'static str {
+    match mode {
+        holon::types::execution_types::WorkspaceAccessMode::SharedRead => "shared_read",
+        holon::types::execution_types::WorkspaceAccessMode::ExclusiveWrite => "exclusive_write",
+    }
+}
+
+fn workspace_result_text(summary: &Option<String>, fallback: &str) -> String {
+    summary.clone().unwrap_or_else(|| fallback.to_string())
+}
+
+fn ensure_exactly_one_selector(command: &str, selectors: &[bool]) -> Result<()> {
+    let count = selectors.iter().filter(|selected| **selected).count();
+    if count != 1 {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::InvalidValue,
+            format!(
+                "{command} requires exactly one selector; provide exactly one of the mutually exclusive target options"
+            ),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod workspace_selector_tests {
+    use super::ensure_exactly_one_selector;
+
+    #[test]
+    fn workspace_selector_requires_exactly_one() {
+        assert!(ensure_exactly_one_selector("workspace switch", &[true, false, false]).is_ok());
+        assert!(ensure_exactly_one_selector("workspace switch", &[false, true, false]).is_ok());
+        assert!(ensure_exactly_one_selector("workspace switch", &[false, false, true]).is_ok());
+    }
+
+    #[test]
+    fn workspace_selector_rejects_zero_and_multiple() {
+        let none = ensure_exactly_one_selector("workspace switch", &[false, false, false])
+            .unwrap_err()
+            .to_string();
+        assert!(none.contains("exactly one selector"), "{none}");
+        let multiple =
+            ensure_exactly_one_selector("worktree remove", &[true, true, false, false, false])
+                .unwrap_err()
+                .to_string();
+        assert!(multiple.contains("exactly one selector"), "{multiple}");
     }
 }
 

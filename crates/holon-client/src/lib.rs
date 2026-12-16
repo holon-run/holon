@@ -20,12 +20,13 @@ use crate::{
         BatchGetBriefsResponse, BatchGetMessagesRequest, BatchGetMessagesResponse,
         BatchGetTranscriptEntriesRequest, BatchGetTranscriptEntriesResponse, CancelTimerRequest,
         ClearAgentModelRequest, ControlPromptRequest, CreateAgentRequest, CreateTimerRequest,
-        DebugPromptRequest, DeleteAgentRequest, DetachWorkspaceRequest, ExitWorkspaceRequest,
-        ModelConfigMigrationRequest, PerformanceDiagnosticsSnapshot, RenameAgentRequest,
-        RepairWorkspaceRequest, ResolveAgentDeletionRequest, RuntimeConfigReadResponse,
-        RuntimeConfigUpdateRequest, RuntimeConfigUpdateResponse, RuntimeShutdownResponse,
-        RuntimeStatusResponse, SetAgentModelRequest, TaskInputRequest, TaskStopRequest,
-        WorkspaceRepairResponse,
+        CreateWorktreeRequest, DebugPromptRequest, DeleteAgentRequest, DetachWorkspaceRequest,
+        ExitWorkspaceRequest, ModelConfigMigrationRequest, PerformanceDiagnosticsSnapshot,
+        RemoveWorktreeRequest, RenameAgentRequest, RepairWorkspaceRequest,
+        ResolveAgentDeletionRequest, RuntimeConfigReadResponse, RuntimeConfigUpdateRequest,
+        RuntimeConfigUpdateResponse, RuntimeShutdownResponse, RuntimeStatusResponse,
+        SetAgentModelRequest, SwitchWorkspaceRequest, TaskInputRequest, TaskStopRequest,
+        WorkspaceRepairResponse, WorktreeSummaryResponse,
     },
 };
 use holon_domain::{
@@ -1309,6 +1310,64 @@ impl LocalClient {
         self.post_control_json(
             &format!("/control/workspaces/{workspace_id}/reconcile"),
             &holon_domain::WorkspaceReconcileRequest { apply },
+        )
+        .await
+    }
+
+    /// Read the target agent's workspace state (control-plane parity with the
+    /// `GetWorkspaceState` built-in tool).
+    pub async fn workspace_state(
+        &self,
+        agent_id: &str,
+    ) -> Result<holon_domain::WorkspaceStateResult> {
+        self.get_control_json(&format!("/control/agents/{agent_id}/workspace/state"))
+            .await
+    }
+
+    /// Switch the target agent's active workspace projection (control-plane
+    /// parity with the `SwitchWorkspace` built-in tool).
+    pub async fn switch_workspace(
+        &self,
+        agent_id: &str,
+        request: SwitchWorkspaceRequest,
+    ) -> Result<holon_domain::SwitchWorkspaceResult> {
+        self.post_control_json(
+            &format!("/control/agents/{agent_id}/workspace/switch"),
+            &request,
+        )
+        .await
+    }
+
+    /// Read the target agent's managed worktree summary (read-only route).
+    pub async fn worktree_summary(&self, agent_id: &str) -> Result<WorktreeSummaryResponse> {
+        // The summary route is remote-access authenticated; it accepts the
+        // same control credential the CLI already carries, so reuse the
+        // control-authenticated send path.
+        self.get_control_json(&format!("/agents/{agent_id}/worktree-summary"))
+            .await
+    }
+
+    /// Create (or reuse) a managed worktree for the target agent
+    /// (control-plane parity with the `CreateWorktree` built-in tool).
+    pub async fn create_worktree(
+        &self,
+        agent_id: &str,
+        request: CreateWorktreeRequest,
+    ) -> Result<holon_domain::CreateWorktreeResult> {
+        self.post_control_json(&format!("/control/agents/{agent_id}/worktrees"), &request)
+            .await
+    }
+
+    /// Remove a registered worktree for the target agent (control-plane parity
+    /// with the `RemoveWorktree` built-in tool).
+    pub async fn remove_worktree(
+        &self,
+        agent_id: &str,
+        request: RemoveWorktreeRequest,
+    ) -> Result<holon_domain::RemoveWorktreeResult> {
+        self.post_control_json(
+            &format!("/control/agents/{agent_id}/worktrees/remove"),
+            &request,
         )
         .await
     }
