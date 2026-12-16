@@ -5253,6 +5253,11 @@ code {
   text-indent: 0;
 }
 
+.file-browser-code>.shiki .line.file-browser-line-highlight {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
 .file-browser-image {
   max-width: 100%;
   height: auto;

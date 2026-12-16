@@ -1,3 +1,5 @@
+import { parseCodeLineFragment, type CodeLineRange } from "../../components/file-references/references";
+
 /**
  * Source-view helpers that keep the plain-text fallback and the shiki
  * highlight output structurally identical, so the async highlight swap only
@@ -33,4 +35,24 @@ export function buildPlainCodeHtml(content: string): string {
  */
 export function normalizeShikiLineBreaks(html: string): string {
   return html.replace(/\n(?=<span class="line")/g, "");
+}
+
+/**
+ * Highlight and reveal the requested code lines. Invalid or out-of-range
+ * lines clear prior highlights and leave the file visible at its current
+ * position; opening a file never depends on the fragment being accurate.
+ */
+export function applyCodeLineHighlight(container: HTMLElement, fragment: string | undefined): CodeLineRange | null {
+  const lines = Array.from(container.querySelectorAll<HTMLElement>(".shiki .line"));
+  for (const line of lines) {
+    line.classList.remove("file-browser-line-highlight");
+  }
+  const range = parseCodeLineFragment(fragment);
+  if (!range || lines.length === 0 || range.start > lines.length) return null;
+  const end = Math.min(range.end, lines.length);
+  for (let index = range.start - 1; index < end; index += 1) {
+    lines[index].classList.add("file-browser-line-highlight");
+  }
+  lines[range.start - 1].scrollIntoView?.({ block: "center" });
+  return { start: range.start, end };
 }

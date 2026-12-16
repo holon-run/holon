@@ -182,9 +182,11 @@ pub(super) fn resolve_workspace_root(
                 "execution_root_id does not belong to workspace '{workspace_id}'"
             )));
         }
-        // For git_worktree_root and any other format, look up the root_id
-        // in the execution root registry (runtime_db). The embedded path
-        // in the ID is never trusted or parsed.
+        // For git_worktree_root and any other format, look up the root_id in
+        // the execution root registry (runtime_db). A server-derived id for an
+        // existing linked Git worktree is the only path-shaped exception, and
+        // it is accepted only after the Git admin metadata matches the
+        // registered workspace anchor.
         Some(id) => {
             let repo = state.host.runtime_db().execution_root_entries();
             match repo.get(id).map_err(error_response)? {
@@ -212,9 +214,30 @@ pub(super) fn resolve_workspace_root(
                     }
                 }
                 None => {
-                    return Err(not_found(format!(
-                        "execution_root_id not found in registry: '{id}'"
-                    )));
+                    // Existing linked Git worktrees of the registered
+                    // workspace are readable without a runtime_db row. The
+                    // root id embeds the worktree path, but `linked_git_worktree_root`
+                    // validates the Git admin backlink against the registered
+                    // workspace anchor before accepting it.
+                    let worktree = id
+                        .strip_prefix(&format!("git_worktree_root:{workspace_id}:"))
+                        .and_then(|path| {
+                            crate::system::linked_git_worktree_root(
+                                workspace_id,
+                                &workspace.workspace_anchor,
+                                FsPath::new(path),
+                            )
+                            .ok()
+                        })
+                        .filter(|root| root.execution_root_id == id);
+                    match worktree {
+                        Some(root) => root,
+                        None => {
+                            return Err(not_found(format!(
+                                "execution_root_id not found in registry: '{id}'"
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -364,8 +387,15 @@ fn resolve_reference(
     match reference {
         FileReferenceRequest::AbsolutePath { absolute_path } => {
             ensure_reference_length(&absolute_path)?;
-            crate::system::locate_absolute_path(roots, FsPath::new(&absolute_path))
-                .map_err(file_location_error_response)
+            let path = FsPath::new(&absolute_path);
+            match crate::system::locate_absolute_path(roots, path) {
+                Ok(location) => Ok(location),
+                Err(crate::system::FileLocationError::RootNotFound) => {
+                    crate::system::locate_absolute_path_in_linked_worktree(roots, path)
+                }
+                Err(error) => Err(error),
+            }
+            .map_err(file_location_error_response)
         }
         FileReferenceRequest::WorkspaceUri { workspace_uri } => {
             ensure_reference_length(&workspace_uri)?;

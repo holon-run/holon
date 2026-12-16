@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { classifyReference, createHeadingSlugger, filePreviewLocation, filePreviewUrl } from "./references";
+import { classifyReference, createHeadingSlugger, filePreviewLocation, filePreviewUrl, parseCodeLineFragment } from "./references";
 import { collectMarkdownReferences } from "./markdown";
 import { ReferenceCache } from "./cache";
 import type { FileReference, ResolvedFileLocation, ResolveFileReferencesResponse } from "../../runtime/types";
@@ -152,5 +152,24 @@ describe("reference cache", () => {
     await cache.resolve("one", [item("a")], resolver);
     expect(resolver).toHaveBeenCalledTimes(1);
     expect(await cache.resolve("old", [item("a")], resolver)).toHaveLength(0);
+  });
+});
+
+describe("parseCodeLineFragment", () => {
+  it("parses single lines and GitHub-style ranges", () => {
+    expect(parseCodeLineFragment("L12")).toEqual({ start: 12, end: 12 });
+    expect(parseCodeLineFragment("L1413-L1451")).toEqual({ start: 1413, end: 1451 });
+    expect(parseCodeLineFragment("#L7-L9")).toEqual({ start: 7, end: 9 });
+    expect(parseCodeLineFragment("l5-8")).toEqual({ start: 5, end: 8 });
+    expect(parseCodeLineFragment("L9-L4")).toEqual({ start: 4, end: 9 });
+  });
+
+  it("returns null for non-line and invalid fragments", () => {
+    expect(parseCodeLineFragment(undefined)).toBeNull();
+    expect(parseCodeLineFragment("")).toBeNull();
+    expect(parseCodeLineFragment("section-heading")).toBeNull();
+    expect(parseCodeLineFragment("L0")).toBeNull();
+    expect(parseCodeLineFragment("L12-")).toBeNull();
+    expect(parseCodeLineFragment("L99999999999999999999")).toBeNull();
   });
 });

@@ -253,3 +253,86 @@ async fn file_references_resolve_duplicate_anchor_prefers_live_workspace() -> Re
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn file_references_resolve_and_read_existing_linked_git_worktree() -> Result<()> {
+    let (host, base, server) = support::spawn_server().await?;
+    let client = reqwest::Client::new();
+    let workspace_id = "agent_home:default";
+    let workspace_anchor = host
+        .workspace_entries()?
+        .into_iter()
+        .find(|entry| entry.workspace_id == workspace_id)
+        .expect("agent home workspace")
+        .workspace_anchor;
+    let admin = workspace_anchor.join(".git/worktrees/wt-linked");
+    std::fs::create_dir_all(&admin)?;
+    let worktree = support::tempdir()?;
+    let gitfile = worktree.path().join(".git");
+    std::fs::write(&gitfile, format!("gitdir: {}\n", admin.display()))?;
+    std::fs::write(admin.join("gitdir"), format!("{}\n", gitfile.display()))?;
+    std::fs::create_dir_all(worktree.path().join("src"))?;
+    let file = worktree.path().join("src/linked.rs");
+    std::fs::write(&file, "pub fn linked() {}\n")?;
+
+    let response = client
+        .post(format!("{base}/api/file-references/resolve"))
+        .json(&serde_json::json!({
+            "references": [
+                {
+                    "type": "absolute_path",
+                    "absolute_path": file,
+                },
+            ],
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await?;
+    let results = body["results"].as_array().expect("results array");
+    assert_eq!(results[0]["status"], "resolved", "{}", results[0]);
+    assert_eq!(results[0]["location"]["workspace_id"], workspace_id);
+    assert_eq!(results[0]["location"]["path"], "src/linked.rs");
+    assert_eq!(results[0]["location"]["root_kind"], "git_worktree_root");
+    let root_id = results[0]["location"]["execution_root_id"]
+        .as_str()
+        .expect("resolved execution root id");
+    assert!(
+        root_id.starts_with(&format!("git_worktree_root:{workspace_id}:")),
+        "unexpected root id: {root_id}"
+    );
+
+    // The read surface accepts the server-validated linked-worktree root.
+    let read = client
+        .get(format!(
+            "{base}/api/workspaces/{workspace_id}/files/src/linked.rs"
+        ))
+        .query(&[("root", root_id)])
+        .header("Accept", "application/json")
+        .send()
+        .await?;
+    assert_eq!(read.status(), 200);
+    let read_body: serde_json::Value = read.json().await?;
+    assert_eq!(read_body["content"], "pub fn linked() {}\n");
+    assert_eq!(read_body["execution_root_id"], root_id);
+
+    // A forged root id for the same path shape must not grant access.
+    let forged = client
+        .get(format!(
+            "{base}/api/workspaces/{workspace_id}/files/src/linked.rs"
+        ))
+        .query(&[(
+            "root",
+            format!(
+                "git_worktree_root:{workspace_id}:{}",
+                worktree.path().join("src").display()
+            ),
+        )])
+        .header("Accept", "application/json")
+        .send()
+        .await?;
+    assert_eq!(forged.status(), 404);
+
+    server.abort();
+    Ok(())
+}

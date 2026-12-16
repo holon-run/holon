@@ -216,6 +216,109 @@ pub fn locate_absolute_path(
     location_for_relative_path(root, &path_to_slash_string(relative))
 }
 
+fn existing_git_worktree_admin_links_back(worktree_root: &Path, admin_gitdir: &Path) -> bool {
+    if !admin_gitdir.is_dir() {
+        return false;
+    }
+    let Ok(backlink) = std::fs::read_to_string(admin_gitdir.join("gitdir")) else {
+        return false;
+    };
+    let backlink = Path::new(backlink.trim());
+    let backlink = if backlink.is_absolute() {
+        backlink.to_path_buf()
+    } else {
+        admin_gitdir.join(backlink)
+    };
+    let Ok(normalized_backlink) = super::workspace::normalize_path(&backlink) else {
+        return false;
+    };
+    let Ok(expected) = super::workspace::normalize_path(&worktree_root.join(".git")) else {
+        return false;
+    };
+    normalized_backlink == expected
+}
+
+/// Build a read-only execution root for an existing linked Git worktree that
+/// belongs to `workspace_anchor`. The worktree's `.git` file must point into
+/// that checkout's `.git/worktrees` admin directory, and the admin `gitdir`
+/// file must point back to the worktree, so a path cannot claim workspace
+/// ownership by naming alone.
+pub fn linked_git_worktree_root(
+    workspace_id: &str,
+    workspace_anchor: &Path,
+    worktree_path: &Path,
+) -> Result<FileRoot, FileLocationError> {
+    if workspace_id.is_empty() || !worktree_path.is_absolute() {
+        return Err(FileLocationError::RootNotFound);
+    }
+    let normalized_worktree = super::workspace::normalize_path(worktree_path)
+        .map_err(|_| FileLocationError::RootNotFound)?;
+    let worktree = super::workspace::detect_existing_git_worktree(&normalized_worktree)
+        .map_err(|_| FileLocationError::RootNotFound)?
+        .ok_or(FileLocationError::RootNotFound)?;
+    if worktree.worktree_root != normalized_worktree
+        || !existing_git_worktree_admin_links_back(&normalized_worktree, &worktree.gitdir)
+    {
+        return Err(FileLocationError::RootNotFound);
+    }
+    let parent_anchor = super::workspace::normalize_path(&worktree.parent_workspace_anchor)
+        .map_err(|_| FileLocationError::RootNotFound)?;
+    let expected_anchor = super::workspace::normalize_path(workspace_anchor)
+        .map_err(|_| FileLocationError::RootNotFound)?;
+    if parent_anchor != expected_anchor || !normalized_worktree.exists() {
+        return Err(FileLocationError::RootNotFound);
+    }
+    Ok(FileRoot {
+        workspace_id: workspace_id.to_string(),
+        execution_root_id: format!(
+            "git_worktree_root:{workspace_id}:{}",
+            normalized_worktree.display()
+        ),
+        filesystem_path: normalized_worktree,
+        kind: WorkspaceProjectionKind::GitWorktreeRoot,
+        removed: false,
+    })
+}
+
+/// Locate an absolute path inside an existing linked Git worktree of a
+/// registered canonical workspace root. Callers use this only as a fallback
+/// when no registered root claims the path.
+pub fn locate_absolute_path_in_linked_worktree(
+    roots: &[FileRoot],
+    absolute_path: &Path,
+) -> Result<FileLocation, FileLocationError> {
+    if !absolute_path.is_absolute() {
+        return Err(FileLocationError::RootNotFound);
+    }
+    let normalized = super::workspace::normalize_path(absolute_path)
+        .map_err(|_| FileLocationError::RootNotFound)?;
+    let worktree = super::workspace::detect_existing_git_worktree(&normalized)
+        .map_err(|_| FileLocationError::RootNotFound)?
+        .ok_or(FileLocationError::RootNotFound)?;
+    let parent_anchor = super::workspace::normalize_path(&worktree.parent_workspace_anchor)
+        .map_err(|_| FileLocationError::RootNotFound)?;
+    let owner = roots
+        .iter()
+        .find(|root| {
+            root.kind == WorkspaceProjectionKind::CanonicalRoot
+                && !root.removed
+                && super::workspace::normalize_path(&root.filesystem_path)
+                    .ok()
+                    .as_deref()
+                    == Some(parent_anchor.as_path())
+        })
+        .ok_or(FileLocationError::RootNotFound)?;
+    let root = linked_git_worktree_root(
+        &owner.workspace_id,
+        &owner.filesystem_path,
+        &worktree.worktree_root,
+    )?;
+    let relative = normalized
+        .strip_prefix(&root.filesystem_path)
+        .map_err(|_| FileLocationError::RootNotFound)?;
+    location_for_relative_path(&root, &path_to_slash_string(relative))
+}
+
 fn decode_component(value: &str) -> Result<String, FileLocationError> {
     percent_decode_str(value)
         .decode_utf8()
