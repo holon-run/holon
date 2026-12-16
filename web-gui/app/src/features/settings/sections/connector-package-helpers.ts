@@ -26,8 +26,132 @@ export function isSupportedPackageAuth(authType: string): boolean {
   return SUPPORTED_PACKAGE_AUTH_TYPES.includes(authType);
 }
 
+/**
+ * Transition guard: MCP stdio packages (S5) need plugin launch approval and
+ * typed config this GUI cannot drive yet. Their instances and version
+ * switches stay CLI-managed; the GUI still lists and installs them.
+ */
+export function isMcpPackageProtocol(protocol: string | null | undefined): boolean {
+  return protocol === "mcp";
+}
+
 /** Sentinel error for packages whose auth type the GUI cannot configure yet. */
 export const UNSUPPORTED_PACKAGE_AUTH_ERROR = "unsupported_package_auth_type";
+
+/** Mirror of the host's package id segment rules; the host stays authoritative. */
+export function validateImportPackageId(id: string): string | null {
+  const valid =
+    id.length > 0 &&
+    id.length <= 128 &&
+    /^[a-z0-9-]+$/.test(id) &&
+    !id.startsWith("-") &&
+    !id.endsWith("-") &&
+    !id.includes("--");
+  return valid ? null : "invalid_import_package_id";
+}
+
+/** Mirror of the host's locked MAJOR.MINOR.PATCH rule; the host stays authoritative. */
+export function validateImportPackageVersion(version: string): string | null {
+  const parts = version.split(".");
+  const valid =
+    parts.length === 3 &&
+    parts.every((part) => part.length > 0 && part.length <= 9 && /^\d+$/.test(part));
+  return valid ? null : "invalid_import_package_version";
+}
+
+/**
+ * Anonymous HTTPS (or loopback HTTP) target with no credentials, query, or
+ * fragment: the same shape the host enforces for imported package targets
+ * and import URLs. Client-side pre-check only; the host decides finally.
+ */
+export function validateImportHttpUrl(value: string): string | null {
+  if (!value || !/^[\x21-\x7E]+$/.test(value)) return "invalid_import_url";
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return "invalid_import_url";
+  }
+  const host = parsed.hostname;
+  const loopback =
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "[::1]" ||
+    /^127\.\d+\.\d+\.\d+$/.test(host);
+  const ok =
+    (parsed.protocol === "https:" || (parsed.protocol === "http:" && loopback)) &&
+    parsed.username === "" &&
+    parsed.password === "" &&
+    !parsed.search &&
+    !parsed.hash;
+  return ok ? null : "invalid_import_url";
+}
+
+/**
+ * Build the custom import request from a validated draft, or an error key.
+ * Exactly one entrance is sent; the browser file entrance is submitted as
+ * the document text because the daemon never receives a browser file path.
+ */
+export function buildCustomImportRequest(input: {
+  id: string;
+  version: string;
+  baseUrl: string;
+  authType: "none" | "bearer";
+  entrance: "paste" | "file" | "url";
+  document?: string;
+  url?: string;
+  name?: string;
+  summary?: string;
+}):
+  | {
+      id: string;
+      version: string;
+      baseUrl: string;
+      authType: "none" | "bearer";
+      entrance: "paste" | "file" | "url";
+      document?: string;
+      url?: string;
+      name?: string;
+      summary?: string;
+    }
+  | { error: string } {
+  const id = input.id.trim();
+  const version = input.version.trim();
+  const baseUrl = input.baseUrl.trim();
+  const idError = validateImportPackageId(id);
+  if (idError) return { error: idError };
+  const versionError = validateImportPackageVersion(version);
+  if (versionError) return { error: versionError };
+  const baseUrlError = validateImportHttpUrl(baseUrl);
+  if (baseUrlError) return { error: baseUrlError };
+  if (input.entrance === "url") {
+    const url = (input.url ?? "").trim();
+    const urlError = validateImportHttpUrl(url);
+    if (urlError) return { error: urlError };
+    return {
+      id,
+      version,
+      baseUrl,
+      authType: input.authType,
+      entrance: "url",
+      url,
+      ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+      ...(input.summary?.trim() ? { summary: input.summary.trim() } : {}),
+    };
+  }
+  const document = (input.document ?? "").trim();
+  if (!document) return { error: "import_document_required" };
+  return {
+    id,
+    version,
+    baseUrl,
+    authType: input.authType,
+    entrance: input.entrance,
+    document,
+    ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+    ...(input.summary?.trim() ? { summary: input.summary.trim() } : {}),
+  };
+}
 
 /**
  * Transition guard for version switches: both the pinned current version and

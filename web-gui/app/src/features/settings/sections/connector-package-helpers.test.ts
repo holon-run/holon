@@ -9,11 +9,16 @@ import type {
 } from "../../../runtime/types";
 import {
   buildPackageInstanceDefinition,
+  buildCustomImportRequest,
+  validateImportHttpUrl,
+  validateImportPackageId,
+  validateImportPackageVersion,
   buildSwitchRequest,
   canCommitSwitch,
   compatibleBearerProfiles,
   defaultPackageInstanceId,
   emptySwitchConfirmationDraft,
+  isMcpPackageProtocol,
   isSupportedPackageAuth,
   isSwitchPlanStale,
   packageDefinitionOf,
@@ -396,5 +401,124 @@ describe("connector package helpers", () => {
       packageDefinitionOf({ transport: "openapi", url: "https://billing.example", enabled: true }),
     ).toBeNull();
     expect(packageDefinitionOf(null)).toBeNull();
+  });
+});
+
+describe("custom import helpers", () => {
+  function importError(result: ReturnType<typeof buildCustomImportRequest>): string | null {
+    return "error" in result ? result.error : null;
+  }
+
+  it("mirrors the host's package id segment rules", () => {
+    expect(validateImportPackageId("billing")).toBeNull();
+    expect(validateImportPackageId("billing-v2")).toBeNull();
+    expect(validateImportPackageId("billing2")).toBeNull();
+    expect(validateImportPackageId("")).toBe("invalid_import_package_id");
+    expect(validateImportPackageId("Billing")).toBe("invalid_import_package_id");
+    expect(validateImportPackageId("-billing")).toBe("invalid_import_package_id");
+    expect(validateImportPackageId("billing-")).toBe("invalid_import_package_id");
+    expect(validateImportPackageId("billing--v2")).toBe("invalid_import_package_id");
+    expect(validateImportPackageId("billing.v2")).toBe("invalid_import_package_id");
+    expect(validateImportPackageId("b".repeat(129))).toBe("invalid_import_package_id");
+  });
+
+  it("mirrors the host's locked MAJOR.MINOR.PATCH version rule", () => {
+    expect(validateImportPackageVersion("1.0.0")).toBeNull();
+    expect(validateImportPackageVersion("10.20.30")).toBeNull();
+    expect(validateImportPackageVersion("1.0")).toBe("invalid_import_package_version");
+    expect(validateImportPackageVersion("1.0.0.0")).toBe("invalid_import_package_version");
+    expect(validateImportPackageVersion("1.0.x")).toBe("invalid_import_package_version");
+    expect(validateImportPackageVersion("v1.0.0")).toBe("invalid_import_package_version");
+    expect(validateImportPackageVersion("1.0.1234567890")).toBe("invalid_import_package_version");
+  });
+
+  it("accepts only anonymous HTTPS or loopback HTTP targets without query or fragment", () => {
+    expect(validateImportHttpUrl("https://billing.example")).toBeNull();
+    expect(validateImportHttpUrl("https://billing.example/invoices")).toBeNull();
+    expect(validateImportHttpUrl("http://127.0.0.1:8080/openapi.json")).toBeNull();
+    expect(validateImportHttpUrl("http://localhost:8080/openapi.json")).toBeNull();
+    expect(validateImportHttpUrl("http://billing.example")).toBe("invalid_import_url");
+    expect(validateImportHttpUrl("https://user:pass@billing.example")).toBe("invalid_import_url");
+    expect(validateImportHttpUrl("https://billing.example?token=1")).toBe("invalid_import_url");
+    expect(validateImportHttpUrl("https://billing.example#section")).toBe("invalid_import_url");
+    expect(validateImportHttpUrl("ftp://billing.example")).toBe("invalid_import_url");
+    expect(validateImportHttpUrl("not a url")).toBe("invalid_import_url");
+    expect(validateImportHttpUrl("")).toBe("invalid_import_url");
+  });
+
+  it("builds a paste import with trimmed fields and defaults", () => {
+    const built = buildCustomImportRequest({
+      id: " billing ",
+      version: "1.0.0",
+      baseUrl: "https://billing.example",
+      authType: "none",
+      entrance: "paste",
+      document: '{ "openapi": "3.0.0" }',
+      name: "  ",
+      summary: " Invoices ",
+    });
+    expect(built).toEqual({
+      id: "billing",
+      version: "1.0.0",
+      baseUrl: "https://billing.example",
+      authType: "none",
+      entrance: "paste",
+      document: '{ "openapi": "3.0.0" }',
+      summary: "Invoices",
+    });
+  });
+
+  it("builds a URL import and rejects an invalid import URL", () => {
+    expect(
+      buildCustomImportRequest({
+        id: "billing",
+        version: "1.0.0",
+        baseUrl: "https://billing.example",
+        authType: "bearer",
+        entrance: "url",
+        url: "https://cdn.example/billing.json",
+      }),
+    ).toEqual({
+      id: "billing",
+      version: "1.0.0",
+      baseUrl: "https://billing.example",
+      authType: "bearer",
+      entrance: "url",
+      url: "https://cdn.example/billing.json",
+    });
+    expect(
+      importError(
+        buildCustomImportRequest({
+          id: "billing",
+          version: "1.0.0",
+          baseUrl: "https://billing.example",
+          authType: "none",
+          entrance: "url",
+          url: "http://billing.example/doc.json",
+        }),
+      ),
+    ).toBe("invalid_import_url");
+  });
+
+  it("requires document text for paste and file entrances", () => {
+    expect(
+      importError(
+        buildCustomImportRequest({
+          id: "billing",
+          version: "1.0.0",
+          baseUrl: "https://billing.example",
+          authType: "none",
+          entrance: "file",
+          document: "",
+        }),
+      ),
+    ).toBe("import_document_required");
+  });
+
+  it("flags MCP stdio packages for the transition guards", () => {
+    expect(isMcpPackageProtocol("mcp")).toBe(true);
+    expect(isMcpPackageProtocol("openapi3")).toBe(false);
+    expect(isMcpPackageProtocol(null)).toBe(false);
+    expect(isMcpPackageProtocol(undefined)).toBe(false);
   });
 });

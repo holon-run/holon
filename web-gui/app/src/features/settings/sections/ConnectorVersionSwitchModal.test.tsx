@@ -341,6 +341,11 @@ describe("ConnectorVersionSwitchModal", () => {
       confirm_auth: null,
       credential: null,
       allow_operations: [],
+      config: null,
+      confirm_plugin: null,
+      confirm_permissions: [],
+      confirm_credentials: false,
+      confirm_bindings: [],
     });
     expect(modal.container.textContent).toContain("Change preview");
     expect(modal.container.textContent).toContain("1.0.0 → 2.0.0");
@@ -371,6 +376,11 @@ describe("ConnectorVersionSwitchModal", () => {
       confirm_auth: null,
       credential: null,
       allow_operations: ["createInvoice"],
+      config: null,
+      confirm_plugin: null,
+      confirm_permissions: [],
+      confirm_credentials: false,
+      confirm_bindings: [],
     });
     expect(modal.container.textContent).toContain("Switched billing from 1.0.0 to 2.0.0.");
     expect(modal.onCommitted).toHaveBeenCalledTimes(1);
@@ -440,6 +450,11 @@ describe("ConnectorVersionSwitchModal", () => {
       confirm_auth: "bearer",
       credential: "billing-bearer-v2",
       allow_operations: ["createInvoice", "deleteInvoice"],
+      config: null,
+      confirm_plugin: null,
+      confirm_permissions: [],
+      confirm_credentials: false,
+      confirm_bindings: [],
     });
     expect(modal.container.textContent).toContain("Switched billing from 1.0.0 to 2.0.0.");
   });
@@ -564,6 +579,11 @@ describe("ConnectorVersionSwitchModal", () => {
       confirm_auth: null,
       credential: null,
       allow_operations: [],
+      config: null,
+      confirm_plugin: null,
+      confirm_permissions: [],
+      confirm_credentials: false,
+      confirm_bindings: [],
     });
     expect(modal.container.textContent).toContain("Operations removed");
     expect(modal.container.textContent).toContain("POST /invoices");
@@ -582,6 +602,11 @@ describe("ConnectorVersionSwitchModal", () => {
       confirm_auth: null,
       credential: null,
       allow_operations: [],
+      config: null,
+      confirm_plugin: null,
+      confirm_permissions: [],
+      confirm_credentials: false,
+      confirm_bindings: [],
     });
     expect(modal.switchRequests("upgrade")).toHaveLength(0);
     expect(modal.container.textContent).toContain("Switched billing from 2.0.0 to 1.0.0.");
@@ -803,6 +828,114 @@ describe("ConnectorVersionSwitchModal", () => {
     );
     await modal.toggleByLabel("I confirm the auth type changes to oauth");
     expect(confirmButton.disabled).toBe(true);
+
+    expect(modal.switchRequests()).toHaveLength(1);
+    expect(modal.switchRequests().filter((request) => request.body?.confirm)).toHaveLength(0);
+  });
+
+  it("keeps MCP stdio switches read-only during the transition", async () => {
+    const mcpPackage = (version: string) => ({
+      source: "official",
+      id: "billing",
+      version,
+      name: "Filesystem Tools",
+      summary: "MCP stdio filesystem tools",
+      protocol: "mcp",
+      base_url: "stdio://billing",
+      auth_type: "none",
+      capabilities: ["mcp", "stdio"],
+      files: 4,
+      installed_at: "2026-12-15T10:00:00Z",
+      lock_error: null,
+    });
+    const modal = await mountModal({
+      connector: () => ({
+        instance: {
+          connector_id: "billing",
+          enabled: true,
+          transport: "package",
+          credential_profile: null,
+          binding_count: 0,
+        },
+        definition: {
+          transport: "package",
+          source: "official",
+          id: "billing",
+          version: "1.0.0",
+          enabled: true,
+        },
+        bindings: [],
+        catalog: null,
+      }),
+      packages: [mcpPackage("1.0.0"), mcpPackage("2.0.0")],
+      catalog: () => ({
+        origin: "https://holon.run",
+        connectors: [
+          {
+            id: "billing",
+            name: "Filesystem Tools",
+            summary: "MCP stdio filesystem tools",
+            latest_version: "2.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "mcp",
+                base_url: "stdio://billing",
+                auth_type: "none",
+                capabilities: ["mcp", "stdio"],
+                operations: [],
+                transport: "stdio",
+                plugin: { id: "holon-filesystem", version: "1.2.0" },
+              },
+              {
+                version: "2.0.0",
+                protocol: "mcp",
+                base_url: "stdio://billing",
+                auth_type: "none",
+                capabilities: ["mcp", "stdio"],
+                operations: [],
+                transport: "stdio",
+                plugin: { id: "holon-filesystem", version: "1.3.0" },
+              },
+            ],
+          },
+        ],
+      }),
+      onSwitch: (_endpoint, body) => {
+        if (!body.confirm) {
+          return {
+            body: {
+              committed: false,
+              ...switchDiffBody({
+                connector_id: "billing",
+                to_version: "2.0.0",
+                target_change: null,
+                auth_change: null,
+                operations_added: [],
+                newly_covered_operations: [],
+                bindings: [],
+              }),
+              confirmations_required: {
+                target: false,
+                auth: false,
+                credential: false,
+                allow_operations: [],
+              },
+            },
+          };
+        }
+        return { status: 400, body: { error: "unexpected commit" } };
+      },
+    });
+
+    expect(modal.container.textContent).toContain("Current v1.0.0");
+    expect(modal.container.textContent).toContain(
+      "MCP stdio packages need plugin, permission, credential, and binding confirmations",
+    );
+
+    await modal.click("Preview changes");
+    expect(modal.container.textContent).toContain("Change preview");
+    expect(modal.button("Confirm and switch").disabled).toBe(true);
 
     expect(modal.switchRequests()).toHaveLength(1);
     expect(modal.switchRequests().filter((request) => request.body?.confirm)).toHaveLength(0);

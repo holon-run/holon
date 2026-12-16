@@ -20,6 +20,7 @@ import {
   emptySwitchConfirmationDraft,
   isSwitchPlanStale,
   packageDefinitionOf,
+  isMcpPackageProtocol,
   requiredSwitchConfirmations,
   rollbackTargets,
   switchPlanSnapshot,
@@ -148,6 +149,16 @@ export function ConnectorVersionSwitchModal({
       ? (upgradeOptions.find((entry) => entry.version === selectedTarget)?.authType ?? null)
       : (rollbackOptions.find((entry) => entry.version === selectedTarget)?.authType ?? null);
   const unsupportedAuth = unsupportedSwitchAuthType(currentAuthType, targetAuthType);
+  // Transition guard: MCP stdio packages need plugin, permission, credential,
+  // and binding confirmations this GUI cannot collect yet. Previews stay
+  // read-only; commits are never sent for MCP packages.
+  const currentProtocol = currentInstalledPkg?.protocol ?? null;
+  const targetProtocol =
+    mode === "upgrade"
+      ? (upgradeOptions.find((entry) => entry.version === selectedTarget)?.protocol ?? null)
+      : (rollbackOptions.find((entry) => entry.version === selectedTarget)?.protocol ?? null);
+  const mcpInvolved =
+    isMcpPackageProtocol(currentProtocol) || isMcpPackageProtocol(targetProtocol);
 
   function resetPlan() {
     setPlan(null);
@@ -240,6 +251,12 @@ export function ConnectorVersionSwitchModal({
         currentAuthType,
         targetAuthType,
       });
+      if (mcpInvolved) {
+        // Defense in depth: the confirm action is already disabled; a
+        // confirming request is never sent for MCP packages.
+        setCommitError(t("settings.connectors.version.mcpRejection"));
+        return;
+      }
       if (!request) {
         // Defense in depth: the confirm action is already disabled; a
         // confirming request is never sent for auth the GUI cannot confirm.
@@ -290,6 +307,7 @@ export function ConnectorVersionSwitchModal({
     plan &&
       !plan.committed &&
       !unsupportedAuth &&
+      !mcpInvolved &&
       canCommitSwitch(plan.confirmationsRequired, draft),
   );
   const targetOptions =
@@ -377,6 +395,11 @@ export function ConnectorVersionSwitchModal({
                     {t("settings.connectors.version.unsupportedAuthRejection", {
                       authType: unsupportedAuth,
                     })}
+                  </div>
+                ) : null}
+                {mcpInvolved ? (
+                  <div className="settings-error-banner">
+                    {t("settings.connectors.version.mcpRejection")}
                   </div>
                 ) : null}
 

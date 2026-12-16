@@ -15,6 +15,7 @@ import {
   buildPackageInstanceDefinition,
   compatibleBearerProfiles,
   defaultPackageInstanceId,
+  isMcpPackageProtocol,
   isAnonymousPackageAuth,
   isSupportedPackageAuth,
   packageRequiresBearerAuth,
@@ -61,6 +62,9 @@ export function ConnectorPackageConfigureModal({
   // Transition guard: the GUI can only register none/bearer packages; other
   // auth types are rejected explicitly instead of treated as anonymous.
   const unsupportedAuth = !isSupportedPackageAuth(pkg.authType);
+  // Transition guard: MCP stdio packages need typed config and launch
+  // approval this GUI cannot drive yet; their instances stay CLI-managed.
+  const mcpPackage = isMcpPackageProtocol(pkg.protocol);
 
   const [connectorId, setConnectorId] = useState(() =>
     defaultPackageInstanceId(pkg.id, existingConnectorIds),
@@ -112,6 +116,12 @@ export function ConnectorPackageConfigureModal({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError(undefined);
+    // Defense in depth: the disabled submit is already guarded; an MCP
+    // package never registers through this form.
+    if (mcpPackage) {
+      setFormError(t("settings.connectors.package.mcpRejection"));
+      return;
+    }
     // Unsupported auth is rejected here even if the disabled submit button is
     // bypassed; it must never register as an anonymous instance.
     const built = buildPackageInstanceDefinition({
@@ -176,6 +186,11 @@ export function ConnectorPackageConfigureModal({
                 {t("settings.connectors.package.unsupportedAuthRejection", {
                   authType: pkg.authType,
                 })}
+              </div>
+            ) : null}
+            {mcpPackage ? (
+              <div className="settings-error-banner">
+                {t("settings.connectors.package.mcpRejection")}
               </div>
             ) : null}
 
@@ -297,7 +312,7 @@ export function ConnectorPackageConfigureModal({
             <Button type="button" variant="secondary" disabled={busy} onClick={onClose}>
               {t("common.cancel")}
             </Button>
-            <Button type="submit" variant="accent" disabled={busy || unsupportedAuth}>
+            <Button type="submit" variant="accent" disabled={busy || unsupportedAuth || mcpPackage}>
               {saving ? t("settings.connectors.package.saving") : t("settings.connectors.package.saveAction")}
             </Button>
           </div>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Package, RefreshCw, Settings2, Trash2, X } from "lucide-react";
+import { Package, RefreshCw, Settings2, Trash2, Upload, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "../../../components/ui/Badge";
@@ -9,13 +9,16 @@ import { createRuntimeClient } from "../../../runtime/client";
 import type {
   ConnectorCatalog,
   ConnectorDefinitionConfig,
+  ConnectorPackageImportInput,
   CredentialMutationResult,
   CredentialStoreState,
   InstalledConnectorPackage,
   RuntimeConnection,
   SetCredentialOptions,
 } from "../../../runtime/types";
+import { isMcpPackageProtocol } from "./connector-package-helpers";
 import { ConnectorPackageConfigureModal } from "./ConnectorPackageConfigureModal";
+import { ConnectorPackageImportModal } from "./ConnectorPackageImportModal";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -68,6 +71,7 @@ export function ConnectorCatalogPanel({
   const [savingInstance, setSavingInstance] = useState(false);
   const [uninstallTarget, setUninstallTarget] = useState<InstalledConnectorPackage | null>(null);
   const [uninstallError, setUninstallError] = useState<string | undefined>();
+  const [importOpen, setImportOpen] = useState(false);
 
   const loadPackages = useCallback(async () => {
     setPackagesLoading(true);
@@ -122,6 +126,19 @@ export function ConnectorCatalogPanel({
     } finally {
       setBusyKey(null);
     }
+  }
+
+  async function handleImport(input: ConnectorPackageImportInput) {
+    const result = await client.importConnectorPackage(input);
+    setStatusMessage(
+      t("settings.connectors.import.result", {
+        id: result.id,
+        version: result.version,
+        outcome: result.outcome,
+      }),
+    );
+    await loadPackages();
+    return result;
   }
 
   async function handleSaveInstance(connectorId: string, definition: ConnectorDefinitionConfig) {
@@ -252,6 +269,14 @@ export function ConnectorCatalogPanel({
                           <div className="settings-provider-title">
                             <Badge tone="neutral">v{version.version}</Badge>
                             <Badge tone="muted">{version.protocol}</Badge>
+                            {isMcpPackageProtocol(version.protocol) && version.transport ? (
+                              <Badge tone="muted">{version.transport}</Badge>
+                            ) : null}
+                            {version.plugin ? (
+                              <Badge tone="neutral">
+                                {version.plugin.id}@{version.plugin.version}
+                              </Badge>
+                            ) : null}
                             <Badge tone="neutral">
                               {t(`settings.connectors.auth.${version.authType}`, {
                                 defaultValue: version.authType,
@@ -318,6 +343,18 @@ export function ConnectorCatalogPanel({
               <RefreshCw size={14} aria-hidden="true" />
               {packagesLoading ? t("common.refreshing") : t("common.refresh")}
             </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={packagesLoading}
+              onClick={() => {
+                setActionError(undefined);
+                setImportOpen(true);
+              }}
+            >
+              <Upload size={14} aria-hidden="true" />
+              {t("settings.connectors.import.openAction")}
+            </Button>
           </div>
         </div>
 
@@ -346,6 +383,9 @@ export function ConnectorCatalogPanel({
                           defaultValue: pkg.authType,
                         })}
                       </Badge>
+                      {isMcpPackageProtocol(pkg.protocol) ? (
+                        <Badge tone="muted">MCP</Badge>
+                      ) : null}
                     </div>
                     {pkg.name || pkg.summary ? (
                       <p className="settings-muted">{[pkg.name, pkg.summary].filter(Boolean).join(" · ")}</p>
@@ -402,6 +442,13 @@ export function ConnectorCatalogPanel({
           onCreateCredential={onSetCredential}
           onOpenCredentials={onOpenCredentials}
           onClose={() => setConfigureTarget(null)}
+        />
+      ) : null}
+
+      {importOpen ? (
+        <ConnectorPackageImportModal
+          onImport={handleImport}
+          onClose={() => setImportOpen(false)}
         />
       ) : null}
 

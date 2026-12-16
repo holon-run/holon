@@ -31,6 +31,8 @@ import type {
   ConnectorDefinitionConfig,
   ConnectorDetail,
   ConnectorPackageInstallResult,
+  ConnectorPackageImportInput,
+  ConnectorPackageImportResult,
   ConnectorPackageUninstallResult,
   ConnectorRemoveResult,
   ConnectorSummary,
@@ -572,6 +574,8 @@ type ConnectorDefinitionRemoveDto = components["schemas"]["ConnectorDefinitionRe
 type ConnectorSyncResponseDto = components["schemas"]["ConnectorSyncResponse"];
 type ConnectorCatalogListDto = components["schemas"]["ConnectorCatalogListResponse"];
 type ConnectorPackageInstallDto = components["schemas"]["ConnectorPackageInstallResponse"];
+type ConnectorPackageImportRequestDto = components["schemas"]["ConnectorPackageImportRequest"];
+type ConnectorPackageImportDto = components["schemas"]["ConnectorPackageImportResponse"];
 type ConnectorPackageListDto = components["schemas"]["ConnectorPackageListResponse"];
 type ConnectorPackageUninstallDto = components["schemas"]["ConnectorPackageUninstallResponse"];
 type ConnectorPackageSwitchRequestDto = components["schemas"]["ConnectorPackageSwitchRequest"];
@@ -700,6 +704,10 @@ function mapConnectorCatalog(dto: ConnectorCatalogListDto): ConnectorCatalog {
         baseUrl: version.base_url,
         authType: version.auth_type,
         capabilities: version.capabilities ?? [],
+        ...(version.transport ? { transport: version.transport } : {}),
+        ...(version.plugin
+          ? { plugin: { id: version.plugin.id, version: version.plugin.version } }
+          : {}),
         operations: (version.operations ?? []).map((operation) => ({
           method: operation.method,
           path: operation.path,
@@ -719,6 +727,13 @@ function connectorSwitchRequestDto(request: ConnectorSwitchRequest): ConnectorPa
     confirm_auth: request.confirmAuth ?? null,
     credential: request.credential ?? null,
     allow_operations: request.allowOperations ?? [],
+    // MCP stdio confirmations: the GUI cannot collect them yet and guards
+    // MCP packages from confirming switches, so they stay at defaults.
+    config: null,
+    confirm_plugin: null,
+    confirm_permissions: [],
+    confirm_credentials: false,
+    confirm_bindings: [],
   };
 }
 
@@ -2028,6 +2043,31 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         { headers: requestHeaders, timeoutMs: USER_ACTION_TIMEOUT_MS },
       );
       return (response.packages ?? []).map(mapInstalledConnectorPackage);
+    },
+    async importConnectorPackage(
+      input: ConnectorPackageImportInput,
+    ): Promise<ConnectorPackageImportResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const request: ConnectorPackageImportRequestDto = {
+        id: input.id,
+        version: input.version,
+        baseUrl: input.baseUrl,
+        authType: input.authType,
+        ...(input.entrance === "url" ? { url: input.url ?? null } : { document: input.document ?? null }),
+        ...(input.name ? { name: input.name } : { name: null }),
+        ...(input.summary ? { summary: input.summary } : { summary: null }),
+      };
+      const response = await postJson<ConnectorPackageImportDto>(
+        fetchImpl,
+        baseUrl,
+        "/control/connector-packages/import",
+        request,
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return { ...mapInstalledConnectorPackage(response), outcome: response.outcome };
     },
     async uninstallConnectorPackage(
       source: string,

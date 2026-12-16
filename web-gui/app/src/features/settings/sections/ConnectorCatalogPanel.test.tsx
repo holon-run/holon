@@ -94,11 +94,13 @@ interface RecordedRequest {
 }
 
 interface HarnessOptions {
+  catalog?: Record<string, unknown>;
   packages?: Record<string, unknown>[];
   existingConnectorIds?: string[];
   credentialStore?: CredentialStoreState;
   onInstall?: (body: { id: string; version?: string | null }) => { status?: number; body: unknown };
   onUninstall?: (url: string) => { status?: number; body: unknown };
+  onImport?: (body: Record<string, unknown>) => { status?: number; body: unknown };
   onPutConnector?: (connectorId: string, body: Record<string, unknown>) => unknown;
 }
 
@@ -111,7 +113,7 @@ async function mountPanel(options: HarnessOptions = {}) {
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     requests.push({ method, url, body });
     if (url === `${control}/connector-packages/catalog` && method === "GET") {
-      return Response.json(catalogResponse);
+      return Response.json(options.catalog ?? catalogResponse);
     }
     if (url === `${control}/connector-packages` && method === "GET") {
       return Response.json({ packages: state.packages });
@@ -135,6 +137,25 @@ async function mountPanel(options: HarnessOptions = {}) {
       });
       state.packages.push(installed);
       return Response.json({ ...installed, outcome: "installed" });
+    }
+    if (url === `${control}/connector-packages/import` && method === "POST") {
+      const result = options.onImport?.(body as Record<string, unknown>);
+      if (result) {
+        if ((result.status ?? 200) < 300) {
+          state.packages.push(result.body as Record<string, unknown>);
+        }
+        return Response.json(result.body, { status: result.status ?? 200 });
+      }
+      const imported = packageDto({
+        source: "custom",
+        id: (body as Record<string, unknown>).id as string,
+        version: (body as Record<string, unknown>).version as string,
+        base_url: (body as Record<string, unknown>).baseUrl as string,
+        auth_type: ((body as Record<string, unknown>).authType as string) ?? "none",
+        protocol: "openapi3",
+      });
+      state.packages.push(imported);
+      return Response.json({ ...imported, outcome: "installed" });
     }
     if (url.startsWith(`${control}/connector-packages/`) && method === "DELETE") {
       const result = options.onUninstall?.(url);
@@ -535,5 +556,126 @@ describe("ConnectorCatalogPanel", () => {
     );
     expect(configureButtons).toHaveLength(1);
     expect(configureButtons[0].disabled).toBe(true);
+  });
+
+  it("imports a same-name custom package without touching instances or the official catalog", async () => {
+    const panel = await mountPanel({
+      packages: [packageDto({ version: "1.0.0" })],
+    });
+    await panel.click("Import custom package");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("Import custom package");
+
+    async function setByLabel(label: string, value: string) {
+      const element = Array.from(dialog.querySelectorAll("label")).find((item) =>
+        item.textContent?.includes(label),
+      );
+      expect(element, label).toBeTruthy();
+      const field = element!.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+        "input, textarea",
+      )!;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(
+          field instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype,
+          "value",
+        )!.set!;
+        setter.call(field, value);
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+
+    await setByLabel("Package id", "billing");
+    await setByLabel("Version", "1.0.1");
+    await setByLabel("Base URL", "https://billing-custom.example");
+    await setByLabel("OpenAPI document", '{ "openapi": "3.0.0" }');
+    await act(async () => {
+      dialog.querySelector("form")!.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await panel.flush();
+
+    const importRequests = panel.requests.filter(
+      (request) => request.url === `${control}/connector-packages/import`,
+    );
+    expect(importRequests).toHaveLength(1);
+    expect(importRequests[0].method).toBe("POST");
+    expect(importRequests[0].body).toEqual({
+      id: "billing",
+      version: "1.0.1",
+      baseUrl: "https://billing-custom.example",
+      authType: "none",
+      document: '{ "openapi": "3.0.0" }',
+      name: null,
+      summary: null,
+    });
+
+    const installedCard = panel.container.querySelectorAll(".settings-card")[1];
+    expect(installedCard.textContent).toContain("Custom");
+    expect(installedCard.textContent).toContain("billing");
+    expect(installedCard.textContent).toContain("v1.0.1");
+    // The import never registers or refreshes instances, and the official
+    // catalog row keeps its own install entry.
+    expect(panel.refresh).not.toHaveBeenCalled();
+    expect(panel.requests.filter((request) => request.method === "PUT")).toHaveLength(0);
+  });
+
+  it("lists MCP stdio catalog entries with plugin metadata and rejects their GUI configuration", async () => {
+    const panel = await mountPanel({
+      catalog: {
+        origin: "https://holon.run",
+        connectors: [
+          {
+            id: "filesystem-tools",
+            name: "Filesystem Tools",
+            summary: "MCP stdio filesystem tools",
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "mcp",
+                base_url: "stdio://filesystem-tools",
+                auth_type: "none",
+                capabilities: ["mcp", "stdio"],
+                operations: [],
+                transport: "stdio",
+                plugin: { id: "holon-filesystem", version: "1.2.0" },
+              },
+            ],
+          },
+        ],
+      },
+      packages: [
+        packageDto({
+          source: "official",
+          id: "filesystem-tools",
+          protocol: "mcp",
+          base_url: "stdio://filesystem-tools",
+          auth_type: "none",
+        }),
+      ],
+    });
+
+    const catalogCard = panel.container.querySelectorAll(".settings-card")[0];
+    expect(catalogCard.textContent).toContain("mcp");
+    expect(catalogCard.textContent).toContain("stdio");
+    expect(catalogCard.textContent).toContain("holon-filesystem@1.2.0");
+
+    const installedCard = panel.container.querySelectorAll(".settings-card")[1];
+    expect(installedCard.textContent).toContain("MCP");
+
+    await panel.clickInRow("filesystem-tools", "Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain(
+      "MCP stdio packages need typed config and launch approval this GUI cannot drive yet",
+    );
+    const submitButton = Array.from(dialog.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Register instance",
+    );
+    expect(submitButton!.disabled).toBe(true);
+    expect(panel.requests.filter((request) => request.method === "PUT")).toHaveLength(0);
   });
 });

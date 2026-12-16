@@ -239,6 +239,11 @@ describe("connector package client methods", () => {
         confirm_auth: null,
         credential: null,
         allow_operations: [],
+        config: null,
+        confirm_plugin: null,
+        confirm_permissions: [],
+        confirm_credentials: false,
+        confirm_bindings: [],
       },
     });
     expect(plan.committed).toBe(false);
@@ -289,11 +294,96 @@ describe("connector package client methods", () => {
         confirm_auth: "bearer",
         credential: "billing-bearer",
         allow_operations: ["createInvoice"],
+        config: null,
+        confirm_plugin: null,
+        confirm_permissions: [],
+        confirm_credentials: false,
+        confirm_bindings: [],
       },
     });
     expect(committed.committed).toBe(true);
     expect(committed.confirmationsRequired).toBeNull();
     expect(committed.diff.fromVersion).toBe("2.0.0");
     expect(committed.diff.toVersion).toBe("1.0.0");
+  });
+
+  it("imports custom packages through the paste and URL entrances", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      jsonResponse({
+        ...installedPackageDto({ source: "custom", auth_type: "none", protocol: "openapi3" }),
+        outcome: "installed",
+      }),
+    );
+    const client = createRuntimeClient({ baseUrl: "https://runtime.example", fetchImpl: fetchMock });
+
+    const pasted = await client.importConnectorPackage({
+      id: "billing",
+      version: "1.0.0",
+      baseUrl: "https://billing.example",
+      authType: "none",
+      entrance: "paste",
+      document: '{ "openapi": "3.0.0" }',
+      summary: "Invoices",
+    });
+    expect(requestOf(fetchMock)).toEqual({
+      url: `${control}/connector-packages/import`,
+      method: "POST",
+      body: {
+        id: "billing",
+        version: "1.0.0",
+        baseUrl: "https://billing.example",
+        authType: "none",
+        document: '{ "openapi": "3.0.0" }',
+        name: null,
+        summary: "Invoices",
+      },
+    });
+    expect(pasted.source).toBe("custom");
+    expect(pasted.outcome).toBe("installed");
+    expect(pasted.authType).toBe("none");
+
+    fetchMock.mockClear();
+    await client.importConnectorPackage({
+      id: "billing",
+      version: "1.1.0",
+      baseUrl: "https://billing.example",
+      authType: "bearer",
+      entrance: "url",
+      url: "https://cdn.example/billing.json",
+    });
+    expect(requestOf(fetchMock).body).toEqual({
+      id: "billing",
+      version: "1.1.0",
+      baseUrl: "https://billing.example",
+      authType: "bearer",
+      url: "https://cdn.example/billing.json",
+      name: null,
+      summary: null,
+    });
+  });
+
+  it("surfaces host import rejections verbatim for operator repair", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      jsonResponse(
+        {
+          ok: false,
+          error:
+            "external reference at '/paths/~1invoices/get/responses/200/$ref' ('other.json') is rejected: custom packages accept one document with in-document references only",
+          code: "bad_request",
+        },
+        400,
+      ),
+    );
+    const client = createRuntimeClient({ baseUrl: "https://runtime.example", fetchImpl: fetchMock });
+    await expect(
+      client.importConnectorPackage({
+        id: "billing",
+        version: "1.0.0",
+        baseUrl: "https://billing.example",
+        authType: "none",
+        entrance: "paste",
+        document: '{ "openapi": "3.0.0" }',
+      }),
+    ).rejects.toThrow(/external reference at .* is rejected/);
   });
 });

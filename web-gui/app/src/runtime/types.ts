@@ -837,6 +837,10 @@ export interface ConnectorCatalogVersion {
   authType: string;
   capabilities: string[];
   operations: ConnectorCatalogOperation[];
+  /** Transport declared by MCP catalog versions (`stdio` today). */
+  transport?: string | null;
+  /** Trusted plugin reference declared by MCP catalog versions. */
+  plugin?: { id: string; version: string } | null;
 }
 
 export interface ConnectorCatalogEntry {
@@ -870,6 +874,27 @@ export interface InstalledConnectorPackage {
 
 export interface ConnectorPackageInstallResult extends InstalledConnectorPackage {
   /** `installed` or `already_present` (same digests; idempotent). */
+  outcome: string;
+}
+
+export type ConnectorPackageImportEntrance = "paste" | "file" | "url";
+
+export interface ConnectorPackageImportInput {
+  id: string;
+  version: string;
+  baseUrl: string;
+  authType: "none" | "bearer";
+  entrance: ConnectorPackageImportEntrance;
+  /** Full document text (paste entrance or a browser-read file). */
+  document?: string;
+  /** Anonymous HTTPS (or loopback HTTP) URL fetched once by the host. */
+  url?: string;
+  name?: string;
+  summary?: string;
+}
+
+export interface ConnectorPackageImportResult extends InstalledConnectorPackage {
+  /** `installed` or `already_present` (same content; idempotent). */
   outcome: string;
 }
 
