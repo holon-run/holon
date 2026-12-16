@@ -7468,7 +7468,25 @@ export interface components {
                  *      `request_body`.
                  */
                 fields: string[];
+                /** @description Operation facts in the current package version. */
+                from: {
+                    method: string;
+                    /** @description `parameters` array (or null) for change detection. */
+                    parameters: unknown;
+                    path: string;
+                    /** @description `requestBody` object (or null) for change detection. */
+                    request_body: unknown;
+                };
                 operation_id: string;
+                /** @description Operation facts in the target package version. */
+                to: {
+                    method: string;
+                    /** @description `parameters` array (or null) for change detection. */
+                    parameters: unknown;
+                    path: string;
+                    /** @description `requestBody` object (or null) for change detection. */
+                    request_body: unknown;
+                };
             }[];
             operations_removed: {
                 method: string;

@@ -1132,4 +1132,173 @@ describe("ConnectorVersionSwitchModal", () => {
     expect(modal.switchRequests()).toHaveLength(1);
     expect(modal.switchRequests().filter((request) => request.body?.confirm)).toHaveLength(0);
   });
+
+  it("renders added/removed operation parameters and request bodies, changed operation diffs, and inert grants", async () => {
+    const modal = await mountModal({
+      onSwitch: () => ({
+        body: {
+          committed: false,
+          ...switchDiffBody({
+            target_change: null,
+            operations_added: [
+              {
+                method: "POST",
+                path: "/invoices",
+                parameters: [
+                  { name: "idempotency_key", in: "header", required: true, schema: { type: "string" } },
+                ],
+                request_body: {
+                  required: true,
+                  content: {
+                    "application/json": {
+                      schema: {
+                        type: "object",
+                        properties: { amount_cents: { type: "integer" } },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+            operations_removed: [
+              {
+                method: "DELETE",
+                path: "/drafts/{id}",
+                parameters: [{ name: "id", in: "path", required: true }],
+                request_body: null,
+              },
+            ],
+            operations_changed: [
+              {
+                operation_id: "listInvoices",
+                fields: ["parameters", "request_body"],
+                from: {
+                  method: "GET",
+                  path: "/invoices",
+                  parameters: [{ name: "limit", in: "query", schema: { type: "integer" } }],
+                  request_body: null,
+                },
+                to: {
+                  method: "GET",
+                  path: "/invoices",
+                  parameters: [
+                    { name: "limit", in: "query", schema: { type: "integer" } },
+                    { name: "currency", in: "query", required: true, schema: { type: "string" } },
+                  ],
+                  request_body: {
+                    required: false,
+                    content: {
+                      "application/json": {
+                        schema: { type: "object", properties: { filter: { type: "string" } } },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+            newly_covered_operations: [],
+            grants_becoming_inert: ["deleteDraft", "legacyExport"],
+          }),
+          confirmations_required: {
+            target: false,
+            auth: false,
+            credential: false,
+            allow_operations: [],
+          },
+        },
+      }),
+    });
+
+    await modal.click("Preview changes");
+
+    // Added operation renders collapsible parameters & request body content.
+    const addedItem = Array.from(modal.container.querySelectorAll("li")).find((item) =>
+      item.textContent?.includes("POST /invoices"),
+    );
+    expect(addedItem).toBeTruthy();
+    const addedDetails = addedItem!.querySelector("details")!;
+    expect(addedDetails).toBeTruthy();
+    expect(addedDetails.open).toBe(false);
+    expect(addedDetails.querySelector("summary")?.textContent).toBe("Parameters & request body");
+    await act(async () => {
+      addedDetails.querySelector("summary")!.click();
+    });
+    expect(addedDetails.open).toBe(true);
+    const addedPres = Array.from(addedDetails.querySelectorAll("pre")).map((pre) => pre.textContent ?? "");
+    expect(addedPres.some((text) => text.includes('"idempotency_key"'))).toBe(true);
+    expect(addedPres.some((text) => text.includes('"amount_cents"'))).toBe(true);
+
+    // Removed operation renders its parameters as collapsible details.
+    const removedItem = Array.from(modal.container.querySelectorAll("li")).find((item) =>
+      item.textContent?.includes("DELETE /drafts/{id}"),
+    );
+    expect(removedItem).toBeTruthy();
+    const removedDetails = removedItem!.querySelector("details")!;
+    expect(removedDetails).toBeTruthy();
+    expect(removedDetails.querySelector("summary")?.textContent).toBe("Parameters");
+    expect(removedDetails.textContent).toContain('"in": "path"');
+
+    // Changed operation renders actual before/after diffs for parameters and requestBody.
+    const changedItem = Array.from(modal.container.querySelectorAll("li")).find((item) =>
+      item.textContent?.includes("listInvoices (parameters, request_body)"),
+    );
+    expect(changedItem).toBeTruthy();
+    const changedDetails = changedItem!.querySelector("details")!;
+    expect(changedDetails).toBeTruthy();
+    expect(changedDetails.open).toBe(true);
+    expect(changedDetails.querySelector("summary")?.textContent).toBe("Operation diff details");
+    const diffPres = Array.from(changedDetails.querySelectorAll("pre")).map((pre) => pre.textContent ?? "");
+    expect(diffPres).toHaveLength(4);
+    // Parameters before vs after
+    expect(diffPres[0]).toContain('"limit"');
+    expect(diffPres[0]).not.toContain('"currency"');
+    expect(diffPres[1]).toContain('"limit"');
+    expect(diffPres[1]).toContain('"currency"');
+    // Request body before (None) vs after
+    expect(diffPres[2]).toBe("None");
+    expect(diffPres[3]).toContain('"filter"');
+
+    // Inert grants are explicitly listed in the preview.
+    expect(modal.container.textContent).toContain("Grants that become inert");
+    expect(modal.container.textContent).toContain("deleteDraft");
+    expect(modal.container.textContent).toContain("legacyExport");
+  });
+
+  it("shows a guidance hint when credential confirmation is required and no bearer_token profile exists", async () => {
+    const modal = await mountModal({
+      connector: () => connectorDetail({ credentialProfile: null }),
+      credentialStore: {
+        profiles: [
+          { profile: "billing-basic", kind: "basic_auth", configured: true, hasMaterial: true },
+        ],
+      },
+      onSwitch: () => ({
+        body: {
+          committed: false,
+          ...switchDiffBody({
+            target_change: null,
+            auth_change: { from: "none", to: "bearer" },
+            operations_added: [],
+            newly_covered_operations: [],
+          }),
+          confirmations_required: {
+            target: false,
+            auth: true,
+            credential: true,
+            allow_operations: [],
+          },
+        },
+      }),
+    });
+
+    await modal.click("Preview changes");
+    expect(modal.container.textContent).toContain("Auth type: none → bearer");
+    expect(modal.container.textContent).toContain(
+      "No configured bearer_token profile exists yet. Create one in Credentials first.",
+    );
+
+    const confirmButton = modal.button("Confirm and switch");
+    await modal.toggleByLabel("I confirm the auth type changes to bearer");
+    expect(confirmButton.disabled).toBe(true);
+  });
 });

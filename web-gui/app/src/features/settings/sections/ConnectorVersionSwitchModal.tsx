@@ -8,6 +8,8 @@ import { createRuntimeClient } from "../../../runtime/client";
 import type {
   ConnectorCatalogEntry,
   ConnectorDetail,
+  ConnectorSwitchOperation,
+  ConnectorSwitchOperationChange,
   ConnectorSwitchResult,
   CredentialStoreState,
   InstalledConnectorPackage,
@@ -33,6 +35,162 @@ import {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+type ModalTranslate = ReturnType<typeof useTranslation>["t"];
+
+function hasParametersValue(value: unknown): boolean {
+  return value !== null && value !== undefined && (!Array.isArray(value) || value.length > 0);
+}
+
+function hasRequestBodyValue(value: unknown): boolean {
+  return value !== null && value !== undefined;
+}
+
+function formatOperationJson(value: unknown, noneLabel: string): string {
+  if (value === null || value === undefined) {
+    return noneLabel;
+  }
+  return JSON.stringify(value, null, 2);
+}
+
+function OperationPayloadDetails({
+  operation,
+  t,
+}: {
+  operation: ConnectorSwitchOperation;
+  t: ModalTranslate;
+}) {
+  const hasParams = hasParametersValue(operation.parameters);
+  const hasBody = hasRequestBodyValue(operation.requestBody);
+  if (!hasParams && !hasBody) {
+    return null;
+  }
+  const summaryKey =
+    hasParams && hasBody
+      ? "settings.connectors.version.parametersAndBodySummary"
+      : hasParams
+        ? "settings.connectors.version.parametersSummary"
+        : "settings.connectors.version.requestBodySummary";
+  const noneLabel = t("settings.connectors.version.diffNone");
+  return (
+    <details className="connector-op-details">
+      <summary>{t(summaryKey)}</summary>
+      <div className="connector-op-details-body">
+        {hasParams ? (
+          <div className="connector-op-section">
+            <span className="connector-op-label">
+              {t("settings.connectors.version.parametersLabel")}
+            </span>
+            <pre className="connector-op-json">
+              {formatOperationJson(operation.parameters, noneLabel)}
+            </pre>
+          </div>
+        ) : null}
+        {hasBody ? (
+          <div className="connector-op-section">
+            <span className="connector-op-label">
+              {t("settings.connectors.version.requestBodyLabel")}
+            </span>
+            <pre className="connector-op-json">
+              {formatOperationJson(operation.requestBody, noneLabel)}
+            </pre>
+          </div>
+        ) : null}
+      </div>
+    </details>
+  );
+}
+
+function OperationChangeDiffDetails({
+  change,
+  t,
+}: {
+  change: ConnectorSwitchOperationChange;
+  t: ModalTranslate;
+}) {
+  if (!change.from && !change.to) {
+    return null;
+  }
+  const endpointChanged = change.fields.includes("method") || change.fields.includes("path");
+  const parametersChanged = change.fields.includes("parameters");
+  const requestBodyChanged = change.fields.includes("request_body");
+  if (!endpointChanged && !parametersChanged && !requestBodyChanged) {
+    return null;
+  }
+  const noneLabel = t("settings.connectors.version.diffNone");
+  const beforeLabel = t("settings.connectors.version.diffBefore");
+  const afterLabel = t("settings.connectors.version.diffAfter");
+  return (
+    <details className="connector-op-details" open>
+      <summary>{t("settings.connectors.version.operationDiffSummary")}</summary>
+      <div className="connector-op-details-body">
+        {endpointChanged ? (
+          <div className="connector-op-section">
+            <span className="connector-op-label">
+              {t("settings.connectors.version.endpointLabel")}
+            </span>
+            <div className="connector-op-diff-grid">
+              <div className="connector-op-diff-side">
+                <span className="connector-op-diff-heading">{beforeLabel}</span>
+                <pre className="connector-op-json">
+                  {change.from ? `${change.from.method} ${change.from.path}` : noneLabel}
+                </pre>
+              </div>
+              <div className="connector-op-diff-side">
+                <span className="connector-op-diff-heading">{afterLabel}</span>
+                <pre className="connector-op-json">
+                  {change.to ? `${change.to.method} ${change.to.path}` : noneLabel}
+                </pre>
+              </div>
+            </div>
+          </div>
+        ) : null}
+        {parametersChanged ? (
+          <div className="connector-op-section">
+            <span className="connector-op-label">
+              {t("settings.connectors.version.parametersLabel")}
+            </span>
+            <div className="connector-op-diff-grid">
+              <div className="connector-op-diff-side">
+                <span className="connector-op-diff-heading">{beforeLabel}</span>
+                <pre className="connector-op-json">
+                  {formatOperationJson(change.from?.parameters, noneLabel)}
+                </pre>
+              </div>
+              <div className="connector-op-diff-side">
+                <span className="connector-op-diff-heading">{afterLabel}</span>
+                <pre className="connector-op-json">
+                  {formatOperationJson(change.to?.parameters, noneLabel)}
+                </pre>
+              </div>
+            </div>
+          </div>
+        ) : null}
+        {requestBodyChanged ? (
+          <div className="connector-op-section">
+            <span className="connector-op-label">
+              {t("settings.connectors.version.requestBodyLabel")}
+            </span>
+            <div className="connector-op-diff-grid">
+              <div className="connector-op-diff-side">
+                <span className="connector-op-diff-heading">{beforeLabel}</span>
+                <pre className="connector-op-json">
+                  {formatOperationJson(change.from?.requestBody, noneLabel)}
+                </pre>
+              </div>
+              <div className="connector-op-diff-side">
+                <span className="connector-op-diff-heading">{afterLabel}</span>
+                <pre className="connector-op-json">
+                  {formatOperationJson(change.to?.requestBody, noneLabel)}
+                </pre>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </details>
+  );
 }
 
 interface ConnectorVersionSwitchModalProps {
@@ -578,11 +736,12 @@ export function ConnectorVersionSwitchModal({
                       <div>
                         <strong>{t("settings.connectors.version.operationsAdded")}</strong>
                         <ul>
-                          {plan.diff.operationsAdded.map((operation) => (
-                            <li key={`${operation.method} ${operation.path}`}>
+                          {plan.diff.operationsAdded.map((operation, index) => (
+                            <li key={`${operation.method} ${operation.path}-${index}`}>
                               <code>
                                 {operation.method} {operation.path}
                               </code>
+                              <OperationPayloadDetails operation={operation} t={t} />
                             </li>
                           ))}
                         </ul>
@@ -593,11 +752,12 @@ export function ConnectorVersionSwitchModal({
                       <div>
                         <strong>{t("settings.connectors.version.operationsRemoved")}</strong>
                         <ul>
-                          {plan.diff.operationsRemoved.map((operation) => (
-                            <li key={`${operation.method} ${operation.path}`}>
+                          {plan.diff.operationsRemoved.map((operation, index) => (
+                            <li key={`${operation.method} ${operation.path}-${index}`}>
                               <code>
                                 {operation.method} {operation.path}
                               </code>
+                              <OperationPayloadDetails operation={operation} t={t} />
                             </li>
                           ))}
                         </ul>
@@ -610,10 +770,13 @@ export function ConnectorVersionSwitchModal({
                         <ul>
                           {plan.diff.operationsChanged.map((change) => (
                             <li key={change.operationId}>
-                              {t("settings.connectors.version.operationChangedLabel", {
-                                operationId: change.operationId,
-                                fields: change.fields.join(", "),
-                              })}
+                              <span>
+                                {t("settings.connectors.version.operationChangedLabel", {
+                                  operationId: change.operationId,
+                                  fields: change.fields.join(", "),
+                                })}
+                              </span>
+                              <OperationChangeDiffDetails change={change} t={t} />
                             </li>
                           ))}
                         </ul>

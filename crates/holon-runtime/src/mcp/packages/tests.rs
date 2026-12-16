@@ -504,6 +504,82 @@ async fn switch_diff_covers_target_auth_operations_and_bindings() {
     assert!(diff.bindings[0].wildcard);
 }
 
+#[tokio::test]
+async fn switch_diff_includes_before_and_after_facts_for_changed_operations() {
+    let home = tempfile::tempdir().unwrap();
+    let (origin, _counter) = serve_catalog(billing_index(), billing_files()).await;
+    install_billing_v1(home.path(), &origin).await;
+    let (package, _, _) = inspect_installed(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "billing",
+        "1.0.0",
+    )
+    .await
+    .unwrap();
+    let current_lock = package.lock;
+    let mut target_lock = current_lock.clone();
+    target_lock.version = "1.1.0".to_owned();
+
+    let before_facts = OperationFacts {
+        method: "GET".to_owned(),
+        path: "/invoices".to_owned(),
+        parameters: json!([
+            {"name": "limit", "in": "query", "schema": {"type": "integer"}}
+        ]),
+        request_body: Value::Null,
+    };
+    let after_facts = OperationFacts {
+        method: "GET".to_owned(),
+        path: "/invoices".to_owned(),
+        parameters: json!([
+            {"name": "limit", "in": "query", "schema": {"type": "integer"}},
+            {"name": "currency", "in": "query", "required": true, "schema": {"type": "string"}}
+        ]),
+        request_body: json!({
+            "required": false,
+            "content": {
+                "application/json": {
+                    "schema": {"type": "object"}
+                }
+            }
+        }),
+    };
+
+    let mut current_ops = BTreeMap::new();
+    current_ops.insert("listInvoices".to_owned(), before_facts.clone());
+    let mut target_ops = BTreeMap::new();
+    target_ops.insert("listInvoices".to_owned(), after_facts.clone());
+
+    let diff = compute_switch_diff(
+        home.path(),
+        "billing",
+        &current_lock,
+        &current_ops,
+        &target_lock,
+        &target_ops,
+        &[],
+    );
+
+    assert!(diff.operations_added.is_empty());
+    assert!(diff.operations_removed.is_empty());
+    assert_eq!(diff.operations_changed.len(), 1);
+    let changed = &diff.operations_changed[0];
+    assert_eq!(changed.operation_id, "listInvoices");
+    assert_eq!(
+        changed.fields,
+        vec!["parameters".to_owned(), "request_body".to_owned()]
+    );
+    assert_eq!(changed.from, before_facts);
+    assert_eq!(changed.to, after_facts);
+
+    let serialized = serde_json::to_value(changed).unwrap();
+    assert_eq!(serialized["from"]["parameters"], before_facts.parameters);
+    assert_eq!(serialized["to"]["parameters"], after_facts.parameters);
+    assert_eq!(serialized["from"]["request_body"], Value::Null);
+    assert_eq!(serialized["to"]["request_body"], after_facts.request_body);
+}
+
 // ---------------------------------------------------------------------------
 // Custom import and export (stage 3 of #5351)
 // ---------------------------------------------------------------------------
