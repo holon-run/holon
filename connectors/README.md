@@ -123,6 +123,26 @@ requires:
 Real plugin presets migrate into this catalog in stage 6; until then MCP
 fixtures live only in the CI tests.
 
+### Host installation and launch lifecycle (MCP stdio)
+
+1. Discover and install a pinned version (`holon config connector catalog`,
+   `holon config connector install <id> --version <ver>`). Installing verifies
+   per-file digests and the host's built-in audited plugin mapping without
+   launching any subprocess or granting access.
+2. Prepare the trusted local plugin dependency independently (Holon never
+   downloads executable code or falls back to `npx -y`) and configure a
+   non-HTTP-bound host credential profile if the package declares `credentials`.
+3. Register the instance with `holon config connector add <connector_id> --package <id>@<ver> [--config KEY=VALUE] [--credential <profile>]`.
+   Configuration never starts the plugin.
+4. Explicitly approve launch with `holon config connector approve-launch <connector_id>`
+   (verifies local plugin integrity and config/credentials), then run
+   `holon config connector sync <connector_id>` for handshake and tool discovery,
+   and grant only the required tools with `holon config connector bind`.
+5. Upgrades and rollbacks (`upgrade` / `rollback`) diff plugin, permission,
+   credential-mapping, and config changes and require explicit re-confirmation
+   before switching; uninstalling a version preserves shared credential profiles
+   and other instances.
+
 
 ## HTTP credential declarations
 

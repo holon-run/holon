@@ -801,6 +801,10 @@ pub fn router(state: AppState) -> Router {
             put(connectors::definition_set_enabled),
         )
         .route(
+            "/control/connectors/{connector_id}/launch-approval",
+            put(connectors::definition_set_launch_approval),
+        )
+        .route(
             "/control/connector-packages/catalog",
             get(connector_packages::catalog_index),
         )

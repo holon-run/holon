@@ -866,6 +866,13 @@
         "required": false
       },
       {
+        "long": "config",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "connect-timeout-ms",
         "short": null,
         "default_value": null,
@@ -1014,6 +1021,30 @@
         "possible_values": [
           "official",
           "custom"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.approve-launch",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "revoke",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
         ],
         "required": false
       }
@@ -1304,6 +1335,13 @@
         "required": false
       },
       {
+        "long": "config",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "confirm",
         "short": null,
         "default_value": null,
@@ -1315,6 +1353,37 @@
       },
       {
         "long": "confirm-auth",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-binding",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-credentials",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "confirm-permission",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-plugin",
         "short": null,
         "default_value": null,
         "possible_values": null,
@@ -1468,6 +1537,13 @@
         "required": false
       },
       {
+        "long": "config",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "confirm",
         "short": null,
         "default_value": null,
@@ -1479,6 +1555,37 @@
       },
       {
         "long": "confirm-auth",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-binding",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-credentials",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "confirm-permission",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-plugin",
         "short": null,
         "default_value": null,
         "possible_values": null,
