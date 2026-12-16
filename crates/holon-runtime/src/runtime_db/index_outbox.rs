@@ -150,6 +150,11 @@ impl RuntimeIndexOutboxRepository<'_> {
 
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
+#[path = "index_outbox/writer_queue_tests.rs"]
+mod writer_queue_tests;
+
+#[cfg(holon_lib_test_shard = "b")]
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;

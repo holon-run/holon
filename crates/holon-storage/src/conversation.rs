@@ -2507,6 +2507,28 @@ pub fn table_exists_tx(tx: &Transaction<'_>, table: &str) -> Result<bool> {
     .map_err(Into::into)
 }
 
+const INSERT_SOURCE_REVISION_SQL: &str = "INSERT INTO conversation_source_revisions (
+       source_kind, source_id, agent_id, turn_id, activity_seq, revision, updated_at
+     ) VALUES (
+       ?1, ?2, ?3, ?4,
+       (SELECT COALESCE(MAX(activity_seq), 0) + 1
+        FROM conversation_source_revisions
+        WHERE activity_seq IS NOT NULL),
+       1, ?5
+     )";
+
+const UPDATE_SOURCE_REVISION_SQL: &str = "UPDATE conversation_source_revisions
+     SET turn_id = COALESCE(turn_id, ?3),
+         activity_seq = COALESCE(
+           activity_seq,
+           (SELECT COALESCE(MAX(activity_seq), 0) + 1
+            FROM conversation_source_revisions
+            WHERE activity_seq IS NOT NULL)
+         ),
+         revision = ?4,
+         updated_at = ?5
+     WHERE source_kind = ?1 AND source_id = ?2";
+
 /// Durable conversation revisions preserve the caller's timestamp admission.
 pub struct RevisionWrites {
     admit_timestamp: fn(&DateTime<Utc>) -> Result<()>,
@@ -2636,15 +2658,7 @@ impl RevisionWrites {
             .optional()?;
         let Some((agent_matches, turn_matches, revision)) = existing else {
             tx.execute(
-                "INSERT INTO conversation_source_revisions (
-                   source_kind, source_id, agent_id, turn_id, activity_seq, revision, updated_at
-                 ) VALUES (
-                   ?1, ?2, ?3, ?4,
-                   (SELECT COALESCE(MAX(activity_seq), 0) + 1
-                    FROM conversation_source_revisions
-                    WHERE activity_seq IS NOT NULL),
-                   1, ?5
-                 )",
+                INSERT_SOURCE_REVISION_SQL,
                 params![
                     source_kind,
                     source_id,
@@ -2663,17 +2677,7 @@ impl RevisionWrites {
         }
         let next = u64::try_from(revision)?.saturating_add(1);
         tx.execute(
-            "UPDATE conversation_source_revisions
-             SET turn_id = COALESCE(turn_id, ?3),
-                 activity_seq = COALESCE(
-                   activity_seq,
-                   (SELECT COALESCE(MAX(activity_seq), 0) + 1
-                    FROM conversation_source_revisions
-                    WHERE activity_seq IS NOT NULL)
-                 ),
-                 revision = ?4,
-                 updated_at = ?5
-             WHERE source_kind = ?1 AND source_id = ?2",
+            UPDATE_SOURCE_REVISION_SQL,
             params![
                 source_kind,
                 source_id,

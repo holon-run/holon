@@ -49,6 +49,11 @@ impl RuntimeDb {
 
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
+#[path = "usage/writer_queue_tests.rs"]
+mod writer_queue_tests;
+
+#[cfg(holon_lib_test_shard = "b")]
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{Duration, Utc};
@@ -180,59 +185,6 @@ mod tests {
             restored_dir.path().join("state/runtime.lock"),
         )?;
         assert_eq!(restored.usage_attempt_count(None)?, 3);
-        Ok(())
-    }
-
-    #[test]
-    fn usage_writes_serialize_on_writer_queue_and_reads_use_reader_pool() -> anyhow::Result<()> {
-        use std::sync::{Arc, Barrier};
-
-        let (_directory, db) = runtime_db()?;
-        let now = Utc::now();
-        let mut records = Vec::new();
-        attempt(
-            &mut records,
-            "attempt-queued",
-            "opencode-go@default/kimi-k2",
-            "default",
-            UsageAttemptOutcome::Success,
-            Some(42),
-            now,
-        );
-
-        let writer_entered = Arc::new(Barrier::new(2));
-        let release_writer = Arc::new(Barrier::new(2));
-        let db_holder = db.clone();
-        let entered_clone = Arc::clone(&writer_entered);
-        let release_clone = Arc::clone(&release_writer);
-        let holder = std::thread::spawn(move || -> anyhow::Result<()> {
-            db_holder.transaction(|_tx| {
-                entered_clone.wait();
-                release_clone.wait();
-                Ok(())
-            })
-        });
-
-        writer_entered.wait();
-        let db_appender = db.clone();
-        let appender = std::thread::spawn(move || db_appender.append_usage_attempts(&records));
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        assert!(
-            !appender.is_finished(),
-            "append_usage_attempts must wait on RuntimeDbWriteQueue behind an active writer turn"
-        );
-        release_writer.wait();
-        holder.join().expect("holder thread")?;
-        appender.join().expect("appender thread")?;
-
-        let checkouts_before = db.reader_pool_stats_for_tests().checkout_attempts;
-        assert_eq!(db.usage_attempt_count(Some("agent-a"))?, 1);
-        let day = now.date_naive();
-        assert_eq!(db.usage_daily_totals(Some("agent-a"), day, day)?.len(), 1);
-        assert!(
-            db.reader_pool_stats_for_tests().checkout_attempts >= checkouts_before + 2,
-            "usage queries must read through RuntimeDbReaderPool"
-        );
         Ok(())
     }
 }

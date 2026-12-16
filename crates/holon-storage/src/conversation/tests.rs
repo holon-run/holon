@@ -62,47 +62,43 @@ fn bump_source_revision_uses_partial_activity_seq_index_and_assigns_monotonic_se
     let mut connection = Connection::open_in_memory()?;
     crate::migrations::migrate(&mut connection, |_, _| Ok(()))?;
 
-    let plan_details = |sql: &str| -> Result<Vec<String>> {
+    let plan_details = |sql: &str, bind: &[&dyn rusqlite::ToSql]| -> Result<Vec<String>> {
         let mut stmt = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(3))?;
+        let rows = stmt.query_map(bind, |row| row.get::<_, String>(3))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     };
 
-    for sql in [
-        "INSERT INTO conversation_source_revisions (
-           source_kind, source_id, agent_id, turn_id, activity_seq, revision, updated_at
-         ) VALUES (
-           'tool', 'exec-1', 'agent-a', 'turn-1',
-           (SELECT COALESCE(MAX(activity_seq), 0) + 1
-            FROM conversation_source_revisions
-            WHERE activity_seq IS NOT NULL),
-           1, '2026-12-16T00:00:00.000Z'
-         )",
-        "UPDATE conversation_source_revisions
-         SET turn_id = COALESCE(turn_id, 'turn-1'),
-             activity_seq = COALESCE(
-               activity_seq,
-               (SELECT COALESCE(MAX(activity_seq), 0) + 1
-                FROM conversation_source_revisions
-                WHERE activity_seq IS NOT NULL)
-             ),
-             revision = 2,
-             updated_at = '2026-12-16T00:00:01.000Z'
-         WHERE source_kind = 'tool' AND source_id = 'exec-1'",
+    let insert_params: &[&dyn rusqlite::ToSql] = &[
+        &"tool",
+        &"exec-1",
+        &"agent-a",
+        &"turn-1",
+        &"2026-12-16T00:00:00.000Z",
+    ];
+    let update_params: &[&dyn rusqlite::ToSql] = &[
+        &"tool",
+        &"exec-1",
+        &"turn-1",
+        &2_i64,
+        &"2026-12-16T00:00:01.000Z",
+    ];
+    for (label, sql, bind) in [
+        ("insert", INSERT_SOURCE_REVISION_SQL, insert_params),
+        ("update", UPDATE_SOURCE_REVISION_SQL, update_params),
     ] {
-        let details = plan_details(sql)?;
+        let details = plan_details(sql, bind)?;
         assert!(
             details
                 .iter()
                 .any(|detail| detail.contains("idx_conversation_sources_activity_seq")),
-            "expected partial index idx_conversation_sources_activity_seq in plan: {details:?}"
+            "{label}: expected partial index idx_conversation_sources_activity_seq in plan: {details:?}"
         );
         assert!(
             !details
                 .iter()
                 .any(|detail| detail.contains("idx_conversation_sources_agent_turn_activity")),
-            "must not full-scan idx_conversation_sources_agent_turn_activity: {details:?}"
+            "{label}: must not full-scan idx_conversation_sources_agent_turn_activity: {details:?}"
         );
     }
 

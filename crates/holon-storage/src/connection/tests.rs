@@ -668,6 +668,7 @@ struct RecordedOutcomeFields {
     callback_phases_us: Option<String>,
     agent_id: Option<String>,
     begin_mode: Option<String>,
+    callback_ms: Option<u128>,
     held_write_lock_ms: Option<u128>,
     held_write_lock_us: Option<u128>,
 }
@@ -680,6 +681,7 @@ impl tracing::field::Visit for RecordedOutcomeFields {
             "callback_phases_us" => self.callback_phases_us = Some(formatted),
             "agent_id" => self.agent_id = Some(formatted),
             "begin_mode" => self.begin_mode = Some(formatted),
+            "callback_ms" => self.callback_ms = formatted.parse().ok(),
             "held_write_lock_ms" => self.held_write_lock_ms = formatted.parse().ok(),
             "held_write_lock_us" => self.held_write_lock_us = formatted.parse().ok(),
             _ => {}
@@ -688,6 +690,7 @@ impl tracing::field::Visit for RecordedOutcomeFields {
 
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
         match field.name() {
+            "callback_ms" => self.callback_ms = Some(u128::from(value)),
             "held_write_lock_ms" => self.held_write_lock_ms = Some(u128::from(value)),
             "held_write_lock_us" => self.held_write_lock_us = Some(u128::from(value)),
             _ => {}
@@ -696,6 +699,7 @@ impl tracing::field::Visit for RecordedOutcomeFields {
 
     fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
         match field.name() {
+            "callback_ms" => self.callback_ms = Some(value),
             "held_write_lock_ms" => self.held_write_lock_ms = Some(value),
             "held_write_lock_us" => self.held_write_lock_us = Some(value),
             _ => {}
@@ -1082,7 +1086,7 @@ fn deferred_held_write_lock_is_zero_without_write_upgrade_and_measured_after_upg
         Some(&phases),
         |tx| {
             let _: i64 = tx.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))?;
-            thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(120));
             phases.mark_write_upgrade();
             tx.execute("INSERT INTO items(id) VALUES (3)", [])?;
             Err::<(), _>(anyhow!("abort after acquiring write lock"))
@@ -1111,10 +1115,11 @@ fn deferred_held_write_lock_is_zero_without_write_upgrade_and_measured_after_upg
         Some(0),
         "failed read-to-write upgrade never entered SQLITE_TXN_WRITE"
     );
+    let held_ms = failed[1].1.held_write_lock_ms.expect("held_write_lock_ms");
+    let callback_ms = failed[1].1.callback_ms.expect("callback_ms");
     assert!(
-        failed[1].1.held_write_lock_ms.expect("held_write_lock_ms") < 35,
-        "post-upgrade rollback must not include the 40ms pre-upgrade read sleep: {:?}",
-        failed[1].1.held_write_lock_ms
+        callback_ms >= 100 && callback_ms.saturating_sub(held_ms) >= 80,
+        "post-upgrade rollback must exclude the pre-upgrade read sleep (callback_ms={callback_ms}, held_write_lock_ms={held_ms})"
     );
     Ok(())
 }
