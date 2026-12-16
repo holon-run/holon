@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
 
 import { createRuntimeClient } from "./client";
-import { getRuntimeConnectionConfig, useRuntimeStore } from "./runtime-store";
+import { getRuntimeConnectionConfig, useRuntimeStore, type RuntimeStoreState } from "./runtime-store";
 import { currentRemoteKey } from "./session-cache";
 import { agentPresentationCacheKey } from "./agent-presentation-cache";
 import { conversationCacheKey, resolveConversationScopeKey, useConversationScopeStore } from "./conversation-scope-store";
@@ -10,6 +10,12 @@ import {
   setAgentAccessContext, subscribeAgentAccess,
 } from "./agent-access-records";
 export type { AgentAccessStatus } from "./agent-access-records";
+
+function accessContextKey(state: RuntimeStoreState) {
+  const { bootstrap: { connection }, currentUser: user, currentUserLoaded, discovery } = state;
+  return JSON.stringify([connection.mode, connection.baseUrl, getRuntimeConnectionConfig().token, currentUserLoaded,
+    connection.authRequired, discovery?.freshness === "unauthorized", user?.authMethod, user?.userId]);
+}
 
 /** Cached history is presentation only; every route entry revalidates access. */
 export function useAgentAccess(agentId: string | undefined, expectedIncarnation?: number) {
@@ -21,7 +27,7 @@ export function useAgentAccess(agentId: string | undefined, expectedIncarnation?
   const authRejected = useRuntimeStore((state) => state.discovery?.freshness === "unauthorized");
   const config = getRuntimeConnectionConfig();
   const client = useMemo(() => createRuntimeClient(config), [connection.mode, connection.baseUrl, config.token]);
-  const contextKey = JSON.stringify([connection.mode, connection.baseUrl, config.token, userLoaded, connection.authRequired, authRejected, user?.authMethod, user?.userId]);
+  const contextKey = useRuntimeStore(accessContextKey);
   const identityKey = JSON.stringify([contextKey, agentId]);
   const key = agentAccessKey(JSON.stringify([identityKey, expectedIncarnation]), identityKey, expectedIncarnation);
   const remoteKey = currentRemoteKey(connection);
@@ -60,5 +66,20 @@ export function useAgentAccess(agentId: string | undefined, expectedIncarnation?
     });
   }, [key, identityKey, contextKey, agentId, expectedIncarnation, client, remoteKey, user?.authMethod, user?.userId, userLoaded, connection.authRequired, authRejected]);
 
-  return { ...access, parentTaskId: access.parentAgentId ? parent?.taskId : undefined, retry, rejectInput };
+  // State admission survives transient background errors, but not route reentry.
+  // Recheck the live stores even if React hasn't rendered a rejection yet.
+  const management = agentId && incarnation !== undefined && access.status === "available"
+    && access.agent?.id === agentId && !access.historyRead && userLoaded && !connection.authRequired && !authRejected
+    ? {
+      agentId, incarnation,
+      isAdmitted: (state: RuntimeStoreState) => {
+        const live = agentAccessSnapshot(key);
+        const status = useConversationScopeStore.getState().scopes[scopeKey]?.status;
+        const error = status?.kind === "terminal_error" || status?.kind === "recoverable_error" ? status.error : undefined;
+        return accessContextKey(state) === contextKey && !agentAccessRejection(error)
+          && live.status === "available" && live.stateReadId === recorded.stateReadId
+          && live.agent?.id === agentId && live.agent.incarnation === incarnation && !live.historyRead;
+      },
+    } : undefined;
+  return { ...access, parentTaskId: access.parentAgentId ? parent?.taskId : undefined, retry, rejectInput, management };
 }

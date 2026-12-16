@@ -1577,6 +1577,7 @@ describe("runtime connection storage", () => {
 });
 
 describe("agent deletion cache cleanup", () => {
+  const management = { agentId: "agent-a", incarnation: 1, isAdmitted: () => true };
   afterEach(() => {
     useRuntimeStore.setState({
       selectedAgentId: "",
@@ -1588,7 +1589,24 @@ describe("agent deletion cache cleanup", () => {
     vi.unstubAllGlobals();
   });
 
-  it("removes persisted session and read state after server deletion succeeds", async () => {
+  it("does not dispatch management actions after admission is revoked or the selection changes", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const store = useRuntimeStore.getState();
+    for (const selectedAgentId of ["agent-a", "agent-b"]) {
+      useRuntimeStore.setState({ selectedAgentId, route: "agent" });
+      const stale = { ...management, isAdmitted: () => selectedAgentId !== "agent-a" };
+      await store.controlAgent(stale, "start");
+      await store.renameAgent(stale, "new name");
+      expect(await store.deleteAgent(stale)).toBe(false);
+      expect(await store.enableAgentSkill(stale, "test")).toBe(false);
+      expect(await store.disableAgentSkill(stale, "test")).toBe(false);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(["success", "switched", "revoked", "during-cache-delete", "failed"])(
+    "only cleans up and redirects a still-current successful deletion (%s)", async (outcome) => {
     const localStorage = new MemoryStorage();
     const sessionStorage = new MemoryStorage();
     vi.stubGlobal("window", {
@@ -1608,6 +1626,7 @@ describe("agent deletion cache cleanup", () => {
         init?.method === "DELETE"
       ) {
         deletePayload = init.body ? JSON.parse(String(init.body)) : undefined;
+        if (outcome === "failed") return Promise.resolve(new Response("denied", { status: 403 }));
         return Promise.resolve(jsonResponse({
           created: true,
           ok: true,
@@ -1670,7 +1689,25 @@ describe("agent deletion cache cleanup", () => {
       },
     });
 
-    await useRuntimeStore.getState().deleteAgent("agent-a");
+    let admitted = true;
+    if (outcome === "during-cache-delete") {
+      deleteSpy.mockImplementationOnce(async () => { useRuntimeStore.getState().openAgent("agent-b"); });
+    }
+    const deletion = useRuntimeStore.getState().deleteAgent({ ...management, isAdmitted: () => admitted });
+    if (outcome === "switched") useRuntimeStore.getState().openAgent("agent-b");
+    if (outcome === "revoked") admitted = false;
+    if (outcome !== "success") {
+      if (outcome === "failed") await expect(deletion).rejects.toThrow();
+      else expect(await deletion).toBe(false);
+      expect(deleteSpy).toHaveBeenCalledTimes(outcome === "during-cache-delete" ? 1 : 0);
+      expect(useRuntimeStore.getState()).toMatchObject({
+        route: "agent",
+        selectedAgentId: outcome === "switched" || outcome === "during-cache-delete" ? "agent-b" : "agent-a",
+      });
+      expect(useRuntimeStore.getState().sessionsByAgentId["agent-a"]).toBeDefined();
+      return;
+    }
+    expect(await deletion).toBe(true);
 
     expect(deletePayload).toEqual({ cascade_supervised_children: true });
     expect(deleteSpy).toHaveBeenCalledWith("local", "agent-a");
