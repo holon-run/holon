@@ -11,6 +11,10 @@ Checks the declarative data under ``connectors/``:
   schema with at least one operation; ``mcp`` definitions declare a stdio
   transport, a trusted plugin id with an exact plugin version, typed config,
   credential slots, and required permissions instead of an API schema
+- protocol fixity and closed capabilities: a connector id keeps one protocol
+  across all of its versions (switching requires a new id), and required
+  capabilities are closed per protocol (openapi3 may require only ``http``
+  and ``openapi3``; ``mcp`` requires exactly ``mcp`` and ``mcp-stdio``)
 - credential-like fields must not appear anywhere in a definition
 - catalog definitions never carry commands, scripts, arguments, download
   URLs, or environment variables; the host resolves plugins through its own
@@ -56,8 +60,8 @@ RESERVED_HEADERS = set("""
     proxy-authenticate user-agent via forwarded
 """.split())
 RESERVED_FIELDS = {"secret", "material", "token", "username", "password", "access_token", "refresh_token"}
-KNOWN_CAPABILITIES = {"http", "openapi3", "mcp", "mcp-stdio"}
-MCP_REQUIRED_CAPABILITIES = {"mcp", "mcp-stdio"}
+OPENAPI3_CAPABILITIES = {"http", "openapi3"}
+MCP_CAPABILITIES = {"mcp", "mcp-stdio"}
 KNOWN_PERMISSIONS = {"tools", "resources", "prompts"}
 CONFIG_TYPES = {"string", "integer", "boolean", "enum"}
 CAPABILITY = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -336,19 +340,21 @@ def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
     capabilities = requires.get("capabilities")
     if not isinstance(capabilities, list) or not capabilities:
         fail(location, "requires.capabilities must be a non-empty list")
+    allowed = OPENAPI3_CAPABILITIES if manifest["protocol"] == "openapi3" else MCP_CAPABILITIES
     seen = set()
     for capability in capabilities:
         require_text(capability, location, "requires.capabilities item")
         if not CAPABILITY.match(capability):
             fail(location, f"invalid capability name: {capability}")
-        if capability not in KNOWN_CAPABILITIES:
-            fail(location, f"unknown capability {capability!r} (allowed: {sorted(KNOWN_CAPABILITIES)})")
+        if capability not in allowed:
+            fail(location, f"capability {capability!r} is not allowed for "
+                 f"{manifest['protocol']} definitions (allowed: {sorted(allowed)})")
         if capability in seen:
             fail(location, f"duplicate capability: {capability}")
         seen.add(capability)
-    if manifest["protocol"] == "mcp" and not MCP_REQUIRED_CAPABILITIES <= seen:
-        fail(location, f"mcp definitions must require the capabilities "
-             f"{sorted(MCP_REQUIRED_CAPABILITIES)}")
+    if manifest["protocol"] == "mcp" and seen != MCP_CAPABILITIES:
+        fail(location, f"mcp definitions must require exactly the capabilities "
+             f"{sorted(MCP_CAPABILITIES)}")
     scan_credentials(manifest, location,
                      {"credentials"} if manifest["protocol"] == "mcp" else frozenset())
 
@@ -443,6 +449,16 @@ def validate_catalog(catalog: Path = CATALOG) -> dict:
         connectors[entry.name] = versions
     if not connectors:
         fail(str(catalog), "connector catalog is empty")
+    for connector_id, versions in connectors.items():
+        protocols = {manifest["protocol"] for manifest in versions.values()}
+        if len(protocols) > 1:
+            switched = ", ".join(
+                f"{version}={manifest['protocol']}"
+                for version, manifest in sorted(versions.items()))
+            fail(f"connectors/{connector_id}",
+                 f"connector id {connector_id!r} switches protocol across versions "
+                 f"({switched}); an id keeps one protocol for every version, so "
+                 f"publish the new protocol under a new id")
     return connectors
 
 

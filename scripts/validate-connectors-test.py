@@ -261,11 +261,15 @@ class CatalogValidationTests(unittest.TestCase):
         write(catalog / "billing/1.0.0/openapi.yaml", document)
         self.assert_rejected(catalog, "operationId")
 
-    def test_rejects_unknown_capabilities_and_duplicate_entries(self) -> None:
+    def test_rejects_unknown_cross_protocol_and_duplicate_capabilities(self) -> None:
         catalog = self.prepare()
         manifest = MANIFEST.replace("    - http\n", "    - http\n    - teleport\n")
         write(catalog / "billing/1.0.0/connector.yaml", manifest)
-        self.assert_rejected(catalog, "unknown capability")
+        self.assert_rejected(catalog, "not allowed for openapi3")
+        catalog = self.prepare()
+        manifest = MANIFEST.replace("    - http\n", "    - http\n    - mcp-stdio\n")
+        write(catalog / "billing/1.0.0/connector.yaml", manifest)
+        self.assert_rejected(catalog, "not allowed for openapi3")
         catalog = self.prepare()
         manifest = MANIFEST.replace("    - http\n", "    - http\n    - http\n")
         write(catalog / "billing/1.0.0/connector.yaml", manifest)
@@ -332,6 +336,14 @@ class McpCatalogValidationTests(unittest.TestCase):
     def test_accepts_a_mixed_catalog(self) -> None:
         connectors = self.validate(self.prepare_mixed())
         self.assertEqual(sorted(connectors), ["billing", "demo-mcp"])
+
+    def test_rejects_same_id_switching_protocol_across_versions(self) -> None:
+        catalog = self.prepare_mixed()
+        write(catalog / "billing/2.0.0/connector.yaml", MCP_MANIFEST.replace(
+            "id: demo-mcp", "id: billing").replace("version: 1.0.0", "version: 2.0.0"))
+        write(catalog / "billing/2.0.0/README.md", DESCRIPTION)
+        self.assert_rejected(catalog, "switches protocol across versions")
+        self.assert_rejected(catalog, "publish the new protocol under a new id")
 
     def test_rejects_command_injection_fields(self) -> None:
         catalog = self.prepare()
@@ -419,12 +431,16 @@ class McpCatalogValidationTests(unittest.TestCase):
         self.replace(catalog, ("permissions:\n  - tools", "permissions:\n  - tools\n  - tools"))
         self.assert_rejected(catalog, "duplicate permission")
 
-    def test_mcp_requires_mcp_client_capabilities(self) -> None:
+    def test_mcp_requires_exactly_the_mcp_client_capabilities(self) -> None:
         catalog = self.prepare()
         self.replace(catalog, ("    - mcp\n    - mcp-stdio", "    - http\n    - openapi3"))
-        self.assert_rejected(catalog, "must require the capabilities")
+        self.assert_rejected(catalog, "not allowed for mcp")
         self.replace(catalog, ("    - mcp\n    - mcp-stdio", "    - mcp\n    - teleport"))
-        self.assert_rejected(catalog, "unknown capability")
+        self.assert_rejected(catalog, "not allowed for mcp")
+        self.replace(catalog, ("    - mcp\n    - mcp-stdio", "    - mcp\n"))
+        self.assert_rejected(catalog, "must require exactly the capabilities")
+        self.replace(catalog, ("    - mcp\n    - mcp-stdio", "    - mcp\n    - mcp-stdio\n    - http"))
+        self.assert_rejected(catalog, "not allowed for mcp")
 
     def test_rejects_undeclared_files_in_mcp_versions(self) -> None:
         catalog = self.prepare()

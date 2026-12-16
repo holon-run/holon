@@ -157,6 +157,7 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.assertEqual(catalog["schema"], 1)
         self.assertEqual(catalog["source"]["sha"], SHA)
         self.assertEqual(catalog["connectors"][0]["id"], "billing")
+        self.assertEqual(catalog["connectors"][0]["protocol"], "openapi3")
         self.assertEqual(
             [version["version"] for version in catalog["connectors"][0]["versions"]],
             ["1.0.0", "2.0.0", "10.0.0"],
@@ -214,43 +215,54 @@ class ConnectorCatalogTests(unittest.TestCase):
             self.assertNotIn("connector-protocol", text)
         index = json.loads((self.output / "connectors/index.json").read_text(encoding="utf-8"))
         self.assertNotIn("mcp", index)
-        self.assert_old_client_view(index)
+        self.assertTrue(all(entry["protocol"] == "openapi3" for entry in index["connectors"]))
+        self.assert_single_array_client_view(index)
 
-
-    def assert_old_client_view(self, index):
-        """Mirror the stage-2 client's index parse rules over the OpenAPI view."""
+    def assert_single_array_client_view(self, index):
+        """Mirror the v1 client's parse rules over the single connectors array."""
         self.assertEqual(index["schema"], 1)
         self.assertEqual(index["basePath"], "/connectors/")
+        self.assertNotIn("mcp", index)
+        self.assertTrue(index["connectors"])
+        for entry in index["connectors"]:
+            self.assertIn(entry["protocol"], ("openapi3", "mcp"))
+            self.assertTrue(entry["versions"])
+            for version in entry["versions"]:
+                self.assertNotIn("protocol", version)
+                self.assertTrue(version["requires"]["capabilities"])
+                self.assertTrue(version["files"])
+                if entry["protocol"] == "openapi3":
+                    self.assertTrue(version["baseUrl"].startswith("https://"))
         billing = next(entry for entry in index["connectors"] if entry["id"] == "billing")
-        self.assertTrue(billing["versions"])
+        self.assertEqual(billing["protocol"], "openapi3")
         for version in billing["versions"]:
-            self.assertEqual(version["protocol"], "openapi3")
             self.assertTrue(version["baseUrl"].startswith("https://"))
-            self.assertTrue(version["requires"]["capabilities"])
-            self.assertTrue(version["files"])
 
-    def test_index_partitions_protocols_for_old_and_new_clients(self):
+    def test_single_index_array_branches_on_explicit_protocol(self):
         self.build()
         index = json.loads((self.output / "connectors/index.json").read_text(encoding="utf-8"))
-        # Old clients read the OpenAPI view only: every entry keeps the v1
-        # shape with baseUrl, capabilities, and files, so Billing stays
-        # installable without a client update.
-        self.assert_old_client_view(index)
-        self.assertEqual(sorted(entry["id"] for entry in index["connectors"]), ["billing"])
-        # New clients read the additive mcp array alongside it and can tell
-        # the two protocols apart.
-        self.assertEqual(sorted(entry["id"] for entry in index["mcp"]), ["demo-mcp"])
-        mcp = index["mcp"][0]["versions"][0]
-        self.assertEqual(mcp["protocol"], "mcp")
+        # One non-empty array, two explicit entry-level protocols: clients
+        # distinguish them by the entry protocol, and version entries carry
+        # no protocol of their own.
+        self.assert_single_array_client_view(index)
+        self.assertEqual(sorted(entry["id"] for entry in index["connectors"]),
+                         ["billing", "demo-mcp"])
+        billing = next(entry for entry in index["connectors"] if entry["id"] == "billing")
+        demo = next(entry for entry in index["connectors"] if entry["id"] == "demo-mcp")
+        self.assertEqual(billing["protocol"], "openapi3")
+        self.assertEqual(demo["protocol"], "mcp")
+        mcp = demo["versions"][0]
         self.assertEqual(mcp["transport"], "stdio")
         self.assertEqual(mcp["plugin"], {"id": "demo-plugin", "version": "1.2.3"})
         self.assertEqual(mcp["requires"]["capabilities"], ["mcp", "mcp-stdio"])
         self.assertEqual(mcp["permissions"], ["tools"])
         for forbidden in ("baseUrl", "auth", "operations"):
             self.assertNotIn(forbidden, mcp)
-        openapi = index["connectors"][0]["versions"][0]
-        self.assertEqual(openapi["protocol"], "openapi3")
-        self.assertNotEqual(openapi["protocol"], mcp["protocol"])
+        openapi = billing["versions"][0]
+        self.assertEqual(openapi["auth"], {"type": "bearer"})
+        for forbidden in ("transport", "plugin"):
+            self.assertNotIn(forbidden, openapi)
+        self.assertNotEqual(billing["protocol"], demo["protocol"])
 
     def test_pages_distinguish_protocols_in_the_mixed_catalog(self):
         self.build()
@@ -278,8 +290,8 @@ class ConnectorCatalogTests(unittest.TestCase):
 
     def test_index_digests_detect_tampering_across_protocols(self):
         first = self.build()
-        for view in (first["connectors"], first["mcp"]):
-            published = view[0]["versions"][0]["files"][0]
+        for entry in first["connectors"]:
+            published = entry["versions"][0]["files"][0]
             target = self.output / "connectors" / published["path"]
             target.write_bytes(b"tampered bytes\n")
             digest = hashlib.sha256(target.read_bytes()).hexdigest()
@@ -290,12 +302,27 @@ class ConnectorCatalogTests(unittest.TestCase):
         source = self.connectors / "demo-mcp/1.0.0/README.md"
         source.write_text(DESCRIPTION + "changed\n", encoding="utf-8")
         second = self.build()
-        self.assertNotEqual(second["mcp"][0]["versions"][0]["files"][1]["sha256"],
-                            first["mcp"][0]["versions"][0]["files"][1]["sha256"])
+        first_mcp = next(e for e in first["connectors"] if e["id"] == "demo-mcp")
+        second_mcp = next(e for e in second["connectors"] if e["id"] == "demo-mcp")
+        self.assertNotEqual(second_mcp["versions"][0]["files"][1]["sha256"],
+                            first_mcp["versions"][0]["files"][1]["sha256"])
 
     def test_rejects_invalid_mcp_catalog_before_publishing(self):
         self.add_mcp_version(plugin_version="latest")
         with self.assertRaises(ValueError):
+            self.build()
+
+    def test_rejects_mcp_only_official_catalog(self):
+        shutil.rmtree(self.connectors / "billing")
+        with self.assertRaisesRegex(ValueError, "at least one openapi3"):
+            self.build()
+
+    def test_rejects_same_id_switching_protocol_before_publishing(self):
+        self.write(self.connectors / "billing/2.0.0/connector.yaml", MCP_MANIFEST.replace(
+            "id: demo-mcp", "id: billing").replace("version: 1.0.0", "version: 2.0.0"))
+        self.write(self.connectors / "billing/2.0.0/README.md", DESCRIPTION)
+        (self.connectors / "billing/2.0.0/openapi.yaml").unlink()
+        with self.assertRaisesRegex(ValueError, "switches protocol"):
             self.build()
 
     def test_generator_build_spawns_no_subprocess(self):
@@ -305,8 +332,12 @@ class ConnectorCatalogTests(unittest.TestCase):
         with mock.patch.multiple("subprocess", run=forbidden, Popen=forbidden,
                                  check_output=forbidden, check_call=forbidden):
             catalog = self.build()
-        self.assertEqual(len(catalog["connectors"][0]["versions"]), 3)
-        self.assertEqual(len(catalog["mcp"][0]["versions"]), 1)
+        self.assertEqual(sorted(entry["id"] for entry in catalog["connectors"]),
+                         ["billing", "demo-mcp"])
+        billing = next(entry for entry in catalog["connectors"] if entry["id"] == "billing")
+        demo = next(entry for entry in catalog["connectors"] if entry["id"] == "demo-mcp")
+        self.assertEqual(len(billing["versions"]), 3)
+        self.assertEqual(len(demo["versions"]), 1)
 
 
 if __name__ == "__main__":

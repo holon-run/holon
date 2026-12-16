@@ -10,10 +10,10 @@ Generated surfaces (per locale for pages, single copy for data):
 - ``/connectors/``            searchable directory page
 - ``/connectors/<id>/``       shareable service detail page
 - ``/connectors/index.json``  version-1 index with per-file size and SHA-256,
-                              protocol-partitioned: ``connectors`` keeps the
-                              OpenAPI 3 view older clients install from, and
-                              the additive ``mcp`` array carries MCP stdio
-                              definitions for newer clients
+                              protocol-branched: one non-empty ``connectors``
+                              array where every entry declares its protocol
+                              explicitly; there is no top-level ``mcp`` array
+                              and no compatibility fallback
 - ``/connectors/<id>/<version>/<file>`` byte-identical fixed resources
 
 The catalog distributes declarative data only. MCP definitions declare a
@@ -102,21 +102,11 @@ def version_files(version_dir: Path, connector_id: str, version: str) -> list:
 
 
 def display_connectors(catalog: dict) -> list:
-    """Merge the protocol-partitioned index arrays into one display list."""
-    merged = {}
-    for entries in (catalog.get("connectors", []), catalog.get("mcp", [])):
-        for connector in entries:
-            record = merged.setdefault(connector["id"], {
-                "id": connector["id"], "name": connector["name"],
-                "summary": connector["summary"], "versions": [],
-            })
-            latest = record["versions"][-1]["version"] if record["versions"] else None
-            if latest is None or version_key(latest) <= version_key(connector["versions"][-1]["version"]):
-                record["name"], record["summary"] = connector["name"], connector["summary"]
-            record["versions"].extend(connector["versions"])
-    for record in merged.values():
-        record["versions"].sort(key=lambda version: version_key(version["version"]))
-    return [merged[key] for key in sorted(merged)]
+    """One record per connector id; the single index array is already merged."""
+    connectors = sorted(catalog["connectors"], key=lambda connector: connector["id"])
+    for connector in connectors:
+        connector["versions"].sort(key=lambda version: version_key(version["version"]))
+    return connectors
 
 
 def read_catalog(repo: Path, sha: str) -> dict:
@@ -124,21 +114,25 @@ def read_catalog(repo: Path, sha: str) -> dict:
         raise ValueError("source SHA must be a full lowercase commit SHA")
     VALIDATOR.validate_catalog(repo / "connectors")
     root = repo / "connectors"
-    openapi_connectors = []
-    mcp_connectors = []
+    connectors = []
     for connector_id in sorted(entry.name for entry in root.iterdir() if entry.is_dir()):
-        openapi_versions = []
-        mcp_versions = []
+        versions = []
         manifests = {}
+        protocol = None
         for version in sorted((path.name for path in (root / connector_id).iterdir()), key=version_key):
             version_dir = root / connector_id / version
             manifest = YAML.parse_file(version_dir / "connector.yaml")
             manifests[version] = manifest
-            entry = {
-                "version": version,
-                "protocol": manifest["protocol"],
-            }
-            if manifest["protocol"] == "openapi3":
+            if protocol is None:
+                protocol = manifest["protocol"]
+            elif manifest["protocol"] != protocol:
+                # Unreachable after validate_catalog enforces protocol fixity
+                # per id; kept explicit so the generator contract is total.
+                raise ValueError(
+                    f"connectors/{connector_id}: versions switch protocol "
+                    f"({protocol} -> {manifest['protocol']}); publish a new id instead")
+            entry = {"version": version}
+            if protocol == "openapi3":
                 # The restricted YAML reader returns strings. The validated
                 # `sensitive: true` flag must be a boolean in the public index.
                 for field in manifest["auth"].get("fields", []):
@@ -152,36 +146,32 @@ def read_catalog(repo: Path, sha: str) -> dict:
             entry["requires"] = manifest["requires"]
             entry["description"] = manifest.get("description", "README.md")
             entry["files"] = version_files(version_dir, connector_id, version)
-            if manifest["protocol"] == "openapi3":
+            if protocol == "openapi3":
                 entry["operations"] = operations(schema)
             else:
                 for optional in ("config", "credentials", "permissions"):
                     if optional in manifest:
                         entry[optional] = manifest[optional]
             entry["sourcePath"] = f"connectors/{connector_id}/{version}"
-            (openapi_versions if manifest["protocol"] == "openapi3"
-             else mcp_versions).append(entry)
-        for versions, target in ((openapi_versions, openapi_connectors),
-                                 (mcp_versions, mcp_connectors)):
-            if not versions:
-                continue
-            latest = manifests[versions[-1]["version"]]
-            target.append({
-                "id": connector_id,
-                "name": latest["name"],
-                "summary": latest["summary"],
-                "versions": versions,
-            })
-    if not openapi_connectors and not mcp_connectors:
+            versions.append(entry)
+        latest = manifests[versions[-1]["version"]]
+        connectors.append({
+            "id": connector_id,
+            "name": latest["name"],
+            "summary": latest["summary"],
+            "protocol": protocol,
+            "versions": versions,
+        })
+    if not connectors:
         raise ValueError("official connector catalog is empty")
-    catalog = {"schema": 1, "basePath": "/connectors/",
-               "source": {"repo": "holon-run/holon", "ref": sha, "sha": sha},
-               "connectors": openapi_connectors}
-    if mcp_connectors:
-        # Additive protocol partition: stage-2 clients read `connectors` only
-        # and ignore unknown top-level index fields.
-        catalog["mcp"] = mcp_connectors
-    return catalog
+    if not any(connector["protocol"] == "openapi3" for connector in connectors):
+        # Content rule for the official site, not a schema limit: one protocol
+        # may express a pure MCP catalog, but holon.run also publishes OpenAPI.
+        raise ValueError("official connector catalog must publish at least "
+                         "one openapi3 connector")
+    return {"schema": 1, "basePath": "/connectors/",
+            "source": {"repo": "holon-run/holon", "ref": sha, "sha": sha},
+            "connectors": connectors}
 
 
 def render_directory(catalog: dict, locale: str) -> str:
@@ -199,9 +189,10 @@ def render_directory(catalog: dict, locale: str) -> str:
         '<div class="connector-directory">',
         f'<h1>{title}</h1><p>{escape(summary)}</p>',
     ]
+    connectors = catalog["connectors"]
     sections = [
-        ("openapi3", catalog.get("connectors", [])),
-        ("mcp", catalog.get("mcp", [])),
+        ("openapi3", [c for c in connectors if c["protocol"] == "openapi3"]),
+        ("mcp", [c for c in connectors if c["protocol"] == "mcp"]),
     ]
     sections = [(protocol, entries) for protocol, entries in sections if entries]
     for protocol, entries in sections:
@@ -250,10 +241,10 @@ def render_detail(catalog: dict, connector: dict, locale: str) -> str:
             escape(capability) for capability in version["requires"]["capabilities"]
         )
         facts = [
-            f'<dt>{"协议" if zh else "Protocol"}</dt><dd><code>{escape(version["protocol"])}</code></dd>',
+            f'<dt>{"协议" if zh else "Protocol"}</dt><dd><code>{escape(connector["protocol"])}</code></dd>',
         ]
         tail = []
-        if version["protocol"] == "openapi3":
+        if connector["protocol"] == "openapi3":
             facts.append(
                 f'<dt>{"目标地址" if zh else "Base URL"}</dt><dd><code>{escape(version["baseUrl"])}</code></dd>')
             facts.append(

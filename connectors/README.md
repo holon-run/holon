@@ -108,10 +108,17 @@ requires:
 - `permissions` declares the required MCP feature areas (`tools`,
   `resources`, `prompts`); changes across versions are re-confirmed by the
   operator.
-- The published index stays backward compatible: `/connectors/index.json`
-  keeps the OpenAPI 3 view in `connectors` that existing clients install
-  from, and MCP definitions are published in the additive `mcp` array that
-  newer clients read alongside it.
+- The published index is a single list: `/connectors/index.json` keeps
+  `schema: 1` with one non-empty `connectors` array in which every entry
+  declares its `protocol` explicitly. There is no top-level `mcp` array and
+  no compatibility fallback (schema v1 was never released). A connector id
+  keeps one protocol across all of its versions, so switching protocol
+  requires a new id, and required capabilities are closed per protocol:
+  `openapi3` entries may require only `http`/`openapi3`, while `mcp`
+  entries require exactly `mcp` and `mcp-stdio`. The official site must
+  also publish at least one OpenAPI entry (a content rule, not a schema
+  limit): a pure MCP directory is expressible but cannot be the whole
+  official catalog.
 
 Real plugin presets migrate into this catalog in stage 6; until then MCP
 fixtures live only in the CI tests.

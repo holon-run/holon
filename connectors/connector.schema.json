@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://holon.run/connectors/connector.schema.json",
   "title": "Holon connector manifest (format v1)",
-  "description": "Declarative connector definition checked into connectors/<id>/<version>/connector.yaml. Protocol-specific: an openapi3 definition targets an HTTP service; an mcp definition targets a stdio plugin that the client resolves through its built-in audited mapping. Distributes data only: no executable code, no commands, no arguments, no download URLs, no environment variables, no credentials, no floating versions.",
+  "description": "Declarative connector definition checked into connectors/<id>/<version>/connector.yaml. Protocol-specific: an openapi3 definition targets an HTTP service; an mcp definition targets a stdio plugin that the client resolves through its built-in audited mapping. A connector id keeps one protocol across all of its versions, and required capabilities are closed per protocol: openapi3 may require only 'http' and 'openapi3', while mcp requires exactly 'mcp' and 'mcp-stdio'. Distributes data only: no executable code, no commands, no arguments, no download URLs, no environment variables, no credentials, no floating versions.",
   "type": "object",
   "oneOf": [
     { "$ref": "#/$defs/openapi3Manifest" },
@@ -41,13 +41,23 @@
       "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$",
       "not": { "enum": ["secret", "material", "token", "username", "password", "access_token", "refresh_token"] }
     },
-    "capabilities": {
+    "openapi3Capabilities": {
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
       "items": {
-        "enum": ["http", "openapi3", "mcp", "mcp-stdio"],
-        "description": "Client capability required to use this connector."
+        "enum": ["http", "openapi3"],
+        "description": "Client capability required to use this connector; closed to the OpenAPI 3 HTTP protocol."
+      }
+    },
+    "mcpCapabilities": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": {
+        "enum": ["mcp", "mcp-stdio"],
+        "description": "An mcp definition requires exactly the mcp and mcp-stdio client capabilities."
       }
     },
     "openapi3Manifest": {
@@ -114,7 +124,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["capabilities"],
-          "properties": { "capabilities": { "$ref": "#/$defs/capabilities" } }
+          "properties": { "capabilities": { "$ref": "#/$defs/openapi3Capabilities" } }
         }
       }
     },
@@ -204,12 +214,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["capabilities"],
-          "properties": { "capabilities": { "$ref": "#/$defs/capabilities" } },
-          "allOf": [
-            { "properties": { "capabilities": { "contains": { "const": "mcp" } } } },
-            { "properties": { "capabilities": { "contains": { "const": "mcp-stdio" } } } }
-          ],
-          "description": "An mcp definition must require the mcp and mcp-stdio client capabilities."
+          "properties": { "capabilities": { "$ref": "#/$defs/mcpCapabilities" } }
         }
       }
     }

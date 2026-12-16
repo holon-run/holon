@@ -74,8 +74,10 @@ directory page is present in the search index.
 ## Protocol partition and MCP stdio definitions (stage 5)
 
 Stage 5 ([#5460](https://github.com/holon-run/holon/issues/5460)) extends
-the on-disk contract and the website publication to a second protocol
-without changing what existing clients read.
+the on-disk contract and the website publication to a second protocol.
+Schema v1 was never released and has no real users, so the published index
+keeps a single protocol-branched list with no compatibility fallback
+(operator ruling of 2026-12-16).
 
 - `protocol: mcp` + `transport: stdio` manifests declare a trusted plugin
   id with an exact plugin version, typed config fields, credential slots,
@@ -90,15 +92,18 @@ without changing what existing clients read.
   environments, or package managers fail with an explicit error. Catalog
   validation and the isolated build spawn zero subprocesses; git is used
   only by the CLI history mode and the release SHA lookup.
-- Index partition: `/connectors/index.json` keeps schema v1 with the
-  OpenAPI 3 view in `connectors`. The stage-2 client requires a non-empty
-  `baseUrl` on every entry of that array and rejects unknown protocols at
-  install, so MCP entries can never join it. MCP definitions are published
-  in the additive top-level `mcp` array; the stage-2 client's index parser
-  ignores unknown top-level fields, so it keeps discovering and installing
-  OpenAPI connectors (for example Billing) without an update. Newer
-  clients read both arrays and can search and distinguish the two
-  protocols.
+- Index contract: `/connectors/index.json` keeps schema v1 with a single
+  non-empty `connectors` array; every entry declares its `protocol`
+  explicitly (`openapi3` or `mcp`), version entries follow the entry
+  protocol, and there is no top-level `mcp` array, no dual index, and no
+  compatibility fallback. A connector id keeps one protocol across all
+  versions, so switching protocol requires a new id; the validator rejects
+  a same-id protocol switch and the generator fails the build on one.
+  Required capabilities are closed per protocol: `openapi3` may require
+  only `http`/`openapi3`, `mcp` requires exactly `mcp` and `mcp-stdio`.
+  The official whole-site build additionally rejects an MCP-only catalog
+  (at least one OpenAPI entry is a content rule, not a schema limit),
+  while a single protocol may still express a pure MCP directory.
 - The directory and detail pages render both protocols, partitioned by
   protocol headings when the catalog is mixed, and the bundle check
   verifies MCP pages and per-file sizes and SHA-256 digests exactly like
