@@ -1176,12 +1176,26 @@ async fn deletion_handoff_rolls_back_and_restart_only_reconciles_old_intents() -
     git(&["init", "-q"]);
     git(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "fixture"]);
     let db = host.runtime_db();
-    for name in ["after-git", "before-git", "pending", "replacement", "missing"] {
+    for name in ["after-git", "before-git", "pending", "replacement", "missing", "sole-occupancy"] {
         let path = dir.path().join(name);
         git(&["worktree", "add", "-b", name, path.to_str().unwrap()]);
         let mut root = register_deletion_worktree_fixture(&host, &child, &repo, &path);
         root.execution_root_id = name.to_owned();
+        if name == "sole-occupancy" {
+            root.worktree = None;
+        }
         db.execution_root_entries().upsert(&root)?;
+        if name == "sole-occupancy" {
+            db.workspace_occupancies().upsert(&crate::types::WorkspaceOccupancyRecord {
+                occupancy_id: "only".into(),
+                execution_root_id: root.execution_root_id,
+                workspace_id: root.workspace_id,
+                holder_agent_id: agent.clone(),
+                access_mode: crate::system::WorkspaceAccessMode::ExclusiveWrite,
+                acquired_at: Utc::now(),
+                released_at: None,
+            })?;
+        }
     }
     let (_, job, _) = host.begin_public_agent_deletion(agent, false, "operator").await?;
     assert!(handoff::transfer_fixture(db, &job).is_err(), "exit is not settled");
@@ -1200,7 +1214,9 @@ async fn deletion_handoff_rolls_back_and_restart_only_reconciles_old_intents() -
     }
     handoff::transfer_fixture(db, &job)?;
     handoff::transfer_fixture(db, &job)?;
-    assert_eq!(db.deletion_resource_counts(&job.deletion_id)?.unwrap().pending, 5);
+    assert_eq!(db.deletion_resource_counts(&job.deletion_id)?.unwrap().pending, 6);
+    assert!(db.workspace_occupancies().latest_all()?.iter()
+        .all(|o| o.holder_agent_id != *agent || o.released_at.is_some()));
     assert!(db.execution_root_entries().get("pending")?.unwrap().worktree.unwrap()
         .authorized_agent_ids.is_empty());
     assert!(host.operator_deletion_resources(None)?.is_empty());
@@ -1221,13 +1237,15 @@ async fn deletion_handoff_rolls_back_and_restart_only_reconciles_old_intents() -
     let restarted = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
     restarted.dispatch_deletion_resources(None);
     let rows = settled_deletion_resources(&restarted, &job.deletion_id, child.incarnation).await;
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 6);
     assert_eq!(rows[0].status, "removed", "{rows:?}");
     assert_eq!(rows[0].attempt_id.as_deref(), Some("after-git"));
     assert_eq!(rows[1].status, "retained");
     assert_eq!(rows[2].reason.as_deref(), Some("path_missing"));
     assert_eq!(rows[3].status, "removed");
     assert_eq!(rows[4].reason.as_deref(), Some("generation_unproven"));
+    assert_eq!(rows[5].reason.as_deref(), Some("ownership_unproven"));
+    assert!(dir.path().join("sole-occupancy").exists());
     assert!(dir.path().join("replacement").exists());
     assert!(dir.path().join("before-git").exists());
     assert!(!dir.path().join("pending").exists());
@@ -1394,6 +1412,24 @@ printf 'token\0/\0'
         );
     }
     host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn deletion_cannot_recursively_remove_a_linked_checkout_in_disposable_home_scratch() -> Result<()> {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "cleanup-linked-scratch");
+    let path = host.agent_data_dir(&child.agent_id).join("tmp/linked");
+    fs::create_dir_all(&path)?;
+    fs::write(path.join(".git"), "gitdir: unavailable")?;
+    fs::write(path.join("artifact"), "keep")?;
+    let (_, job, _) = host.begin_public_agent_deletion(&child.agent_id, false, "operator").await?;
+    let error = host.execute_deletion_job(job).await.unwrap_err();
+    assert!(error.to_string().contains("linked checkout"), "{error:#}");
+    assert_eq!(fs::read_to_string(path.join("artifact"))?, "keep");
+    assert!(host.operator_deletion_resources(None)?.is_empty());
+    host.shutdown().await?;
+    Ok(())
 }
 
 #[cfg(holon_lib_test_shard = "d")]

@@ -1244,7 +1244,7 @@ impl RuntimeHost {
             AgentDeletionPhase::Workspace => self.deletion_phase_workspace(job, policy).await,
             AgentDeletionPhase::Archive => self.deletion_phase_archive(agent_id, job).await,
             AgentDeletionPhase::Index => self.deletion_phase_index(agent_id).await,
-            AgentDeletionPhase::Home => self.deletion_phase_home(agent_id, policy).await,
+            AgentDeletionPhase::Home => self.deletion_phase_home(job, policy).await,
             AgentDeletionPhase::Finalize => {
                 unreachable!("finalize uses the atomic repository path")
             }
@@ -1874,13 +1874,7 @@ impl RuntimeHost {
         policy: AgentDeletionPolicy,
     ) -> Result<()> {
         let agent_id = job.agent_id.as_str();
-        if self.runtime_db().transaction(|tx| {
-            Ok(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM deletion_handoffs WHERE deletion_id=?1)",
-                [&job.deletion_id],
-                |r| r.get::<_, bool>(0),
-            )?)
-        })? {
+        if self.has_resource_policy(job)? {
             anyhow::ensure!(
                 self.deletion_runtime_absent(agent_id).await,
                 "agent exit not confirmed"
@@ -2015,8 +2009,23 @@ impl RuntimeHost {
         Ok(())
     }
 
+    fn has_resource_policy(&self, job: &AgentDeletionJob) -> Result<bool> {
+        self.runtime_db().with_read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM deletion_handoffs WHERE deletion_id=?1)",
+                [&job.deletion_id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// Home: rename agent home to trash then delete.
-    async fn deletion_phase_home(&self, agent_id: &str, policy: AgentDeletionPolicy) -> Result<()> {
+    async fn deletion_phase_home(
+        &self,
+        job: &AgentDeletionJob,
+        policy: AgentDeletionPolicy,
+    ) -> Result<()> {
+        let agent_id = job.agent_id.as_str();
         let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
         let data_dir = self.agent_data_dir(agent_id);
         // Refuse to delete anything that is not a runtime-managed directory:
@@ -2025,14 +2034,22 @@ impl RuntimeHost {
         let agents_root = self.config().data_dir.join("agents");
         // Rename to a trash name first to avoid partial-state visibility.
         let trash_dir = self.resolve_agent_home_trash_dir(agent_id, policy)?;
-        for root in self.runtime_db().execution_root_entries().latest_all()? {
-            anyhow::ensure!(
-                root.removed_at.is_some()
-                    || root.root_kind != WorkspaceProjectionKind::GitWorktreeRoot
-                    || !(root.filesystem_path.starts_with(&data_dir)
-                        || root.filesystem_path.starts_with(&trash_dir)),
-                "agent home contains a registered linked checkout"
-            );
+        if self.has_resource_policy(job)? {
+            for root in self.runtime_db().execution_root_entries().latest_all()? {
+                anyhow::ensure!(
+                    root.removed_at.is_some()
+                        || root.root_kind != WorkspaceProjectionKind::GitWorktreeRoot
+                        || !(root.filesystem_path.starts_with(&data_dir)
+                            || root.filesystem_path.starts_with(&trash_dir)),
+                    "agent home contains a registered linked checkout"
+                );
+            }
+            for home in [&data_dir, &trash_dir] {
+                if agent_home_present(home)? {
+                    ensure_deletable_agent_home(home, &agents_root)?;
+                    ensure_no_linked_checkout(home)?;
+                }
+            }
         }
         if !agent_home_present(&data_dir)? {
             // The home is already gone, but a previous attempt may have
@@ -2329,6 +2346,28 @@ fn deletion_retry_delay(job: &AgentDeletionJob) -> Duration {
         u128::from(stable_hash) % (jitter_bound + 1)
     };
     Duration::from_millis(u64::try_from(base_millis + jitter).unwrap_or(u64::MAX))
+}
+
+// Even an unregistered linked checkout in disposable scratch must not be
+// recursively removed. Inspect directory entries only; never follow links
+// or invoke Git during identity deletion.
+fn ensure_no_linked_checkout(home: &Path) -> Result<()> {
+    let mut pending = vec![home.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else {
+                anyhow::ensure!(
+                    entry.file_name() != ".git",
+                    "agent home contains a possible linked checkout"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate that an agent home path is safe to delete: it must be a real

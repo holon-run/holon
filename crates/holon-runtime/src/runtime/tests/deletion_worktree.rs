@@ -398,6 +398,17 @@ async fn deletion_retention_survives_persistence_and_stale_cleanup_detail() {
     assert_eq!(worktree["retained_for_review"], true);
     assert_eq!(worktree["cleanup_owner_task_id"], task.id);
     assert_eq!(worktree["auto_cleaned_up"], false);
+    assert!(fixture
+        .runtime
+        .inner
+        .runtime_db
+        .transaction(
+            |tx| crate::runtime_db::agent_deletion_cleanup::handoff::task_retained(
+                tx,
+                &fixture.root
+            )
+        )
+        .unwrap());
 
     let mut stale_detail = fixture.task.detail.unwrap();
     let cleanup = cleanup_with_original_owner(&fixture.runtime, &task.id, &mut stale_detail).await;
