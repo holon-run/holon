@@ -1495,6 +1495,7 @@ fn commit_package_switch(
             "plugin_change": diff.plugin_change,
             "permissions_change": diff.permissions_change,
             "credential_slots_change": diff.credential_slots_change,
+            "config_change": diff.config_change,
         });
         let final_diff = diff.clone();
         connectors::save_audited_connector_change(state, None, audit, || {

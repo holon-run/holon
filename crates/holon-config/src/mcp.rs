@@ -113,6 +113,11 @@ impl ConnectorConfigFile {
                     "MCP installation '{explicit_id}' is not configured, disabled, or not an MCP connector"
                 )));
             };
+            if !installation.transport.launch_permitted() {
+                return Err(McpBindingError::SourceUnavailable(format!(
+                    "MCP stdio package '{explicit_id}' has not been approved for launch; approve it explicitly before launching"
+                )));
+            }
             let matching_grants: Vec<&McpEventBindingConfigFile> = self
                 .bindings_for_agent_instance(agent_id, explicit_id)
                 .flat_map(|grant| grant.events.iter())
@@ -139,11 +144,9 @@ impl ConnectorConfigFile {
 
         let mut candidate_ids = BTreeSet::new();
         for grant in self.bindings.iter().filter(|g| g.matches_agent(agent_id)) {
-            if !self
-                .instances
-                .get(&grant.connector_id)
-                .is_some_and(|cfg| cfg.enabled && cfg.transport.supports_mcp())
-            {
+            if !self.instances.get(&grant.connector_id).is_some_and(|cfg| {
+                cfg.enabled && cfg.transport.supports_mcp() && cfg.transport.launch_permitted()
+            }) {
                 continue;
             }
             if grant.events.iter().any(|ev| ev.event_name == event_name) {
@@ -198,6 +201,11 @@ impl ConnectorConfigFile {
                 "agent '{agent_id}' is not granted tool '{tool_name}' on installation '{installation_id}'"
             )));
         }
+        if !installation.transport.launch_permitted() {
+            return Err(McpBindingError::SourceUnavailable(format!(
+                "MCP stdio package '{installation_id}' has not been approved for launch; approve it explicitly before launching"
+            )));
+        }
         Ok(installation)
     }
 
@@ -241,6 +249,11 @@ impl ConnectorConfigFile {
                 "agent '{agent_id}' has no tool bindings on installation '{installation_id}'"
             )));
         }
+        if !installation.transport.launch_permitted() {
+            return Err(McpBindingError::SourceUnavailable(format!(
+                "MCP stdio package '{installation_id}' has not been approved for launch; approve it explicitly before launching"
+            )));
+        }
         Ok((installation, if wildcard { None } else { Some(allowed) }))
     }
 
@@ -251,7 +264,7 @@ impl ConnectorConfigFile {
             let Some(installation) = self
                 .instances
                 .get(&grant.connector_id)
-                .filter(|cfg| cfg.enabled)
+                .filter(|cfg| cfg.enabled && cfg.transport.launch_permitted())
             else {
                 continue;
             };
@@ -717,6 +730,20 @@ impl ConnectorTransportConfigFile {
     /// an MCP stdio package).
     pub fn supports_mcp(&self) -> bool {
         self.is_mcp() || self.is_mcp_package()
+    }
+
+    /// True when this transport is permitted to launch/connect at runtime.
+    /// MCP stdio packages require explicit operator `allow_launch = true`;
+    /// all other transports do not carry a separate launch-approval gate.
+    pub fn launch_permitted(&self) -> bool {
+        !self.is_mcp_package()
+            || matches!(
+                self,
+                Self::Package {
+                    allow_launch: true,
+                    ..
+                }
+            )
     }
 
     pub fn kind_str(&self) -> &'static str {

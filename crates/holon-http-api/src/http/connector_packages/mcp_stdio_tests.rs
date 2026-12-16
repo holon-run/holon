@@ -630,3 +630,549 @@ async fn mixed_catalog_discovers_both_protocols_and_installs_billing_and_mcp_lif
         .instances
         .contains_key("other-manual-mcp"));
 }
+
+#[cfg(unix)]
+fn write_executable_mcp_fixture(path: &std::path::Path, spawn_log: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+SPAWN_LOG = {spawn_log:?}
+with open(SPAWN_LOG, "a", encoding="utf-8") as fh:
+    fh.write(f"spawn pid={{os.getpid()}} level={{os.environ.get('DEMO_LOG_LEVEL', '')}}\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "server/discover":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {{"tools": {{}}, "extensions": {{"io.modelcontextprotocol/events": {{}}}}}},
+                "serverInfo": {{"name": "demo-mcp-fixture", "version": "1.2.3"}},
+            }},
+        }})
+    elif method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": "2025-11-25",
+                "capabilities": {{"tools": {{}}, "extensions": {{"io.modelcontextprotocol/events": {{}}}}}},
+                "serverInfo": {{"name": "demo-mcp-fixture", "version": "1.2.3"}},
+            }},
+        }})
+    elif method in ("notifications/initialized", "notifications/cancelled"):
+        continue
+    elif method == "tools/list":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "tools": [{{"name": "ping", "inputSchema": {{"type": "object"}}}}],
+            }},
+        }})
+    elif method == "tools/call":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "isError": False,
+                "content": [{{"type": "text", "text": "pong"}}],
+                "structuredContent": {{"level": os.environ.get("DEMO_LOG_LEVEL", "")}},
+            }},
+        }})
+    elif method == "events/list":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "events": [{{"name": "demo.ping", "inputSchema": {{"type": "object"}}, "delivery": ["poll"]}}],
+            }},
+        }})
+    elif method == "events/poll":
+        cursor = params.get("cursor")
+        events = []
+        if cursor is None:
+            events = [{{
+                "eventId": "ev-1",
+                "name": "demo.ping",
+                "timestamp": "2026-12-16T18:00:00Z",
+                "cursor": "c1",
+                "data": {{"ok": True}},
+                "_meta": {{"io.holon.inbox": {{"summary": "ping 1", "wakeClass": "record_only"}}}},
+            }}]
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{"events": events, "cursor": "c1", "truncated": False}},
+        }})
+    else:
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {{"code": -32601, "message": f"unknown method {{method}}"}},
+        }})
+"#,
+        spawn_log = spawn_log.display().to_string(),
+    );
+    fs::write(path, script.as_bytes()).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+    sha256_hex(script.as_bytes())
+}
+
+#[cfg(unix)]
+fn count_spawn_lines(path: &std::path::Path) -> usize {
+    fs::read_to_string(path)
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn revoking_launch_approval_via_config_edit_evicts_pooled_sessions_and_stops_subscription_workers(
+) {
+    let _origin_lock = lock_origin().await;
+    let home = tempdir().unwrap();
+    let spawn_log = home.path().join("spawns.log");
+    let plugin_bin = home.path().join("demo-mcp-plugin.py");
+    let sha_v1 = write_executable_mcp_fixture(&plugin_bin, &spawn_log);
+
+    let (origin, _counter, server_handle) = serve_catalog(mixed_index(), mixed_files()).await;
+    let _origin_guard = OriginGuard::new(&origin);
+    let state = test_state(home.path());
+    let app = router(state.clone());
+
+    let _plugin_guard = register_test_trusted_plugins(
+        home.path(),
+        vec![TrustedPluginEntry {
+            id: "demo-plugin".into(),
+            version: "1.2.3".into(),
+            program: plugin_bin.clone(),
+            fixed_args: vec![],
+            verified_file: plugin_bin.clone(),
+            integrity_sha256: sha_v1,
+            allowed_config: BTreeMap::from([(
+                "logLevel".into(),
+                TrustedConfigMapping {
+                    field_type: McpConfigFieldType::Enum,
+                    allowed_values: Some(vec!["debug".into(), "info".into()]),
+                    env_var: "DEMO_LOG_LEVEL".into(),
+                },
+            )]),
+            allowed_credentials: BTreeMap::from([(
+                "apiToken".into(),
+                TrustedCredentialMapping {
+                    env_var: "DEMO_API_TOKEN".into(),
+                    required: true,
+                },
+            )]),
+            allowed_permissions: BTreeSet::from([McpPermission::Tools]),
+            install_hint: "prepare demo-plugin@1.2.3 locally".into(),
+        }],
+    );
+
+    write_credential_profile_at(
+        &credential_store_path(home.path()),
+        "mcp-prof",
+        CredentialProfileFile {
+            kind: CredentialKind::ApiKey,
+            material: String::new(),
+            username: None,
+            password: None,
+            fields: BTreeMap::from([("apiToken".into(), "fake-token".into())]),
+            headers: BTreeMap::new(),
+            http_binding: None,
+            oauth: None,
+        },
+    )
+    .unwrap();
+
+    let (status, _) = request_json(
+        &app,
+        "POST",
+        "/api/control/connector-packages/install",
+        Some(r#"{"id":"demo-mcp","version":"1.0.0"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/demo-mcp-inst",
+        Some(
+            &json!({
+                "enabled": true,
+                "transport": "package",
+                "source": "official",
+                "id": "demo-mcp",
+                "version": "1.0.0",
+                "credential_profile": "mcp-prof",
+                "config": {"logLevel": "info"},
+                "idle_ttl_secs": 300,
+                "min_poll_interval_ms": 100,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = request_json(
+        &app,
+        "PUT",
+        "/api/control/agents/default/connectors/demo-mcp-inst/binding",
+        Some(
+            &json!({
+                "tools": ["ping"],
+                "events": [{"event_name": "demo.ping", "allowed_delivery": ["poll"]}],
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Before approval: instance is hidden from bound list and subscription/tool calls fail closed.
+    assert!(state
+        .host
+        .mcp_list_installations("default")
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(state
+        .host
+        .mcp_add_subscription(
+            "default",
+            holon_runtime::mcp::McpSubscriptionAddRequest {
+                event_name: "demo.ping".into(),
+                connector_id: Some("demo-mcp-inst".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .is_err());
+    assert_eq!(count_spawn_lines(&spawn_log), 0);
+
+    // Approve launch, establish both an active pooled tool session and an active poll worker.
+    let (status, _) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/demo-mcp-inst/launch-approval",
+        Some(r#"{"allow_launch":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let outcome = state
+        .host
+        .mcp_call_tool("default", "demo-mcp-inst", "ping", None)
+        .await
+        .expect("approved MCP tool call succeeds");
+    assert_eq!(outcome.structured_content, Some(json!({"level": "info"})));
+    assert_eq!(state.host.mcp_list_sessions().await.len(), 1);
+
+    let sub = state
+        .host
+        .mcp_add_subscription(
+            "default",
+            holon_runtime::mcp::McpSubscriptionAddRequest {
+                event_name: "demo.ping".into(),
+                connector_id: Some("demo-mcp-inst".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("approved MCP subscription starts");
+    // Wait briefly so the poll worker connects and ingests the first poll batch.
+    for _ in 0..30 {
+        let summary = state
+            .host
+            .mcp_subscription_status("default", &sub.binding_id)
+            .await
+            .unwrap();
+        if summary.remote_checkpoint.as_deref() == Some("c1") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Editing config revokes launch approval and must immediately evict pooled sessions & stop workers.
+    let (status, updated) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/demo-mcp-inst",
+        Some(
+            &json!({
+                "enabled": true,
+                "transport": "package",
+                "source": "official",
+                "id": "demo-mcp",
+                "version": "1.0.0",
+                "credential_profile": "mcp-prof",
+                "config": {"logLevel": "debug"},
+                "allow_launch": false,
+                "idle_ttl_secs": 300,
+                "min_poll_interval_ms": 100,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["allow_launch"], false);
+
+    // Pooled tool session was evicted immediately (did not wait for idle_ttl_secs = 300).
+    assert!(
+        state.host.mcp_list_sessions().await.is_empty(),
+        "pooled sessions must be evicted immediately when config edit revokes launch approval"
+    );
+    // Subscription worker was already stopped and is not restarted while allow_launch == false.
+    let restart = state
+        .host
+        .mcp_restart_connector_sessions("demo-mcp-inst")
+        .await
+        .unwrap();
+    assert_eq!(restart.evicted_pooled_sessions, 0);
+    assert_eq!(restart.stopped_subscription_workers, 0);
+    assert_eq!(restart.restarted_subscription_workers, 0);
+
+    // Subsequent tool and subscription attempts fail closed with zero new launches.
+    let spawns_after_revoke = count_spawn_lines(&spawn_log);
+    assert!(state
+        .host
+        .mcp_call_tool("default", "demo-mcp-inst", "ping", None)
+        .await
+        .is_err());
+    assert!(state
+        .host
+        .mcp_add_subscription(
+            "default",
+            holon_runtime::mcp::McpSubscriptionAddRequest {
+                event_name: "demo.ping".into(),
+                connector_id: Some("demo-mcp-inst".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        count_spawn_lines(&spawn_log),
+        spawns_after_revoke,
+        "revoked MCP package must not spawn any new plugin processes"
+    );
+
+    state.host.shutdown_mcp_host().await;
+    server_handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn revoking_launch_approval_succeeds_when_package_corrupt_or_plugin_untrusted() {
+    let _origin_lock = lock_origin().await;
+    let home = tempdir().unwrap();
+    let spawn_log = home.path().join("spawns.log");
+    let plugin_bin = home.path().join("demo-mcp-plugin.py");
+    let sha_v1 = write_executable_mcp_fixture(&plugin_bin, &spawn_log);
+
+    let (origin, _counter, server_handle) = serve_catalog(mixed_index(), mixed_files()).await;
+    let _origin_guard = OriginGuard::new(&origin);
+    let state = test_state(home.path());
+    let app = router(state.clone());
+
+    let plugin_entry = TrustedPluginEntry {
+        id: "demo-plugin".into(),
+        version: "1.2.3".into(),
+        program: plugin_bin.clone(),
+        fixed_args: vec![],
+        verified_file: plugin_bin.clone(),
+        integrity_sha256: sha_v1,
+        allowed_config: BTreeMap::from([(
+            "logLevel".into(),
+            TrustedConfigMapping {
+                field_type: McpConfigFieldType::Enum,
+                allowed_values: Some(vec!["debug".into(), "info".into()]),
+                env_var: "DEMO_LOG_LEVEL".into(),
+            },
+        )]),
+        allowed_credentials: BTreeMap::from([(
+            "apiToken".into(),
+            TrustedCredentialMapping {
+                env_var: "DEMO_API_TOKEN".into(),
+                required: true,
+            },
+        )]),
+        allowed_permissions: BTreeSet::from([McpPermission::Tools]),
+        install_hint: "prepare demo-plugin@1.2.3 locally".into(),
+    };
+    let plugin_guard = register_test_trusted_plugins(home.path(), vec![plugin_entry.clone()]);
+
+    write_credential_profile_at(
+        &credential_store_path(home.path()),
+        "mcp-prof",
+        CredentialProfileFile {
+            kind: CredentialKind::ApiKey,
+            material: String::new(),
+            username: None,
+            password: None,
+            fields: BTreeMap::from([("apiToken".into(), "fake-token".into())]),
+            headers: BTreeMap::new(),
+            http_binding: None,
+            oauth: None,
+        },
+    )
+    .unwrap();
+
+    let (status, _) = request_json(
+        &app,
+        "POST",
+        "/api/control/connector-packages/install",
+        Some(r#"{"id":"demo-mcp","version":"1.0.0"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/demo-mcp-inst",
+        Some(
+            &json!({
+                "enabled": true,
+                "transport": "package",
+                "source": "official",
+                "id": "demo-mcp",
+                "version": "1.0.0",
+                "credential_profile": "mcp-prof",
+                "config": {"logLevel": "info"},
+                "idle_ttl_secs": 300,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = request_json(
+        &app,
+        "PUT",
+        "/api/control/agents/default/connectors/demo-mcp-inst/binding",
+        Some(r#"{"tools":["ping"],"events":[]}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Approve and establish a pooled session.
+    let (status, _) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/demo-mcp-inst/launch-approval",
+        Some(r#"{"allow_launch":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    state
+        .host
+        .mcp_call_tool("default", "demo-mcp-inst", "ping", None)
+        .await
+        .unwrap();
+    assert_eq!(state.host.mcp_list_sessions().await.len(), 1);
+
+    // Case 1: Local package file is corrupted; revoke must STILL succeed and evict sessions.
+    let manifest_path = packages::package_dir(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "demo-mcp",
+        "1.0.0",
+    )
+    .join("connector.yaml");
+    let original_manifest = fs::read(&manifest_path).unwrap();
+    fs::write(&manifest_path, b"corrupted: [yaml").unwrap();
+
+    let (status, revoked) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/demo-mcp-inst/launch-approval",
+        Some(r#"{"allow_launch":false}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["allow_launch"], false);
+    assert!(state.host.mcp_list_sessions().await.is_empty());
+    let persisted = load_persisted_config_at(&home.path().join("config.json")).unwrap();
+    assert!(matches!(
+        &persisted.connectors.instances["demo-mcp-inst"].transport,
+        ConnectorTransportConfigFile::Package {
+            allow_launch: false,
+            ..
+        }
+    ));
+    // Re-approving while corrupted must still fail closed.
+    let (status, _) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/demo-mcp-inst/launch-approval",
+        Some(r#"{"allow_launch":true}"#),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+
+    // Case 2: Restore manifest, re-approve + open session, then remove plugin from trusted table.
+    fs::write(&manifest_path, original_manifest).unwrap();
+    let (status, _) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/demo-mcp-inst/launch-approval",
+        Some(r#"{"allow_launch":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    state
+        .host
+        .mcp_call_tool("default", "demo-mcp-inst", "ping", None)
+        .await
+        .unwrap();
+    assert_eq!(state.host.mcp_list_sessions().await.len(), 1);
+
+    drop(plugin_guard);
+
+    // Revoke must STILL succeed even though plugin is no longer trusted, and evict active sessions.
+    let (status, revoked) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/demo-mcp-inst/launch-approval",
+        Some(r#"{"allow_launch":false}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["allow_launch"], false);
+    assert!(state.host.mcp_list_sessions().await.is_empty());
+    let persisted = load_persisted_config_at(&home.path().join("config.json")).unwrap();
+    assert!(matches!(
+        &persisted.connectors.instances["demo-mcp-inst"].transport,
+        ConnectorTransportConfigFile::Package {
+            allow_launch: false,
+            ..
+        }
+    ));
+
+    state.host.shutdown_mcp_host().await;
+    server_handle.abort();
+}

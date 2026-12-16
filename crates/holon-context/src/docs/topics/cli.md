@@ -169,23 +169,30 @@ When native runtime tools are unavailable (for example, inside an ACP subagent h
 Official catalog packages (`openapi3` and `mcp` + `stdio`) and custom OpenAPI
 imports share the `holon config connector` lifecycle:
 
-- `holon config connector catalog [--id <id>]` discovers published versions
-  without installing or launching anything.
-- `holon config connector install <id> [--version <ver>]` downloads and
-  digest-locks one version under `$HOLON_HOME/connector-packages/official/`
-  without creating an instance or granting tools.
-- `holon config connector add <connector_id> --package <id>@<ver> [--source official|custom] [--config KEY=VALUE] [--credential <profile>]`
-  registers an instance from an installed package. MCP stdio packages never
-  auto-launch on `add`, reject `--env`, and reject HTTP-bound credential profiles.
+- `holon config connector catalog` (pass `--id <id>` to inspect one connector)
+  discovers published versions without installing or launching anything.
+- `holon config connector install <id>` (pass `--version <ver>` to pin a
+  non-latest release) downloads and digest-locks one version under
+  `$HOLON_HOME/connector-packages/official/` without creating an instance or
+  granting tools.
+- `holon config connector add <connector_id> --package <id>@<ver>` (optional
+  `--source`, `--config KEY=VALUE`, and `--credential <profile>`) registers an
+  instance from an installed package. MCP stdio packages never auto-launch on
+  `add`, reject `--env`, and reject HTTP-bound credential profiles; overwriting
+  an existing MCP stdio instance via `add` resets `allow_launch` to `false` and
+  evicts active sessions and subscription workers until `approve-launch` is run
+  again.
 - `holon config connector approve-launch <connector_id> [--revoke]` explicitly
   verifies the local package, built-in audited plugin mapping, local plugin
   SHA-256 integrity, typed config, and credentials before permitting plugin
-  launch; run `holon config connector sync <connector_id>` afterwards for
-  handshake and tool discovery.
-- `holon config connector upgrade <connector_id> (--to <ver> | --latest) [--confirm ...]`
-  and `rollback <connector_id> --to <ver> [--confirm ...]` show diffs first and
-  require explicit confirmation for target/auth/operation changes (OpenAPI) or
-  plugin/permission/credential-mapping/binding changes (MCP stdio).
+  launch; `--revoke` clears approval unconditionally and evicts active sessions
+  and subscription workers. Run `holon config connector sync <connector_id>`
+  after approving launch for handshake and tool discovery.
+- `holon config connector upgrade <connector_id> --to <ver>` (or `--latest`)
+  and `holon config connector rollback <connector_id> --to <ver>` show diffs
+  first and require explicit confirmation flags for target/auth/operation
+  changes (OpenAPI) or plugin/permission/credential-mapping/binding changes
+  (MCP stdio).
 - `holon config connector installed`, `export`, and `uninstall` operate on the
   local package store; uninstalling a version is blocked while any instance
   references it and never deletes credential profiles.

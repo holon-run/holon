@@ -2807,6 +2807,34 @@ async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_
     .await?;
     assert!(!blocked.status.success());
 
+    // Revoking launch approval via CLI clears allow_launch and blocks subsequent tool calls.
+    let revoked = edit(
+        home,
+        &base2,
+        &["approve-launch", "demo-mcp-inst", "--revoke"],
+    )
+    .await?;
+    assert_eq!(revoked["allow_launch"], false);
+    let call_after_revoke = cli(
+        home,
+        &[
+            "connector",
+            "call",
+            "demo-mcp-inst",
+            "ping",
+            "--agent",
+            "default",
+            "--args-json",
+            "{}",
+        ],
+        Some(Control::Authenticated(&base2)),
+    )
+    .await?;
+    assert!(
+        !call_after_revoke.status.success(),
+        "tool call must fail after approve-launch --revoke"
+    );
+
     // Remove demo-mcp-inst and uninstall both versions -> shared credential & manual-stdio stay intact.
     edit(home, &base2, &["remove", "demo-mcp-inst"]).await?;
     edit(

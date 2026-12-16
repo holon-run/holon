@@ -1381,6 +1381,23 @@ pub async fn install_version(
     Ok((outcome, lock))
 }
 
+/// Best-effort read of a package's persisted `lock.json` without hashing local
+/// files or validating against the trusted plugin table. Used only by fail-safe
+/// downgrade paths (such as revoking launch approval) that must still succeed
+/// when local package files are missing, corrupted, or no longer trusted.
+pub fn read_lock_best_effort(
+    home: &Path,
+    source: ConnectorPackageSource,
+    id: &str,
+    version: &str,
+) -> Option<PackageLock> {
+    ConnectorPackageSource::validate_package_id(id).ok()?;
+    ConnectorPackageSource::validate_package_version(version).ok()?;
+    let dir = package_dir(home, source, id, version);
+    let lock = read_lock(&dir).ok()?;
+    (lock.source == source && lock.id == id && lock.version == version).then_some(lock)
+}
+
 /// Load a package from the store and verify its local integrity.
 ///
 /// Every declared file is re-hashed against the lock. Any mismatch, missing

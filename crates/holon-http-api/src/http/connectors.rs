@@ -525,16 +525,31 @@ pub(super) async fn definition_put(
     };
     let state_for_write = state.clone();
     let connector_id_for_write = connector_id.clone();
-    let (_gate, _package_gate, definition, binding_count) = spawn_config_task(move || {
-        definition_put_blocking(
-            &state_for_write,
-            &connector_id_for_write,
-            definition,
-            &source,
-        )
-        .map(|(definition, binding_count)| (gate, package_gate, definition, binding_count))
-    })
-    .await?;
+    let (_gate, _package_gate, definition, binding_count, evict_sessions) =
+        spawn_config_task(move || {
+            definition_put_blocking(
+                &state_for_write,
+                &connector_id_for_write,
+                definition,
+                &source,
+            )
+            .map(|(definition, binding_count, evict_sessions)| {
+                (
+                    gate,
+                    package_gate,
+                    definition,
+                    binding_count,
+                    evict_sessions,
+                )
+            })
+        })
+        .await?;
+    if evict_sessions {
+        let _ = state
+            .host
+            .mcp_restart_connector_sessions(&connector_id)
+            .await;
+    }
     let home = &state.host.config().home_dir;
     if definition.enabled && definition.transport.is_mcp() {
         // Best-effort parity with the CLI add path: a saved enabled MCP
@@ -569,7 +584,7 @@ fn definition_put_blocking(
     connector_id: &str,
     mut definition: ConnectorInstanceConfigFile,
     source: &str,
-) -> HttpResult<(ConnectorInstanceConfigFile, usize)> {
+) -> HttpResult<(ConnectorInstanceConfigFile, usize, bool)> {
     validate_segment(connector_id, "connector ID").map_err(edit_error)?;
     let home = state.host.config().home_dir.clone();
     if let Some(profile) = definition.credential_profile.as_deref() {
@@ -661,6 +676,9 @@ fn definition_put_blocking(
         }
         // An overwrite cannot undo a disable already committed by another writer.
         definition.enabled &= existing.is_none_or(|installation| installation.enabled);
+        let evict_sessions = is_mcp_package
+            && existing.is_some()
+            && (!definition.transport.launch_permitted() || !definition.enabled);
         let operation = if existing.is_some() {
             "overwrite"
         } else {
@@ -671,7 +689,7 @@ fn definition_put_blocking(
             .insert(connector_id.to_owned(), definition.clone());
         let binding_count = binding_count_for(connectors, connector_id);
         Ok((
-            (definition, binding_count),
+            (definition, binding_count, evict_sessions),
             json!({
                 "source": source,
                 "agent_id": Value::Null,
@@ -727,6 +745,7 @@ fn definition_set_launch_approval_blocking(
             source: pkg_source,
             id,
             version,
+            protocol,
             ..
         } = &installation.transport
         else {
@@ -735,15 +754,16 @@ fn definition_set_launch_approval_blocking(
                  applies only to MCP stdio package instances"
             );
         };
-        let package = holon_runtime::mcp::packages::load_package(&home, *pkg_source, id, version)?;
-        if !package.lock.is_mcp() {
-            anyhow::bail!(
-                "connector '{connector_id}' uses an OpenAPI package; launch approval applies \
-                 only to MCP stdio package instances"
-            );
-        }
-        let mcp_spec = package.lock.mcp_spec()?;
-        if allow_launch {
+        let (plugin_audit, permissions_audit, resolved_mcp) = if allow_launch {
+            let package =
+                holon_runtime::mcp::packages::load_package(&home, *pkg_source, id, version)?;
+            if !package.lock.is_mcp() {
+                anyhow::bail!(
+                    "connector '{connector_id}' uses an OpenAPI package; launch approval applies \
+                     only to MCP stdio package instances"
+                );
+            }
+            let mcp_spec = package.lock.mcp_spec()?;
             _credential_guard = super::connector_packages::lock_and_validate_credential_profile(
                 &home,
                 &installation,
@@ -754,7 +774,65 @@ fn definition_set_launch_approval_blocking(
                     &home, mcp_spec,
                 )?;
             holon_runtime::mcp::packages::trusted_plugins::verify_local_plugin_integrity(&trusted)?;
-        }
+            (
+                Value::String(format!(
+                    "{}@{}",
+                    mcp_spec.plugin.id, mcp_spec.plugin.version
+                )),
+                json!(mcp_spec
+                    .permissions
+                    .iter()
+                    .map(|p| p.as_str())
+                    .collect::<Vec<_>>()),
+                true,
+            )
+        } else {
+            if *protocol == Some(crate::config::ConnectorPackageProtocol::Openapi3) {
+                anyhow::bail!(
+                    "connector '{connector_id}' uses an OpenAPI package; launch approval applies \
+                     only to MCP stdio package instances"
+                );
+            }
+            // Revoking launch approval is a fail-safe downgrade and must
+            // succeed even when local package files are missing/corrupted or
+            // the plugin was removed from the host's trusted mapping.
+            let best_effort_lock = holon_runtime::mcp::packages::read_lock_best_effort(
+                &home,
+                *pkg_source,
+                id,
+                version,
+            );
+            if *protocol != Some(crate::config::ConnectorPackageProtocol::Mcp)
+                && best_effort_lock.as_ref().is_some_and(|lock| !lock.is_mcp())
+            {
+                anyhow::bail!(
+                    "connector '{connector_id}' uses an OpenAPI package; launch approval applies \
+                     only to MCP stdio package instances"
+                );
+            }
+            let best_effort_spec = best_effort_lock
+                .as_ref()
+                .and_then(|lock| lock.mcp_spec().ok());
+            match best_effort_spec {
+                Some(mcp_spec) => (
+                    Value::String(format!(
+                        "{}@{}",
+                        mcp_spec.plugin.id, mcp_spec.plugin.version
+                    )),
+                    json!(mcp_spec
+                        .permissions
+                        .iter()
+                        .map(|p| p.as_str())
+                        .collect::<Vec<_>>()),
+                    true,
+                ),
+                None => (
+                    Value::Null,
+                    json!([]),
+                    *protocol == Some(crate::config::ConnectorPackageProtocol::Mcp),
+                ),
+            }
+        };
         let binding_count = binding_count_for(connectors, connector_id);
         let stored = connectors
             .instances
@@ -766,7 +844,9 @@ fn definition_set_launch_approval_blocking(
             ..
         } = &mut stored.transport
         {
-            *protocol = Some(crate::config::ConnectorPackageProtocol::Mcp);
+            if resolved_mcp {
+                *protocol = Some(crate::config::ConnectorPackageProtocol::Mcp);
+            }
             *flag = allow_launch;
         }
         let audit = json!({
@@ -774,8 +854,8 @@ fn definition_set_launch_approval_blocking(
             "agent_id": Value::Null,
             "connector_id": connector_id,
             "operation": if allow_launch { "approve_launch" } else { "revoke_launch" },
-            "plugin": format!("{}@{}", mcp_spec.plugin.id, mcp_spec.plugin.version),
-            "permissions": mcp_spec.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+            "plugin": plugin_audit,
+            "permissions": permissions_audit,
         });
         Ok((
             installation_summary(&home, connector_id, stored, binding_count),
