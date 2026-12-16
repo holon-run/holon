@@ -5320,11 +5320,7 @@ fn print_scheduler_recovery_report(
     rearm_task_result: Option<String>,
     no_backup: bool,
 ) -> Result<()> {
-    if rearm_task_result.is_some() && cli_invocation_context()?.is_some() {
-        return Err(anyhow!(
-            "agent_scope_denied: task-result recovery rearm requires operator mode"
-        ));
-    }
+    let caller = control_caller()?;
     let runtime_db = RuntimeDb::open_for_scheduler_recovery(
         config.runtime_db_path(),
         config.runtime_db_lock_path(),
@@ -5344,6 +5340,7 @@ fn print_scheduler_recovery_report(
         })
         .transpose()?;
     if all_affected {
+        tracing::debug!(?caller, all_affected = true, apply, "scheduler recovery");
         return print_all_scheduler_recovery_reports(
             config,
             &runtime_db,
@@ -5353,7 +5350,16 @@ fn print_scheduler_recovery_report(
             maintenance.as_ref(),
         );
     }
-    let agent_id = agent.unwrap_or_else(|| config.default_agent_id.clone());
+    let agent_id = agent
+        .or_else(|| caller.clone())
+        .unwrap_or_else(|| config.default_agent_id.clone());
+    tracing::debug!(
+        ?caller,
+        target_agent = %agent_id,
+        apply,
+        rearm_task_result = rearm_task_result.as_deref(),
+        "scheduler recovery"
+    );
     let storage = AppStorage::new_for_agent(
         config.agent_root_dir().join(&agent_id),
         agent_id.clone(),
@@ -5369,11 +5375,12 @@ fn print_scheduler_recovery_report(
             holon::runtime::SchedulerRecoveryBackupPolicy::Required
         };
         let applied = if let Some(identity) = rearm_task_result.as_deref() {
-            holon::runtime::rearm_scheduler_task_result_recovery(
+            holon::runtime::rearm_scheduler_task_result_recovery_with_caller(
                 &runtime_db,
                 &agent_id,
                 identity,
                 backup_policy,
+                caller.as_deref(),
             )?
         } else {
             holon::runtime::apply_scheduler_recovery_plan_with_maintenance(

@@ -2889,12 +2889,28 @@ pub enum SchedulerRecoveryBackupPolicy {
     SkipApproved,
 }
 
-/// Operator-only callers must authorize this identity-targeted repair before use.
+/// Identity-targeted offline repair; caller context is recorded for provenance only.
 pub fn rearm_scheduler_task_result_recovery(
     runtime_db: &RuntimeDb,
     agent_id: &str,
     result_identity: &str,
     backup_policy: SchedulerRecoveryBackupPolicy,
+) -> Result<(usize, Option<std::path::PathBuf>)> {
+    rearm_scheduler_task_result_recovery_with_caller(
+        runtime_db,
+        agent_id,
+        result_identity,
+        backup_policy,
+        None,
+    )
+}
+
+pub fn rearm_scheduler_task_result_recovery_with_caller(
+    runtime_db: &RuntimeDb,
+    agent_id: &str,
+    result_identity: &str,
+    backup_policy: SchedulerRecoveryBackupPolicy,
+    declared_caller: Option<&str>,
 ) -> Result<(usize, Option<std::path::PathBuf>)> {
     let backup_path = match backup_policy {
         SchedulerRecoveryBackupPolicy::Required => {
@@ -2902,11 +2918,9 @@ pub fn rearm_scheduler_task_result_recovery(
         }
         SchedulerRecoveryBackupPolicy::SkipApproved => None,
     };
-    let changed = runtime_db.task_result_settlements().rearm_recovery(
-        agent_id,
-        result_identity,
-        Utc::now(),
-    )?;
+    let changed = runtime_db
+        .task_result_settlements()
+        .rearm_recovery_with_caller(agent_id, result_identity, Utc::now(), declared_caller)?;
     Ok((usize::from(changed), backup_path))
 }
 

@@ -79,3 +79,95 @@ fn http_confirmation_uses_only_validated_metadata() -> Result<()> {
     .is_err());
     Ok(())
 }
+
+#[test]
+fn binding_validation_is_enforced_without_terminal_prompt() -> Result<()> {
+    let secret = "fixture-super-secret-value";
+    for bad_target in [
+        "http://api.example.test/v1",
+        "https://user:pass@api.example.test/v1",
+        "https://api.example.test/v1?secret=1",
+        "https://api.example.test/v1#frag",
+        "https://api.example.test/v1\n",
+        "not-a-url",
+    ] {
+        let payload = json!({
+            "fields": {"appKey": secret},
+            "http_binding": {
+                "target": bad_target,
+                "auth": {
+                    "type": "headers",
+                    "fields": [{"name": "appKey", "sensitive": true}],
+                    "headers": [{"name": "X-App-Key", "template": "{{appKey}}"}]
+                }
+            }
+        })
+        .to_string();
+        let err = build_profile(
+            CredentialKind::ApiKey,
+            read_profile_json(payload.as_bytes())?,
+        )
+        .expect_err("invalid HTTP binding target must be rejected before confirmation");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("invalid HTTP binding target"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(secret));
+    }
+
+    let anon_payload = json!({
+        "fields": {"appKey": secret},
+        "http_binding": {
+            "target": "https://api.example.test/v1",
+            "auth": {"type": "none"}
+        }
+    })
+    .to_string();
+    let err = build_profile(
+        CredentialKind::ApiKey,
+        read_profile_json(anon_payload.as_bytes())?,
+    )
+    .expect_err("anonymous HTTP binding must be rejected before confirmation");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("anonymous auth"), "{rendered}");
+    assert!(!rendered.contains(secret));
+
+    for loopback in [
+        "http://127.0.0.1:8080/v1",
+        "http://[::1]:8080/v1",
+        "http://localhost:8080/v1",
+    ] {
+        let binding = HttpCredentialBinding {
+            target: loopback.to_string(),
+            auth: HttpConnectorAuth::Bearer {},
+        };
+        assert!(validate_binding(&binding).is_ok(), "{loopback}");
+    }
+
+    let url = url::Url::parse("https://api.example.test/v1")?;
+    let manual_hint = format!(
+        "{:#}",
+        no_tty_binding_error("billing-local", &url, CredentialKind::ApiKey, None)
+    );
+    assert!(manual_hint.contains("--confirm-binding"), "{manual_hint}");
+    assert!(manual_hint.contains("billing-local"), "{manual_hint}");
+    assert!(
+        manual_hint.contains("https://api.example.test/v1"),
+        "{manual_hint}"
+    );
+    assert!(!manual_hint.contains("--package"), "{manual_hint}");
+
+    let pkg_hint = format!(
+        "{:#}",
+        no_tty_binding_error(
+            "billing-pkg",
+            &url,
+            CredentialKind::ApiKey,
+            Some("billing@1.0.0"),
+        )
+    );
+    assert!(pkg_hint.contains("--confirm-binding"), "{pkg_hint}");
+    assert!(pkg_hint.contains("--package billing@1.0.0"), "{pkg_hint}");
+    Ok(())
+}

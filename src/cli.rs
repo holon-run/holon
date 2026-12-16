@@ -1351,9 +1351,12 @@ pub enum ConfigCredentialCommands {
         fields: Vec<String>,
         #[arg(long, conflicts_with_all = ["stdin", "material", "username", "password", "fields", "headers"])]
         fields_json_stdin: bool,
-        /// Confirm Basic or named headers from an installed official package (local --offline only).
+        /// Bind Basic or named headers from an installed official package (requires --offline and piped --fields-json-stdin; pass --confirm-binding when non-interactive).
         #[arg(long, value_name = "ID@VERSION", requires = "fields_json_stdin")]
         package: Option<String>,
+        /// Confirm an HTTP or --package credential binding without a controlling terminal prompt (replaces the interactive prompt only; not an authorization or identity grant).
+        #[arg(long, requires = "fields_json_stdin")]
+        confirm_binding: bool,
         #[arg(long = "header", value_name = "NAME=TEMPLATE")]
         headers: Vec<String>,
     },
@@ -1773,6 +1776,7 @@ pub enum DebugCommands {
         json: bool,
         #[arg(long)]
         apply: bool,
+        /// Explicitly start a new recovery epoch for one paused task result (requires --apply, --agent, and stopped daemon).
         #[arg(
             long,
             requires_all = ["apply", "agent"],

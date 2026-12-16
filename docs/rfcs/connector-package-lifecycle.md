@@ -146,14 +146,19 @@ secret-source | holon config credentials --offline set billing-v2 \
   --kind api_key --package example@2.0.0 --fields-json-stdin
 ```
 
-`secret-source` stands for an operator-provided command that emits a JSON
+`secret-source` stands for an external command that emits a JSON
 object with `fields` keyed by the declared field names, or `username` and
 `password` for Basic. The host reads the installed official package, not a
 mapping from the pipe. Review the actual target and header templates on the
-controlling terminal and type `yes` to save. Start the daemon and explicitly
-select the profile when adding or switching the instance. Use a separate
-profile for a changed mapping to keep rollback possible. Saving a profile
-does not create an instance or authorize an agent.
+controlling terminal and type `yes` to save, or pass `--confirm-binding` for
+non-interactive runs after verifying the profile, target, field mapping, and
+`ID@VERSION` (for example after conversational confirmation with the user).
+`--confirm-binding` skips only the terminal prompt and does not bypass target,
+mapping, or package validation; omitting it without a controlling terminal
+fails fast (exit `1`) without writing and prints a redacted retry command.
+Start the daemon and explicitly select the profile when adding or switching the
+instance. Use a separate profile for a changed mapping to keep rollback
+possible. Saving a profile does not create an instance or authorize an agent.
 
 - Control-plane routes:
   `GET /control/connector-packages/catalog`,

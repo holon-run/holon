@@ -701,18 +701,28 @@ status before retrying. No error triggers an offline fallback.
 
 For local maintenance, stop the daemon first and use, for example,
 `holon config credentials --offline list`. This mode requires the exclusive
-maintenance lock and never requests a reload. OAuth remains a local
-operator-only workflow and does not accept `--offline`.
+maintenance lock and never requests a reload. OAuth remains a local workflow
+(available to all callers without caller-based gating) and does not accept
+`--offline`; provider authorization still happens at the OAuth provider (use
+`oauth start` / `oauth complete` in headless environments).
 
-For manual OpenAPI credentials, use a dedicated profile and pipe JSON from a
-trusted secret manager into `holon config credentials --offline set billing-local
---kind api_key --fields-json-stdin`. Supply `http_binding.target` (exact HTTPS
-base URL, or loopback HTTP), `http_binding.auth` (the complete `headers`
-declaration) and `fields` (one value per named field). Do not supply additional
-`headers`, material, or values on the command line. Check the target and
-templates on the controlling terminal before typing `yes`. Reconfirm whenever
-the target or mapping changes. Selecting the profile on an instance and
-granting agent access are separate steps.
+For manual OpenAPI or `--package` credentials, use a dedicated profile and pipe
+JSON from a trusted secret manager into `holon config credentials --offline set
+billing-local --kind api_key --fields-json-stdin` (plus `--package ID@VERSION`
+for installed official packages). For manual HTTP bindings, supply
+`http_binding.target` (exact HTTPS base URL, or loopback HTTP),
+`http_binding.auth` (the complete `headers` declaration) and `fields` (one
+value per named field). Do not supply additional `headers`, material, or values
+on the command line. Confirm the target and templates on the controlling
+terminal (`yes`), or pass `--confirm-binding` in non-interactive runs after
+verifying the profile, target, mapping, and package version (for example after
+conversational agreement with the user). `--confirm-binding` replaces only the
+terminal prompt—it is not an authorization or identity check and still runs all
+target, mapping, and package validations. Without `--confirm-binding` and
+without a controlling terminal, the CLI fails fast (exit `1`), writes nothing,
+and prints a redacted retry command. Reconfirm whenever the target or mapping
+changes. Selecting the profile on an instance and granting agent access are
+separate steps.
 
 ```bash
 holon config credentials set --kind api_key --stdin deepseek

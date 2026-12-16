@@ -1484,6 +1484,16 @@
     ],
     "flags": [
       {
+        "long": "confirm-binding",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
         "long": "field",
         "short": null,
         "default_value": null,

@@ -134,6 +134,12 @@ in the existing credential profile alongside its fields and canonical templates.
 This binding is exclusive: other consumers, including model and web providers
 and OAuth reload or refresh, must reject the profile even if its kind matches.
 Neither package installation nor an agent grant creates this confirmation.
+Offline CLI setup confirms the binding either interactively on a controlling
+terminal (`yes`) or non-interactively via `--confirm-binding` (which replaces
+only the terminal prompt and is neither an identity check nor an authorization
+boundary); both paths run the same target URL, auth-type, mapping, and package
+validations, and non-interactive runs without `--confirm-binding` fail fast
+without writing.
 Package clients must retain and compare the entire declaration, not just
 `auth.type`, across install, upgrade and rollback. Changes require new consent.
 

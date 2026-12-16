@@ -8,9 +8,9 @@ use holon::{
     },
     config::{
         credential_store_path, http_auth_templates, list_credential_profiles_at,
-        normalize_credential_profile_fields, remove_credential_profile_at, validate_bound_profile,
-        write_credential_profile_at, CredentialKind, CredentialProfileFile, HttpConnectorAuth,
-        HttpCredentialBinding,
+        normalize_credential_profile_fields, normalize_credential_profile_id,
+        remove_credential_profile_at, validate_bound_profile, write_credential_profile_at,
+        CredentialKind, CredentialProfileFile, HttpConnectorAuth, HttpCredentialBinding,
     },
 };
 use serde::Deserialize;
@@ -42,10 +42,7 @@ pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> 
         if offline {
             bail!("--offline is not supported for OAuth");
         }
-        if caller.is_some() {
-            bail!("holon config credentials oauth is a local operator-only command");
-        }
-        return oauth::handle(&path, command).await;
+        return oauth::handle(&path, caller.as_deref(), command).await;
     }
     let _lease;
     let client = if offline {
@@ -80,15 +77,14 @@ pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> 
             fields,
             fields_json_stdin,
             package,
+            confirm_binding,
             headers,
         } => {
+            let profile = normalize_credential_profile_id(&profile)?;
             let kind = CredentialKind::parse(&kind)?;
+            let package_spec = package.clone();
             let package = if let Some(spec) = package {
-                if !offline
-                    || caller.is_some()
-                    || !fields_json_stdin
-                    || std::io::stdin().is_terminal()
-                {
+                if !offline || !fields_json_stdin || std::io::stdin().is_terminal() {
                     bail!("package binding requires local --offline mode and piped --fields-json-stdin");
                 }
                 let (id, version) = spec
@@ -135,12 +131,24 @@ pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> 
                 None => build_profile(kind, input)?,
             };
             if let Some(binding) = &entry.http_binding {
-                if !offline || caller.is_some() || std::io::stdin().is_terminal() {
+                if !offline || !fields_json_stdin || std::io::stdin().is_terminal() {
                     bail!(
                         "HTTP binding requires local --offline mode and piped --fields-json-stdin"
                     );
                 }
-                confirm_binding(&profile, binding)?;
+                let url = validate_binding(binding)?;
+                if confirm_binding {
+                    tracing::debug!(
+                        ?caller,
+                        %profile,
+                        target = %url,
+                        package = package_spec.as_deref(),
+                        confirm_binding = true,
+                        "HTTP credential binding confirmed non-interactively"
+                    );
+                } else {
+                    confirm_binding_interactive(&profile, binding, kind, package_spec.as_deref())?;
+                }
             }
             (profile, Some(entry))
         }
@@ -321,6 +329,7 @@ fn build_profile(kind: CredentialKind, mut input: ProfileInput) -> Result<Creden
         oauth: None,
     })?;
     if let Some(binding) = &profile.http_binding {
+        validate_binding(binding)?;
         validate_bound_profile(&profile, binding)?;
     }
     if !profile.is_configured() {
@@ -329,24 +338,7 @@ fn build_profile(kind: CredentialKind, mut input: ProfileInput) -> Result<Creden
     Ok(profile)
 }
 
-// Keep the host decision on a separate channel from the secret input.
-fn confirm_binding(profile: &str, binding: &HttpCredentialBinding) -> Result<()> {
-    let tty = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
-    let input = std::fs::File::open(tty).context("HTTP binding requires a controlling terminal")?;
-    let output = if cfg!(windows) { "CONOUT$" } else { tty };
-    let terminal = std::fs::OpenOptions::new().write(true).open(output)?;
-    if !input.is_terminal() || !terminal.is_terminal() {
-        bail!("HTTP binding requires a controlling terminal");
-    }
-    prompt_binding(profile, binding, std::io::BufReader::new(input), terminal)
-}
-
-fn prompt_binding(
-    profile: &str,
-    binding: &HttpCredentialBinding,
-    mut input: impl std::io::BufRead,
-    mut output: impl Write,
-) -> Result<()> {
+fn validate_binding(binding: &HttpCredentialBinding) -> Result<url::Url> {
     let url =
         url::Url::parse(&binding.target).map_err(|_| anyhow!("invalid HTTP binding target"))?;
     let loopback = match url.host() {
@@ -364,6 +356,58 @@ fn prompt_binding(
     {
         bail!("invalid HTTP binding target");
     }
+    if matches!(binding.auth, HttpConnectorAuth::None {}) {
+        bail!("anonymous auth does not use a credential profile");
+    }
+    Ok(url)
+}
+
+fn no_tty_binding_error(
+    profile: &str,
+    url: &url::Url,
+    kind: CredentialKind,
+    package: Option<&str>,
+) -> anyhow::Error {
+    let package_flag = package
+        .map(|spec| format!(" --package {spec}"))
+        .unwrap_or_default();
+    anyhow!(
+        "HTTP binding requires a controlling terminal to confirm profile {profile:?} for {url}; \
+         verify the profile, target, and field mapping, then retry non-interactively with: \
+         holon config credentials --offline set {profile} --kind {}{package_flag} --fields-json-stdin --confirm-binding",
+        kind.as_str()
+    )
+}
+
+// Keep interactive confirmation on a separate channel from piped secret input.
+fn confirm_binding_interactive(
+    profile: &str,
+    binding: &HttpCredentialBinding,
+    kind: CredentialKind,
+    package: Option<&str>,
+) -> Result<()> {
+    let url = validate_binding(binding)?;
+    let tty = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
+    let output_path = if cfg!(windows) { "CONOUT$" } else { tty };
+    let input =
+        std::fs::File::open(tty).map_err(|_| no_tty_binding_error(profile, &url, kind, package))?;
+    let terminal = std::fs::OpenOptions::new()
+        .write(true)
+        .open(output_path)
+        .map_err(|_| no_tty_binding_error(profile, &url, kind, package))?;
+    if !input.is_terminal() || !terminal.is_terminal() {
+        return Err(no_tty_binding_error(profile, &url, kind, package));
+    }
+    prompt_binding(profile, binding, std::io::BufReader::new(input), terminal)
+}
+
+fn prompt_binding(
+    profile: &str,
+    binding: &HttpCredentialBinding,
+    mut input: impl std::io::BufRead,
+    mut output: impl Write,
+) -> Result<()> {
+    let url = validate_binding(binding)?;
     writeln!(
         output,
         "Bind credential profile {profile:?} to {:?} ({url})?",
@@ -377,7 +421,7 @@ fn prompt_binding(
                 writeln!(output, "{}: {}", h.name, h.template)?;
             }
         }
-        HttpConnectorAuth::None {} => bail!("anonymous auth does not use a credential profile"),
+        HttpConnectorAuth::None {} => unreachable!("validate_binding rejects anonymous auth"),
     }
     write!(output, "Type yes to confirm this target and mapping: ")?;
     output.flush()?;

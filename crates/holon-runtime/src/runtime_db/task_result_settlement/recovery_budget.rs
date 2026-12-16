@@ -228,23 +228,46 @@ impl TaskResultSettlementRepository<'_> {
         })
     }
 
-    /// Caller must be the operator-only, identity-targeted repair control path.
+    /// Identity-targeted offline repair; caller context is recorded for provenance only.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn rearm_recovery(
         &self,
         agent_id: &str,
         result_identity: &str,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        self.db
-            .transaction(|tx| rearm_recovery_tx(tx, agent_id, result_identity, now))
+        self.rearm_recovery_with_caller(agent_id, result_identity, now, None)
+    }
+
+    pub(crate) fn rearm_recovery_with_caller(
+        &self,
+        agent_id: &str,
+        result_identity: &str,
+        now: DateTime<Utc>,
+        declared_caller: Option<&str>,
+    ) -> Result<bool> {
+        self.db.transaction(|tx| {
+            rearm_recovery_tx_with_caller(tx, agent_id, result_identity, now, declared_caller)
+        })
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn rearm_recovery_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     result_identity: &str,
     now: DateTime<Utc>,
+) -> Result<bool> {
+    rearm_recovery_tx_with_caller(tx, agent_id, result_identity, now, None)
+}
+
+pub(crate) fn rearm_recovery_tx_with_caller(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    result_identity: &str,
+    now: DateTime<Utc>,
+    declared_caller: Option<&str>,
 ) -> Result<bool> {
     let Some(mut record) = by_identity_tx(tx, result_identity)? else {
         bail!("task result identity not found: {result_identity}");
@@ -271,6 +294,7 @@ pub(crate) fn rearm_recovery_tx(
         "task_result_recovery_rearmed",
         serde_json::json!({
             "agent_id": agent_id,
+            "caller": declared_caller,
             "result_identity": result_identity,
             "recovery_epoch": record.recovery_epoch,
             "task_id": record.task_id,

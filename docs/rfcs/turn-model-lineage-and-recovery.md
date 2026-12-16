@@ -498,7 +498,9 @@ replaced waits and spent-request or side-effect boundaries cannot use this
 path. Existing claim and dispatch fences still apply; cross-restart equality
 of execution-chain identifiers is not an acceptance requirement.
 Manual diagnosis uses `holon debug scheduler-recovery --agent <id> --json`;
-any maintenance apply remains separately authorized and operator-only.
+any maintenance apply remains an explicit offline maintenance operation
+(stopped daemon, exclusive maintenance lock, explicit `--apply`, and backup
+policy), not an automatic runtime transition or a caller-gated CLI check.
 
 When a continuation cannot select an independent healthy candidate (including
 provider-native history), typed `ScopeCooling` may instead wait within the

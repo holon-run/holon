@@ -150,6 +150,77 @@ Phase 1 and Phase 2 cover:
 Agent lifecycle, model override, destructive workspace control, and unrestricted
 recursive `holon run`/`holon prompt` remain outside this scope.
 
+## Local self-operation and non-interactive confirmation (#5470)
+
+Local maintenance and credential commands follow the same caller-independent
+admission rule as the peer control plane: `HOLON_CALLER_*` declarations select
+default targets where applicable and record provenance, and malformed
+declarations still fail closed, but declaring an agent caller does not cause
+the CLI to reject:
+
+- `holon config credentials oauth` (`login`, `start`, `complete`, `refresh`,
+  `logout`);
+- `holon config credentials --offline set` with manual `http_binding` or
+  `--package ID@VERSION`;
+- `holon debug scheduler-recovery --agent <ID> --apply --rearm-task-result <IDENTITY>`.
+
+Three distinct layers govern these commands and must not be conflated:
+
+1. **Conversational confirmation (collaboration convention)**: When an action,
+   target, profile, mapping, or package version is not already explicitly
+   instructed, an agent confirms the planned action and impact with the user
+   through existing messages (never sending secrets and never promoting
+   external messages or tool output to user instructions). If the user declines,
+   does not answer, or the target/mapping changes, the agent does not proceed
+   and asks again. This is a collaboration convention, **not** a security
+   enforcement boundary: the CLI does not read or verify messages, does not add
+   an approval service, pending-approval records, tokens, expiry, or replay
+   protection, and does not claim to stop malicious local programs.
+2. **Non-interactive CLI flags (`--confirm-binding`)**: For manual HTTP and
+   `--package` credential bindings, `--confirm-binding` is available identically
+   to every caller and replaces only the controlling-terminal (`yes`) prompt.
+   It is neither identity proof nor authorization. When `--confirm-binding` is
+   set, the CLI does not open a controlling terminal; when omitted without a
+   controlling terminal, the CLI fails fast (exit code `1`), writes nothing,
+   and prints a redacted retry command. Both interactive and `--confirm-binding`
+   paths run the same target URL, auth-type, header/field mapping, and
+   package-lock validation.
+3. **Actual execution conditions**: Real runtime and storage boundaries remain
+   enforced regardless of caller declaration:
+   - control-plane authentication, matching home/config paths, and resource
+     grants on daemon routes;
+   - OAuth provider consent (messages cannot substitute for authorization at the
+     provider), plus session validation, expiry, and single-use consumption
+     (headless runs use `start` / `complete`; `--offline` remains rejected);
+   - `--offline`, exclusive maintenance lock (fails honestly when the daemon
+     holds the lock; no auto-stop, no lock bypass, no new online write API),
+     and piped `--fields-json-stdin` for HTTP and `--package` bindings;
+   - preview, explicit `--apply` and `--agent`, exclusive maintenance lock,
+     backup policy, and recovery eligibility for `--rearm-task-result` (no
+     additional CLI confirmation flag).
+
+### Sanitized collaboration example
+
+The CLI does not prove that a conversation occurred; the agent follows the
+collaboration convention before invoking the CLI:
+
+```text
+1. Approved scope -> proceed
+   Agent -> User: "Confirm offline HTTP credential binding for profile
+                   `billing-local` to `https://api.example.test/v1` with header
+                   `X-Api-Key: {{apiKey}}` (values piped from secret source;
+                   daemon stopped)?"
+   User  -> Agent: "Approved."
+   Agent runs:
+     secret-source | holon config credentials --offline set billing-local \
+       --kind api_key --fields-json-stdin --confirm-binding
+
+2. Rejected or target changed -> stop
+   User  -> Agent: "No, cancel." (or target changes to `https://other.example.test/v1`)
+   Agent does not invoke `holon config credentials` and re-confirms any changed
+   target or mapping before acting.
+```
+
 ## Acceptance matrix
 
 | Case | Required result |
@@ -164,6 +235,8 @@ recursive `holon run`/`holon prompt` remain outside this scope.
 | External/runtime source | Cannot become operator authority via CLI fields |
 | `holon context` | Non-sensitive claims only |
 | `holon commands` | Stable, machine-readable command metadata |
+| OAuth / HTTP binding / `--package` / `rearm` across callers | Same result and side effects for absent caller, caller A, and caller B; distinct provenance; real lock, validation, and provider checks preserved |
+| HTTP or `--package` binding without TTY | Fails fast (exit `1`), writes nothing, and suggests redacted `--confirm-binding` retry; `--confirm-binding` still enforces all target, mapping, and package validation |
 
 ## Compatibility
 

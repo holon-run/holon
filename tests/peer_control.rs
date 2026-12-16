@@ -818,6 +818,13 @@ async fn u5_workspace_management_preserves_offline_boundaries() -> Result<()> {
     let f = Fixture::new().await?;
     let dir = tempfile::tempdir()?;
     let ws = f.host.ensure_workspace_entry(dir.path().into())?;
+    let running = f.host.config().home_dir.clone();
+    // Hold the daemon maintenance lease on the running home so offline apply fails honestly.
+    let lease = holon::runtime_db::RuntimeDbLock::try_lock(
+        f.host.config().runtime_db_maintenance_lock_path(),
+    )?;
+    f.host.adopt_runtime_db_maintenance_lease(lease).await?;
+
     for caller in CALLERS {
         let repair = f
             .cli(
@@ -835,31 +842,434 @@ async fn u5_workspace_management_preserves_offline_boundaries() -> Result<()> {
             assert_eq!(report["applied"], apply);
             assert_eq!(report["workspace_id"], ws.workspace_id);
         }
-        if caller.is_some() {
-            for (args, reason) in [
-                (
-                    &["config", "credentials", "oauth", "logout", "demo"][..],
-                    "local operator-only",
-                ),
-                (
-                    &[
-                        "debug",
-                        "scheduler-recovery",
-                        "--agent",
-                        B,
-                        "--apply",
-                        "--rearm-task-result",
-                        "synthetic",
-                    ][..],
-                    "requires operator mode",
-                ),
-            ] {
-                let output = f.command(caller, args).output().await?;
-                assert!(!output.status.success());
-                assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
-                assert!(output.stdout.is_empty());
-            }
+
+        // OAuth commands are not caller-gated and record distinct caller provenance.
+        let oauth_out = f
+            .command(
+                caller,
+                &["config", "credentials", "oauth", "logout", "demo"],
+            )
+            .env("RUST_LOG", "debug")
+            .output()
+            .await?;
+        let oauth_stderr = String::from_utf8_lossy(&oauth_out.stderr);
+        assert!(oauth_out.status.success(), "{oauth_stderr}");
+        assert!(
+            oauth_stderr.contains(&format!("caller={caller:?}")),
+            "{oauth_stderr}"
+        );
+        let oauth_json: Value = serde_json::from_slice(&oauth_out.stdout)?;
+        assert_eq!(
+            oauth_json,
+            serde_json::json!({"profile": "demo", "kind": "oauth", "configured": false})
+        );
+
+        // Offline rearm still enforces the daemon maintenance lock across all callers.
+        let rearm_locked = f
+            .command(
+                caller,
+                &[
+                    "debug",
+                    "scheduler-recovery",
+                    "--agent",
+                    B,
+                    "--apply",
+                    "--rearm-task-result",
+                    "synthetic",
+                ],
+            )
+            .env("HOLON_HOME", &running)
+            .output()
+            .await?;
+        assert!(!rearm_locked.status.success());
+        let rearm_stderr = String::from_utf8_lossy(&rearm_locked.stderr);
+        assert!(
+            rearm_stderr.contains("requires holon serve to be stopped"),
+            "{rearm_stderr}"
+        );
+        assert!(rearm_locked.stdout.is_empty());
+
+        // Online HTTP and --package bindings remain rejected even with --confirm-binding.
+        for (args, stdin_payload, expected_err) in [
+            (
+                &[
+                    "config",
+                    "credentials",
+                    "set",
+                    "online-pkg",
+                    "--kind",
+                    "api_key",
+                    "--package",
+                    "billing@1.0.0",
+                    "--fields-json-stdin",
+                    "--confirm-binding",
+                ][..],
+                r#"{"fields":{"clientId":"id","clientSecret":"sec"}}"#,
+                "package binding requires local --offline mode",
+            ),
+            (
+                &[
+                    "config",
+                    "credentials",
+                    "set",
+                    "online-http",
+                    "--kind",
+                    "api_key",
+                    "--fields-json-stdin",
+                    "--confirm-binding",
+                ][..],
+                r#"{"fields":{"appKey":"val"},"http_binding":{"target":"https://api.example.test/v1","auth":{"type":"headers","fields":[{"name":"appKey","sensitive":true}],"headers":[{"name":"X-App-Key","template":"{{appKey}}"}]}}}"#,
+                "HTTP binding requires local --offline mode",
+            ),
+        ] {
+            use tokio::io::AsyncWriteExt;
+            let mut child = f
+                .command(caller, args)
+                .env("HOLON_HOME", &running)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(stdin_payload.as_bytes())
+                .await?;
+            let out = child.wait_with_output().await?;
+            assert!(!out.status.success());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(expected_err), "{stderr}");
+            assert!(out.stdout.is_empty());
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_scheduler_recovery_rearm_preserves_parity_and_provenance_across_callers(
+) -> Result<()> {
+    use chrono::Utc;
+    use holon::{
+        config::AppConfig,
+        runtime_db::{RuntimeDb, RuntimeDbLock},
+        types::{
+            execution_protocol::TaskRejoinSource,
+            task_result_settlement::{TaskResultSettlementRecord, TaskResultSettlementState},
+        },
+    };
+
+    fn seed_task_result_settlement(
+        db_path: &std::path::Path,
+        record: &TaskResultSettlementRecord,
+    ) -> Result<()> {
+        let conn = rusqlite::Connection::open(db_path)?;
+        let payload = serde_json::to_string(record)?;
+        let ts = |dt: chrono::DateTime<Utc>| dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        conn.execute(
+            "INSERT INTO task_result_settlements (
+               result_identity, agent_id, task_id, message_id, work_item_id,
+               rejoin_generation, parent_turn_id, state, activation_id, disposition,
+               created_at, updated_at, admitted_at, settled_at, deferred_reason,
+               deferred_at, next_recheck_at, payload_json, command_creation_id,
+               recovery_epoch, recovery_attempts, last_recovery_root_attempt_id,
+               last_recovery_admitted_at, recovery_paused_at, recovery_diagnostic_at
+             ) VALUES (
+               ?1, ?2, ?3, ?4, ?5,
+               ?6, ?7, ?8, ?9, ?10,
+               ?11, ?12, ?13, ?14, ?15,
+               ?16, ?17, ?18, ?19,
+               ?20, ?21, ?22,
+               ?23, ?24, ?25
+             )",
+            rusqlite::params![
+                record.result_identity,
+                record.agent_id,
+                record.task_id,
+                record.message_id,
+                record.work_item_id,
+                record.rejoin_generation,
+                record.source.parent_turn_id().unwrap_or(""),
+                record.state.as_str(),
+                record.activation_id,
+                Option::<&str>::None,
+                ts(record.created_at),
+                ts(record.updated_at),
+                record.admitted_at.map(ts),
+                record.settled_at.map(ts),
+                record.deferred_reason,
+                record.deferred_at.map(ts),
+                record.next_recheck_at.map(ts),
+                payload,
+                record.source.command_creation_id(),
+                record.recovery_epoch,
+                record.recovery_attempts,
+                record.last_recovery_root_attempt_id,
+                record.last_recovery_admitted_at.map(ts),
+                record.recovery_paused_at.map(ts),
+                record.recovery_diagnostic_at.map(ts),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn make_record(identity: &str, paused: bool) -> TaskResultSettlementRecord {
+        let now = Utc::now();
+        TaskResultSettlementRecord {
+            result_identity: identity.to_string(),
+            agent_id: B.to_string(),
+            task_id: format!("task-{identity}"),
+            message_id: format!("msg-{identity}"),
+            work_item_id: Some(format!("work-{identity}")),
+            rejoin_generation: 1,
+            source: TaskRejoinSource::ParentTurn {
+                parent_turn_id: format!("turn-{identity}"),
+            },
+            task_status: "completed".to_string(),
+            state: TaskResultSettlementState::PersistedPending,
+            activation_id: None,
+            disposition: None,
+            created_at: now,
+            updated_at: now,
+            admitted_at: None,
+            settled_at: None,
+            deferred_reason: paused.then(|| "recovery_budget_exhausted".to_string()),
+            deferred_at: paused.then_some(now),
+            next_recheck_at: None,
+            recovery_epoch: 0,
+            recovery_attempts: if paused { 5 } else { 0 },
+            last_recovery_root_attempt_id: paused.then(|| "root-5".to_string()),
+            last_recovery_admitted_at: paused.then_some(now),
+            recovery_paused_at: paused.then_some(now),
+            recovery_diagnostic_at: None,
+            source_projection: None,
+            reply_projection: None,
+        }
+    }
+
+    fn cmd_for_home(home: &std::path::Path, caller: Option<&str>, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_holon"));
+        cmd.env_clear()
+            .env("HOME", home)
+            .env("HOLON_HOME", home)
+            .env("HOLON_AGENT_ID", "default")
+            .env("RUST_LOG", "debug")
+            .current_dir(home)
+            .kill_on_drop(true)
+            .args(args);
+        if let Some(id) = caller {
+            cmd.env(HOLON_CALLER_AGENT_ID_ENV, id)
+                .env(HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction");
+        }
+        cmd
+    }
+
+    let paused_id = "paused-result-b";
+    let unpaused_id = "unpaused-result-b";
+
+    // Malformed caller context fails closed without touching the database.
+    let bad_dir = tempfile::tempdir()?;
+    let bad_cfg =
+        AppConfig::load_with_home_for_config_inspection(Some(bad_dir.path().to_path_buf()))?;
+    let bad_db =
+        RuntimeDb::open_and_migrate(bad_cfg.runtime_db_path(), bad_cfg.runtime_db_lock_path())?;
+    drop(bad_db);
+    seed_task_result_settlement(&bad_cfg.runtime_db_path(), &make_record(paused_id, true))?;
+    let bad_out = cmd_for_home(
+        bad_dir.path(),
+        Some("bad/id"),
+        &[
+            "debug",
+            "scheduler-recovery",
+            "--agent",
+            B,
+            "--apply",
+            "--rearm-task-result",
+            paused_id,
+            "--json",
+        ],
+    )
+    .output()
+    .await?;
+    assert!(!bad_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_out.stderr).contains(HOLON_CALLER_AGENT_ID_ENV));
+
+    for caller in CALLERS {
+        let dir = tempfile::tempdir()?;
+        let cfg = AppConfig::load_with_home_for_config_inspection(Some(dir.path().to_path_buf()))?;
+        let db = RuntimeDb::open_and_migrate(cfg.runtime_db_path(), cfg.runtime_db_lock_path())?;
+        drop(db);
+        seed_task_result_settlement(&cfg.runtime_db_path(), &make_record(paused_id, true))?;
+        seed_task_result_settlement(&cfg.runtime_db_path(), &make_record(unpaused_id, false))?;
+
+        // Preview: omitted --agent defaults to caller in agent mode and default in operator mode.
+        let default_preview = cmd_for_home(
+            dir.path(),
+            caller,
+            &["debug", "scheduler-recovery", "--json"],
+        )
+        .output()
+        .await?;
+        assert!(
+            default_preview.status.success(),
+            "{}",
+            String::from_utf8_lossy(&default_preview.stderr)
+        );
+        let default_json: Value = serde_json::from_slice(&default_preview.stdout)?;
+        assert_eq!(
+            default_json["report"]["agent_id"],
+            caller.unwrap_or("default")
+        );
+        assert!(default_json["apply"].is_null());
+
+        // Explicit --agent B preview is identical across callers.
+        let explicit_preview = cmd_for_home(
+            dir.path(),
+            caller,
+            &["debug", "scheduler-recovery", "--agent", B, "--json"],
+        )
+        .output()
+        .await?;
+        assert!(explicit_preview.status.success());
+        let explicit_json: Value = serde_json::from_slice(&explicit_preview.stdout)?;
+        assert_eq!(explicit_json["report"]["agent_id"], B);
+        assert!(explicit_json["apply"].is_null());
+
+        // Ineligible cases: missing identity & mismatched owner fail identically across callers.
+        for (target, id, expected_err) in [
+            (B, "missing-id", "not found"),
+            (A, paused_id, "owner mismatch"),
+        ] {
+            let out = cmd_for_home(
+                dir.path(),
+                caller,
+                &[
+                    "debug",
+                    "scheduler-recovery",
+                    "--agent",
+                    target,
+                    "--apply",
+                    "--no-backup",
+                    "--rearm-task-result",
+                    id,
+                    "--json",
+                ],
+            )
+            .output()
+            .await?;
+            assert!(!out.status.success());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(expected_err), "{stderr}");
+        }
+
+        // Unpaused record is not eligible: changed == 0 identically across callers.
+        let noop = cmd_for_home(
+            dir.path(),
+            caller,
+            &[
+                "debug",
+                "scheduler-recovery",
+                "--agent",
+                B,
+                "--apply",
+                "--no-backup",
+                "--rearm-task-result",
+                unpaused_id,
+                "--json",
+            ],
+        )
+        .output()
+        .await?;
+        assert!(
+            noop.status.success(),
+            "{}",
+            String::from_utf8_lossy(&noop.stderr)
+        );
+        let noop_json: Value = serde_json::from_slice(&noop.stdout)?;
+        assert_eq!(noop_json["apply"]["changed"], 0);
+        assert_eq!(noop_json["apply"]["backup_created"], false);
+
+        // Busy maintenance lock blocks apply identically across callers.
+        {
+            let _lock = RuntimeDbLock::try_lock(cfg.runtime_db_maintenance_lock_path())?;
+            let busy = cmd_for_home(
+                dir.path(),
+                caller,
+                &[
+                    "debug",
+                    "scheduler-recovery",
+                    "--agent",
+                    B,
+                    "--apply",
+                    "--rearm-task-result",
+                    paused_id,
+                    "--json",
+                ],
+            )
+            .output()
+            .await?;
+            assert!(!busy.status.success());
+            assert!(String::from_utf8_lossy(&busy.stderr)
+                .contains("requires holon serve to be stopped"));
+        }
+
+        // Eligible paused record for target B succeeds identically across callers,
+        // creates verified backup, updates state, and records distinct provenance.
+        let applied = cmd_for_home(
+            dir.path(),
+            caller,
+            &[
+                "debug",
+                "scheduler-recovery",
+                "--agent",
+                B,
+                "--apply",
+                "--rearm-task-result",
+                paused_id,
+                "--json",
+            ],
+        )
+        .output()
+        .await?;
+        let stderr = String::from_utf8_lossy(&applied.stderr);
+        assert!(applied.status.success(), "{stderr}");
+        assert!(stderr.contains(&format!("caller={caller:?}")), "{stderr}");
+        let json: Value = serde_json::from_slice(&applied.stdout)?;
+        assert_eq!(json["report"]["agent_id"], B);
+        assert_eq!(json["apply"]["changed"], 1);
+        assert_eq!(json["apply"]["backup_created"], true);
+        assert_eq!(json["apply"]["backup_policy"], "required");
+        let pending = json["report"]["pending_task_results"]
+            .as_array()
+            .expect("pending_task_results");
+        let rearmed = pending
+            .iter()
+            .find(|item| item["result_identity"] == paused_id)
+            .expect("rearmed record present");
+        assert_eq!(rearmed["recovery_epoch"], 1);
+        assert_eq!(rearmed["recovery_attempts"], 0);
+        assert!(rearmed["recovery_paused_at"].is_null());
+
+        // Audit event records target agent and distinct caller provenance.
+        let db = RuntimeDb::open_for_scheduler_recovery(
+            cfg.runtime_db_path(),
+            cfg.runtime_db_lock_path(),
+        )?;
+        let events = db.audit_events().range(Some(B), None, None, false, 100)?;
+        let rearm_event = events
+            .iter()
+            .find(|event| event.kind == "task_result_recovery_rearmed")
+            .expect("task_result_recovery_rearmed audit event");
+        assert_eq!(rearm_event.data["agent_id"], B);
+        assert_eq!(rearm_event.data["result_identity"], paused_id);
+        assert_eq!(rearm_event.data["recovery_epoch"], 1);
+        assert_eq!(
+            rearm_event.data["caller"],
+            match caller {
+                Some(id) => serde_json::json!(id),
+                None => Value::Null,
+            }
+        );
     }
     Ok(())
 }
