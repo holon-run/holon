@@ -111,6 +111,32 @@ pub(super) fn record_event_prefix_pruning(
     Ok(())
 }
 
+/// Preserve the affected generation's high-water mark and address fence before
+/// retention prunes a terminal `queue_entries` row.
+pub(super) fn record_queue_entry_pruning(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    identity_incarnation: u64,
+    message_id: &str,
+) -> Result<()> {
+    let scope = InputEvidenceScope {
+        agent_id: agent_id.to_owned(),
+        identity_incarnation,
+    };
+    let revision = current_revision(tx, &scope)?
+        .checked_add(1)
+        .context("Current prune revision overflow")?;
+    tx.execute(
+        "INSERT INTO current_read_prune_tombstones
+            (agent_id,identity_incarnation,family,record_id,prune_revision)
+         VALUES (?1,?2,'queue',?3,?4)
+         ON CONFLICT(agent_id,identity_incarnation,family,record_id)
+         DO UPDATE SET prune_revision=MAX(prune_revision,excluded.prune_revision)",
+        params![agent_id, identity_incarnation, message_id, revision],
+    )?;
+    Ok(())
+}
+
 /// An original transaction's outcome at a Queue/Event address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CurrentAddressFact {

@@ -9,20 +9,27 @@ handle: rfc-runtime-db-retention
 
 ## Summary
 
-Holon provides an opt-in, bounded maintenance policy for the largest
+Holon provides a default-enabled, bounded maintenance policy for the largest
 append-oriented tables in `runtime.sqlite`:
 
 - `audit_events`;
 - `transcript_entries`;
-- `tool_executions`.
+- `tool_executions`;
+- `model_requests`;
+- orphaned `conversation_source_revisions` (keeping one `RetentionGap` witness
+  row per surviving turn);
+- settled `input_mutation_receipts` (together with matching
+  `dispatch_memory_auto_commands`);
+- terminal `queue_entries` (`processed`, `aborted`, `dropped`).
 
 The attempt-level usage ledger (`usage_attempts`, see
 [`runtime-usage-ledger`](runtime-usage-ledger.md)) also runs through this pass.
 It is append-only usage state rather than evidence, so it is bounded only by its
 own age window and row floor and has no strong-root protection.
 
-Retention is disabled unless the operator explicitly sets
-`runtime.retention.enabled = true`. When enabled, a row is eligible only when
+Retention is enabled by default (`runtime.retention.enabled = true`); operators
+may opt out by setting `runtime.retention.enabled = false`. When enabled, a row
+is eligible only when
 it is older than the table's age window and is outside the configured minimum
 row floor. Active runtime evidence, active WorkItem references, context
 episode references, pending memory-index outbox sources, and a recent completed
@@ -81,8 +88,8 @@ interval_hours = 6
 incremental_vacuum_pages = 256
 ```
 
-`enabled` defaults to `false`. All other values have validated defaults so an
-operator may enable the policy with only the boolean setting. Age and count
+`enabled` defaults to `true` (set `false` to opt out). All other values have
+validated defaults. Age and count
 values are positive. The audit floor cannot be lower than the HTTP event
 replay window.
 
@@ -164,6 +171,26 @@ Deleted, the normal age, floor, and strong-root checks apply.
 Deleting a tool execution also writes memory-index delete intents in the same
 transaction for every index source derived from that record. A rollback
 therefore preserves both the evidence and its current index state.
+
+### Operational ledgers and projection revisions
+
+- `input_mutation_receipts` uses `audit_events_days` and
+  `audit_events_min_rows_per_scope`, protecting receipts referenced by
+  `task_stop_effects`, unfinished `dispatch_memory_checkpoints` /
+  `dispatch_memory_retired_handoffs` / open `turn_records`, or `Deleting`
+  identities, and deletes any matching `dispatch_memory_auto_commands` row in
+  the same transaction.
+- `model_requests` uses `tool_executions_days` and `tool_executions_min_rows`
+  with the same `identity_deleting` and strong-root protections.
+- `conversation_source_revisions` uses `transcript_entries_days` and
+  `transcript_entries_min_rows`, pruning only rows whose backing canonical
+  evidence row is already absent while keeping one newest witness row per
+  surviving turn so `DetailCoverageReason::RetentionGap` stays observable.
+- `queue_entries` uses `audit_events_days` and `audit_events_min_rows_per_scope`
+  and considers only `status IN ('processed', 'aborted', 'dropped')` (never
+  `queued`, `dequeued`, `interrupted`, `interjected`, `quarantined`, or
+  `withdrawn`), recording `current_read_prune_tombstones` before deletion when
+  `identity_incarnation` is set.
 
 ## Online Maintenance
 

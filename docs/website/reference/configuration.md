@@ -793,7 +793,7 @@ Configure automatic retention cleanup for SQLite runtime events, transcripts, an
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `runtime.retention.enabled` | boolean | `false` | Enable bounded runtime SQLite retention. Disabled unless explicitly configured. |
+| `runtime.retention.enabled` | boolean | `true` | Enable bounded runtime SQLite retention. Enabled by default; set `false` to opt out. |
 | `runtime.retention.interval_hours` | positive integer | `6` | Hours between daemon retention passes while retention is enabled. |
 | `runtime.retention.audit_events_days` | positive integer | `30` | Age window in days for audit event retention. |
 | `runtime.retention.audit_events_min_rows_per_scope` | positive integer | `4096` | Minimum audit event rows retained independently for each agent or host scope. |
