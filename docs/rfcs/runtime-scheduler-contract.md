@@ -527,6 +527,31 @@ Turn-end work-item commits should only run for a real turn boundary. Reducing a
 non-model-reentry message should not accidentally rewrite a work item's blocker
 state.
 
+## Message Processing Failures
+
+The processing error records the intended queue disposition, not a commit
+receipt. The queue transition and its settlement audit establish the actual
+status and reason. If evidence or terminal persistence fails, reconcile the
+durable claim, turn, queue and receipts on restart; neither a log nor the
+storage error's `retryable` flag proves consumption or authorizes replay.
+
+- Ordinary operator and agent inputs default to `Aborted` unless an existing
+  specialized disposition applies. Use the retained message ID to check the
+  source, original receipt, tool executions and external effects. Do not resend
+  on missing evidence.
+- A matching active task-result claim establishes identity, not permission
+  to replay a failed turn. An ordinary BUSY still defaults to `Aborted`.
+  When startup closes that failed source, `InterruptedReplaySourceFinal`
+  closes the obligation without asserting `ModelDelivered`.
+- Stale-claim bootstrap repair and recovery of independently pending results
+  remain separate protocols. The latter requires an eligible owner, generation,
+  source and wait binding where applicable, an unconsumed result and remaining
+  budget. Queueing a `task_result_recovery` wake does not charge it; admission
+  charges once per new recovery root. `Interrupted` alone grants no permission.
+- A returned tool with unresolved result persistence stays on its dedicated
+  reconciliation path. Check its execution ID and external effects; never run
+  the tool again to repair the record.
+
 ## Work Queue Tick Contract
 
 Work queue ticks are runtime-generated messages used to make runnable work

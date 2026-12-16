@@ -18,7 +18,7 @@ impl RuntimeHost {
                         let result = host
                             .shutdown_inner()
                             .await
-                            .map_err(|error| HostShutdownFailure(Arc::new(error)));
+                            .map_err(HostShutdownFailure::new);
                         completion_tx.send_replace(Some(result));
                     });
                     *operation = Some(HostShutdownOperation {

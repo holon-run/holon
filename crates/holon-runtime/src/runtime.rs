@@ -7974,7 +7974,7 @@ impl RuntimeHandle {
                         None,
                     )
                 } else {
-                    let descriptor = describe_runtime_error(&err);
+                    let descriptor = crate::runtime_error::describe_message_error(&err);
                     let (queue_status, settlement_reason) = runtime_error_queue_settlement(
                         &message.kind,
                         runtime_generated_recovery_input(message),
@@ -8003,6 +8003,9 @@ impl RuntimeHandle {
                         domain = ?descriptor.domain,
                         code = %descriptor.code,
                         retryable = descriptor.retryable,
+                        intended_status = ?queue_status,
+                        settlement_reason,
+                        recovery_hint = ?descriptor.recovery_hint,
                         error = %descriptor.operator_message,
                         safe_context = ?descriptor.safe_context,
                         "failed to process message"
@@ -8025,6 +8028,8 @@ impl RuntimeHandle {
                                     "code": descriptor.code,
                                     "retryable": descriptor.retryable,
                                     "error": descriptor.operator_message,
+                                    "intended_status": queue_status,
+                                    "settlement_reason": settlement_reason,
                                     "recovery_hint": descriptor.recovery_hint,
                                     "safe_context": descriptor.safe_context,
                                     "recovery_processing": err.is::<crate::runtime_error::IdleInputRecoveryRejection>().then(|| serde_json::json!({
@@ -8106,7 +8111,7 @@ impl RuntimeHandle {
                             message_id: message.id.clone(),
                             agent_id: message.agent_id.clone(),
                             priority: message.priority.clone(),
-                            status: queue_status,
+                            status: queue_status.clone(),
                             created_at: message.created_at,
                             updated_at: Utc::now(),
                         },
@@ -8124,6 +8129,29 @@ impl RuntimeHandle {
                         u64::try_from(processing_started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     )
                     .await;
+                match &settlement {
+                    Ok(TerminalSettlementDisposition::Intended) => tracing::info!(
+                        message_id = %message.id,
+                        status = ?queue_status,
+                        reason = ?terminal_transition.terminal.reason,
+                        "message failure settlement persisted"
+                    ),
+                    Ok(TerminalSettlementDisposition::AbortedFallback) => tracing::warn!(
+                        message_id = %message.id,
+                        status = "aborted",
+                        reason = "terminal_settlement_failed",
+                        "message failure fallback persisted"
+                    ),
+                    Err(error) => {
+                        let failure = describe_runtime_error(error);
+                        tracing::warn!(
+                            message_id = %message.id,
+                            code = %failure.code,
+                            safe_context = ?failure.safe_context,
+                            "message failure settlement unconfirmed; reconcile durable state"
+                        );
+                    }
+                }
                 if matches!(&settlement, Ok(TerminalSettlementDisposition::Intended))
                     && provider_admission::is_parked_dispatch_rejection(&err)
                 {

@@ -7,6 +7,8 @@ mod current_run_abort_replay;
 #[cfg(holon_lib_test_shard = "a")]
 mod input_consumption_baseline;
 mod input_consumption_p1;
+#[cfg(holon_lib_test_shard = "a")]
+pub(super) use input_consumption_p1::message_busy::fail_wake_before_admission;
 #[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 pub(super) use input_consumption_p1::publish_waiting_work_execution;
 #[cfg(holon_lib_test_shard = "a")]

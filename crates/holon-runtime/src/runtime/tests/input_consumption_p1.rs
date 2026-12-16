@@ -11,6 +11,8 @@ use crate::types::{ExecCommandOutcome, ExecCommandResult};
 #[cfg(holon_lib_test_shard = "a")]
 mod canonical_not_runnable;
 #[cfg(holon_lib_test_shard = "a")]
+pub(super) mod message_busy;
+#[cfg(holon_lib_test_shard = "a")]
 mod queue_disposition;
 #[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod recovery_batching;
@@ -2103,6 +2105,19 @@ async fn assert_command_and_child_recovery_wakes_drain_pending_results_once() {
                     harness.advance(std::time::Duration::from_secs(31)).await;
                     assert!(runtime.emit_due_task_result_recovery().await.unwrap());
                     assert!(!runtime.emit_due_task_result_recovery().await.unwrap());
+                    if unique.is_empty() {
+                        for source in &sources {
+                            let pending = runtime
+                                .runtime_db()
+                                .task_result_settlements()
+                                .latest_for_message(source)
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(pending.state, TaskResultSettlementState::PersistedPending);
+                            assert_eq!(pending.recovery_attempts, 0);
+                            assert!(pending.last_recovery_root_attempt_id.is_none());
+                        }
+                    }
                 }
                 let poll = scheduler_executor::SchedulerDecisionExecutor::new(runtime)
                     .poll()
@@ -2130,6 +2145,11 @@ async fn assert_command_and_child_recovery_wakes_drain_pending_results_once() {
             assert_eq!(batches.len(), count.div_ceil(8));
             assert_eq!(provider.requests.lock().await.len(), count.div_ceil(8));
             for source in sources {
+                assert!(runtime
+                    .storage()
+                    .read_message_by_id(&source)
+                    .unwrap()
+                    .is_some());
                 let record = runtime
                     .runtime_db()
                     .task_result_settlements()
@@ -2137,6 +2157,7 @@ async fn assert_command_and_child_recovery_wakes_drain_pending_results_once() {
                     .unwrap()
                     .unwrap();
                 assert_eq!(record.state, TaskResultSettlementState::Settled);
+                assert_eq!(record.recovery_attempts, 1);
                 assert_eq!(
                     record.disposition,
                     Some(TaskResultSettlementDisposition::ModelDelivered)

@@ -29,7 +29,9 @@ pub(crate) struct TaskTransitionRetryExhausted {
 }
 impl TaskTransitionRetryExhausted {
     pub(crate) fn new(source: anyhow::Error) -> Self {
-        Self { source }
+        Self {
+            source: holon_storage::persistence::preserve_for_foreign_source(source),
+        }
     }
 
     pub(crate) fn inner(&self) -> &anyhow::Error {
@@ -316,7 +318,7 @@ impl RuntimeHandle {
                     continue;
                 }
                 Err(error) if task_transition_error_is_retryable_conflict(&error) => {
-                    return Err(TaskTransitionRetryExhausted { source: error }.into());
+                    return Err(TaskTransitionRetryExhausted::new(error).into());
                 }
                 Err(error) => return Err(error),
             }

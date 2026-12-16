@@ -264,3 +264,185 @@ fn persistence_indeterminate_blocks_lock_and_occ_retries_and_cannot_be_downgrade
         assert!(!is_retryable_db_error(&error));
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("wrapped storage error")]
+struct ForeignWrapper(#[source] anyhow::Error);
+
+#[test]
+fn persistence_certainty_and_write_context_survive_foreign_source_wrappers() {
+    for extended_code in [
+        rusqlite::ffi::SQLITE_BUSY,
+        rusqlite::ffi::SQLITE_BUSY_SNAPSHOT,
+        rusqlite::ffi::SQLITE_LOCKED,
+    ] {
+        let sqlite_err = || -> anyhow::Error {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(extended_code),
+                Some("sensitive SQL fragment".into()),
+            )
+            .into()
+        };
+
+        let rolled_back = attach_write_context(
+            mark_persistence_failure(
+                sqlite_err(),
+                PersistenceCertainty::DefinitelyNotCommitted,
+                PersistenceFailurePhase::Callback,
+                None,
+            ),
+            "runtime_db.test_op",
+            "test_table",
+        );
+        let wrapped_rollback: anyhow::Error = ForeignWrapper(rolled_back).into();
+        assert_eq!(
+            persistence_certainty(&wrapped_rollback),
+            Some(PersistenceCertainty::DefinitelyNotCommitted),
+            "extended_code={extended_code}"
+        );
+        let failure = persistence_failure(&wrapped_rollback).expect("chained failure");
+        assert_eq!(failure.phase(), PersistenceFailurePhase::Callback);
+        assert_eq!(failure.operation(), Some("runtime_db.test_op"));
+        assert_eq!(failure.table(), Some("test_table"));
+    }
+
+    for extended_code in [
+        rusqlite::ffi::SQLITE_BUSY,
+        rusqlite::ffi::SQLITE_BUSY_SNAPSHOT,
+        rusqlite::ffi::SQLITE_LOCKED,
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY,
+    ] {
+        let sqlite_err = || -> anyhow::Error {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(extended_code),
+                Some("sensitive SQL fragment".into()),
+            )
+            .into()
+        };
+
+        // An outer rollback must never downgrade a wrapped inner Commit Indeterminate,
+        // regardless of the SQLite extended result code.
+        let commit_unknown = mark_persistence_failure(
+            sqlite_err(),
+            PersistenceCertainty::Indeterminate,
+            PersistenceFailurePhase::Commit,
+            None,
+        );
+        let wrapped_unknown: anyhow::Error = ForeignWrapper(commit_unknown).into();
+        let outer = mark_persistence_failure(
+            wrapped_unknown,
+            PersistenceCertainty::DefinitelyNotCommitted,
+            PersistenceFailurePhase::Callback,
+            None,
+        );
+        assert_eq!(
+            persistence_certainty(&outer),
+            Some(PersistenceCertainty::Indeterminate),
+            "extended_code={extended_code}"
+        );
+        assert_eq!(
+            persistence_failure(&outer).unwrap().phase(),
+            PersistenceFailurePhase::Commit
+        );
+    }
+}
+
+#[test]
+fn non_lock_domain_contexts_stay_directly_downcastable_and_survive_foreign_boundary_helper() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct CustomQueueCompareAndSetFailure;
+    impl fmt::Display for CustomQueueCompareAndSetFailure {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("queue compare-and-set sql failure")
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct CustomTaskPreparationCandidateStale;
+    impl fmt::Display for CustomTaskPreparationCandidateStale {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("task preparation candidate stale")
+        }
+    }
+
+    let constraint_err = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER),
+        Some("queue invariant rejected".into()),
+    ))
+    .context(CustomQueueCompareAndSetFailure);
+    let tagged = attach_write_context(
+        mark_persistence_failure(
+            constraint_err,
+            PersistenceCertainty::DefinitelyNotCommitted,
+            PersistenceFailurePhase::Callback,
+            None,
+        ),
+        "runtime_db.startup_recovery",
+        "queue_entries",
+    );
+    assert_eq!(
+        tagged.downcast_ref::<CustomQueueCompareAndSetFailure>(),
+        Some(&CustomQueueCompareAndSetFailure),
+        "non-lock rolled-back SQLite errors must preserve caller anyhow contexts"
+    );
+    assert!(tagged.downcast_ref::<rusqlite::Error>().is_some());
+    assert_eq!(
+        tagged
+            .downcast_ref::<PersistenceFailure>()
+            .and_then(PersistenceFailure::operation),
+        Some("runtime_db.startup_recovery")
+    );
+
+    let foreign_tagged: anyhow::Error = ForeignWrapper(preserve_for_foreign_source(tagged)).into();
+    let preserved = persistence_failure(&foreign_tagged).expect("preserved across foreign source");
+    assert_eq!(
+        preserved.certainty(),
+        PersistenceCertainty::DefinitelyNotCommitted
+    );
+    assert_eq!(preserved.operation(), Some("runtime_db.startup_recovery"));
+    assert_eq!(preserved.table(), Some("queue_entries"));
+
+    let stale =
+        anyhow!("candidate qualification changed").context(CustomTaskPreparationCandidateStale);
+    let expected_msg = stale.to_string();
+    let marked_stale = mark_original_input_recovery_failure(stale);
+    assert!(
+        marked_stale.is::<CustomTaskPreparationCandidateStale>(),
+        "recovery marker must not hide non-lock domain anyhow contexts"
+    );
+    assert_eq!(marked_stale.to_string(), expected_msg);
+    assert!(is_original_input_recovery_failure(&marked_stale));
+
+    let foreign_stale: anyhow::Error =
+        ForeignWrapper(preserve_for_foreign_source(marked_stale)).into();
+    assert!(is_original_input_recovery_failure(&foreign_stale));
+}
+
+#[test]
+fn recovery_marker_survives_wrapping_before_and_after_marking() {
+    let busy = || -> anyhow::Error {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None)
+            .into()
+    };
+    let pre_wrapped: anyhow::Error = ForeignWrapper(mark_persistence_failure(
+        busy(),
+        PersistenceCertainty::DefinitelyNotCommitted,
+        PersistenceFailurePhase::Callback,
+        None,
+    ))
+    .into();
+    let marked = mark_original_input_recovery_failure(pre_wrapped);
+    let post_wrapped: anyhow::Error = ForeignWrapper(marked).into();
+    let outer_rolled_back = mark_persistence_failure(
+        post_wrapped,
+        PersistenceCertainty::DefinitelyNotCommitted,
+        PersistenceFailurePhase::Callback,
+        None,
+    );
+    assert!(is_original_input_recovery_failure(&outer_rolled_back));
+    assert_eq!(original_input_attempt_certainty(&outer_rolled_back), None);
+    assert_eq!(
+        persistence_certainty(&outer_rolled_back),
+        Some(PersistenceCertainty::DefinitelyNotCommitted)
+    );
+}

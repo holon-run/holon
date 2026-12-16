@@ -117,6 +117,12 @@ impl Drop for ReaderConnection {
 #[derive(Debug)]
 struct ConnectError(anyhow::Error);
 
+impl ConnectError {
+    fn new(error: anyhow::Error) -> Self {
+        Self(crate::persistence::preserve_for_foreign_source(error))
+    }
+}
+
 impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:#}", self.0)
@@ -971,7 +977,7 @@ impl ManageConnection for ReaderManager {
                     "runtime db reader connection failed; pool retries with bounded backoff"
                 );
             }
-            ConnectError(error)
+            ConnectError::new(error)
         })
     }
 
@@ -979,7 +985,7 @@ impl ManageConnection for ReaderManager {
         &self,
         _connection: &mut ReaderConnection,
     ) -> std::result::Result<(), ConnectError> {
-        self.control.ensure_protected().map_err(ConnectError)
+        self.control.ensure_protected().map_err(ConnectError::new)
     }
 
     fn has_broken(&self, connection: &mut ReaderConnection) -> bool {
