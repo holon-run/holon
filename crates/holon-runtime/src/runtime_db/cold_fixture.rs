@@ -378,7 +378,9 @@ fn insert_bulk_messages_tx(
     facts: &mut Vec<Fact>,
 ) -> Result<()> {
     let activity_base: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(activity_seq),0) FROM conversation_source_revisions",
+        "SELECT COALESCE(MAX(activity_seq),0)
+         FROM conversation_source_revisions
+         WHERE activity_seq IS NOT NULL",
         [],
         |row| row.get(0),
     )?;

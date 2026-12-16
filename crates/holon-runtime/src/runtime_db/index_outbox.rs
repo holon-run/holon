@@ -28,7 +28,14 @@ impl RuntimeIndexOutboxRepository<'_> {
     /// Delete all runtime-index outbox rows for one agent while preserving its
     /// monotonic produced watermark.
     pub fn delete_all_for_agent(&self, agent_id: &str) -> Result<usize> {
-        delete_all_for_agent_in(&self.db.connection()?, agent_id)
+        self.db.transaction_with_context(
+            crate::runtime_db::write_queue::RuntimeDbWriteContext::sync(
+                "runtime_db.index_outbox.delete_agent",
+                "runtime_index_outbox",
+            )
+            .with_agent_id(agent_id),
+            |tx| delete_all_for_agent_in(tx, agent_id),
+        )
     }
 
     pub fn high_watermark(&self) -> Result<i64> {

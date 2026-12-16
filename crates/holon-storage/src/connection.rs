@@ -635,19 +635,22 @@ fn run_transaction_attempt<T>(
     let callback_elapsed = callback_finished_at.duration_since(callback_started_at);
     match result {
         Ok(value) => {
+            let upgraded_to_write = matches!(
+                transaction.transaction_state(Some(rusqlite::DatabaseName::Main)),
+                Ok(rusqlite::TransactionState::Write)
+            );
             let commit = transaction.commit();
             let committed_at = Instant::now();
             let commit_elapsed = committed_at.duration_since(callback_finished_at);
             let elapsed = committed_at.duration_since(started_at);
-            // DEFERRED attempts hold the SQLite write lock only from the
-            // callback's first write statement; report that window when the
-            // callback marked its read-to-write upgrade.
-            let held_write_lock = match begin {
-                RuntimeDbTransactionBegin::Deferred => callback_phases
-                    .and_then(|phases| phases.held_since_write_upgrade(committed_at))
-                    .unwrap_or_else(|| elapsed.saturating_sub(begin_wait)),
-                RuntimeDbTransactionBegin::Immediate => elapsed.saturating_sub(begin_wait),
-            };
+            let held_write_lock = measured_held_write_lock(
+                begin,
+                upgraded_to_write,
+                callback_phases,
+                committed_at,
+                elapsed,
+                begin_wait,
+            );
             commit.map_err(|error| {
                 tracing::warn!(
                     operation = context.operation,
@@ -724,6 +727,10 @@ fn run_transaction_attempt<T>(
             Ok(value)
         }
         Err(error) => {
+            let upgraded_to_write = matches!(
+                transaction.transaction_state(Some(rusqlite::DatabaseName::Main)),
+                Ok(rusqlite::TransactionState::Write)
+            );
             let rollback = transaction.rollback();
             let rolled_back_at = Instant::now();
             let rollback_elapsed = rolled_back_at.duration_since(callback_finished_at);
@@ -751,7 +758,14 @@ fn run_transaction_attempt<T>(
             let retryable = is_retryable_db_error(&error);
             let sqlite_extended_code = sqlite_extended_code(&error);
             let sqlite_code = sqlite_extended_code.map(|code| code & 0xff);
-            let held_write_lock = elapsed.saturating_sub(begin_wait);
+            let held_write_lock = measured_held_write_lock(
+                begin,
+                upgraded_to_write,
+                callback_phases,
+                rolled_back_at,
+                elapsed,
+                begin_wait,
+            );
             let definitely_not_committed =
                 persistence_certainty(&error) == Some(PersistenceCertainty::DefinitelyNotCommitted);
             if rolled_back && definitely_not_committed && is_reader_reprepare_requested(&error) {
@@ -840,6 +854,32 @@ fn run_transaction_attempt<T>(
             }
             Err(error)
         }
+    }
+}
+
+/// DEFERRED attempts hold the SQLite write lock only if SQLite actually
+/// transitioned the transaction into `SQLITE_TXN_WRITE`; read-only early
+/// returns and failed read-to-write upgrades (`SQLITE_BUSY` /
+/// `SQLITE_BUSY_SNAPSHOT`) never acquired the write lock.
+fn measured_held_write_lock(
+    begin: RuntimeDbTransactionBegin,
+    upgraded_to_write: bool,
+    callback_phases: Option<&WriteCallbackPhases>,
+    finished_at: Instant,
+    elapsed: Duration,
+    begin_wait: Duration,
+) -> Duration {
+    match begin {
+        RuntimeDbTransactionBegin::Deferred => {
+            if !upgraded_to_write {
+                Duration::ZERO
+            } else {
+                callback_phases
+                    .and_then(|phases| phases.held_since_write_upgrade(finished_at))
+                    .unwrap_or_else(|| elapsed.saturating_sub(begin_wait))
+            }
+        }
+        RuntimeDbTransactionBegin::Immediate => elapsed.saturating_sub(begin_wait),
     }
 }
 

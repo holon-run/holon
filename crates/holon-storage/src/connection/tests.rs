@@ -668,15 +668,36 @@ struct RecordedOutcomeFields {
     callback_phases_us: Option<String>,
     agent_id: Option<String>,
     begin_mode: Option<String>,
+    held_write_lock_ms: Option<u128>,
+    held_write_lock_us: Option<u128>,
 }
 
 impl tracing::field::Visit for RecordedOutcomeFields {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let formatted = format!("{value:?}");
         match field.name() {
-            "message" => self.message = format!("{value:?}"),
-            "callback_phases_us" => self.callback_phases_us = Some(format!("{value:?}")),
-            "agent_id" => self.agent_id = Some(format!("{value:?}")),
-            "begin_mode" => self.begin_mode = Some(format!("{value:?}")),
+            "message" => self.message = formatted,
+            "callback_phases_us" => self.callback_phases_us = Some(formatted),
+            "agent_id" => self.agent_id = Some(formatted),
+            "begin_mode" => self.begin_mode = Some(formatted),
+            "held_write_lock_ms" => self.held_write_lock_ms = formatted.parse().ok(),
+            "held_write_lock_us" => self.held_write_lock_us = formatted.parse().ok(),
+            _ => {}
+        }
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        match field.name() {
+            "held_write_lock_ms" => self.held_write_lock_ms = Some(u128::from(value)),
+            "held_write_lock_us" => self.held_write_lock_us = Some(u128::from(value)),
+            _ => {}
+        }
+    }
+
+    fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
+        match field.name() {
+            "held_write_lock_ms" => self.held_write_lock_ms = Some(value),
+            "held_write_lock_us" => self.held_write_lock_us = Some(value),
             _ => {}
         }
     }
@@ -993,4 +1014,107 @@ fn slow_write_warn_records_agent_scope_and_begin_mode() {
             "case={case}"
         );
     }
+}
+
+#[test]
+fn deferred_held_write_lock_is_zero_without_write_upgrade_and_measured_after_upgrade() -> Result<()>
+{
+    use crate::write_queue::RuntimeDbTransactionBegin::Deferred;
+
+    let recorder = WriteOutcomeRecorder::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(recorder.clone()));
+    let dir = tempdir()?;
+    let path = dir.path().join("deferred-held-lock.db");
+    let writer = open_connection(&path)?;
+    configure_persistent_database(&writer)?;
+    writer.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY);")?;
+    writer.busy_timeout(Duration::from_millis(20))?;
+    let context = RuntimeDbWriteContext::sync("probe.deferred", "items");
+    let phases = WriteCallbackPhases::default();
+
+    // 1. Read-only DEFERRED commit (never reaches mark_write_upgrade or write SQL).
+    run_transaction_on_connection(
+        &writer,
+        &path,
+        context.clone(),
+        Duration::from_secs(1),
+        Duration::ZERO,
+        Deferred,
+        Some(&phases),
+        |tx| {
+            let count: i64 = tx.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))?;
+            assert_eq!(count, 0);
+            thread::sleep(Duration::from_millis(10));
+            Ok(())
+        },
+    )?;
+
+    // 2. Failed DEFERRED read-to-write upgrade (`SQLITE_BUSY` after mark_write_upgrade).
+    let competing = open_connection(&path)?;
+    competing.execute_batch("BEGIN IMMEDIATE; INSERT INTO items(id) VALUES (1);")?;
+    let failed_upgrade = run_transaction_on_connection(
+        &writer,
+        &path,
+        context.clone(),
+        Duration::ZERO,
+        Duration::ZERO,
+        Deferred,
+        Some(&phases),
+        |tx| {
+            let _: i64 = tx.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))?;
+            phases.mark_write_upgrade();
+            tx.execute("INSERT INTO items(id) VALUES (2)", [])?;
+            Ok(())
+        },
+    );
+    assert!(failed_upgrade.is_err());
+    competing.execute_batch("ROLLBACK;")?;
+
+    // 3. Upgraded DEFERRED write that rolls back: excludes pre-upgrade read sleep.
+    let post_upgrade_rollback = run_transaction_on_connection(
+        &writer,
+        &path,
+        context,
+        Duration::ZERO,
+        Duration::ZERO,
+        Deferred,
+        Some(&phases),
+        |tx| {
+            let _: i64 = tx.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))?;
+            thread::sleep(Duration::from_millis(40));
+            phases.mark_write_upgrade();
+            tx.execute("INSERT INTO items(id) VALUES (3)", [])?;
+            Err::<(), _>(anyhow!("abort after acquiring write lock"))
+        },
+    );
+    assert!(post_upgrade_rollback.is_err());
+
+    let events = recorder.events.lock().unwrap();
+    let slow_readonly = events
+        .iter()
+        .find(|(level, fields)| {
+            *level == tracing::Level::WARN && fields.message.contains("slow runtime db write")
+        })
+        .expect("slow read-only deferred warn");
+    assert_eq!(slow_readonly.1.held_write_lock_ms, Some(0));
+
+    let failed: Vec<_> = events
+        .iter()
+        .filter(|(level, fields)| {
+            *level == tracing::Level::WARN && fields.message.contains("write callback failed")
+        })
+        .collect();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(
+        failed[0].1.held_write_lock_ms,
+        Some(0),
+        "failed read-to-write upgrade never entered SQLITE_TXN_WRITE"
+    );
+    assert!(
+        failed[1].1.held_write_lock_ms.expect("held_write_lock_ms") < 35,
+        "post-upgrade rollback must not include the 40ms pre-upgrade read sleep: {:?}",
+        failed[1].1.held_write_lock_ms
+    );
+    Ok(())
 }

@@ -2641,7 +2641,8 @@ impl RevisionWrites {
                  ) VALUES (
                    ?1, ?2, ?3, ?4,
                    (SELECT COALESCE(MAX(activity_seq), 0) + 1
-                    FROM conversation_source_revisions),
+                    FROM conversation_source_revisions
+                    WHERE activity_seq IS NOT NULL),
                    1, ?5
                  )",
                 params![
@@ -2667,7 +2668,8 @@ impl RevisionWrites {
                  activity_seq = COALESCE(
                    activity_seq,
                    (SELECT COALESCE(MAX(activity_seq), 0) + 1
-                    FROM conversation_source_revisions)
+                    FROM conversation_source_revisions
+                    WHERE activity_seq IS NOT NULL)
                  ),
                  revision = ?4,
                  updated_at = ?5
