@@ -1004,6 +1004,15 @@ fn query_max_activity_seq(tx: &Transaction<'_>) -> Result<u64> {
     u64::try_from(max_seq.max(0)).context("conversation activity_seq negative")
 }
 
+/// Allocates the next monotonic `conversation_source_revisions.activity_seq`.
+///
+/// Invariant: `RuntimeDbWriter` enforces single-process exclusive writer ownership
+/// via the runtime sidecar lock and serializes all `conversation_source_revisions`
+/// mutations through `RuntimeDbWriteQueue` (which resets `activity_seq_head` to
+/// `UNSEEDED_ACTIVITY_SEQ` whenever a new writer opens or an indeterminate commit
+/// occurs). Any out-of-band writer bypassing `RuntimeDbWriteQueue` is unsupported;
+/// `reseed_next_activity_seq_from_db_tx` exists only as a defensive fallback for
+/// raw in-process test fixtures that insert explicit `activity_seq` rows directly.
 pub(crate) fn allocate_next_activity_seq_tx(tx: &Transaction<'_>) -> Result<i64> {
     TRANSACTION_WRITES.with(|writes| {
         let mut slot = writes.borrow_mut();

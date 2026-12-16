@@ -1263,6 +1263,37 @@ impl PreparedInputTransition {
         self.persists_receipt
     }
 
+    pub(crate) fn recovery_attempt(
+        &self,
+    ) -> crate::runtime_db::input_mutation_receipts::OriginalInputMutationAttempt {
+        use crate::runtime_db::input_mutation_receipts::{
+            OriginalInputMutationAttempt, ReceiptlessRecoveryProbe,
+        };
+        if self.persists_receipt {
+            return OriginalInputMutationAttempt::new(self.descriptor.clone());
+        }
+        match self.command.as_ref() {
+            InputTransitionCommand::Audit { events, .. } => {
+                OriginalInputMutationAttempt::new_receiptless(
+                    self.descriptor.clone(),
+                    ReceiptlessRecoveryProbe::Audit {
+                        event_ids: events.iter().map(|event| event.id.clone()).collect(),
+                    },
+                )
+            }
+            InputTransitionCommand::Posture { command, .. } => {
+                OriginalInputMutationAttempt::new_receiptless(
+                    self.descriptor.clone(),
+                    ReceiptlessRecoveryProbe::PlainPosture {
+                        expected_before: command.agent_state.expected.clone(),
+                        target_state: command.agent_state.record.clone(),
+                    },
+                )
+            }
+            _ => OriginalInputMutationAttempt::new(self.descriptor.clone()),
+        }
+    }
+
     pub(crate) fn is_task_result_defer(&self) -> bool {
         matches!(
             self.command.as_ref(),

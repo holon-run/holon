@@ -144,26 +144,20 @@ impl RuntimeHost {
                 scheduling: reservation.prepared_scheduling_for_state_only_commit()?,
             });
         }
-        let witness = if command.persists_receipt() {
-            let original_runtime = prepared
-                .iter()
-                .filter_map(|scope| {
-                    scope
-                        .runtime
-                        .as_ref()
-                        .map(|runtime| Arc::new(runtime.clone()))
-                })
-                .collect();
-            Some(
-                crate::runtime::mutation_witness::MutationWitness::input_mutation(
-                    command.descriptor().command_nonce().to_owned(),
-                    OriginalInputMutationAttempt::new(command.descriptor().clone()),
-                )?
-                .with_input_runtime(original_runtime)?,
-            )
-        } else {
-            None
-        };
+        let original_runtime = prepared
+            .iter()
+            .filter_map(|scope| {
+                scope
+                    .runtime
+                    .as_ref()
+                    .map(|runtime| Arc::new(runtime.clone()))
+            })
+            .collect();
+        let witness = crate::runtime::mutation_witness::MutationWitness::input_mutation(
+            command.descriptor().command_nonce().to_owned(),
+            command.recovery_attempt(),
+        )?
+        .with_input_runtime(original_runtime)?;
         let limits = self.inner.input_evidence_budget.limits();
         let work_request = crate::runtime_db::work_snapshot::WorkDomainLoadRequest {
             capture: crate::runtime::resident_work::WorkCaptureRequest::current(),
@@ -182,18 +176,11 @@ impl RuntimeHost {
             record_limit: work_request.record_limit,
             byte_limit: work_request.byte_limit,
         };
-        if let Some(witness) = &witness {
-            MutationReservation::begin_all_with_witness(
-                reservations,
-                witness.operation_id().to_owned(),
-                witness.clone(),
-            )?;
-        } else {
-            MutationReservation::begin_all(
-                reservations,
-                command.descriptor().command_nonce().to_owned(),
-            )?;
-        }
+        MutationReservation::begin_all_with_witness(
+            reservations,
+            witness.operation_id().to_owned(),
+            witness.clone(),
+        )?;
         let committed = self
             .runtime_db()
             .commit_prepared_external_input_evidence_with_task_budget(
@@ -202,12 +189,10 @@ impl RuntimeHost {
                 &task_request,
                 &self.inner.input_evidence_budget,
             );
-        if let Some(witness) = &witness {
-            if matches!(&committed, Ok(InputMutationExecution::Replayed { .. })) {
-                witness.mark_input_storage_replayed()?;
-            }
-            witness.finish_original_attempt();
+        if matches!(&committed, Ok(InputMutationExecution::Replayed { .. })) {
+            witness.mark_input_storage_replayed()?;
         }
+        witness.finish_original_attempt();
         let (result, effects) = match committed {
             Ok(InputMutationExecution::Replayed { receipt }) => {
                 self.reconcile_external_mutations(reservations).await?;

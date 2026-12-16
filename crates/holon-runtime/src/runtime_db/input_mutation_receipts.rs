@@ -419,6 +419,14 @@ impl InputMutationOutcome {
     }
 }
 
+/// In-memory or persisted receipt of a prepared input mutation.
+///
+/// Note: for receiptless executions (`!persists_receipt()`), `outcome.scopes`
+/// is intentionally empty on the immediate `Committed` return value because no
+/// caller reads `receipt.outcome.scopes` on receiptless families (`Audit`,
+/// `plain_posture`, `Transcript`, completed internal `Tool`, `Retention`).
+/// Persisted receipts and recovered `InputMutationResolution::Present` values
+/// always populate one `InputMutationScopeOutcome` per `prepared.scopes()` entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InputMutationReceipt {
@@ -427,18 +435,54 @@ pub(crate) struct InputMutationReceipt {
     pub committed_at: DateTime<Utc>,
 }
 
+/// Lightweight canonical readback target retained in memory with `MutationWitness`
+/// for receiptless mutations so an indeterminate `COMMIT` (lost ACK / I/O error)
+/// can determine `Present` vs `Absent` directly from canonical SQLite tables
+/// without persisting rows in `input_mutation_receipts`.
+#[derive(Debug, Clone)]
+pub(crate) enum ReceiptlessRecoveryProbe {
+    Audit {
+        event_ids: Vec<String>,
+    },
+    PlainPosture {
+        expected_before: Option<Box<crate::types::AgentState>>,
+        target_state: Box<crate::types::AgentState>,
+    },
+    Transcript {
+        primary_scope: InputEvidenceScope,
+        evidence_id: String,
+    },
+    CompletedTool {
+        primary_scope: InputEvidenceScope,
+        evidence_id: String,
+    },
+    Retention,
+}
+
 /// Retained with the owner recovery group before SQL. A second attempt with the
 /// same descriptor has a different Arc identity and cannot resolve this one.
 #[derive(Debug, Clone)]
 pub(crate) struct OriginalInputMutationAttempt {
     prepared: PreparedInputMutation,
     finished: Arc<AtomicBool>,
+    receiptless_probe: Option<Arc<ReceiptlessRecoveryProbe>>,
 }
 impl OriginalInputMutationAttempt {
     pub(crate) fn new(prepared: PreparedInputMutation) -> Self {
         Self {
             prepared,
             finished: Arc::new(AtomicBool::new(false)),
+            receiptless_probe: None,
+        }
+    }
+    pub(crate) fn new_receiptless(
+        prepared: PreparedInputMutation,
+        probe: ReceiptlessRecoveryProbe,
+    ) -> Self {
+        Self {
+            prepared,
+            finished: Arc::new(AtomicBool::new(false)),
+            receiptless_probe: Some(Arc::new(probe)),
         }
     }
     pub(crate) fn prepared(&self) -> &PreparedInputMutation {
@@ -452,6 +496,297 @@ impl OriginalInputMutationAttempt {
     }
     pub(crate) fn same_attempt(&self, other: &Self) -> bool {
         self.prepared == other.prepared && Arc::ptr_eq(&self.finished, &other.finished)
+    }
+
+    pub(crate) fn resolve_in_tx(&self, tx: &Transaction<'_>) -> Result<InputMutationResolution> {
+        use rusqlite::OptionalExtension as _;
+
+        let Some(probe) = self.receiptless_probe.as_deref() else {
+            return Ok(
+                match lookup_input_mutation_receipt_tx(tx, &self.prepared)? {
+                    Some(receipt) => InputMutationResolution::Present(receipt),
+                    None => InputMutationResolution::Absent,
+                },
+            );
+        };
+
+        let committed_at = self.prepared.prepared_at();
+        match probe {
+            ReceiptlessRecoveryProbe::Audit { event_ids } => {
+                let scope = &self.prepared.scopes()[0];
+                if event_ids.is_empty() {
+                    let scopes = self
+                        .prepared
+                        .scopes()
+                        .iter()
+                        .map(|reserved| InputMutationScopeOutcome {
+                            install_keys: Default::default(),
+                            scope: reserved.clone(),
+                            audit_events: Vec::new(),
+                            notify_memory_index: false,
+                            notify_scheduler: false,
+                        })
+                        .collect();
+                    return Ok(InputMutationResolution::Present(InputMutationReceipt {
+                        prepared: self.prepared.clone(),
+                        outcome: InputMutationOutcome {
+                            result: InputMutationResult::Transition,
+                            applied: false,
+                            delivery_receipt: None,
+                            scopes,
+                        },
+                        committed_at,
+                    }));
+                }
+                let mut acks = Vec::with_capacity(event_ids.len());
+                for (index, event_id) in event_ids.iter().enumerate() {
+                    let payload: Option<String> = tx
+                        .query_row(
+                            "SELECT data_json FROM audit_events
+                             WHERE agent_id=?1 AND identity_incarnation=?2
+                               AND audit_event_id=?3 AND current_read_revision > 0",
+                            params![scope.agent_id, scope.identity_incarnation, event_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let Some(payload) = payload else {
+                        ensure!(
+                            index == 0,
+                            ReceiptError::CorruptReceipt(
+                                "partial receiptless Audit batch observed during recovery"
+                            )
+                        );
+                        return Ok(InputMutationResolution::Absent);
+                    };
+                    let event: AuditEvent = serde_json::from_str(&payload)?;
+                    acks.push(super::transitions::AuditEventAck::new(event)?);
+                }
+                let mut primary_events = acks;
+                let scopes = self
+                    .prepared
+                    .scopes()
+                    .iter()
+                    .map(|reserved| InputMutationScopeOutcome {
+                        install_keys: Default::default(),
+                        scope: reserved.clone(),
+                        audit_events: if reserved == scope {
+                            std::mem::take(&mut primary_events)
+                        } else {
+                            Vec::new()
+                        },
+                        notify_memory_index: false,
+                        notify_scheduler: false,
+                    })
+                    .collect();
+                Ok(InputMutationResolution::Present(InputMutationReceipt {
+                    prepared: self.prepared.clone(),
+                    outcome: InputMutationOutcome {
+                        result: InputMutationResult::Transition,
+                        applied: true,
+                        delivery_receipt: None,
+                        scopes,
+                    },
+                    committed_at,
+                }))
+            }
+            ReceiptlessRecoveryProbe::PlainPosture {
+                expected_before,
+                target_state,
+            } => {
+                let scope = &self.prepared.scopes()[0];
+                let current_state: Option<crate::types::AgentState> = tx
+                    .query_row(
+                        "SELECT payload_json FROM agent_states WHERE agent_id=?1",
+                        [&scope.agent_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .map(|raw| serde_json::from_str(&raw))
+                    .transpose()?;
+                if expected_before.as_deref() != Some(target_state.as_ref())
+                    && current_state.as_ref() == expected_before.as_deref()
+                {
+                    return Ok(InputMutationResolution::Absent);
+                }
+                if current_state.is_none() && expected_before.is_none() {
+                    return Ok(InputMutationResolution::Absent);
+                }
+                let applied = current_state.as_ref() == Some(target_state.as_ref());
+                let scopes = self
+                    .prepared
+                    .scopes()
+                    .iter()
+                    .map(|reserved| InputMutationScopeOutcome {
+                        install_keys: Default::default(),
+                        scope: reserved.clone(),
+                        audit_events: Vec::new(),
+                        notify_memory_index: false,
+                        notify_scheduler: false,
+                    })
+                    .collect();
+                Ok(InputMutationResolution::Present(InputMutationReceipt {
+                    prepared: self.prepared.clone(),
+                    outcome: InputMutationOutcome {
+                        result: InputMutationResult::Transition,
+                        applied,
+                        delivery_receipt: None,
+                        scopes,
+                    },
+                    committed_at,
+                }))
+            }
+            ReceiptlessRecoveryProbe::Transcript {
+                primary_scope,
+                evidence_id,
+            } => {
+                let row: Option<Option<u64>> = tx
+                    .query_row(
+                        "SELECT transcript_seq FROM transcript_entries
+                         WHERE agent_id=?1 AND identity_incarnation=?2
+                           AND evidence_id=?3 AND input_evidence_revision > 0",
+                        params![
+                            primary_scope.agent_id,
+                            primary_scope.identity_incarnation,
+                            evidence_id
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(actual_seq) = row else {
+                    return Ok(InputMutationResolution::Absent);
+                };
+                let scopes = self
+                    .prepared
+                    .scopes()
+                    .iter()
+                    .map(|reserved| {
+                        let primary = reserved == primary_scope;
+                        InputMutationScopeOutcome {
+                            install_keys: Default::default(),
+                            scope: reserved.clone(),
+                            audit_events: Vec::new(),
+                            notify_memory_index: primary,
+                            notify_scheduler: primary,
+                        }
+                    })
+                    .collect();
+                Ok(InputMutationResolution::Present(InputMutationReceipt {
+                    prepared: self.prepared.clone(),
+                    outcome: InputMutationOutcome {
+                        result: InputMutationResult::Evidence {
+                            family: InputMutationEvidenceFamily::Transcript,
+                            id: evidence_id.clone(),
+                            actual_seq,
+                            created_event_seq: None,
+                            created_at: None,
+                        },
+                        applied: true,
+                        delivery_receipt: None,
+                        scopes,
+                    },
+                    committed_at,
+                }))
+            }
+            ReceiptlessRecoveryProbe::CompletedTool {
+                primary_scope,
+                evidence_id,
+            } => {
+                let committed: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM tool_executions
+                         WHERE agent_id=?1 AND identity_incarnation=?2
+                           AND evidence_id=?3 AND input_evidence_revision > 0
+                           AND COALESCE(json_extract(payload_json, '$.status'), '') NOT IN ('pending', 'deferred')
+                     )",
+                    params![
+                        primary_scope.agent_id,
+                        primary_scope.identity_incarnation,
+                        evidence_id
+                    ],
+                    |r| r.get(0),
+                )?;
+                if !committed {
+                    return Ok(InputMutationResolution::Absent);
+                }
+                let scopes = self
+                    .prepared
+                    .scopes()
+                    .iter()
+                    .map(|reserved| {
+                        let primary = reserved == primary_scope;
+                        InputMutationScopeOutcome {
+                            install_keys: Default::default(),
+                            scope: reserved.clone(),
+                            audit_events: Vec::new(),
+                            notify_memory_index: primary,
+                            notify_scheduler: primary,
+                        }
+                    })
+                    .collect();
+                Ok(InputMutationResolution::Present(InputMutationReceipt {
+                    prepared: self.prepared.clone(),
+                    outcome: InputMutationOutcome {
+                        result: InputMutationResult::Evidence {
+                            family: InputMutationEvidenceFamily::ToolExecution,
+                            id: evidence_id.clone(),
+                            actual_seq: None,
+                            created_event_seq: None,
+                            created_at: None,
+                        },
+                        applied: true,
+                        delivery_receipt: None,
+                        scopes,
+                    },
+                    committed_at,
+                }))
+            }
+            ReceiptlessRecoveryProbe::Retention => {
+                let scopes = self
+                    .prepared
+                    .scopes()
+                    .iter()
+                    .map(|reserved| InputMutationScopeOutcome {
+                        install_keys: Default::default(),
+                        scope: reserved.clone(),
+                        audit_events: Vec::new(),
+                        notify_memory_index: true,
+                        notify_scheduler: true,
+                    })
+                    .collect();
+                Ok(InputMutationResolution::Present(InputMutationReceipt {
+                    prepared: self.prepared.clone(),
+                    outcome: InputMutationOutcome {
+                        result: InputMutationResult::Retention {
+                            report: Box::new(crate::runtime_db::RuntimeDbRetentionReport {
+                                dry_run: false,
+                                enabled: true,
+                                started_at: committed_at,
+                                elapsed_ms: 0,
+                                policy: Default::default(),
+                                audit_events: Default::default(),
+                                transcript_entries: Default::default(),
+                                tool_executions: Default::default(),
+                                usage_attempts: Default::default(),
+                                audit_scopes_observed: 0,
+                                audit_scopes_skipped_below_minimum_rows: 0,
+                                page_size: 0,
+                                page_count_before: 0,
+                                freelist_pages_before: 0,
+                                page_count_after: 0,
+                                freelist_pages_after: 0,
+                                estimated_reclaimable_bytes_before: 0,
+                                incremental_vacuum_pages_requested: 0,
+                                incremental_vacuum_ran: false,
+                            }),
+                        },
+                        applied: true,
+                        delivery_receipt: None,
+                        scopes,
+                    },
+                    committed_at,
+                }))
+            }
+        }
     }
 }
 
@@ -598,10 +933,7 @@ pub(crate) fn with_fresh_input_mutation_resolution_and_preflight<T, G>(
     );
     db.read_for_preparation(|tx| {
         let _material = preflight(tx)?;
-        let resolution = match lookup_input_mutation_receipt_tx(tx, attempt.prepared())? {
-            Some(receipt) => InputMutationResolution::Present(receipt),
-            None => InputMutationResolution::Absent,
-        };
+        let resolution = attempt.resolve_in_tx(tx)?;
         read_current(tx, resolution)
     })
     .map_err(super::persistence::mark_original_input_recovery_failure)
@@ -638,10 +970,7 @@ pub(crate) fn with_fresh_input_mutation_preparation_and_preflight<T, G>(
         };
         let resolution = {
             let _phase = WriteCallbackPhase::RecoveryReceiptLookup.start(phases);
-            match lookup_input_mutation_receipt_tx(tx, attempt.prepared())? {
-                Some(receipt) => InputMutationResolution::Present(receipt),
-                None => InputMutationResolution::Absent,
-            }
+            attempt.resolve_in_tx(tx)?
         };
         let _phase = WriteCallbackPhase::RecoveryPrepare.start(phases);
         prepare_current(tx, resolution)

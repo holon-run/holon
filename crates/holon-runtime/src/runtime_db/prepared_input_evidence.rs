@@ -92,13 +92,18 @@ const RECEIPTLESS_COMMAND_DIGEST: &str =
 
 impl EvidenceCommand {
     fn persists_receipt(&self) -> bool {
-        matches!(self, Self::ToolResult { .. } | Self::BriefCreated { .. })
-            || matches!(
-                self,
-                Self::Tool { record, .. }
-                    if record.status == crate::types::ToolExecutionStatus::Pending
-                        || record.call_binding.is_some()
-            )
+        matches!(
+            self,
+            Self::ToolResult { .. }
+                | Self::BriefCreated { .. }
+                | Self::TurnBarrier { .. }
+                | Self::TurnIdleBatch { .. }
+        ) || matches!(
+            self,
+            Self::Tool { record, .. }
+                if record.status == crate::types::ToolExecutionStatus::Pending
+                    || record.call_binding.is_some()
+        )
     }
 
     fn identity(&self) -> (&str, &str, Family, ResultFamily) {
@@ -528,6 +533,35 @@ impl PreparedInputEvidence {
     }
     pub(crate) fn persists_receipt(&self) -> bool {
         self.persists_receipt
+    }
+    pub(crate) fn recovery_attempt(
+        &self,
+    ) -> super::input_mutation_receipts::OriginalInputMutationAttempt {
+        use super::input_mutation_receipts::{
+            OriginalInputMutationAttempt, ReceiptlessRecoveryProbe,
+        };
+        if self.persists_receipt {
+            return OriginalInputMutationAttempt::new(self.descriptor.clone());
+        }
+        match self.command.as_ref() {
+            EvidenceCommand::Transcript { record } => {
+                OriginalInputMutationAttempt::new_receiptless(
+                    self.descriptor.clone(),
+                    ReceiptlessRecoveryProbe::Transcript {
+                        primary_scope: self.primary_scope.clone(),
+                        evidence_id: record.id.clone(),
+                    },
+                )
+            }
+            EvidenceCommand::Tool { record, .. } => OriginalInputMutationAttempt::new_receiptless(
+                self.descriptor.clone(),
+                ReceiptlessRecoveryProbe::CompletedTool {
+                    primary_scope: self.primary_scope.clone(),
+                    evidence_id: record.id.clone(),
+                },
+            ),
+            _ => OriginalInputMutationAttempt::new(self.descriptor.clone()),
+        }
     }
     pub(crate) fn primary_scope(&self) -> &InputEvidenceScope {
         &self.primary_scope
@@ -1147,6 +1181,20 @@ impl PreparedExternalInputEvidence {
         match self {
             Self::BriefCreated(p) => p.persists_receipt(),
             Self::Retention(_) => false,
+        }
+    }
+    pub(crate) fn recovery_attempt(
+        &self,
+    ) -> super::input_mutation_receipts::OriginalInputMutationAttempt {
+        use super::input_mutation_receipts::{
+            OriginalInputMutationAttempt, ReceiptlessRecoveryProbe,
+        };
+        match self {
+            Self::BriefCreated(p) => p.recovery_attempt(),
+            Self::Retention(p) => OriginalInputMutationAttempt::new_receiptless(
+                p.descriptor().clone(),
+                ReceiptlessRecoveryProbe::Retention,
+            ),
         }
     }
 }

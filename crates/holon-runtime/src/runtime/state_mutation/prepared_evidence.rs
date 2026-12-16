@@ -121,41 +121,35 @@ impl RuntimeMutation {
         fault: Option<TransitionFaultPoint>,
     ) -> Result<InputMutationResult> {
         let operation = prepared.descriptor().command_nonce().to_owned();
-        let witness = if prepared.persists_receipt() {
-            let mut saved = vec![Arc::new(self.facts(Default::default()))];
-            for (index, reservation) in self.reservations.iter().enumerate() {
-                if index == self.primary_index {
-                    continue;
-                }
-                if let Some(bridge) = &self.runtime.inner.host_bridge {
-                    if let Some(runtime) = bridge.runtime_for_mutation(reservation).await? {
-                        let state = self.metadata[index]
-                            .as_ref()
-                            .and_then(|facts| facts.state.clone())
-                            .context("related loaded evidence owner has no State")?;
-                        saved.push(Arc::new(
-                            runtime
-                                .prepare_external_input_facts(
-                                    reservation,
-                                    state,
-                                    reservation.prepared_episodes_for_state_only_commit()?,
-                                    reservation.prepared_inputs_for_state_only_commit()?,
-                                )
-                                .await?,
-                        ));
-                    }
+        let mut saved = vec![Arc::new(self.facts(Default::default()))];
+        for (index, reservation) in self.reservations.iter().enumerate() {
+            if index == self.primary_index {
+                continue;
+            }
+            if let Some(bridge) = &self.runtime.inner.host_bridge {
+                if let Some(runtime) = bridge.runtime_for_mutation(reservation).await? {
+                    let state = self.metadata[index]
+                        .as_ref()
+                        .and_then(|facts| facts.state.clone())
+                        .context("related loaded evidence owner has no State")?;
+                    saved.push(Arc::new(
+                        runtime
+                            .prepare_external_input_facts(
+                                reservation,
+                                state,
+                                reservation.prepared_episodes_for_state_only_commit()?,
+                                reservation.prepared_inputs_for_state_only_commit()?,
+                            )
+                            .await?,
+                    ));
                 }
             }
-            Some(
-                super::super::mutation_witness::MutationWitness::input_mutation(
-                    operation.clone(),
-                    OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-                )?
-                .with_input_runtime(saved)?,
-            )
-        } else {
-            None
-        };
+        }
+        let witness = super::super::mutation_witness::MutationWitness::input_mutation(
+            operation.clone(),
+            prepared.recovery_attempt(),
+        )?
+        .with_input_runtime(saved)?;
         let work_request = self.owner_work_load_request()?;
         let (task_request, _task_selectors) = self.owner_task_load_request()?;
         let ledger = self.runtime.inner.input_evidence_budget.clone();
@@ -165,7 +159,7 @@ impl RuntimeMutation {
         let mut original_result = None;
         let replay_observation = witness.clone();
         let committed = self
-            .commit_transition_inner(operation, witness, || {
+            .commit_transition_inner(operation, Some(witness), || {
                 match storage.commit_prepared_input_evidence_with_task_budget(
                     prepared,
                     &work_request,
@@ -175,9 +169,7 @@ impl RuntimeMutation {
                     current_query_source.as_ref(),
                 )? {
                     InputMutationExecution::Replayed { receipt } => {
-                        if let Some(obs) = &replay_observation {
-                            obs.mark_input_storage_replayed()?;
-                        }
+                        replay_observation.mark_input_storage_replayed()?;
                         Err(PreparedInputReplay(receipt).into())
                     }
                     InputMutationExecution::Committed {
@@ -284,8 +276,7 @@ impl RuntimeMutation {
                     && persistence_certainty(&error) == Some(PersistenceCertainty::Indeterminate)
                 {
                     let attempt = replay_observation
-                        .as_ref()
-                        .and_then(|obs| obs.input_attempt())
+                        .input_attempt()
                         .context("tool settlement lost its original attempt")?;
                     let result = with_fresh_input_mutation_resolution(
                         &self.runtime.inner.runtime_db,
