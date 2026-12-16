@@ -54,6 +54,7 @@ on:
       - "scripts/verify-macos-menu-app.sh"
       - "scripts/ci_timing.py"
       - "scripts/ci_rust_selection.py"
+      - "scripts/ci_rust_layout.py"
       - "scripts/ci_test_shards.py"
       - "scripts/validate-agent-templates*.py"
       - "scripts/validate-connectors*.py"
@@ -116,6 +117,7 @@ on:
       - "scripts/verify-macos-menu-app.sh"
       - "scripts/ci_timing.py"
       - "scripts/ci_rust_selection.py"
+      - "scripts/ci_rust_layout.py"
       - "scripts/ci_test_shards.py"
       - "scripts/validate-agent-templates*.py"
       - "scripts/validate-connectors*.py"
@@ -220,6 +222,7 @@ jobs:
               - 'packages/app-sdk/**'
               - 'scripts/ci_test_shards.py'
               - 'scripts/ci_rust_selection.py'
+              - 'scripts/ci_rust_layout.py'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'build.rs'
@@ -350,6 +353,10 @@ jobs:
         env:
           PUSH_BASE: ${{ github.event.before }}
         run: python3 scripts/ci_rust_selection.py main-image "$PUSH_BASE"
+
+      - name: Check Rust test placement
+        if: github.event_name == 'pull_request' && steps.filter.outputs.rust == 'true'
+        run: python3 scripts/ci_rust_selection.py check-layout HEAD^1
 
       - name: Select Rust test packages
         id: rust-selection
