@@ -38,8 +38,8 @@ out of scope here. Source spec: issue #5351 and the "规格定稿 · A" and
   HTTPS origin; per-file SHA-256 digests from the index protect integrity
   after the first fetch and pin repository content, not the website itself.
 - Unknown protocol, auth type, or required capability is rejected instead of
-  being silently skipped. This client build supports `openapi3` with `none`
-  or `bearer` auth and the `http` and `openapi3` capabilities.
+  being silently skipped. This client build supports `openapi3` with `none`,
+  `bearer`, `basic` or `headers` auth and the `http` and `openapi3` capabilities.
 
 ## Package store
 
@@ -70,6 +70,10 @@ out of scope here. Source spec: issue #5351 and the "规格定稿 · A" and
    A `bearer` package requires a `bearer_token` profile with only a token,
    not Basic, OAuth, extra fields, custom headers, or a target binding.
    A `none` package must not reference a profile.
+   For `basic` and `headers`, use a target-bound `api_key` profile. The host
+   checks the complete declaration against the pinned `connector.yaml` and
+   the local confirmation, not just the type. Type-only v1 locks remain
+   valid for `none` and `bearer` only.
 3. **Register the instance** with the `package` transport
    (`source`, `id`, exact `version`), referencing the profile by name only.
    Instance save, switch commit, and runtime credential reads (including
@@ -114,8 +118,9 @@ never falls back to the catalog origin and never re-downloads implicitly.
   target package is installed, so a refused upgrade leaves the package store
   unchanged and no half-installed target version behind.
 - A target address change must be confirmed with the new base URL, an auth
-  type change with the new auth type, a target that needs bearer auth
-  requires an explicit credential profile when the instance has none, and
+  declaration change with the new auth type (including `headers` to
+  `headers`). Select an explicit matching profile when changing a bound
+  target or mapping, or when moving to authenticated access, and
   every new operation an existing binding would cover — including operations
   covered by a wildcard grant — must be confirmed item by item.
 - A rejected confirmation, a failed verification, or a concurrent change
@@ -132,6 +137,23 @@ never falls back to the catalog origin and never re-downloads implicitly.
   profiles, other instances, or other packages.
 
 ## Control-plane and CLI surface
+
+For a package with named headers, install the exact version, stop the local
+daemon, then pipe **values only** from a trusted secret source:
+
+```sh
+secret-source | holon config credentials --offline set billing-v2 \
+  --kind api_key --package example@2.0.0 --fields-json-stdin
+```
+
+`secret-source` stands for an operator-provided command that emits a JSON
+object with `fields` keyed by the declared field names, or `username` and
+`password` for Basic. The host reads the installed official package, not a
+mapping from the pipe. Review the actual target and header templates on the
+controlling terminal and type `yes` to save. Start the daemon and explicitly
+select the profile when adding or switching the instance. Use a separate
+profile for a changed mapping to keep rollback possible. Saving a profile
+does not create an instance or authorize an agent.
 
 - Control-plane routes:
   `GET /control/connector-packages/catalog`,
@@ -161,4 +183,3 @@ never falls back to the catalog origin and never re-downloads implicitly.
   package source (stage 3).
 - GUI panels and dual-endpoint consistency (stage 4).
 - Executable plugins or downloaded commands.
-- Multi-header authentication cases such as Tencent ima.

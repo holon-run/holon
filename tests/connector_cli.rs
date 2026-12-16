@@ -955,7 +955,20 @@ fn check_no_credential_material(text: &str) -> Result<()> {
 }
 
 /// Stage-2 package fixture: the pinned Billing OpenAPI package.
-const BILLING_OPENAPI_V1: &str = "openapi: 3.0.3\ninfo:\n  title: Billing\n  version: 1.0.0\nservers:\n  - url: https://billing.example.com\npaths:\n  /invoices:\n    get:\n      operationId: listInvoices\n      responses:\n        '200':\n          description: ok\n";
+const BILLING_FILES: &[(&str, &[u8])] = &[
+    (
+        "connector.yaml",
+        include_bytes!("../connectors/billing/1.0.0/connector.yaml"),
+    ),
+    (
+        "openapi.yaml",
+        include_bytes!("../connectors/billing/1.0.0/openapi.yaml"),
+    ),
+    (
+        "README.md",
+        include_bytes!("../connectors/billing/1.0.0/README.md"),
+    ),
+];
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -967,7 +980,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// Returns the origin URL, a request counter, and the server task.
 async fn serve_billing_catalog() -> Result<(String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)>
 {
-    let schema = BILLING_OPENAPI_V1.as_bytes();
+    let files = BILLING_FILES
+        .iter()
+        .map(|(name, bytes)| {
+            json!({
+                "path": format!("billing/1.0.0/{name}"),
+                "bytes": bytes.len(),
+                "sha256": sha256_hex(bytes),
+            })
+        })
+        .collect::<Vec<_>>();
     let index = json!({
         "schema": 1,
         "basePath": "/connectors/",
@@ -979,14 +1001,10 @@ async fn serve_billing_catalog() -> Result<(String, Arc<AtomicUsize>, tokio::tas
             "versions": [{
                 "version": "1.0.0",
                 "protocol": "openapi3",
-                "baseUrl": "https://billing.example.com",
+                "baseUrl": "https://api.billing.example.com",
                 "auth": {"type": "bearer"},
                 "requires": {"capabilities": ["http", "openapi3"]},
-                "files": [{
-                    "path": "billing/1.0.0/openapi.yaml",
-                    "bytes": schema.len(),
-                    "sha256": sha256_hex(schema),
-                }],
+                "files": files,
                 "operations": [{
                     "method": "GET",
                     "path": "/invoices",
@@ -997,32 +1015,31 @@ async fn serve_billing_catalog() -> Result<(String, Arc<AtomicUsize>, tokio::tas
     });
     let counter = Arc::new(AtomicUsize::new(0));
     let counter_for_index = counter.clone();
-    let counter_for_schema = counter.clone();
     let index = Arc::new(index);
-    let schema = Arc::new(schema.to_vec());
-    let router = Router::new()
-        .route(
-            "/connectors/index.json",
+    let mut router = Router::new().route(
+        "/connectors/index.json",
+        get(move || {
+            let counter = counter_for_index.clone();
+            let index = index.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Json((*index).clone())
+            }
+        }),
+    );
+    for &(name, bytes) in BILLING_FILES {
+        let counter_for_file = counter.clone();
+        router = router.route(
+            &format!("/connectors/billing/1.0.0/{name}"),
             get(move || {
-                let counter = counter_for_index.clone();
-                let index = index.clone();
+                let counter = counter_for_file.clone();
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    Json((*index).clone())
-                }
-            }),
-        )
-        .route(
-            "/connectors/billing/1.0.0/openapi.yaml",
-            get(move || {
-                let counter = counter_for_schema.clone();
-                let schema = schema.clone();
-                async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    Bytes::from(schema.as_ref().clone())
+                    Bytes::from_static(bytes)
                 }
             }),
         );
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move {
@@ -1047,11 +1064,16 @@ async fn config_connector_package_install_configure_and_bind_from_cli() -> Resul
     assert_eq!(installed["version"], "1.0.0");
     assert_eq!(installed["outcome"], "installed");
     let fetched = counter.load(Ordering::SeqCst);
-    assert!(fetched >= 2, "install did not fetch the catalog package");
+    assert!(
+        fetched > BILLING_FILES.len(),
+        "install did not fetch the catalog package"
+    );
 
     // The verified copy and its lock live in the package store.
     let package_dir = home.join("connector-packages/official/billing/1.0.0");
-    assert!(package_dir.join("openapi.yaml").exists());
+    for &(name, bytes) in BILLING_FILES {
+        assert_eq!(std::fs::read(package_dir.join(name))?, bytes, "{name}");
+    }
     assert!(package_dir.join("package-lock.json").exists());
 
     // Listing installed packages stays local.

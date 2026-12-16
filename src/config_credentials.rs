@@ -63,7 +63,7 @@ pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> 
             http_addr: "127.0.0.1:7878".into(),
             control_token: std::env::var("HOLON_CONTROL_TOKEN").ok(),
             default_agent_id: String::new(),
-            home_dir: home,
+            home_dir: home.clone(),
         };
         Some(LocalConfigClient::credentials(config, std::env::var_os("HOLON_HOME").is_some(), http.as_deref(), caller.clone()).await
             .context("credentials require the local daemon; start it or explicitly use --offline with the daemon stopped")?)
@@ -79,9 +79,32 @@ pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> 
             password,
             fields,
             fields_json_stdin,
+            package,
             headers,
         } => {
             let kind = CredentialKind::parse(&kind)?;
+            let package = if let Some(spec) = package {
+                if !offline
+                    || caller.is_some()
+                    || !fields_json_stdin
+                    || std::io::stdin().is_terminal()
+                {
+                    bail!("package binding requires local --offline mode and piped --fields-json-stdin");
+                }
+                let (id, version) = spec
+                    .split_once('@')
+                    .context("--package expects ID@VERSION")?;
+                let package = holon::mcp::packages::load_package(
+                    &home,
+                    holon::config::ConnectorPackageSource::Official,
+                    id,
+                    version,
+                )?;
+                holon::mcp::packages::load_package_document(&package).await?;
+                Some(package.lock)
+            } else {
+                None
+            };
             let input = if fields_json_stdin {
                 read_profile_json(std::io::stdin().lock())?
             } else {
@@ -107,7 +130,10 @@ pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> 
                     http_binding: None,
                 }
             };
-            let entry = build_profile(kind, input)?;
+            let entry = match package {
+                Some(lock) => build_package_profile(kind, input, &lock)?,
+                None => build_profile(kind, input)?,
+            };
             if let Some(binding) = &entry.http_binding {
                 if !offline || caller.is_some() || std::io::stdin().is_terminal() {
                     bail!(
@@ -254,6 +280,27 @@ fn key_value_pairs(values: Vec<String>, flag: &str) -> Result<BTreeMap<String, S
     Ok(items)
 }
 
+fn build_package_profile(
+    kind: CredentialKind,
+    mut input: ProfileInput,
+    lock: &holon::mcp::packages::PackageLock,
+) -> Result<CredentialProfileFile> {
+    if input.http_binding.is_some() || !input.headers.is_empty() || input.material.is_some() {
+        bail!("provide only the credential values requested by the package");
+    }
+    let binding = lock.credential_binding()?;
+    if !matches!(
+        binding.auth,
+        HttpConnectorAuth::Basic {} | HttpConnectorAuth::Headers { .. }
+    ) {
+        bail!("--package requires a basic or headers declaration");
+    }
+    input.http_binding = Some(binding);
+    let profile = build_profile(kind, input)?;
+    lock.validate_credential(Some(&profile))?;
+    Ok(profile)
+}
+
 fn build_profile(kind: CredentialKind, mut input: ProfileInput) -> Result<CredentialProfileFile> {
     if let Some(binding) = &input.http_binding {
         if !input.headers.is_empty() {
@@ -343,40 +390,4 @@ fn prompt_binding(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn http_confirmation_uses_only_validated_metadata() -> Result<()> {
-        let payload = json!({
-            "fields":{"appKey":"fixture-private"},
-            "http_binding":{"target":"https://api.example.test/v1","auth":{
-                "type":"headers","fields":[{"name":"appKey","sensitive":true}],
-                "headers":[{"name":"X-App-Key","template":"{{appKey}}"}]
-            }}
-        })
-        .to_string();
-        let entry = build_profile(
-            CredentialKind::ApiKey,
-            read_profile_json(payload.as_bytes())?,
-        )?;
-        assert_eq!(entry.headers["x-app-key"], "{{appKey}}");
-        let binding = entry.http_binding.unwrap();
-        for answer in ["no", "yes"] {
-            let mut output = vec![];
-            let result = prompt_binding("fixture", &binding, answer.as_bytes(), &mut output);
-            assert_eq!(result.is_ok(), answer == "yes");
-            let prompt = String::from_utf8(output)?;
-            assert!(prompt.contains("https://api.example.test/v1"));
-            assert!(prompt.contains("X-App-Key: {{appKey}}"));
-            assert!(!prompt.contains("fixture-private"));
-        }
-        let changed = payload.replace("{{appKey}}", "{{refresh_token}}");
-        assert!(build_profile(
-            CredentialKind::ApiKey,
-            read_profile_json(changed.as_bytes())?
-        )
-        .is_err());
-        Ok(())
-    }
-}
+mod tests;

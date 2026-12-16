@@ -5,16 +5,24 @@ use sha2::{Digest, Sha256};
 use std::fs;
 
 fn install(home: &Path, endpoint: &str, auth: &str) -> anyhow::Result<()> {
+    install_auth(home, endpoint, json!({"type":auth}), json!([]))
+}
+
+fn install_auth(home: &Path, endpoint: &str, auth: Value, parameters: Value) -> anyhow::Result<()> {
     let dir = package_dir(home, ConnectorPackageSource::Official, "billing", "1.0.0");
     fs::create_dir_all(&dir)?;
     let schema = json!({
         "openapi":"3.0.3","info":{"title":"Fixture","version":"1"},
-        "paths":{"/read":{"get":{"responses":{"200":{"description":"OK"}}}}}
+        "servers":[{"url":endpoint}],
+        "paths":{"/read":{"get":{"parameters":parameters,"responses":{"200":{"description":"OK"}}}}}
     })
+    .to_string();
+    let manifest = json!({"formatVersion":1,"id":"billing","version":"1.0.0",
+        "protocol":"openapi3","baseUrl":endpoint,"apiSchema":"openapi.json","auth":auth})
     .to_string();
     let mut files = vec![];
     for (name, data) in [
-        ("connector.yaml", "apiSchema: openapi.json"),
+        ("connector.yaml", manifest.as_str()),
         ("openapi.json", schema.as_str()),
     ] {
         fs::write(dir.join(name), data)?;
@@ -23,13 +31,136 @@ fn install(home: &Path, endpoint: &str, auth: &str) -> anyhow::Result<()> {
             "sha256":format!("{:x}", Sha256::digest(data.as_bytes()))
         }));
     }
-    let lock = json!({
+    let mut lock = json!({
         "schema":1,"source":"official","origin":endpoint,"id":"billing","version":"1.0.0",
         "name":"Billing","summary":"Fixture","protocol":"openapi3","base_url":endpoint,
-        "auth_type":auth,"capabilities":["http","openapi3"],"files":files,
+        "auth_type":auth["type"],"capabilities":["http","openapi3"],"files":files,
         "installed_at":"2026-01-01T00:00:00Z"
     });
+    // Keep exercising legacy type-only locks.
+    if auth["type"] != "none" && auth["type"] != "bearer" {
+        lock["auth"] = auth;
+    }
     fs::write(dir.join(PACKAGE_LOCK_FILE), lock.to_string())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn package_bound_auth_sends_the_confirmed_group_or_nothing() -> anyhow::Result<()> {
+    let (home, host) = crate::runtime::http_test_support::test_host();
+    let home = home.path();
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", socket.local_addr()?);
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/read",
+        get(move |headers: HeaderMap| async move {
+            sent.send(headers).unwrap();
+            Json(json!({"ok":true}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(socket, app).await });
+    let instance = serde_json::from_value(json!({
+        "transport":"package","source":"official","id":"billing","version":"1.0.0",
+        "credential_profile":PROFILE_ID
+    }))?;
+    let lock = host.inner.mcp_host.credential_lock.clone();
+    let call = || {
+        invoke_at(
+            home,
+            "demo",
+            &instance,
+            "get:/read",
+            json!({}),
+            lock.clone(),
+        )
+    };
+    for names in [
+        vec!["X-API-Key"],
+        vec!["X-Client-Id", "X-Client-Secret"],
+        vec!["Authorization", "X-App-Key"],
+        vec![],
+    ] {
+        let mut fields = vec![];
+        let mut headers = vec![];
+        let mut profile = json!({"kind":"api_key","fields":{},"headers":{}});
+        for (i, name) in names.iter().enumerate() {
+            let field = format!("key{i}");
+            let prefix = if *name == "Authorization" {
+                "Bearer "
+            } else {
+                ""
+            };
+            let template = format!("{prefix}{{{{{field}}}}}");
+            fields.push(json!({"name":field,"sensitive":true}));
+            headers.push(json!({"name":name,"template":template}));
+            profile["headers"][name.to_ascii_lowercase()] = json!(template);
+            profile["fields"][field] = json!(format!("fixture-{i}"));
+        }
+        let auth = if names.is_empty() {
+            profile["username"] = json!("fixture");
+            profile["password"] = json!("test");
+            json!({"type":"basic"})
+        } else {
+            json!({"type":"headers","fields":fields,"headers":headers})
+        };
+        install_auth(home, &endpoint, auth.clone(), json!([]))?;
+        profile["http_binding"] = json!({"target":endpoint,"auth":auth});
+        let save = |value: Value| -> anyhow::Result<()> {
+            write_profile(home, serde_json::from_value(value)?)
+        };
+        save(profile.clone())?;
+        call().await?;
+        let actual = requests.try_recv()?;
+        if names.is_empty() {
+            assert_eq!(actual["authorization"], "Basic Zml4dHVyZTp0ZXN0");
+        } else {
+            assert_eq!(
+                actual.contains_key("authorization"),
+                names.contains(&"Authorization")
+            );
+            for (i, name) in names.iter().enumerate() {
+                let prefix = if *name == "Authorization" {
+                    "Bearer "
+                } else {
+                    ""
+                };
+                assert_eq!(actual[*name], format!("{prefix}fixture-{i}"));
+            }
+        }
+        let mut changed = profile.clone();
+        changed["http_binding"]["target"] = json!(format!("{endpoint}/other"));
+        save(changed)?;
+        assert!(call().await.is_err());
+        if !names.is_empty() {
+            for value in [Value::Null, json!("fixture-private\r\nbad")] {
+                let mut invalid = profile.clone();
+                if value.is_null() {
+                    invalid["fields"].as_object_mut().unwrap().remove("key0");
+                } else {
+                    invalid["fields"]["key0"] = value;
+                }
+                save(invalid)?;
+                let error = call().await.unwrap_err();
+                assert!(!format!("{error:?}").contains("fixture-"));
+            }
+            save(profile)?;
+            let mut changed_auth = auth.clone();
+            changed_auth["headers"][0]["name"] = json!("X-Other");
+            install_auth(home, &endpoint, changed_auth, json!([]))?;
+            assert!(call().await.is_err());
+            install_auth(
+                home,
+                &endpoint,
+                auth,
+                json!([{"in":"header","name":names[0].to_ascii_lowercase(),"schema":{"type":"string"}}]),
+            )?;
+            assert!(call().await.is_err());
+        }
+        assert!(requests.try_recv().is_err());
+    }
+    server.abort();
+    host.shutdown().await?;
     Ok(())
 }
 

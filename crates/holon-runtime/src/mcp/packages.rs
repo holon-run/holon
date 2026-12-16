@@ -21,7 +21,9 @@ use super::McpHostError;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use holon_config::{
-    ConnectorBindingConfigFile, ConnectorPackageSource, CredentialKind, CredentialProfileFile,
+    http_auth_templates, validate_bound_profile, ConnectorBindingConfigFile,
+    ConnectorPackageSource, CredentialKind, CredentialProfileFile, HttpConnectorAuth,
+    HttpCredentialBinding,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -140,8 +142,7 @@ struct RawVersionEntry {
     protocol: String,
     #[serde(default)]
     base_url: Value,
-    #[serde(default)]
-    auth: Value,
+    auth: HttpConnectorAuth,
     #[serde(default)]
     requires: Value,
     #[serde(default)]
@@ -187,7 +188,7 @@ pub struct CatalogVersionEntry {
     pub version: String,
     pub protocol: String,
     pub base_url: String,
-    pub auth_type: String,
+    pub auth: HttpConnectorAuth,
     pub capabilities: Vec<String>,
     pub files: Vec<CatalogFileEntry>,
     pub operations: Vec<CatalogOperationSummary>,
@@ -252,7 +253,20 @@ impl CatalogIndex {
     }
 }
 
+fn auth_type(auth: &HttpConnectorAuth) -> &'static str {
+    match auth {
+        HttpConnectorAuth::None {} => "none",
+        HttpConnectorAuth::Bearer {} => "bearer",
+        HttpConnectorAuth::Basic {} => "basic",
+        HttpConnectorAuth::Headers { .. } => "headers",
+    }
+}
+
 impl CatalogVersionEntry {
+    pub fn auth_type(&self) -> &'static str {
+        auth_type(&self.auth)
+    }
+
     /// Client compatibility check: unknown protocol, auth, or a capability
     /// this client lacks is rejected, never silently skipped.
     pub fn check_compatibility(&self) -> Result<()> {
@@ -263,13 +277,7 @@ impl CatalogVersionEntry {
                 self.protocol
             );
         }
-        if !matches!(self.auth_type.as_str(), "none" | "bearer") {
-            bail!(
-                "connector package requires unsupported auth type '{}' \
-                 (this client supports none, bearer)",
-                self.auth_type
-            );
-        }
+        http_auth_templates(&self.auth).context("invalid package auth declaration")?;
         let supported: BTreeSet<&str> = CLIENT_CAPABILITIES.iter().copied().collect();
         let missing: Vec<&str> = self
             .capabilities
@@ -309,9 +317,30 @@ fn validate_path_segment(segment: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_package_target(target: &str) -> Result<()> {
+    let url = url::Url::parse(target).map_err(|_| anyhow!("invalid package target"))?;
+    let local = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    };
+    if !(url.scheme() == "https" || (url.scheme() == "http" && local))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !target.bytes().all(|c| c.is_ascii_graphic())
+    {
+        bail!("invalid package target");
+    }
+    Ok(())
+}
+
 /// Parse and validate a fetched index document against the v1 contract.
 pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
-    let raw: RawIndex = serde_json::from_slice(bytes).context("catalog index is not valid JSON")?;
+    let raw: RawIndex = serde_json::from_slice(bytes)
+        .map_err(|_| anyhow!("invalid catalog index or unsupported auth declaration"))?;
     if raw.schema.as_i64() != Some(1) {
         bail!(
             "catalog index schema {} is unsupported (expected 1)",
@@ -334,12 +363,8 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
         for mut entry in connector.versions.drain(..) {
             ConnectorPackageSource::validate_package_version(&entry.version)?;
             let base_url = validate_index_string(&entry.base_url, "baseUrl")?;
-            let auth_type = entry
-                .auth
-                .get("type")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_default();
+            validate_package_target(&base_url)?;
+            http_auth_templates(&entry.auth).context("invalid catalog auth declaration")?;
             let capabilities: Vec<String> = entry
                 .requires
                 .get("capabilities")
@@ -413,7 +438,7 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
                 version: entry.version,
                 protocol: entry.protocol,
                 base_url,
-                auth_type,
+                auth: entry.auth,
                 capabilities,
                 files,
                 operations: entry
@@ -497,6 +522,9 @@ pub struct PackageLock {
     pub protocol: String,
     pub base_url: String,
     pub auth_type: String,
+    /// Original v1 locks only carried the type for anonymous and bearer packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<HttpConnectorAuth>,
     pub capabilities: Vec<String>,
     /// Version-local path of the human-readable description file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -515,9 +543,29 @@ pub struct LockFileEntry {
 }
 
 impl PackageLock {
+    fn declaration(&self) -> Result<&HttpConnectorAuth> {
+        let auth = match (&self.auth, self.auth_type.as_str()) {
+            (None, "none") => &HttpConnectorAuth::None {},
+            (None, "bearer") => &HttpConnectorAuth::Bearer {},
+            (Some(auth), kind) if auth_type(auth) == kind => auth,
+            _ => bail!("missing or inconsistent package auth declaration"),
+        };
+        http_auth_templates(auth)?;
+        Ok(auth)
+    }
+
+    /// Metadata for a local consent prompt; never a grant to read credentials.
+    pub fn credential_binding(&self) -> Result<HttpCredentialBinding> {
+        Ok(HttpCredentialBinding {
+            target: self.base_url.clone(),
+            auth: self.declaration()?.clone(),
+        })
+    }
+
     /// Validate the actual profile against the verified target. None means
     /// no reference, not a missing entry in the credential store.
     pub fn validate_credential(&self, profile: Option<&CredentialProfileFile>) -> Result<()> {
+        self.declaration()?;
         match (self.auth_type.as_str(), profile) {
             ("none", None) => Ok(()),
             ("none", Some(_)) => bail!("anonymous package cannot have a credential profile"),
@@ -537,7 +585,14 @@ impl PackageLock {
             ("bearer", _) => bail!(
                 "package requires a bearer token profile without other credentials or mappings"
             ),
-            _ => bail!("unsupported package authentication type"),
+            ("basic" | "headers", Some(profile)) if profile.kind == CredentialKind::ApiKey => {
+                let expected = self.credential_binding()?;
+                if profile.http_binding.as_ref() != Some(&expected) {
+                    bail!("confirm the package target and credential mapping again");
+                }
+                validate_bound_profile(profile, &expected)
+            }
+            _ => bail!("package requires a confirmed HTTP api_key profile"),
         }
     }
 
@@ -641,7 +696,8 @@ fn lock_from_entries(
         summary: connector.summary.clone(),
         protocol: entry.protocol.clone(),
         base_url: entry.base_url.clone(),
-        auth_type: entry.auth_type.clone(),
+        auth_type: entry.auth_type().to_owned(),
+        auth: Some(entry.auth.clone()),
         capabilities: entry.capabilities.clone(),
         description: None,
         files,
@@ -748,7 +804,7 @@ fn read_lock(dir: &Path) -> Result<PackageLock> {
 fn lock_matches_entry(lock: &PackageLock, entry: &CatalogVersionEntry) -> bool {
     lock.protocol == entry.protocol
         && lock.base_url == entry.base_url
-        && lock.auth_type == entry.auth_type
+        && lock.declaration().ok() == Some(&entry.auth)
         && lock.capabilities == entry.capabilities
         && lock.files.len() == entry.files.len()
         && lock
@@ -841,6 +897,7 @@ pub fn load_package(
         )));
     }
     verify_lock_files(&dir, &lock).map_err(|error| mcp_error(error))?;
+    checked_manifest(&dir, &lock).map_err(mcp_error)?;
     Ok(VerifiedPackage { dir, lock })
 }
 
@@ -1039,30 +1096,44 @@ impl StagedPackage {
 /// pinned by digest; we locate it by asking the manifest.
 const DEFAULT_SCHEMA_FILE: &str = "openapi.yaml";
 
-/// Parse a package manifest (connector.yaml, YAML) just enough to find the
-/// `apiSchema` relative path. Falls back to the stage-1 default file when
-/// the manifest is absent or silent.
-pub fn manifest_api_schema(dir: &Path) -> Result<String> {
-    let manifest =
-        std::fs::read_to_string(dir.join("connector.yaml")).unwrap_or_else(|_| String::new());
-    for line in manifest.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("apiSchema:") {
-            let value = rest.trim().trim_matches('"').trim_matches('\'');
-            if value.is_empty() {
-                continue;
-            }
-            for segment in value.split('/') {
-                validate_path_segment(segment)
-                    .with_context(|| format!("manifest apiSchema '{value}'"))?;
-            }
-            if value.eq_ignore_ascii_case(PACKAGE_LOCK_FILE) {
-                bail!("manifest apiSchema collides with the local lock file name");
-            }
-            return Ok(value.to_owned());
-        }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    format_version: u32,
+    id: String,
+    version: String,
+    protocol: String,
+    base_url: String,
+    auth: HttpConnectorAuth,
+    api_schema: Option<String>,
+}
+
+/// Never derive consent from the lock's type alone, even for an old v1 lock.
+fn checked_manifest(dir: &Path, lock: &PackageLock) -> Result<String> {
+    validate_package_target(&lock.base_url)?;
+    let bytes = std::fs::read(dir.join("connector.yaml")).context("missing package manifest")?;
+    let manifest: Manifest = serde_yaml::from_slice(&bytes)
+        .map_err(|_| anyhow!("invalid package manifest or auth declaration"))?;
+    if manifest.format_version != 1
+        || manifest.id != lock.id
+        || manifest.version != lock.version
+        || manifest.protocol != "openapi3"
+        || manifest.protocol != lock.protocol
+        || manifest.base_url != lock.base_url
+        || &manifest.auth != lock.declaration()?
+    {
+        bail!("package manifest does not match the locked identity, target or auth");
     }
-    Ok(DEFAULT_SCHEMA_FILE.to_owned())
+    let schema = manifest
+        .api_schema
+        .unwrap_or_else(|| DEFAULT_SCHEMA_FILE.into());
+    for segment in schema.split('/') {
+        validate_path_segment(segment)?;
+    }
+    if schema.eq_ignore_ascii_case(PACKAGE_LOCK_FILE) {
+        bail!("manifest apiSchema collides with the local lock file name");
+    }
+    Ok(schema)
 }
 
 /// Convert a parsed YAML value into the JSON value the runtime and the UXC
@@ -1114,7 +1185,7 @@ fn yaml_value_to_json(value: serde_yaml::Value) -> Result<Value> {
 /// schema as YAML, while the UXC OpenAPI adapter only reads JSON schema
 /// files, so the runtime parses the local file itself and hands the
 /// normalized JSON document to callers.
-fn parse_package_schema(bytes: &[u8], relative: &str) -> Result<Value> {
+fn parse_package_schema(bytes: &[u8], relative: &str, target: &str) -> Result<Value> {
     let raw = std::str::from_utf8(bytes)
         .with_context(|| format!("package OpenAPI schema '{relative}' is not valid UTF-8"))?;
     let document: Value = match serde_json::from_str(raw) {
@@ -1126,10 +1197,18 @@ fn parse_package_schema(bytes: &[u8], relative: &str) -> Result<Value> {
             yaml_value_to_json(yaml)?
         }
     };
-    if document.get("openapi").and_then(Value::as_str).is_none()
-        && document.get("swagger").and_then(Value::as_str).is_none()
+    if !document
+        .get("openapi")
+        .and_then(Value::as_str)
+        .is_some_and(|version| version.starts_with("3."))
+        || document.get("swagger").is_some()
     {
-        bail!("schema document is not an OpenAPI document");
+        bail!("package requires an OpenAPI 3 document");
+    }
+    if document.get("servers").is_some()
+        && document.pointer("/servers/0/url").and_then(Value::as_str) != Some(target)
+    {
+        bail!("OpenAPI server does not match the confirmed package target");
     }
     Ok(document)
 }
@@ -1142,7 +1221,7 @@ pub async fn load_package_document(package: &VerifiedPackage) -> Result<Value> {
 }
 
 fn read_package_document(package: &VerifiedPackage) -> Result<Value> {
-    let schema_relative = manifest_api_schema(&package.dir)?;
+    let schema_relative = checked_manifest(&package.dir, &package.lock)?;
     let path = package.schema_locator(&schema_relative)?;
     let bytes = std::fs::read(&path).with_context(|| {
         format!(
@@ -1150,7 +1229,7 @@ fn read_package_document(package: &VerifiedPackage) -> Result<Value> {
             package.lock.id, package.lock.version, schema_relative
         )
     })?;
-    parse_package_schema(&bytes, &schema_relative).map_err(|error| {
+    parse_package_schema(&bytes, &schema_relative, &package.lock.base_url).map_err(|error| {
         anyhow!(
             "package {}/{} OpenAPI schema '{}' is unreadable: {error}",
             package.lock.id,
@@ -1361,10 +1440,12 @@ pub fn compute_switch_diff(
             from: current_lock.base_url.clone(),
             to: target_lock.base_url.clone(),
         }),
-        auth_change: (current_lock.auth_type != target_lock.auth_type).then(|| AuthChange {
-            from: current_lock.auth_type.clone(),
-            to: target_lock.auth_type.clone(),
-        }),
+        auth_change: (current_lock.declaration().ok() != target_lock.declaration().ok()).then(
+            || AuthChange {
+                from: current_lock.auth_type.clone(),
+                to: target_lock.auth_type.clone(),
+            },
+        ),
         operations_added,
         operations_removed,
         operations_changed,
@@ -1392,18 +1473,19 @@ pub async fn stage_version(
     let lock = lock_from_entries(origin, source, connector, entry, files);
     let lock_bytes = serde_json::to_vec_pretty(&lock).context("serialize package lock")?;
     write_package_file(staging.path(), PACKAGE_LOCK_FILE, &lock_bytes)?;
-    let schema_relative = manifest_api_schema(staging.path())?;
+    let schema_relative = checked_manifest(staging.path(), &lock)?;
     let schema_path = std::fs::canonicalize(staging.path().join(&schema_relative))
         .with_context(|| format!("staged schema '{schema_relative}' is missing"))?;
     let schema_bytes = std::fs::read(&schema_path)
         .with_context(|| format!("staged schema '{schema_relative}' is missing"))?;
-    let document = parse_package_schema(&schema_bytes, &schema_relative).map_err(|error| {
-        anyhow!(
-            "staged package {}/{} OpenAPI schema is unreadable: {error}",
-            connector.id,
-            entry.version
-        )
-    })?;
+    let document =
+        parse_package_schema(&schema_bytes, &schema_relative, &lock.base_url).map_err(|error| {
+            anyhow!(
+                "staged package {}/{} OpenAPI schema is unreadable: {error}",
+                connector.id,
+                entry.version
+            )
+        })?;
     let operations = operation_inventory(&document);
     Ok(StagedPackage {
         staging,
@@ -1462,7 +1544,7 @@ fn lock_files_equal(left: &PackageLock, right: &PackageLock) -> bool {
         && left.version == right.version
         && left.protocol == right.protocol
         && left.base_url == right.base_url
-        && left.auth_type == right.auth_type
+        && left.declaration().ok() == right.declaration().ok()
         && left.capabilities == right.capabilities
         && left.files.len() == right.files.len()
         && left
@@ -1487,461 +1569,4 @@ pub async fn inspect_installed(
 }
 
 #[cfg(all(test, holon_lib_test_shard = "d"))]
-mod tests {
-    use super::*;
-    use axum::response::IntoResponse;
-    use axum::{routing::get, Router};
-    use serde_json::json;
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    const V1_MANIFEST: &str = include_str!("../../../../connectors/billing/1.0.0/connector.yaml");
-    const V1_SCHEMA: &str = include_str!("../../../../connectors/billing/1.0.0/openapi.yaml");
-    const V1_README: &str = include_str!("../../../../connectors/billing/1.0.0/README.md");
-    const V2_MANIFEST: &str = include_str!("../../../../connectors/billing/2.0.0/connector.yaml");
-    const V2_SCHEMA: &str = include_str!("../../../../connectors/billing/2.0.0/openapi.yaml");
-    const V2_README: &str = include_str!("../../../../connectors/billing/2.0.0/README.md");
-
-    fn billing_files() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            (
-                "billing/1.0.0/connector.yaml",
-                V1_MANIFEST.as_bytes().to_vec(),
-            ),
-            ("billing/1.0.0/openapi.yaml", V1_SCHEMA.as_bytes().to_vec()),
-            ("billing/1.0.0/README.md", V1_README.as_bytes().to_vec()),
-            (
-                "billing/2.0.0/connector.yaml",
-                V2_MANIFEST.as_bytes().to_vec(),
-            ),
-            ("billing/2.0.0/openapi.yaml", V2_SCHEMA.as_bytes().to_vec()),
-            ("billing/2.0.0/README.md", V2_README.as_bytes().to_vec()),
-        ]
-    }
-
-    fn version_entry(version: &str, files: &[(&str, Vec<u8>)]) -> Value {
-        json!({
-            "version": version,
-            "protocol": "openapi3",
-            "baseUrl": if version == "1.0.0" {
-                "https://api.billing.example.com"
-            } else {
-                "https://api.billing-v2.example.com"
-            },
-            "auth": {"type": "bearer"},
-            "requires": {"capabilities": ["http", "openapi3"]},
-            "description": "README.md",
-            "files": files.iter().map(|(path, bytes)| json!({
-                "path": path, "bytes": bytes.len(), "sha256": sha256_hex(bytes),
-            })).collect::<Vec<_>>(),
-            "operations": if version == "1.0.0" {
-                json!([{"method": "GET", "path": "/invoices", "operationId": "listInvoices"}])
-            } else {
-                json!([
-                    {"method": "GET", "path": "/invoices", "operationId": "listInvoices"},
-                    {"method": "POST", "path": "/invoices", "operationId": "createInvoice"},
-                ])
-            },
-        })
-    }
-
-    fn billing_index() -> Value {
-        let files = billing_files();
-        let v1: Vec<(&str, Vec<u8>)> = files[..3].to_vec();
-        let v2: Vec<(&str, Vec<u8>)> = files[3..].to_vec();
-        json!({
-            "schema": 1,
-            "basePath": "/connectors/",
-            "source": {"repo": "holon-run/holon", "ref": "main", "sha": "0".repeat(40)},
-            "connectors": [{
-                "id": "billing",
-                "name": "Billing",
-                "summary": "Example billing service.",
-                "versions": [
-                    version_entry("1.0.0", &v1),
-                    version_entry("2.0.0", &v2),
-                ],
-            }],
-        })
-    }
-
-    /// Serve a fixture catalog; returns the origin URL and a request counter.
-    async fn serve_catalog(
-        index: Value,
-        files: Vec<(&'static str, Vec<u8>)>,
-    ) -> (String, Arc<AtomicUsize>) {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let served: HashMap<String, Arc<Vec<u8>>> = files
-            .into_iter()
-            .map(|(path, bytes)| (format!("/connectors/{path}"), Arc::new(bytes)))
-            .collect();
-        let served = Arc::new(served);
-        let counter_for_router = counter.clone();
-        let index_json = Arc::new(index);
-        let app = Router::new().route(
-            "/connectors/{*path}",
-            get(
-                move |axum::extract::Path(path): axum::extract::Path<String>| async move {
-                    counter_for_router.fetch_add(1, Ordering::SeqCst);
-                    let path = format!("/connectors/{path}");
-                    if path == "/connectors/index.json" {
-                        return axum::Json((*index_json).clone()).into_response();
-                    }
-                    match served.get(&path) {
-                        Some(bytes) => axum::http::Response::builder()
-                            .status(200)
-                            .body(axum::body::Body::from((**bytes).clone()))
-                            .unwrap(),
-                        None => axum::http::Response::builder()
-                            .status(404)
-                            .body(axum::body::Body::empty())
-                            .unwrap(),
-                    }
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (format!("http://{addr}"), counter)
-    }
-
-    async fn install_billing_v1(home: &Path, origin: &str) -> PackageLock {
-        let http = catalog_http_client().unwrap();
-        let index = fetch_catalog_index(&http, origin).await.unwrap();
-        let (connector, entry, _) = index.version("billing", Some("1.0.0")).unwrap();
-        let (outcome, lock) = install_version(
-            &http,
-            home,
-            origin,
-            ConnectorPackageSource::Official,
-            connector,
-            entry,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(outcome, InstallOutcome::Installed));
-        lock
-    }
-
-    #[tokio::test]
-    async fn install_verifies_and_locks_the_package() {
-        let home = tempfile::tempdir().unwrap();
-        let (origin, _counter) = serve_catalog(billing_index(), billing_files()).await;
-        let lock = install_billing_v1(home.path(), &origin).await;
-        assert_eq!(lock.id, "billing");
-        assert_eq!(lock.version, "1.0.0");
-        assert_eq!(lock.base_url, "https://api.billing.example.com");
-        assert_eq!(lock.auth_type, "bearer");
-        assert_eq!(lock.files.len(), 3);
-        let dir = package_dir(
-            home.path(),
-            ConnectorPackageSource::Official,
-            "billing",
-            "1.0.0",
-        );
-        assert!(dir.join("connector.yaml").exists());
-        assert!(dir.join("openapi.yaml").exists());
-        assert!(dir.join(PACKAGE_LOCK_FILE).exists());
-        // Listing works from the local store with no origin.
-        let packages = list_installed(home.path()).unwrap();
-        assert_eq!(packages.len(), 1);
-        assert_eq!(packages[0].id, "billing");
-        assert_eq!(packages[0].version, "1.0.0");
-        assert!(packages[0].lock_error.is_none());
-    }
-
-    #[tokio::test]
-    async fn install_is_idempotent_for_the_same_digests() {
-        let home = tempfile::tempdir().unwrap();
-        let (origin, _counter) = serve_catalog(billing_index(), billing_files()).await;
-        install_billing_v1(home.path(), &origin).await;
-        let http = catalog_http_client().unwrap();
-        let index = fetch_catalog_index(&http, &origin).await.unwrap();
-        let (connector, entry, _) = index.version("billing", Some("1.0.0")).unwrap();
-        let (outcome, _) = install_version(
-            &http,
-            home.path(),
-            &origin,
-            ConnectorPackageSource::Official,
-            connector,
-            entry,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(outcome, InstallOutcome::AlreadyPresent));
-
-        let schema = package_dir(
-            home.path(),
-            ConnectorPackageSource::Official,
-            "billing",
-            "1.0.0",
-        )
-        .join("openapi.yaml");
-        std::fs::remove_file(&schema).unwrap();
-        let error = install_version(
-            &http,
-            home.path(),
-            &origin,
-            ConnectorPackageSource::Official,
-            connector,
-            entry,
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("openapi.yaml"), "{error}");
-        assert!(!schema.exists(), "must not repair an immutable version");
-    }
-
-    #[tokio::test]
-    async fn a_known_same_version_with_a_different_digest_is_rejected() {
-        let home = tempfile::tempdir().unwrap();
-        let (origin, _counter) = serve_catalog(billing_index(), billing_files()).await;
-        install_billing_v1(home.path(), &origin).await;
-        // The catalog now claims different content for the same version.
-        let mut tampered = billing_files();
-        tampered[1].1[0] ^= 0x01;
-        let index = {
-            let files = billing_files();
-            let v1: Vec<(&str, Vec<u8>)> = files[..3].to_vec();
-            let v2: Vec<(&str, Vec<u8>)> = files[3..].to_vec();
-            let mut index = billing_index();
-            let versions = index["connectors"][0]["versions"].as_array_mut().unwrap();
-            versions[0] = version_entry("1.0.0", &tampered[..3].to_vec());
-            let _ = (v1, v2);
-            index
-        };
-        let (tampered_origin, _counter) = serve_catalog(index, tampered).await;
-        let http = catalog_http_client().unwrap();
-        let index = fetch_catalog_index(&http, &tampered_origin).await.unwrap();
-        let (connector, entry, _) = index.version("billing", Some("1.0.0")).unwrap();
-        let error = install_version(
-            &http,
-            home.path(),
-            &tampered_origin,
-            ConnectorPackageSource::Official,
-            connector,
-            entry,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("different content"),
-            "unexpected error: {error}"
-        );
-        // The installed package still verifies.
-        load_package(
-            home.path(),
-            ConnectorPackageSource::Official,
-            "billing",
-            "1.0.0",
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn compatibility_rejects_unknown_protocol_auth_and_capabilities() {
-        let entry = CatalogVersionEntry {
-            version: "1.0.0".into(),
-            protocol: "grpc".into(),
-            base_url: "https://api.billing.example.com".into(),
-            auth_type: "basic".into(),
-            capabilities: vec!["http".into(), "grpc".into()],
-            files: vec![],
-            operations: vec![],
-        };
-        let error = entry.check_compatibility().unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("protocol"));
-        let entry = CatalogVersionEntry {
-            protocol: "openapi3".into(),
-            auth_type: "basic".into(),
-            capabilities: vec!["http".into()],
-            ..entry.clone()
-        };
-        assert!(entry
-            .check_compatibility()
-            .unwrap_err()
-            .to_string()
-            .contains("auth"));
-        let entry = CatalogVersionEntry {
-            auth_type: "none".into(),
-            capabilities: vec!["http".into(), "websocket".into()],
-            ..entry
-        };
-        assert!(entry
-            .check_compatibility()
-            .unwrap_err()
-            .to_string()
-            .contains("capabilities"));
-    }
-
-    #[tokio::test]
-    async fn corrupted_local_copies_fail_closed_without_origin_requests() {
-        let home = tempfile::tempdir().unwrap();
-        let (origin, counter) = serve_catalog(billing_index(), billing_files()).await;
-        install_billing_v1(home.path(), &origin).await;
-        // Corrupt one stored byte.
-        let schema_path = package_dir(
-            home.path(),
-            ConnectorPackageSource::Official,
-            "billing",
-            "1.0.0",
-        )
-        .join("openapi.yaml");
-        let mut bytes = std::fs::read(&schema_path).unwrap();
-        bytes[10] ^= 0x01;
-        std::fs::write(&schema_path, bytes).unwrap();
-        let error = load_package(
-            home.path(),
-            ConnectorPackageSource::Official,
-            "billing",
-            "1.0.0",
-        )
-        .unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("corrupted"), "unexpected error: {message}");
-        assert!(message.contains("no catalog fallback"));
-        // Loading a package is a pure local read: the origin server stayed
-        // idle even though it is up.
-        let requests_after_install = counter.load(Ordering::SeqCst);
-        load_package(
-            home.path(),
-            ConnectorPackageSource::Official,
-            "billing",
-            "1.0.0",
-        )
-        .unwrap_err();
-        assert_eq!(counter.load(Ordering::SeqCst), requests_after_install);
-    }
-
-    #[tokio::test]
-    async fn extra_undeclared_files_fail_the_file_set_check() {
-        let home = tempfile::tempdir().unwrap();
-        let (origin, _counter) = serve_catalog(billing_index(), billing_files()).await;
-        install_billing_v1(home.path(), &origin).await;
-        let dir = package_dir(
-            home.path(),
-            ConnectorPackageSource::Official,
-            "billing",
-            "1.0.0",
-        );
-        std::fs::write(dir.join("stray.txt"), b"undeclared").unwrap();
-        let error = load_package(
-            home.path(),
-            ConnectorPackageSource::Official,
-            "billing",
-            "1.0.0",
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("file set"));
-    }
-
-    #[tokio::test]
-    async fn package_documents_and_operations_load_offline() {
-        let home = tempfile::tempdir().unwrap();
-        let (origin, counter) = serve_catalog(billing_index(), billing_files()).await;
-        install_billing_v1(home.path(), &origin).await;
-        let requests_before = counter.load(Ordering::SeqCst);
-        let (package, document, operations) = inspect_installed(
-            home.path(),
-            ConnectorPackageSource::Official,
-            "billing",
-            "1.0.0",
-        )
-        .await
-        .unwrap();
-        assert_eq!(package.lock.version, "1.0.0");
-        assert_eq!(document["info"]["title"], "Billing API");
-        assert_eq!(operations.keys().collect::<Vec<_>>(), vec!["listInvoices"]);
-        // Zero origin requests for the offline load.
-        assert_eq!(counter.load(Ordering::SeqCst), requests_before);
-    }
-
-    #[tokio::test]
-    async fn switch_diff_covers_target_auth_operations_and_bindings() {
-        let home = tempfile::tempdir().unwrap();
-        let (origin, _counter) = serve_catalog(billing_index(), billing_files()).await;
-        install_billing_v1(home.path(), &origin).await;
-        let http = catalog_http_client().unwrap();
-        let index = fetch_catalog_index(&http, &origin).await.unwrap();
-        let (connector, entry, _) = index.version("billing", Some("2.0.0")).unwrap();
-        let staged = stage_version(
-            &http,
-            home.path(),
-            &origin,
-            ConnectorPackageSource::Official,
-            connector,
-            entry,
-        )
-        .await
-        .unwrap();
-        let target = package_dir(
-            home.path(),
-            ConnectorPackageSource::Official,
-            "billing",
-            "2.0.0",
-        );
-        assert_eq!(staged.staging.path().parent(), target.parent());
-        assert_eq!(list_installed(home.path()).unwrap().len(), 1);
-        let (_current, _document, current_ops) = inspect_installed(
-            home.path(),
-            ConnectorPackageSource::Official,
-            "billing",
-            "1.0.0",
-        )
-        .await
-        .unwrap();
-        let bindings = vec![ConnectorBindingConfigFile {
-            agent_id: "agent-1".into(),
-            connector_id: "billing".into(),
-            tools: vec!["*".into()],
-            events: vec![],
-        }];
-        let diff = compute_switch_diff(
-            "billing",
-            &staged.lock,
-            &staged.operations,
-            &staged.lock,
-            &staged.operations,
-            &bindings,
-        );
-        // Self-diff: nothing added, nothing removed.
-        assert!(diff.operations_added.is_empty());
-        // Real diff against v1:
-        let current_lock = {
-            let (package, _, _) = inspect_installed(
-                home.path(),
-                ConnectorPackageSource::Official,
-                "billing",
-                "1.0.0",
-            )
-            .await
-            .unwrap();
-            package.lock
-        };
-        let diff = compute_switch_diff(
-            "billing",
-            &current_lock,
-            &current_ops,
-            &staged.lock,
-            &staged.operations,
-            &bindings,
-        );
-        assert_eq!(
-            diff.target_change.unwrap().to,
-            "https://api.billing-v2.example.com"
-        );
-        assert!(diff.auth_change.is_none());
-        assert_eq!(diff.operations_added.len(), 1);
-        assert_eq!(diff.operations_added[0].method, "POST");
-        assert_eq!(diff.operations_added[0].path, "/invoices");
-        assert_eq!(
-            diff.newly_covered_operations,
-            vec!["createInvoice".to_owned()]
-        );
-        assert_eq!(diff.bindings.len(), 1);
-        assert!(diff.bindings[0].wildcard);
-    }
-}
+mod tests;

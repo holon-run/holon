@@ -1484,6 +1484,13 @@
         "required": false
       },
       {
+        "long": "package",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "password",
         "short": null,
         "default_value": null,

@@ -1351,6 +1351,9 @@ pub enum ConfigCredentialCommands {
         fields: Vec<String>,
         #[arg(long, conflicts_with_all = ["stdin", "material", "username", "password", "fields", "headers"])]
         fields_json_stdin: bool,
+        /// Confirm Basic or named headers from an installed official package (local --offline only).
+        #[arg(long, value_name = "ID@VERSION", requires = "fields_json_stdin")]
+        package: Option<String>,
         #[arg(long = "header", value_name = "NAME=TEMPLATE")]
         headers: Vec<String>,
     },
