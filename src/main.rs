@@ -698,7 +698,10 @@ async fn handle_memory_get(
     // Explicit target wins; in agent mode the declared caller is the default
     // target, while operator mode leaves the target unset so the route keeps
     // its default-agent behavior.
-    let target_agent_id = explicit_agent.or(caller);
+    let target_agent_id = explicit_agent
+        .as_deref()
+        .or(caller.as_deref())
+        .map(|agent_id| agent_id.trim().to_string());
     let request = MemoryGetRequest {
         source_ref: source_ref.clone(),
         max_chars,
@@ -714,6 +717,32 @@ async fn handle_memory_get(
             return report_memory_error(json_mode, "memory_get_failed", &error, &details);
         }
     };
+    if let Some(target_agent_id) = target_agent_id.as_deref() {
+        // Older daemons ignore unknown `agent_id` request fields and always
+        // read the default agent, so verify the response owner before
+        // printing any content.
+        let response_agent_id = response
+            .get("agent_id")
+            .and_then(|value| value.as_str())
+            .map(str::trim);
+        if response_agent_id != Some(target_agent_id) {
+            let message = match response_agent_id {
+                Some(actual) => format!(
+                    "memory get response agent `{actual}` does not match target `{target_agent_id}`"
+                ),
+                None => {
+                    format!("memory get response omitted agent_id for target `{target_agent_id}`")
+                }
+            };
+            let error = anyhow!(message);
+            let details = vec![
+                ("source_ref", serde_json::json!(source_ref)),
+                ("expected_agent_id", serde_json::json!(target_agent_id)),
+                ("actual_agent_id", serde_json::json!(response_agent_id)),
+            ];
+            return report_memory_error(json_mode, "memory_get_target_mismatch", &error, &details);
+        }
+    }
     if json_mode {
         if output == MemoryOutputFormat::Auto {
             println!("{}", serde_json::to_string(&response)?);

@@ -2,6 +2,7 @@
 mod support;
 
 use anyhow::Result;
+use axum::{routing::post, Json, Router};
 use holon::{
     host::RuntimeHost,
     memory::rebuild_memory_index,
@@ -1479,5 +1480,173 @@ async fn memory_commands_preserve_peer_scope_and_read_only_contract() -> Result<
             "agent {agent} was cold-activated by a read-only memory command"
         );
     }
+    Ok(())
+}
+
+async fn spawn_legacy_memory_get_server(body: Value) -> Result<String> {
+    let app = Router::new().route(
+        "/api/memory/get",
+        post(move || {
+            let body = body.clone();
+            async move { Json(body) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(addr.to_string())
+}
+
+#[tokio::test]
+async fn memory_get_rejects_legacy_daemon_target_mismatch() -> Result<()> {
+    let f = Fixture::new().await?;
+    let sentinel = "legacy-memory-secret-5424";
+    let legacy_body = serde_json::json!({
+        "kind": "agent_memory_markdown",
+        "source_ref": "agent_memory:self",
+        "scope_kind": "agent",
+        "agent_id": A,
+        "title": "Self Memory",
+        "content": sentinel,
+        "truncated": false,
+        "updated_at": "2026-01-01T00:00:00Z",
+        "metadata": {}
+    });
+    let legacy_addr = spawn_legacy_memory_get_server(legacy_body.clone()).await?;
+
+    // Old daemons ignore `agent_id` and return the default agent's content.
+    // Explicit targets must fail closed before printing any response content.
+    let mut explicit = f.command(
+        Some(A),
+        &[
+            "memory",
+            "get",
+            "agent_memory:self",
+            "--agent",
+            B,
+            "--output",
+            "json",
+        ],
+    );
+    explicit.env("HOLON_HTTP_ADDR", &legacy_addr);
+    let out = explicit.output().await?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains(sentinel), "{stderr}");
+    let error: Value = serde_json::from_slice(&out.stderr)?;
+    assert_eq!(error["code"], "memory_get_target_mismatch");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(error["details"]["expected_agent_id"], B);
+    assert_eq!(error["details"]["actual_agent_id"], A);
+
+    // The declared caller is the default target in agent mode, so the same
+    // mismatch must also fail closed without an explicit `--agent`.
+    let mut caller_default = f.command(Some(B), &["memory", "get", "agent_memory:self"]);
+    caller_default.env("HOLON_HTTP_ADDR", &legacy_addr);
+    let out = caller_default.output().await?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains(sentinel), "{stderr}");
+    let error: Value = serde_json::from_slice(&out.stderr)?;
+    assert_eq!(error["code"], "memory_get_target_mismatch");
+    assert_eq!(error["details"]["expected_agent_id"], B);
+    assert_eq!(error["details"]["actual_agent_id"], A);
+
+    // Text mode is also checked before rendering.
+    let mut text = f.command(
+        Some(A),
+        &[
+            "memory",
+            "get",
+            "agent_memory:self",
+            "--agent",
+            B,
+            "--output",
+            "text",
+        ],
+    );
+    text.env("HOLON_HTTP_ADDR", &legacy_addr);
+    let out = text.output().await?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains(sentinel), "{stderr}");
+    assert!(stderr.contains("does not match target"), "{stderr}");
+
+    // Operator mode without a target keeps the existing no-target behavior.
+    let mut operator = f.command(None, &["memory", "get", "agent_memory:self"]);
+    operator.env("HOLON_HTTP_ADDR", &legacy_addr);
+    let out = operator.output().await?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    let body: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(body, legacy_body);
+
+    // A response that omits `agent_id` is also rejected when a target exists.
+    let mut missing_body = legacy_body.clone();
+    missing_body
+        .as_object_mut()
+        .expect("legacy body")
+        .remove("agent_id");
+    let missing_addr = spawn_legacy_memory_get_server(missing_body).await?;
+    let mut missing = f.command(
+        Some(B),
+        &["memory", "get", "agent_memory:self", "--output", "json"],
+    );
+    missing.env("HOLON_HTTP_ADDR", &missing_addr);
+    let out = missing.output().await?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains(sentinel), "{stderr}");
+    let error: Value = serde_json::from_slice(&out.stderr)?;
+    assert_eq!(error["code"], "memory_get_target_mismatch");
+    assert_eq!(error["details"]["expected_agent_id"], B);
+    assert!(error["details"]["actual_agent_id"].is_null());
+
+    // Explicit targets are normalized before comparison.
+    let matching_body = serde_json::json!({
+        "kind": "agent_memory_markdown",
+        "source_ref": "agent_memory:self",
+        "scope_kind": "agent",
+        "agent_id": B,
+        "title": "Self Memory",
+        "content": sentinel,
+        "truncated": false,
+        "updated_at": "2026-01-01T00:00:00Z",
+        "metadata": {}
+    });
+    let matching_addr = spawn_legacy_memory_get_server(matching_body.clone()).await?;
+    let mut normalized = f.command(
+        Some(A),
+        &[
+            "memory",
+            "get",
+            "agent_memory:self",
+            "--agent",
+            &format!(" {B} "),
+            "--output",
+            "json",
+        ],
+    );
+    normalized.env("HOLON_HTTP_ADDR", &matching_addr);
+    let out = normalized.output().await?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(body, matching_body);
     Ok(())
 }
