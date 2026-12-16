@@ -655,6 +655,7 @@ fn detach_workspace_projection_tx(
     upsert_agent_state_tx(tx, &state)
 }
 
+pub(crate) mod handoff;
 #[path = "agent_deletion_cleanup/workspace_resume.rs"]
 mod workspace_resume;
 #[path = "agent_deletion_cleanup/worktree_resolution.rs"]
@@ -849,6 +850,7 @@ const RETAINED_TABLES: &[&str] = &[
     "agent_identities",
     "agent_identity_reservations",
     "agent_deletion_jobs",
+    "deletion_handoffs",
     "agent_lineages",
     "agent_supervisions",
     // Append-only usage history: the ledger spec keeps attempts out of the

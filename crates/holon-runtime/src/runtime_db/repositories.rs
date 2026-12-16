@@ -2540,6 +2540,13 @@ fn ensure_agent_deletion_inner_tx(
         identity.updated_at,
     )?;
     insert_agent_deletion_job_tx(tx, &job)?;
+    if job.mode != AgentDeletionMode::CleanupRepair {
+        tx.execute(
+            "INSERT INTO deletion_handoffs(deletion_id,agent_id,incarnation,policy_version)
+             VALUES (?1,?2,?3,1)",
+            params![job.deletion_id, agent_id, identity.incarnation],
+        )?;
+    }
     crate::runtime_db::agent_message_delivery::cancel_active_deliveries_for_target_tx(
         tx, agent_id,
     )?;
@@ -2803,6 +2810,7 @@ impl AgentDeletionRepository<'_> {
                 tx,
                 &completed_job.agent_id,
             )?;
+            super::agent_deletion_cleanup::handoff::complete_tx(tx, &completed_job, &identity)?;
             // Home has reclaimed this generation's directories. Until now
             // these rows have been the commit-time read fence for its files.
             tx.execute(

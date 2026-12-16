@@ -110,11 +110,10 @@ impl RuntimeHandle {
                     .attached_workspaces
                     .iter()
                     .any(|workspace_id| workspace_id == &entry.workspace_id)
-                    || entry
-                        .worktree
-                        .as_ref()
-                        .and_then(|worktree| worktree.registered_by_agent_id.as_deref())
-                        == Some(state.id.as_str())
+                    || entry.worktree.as_ref().is_some_and(|tree| {
+                        tree.registered_by_agent_id.as_ref() == Some(&state.id)
+                            && tree.registered_by_incarnation == Some(self.instance_incarnation())
+                    })
             })
             .map(|entry| entry.workspace_id.clone())
             .collect::<HashSet<_>>();
@@ -143,11 +142,10 @@ impl RuntimeHandle {
                     .attached_workspaces
                     .iter()
                     .any(|workspace_id| workspace_id == &entry.workspace_id)
-                    || entry
-                        .worktree
-                        .as_ref()
-                        .and_then(|worktree| worktree.registered_by_agent_id.as_deref())
-                        == Some(state.id.as_str())
+                    || entry.worktree.as_ref().is_some_and(|tree| {
+                        tree.registered_by_agent_id.as_ref() == Some(&state.id)
+                            && tree.registered_by_incarnation == Some(self.instance_incarnation())
+                    })
             })
             .collect::<Vec<_>>();
         let mut inventory = WorkspaceGitInventory::default();
@@ -1648,7 +1646,7 @@ impl RuntimeHandle {
         let mut authorized_agent_ids = previous_worktree
             .map(|worktree| worktree.authorized_agent_ids.clone())
             .unwrap_or_default();
-        if authorized_agent_ids.is_empty() {
+        if previous_worktree.is_none() && authorized_agent_ids.is_empty() {
             if let Some(owner) = registered_by_agent_id.as_ref() {
                 authorized_agent_ids.push(owner.clone());
             }

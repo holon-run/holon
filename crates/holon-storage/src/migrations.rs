@@ -4913,6 +4913,11 @@ CREATE INDEX idx_audit_events_execution_recovered
     ON audit_events(kind) WHERE kind = 'scheduler_execution_recovered';
 "#,
     },
+    Migration {
+        version: 142,
+        name: "deletion_resource_handoff",
+        sql: include_str!("deletion_resources.sql"),
+    },
 ];
 
 // Snapshot ordering hints at admission, while the Message is still available.

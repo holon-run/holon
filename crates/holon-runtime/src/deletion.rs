@@ -1628,25 +1628,6 @@ impl RuntimeHost {
             .collect()
     }
 
-    /// Validate or reclaim managed worktrees relatable to the agent (#4770
-    /// rules 2-5). No force-removal or directory fallback. The precheck never
-    /// releases occupancy and takes no cleanup lease while the target still
-    /// holds its own passive projection; the lease and the destructive removal
-    /// run only in the Workspace phase, after the target runtime exited and its
-    /// verified self occupancies were released.
-    pub(crate) async fn check_agent_deletion_workspaces(
-        &self,
-        agent_id: &str,
-        remove: bool,
-    ) -> Result<()> {
-        anyhow::ensure!(!remove, "workspace reclaim requires a running deletion job");
-        for root in self.agent_relatable_worktree_roots(agent_id, None)? {
-            self.process_relatable_worktree(agent_id, root, None)
-                .await?;
-        }
-        Ok(())
-    }
-
     /// Reject a reclaim while another live holder occupies the execution root
     /// (#4770 rule 3). The target's own occupancy is expected here: it is
     /// released in the workspace phase before reclamation runs.
@@ -1888,6 +1869,26 @@ impl RuntimeHost {
         policy: AgentDeletionPolicy,
     ) -> Result<()> {
         let agent_id = job.agent_id.as_str();
+        if self.runtime_db().transaction(|tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM deletion_handoffs WHERE deletion_id=?1)",
+                [&job.deletion_id],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })? {
+            anyhow::ensure!(
+                self.deletion_runtime_absent(agent_id).await,
+                "agent exit not confirmed"
+            );
+            anyhow::ensure!(
+                crate::runtime_db::agent_deletion_cleanup::handoff::transfer(
+                    self.runtime_db(),
+                    job
+                )?,
+                "missing deletion handoff"
+            );
+            return Ok(());
+        }
         // Capture the relatable roots before releasing occupancies: the
         // occupancy association disappears once this job settles it (#4770
         // rule 5).
@@ -2019,6 +2020,15 @@ impl RuntimeHost {
         let agents_root = self.config().data_dir.join("agents");
         // Rename to a trash name first to avoid partial-state visibility.
         let trash_dir = self.resolve_agent_home_trash_dir(agent_id, policy)?;
+        for root in self.runtime_db().execution_root_entries().latest_all()? {
+            anyhow::ensure!(
+                root.removed_at.is_some()
+                    || root.root_kind != WorkspaceProjectionKind::GitWorktreeRoot
+                    || !(root.filesystem_path.starts_with(&data_dir)
+                        || root.filesystem_path.starts_with(&trash_dir)),
+                "agent home contains a registered linked checkout"
+            );
+        }
         if !agent_home_present(&data_dir)? {
             // The home is already gone, but a previous attempt may have
             // renamed it to trash and failed before removing the trash.
