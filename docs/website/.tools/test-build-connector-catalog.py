@@ -256,6 +256,14 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.assertEqual(mcp["plugin"], {"id": "demo-plugin", "version": "1.2.3"})
         self.assertEqual(mcp["requires"]["capabilities"], ["mcp", "mcp-stdio"])
         self.assertEqual(mcp["permissions"], ["tools"])
+        self.assertEqual(mcp["credentials"], [{"name": "apiToken", "sensitive": True}])
+        self.assertIs(mcp["credentials"][0]["sensitive"], True)
+        self.assertEqual(mcp["config"], [{
+            "name": "logLevel",
+            "type": "enum",
+            "values": ["debug", "info"],
+            "default": "info",
+        }])
         for forbidden in ("baseUrl", "auth", "operations"):
             self.assertNotIn(forbidden, mcp)
         openapi = billing["versions"][0]

@@ -48,6 +48,10 @@ assert.equal(index.schema, 1, "index must use schema version 1");
 assert.ok(index.source.sha.length === 40, "index must pin the catalog source SHA");
 assert.equal(index.basePath, "/connectors/", "index must declare the connectors basePath");
 assert.ok(!("mcp" in index), "the single-array index must not carry a top-level mcp key");
+assert.ok(
+  index.connectors.some((entry) => entry.protocol === "openapi3"),
+  "official catalog index must publish at least one openapi3 connector",
+);
 
 // The index is the one artifact clients consume directly: serve it through
 // the Worker as well, byte-identical to the generated content copy.
@@ -108,6 +112,14 @@ for (const connector of index.connectors) {
       }
       assert.deepEqual([...version.requires.capabilities].sort(), ["mcp", "mcp-stdio"],
         "mcp entries must require exactly the mcp and mcp-stdio capabilities");
+      if ("credentials" in version) {
+        assert.ok(
+          Array.isArray(version.credentials)
+            && version.credentials.length > 0
+            && version.credentials.every((slot) => slot.sensitive === true),
+          "mcp credential slots must declare sensitive: true as a boolean",
+        );
+      }
     }
     for (const file of version.files) {
       const response = await fetchRoute(`/connectors/${file.path}`);

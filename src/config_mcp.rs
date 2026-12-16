@@ -61,6 +61,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             jsonrpc,
             package,
             source: package_source,
+            config,
             schema_url,
             headers,
             disabled,
@@ -108,7 +109,8 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                     }
                     // The add path registers an instance from a package that
                     // must already be installed; the daemon fails closed when
-                    // the exact version is missing or corrupted.
+                    // the exact version is missing or corrupted. MCP packages
+                    // always start with allow_launch = false.
                     ConnectorTransportConfigFile::Package {
                         source: match package_source {
                             ConnectorPackageSourceArg::Official => ConnectorPackageSource::Official,
@@ -116,6 +118,9 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                         },
                         id: package_id.to_owned(),
                         version: version.to_owned(),
+                        protocol: None,
+                        config: parse_pairs(&config, "--config", str::to_owned)?,
+                        allow_launch: false,
                     }
                 }
                 _ => bail!("specify exactly one connector transport"),
@@ -155,6 +160,18 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
         }
         ConfigConnectorCommands::Disable { connector_id } => {
             set_enabled(client, &connector_id, false).await
+        }
+        ConfigConnectorCommands::ApproveLaunch {
+            connector_id,
+            revoke,
+        } => {
+            super::mcp::validate_segment(&connector_id, "connector ID")?;
+            client
+                .put_control_json(
+                    &control_path(&["connectors", &connector_id, "launch-approval"]),
+                    &json!({ "allow_launch": !revoke }),
+                )
+                .await
         }
         ConfigConnectorCommands::Remove { connector_id } => {
             super::mcp::validate_segment(&connector_id, "connector ID")?;
@@ -324,8 +341,18 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             confirm_auth,
             credential,
             allow_operations,
+            confirm_plugin,
+            confirm_permissions,
+            confirm_credentials,
+            confirm_bindings,
+            config,
         } => {
             super::mcp::validate_segment(&connector_id, "connector ID")?;
+            let config = if config.is_empty() {
+                None
+            } else {
+                Some(parse_pairs(&config, "--config", str::to_owned)?)
+            };
             switch_request(
                 client,
                 "upgrade",
@@ -338,6 +365,11 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                     "confirm_auth": confirm_auth,
                     "credential": credential,
                     "allow_operations": allow_operations,
+                    "confirm_plugin": confirm_plugin,
+                    "confirm_permissions": confirm_permissions,
+                    "confirm_credentials": confirm_credentials,
+                    "confirm_bindings": confirm_bindings,
+                    "config": config,
                 }),
             )
             .await
@@ -350,8 +382,18 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             confirm_auth,
             credential,
             allow_operations,
+            confirm_plugin,
+            confirm_permissions,
+            confirm_credentials,
+            confirm_bindings,
+            config,
         } => {
             super::mcp::validate_segment(&connector_id, "connector ID")?;
+            let config = if config.is_empty() {
+                None
+            } else {
+                Some(parse_pairs(&config, "--config", str::to_owned)?)
+            };
             switch_request(
                 client,
                 "rollback",
@@ -363,6 +405,11 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                     "confirm_auth": confirm_auth,
                     "credential": credential,
                     "allow_operations": allow_operations,
+                    "confirm_plugin": confirm_plugin,
+                    "confirm_permissions": confirm_permissions,
+                    "confirm_credentials": confirm_credentials,
+                    "confirm_bindings": confirm_bindings,
+                    "config": config,
                 }),
             )
             .await
