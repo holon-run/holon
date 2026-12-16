@@ -873,7 +873,10 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
         responses["202"] = json!({"description": "Retry accepted; inspect the original deletion for the outcome.",
             "content":{"application/json":{"schema":{"type":"object","required":["accepted"],
                 "properties":{"accepted":{"type":"boolean"}}}}}});
-        responses["409"] = json!({"description":"Stale version or ineligible resource."});
+        responses["409"] = json!({
+            "description": "Stale version or ineligible resource.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}}
+        });
     }
     if let Some(schema) = diagnostic_response {
         let response = &mut op["responses"]["200"]["content"]["application/json"]["schema"];

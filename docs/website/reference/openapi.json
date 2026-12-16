@@ -35596,6 +35596,13 @@
             "description": "Retry accepted; inspect the original deletion for the outcome."
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
             "description": "Stale version or ineligible resource."
           },
           "4XX": {

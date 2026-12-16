@@ -247,7 +247,15 @@ The authenticated operator control plane exposes:
 - `DELETE /api/control/agents/{agent_id}` to create or return the deletion job;
 - `POST /api/control/agents/{agent_id}/deletion/resolve` for an explicit
   decision, e.g. `{"decision":{"resume_workspace":{"incarnation":1,"deletion_id":"job","execution_root_id":"root"}}}`;
-- `GET /api/control/agents/{agent_id}/delete-status` to read identity and job.
+- `GET /api/control/agents/{agent_id}/delete-status` to read identity and job;
+- `GET /api/control/agent-deletions?status=needs_attention` to list parked jobs;
+- `GET /api/control/agent-deletions/resources` to list unresolved resources
+  after identity completion, or supply both `deletion_id` and `incarnation`
+  to include settled roots for that deletion. Treat the ID as an opaque query
+  value, including IDs such as `deletion:child-terminal:lease_1`;
+- `POST /api/control/agent-deletions/resources` to retry one eligible retained
+  root at its observed version (`202 Accepted` for admission, `409 Conflict`
+  for a stale version or ineligible root). This does not reopen deletion.
 
 Status semantics are:
 
