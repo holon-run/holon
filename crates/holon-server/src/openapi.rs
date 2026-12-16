@@ -219,6 +219,9 @@ const ROUTES: &[RouteSpec] = &[
     route("get", "/control/agents/{agent_id}/acp-interactions", "listAcpInteractions", "control", "List pending ACP interactions", "List pending ACP permission and elicitation requests for a loaded agent.", None, AuthKind::Control),
     route("post", "/control/agents/{agent_id}/acp-interactions/{interaction_id}", "resolveAcpInteraction", "control", "Resolve ACP interaction", "Answer one pending ACP permission or elicitation request with an operator decision or form content.", None, AuthKind::Control),
     route_with_response("post", "/control/agents/{agent_id}/prompt", "controlPrompt", "control", "Submit operator prompt", "Submit a trusted operator prompt through the control plane.", Some("ControlPromptRequest"), "EnqueueResponse", AuthKind::Control),
+    route_with_response("post", "/control/agents/{agent_id}/send-message", "controlSendAgentMessage", "control", "Send agent message", "Send a direct agent-to-agent message as the path agent using the shared agent messaging service and caller authority.", Some("ControlAgentSendMessageRequest"), "AgentMessageDeliveryReceipt", AuthKind::Control),
+    route_with_response("post", "/control/agents/{agent_id}/invoke", "controlInvokeAgent", "control", "Invoke agent", "Invoke an existing agent or create and invoke a supervised subagent as the path agent, returning a tracked invocation task handle.", Some("ControlAgentInvokeRequest"), "AgentInvocationReceipt", AuthKind::Control),
+    route_with_response("post", "/control/agents/{agent_id}/enqueue", "controlEnqueueAgent", "control", "Enqueue internal follow-up", "Enqueue an internal follow-up message for the target agent using the Enqueue tool contract and self-enqueue authority cap.", Some("ControlAgentEnqueueRequest"), "EnqueueResult", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/queue/dispositions", "queueDispositions", "control", "List queue dispositions", "Return metadata-only dispositions and counts for the current agent incarnation. Requires trusted local control or authenticated operator control.", None, "QueueDispositionsPage", AuthKind::Control),
     RouteSpec {
         response_kind: ResponseKind::NoContent,
@@ -817,6 +820,17 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             "name": "x-holon-caller-agent-id",
             "in": "header",
             "description": "Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required.",
+            "schema": {"type": "string", "minLength": 1}
+        }));
+    }
+    if matches!(
+        spec.operation_id,
+        "controlSendAgentMessage" | "controlInvokeAgent" | "controlEnqueueAgent"
+    ) {
+        parameters.push(json!({
+            "name": "x-holon-caller-agent-id",
+            "in": "header",
+            "description": "Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed.",
             "schema": {"type": "string", "minLength": 1}
         }));
     }

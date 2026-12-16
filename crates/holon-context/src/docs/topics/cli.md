@@ -43,6 +43,18 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 - Use `holon task list`, `holon task status <task_id>`, `holon work-item` subcommands, `holon config web-providers`, and `holon inbox` subcommands only for inspection or bounded control-plane mutations when native tools do not apply.
 - Never invoke recursive `holon run` or `holon prompt` from inside an agent turn as a substitute for `Enqueue`, `CreateAgent`, `InvokeAgent`, or the current WorkItem lifecycle.
 
+## Agent Messaging, Invocation, and Internal Enqueue
+
+When native runtime tools are unavailable (for example, inside an ACP subagent harness with `HOLON_CALLER_AGENT_ID` and `HOLON_CALLER_AUTHORITY_CLASS`), use these `holon agent` subcommands instead of `holon prompt` or public ingress routes. All three support `--stdin` and `--output auto|json|text` (`auto` emits JSON in agent mode or non-TTY stdout and concise text on an interactive TTY), inherit `HOLON_CALLER_AUTHORITY_CLASS` without escalation, and reject malformed `HOLON_CALLER_*` contexts fail-closed:
+
+- `holon agent send <target_agent_id> [<message>] [--stdin] [--from <caller_agent_id>] [--forward] [--reply-context-id <id>] [--correlation-id <id>] [--idempotency-key <key>] [--output auto|json|text]`
+  Mirrors `SendAgentMessage` (`POST /api/control/agents/{agent_id}/send-message`). `--from` defaults to `HOLON_CALLER_AGENT_ID` in agent mode or the configured default agent in operator mode, and works in ACP environments without `HOLON_CALLER_SOURCE_*`.
+- `holon agent invoke --agent <target_agent_id> [<message>] [--stdin] [--from <caller_agent_id>] [--reply-timeout-ms <ms>] [--output auto|json|text]`
+  `holon agent invoke --new-subagent [<message>] [--stdin] [--from <caller_agent_id>] [--template <id>] [--name <display_name>] [--workspace-mode inherit|worktree] [--model <spec>] [--driver native|acp] [--acp-profile <profile>] [--acp-role <role>] [--acp-model <model>] [--output auto|json|text]`
+  Mirrors `InvokeAgent` (`POST /api/control/agents/{agent_id}/invoke`). `--agent` and `--new-subagent` are mutually exclusive; returns an `AgentInvocationReceipt` whose `task_handle.task_id` can be tracked via `holon task status <task_id>` or `holon tail`.
+- `holon agent enqueue [<text>] [--stdin] [--agent <target_agent_id>] [--priority interject|next|normal|background] [--output auto|json|text]`
+  Mirrors `Enqueue` (`POST /api/control/agents/{agent_id}/enqueue`). Enqueues an `InternalFollowup` message (`priority` defaults to `next`) subject to the `for_self_enqueue()` authority cap and attaches the active `work_item_id` when present. Omit `--agent` in agent mode to target self, or pass `--agent <id>` for an explicit peer target.
+
 ## Inbox Webhooks and WaitFor
 
 - Provision and manage inbound webhooks through the Event Inbox (omit `--agent` in agent mode to target the calling agent; `--name` defaults to `default`):

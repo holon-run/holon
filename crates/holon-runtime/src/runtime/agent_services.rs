@@ -27,7 +27,7 @@ pub struct AgentMessagingService<'a> {
 }
 
 impl RuntimeHandle {
-    pub(crate) async fn template_execution_driver(
+    pub async fn template_execution_driver(
         &self,
         template: &str,
     ) -> Result<Option<crate::types::AgentExecutionDriver>> {

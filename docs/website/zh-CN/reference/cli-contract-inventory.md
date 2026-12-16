@@ -162,6 +162,9 @@ Provider 写入针对应答 daemon 的配置文件，不要求该路径与 CLI �
 | `holon agent model get` | 可选 `[AGENT_ID]` | none | JSON 模型覆盖/状态片段 | `stable` 候选 | 从 agent 状态读取 `summary.model`。 |
 | `holon agent model set` | `<MODEL> [AGENT_ID]` | none | JSON 模型覆盖响应 | `stable` 候选 | 位置参数 `AGENT_ID` 已测试。 |
 | `holon agent model clear` | 可选 `[AGENT_ID]` | none | JSON 模型覆盖响应 | `stable` 候选 | 应与 set/get 共享契约。 |
+| `holon agent send` | `<TARGET_AGENT_ID> [MESSAGE]` | `--stdin`；`--from <AGENT_ID>`；`--forward`；`--reply-context-id <ID>`；`--correlation-id <ID>`；`--idempotency-key <KEY>`；`--output auto\|json\|text` | `AgentMessageDeliveryReceipt` JSON 或摘要文本 | `experimental` | 对齐 `SendAgentMessage`；保留发送方 Agent 身份与继承权限，不提权为 Operator。 |
+| `holon agent invoke` | `[MESSAGE]` | `--stdin`；`--from <AGENT_ID>`；`--agent <AGENT_ID>` \| `--new-subagent`；`--reply-timeout-ms <MS>`；`--template <TEMPLATE>`；`--name <NAME>`；`--workspace-mode inherit\|worktree`；`--model <SPEC>`；`--driver native\|acp`；`--acp-profile <PROFILE>`；`--acp-role <ROLE>`；`--acp-model <MODEL>`；`--output auto\|json\|text` | `AgentInvocationReceipt` JSON 或摘要文本 | `experimental` | 对齐 `InvokeAgent`；`--agent` 与 `--new-subagent` 互斥，返回可查询的 `task_handle.task_id`。 |
+| `holon agent enqueue` | `[TEXT]` | `--stdin`；`--agent <AGENT_ID>`；`--priority interject\|next\|normal\|background`；`--output auto\|json\|text` | `EnqueueResult` JSON 或摘要文本 | `experimental` | 对齐 `Enqueue`；写入 `InternalFollowup` 并遵循 `for_self_enqueue()` 权限上限与当前活跃 `work_item_id`。 |
 | `holon control` | `<start\|stop\|abort>` | `--agent <AGENT>` | 美化 JSON 生命周期响应 | `deprecated` | 使用 `holon agent start|stop|abort [agent-id]`。 |
 
 已废弃的 `holon control` 兼容性记录在

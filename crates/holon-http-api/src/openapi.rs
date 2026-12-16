@@ -238,6 +238,30 @@ fn component_schemas() -> Map<String, Value> {
         component_schema_with_refs::<ControlPromptRequest>(),
     );
     schemas.insert(
+        "ControlAgentSendMessageRequest".into(),
+        component_schema::<holon_client::wire::ControlAgentSendMessageRequest>(),
+    );
+    schemas.insert(
+        "ControlAgentInvokeRequest".into(),
+        component_schema::<holon_client::wire::ControlAgentInvokeRequest>(),
+    );
+    schemas.insert(
+        "ControlAgentEnqueueRequest".into(),
+        component_schema::<holon_client::wire::ControlAgentEnqueueRequest>(),
+    );
+    schemas.insert(
+        "AgentMessageDeliveryReceipt".into(),
+        component_schema::<holon_runtime::types::AgentMessageDeliveryReceipt>(),
+    );
+    schemas.insert(
+        "AgentInvocationReceipt".into(),
+        component_schema::<holon_runtime::types::AgentInvocationReceipt>(),
+    );
+    schemas.insert(
+        "EnqueueResult".into(),
+        component_schema::<holon_runtime::types::EnqueueResult>(),
+    );
+    schemas.insert(
         "QueueDispositionsPage".into(),
         component_schema::<QueueDispositionsPage>(),
     );

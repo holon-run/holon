@@ -468,6 +468,82 @@ pub struct CreateAgentRequest {
     #[serde(default)]
     pub initial_response_language: Option<String>,
 }
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ControlAgentSendMessageRequest {
+    pub target_agent_id: String,
+    pub message: String,
+    #[serde(default)]
+    pub forward: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_context_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_class: Option<AuthorityClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_context: Option<holon_domain::AgentInvocationContext>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ControlAgentExecutionDriverInput {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlAgentInvokeTarget {
+    ExistingAgent {
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_timeout_ms: Option<u64>,
+    },
+    NewSubagent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default)]
+        workspace_mode: holon_domain::ChildAgentWorkspaceMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<holon_domain::AgentModelRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_driver: Option<ControlAgentExecutionDriverInput>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ControlAgentInvokeRequest {
+    pub target: ControlAgentInvokeTarget,
+    pub initial_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_class: Option<AuthorityClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_context: Option<holon_domain::AgentInvocationContext>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ControlAgentEnqueueRequest {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<holon_domain::Priority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_class: Option<AuthorityClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_context: Option<holon_domain::AgentInvocationContext>,
+}
 fn control_prompt_attachment_schema(kind: &'static str) -> schemars::Schema {
     schemars::json_schema!({
         "type": "object",

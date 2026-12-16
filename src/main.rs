@@ -84,15 +84,15 @@ use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
 use holon::cli::{
-    AgentCommands, AgentCreateOptions, AgentDetailArg, AgentDriverArg, AgentModelCommands,
-    AgentTriggerCommands, Cli, Commands, ConfigCommands, ConfigModelCommands,
-    ConfigModelProviderCommands, ConfigProviderCommands, ConfigProviderHeaderCommands,
-    ControlCommandAction, DaemonCommands, DeadLetterCommands, DebugCommands,
-    DeletionResolveDecision, DeletionStatusFilter, EventsCommands, MemoryCommands,
-    MemoryIndexCommands, MemoryOutputFormat, ModelOperationArg, ModelsDevCommands, QueueCommands,
-    QueueDispositionFilter, ServeAccess, ServeOptions, SkillsCommands, TaskCommands,
-    TemplateCommands, TimerCommands, TimerCreateArgs, TimerOutputFormat, WorkItemCommands,
-    WorkspaceCommands,
+    AgentCommands, AgentCreateOptions, AgentDetailArg, AgentDriverArg, AgentEnqueuePriorityArg,
+    AgentModelCommands, AgentOutputFormat, AgentTriggerCommands, AgentWorkspaceModeArg, Cli,
+    Commands, ConfigCommands, ConfigModelCommands, ConfigModelProviderCommands,
+    ConfigProviderCommands, ConfigProviderHeaderCommands, ControlCommandAction, DaemonCommands,
+    DeadLetterCommands, DebugCommands, DeletionResolveDecision, DeletionStatusFilter,
+    EventsCommands, MemoryCommands, MemoryIndexCommands, MemoryOutputFormat, ModelOperationArg,
+    ModelsDevCommands, QueueCommands, QueueDispositionFilter, ServeAccess, ServeOptions,
+    SkillsCommands, TaskCommands, TemplateCommands, TimerCommands, TimerCreateArgs,
+    TimerOutputFormat, WorkItemCommands, WorkspaceCommands,
 };
 
 // Linux daemons swap in jemalloc so freed pages are purged back to the OS
@@ -7992,7 +7992,7 @@ async fn control_target(
     Ok(agent_id)
 }
 
-fn control_caller() -> Result<Option<String>> {
+fn control_caller_context() -> Result<(Option<AgentInvocationContext>, AuthorityClass)> {
     use holon::types::{
         ids::validate_agent_id_format, HOLON_CALLER_AGENT_ID_ENV, HOLON_CALLER_AUTHORITY_CLASS_ENV,
         HOLON_CALLER_SOURCE_ACTIVATION_ID_ENV, HOLON_CALLER_SOURCE_TASK_ID_ENV,
@@ -8031,7 +8031,12 @@ fn control_caller() -> Result<Option<String>> {
              and {HOLON_CALLER_AUTHORITY_CLASS_ENV}"
         )
     })?;
-    authority_class_for_cli_context(context.clone())?;
+    let authority_class = authority_class_for_cli_context(context.clone())?;
+    Ok((context, authority_class))
+}
+
+fn control_caller() -> Result<Option<String>> {
+    let (context, _) = control_caller_context()?;
     Ok(context.map(|context| context.caller_agent_id))
 }
 
@@ -8394,6 +8399,75 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             };
             handle_agent_trigger(config, AgentTriggerCommands::Rotate { agent }).await
         }
+        Some(AgentCommands::Send {
+            target_agent_id,
+            message,
+            stdin,
+            from,
+            forward,
+            reply_context_id,
+            correlation_id,
+            idempotency_key,
+            output,
+        }) => {
+            handle_agent_send(
+                config,
+                target_agent_id,
+                message,
+                stdin,
+                from,
+                forward,
+                reply_context_id,
+                correlation_id,
+                idempotency_key,
+                output,
+            )
+            .await
+        }
+        Some(AgentCommands::Invoke {
+            message,
+            stdin,
+            from,
+            agent,
+            new_subagent,
+            reply_timeout_ms,
+            template,
+            name,
+            workspace_mode,
+            model,
+            driver,
+            acp_profile,
+            acp_role,
+            acp_model,
+            output,
+        }) => {
+            handle_agent_invoke(
+                config,
+                message,
+                stdin,
+                from,
+                agent,
+                new_subagent,
+                reply_timeout_ms,
+                template,
+                name,
+                workspace_mode,
+                model,
+                driver,
+                acp_profile,
+                acp_role,
+                acp_model,
+                output,
+            )
+            .await
+        }
+        Some(AgentCommands::Enqueue {
+            text,
+            stdin,
+            agent,
+            priority,
+            output,
+        }) => handle_agent_enqueue(config, text, stdin, agent, priority, output).await,
     }
 }
 
@@ -8410,6 +8484,277 @@ fn warn_deprecated_agent_detail_full() {
          queries: `holon agent model get`, agent state, tasks, work-items, \
          timers, briefs. Migration notes: docs/website/reference/full-status-deprecation.md"
     );
+}
+
+fn read_cli_text_input(inline: Option<String>, stdin: bool, label: &str) -> Result<String> {
+    let text = if stdin {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else if let Some(text) = inline {
+        text
+    } else {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            format!("provide {label} or pass --stdin"),
+        )
+        .into());
+    };
+    if text.trim().is_empty() {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::InvalidValue,
+            format!("{label} must not be empty"),
+        )
+        .into());
+    }
+    Ok(text)
+}
+
+fn emit_agent_command_output(
+    output: AgentOutputFormat,
+    agent_mode: bool,
+    value: &serde_json::Value,
+    text_line: &str,
+) -> Result<()> {
+    match output {
+        AgentOutputFormat::Json => print_json(value),
+        AgentOutputFormat::Text => {
+            println!("{text_line}");
+            Ok(())
+        }
+        AgentOutputFormat::Auto => {
+            if agent_mode || !std::io::stdout().is_terminal() {
+                print_json(value)
+            } else {
+                println!("{text_line}");
+                Ok(())
+            }
+        }
+    }
+}
+
+fn parse_invoke_model_spec(spec: &str) -> Result<holon::types::AgentModelRequest> {
+    let route = holon::config::ModelRouteRef::parse_compatible(spec).map_err(|error| {
+        clap::Error::raw(
+            clap::error::ErrorKind::InvalidValue,
+            format!("invalid --model {spec:?}: {error}"),
+        )
+    })?;
+    let model_ref = route.model_ref();
+    Ok(holon::types::AgentModelRequest {
+        provider: model_ref.provider.as_str().to_string(),
+        model: model_ref.model,
+        reasoning_effort: None,
+        temperature: None,
+        max_output_tokens: None,
+        allow_fallback: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_agent_send(
+    config: &AppConfig,
+    target_agent_id: String,
+    message: Option<String>,
+    stdin: bool,
+    from: Option<String>,
+    forward: bool,
+    reply_context_id: Option<String>,
+    correlation_id: Option<String>,
+    idempotency_key: Option<String>,
+    output: AgentOutputFormat,
+) -> Result<()> {
+    let (invocation_context, authority_class) = control_caller_context()?;
+    let caller_id = invocation_context
+        .as_ref()
+        .map(|ctx| ctx.caller_agent_id.clone());
+    let message = read_cli_text_input(message, stdin, "message")?;
+    holon::types::ids::validate_agent_id_format(&target_agent_id)?;
+    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller_id.clone())?;
+    let sender_agent_id = control_target(&client, from.as_deref(), caller_id.as_deref()).await?;
+    let receipt = client
+        .send_agent_message(
+            &sender_agent_id,
+            &holon::client::wire::ControlAgentSendMessageRequest {
+                target_agent_id,
+                message,
+                forward,
+                reply_context_id,
+                correlation_id,
+                idempotency_key,
+                authority_class: Some(authority_class),
+                invocation_context: invocation_context.clone(),
+            },
+        )
+        .await?;
+    let summary = if receipt.idempotent_replay {
+        format!(
+            "replayed message delivery {} for agent {}",
+            receipt.delivery_id, receipt.target_agent_id
+        )
+    } else {
+        format!(
+            "accepted message delivery {} for agent {}",
+            receipt.delivery_id, receipt.target_agent_id
+        )
+    };
+    emit_agent_command_output(
+        output,
+        invocation_context.is_some(),
+        &serde_json::to_value(&receipt)?,
+        &summary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_agent_invoke(
+    config: &AppConfig,
+    message: Option<String>,
+    stdin: bool,
+    from: Option<String>,
+    agent: Option<String>,
+    new_subagent: bool,
+    reply_timeout_ms: Option<u64>,
+    template: Option<String>,
+    name: Option<String>,
+    workspace_mode: Option<AgentWorkspaceModeArg>,
+    model: Option<String>,
+    driver: Option<AgentDriverArg>,
+    acp_profile: Option<String>,
+    acp_role: Option<String>,
+    acp_model: Option<String>,
+    output: AgentOutputFormat,
+) -> Result<()> {
+    let (invocation_context, authority_class) = control_caller_context()?;
+    let caller_id = invocation_context
+        .as_ref()
+        .map(|ctx| ctx.caller_agent_id.clone());
+    if driver != Some(AgentDriverArg::Acp)
+        && (acp_profile.is_some() || acp_role.is_some() || acp_model.is_some())
+    {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--acp-profile, --acp-role and --acp-model require --driver acp",
+        )
+        .into());
+    }
+    if driver == Some(AgentDriverArg::Acp) && model.is_some() {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--model cannot be combined with --driver acp; use --acp-model instead",
+        )
+        .into());
+    }
+    let initial_message = read_cli_text_input(message, stdin, "message")?;
+    let target = if new_subagent {
+        let model = model.as_deref().map(parse_invoke_model_spec).transpose()?;
+        let workspace_mode = match workspace_mode {
+            Some(AgentWorkspaceModeArg::Worktree) => {
+                holon::types::ChildAgentWorkspaceMode::Worktree
+            }
+            Some(AgentWorkspaceModeArg::Inherit) | None => {
+                holon::types::ChildAgentWorkspaceMode::Inherit
+            }
+        };
+        let execution_driver =
+            driver.map(
+                |driver| holon::client::wire::ControlAgentExecutionDriverInput {
+                    kind: match driver {
+                        AgentDriverArg::Native => "native".to_string(),
+                        AgentDriverArg::Acp => "acp".to_string(),
+                    },
+                    harness_profile: acp_profile,
+                    role: acp_role,
+                    model: acp_model,
+                },
+            );
+        holon::client::wire::ControlAgentInvokeTarget::NewSubagent {
+            template,
+            name,
+            workspace_mode,
+            model,
+            execution_driver,
+        }
+    } else {
+        let target_agent_id = agent.ok_or_else(|| {
+            clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "provide --agent <target_agent_id> or --new-subagent",
+            )
+        })?;
+        holon::types::ids::validate_agent_id_format(&target_agent_id)?;
+        holon::client::wire::ControlAgentInvokeTarget::ExistingAgent {
+            agent_id: target_agent_id,
+            reply_timeout_ms,
+        }
+    };
+    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller_id.clone())?;
+    let caller_agent_id = control_target(&client, from.as_deref(), caller_id.as_deref()).await?;
+    let receipt = client
+        .invoke_agent(
+            &caller_agent_id,
+            &holon::client::wire::ControlAgentInvokeRequest {
+                target,
+                initial_message,
+                authority_class: Some(authority_class),
+                invocation_context: invocation_context.clone(),
+            },
+        )
+        .await?;
+    let summary = format!(
+        "invoked agent {}; task_id={}",
+        receipt.agent_id, receipt.task_handle.task_id
+    );
+    emit_agent_command_output(
+        output,
+        invocation_context.is_some(),
+        &serde_json::to_value(&receipt)?,
+        &summary,
+    )
+}
+
+async fn handle_agent_enqueue(
+    config: &AppConfig,
+    text: Option<String>,
+    stdin: bool,
+    agent: Option<String>,
+    priority: AgentEnqueuePriorityArg,
+    output: AgentOutputFormat,
+) -> Result<()> {
+    let (invocation_context, authority_class) = control_caller_context()?;
+    let caller_id = invocation_context
+        .as_ref()
+        .map(|ctx| ctx.caller_agent_id.clone());
+    let text = read_cli_text_input(text, stdin, "text")?;
+    let priority = match priority {
+        AgentEnqueuePriorityArg::Interject => holon::types::Priority::Interject,
+        AgentEnqueuePriorityArg::Next => holon::types::Priority::Next,
+        AgentEnqueuePriorityArg::Normal => holon::types::Priority::Normal,
+        AgentEnqueuePriorityArg::Background => holon::types::Priority::Background,
+    };
+    let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller_id.clone())?;
+    let target_agent_id = control_target(&client, agent.as_deref(), caller_id.as_deref()).await?;
+    let result = client
+        .enqueue_agent_followup(
+            &target_agent_id,
+            &holon::client::wire::ControlAgentEnqueueRequest {
+                text,
+                priority: Some(priority),
+                authority_class: Some(authority_class),
+                invocation_context: invocation_context.clone(),
+            },
+        )
+        .await?;
+    let summary = result
+        .summary_text
+        .clone()
+        .unwrap_or_else(|| format!("enqueued follow-up: {}", result.follow_up_text));
+    emit_agent_command_output(
+        output,
+        invocation_context.is_some(),
+        &serde_json::to_value(&result)?,
+        &summary,
+    )
 }
 
 async fn control_agent_lifecycle(

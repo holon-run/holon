@@ -1529,6 +1529,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/enqueue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enqueue internal follow-up
+         * @description Enqueue an internal follow-up message for the target agent using the Enqueue tool contract and self-enqueue authority cap.
+         */
+        post: operations["controlEnqueueAgent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/external-triggers": {
         parameters: {
             query?: never;
@@ -1857,6 +1877,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/invoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Invoke agent
+         * @description Invoke an existing agent or create and invoke a supervised subagent as the path agent, returning a tracked invocation task handle.
+         */
+        post: operations["controlInvokeAgent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/model": {
         parameters: {
             query?: never;
@@ -2095,6 +2135,26 @@ export interface paths {
          * @description Dry-run or apply one OCC-guarded scheduler repair operation. Non-dry-run requests create and verify a SQLite backup before committing and emit an audit event.
          */
         post: operations["applySchedulerRepair"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/send-message": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send agent message
+         * @description Send a direct agent-to-agent message as the path agent using the shared agent messaging service and caller authority.
+         */
+        post: operations["controlSendAgentMessage"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4918,6 +4978,18 @@ export interface components {
             parent_agent_id?: string | null;
             status: components["schemas"]["AgentRegistryStatus"];
         };
+        /** AgentInvocationReceipt */
+        AgentInvocationReceipt: {
+            agent_id: string;
+            created: boolean;
+            task_handle: {
+                initial_output?: string | null;
+                /** @enum {string} */
+                status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
+                task_id: string;
+                task_kind: string;
+            };
+        };
         /** @description Latest Brief anchor derived from canonical Brief storage, not a second UI-summary table. */
         AgentLatestBrief: {
             brief_id: string;
@@ -5015,6 +5087,58 @@ export interface components {
             workspace_anchor: string;
             workspace_id: string;
             workspace_kind?: string | null;
+        };
+        /** AgentMessageDeliveryReceipt */
+        AgentMessageDeliveryReceipt: {
+            /** Format: date-time */
+            accepted_at?: string | null;
+            correlation_id?: string | null;
+            delivery_id: string;
+            idempotent_replay: boolean;
+            lifecycle_snapshot: {
+                /** @enum {string|null} */
+                derived_grant?: "persistent_independent_peer_invocation" | "persistent_independent_peer_message" | null;
+                /** Format: uint64 */
+                identity_revision?: number | null;
+                /** @enum {string|null} */
+                identity_status?: "active" | "deleting" | "deleted" | null;
+                /** Format: uint */
+                matched_rule_index?: number | null;
+                /** Format: uint64 */
+                message_policy_revision?: number | null;
+                principal_id?: string | null;
+                /** @enum {string} */
+                principal_kind: "operator" | "supervising_parent" | "peer_agent" | "external_ingress" | "runtime_capability";
+                route: string;
+                runtime_status?: string | null;
+            };
+            message_id?: string | null;
+            /** @enum {string} */
+            outcome: "accepted" | "rejected";
+            /** @enum {string|null} */
+            rejection_code?: "target_not_found" | "message_not_authorized" | "invalid_message" | "invalid_correlation" | "invalid_priority" | "idempotency_conflict" | "agent_stopped" | "agent_deleting" | "agent_deleted" | "queue_unavailable" | "message_chain_budget_exhausted" | null;
+            retryable: boolean;
+            /**
+             * @description Trusted runtime routing metadata for an agent-to-agent message.
+             *
+             *      The body is untrusted content; these values are populated by the runtime
+             *      from the delivery caller and the currently handled message.
+             */
+            routing_context?: {
+                correlation_id?: string | null;
+                in_reply_to_message_id?: string | null;
+                message_id: string;
+                original_reply_to_agent_id?: string | null;
+                original_sender_agent_id?: string | null;
+                recipient_agent_id: string;
+                reply_to_agent_id?: string | null;
+                sender_agent_id?: string | null;
+            } | null;
+            /** @enum {string} */
+            state: "queued" | "dispatched" | "consumed" | "failed" | "cancelled_by_deletion" | "rejected";
+            target_agent_id: string;
+            /** Format: date-time */
+            terminal_at?: string | null;
         };
         /** @enum {string} */
         AgentModelSource: "runtime_default" | "agent_override";
@@ -7144,6 +7268,110 @@ export interface components {
                 synced: boolean;
             }[];
         };
+        /** ControlAgentEnqueueRequest */
+        ControlAgentEnqueueRequest: {
+            /** @enum {string|null} */
+            authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+            /**
+             * @description Declaration-based provenance supplied to a CLI launched by an agent.
+             *
+             *      These values describe the caller and its source activation, but are not
+             *      authentication material. A local process can forge them.
+             */
+            invocation_context?: {
+                caller_agent_id: string;
+                /** @enum {string|null} */
+                inherited_authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+                source_activation_id?: string | null;
+                source_task_id?: string | null;
+                source_turn_id?: string | null;
+                source_work_item_id?: string | null;
+            } | null;
+            /** @enum {string|null} */
+            priority?: "interject" | "next" | "normal" | "background" | null;
+            text: string;
+        };
+        /** ControlAgentInvokeRequest */
+        ControlAgentInvokeRequest: {
+            /** @enum {string|null} */
+            authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+            initial_message: string;
+            /**
+             * @description Declaration-based provenance supplied to a CLI launched by an agent.
+             *
+             *      These values describe the caller and its source activation, but are not
+             *      authentication material. A local process can forge them.
+             */
+            invocation_context?: {
+                caller_agent_id: string;
+                /** @enum {string|null} */
+                inherited_authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+                source_activation_id?: string | null;
+                source_task_id?: string | null;
+                source_turn_id?: string | null;
+                source_work_item_id?: string | null;
+            } | null;
+            target: {
+                agent_id: string;
+                /** @constant */
+                kind: "existing_agent";
+                /** Format: uint64 */
+                reply_timeout_ms?: number | null;
+            } | {
+                execution_driver?: {
+                    harness_profile?: string | null;
+                    kind: string;
+                    model?: string | null;
+                    role?: string | null;
+                } | null;
+                /** @constant */
+                kind: "new_subagent";
+                model?: {
+                    allow_fallback?: boolean | null;
+                    /** Format: uint32 */
+                    max_output_tokens?: number | null;
+                    model: string;
+                    provider: string;
+                    reasoning_effort?: string | null;
+                    /** Format: double */
+                    temperature?: number | null;
+                } | null;
+                name?: string | null;
+                template?: string | null;
+                /**
+                 * @default inherit
+                 * @enum {string}
+                 */
+                workspace_mode: "inherit" | "worktree";
+            };
+        };
+        /** ControlAgentSendMessageRequest */
+        ControlAgentSendMessageRequest: {
+            /** @enum {string|null} */
+            authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+            correlation_id?: string | null;
+            /** @default false */
+            forward: boolean;
+            idempotency_key?: string | null;
+            /**
+             * @description Declaration-based provenance supplied to a CLI launched by an agent.
+             *
+             *      These values describe the caller and its source activation, but are not
+             *      authentication material. A local process can forge them.
+             */
+            invocation_context?: {
+                caller_agent_id: string;
+                /** @enum {string|null} */
+                inherited_authority_class?: "operator_instruction" | "runtime_instruction" | "integration_signal" | "external_evidence" | null;
+                source_activation_id?: string | null;
+                source_task_id?: string | null;
+                source_turn_id?: string | null;
+                source_work_item_id?: string | null;
+            } | null;
+            message: string;
+            reply_context_id?: string | null;
+            target_agent_id: string;
+        };
         ControlPromptAttachment: components["schemas"]["ControlPromptImageAttachment"] | components["schemas"]["ControlPromptFileAttachment"];
         ControlPromptFileAttachment: {
             data_base64: string;
@@ -8670,6 +8898,14 @@ export interface components {
             disposition?: string | null;
             message_id: string;
             ok: boolean;
+        };
+        /** EnqueueResult */
+        EnqueueResult: {
+            enqueued: boolean;
+            follow_up_text: string;
+            /** @enum {string} */
+            priority: "interject" | "next" | "normal" | "background";
+            summary_text?: string | null;
         };
         /** HttpErrorEnvelope */
         ErrorResponse: {
@@ -16465,6 +16701,54 @@ export interface operations {
             };
         };
     };
+    controlEnqueueAgent: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ControlAgentEnqueueRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnqueueResult"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     listExternalTriggers: {
         parameters: {
             query?: {
@@ -17318,6 +17602,54 @@ export interface operations {
             };
         };
     };
+    controlInvokeAgent: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ControlAgentInvokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentInvocationReceipt"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     setAgentModel: {
         parameters: {
             query?: never;
@@ -17868,6 +18200,54 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SchedulerRepairResult"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    controlSendAgentMessage: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ControlAgentSendMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentMessageDeliveryReceipt"];
                 };
             };
             /** @description Client error JSON response. */
