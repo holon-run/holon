@@ -1637,12 +1637,18 @@ impl RuntimeHandle {
             .map(|entry| entry.created_at)
             .unwrap_or_else(chrono::Utc::now);
         let previous_worktree = existing.as_ref().and_then(|entry| entry.worktree.as_ref());
-        let registered_by_agent_id = previous_worktree
-            .and_then(|worktree| worktree.registered_by_agent_id.clone())
-            .or_else(|| Some(agent_id.to_string()));
-        let registered_by_incarnation = previous_worktree
-            .and_then(|worktree| worktree.registered_by_incarnation)
-            .or_else(|| Some(self.instance_incarnation()));
+        // Refreshing a registration must not fill a missing generation
+        // from the observer, including a new incarnation with the same id.
+        let (registered_by_agent_id, registered_by_incarnation) = match previous_worktree {
+            Some(tree) => (
+                tree.registered_by_agent_id.clone(),
+                tree.registered_by_incarnation,
+            ),
+            None => (
+                Some(agent_id.to_string()),
+                Some(self.instance_incarnation()),
+            ),
+        };
         let mut authorized_agent_ids = previous_worktree
             .map(|worktree| worktree.authorized_agent_ids.clone())
             .unwrap_or_default();

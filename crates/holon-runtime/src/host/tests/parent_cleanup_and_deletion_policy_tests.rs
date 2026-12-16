@@ -1335,7 +1335,16 @@ printf 'token\0/\0'
             assert_eq!((counts.checking, counts.pending), (1, 1));
             // A late startup scan must not settle or steal a live check.
             host.dispatch_deletion_resources(None);
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Exercise the same deadline machinery against the blocked
+            // fixture, without shortening the production worker's budget.
+            let probe = worktree.clone();
+            let error = tokio::task::spawn_blocking(move || {
+                use crate::runtime::worktree_evidence::{run_git, with_git_budget};
+                with_git_budget(std::time::Duration::from_millis(150), || {
+                    run_git(&probe, &["status", "--porcelain"])
+                }).unwrap_err()
+            }).await.unwrap();
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
             std::fs::write(dir.path().join("release"), "").unwrap();
         }
         let rows = settled_deletion_resources(&host, &id, child.incarnation).await;
