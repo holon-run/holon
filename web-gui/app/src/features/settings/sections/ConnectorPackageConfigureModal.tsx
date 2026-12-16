@@ -1,0 +1,288 @@
+import { useMemo, useState, type FormEvent } from "react";
+import { KeyRound, X } from "lucide-react";
+import { useTranslation } from "react-i18next";
+
+import { Badge } from "../../../components/ui/Badge";
+import { Button } from "../../../components/ui/Button";
+import type {
+  ConnectorDefinitionConfig,
+  CredentialMutationResult,
+  CredentialStoreState,
+  InstalledConnectorPackage,
+  SetCredentialOptions,
+} from "../../../runtime/types";
+import {
+  buildPackageInstanceDefinition,
+  compatibleBearerProfiles,
+  defaultPackageInstanceId,
+  isAnonymousPackageAuth,
+  packageRequiresBearerAuth,
+} from "./connector-package-helpers";
+
+interface ConnectorPackageConfigureModalProps {
+  pkg: InstalledConnectorPackage;
+  existingConnectorIds: string[];
+  credentialStore: CredentialStoreState;
+  saving: boolean;
+  onSave: (connectorId: string, definition: ConnectorDefinitionConfig) => Promise<void>;
+  onCreateCredential: (
+    profile: string,
+    kind: string,
+    material: string,
+    options?: SetCredentialOptions,
+  ) => Promise<CredentialMutationResult | undefined>;
+  onOpenCredentials: () => void;
+  onClose: () => void;
+}
+
+/**
+ * Register a connector instance for an installed catalog package. This is a
+ * separate, explicit step after install and before any agent binding; it
+ * never grants tool permissions by itself.
+ */
+export function ConnectorPackageConfigureModal({
+  pkg,
+  existingConnectorIds,
+  credentialStore,
+  saving,
+  onSave,
+  onCreateCredential,
+  onOpenCredentials,
+  onClose,
+}: ConnectorPackageConfigureModalProps) {
+  const { t } = useTranslation();
+  const bearerProfiles = useMemo(
+    () => compatibleBearerProfiles(credentialStore.profiles),
+    [credentialStore.profiles],
+  );
+
+  const [connectorId, setConnectorId] = useState(() =>
+    defaultPackageInstanceId(pkg.id, existingConnectorIds),
+  );
+  const [description, setDescription] = useState("");
+  const [credentialProfile, setCredentialProfile] = useState("");
+  const [formError, setFormError] = useState<string | undefined>();
+
+  const [newProfileId, setNewProfileId] = useState(() => `${pkg.id}-bearer`);
+  const [newSecret, setNewSecret] = useState("");
+  const [credentialSaving, setCredentialSaving] = useState(false);
+  const [credentialError, setCredentialError] = useState<string | undefined>();
+  const [credentialStatus, setCredentialStatus] = useState<string | undefined>();
+
+  const bearerProfileOptions = useMemo(() => {
+    const names = new Set(bearerProfiles.map((profile) => profile.profile));
+    if (credentialProfile) names.add(credentialProfile);
+    return Array.from(names);
+  }, [bearerProfiles, credentialProfile]);
+
+  const busy = saving || credentialSaving;
+
+  async function handleCreateCredential() {
+    const profile = newProfileId.trim();
+    const material = newSecret.trim();
+    setCredentialError(undefined);
+    setCredentialStatus(undefined);
+    if (!profile) {
+      setCredentialError(t("settings.connectors.package.profileIdRequired"));
+      return;
+    }
+    if (!material) {
+      setCredentialError(t("settings.connectors.package.tokenRequired"));
+      return;
+    }
+    setCredentialSaving(true);
+    try {
+      await onCreateCredential(profile, "bearer_token", material);
+      setCredentialProfile(profile);
+      setNewSecret("");
+      setCredentialStatus(t("settings.connectors.package.profileSaved", { profile }));
+    } catch (error) {
+      setCredentialError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCredentialSaving(false);
+    }
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setFormError(undefined);
+    const built = buildPackageInstanceDefinition({
+      connectorId,
+      pkg,
+      credentialProfile: packageRequiresBearerAuth(pkg.authType) ? credentialProfile : "",
+      description,
+    });
+    if (!built.definition) {
+      setFormError(built.error ?? t("settings.connectors.package.invalidDefinition"));
+      return;
+    }
+    try {
+      await onSave(built.connectorId, built.definition);
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  return (
+    <div
+      className="modal-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t("settings.connectors.package.configureTitle")}
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !busy) onClose();
+      }}
+    >
+      <div className="modal-card connector-modal-card">
+        <div className="modal-head">
+          <div>
+            <strong>{t("settings.connectors.package.configureTitle")}</strong>
+            <p className="settings-muted">
+              {t("settings.connectors.package.configureSubtitle", {
+                id: pkg.id,
+                version: pkg.version,
+              })}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="modal-close"
+            aria-label={t("common.close")}
+            disabled={busy}
+            onClick={onClose}
+          >
+            <X size={16} aria-hidden="true" />
+          </button>
+        </div>
+
+        <form className="connector-modal-form" onSubmit={(event) => void handleSubmit(event)}>
+          <div className="modal-body">
+            {formError ? <div className="settings-error-banner">{formError}</div> : null}
+
+            <div className="settings-provider-title">
+              <Badge tone={pkg.source === "official" ? "accent" : "neutral"}>
+                {t(`settings.connectors.package.source_${pkg.source}`)}
+              </Badge>
+              <code>
+                {pkg.id}@{pkg.version}
+              </code>
+              <Badge tone="neutral">
+                {t(`settings.connectors.auth.${pkg.authType}`, { defaultValue: pkg.authType })}
+              </Badge>
+            </div>
+            <p className="settings-muted">{t("settings.connectors.package.separationHint")}</p>
+
+            <div className="connector-section-group">
+              <div className="connector-form-grid">
+                <label>
+                  <span>{t("settings.connectors.package.instanceIdLabel")}</span>
+                  <input
+                    type="text"
+                    value={connectorId}
+                    disabled={busy}
+                    placeholder={pkg.id}
+                    onChange={(event) => setConnectorId(event.target.value)}
+                  />
+                </label>
+                <label>
+                  <span>{t("settings.connectors.descriptionLabel")}</span>
+                  <input
+                    type="text"
+                    value={description}
+                    disabled={busy}
+                    placeholder={t("settings.connectors.descriptionPlaceholder")}
+                    onChange={(event) => setDescription(event.target.value)}
+                  />
+                </label>
+              </div>
+              <p className="settings-muted">{t("settings.connectors.package.instanceIdHint")}</p>
+              <p className="settings-muted">
+                <code>{pkg.baseUrl}</code>
+              </p>
+            </div>
+
+            {isAnonymousPackageAuth(pkg.authType) ? (
+              <p className="settings-muted">{t("settings.connectors.package.noCredentialNote")}</p>
+            ) : null}
+
+            {packageRequiresBearerAuth(pkg.authType) ? (
+              <div className="connector-section-group">
+                <label>
+                  <span>{t("settings.connectors.credentialProfileLabel")}</span>
+                  <select
+                    value={credentialProfile}
+                    disabled={busy}
+                    onChange={(event) => setCredentialProfile(event.target.value)}
+                  >
+                    <option value="">{t("settings.connectors.catalog.selectProfileOption")}</option>
+                    {bearerProfileOptions.map((profile) => (
+                      <option key={profile} value={profile}>
+                        {profile}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p className="settings-muted">{t("settings.connectors.package.bearerProfileRequired")}</p>
+
+                <div className="settings-callout settings-section-stack">
+                  <strong>{t("settings.connectors.package.createProfileHeading")}</strong>
+                  {credentialError ? (
+                    <div className="settings-error-banner">{credentialError}</div>
+                  ) : null}
+                  {credentialStatus ? <p className="settings-muted">{credentialStatus}</p> : null}
+                  <div className="connector-form-grid">
+                    <label>
+                      <span>{t("settings.connectors.package.profileIdLabel")}</span>
+                      <input
+                        type="text"
+                        value={newProfileId}
+                        disabled={busy}
+                        placeholder="billing-bearer"
+                        onChange={(event) => setNewProfileId(event.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>{t("settings.connectors.package.tokenLabel")}</span>
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={newSecret}
+                        disabled={busy}
+                        onChange={(event) => setNewSecret(event.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="settings-inline-actions">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() => void handleCreateCredential()}
+                    >
+                      <KeyRound size={14} aria-hidden="true" />
+                      {credentialSaving
+                        ? t("common.saving")
+                        : t("settings.connectors.package.saveProfileAction")}
+                    </Button>
+                    <Button type="button" variant="ghost" disabled={busy} onClick={onOpenCredentials}>
+                      {t("settings.connectors.package.openCredentialsAction")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="connector-modal-footer">
+            <Button type="button" variant="secondary" disabled={busy} onClick={onClose}>
+              {t("common.cancel")}
+            </Button>
+            <Button type="submit" variant="accent" disabled={busy}>
+              {saving ? t("settings.connectors.package.saving") : t("settings.connectors.package.saveAction")}
+            </Button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

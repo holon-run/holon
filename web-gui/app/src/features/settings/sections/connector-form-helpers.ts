@@ -74,7 +74,9 @@ export function draftFromConnectorDefinition(
   connectorId: string,
   definition: ConnectorDefinitionConfig,
 ): ConnectorFormDraft {
-  const base = emptyConnectorDraft(definition.transport);
+  const base = emptyConnectorDraft(
+    definition.transport === "package" ? "openapi" : definition.transport,
+  );
   base.connectorId = connectorId;
   base.enabled = definition.enabled;
   base.description = definition.description ?? "";
@@ -106,6 +108,10 @@ export function draftFromConnectorDefinition(
     case "jsonrpc":
       base.url = definition.url;
       base.schemaUrl = definition.schema_url ?? "";
+      break;
+    case "package":
+      // Package-backed instances switch versions through the catalog and
+      // version manager, never through the manual definition editor.
       break;
   }
   return base;

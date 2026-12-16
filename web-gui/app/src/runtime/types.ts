@@ -705,6 +705,8 @@ export type ConnectorTransportKind =
 
 export type ConnectorSessionScope = "per_agent" | "shared";
 
+export type ConnectorPackageSource = "official" | "custom";
+
 export type ConnectorDefinitionConfig = (
   | {
       transport: "stdio";
@@ -729,6 +731,18 @@ export type ConnectorDefinitionConfig = (
       transport: "jsonrpc";
       url: string;
       schema_url?: string | null;
+    }
+  | {
+      /**
+       * OpenAPI connector driven by an installed catalog package. The
+       * instance pins the exact locked version; upgrades and rollbacks switch
+       * it only through an explicit, confirmed configuration transaction.
+       */
+      transport: "package";
+      source: ConnectorPackageSource;
+      /** Connector package id from the catalog. */
+      id: string;
+      version: string;
     }
 ) & {
   enabled: boolean;
@@ -808,6 +822,122 @@ export interface ConnectorSyncRow {
   connectorId: string;
   synced: boolean;
   skippedOperations?: Record<string, string>;
+}
+
+export interface ConnectorCatalogOperation {
+  method: string;
+  path: string;
+  operationId: string;
+}
+
+export interface ConnectorCatalogVersion {
+  version: string;
+  protocol: string;
+  baseUrl: string;
+  authType: string;
+  capabilities: string[];
+  operations: ConnectorCatalogOperation[];
+}
+
+export interface ConnectorCatalogEntry {
+  id: string;
+  name: string;
+  summary: string;
+  latestVersion: string;
+  versions: ConnectorCatalogVersion[];
+}
+
+export interface ConnectorCatalog {
+  origin: string;
+  connectors: ConnectorCatalogEntry[];
+}
+
+export interface InstalledConnectorPackage {
+  source: ConnectorPackageSource;
+  id: string;
+  version: string;
+  name: string;
+  summary: string;
+  protocol: string;
+  baseUrl: string;
+  authType: string;
+  capabilities: string[];
+  files: number;
+  installedAt: string | null;
+  /** Present when the store directory exists but its lock is unreadable. */
+  lockError: string | null;
+}
+
+export interface ConnectorPackageInstallResult extends InstalledConnectorPackage {
+  /** `installed` or `already_present` (same digests; idempotent). */
+  outcome: string;
+}
+
+export interface ConnectorPackageUninstallResult {
+  source: string;
+  id: string;
+  version: string;
+  removed: boolean;
+}
+
+export interface ConnectorSwitchRequest {
+  to?: string;
+  latest?: boolean;
+  confirm?: boolean;
+  confirmTarget?: string | null;
+  confirmAuth?: string | null;
+  credential?: string | null;
+  allowOperations?: string[];
+}
+
+export interface ConnectorSwitchEndpointChange {
+  from: string;
+  to: string;
+}
+
+export interface ConnectorSwitchBindingEffect {
+  agentId: string;
+  tools: string[];
+  wildcard: boolean;
+}
+
+export interface ConnectorSwitchOperation {
+  method: string;
+  path: string;
+  parameters?: unknown;
+  requestBody?: unknown;
+}
+
+export interface ConnectorSwitchOperationChange {
+  operationId: string;
+  fields: string[];
+}
+
+export interface ConnectorSwitchConfirmations {
+  target: boolean;
+  auth: boolean;
+  credential: boolean;
+  allowOperations: string[];
+}
+
+export interface ConnectorSwitchDiff {
+  connectorId: string;
+  fromVersion: string;
+  toVersion: string;
+  targetChange: ConnectorSwitchEndpointChange | null;
+  authChange: ConnectorSwitchEndpointChange | null;
+  operationsAdded: ConnectorSwitchOperation[];
+  operationsRemoved: ConnectorSwitchOperation[];
+  operationsChanged: ConnectorSwitchOperationChange[];
+  newlyCoveredOperations: string[];
+  grantsBecomingInert: string[];
+  bindings: ConnectorSwitchBindingEffect[];
+}
+
+export interface ConnectorSwitchResult {
+  committed: boolean;
+  diff: ConnectorSwitchDiff;
+  confirmationsRequired: ConnectorSwitchConfirmations | null;
 }
 
 export interface ConnectorBindingEventInput {
