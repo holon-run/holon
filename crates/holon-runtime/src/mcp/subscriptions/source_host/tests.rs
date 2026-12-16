@@ -123,6 +123,7 @@ enum FakeStopBehavior {
     ImmediateOk,
     FailError,
     HangUntil(Arc<Notify>),
+    HangThenErr(Arc<Notify>),
 }
 
 type CollectAction = Result<CollectEventsResult, SourceCollectError>;
@@ -411,6 +412,10 @@ impl ExclusiveSourceConnection for CountingFakeConnection {
                     guard.stop_notify.notify_waiters();
                 }
                 Ok(())
+            }
+            FakeStopBehavior::HangThenErr(gate) => {
+                gate.notified().await;
+                Err(SourceStopError::new("delayed stop failure"))
             }
         }
     }
@@ -2404,5 +2409,428 @@ async fn late_inflight_collect_result_after_cancel_is_isolated_without_commit() 
             .unwrap()
             .committed_cursor,
         None
+    );
+}
+
+#[tokio::test]
+async fn reconcile_unconfirmed_stop_after_timeout_err_does_not_double_poll_panic() {
+    let plugin = CountingFakePlugin::new();
+    let bot = ResolvedSourceSubscription {
+        declared_recovery: Some(EventRecoveryMode::Offset),
+        resolved: make_resolve_result(
+            "offset",
+            "api.telegram.org",
+            "telegram_bot",
+            "7700119900",
+            "updates",
+            "sha256:tg",
+            json!({}),
+        ),
+    };
+    plugin.plan_resolve("tg-timeout-err", "telegram.bot.updates", bot);
+
+    let store = Arc::new(InMemoryStreamProgressStore::new());
+    let manager = ExclusiveSourceHostManager::new(
+        Arc::new(plugin.clone()),
+        store,
+        Arc::new(AllowAllAuthorizer),
+        fast_config(),
+    );
+
+    let attached = manager
+        .attach_subscription(
+            attach_req(
+                "sub_te",
+                "agent_a",
+                "tg-timeout-err",
+                "telegram-mcp",
+                "telegram.bot.updates",
+                "compat:tg-v1",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let host_key = attached.exclusive_host_key.clone();
+
+    // Stop hangs past stop_confirm_timeout, then completes with Err.
+    let release = Arc::new(Notify::new());
+    plugin.set_stop_behavior(&host_key, FakeStopBehavior::HangThenErr(release.clone()));
+    let replace_err = manager
+        .replace_host(&host_key, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(replace_err, SourceHostError::StopConfirmationFailed);
+
+    // Let background stop task finish with Err(SourceStopError).
+    release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Repeated attach & replace calls MUST fail closed with StopConfirmationFailed
+    // and MUST NOT panic on a second poll of the completed JoinHandle.
+    for attempt in 0..3 {
+        let err = manager
+            .attach_subscription(
+                attach_req(
+                    &format!("sub_retry_{attempt}"),
+                    "agent_b",
+                    "tg-timeout-err",
+                    "telegram-mcp",
+                    "telegram.bot.updates",
+                    "compat:tg-v1",
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, SourceHostError::StopConfirmationFailed);
+    }
+    let err2 = manager
+        .replace_host(&host_key, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err2, SourceHostError::StopConfirmationFailed);
+    assert_eq!(plugin.total_opened_consumers(&host_key), 1);
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn concurrent_same_binding_cross_host_attach_serializes_and_preserves_monotonic_generation() {
+    let plugin = CountingFakePlugin::new();
+    let bot_h1 = ResolvedSourceSubscription {
+        declared_recovery: Some(EventRecoveryMode::Offset),
+        resolved: make_resolve_result(
+            "offset",
+            "api.telegram.org",
+            "telegram_bot",
+            "7700100001",
+            "updates",
+            "sha256:tg",
+            json!({}),
+        ),
+    };
+    let bot_h2 = ResolvedSourceSubscription {
+        declared_recovery: Some(EventRecoveryMode::Offset),
+        resolved: make_resolve_result(
+            "offset",
+            "api.telegram.org",
+            "telegram_bot",
+            "7700100002",
+            "updates",
+            "sha256:tg",
+            json!({}),
+        ),
+    };
+    let bot_h3 = ResolvedSourceSubscription {
+        declared_recovery: Some(EventRecoveryMode::Offset),
+        resolved: make_resolve_result(
+            "offset",
+            "api.telegram.org",
+            "telegram_bot",
+            "7700100003",
+            "updates",
+            "sha256:tg",
+            json!({}),
+        ),
+    };
+    let bot_h4_conflict = ResolvedSourceSubscription {
+        declared_recovery: Some(EventRecoveryMode::Offset),
+        resolved: make_resolve_result(
+            "offset",
+            "api.telegram.org",
+            "telegram_bot",
+            "7700100004",
+            "updates",
+            "sha256:tg_scope_a",
+            json!({}),
+        ),
+    };
+    let bot_h4_incompatible = ResolvedSourceSubscription {
+        declared_recovery: Some(EventRecoveryMode::Offset),
+        resolved: make_resolve_result(
+            "offset",
+            "api.telegram.org",
+            "telegram_bot",
+            "7700100004",
+            "updates",
+            "sha256:tg_scope_b",
+            json!({}),
+        ),
+    };
+
+    let gate = Arc::new(Notify::new());
+    plugin.plan_resolve("tg-h1", "telegram.bot.updates", bot_h1);
+    plugin.plan_resolve_gated("tg-h2", "telegram.bot.updates", bot_h2, gate.clone());
+    plugin.plan_resolve_gated("tg-h3", "telegram.bot.updates", bot_h3, gate.clone());
+    plugin.plan_resolve("tg-h4-a", "telegram.bot.updates", bot_h4_conflict);
+    plugin.plan_resolve("tg-h4-b", "telegram.bot.updates", bot_h4_incompatible);
+
+    let store = Arc::new(InMemoryStreamProgressStore::new());
+    let manager = Arc::new(ExclusiveSourceHostManager::new(
+        Arc::new(plugin.clone()),
+        store,
+        Arc::new(AllowAllAuthorizer),
+        fast_config(),
+    ));
+
+    // Start binding_x at gen=1 on H1.
+    let h1 = manager
+        .attach_subscription(
+            attach_req(
+                "binding_x",
+                "agent_a",
+                "tg-h1",
+                "telegram-mcp",
+                "telegram.bot.updates",
+                "compat:tg-v1",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plugin.active_consumers(&h1.exclusive_host_key), 1);
+
+    // Concurrently migrate binding_x with gen=2 -> H2 and gen=3 -> H3.
+    let mgr2 = manager.clone();
+    let task2 = tokio::spawn(async move {
+        let mut req = attach_req(
+            "binding_x",
+            "agent_a",
+            "tg-h2",
+            "telegram-mcp",
+            "telegram.bot.updates",
+            "compat:tg-v1",
+        );
+        req.binding_generation = 2;
+        mgr2.attach_subscription(req, CancellationToken::new())
+            .await
+    });
+    let mgr3 = manager.clone();
+    let task3 = tokio::spawn(async move {
+        let mut req = attach_req(
+            "binding_x",
+            "agent_a",
+            "tg-h3",
+            "telegram-mcp",
+            "telegram.bot.updates",
+            "compat:tg-v1",
+        );
+        req.binding_generation = 3;
+        mgr3.attach_subscription(req, CancellationToken::new())
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    gate.notify_waiters();
+
+    let r2 = task2.await.unwrap();
+    let r3 = task3.await.unwrap();
+    // gen=3 MUST always succeed; gen=2 either succeeded before gen=3 moved it or failed stale.
+    let out3 = r3.expect("higher generation gen=3 must succeed");
+    match r2 {
+        Ok(_) => {}
+        Err(SourceHostError::StaleBindingGeneration {
+            existing: 3,
+            supplied: 2,
+        }) => {}
+        Err(other) => panic!("unexpected gen=2 error: {other:?}"),
+    }
+
+    // Invariant: binding_x is active on ONLY H3, and H1/H2 are both released!
+    let snap = manager.diagnostics_snapshot().await;
+    assert_eq!(snap.hosts.len(), 1);
+    assert_eq!(snap.hosts[0].exclusive_host_key, out3.exclusive_host_key);
+    assert_eq!(snap.hosts[0].streams[0].active_subscribers, 1);
+    assert_eq!(plugin.total_active_consumers(), 1);
+
+    // Also verify failed cross-host move (conflict on target host H4) preserves binding_x on H3.
+    manager
+        .attach_subscription(
+            attach_req(
+                "other_on_h4",
+                "agent_other",
+                "tg-h4-a",
+                "telegram-mcp",
+                "telegram.bot.updates",
+                "compat:tg-v1",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut bad_move = attach_req(
+        "binding_x",
+        "agent_a",
+        "tg-h4-b",
+        "telegram-mcp",
+        "telegram.bot.updates",
+        "compat:tg-v1",
+    );
+    bad_move.binding_generation = 4;
+    let move_err = manager
+        .attach_subscription(bad_move, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(move_err.diagnostic_code(), "source_conflict");
+    // binding_x MUST still be active on H3!
+    let snap_after = manager.diagnostics_snapshot().await;
+    let h3_snap = snap_after
+        .hosts
+        .iter()
+        .find(|h| h.exclusive_host_key == out3.exclusive_host_key)
+        .expect("H3 must remain active after rejected move");
+    assert_eq!(h3_snap.streams[0].active_subscribers, 1);
+
+    manager.shutdown_all().await;
+    assert_eq!(plugin.total_active_consumers(), 0);
+}
+
+#[tokio::test]
+async fn same_host_stream_migration_does_not_cause_missed_remove_or_agent_cancel() {
+    let plugin = CountingFakePlugin::new();
+    let stream_s1 = ResolvedSourceSubscription {
+        declared_recovery: Some(EventRecoveryMode::Offset),
+        resolved: make_resolve_result(
+            "offset",
+            "api.telegram.org",
+            "telegram_bot",
+            "7700200001",
+            "stream_s1",
+            "sha256:s1",
+            json!({}),
+        ),
+    };
+    let stream_s2 = ResolvedSourceSubscription {
+        declared_recovery: Some(EventRecoveryMode::Offset),
+        resolved: make_resolve_result(
+            "offset",
+            "api.telegram.org",
+            "telegram_bot",
+            "7700200001",
+            "stream_s2",
+            "sha256:s2",
+            json!({}),
+        ),
+    };
+    plugin.plan_resolve("tg-s1", "telegram.bot.updates", stream_s1);
+    plugin.plan_resolve("tg-s2", "telegram.business.updates", stream_s2);
+
+    let store = Arc::new(InMemoryStreamProgressStore::new());
+    let manager = Arc::new(ExclusiveSourceHostManager::new(
+        Arc::new(plugin.clone()),
+        store,
+        Arc::new(AllowAllAuthorizer),
+        fast_config(),
+    ));
+
+    // Attach binding_m on Host H / stream_s1, then migrate it to Host H / stream_s2.
+    let a1 = manager
+        .attach_subscription(
+            attach_req(
+                "binding_m",
+                "agent_m",
+                "tg-s1",
+                "telegram-mcp",
+                "telegram.bot.updates",
+                "compat:tg-v1",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut migrate = attach_req(
+        "binding_m",
+        "agent_m",
+        "tg-s2",
+        "telegram-mcp",
+        "telegram.business.updates",
+        "compat:tg-v1",
+    );
+    migrate.binding_generation = 2;
+    let a2 = manager
+        .attach_subscription(migrate, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(a1.exclusive_host_key, a2.exclusive_host_key);
+    assert_ne!(a1.stream_key, a2.stream_key);
+
+    // remove_subscription must find binding_m on stream_s2 and release the host cleanly.
+    let removed = manager.remove_subscription("binding_m").await;
+    assert!(removed.detached && removed.stream_stopped && removed.host_released);
+    assert_eq!(removed.stream_key.as_ref(), Some(&a2.stream_key));
+    assert_eq!(plugin.total_active_consumers(), 0);
+
+    // Repeat with concurrent migration (S1 -> S2) + cancel_agent_subscriptions("agent_m").
+    manager
+        .attach_subscription(
+            attach_req(
+                "binding_m2",
+                "agent_m",
+                "tg-s1",
+                "telegram-mcp",
+                "telegram.bot.updates",
+                "compat:tg-v1",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mgr_mig = manager.clone();
+    let mgr_cancel = manager.clone();
+    let t_mig = tokio::spawn(async move {
+        let mut req = attach_req(
+            "binding_m2",
+            "agent_m",
+            "tg-s2",
+            "telegram-mcp",
+            "telegram.business.updates",
+            "compat:tg-v1",
+        );
+        req.binding_generation = 2;
+        mgr_mig
+            .attach_subscription(req, CancellationToken::new())
+            .await
+    });
+    let t_cancel =
+        tokio::spawn(async move { mgr_cancel.cancel_agent_subscriptions("agent_m").await });
+    let _ = t_mig.await.unwrap();
+    let _ = t_cancel.await.unwrap();
+
+    // Final cancel guarantees zero residual bindings regardless of which task won the race.
+    let _ = manager.cancel_agent_subscriptions("agent_m").await;
+    assert!(manager.diagnostics_snapshot().await.hosts.is_empty());
+    assert_eq!(plugin.total_active_consumers(), 0);
+}
+
+#[test]
+fn hygiene_rejects_nested_intake_filters_and_hyphenated_credential_keys() {
+    let nested_chat: Map<String, Value> =
+        serde_json::from_value(json!({ "options": { "chat_id": "-1001" } })).unwrap();
+    assert_eq!(
+        super::validate_intake_arguments(&nested_chat)
+            .unwrap_err()
+            .diagnostic_code(),
+        "invalid_intake_arguments"
+    );
+
+    let hyphen_api_key: Map<String, Value> =
+        serde_json::from_value(json!({ "headers": { "X-Api-Key": "nope" } })).unwrap();
+    assert_eq!(
+        super::validate_intake_arguments(&hyphen_api_key)
+            .unwrap_err()
+            .diagnostic_code(),
+        "invalid_intake_arguments"
+    );
+
+    let mut bad_resolve = ResolveEventParams::new("telegram.bot.updates");
+    bad_resolve
+        .arguments
+        .insert("OWNER_AGENT_ID".into(), Value::String("agent_a".into()));
+    assert_eq!(
+        validate_resolve_params(&bad_resolve)
+            .unwrap_err()
+            .diagnostic_code(),
+        "invalid_resolve_request"
     );
 }

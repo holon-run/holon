@@ -27,9 +27,10 @@ mod tests;
 
 pub use keys::{
     classify_consumption_declaration, derive_trusted_provider_id, encode_key_segment,
-    installation_compatibility_digest, is_known_exclusive_source, validate_and_derive_source,
-    validate_identity_segment, validate_intake_arguments, validate_resolve_params, ConsumptionPath,
-    ExclusiveHostKey, StreamKey, ValidatedExclusiveSource,
+    installation_compatibility_digest, is_known_exclusive_provider, is_known_exclusive_source,
+    validate_and_derive_source, validate_identity_segment, validate_intake_arguments,
+    validate_resolve_params, ConsumptionPath, ExclusiveHostKey, StreamKey,
+    ValidatedExclusiveSource,
 };
 
 use super::PollConflictBackoff;
@@ -554,6 +555,9 @@ pub struct HostDiagnosticsSnapshot {
     pub trusted_provider_id: String,
     pub state: HostLifecycleState,
     pub connection_connector_id: String,
+    /// True when stop confirmation failed and fencing the prior generation in
+    /// [`StreamProgressStore`] also reported an error.
+    pub fence_failed: bool,
     pub streams: Vec<StreamDiagnosticsSnapshot>,
 }
 
@@ -647,6 +651,8 @@ struct UnconfirmedHostStop {
     /// Background stop confirmation task when stop timed out.
     /// `None` indicates an explicit terminal stop error.
     pending_stop: Option<JoinHandle<Result<(), SourceStopError>>>,
+    /// Whether fencing the prior stream generation(s) in `StreamProgressStore` failed.
+    fence_failed: bool,
 }
 
 enum HostSlot {
@@ -658,9 +664,6 @@ enum HostSlot {
 #[derive(Debug, Clone)]
 struct BindingLocation {
     host_key: ExclusiveHostKey,
-    stream_key: StreamKey,
-    owner_agent_id: String,
-    connector_id: String,
     binding_generation: u64,
 }
 
@@ -673,6 +676,9 @@ pub struct ExclusiveSourceHostManager {
     authorizer: Arc<dyn SubscriptionAuthorizer>,
     config: SourceHostConfig,
     shutdown_token: CancellationToken,
+    /// Per-`binding_id` serialization locks. Always acquired BEFORE any per-host
+    /// lock in `hosts` to preserve a strict lock order (`binding_locks -> hosts`).
+    binding_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     hosts: StdMutex<HashMap<ExclusiveHostKey, Arc<AsyncMutex<HostSlot>>>>,
     binding_index: StdMutex<HashMap<String, BindingLocation>>,
     recent_errors: StdMutex<Vec<BindingDiagnosticRecord>>,
@@ -692,6 +698,7 @@ impl ExclusiveSourceHostManager {
             authorizer,
             config,
             shutdown_token: CancellationToken::new(),
+            binding_locks: StdMutex::new(HashMap::new()),
             hosts: StdMutex::new(HashMap::new()),
             binding_index: StdMutex::new(HashMap::new()),
             recent_errors: StdMutex::new(Vec::new()),
@@ -729,7 +736,7 @@ impl ExclusiveSourceHostManager {
         }
 
         // 1. Check per-subscription authorization BEFORE any plugin RPC.
-        let initial_grant = self.check_subscription_authorization(&request).await?;
+        let _ = self.check_subscription_authorization(&request).await?;
 
         // 2. Validate events/resolve request hygiene before crossing transport.
         let mut resolve_params = ResolveEventParams::new(request.event_name.clone());
@@ -772,8 +779,47 @@ impl ExclusiveSourceHostManager {
             return Err(SourceHostError::Cancelled);
         }
 
-        // 5. If this binding_id currently lives on a DIFFERENT host, detach old
-        //    incarnation first (preserving single-host-lock-at-a-time ordering).
+        // 5. Serialize all mutations for this `binding_id` (prevents concurrent
+        //    cross-host attach races and monotonic binding_generation regressions).
+        let binding_arc = self.get_or_create_binding_lock(&request.binding_id);
+        let _binding_guard = tokio::select! {
+            biased;
+            _ = self.shutdown_token.cancelled() => {
+                self.prune_binding_lock_if_unused(&request.binding_id, &binding_arc);
+                return Err(SourceHostError::ShuttingDown);
+            }
+            _ = cancel.cancelled() => {
+                self.prune_binding_lock_if_unused(&request.binding_id, &binding_arc);
+                return Err(SourceHostError::Cancelled);
+            }
+            guard = binding_arc.lock() => guard,
+        };
+        let outcome = self
+            .attach_with_binding_lock(&request, &validated, compiled_route, &cancel)
+            .await;
+        drop(_binding_guard);
+        self.prune_binding_lock_if_unused(&request.binding_id, &binding_arc);
+        outcome
+    }
+
+    async fn attach_with_binding_lock(
+        &self,
+        request: &AttachSubscriptionRequest,
+        validated: &ValidatedExclusiveSource,
+        compiled_route: RoutePredicate,
+        cancel: &CancellationToken,
+    ) -> Result<AttachOutcome, SourceHostError> {
+        if self.shutdown_token.is_cancelled() {
+            return Err(SourceHostError::ShuttingDown);
+        }
+        if cancel.is_cancelled() {
+            return Err(SourceHostError::Cancelled);
+        }
+
+        // If this binding_id currently lives on a DIFFERENT host, verify
+        // generation monotonicity AND pre-check target host compatibility/auth
+        // BEFORE detaching from the old host so a rejected move never drops a
+        // healthy existing subscription.
         let existing_loc = self
             .binding_index
             .lock()
@@ -788,7 +834,19 @@ impl ExclusiveSourceHostManager {
                 });
             }
             if loc.host_key != validated.exclusive_host_key {
-                let detach = self.detach_subscription(&request.binding_id).await;
+                // Pre-check authorization and target host compatibility before detaching old host.
+                self.check_subscription_authorization(request).await?;
+                if let Some(target_arc) = self.get_host_slot(&validated.exclusive_host_key) {
+                    let mut target_slot = tokio::select! {
+                        biased;
+                        _ = self.shutdown_token.cancelled() => return Err(SourceHostError::ShuttingDown),
+                        _ = cancel.cancelled() => return Err(SourceHostError::Cancelled),
+                        guard = target_arc.lock() => guard,
+                    };
+                    self.reconcile_unconfirmed_stop(&mut target_slot).await;
+                    validate_target_slot_compatibility(&target_slot, request, validated)?;
+                }
+                let detach = self.detach_subscription_locked(&request.binding_id).await;
                 if detach.stop_unconfirmed {
                     return Err(SourceHostError::StopConfirmationFailed);
                 }
@@ -821,7 +879,7 @@ impl ExclusiveSourceHostManager {
             self.prune_if_unused(&validated.exclusive_host_key, &host_arc);
             return Err(SourceHostError::Cancelled);
         }
-        let grant_digest = match self.check_subscription_authorization(&request).await {
+        let grant_digest = match self.check_subscription_authorization(request).await {
             Ok(grant) => grant,
             Err(err) => {
                 drop(slot);
@@ -829,7 +887,6 @@ impl ExclusiveSourceHostManager {
                 return Err(err);
             }
         };
-        let _ = initial_grant;
 
         // Re-check if a previous unconfirmed stop has since finished cleanly.
         self.reconcile_unconfirmed_stop(&mut slot).await;
@@ -850,28 +907,7 @@ impl ExclusiveSourceHostManager {
         match &mut *slot {
             HostSlot::StopUnconfirmed(_) => Err(SourceHostError::StopConfirmationFailed),
             HostSlot::Active(host) => {
-                if host.installation_compatibility != request.installation_compatibility {
-                    return Err(SourceHostError::SourceConflict {
-                        reason: "incompatible installation configuration on active exclusive host",
-                    });
-                }
-
-                // Validate target stream compatibility BEFORE mutating any existing stream.
-                if let Some(target_stream) = host.streams.get(&validated.stream_key) {
-                    if target_stream.recovery_mode != validated.recovery_mode {
-                        return Err(SourceHostError::SourceConflict {
-                            reason: "conflicting recovery mode on active exclusive stream",
-                        });
-                    }
-                    if target_stream.intake_scope_digest != validated.intake_scope_digest
-                        || target_stream.canonical_intake_arguments
-                            != validated.canonical_intake_arguments
-                    {
-                        return Err(SourceHostError::SourceConflict {
-                            reason: "conflicting intake scope on active exclusive stream",
-                        });
-                    }
-                }
+                validate_active_host_compatibility(host, request, validated)?;
 
                 // If binding already exists on this host, check generation/conflict semantics.
                 if let Some(existing_stream_key) = host.find_binding_stream(&request.binding_id) {
@@ -901,8 +937,8 @@ impl ExclusiveSourceHostManager {
                                 let stream = host.streams.get(&existing_stream_key).unwrap();
                                 let count = stream.subscribers.lock().unwrap().len();
                                 return Ok(AttachOutcome {
-                                    exclusive_host_key: validated.exclusive_host_key,
-                                    stream_key: validated.stream_key,
+                                    exclusive_host_key: validated.exclusive_host_key.clone(),
+                                    stream_key: validated.stream_key.clone(),
                                     stream_generation: stream.stream_generation,
                                     reused_host: true,
                                     reused_stream: true,
@@ -929,7 +965,41 @@ impl ExclusiveSourceHostManager {
                             if old_empty {
                                 if let Some(old_stream) = host.streams.remove(&existing_stream_key)
                                 {
-                                    let _ = self.stop_stream_loop(old_stream).await;
+                                    let stop_res = self.stop_stream_loop(old_stream).await;
+                                    if !stop_res.stopped {
+                                        self.remove_binding_location_if_host(
+                                            &request.binding_id,
+                                            &validated.exclusive_host_key,
+                                        );
+                                        if host.streams.is_empty() {
+                                            let HostSlot::Active(old_host) =
+                                                std::mem::replace(&mut *slot, HostSlot::Empty)
+                                            else {
+                                                unreachable!();
+                                            };
+                                            let unconfirmed = self
+                                                .stop_connection_confirmed(
+                                                    old_host.connection,
+                                                    old_host.exclusive_host_key.clone(),
+                                                    old_host.trusted_provider_id.clone(),
+                                                    old_host.connection_connector_id.clone(),
+                                                    stop_res.fence_failed,
+                                                )
+                                                .await;
+                                            *slot = HostSlot::StopUnconfirmed(
+                                                unconfirmed.unwrap_or(UnconfirmedHostStop {
+                                                    exclusive_host_key: old_host.exclusive_host_key,
+                                                    trusted_provider_id: old_host
+                                                        .trusted_provider_id,
+                                                    connection_connector_id: old_host
+                                                        .connection_connector_id,
+                                                    pending_stop: None,
+                                                    fence_failed: stop_res.fence_failed,
+                                                }),
+                                            );
+                                        }
+                                        return Err(SourceHostError::StopConfirmationFailed);
+                                    }
                                 }
                             }
                         }
@@ -942,10 +1012,10 @@ impl ExclusiveSourceHostManager {
                         subs.insert(new_sub.binding_id.clone(), new_sub.clone());
                         subs.len()
                     };
-                    self.record_binding_location(&validated, &new_sub);
+                    self.record_binding_location(validated, &new_sub);
                     Ok(AttachOutcome {
-                        exclusive_host_key: validated.exclusive_host_key,
-                        stream_key: validated.stream_key,
+                        exclusive_host_key: validated.exclusive_host_key.clone(),
+                        stream_key: validated.stream_key.clone(),
                         stream_generation: stream.stream_generation,
                         reused_host: true,
                         reused_stream: true,
@@ -956,17 +1026,17 @@ impl ExclusiveSourceHostManager {
                     let active_stream = self
                         .start_stream_on_connection(
                             host.connection.clone(),
-                            &validated,
+                            validated,
                             new_sub.clone(),
                         )
                         .await?;
                     let stream_generation = active_stream.stream_generation;
                     host.streams
                         .insert(validated.stream_key.clone(), active_stream);
-                    self.record_binding_location(&validated, &new_sub);
+                    self.record_binding_location(validated, &new_sub);
                     Ok(AttachOutcome {
-                        exclusive_host_key: validated.exclusive_host_key,
-                        stream_key: validated.stream_key,
+                        exclusive_host_key: validated.exclusive_host_key.clone(),
+                        stream_key: validated.stream_key.clone(),
                         stream_generation,
                         reused_host: true,
                         reused_stream: false,
@@ -1005,6 +1075,7 @@ impl ExclusiveSourceHostManager {
                             validated.exclusive_host_key.clone(),
                             validated.trusted_provider_id.clone(),
                             request.connector_id.clone(),
+                            false,
                         )
                         .await
                     {
@@ -1017,7 +1088,7 @@ impl ExclusiveSourceHostManager {
                 }
 
                 let active_stream = match self
-                    .start_stream_on_connection(connection.clone(), &validated, new_sub.clone())
+                    .start_stream_on_connection(connection.clone(), validated, new_sub.clone())
                     .await
                 {
                     Ok(stream) => stream,
@@ -1028,6 +1099,7 @@ impl ExclusiveSourceHostManager {
                                 validated.exclusive_host_key.clone(),
                                 validated.trusted_provider_id.clone(),
                                 request.connector_id.clone(),
+                                false,
                             )
                             .await
                         {
@@ -1051,10 +1123,10 @@ impl ExclusiveSourceHostManager {
                     connection,
                     streams,
                 });
-                self.record_binding_location(&validated, &new_sub);
+                self.record_binding_location(validated, &new_sub);
                 Ok(AttachOutcome {
-                    exclusive_host_key: validated.exclusive_host_key,
-                    stream_key: validated.stream_key,
+                    exclusive_host_key: validated.exclusive_host_key.clone(),
+                    stream_key: validated.stream_key.clone(),
                     stream_generation,
                     reused_host: false,
                     reused_stream: false,
@@ -1078,6 +1150,15 @@ impl ExclusiveSourceHostManager {
     }
 
     async fn detach_subscription(&self, binding_id: &str) -> DetachOutcome {
+        let binding_arc = self.get_or_create_binding_lock(binding_id);
+        let _binding_guard = binding_arc.lock().await;
+        let outcome = self.detach_subscription_locked(binding_id).await;
+        drop(_binding_guard);
+        self.prune_binding_lock_if_unused(binding_id, &binding_arc);
+        outcome
+    }
+
+    async fn detach_subscription_locked(&self, binding_id: &str) -> DetachOutcome {
         loop {
             let Some(loc) = self.binding_index.lock().unwrap().get(binding_id).cloned() else {
                 return DetachOutcome {
@@ -1090,13 +1171,7 @@ impl ExclusiveSourceHostManager {
                 };
             };
             let Some(host_arc) = self.get_host_slot(&loc.host_key) else {
-                let mut index = self.binding_index.lock().unwrap();
-                if index
-                    .get(binding_id)
-                    .is_some_and(|cur| cur.host_key == loc.host_key)
-                {
-                    index.remove(binding_id);
-                }
+                self.remove_binding_location_if_host(binding_id, &loc.host_key);
                 continue;
             };
             let mut slot = host_arc.lock().await;
@@ -1111,9 +1186,7 @@ impl ExclusiveSourceHostManager {
                 drop(slot);
                 continue;
             }
-            let outcome = self
-                .detach_from_locked_slot(&mut slot, binding_id, &loc.stream_key)
-                .await;
+            let outcome = self.detach_from_locked_slot(&mut slot, binding_id).await;
             if outcome.host_released {
                 drop(slot);
                 self.prune_if_unused(&loc.host_key, &host_arc);
@@ -1126,31 +1199,43 @@ impl ExclusiveSourceHostManager {
     /// agent stop or deletion). Other agents sharing the same Source Host
     /// continue collecting uninterrupted.
     pub async fn cancel_agent_subscriptions(&self, owner_agent_id: &str) -> Vec<DetachOutcome> {
-        let targets: BTreeMap<ExclusiveHostKey, Vec<(String, StreamKey)>> = {
-            let index = self.binding_index.lock().unwrap();
-            let mut by_host: BTreeMap<ExclusiveHostKey, Vec<(String, StreamKey)>> = BTreeMap::new();
-            for (binding_id, loc) in index.iter() {
-                if loc.owner_agent_id == owner_agent_id {
-                    by_host
-                        .entry(loc.host_key.clone())
-                        .or_default()
-                        .push((binding_id.clone(), loc.stream_key.clone()));
-                }
-            }
-            by_host
+        // Scan all known hosts in deterministic sorted order and resolve the
+        // owner's active bindings directly under each host lock so concurrent
+        // same-host stream migrations can never cause a silent miss.
+        let host_keys: BTreeSet<ExclusiveHostKey> = {
+            let hosts = self.hosts.lock().unwrap();
+            hosts.keys().cloned().collect()
         };
 
         let mut outcomes = Vec::new();
-        for (host_key, bindings) in targets {
+        for host_key in host_keys {
             let Some(host_arc) = self.get_host_slot(&host_key) else {
                 continue;
             };
             let mut slot = host_arc.lock().await;
+            let binding_ids: Vec<String> = match &*slot {
+                HostSlot::Active(host) => host
+                    .streams
+                    .values()
+                    .flat_map(|stream| {
+                        stream
+                            .subscribers
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .filter(|s| s.owner_agent_id == owner_agent_id)
+                            .map(|s| s.binding_id.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if binding_ids.is_empty() {
+                continue;
+            }
             let mut released = false;
-            for (binding_id, stream_key) in bindings {
-                let outcome = self
-                    .detach_from_locked_slot(&mut slot, &binding_id, &stream_key)
-                    .await;
+            for binding_id in binding_ids {
+                let outcome = self.detach_from_locked_slot(&mut slot, &binding_id).await;
                 if outcome.host_released {
                     released = true;
                 }
@@ -1188,8 +1273,13 @@ impl ExclusiveSourceHostManager {
         };
         let mut slot = host_arc.lock().await;
         self.reconcile_unconfirmed_stop(&mut slot).await;
-        self.replace_locked_host(&mut slot, new_connector_id, new_installation_compatibility)
-            .await
+        self.replace_locked_host(
+            host_key,
+            &mut slot,
+            new_connector_id,
+            new_installation_compatibility,
+        )
+        .await
     }
 
     /// Hot-reload or disable one connector alias (`connector_id`).
@@ -1225,17 +1315,17 @@ impl ExclusiveSourceHostManager {
             let mut slot = host_arc.lock().await;
             let mut should_prune = false;
             if let HostSlot::Active(host) = &*slot {
-                let bound_here: Vec<(String, StreamKey)> = host
+                let bound_here: Vec<String> = host
                     .streams
-                    .iter()
-                    .flat_map(|(sk, stream)| {
+                    .values()
+                    .flat_map(|stream| {
                         stream
                             .subscribers
                             .lock()
                             .unwrap()
                             .values()
                             .filter(|s| s.connector_id == connector_id)
-                            .map(|s| (s.binding_id.clone(), sk.clone()))
+                            .map(|s| s.binding_id.clone())
                             .collect::<Vec<_>>()
                     })
                     .collect();
@@ -1245,10 +1335,8 @@ impl ExclusiveSourceHostManager {
                 }
 
                 // Detach all subscriptions currently using the reloaded/disabled connector.
-                for (binding_id, stream_key) in bound_here {
-                    let detach = self
-                        .detach_from_locked_slot(&mut slot, &binding_id, &stream_key)
-                        .await;
+                for binding_id in bound_here {
+                    let detach = self.detach_from_locked_slot(&mut slot, &binding_id).await;
                     if detach.detached {
                         report.detached_bindings.push(binding_id);
                     }
@@ -1272,6 +1360,7 @@ impl ExclusiveSourceHostManager {
                         if let Some((fallback_connector, fallback_compat)) = fallback {
                             match self
                                 .replace_locked_host(
+                                    &host_key,
                                     &mut slot,
                                     Some(fallback_connector),
                                     Some(fallback_compat),
@@ -1355,9 +1444,14 @@ impl ExclusiveSourceHostManager {
                         }
                     }
                     let mut all_loops_stopped = true;
+                    let mut fence_failed = false;
                     for (_, stream) in host.streams {
-                        if !self.stop_stream_loop(stream).await {
+                        let res = self.stop_stream_loop(stream).await;
+                        if !res.stopped {
                             all_loops_stopped = false;
+                        }
+                        if res.fence_failed {
+                            fence_failed = true;
                         }
                     }
                     let unconfirmed = self
@@ -1366,6 +1460,7 @@ impl ExclusiveSourceHostManager {
                             host.exclusive_host_key.clone(),
                             host.trusted_provider_id.clone(),
                             host.connection_connector_id.clone(),
+                            fence_failed,
                         )
                         .await;
                     if let Some(unconfirmed) = unconfirmed {
@@ -1376,6 +1471,7 @@ impl ExclusiveSourceHostManager {
                             trusted_provider_id: host.trusted_provider_id,
                             connection_connector_id: host.connection_connector_id,
                             pending_stop: None,
+                            fence_failed,
                         });
                     }
                 }
@@ -1433,6 +1529,7 @@ impl ExclusiveSourceHostManager {
                         trusted_provider_id: host.trusted_provider_id.clone(),
                         state: HostLifecycleState::Active,
                         connection_connector_id: host.connection_connector_id.clone(),
+                        fence_failed: false,
                         streams,
                     });
                 }
@@ -1442,6 +1539,7 @@ impl ExclusiveSourceHostManager {
                         trusted_provider_id: unconfirmed.trusted_provider_id.clone(),
                         state: HostLifecycleState::StopUnconfirmed,
                         connection_connector_id: unconfirmed.connection_connector_id.clone(),
+                        fence_failed: unconfirmed.fence_failed,
                         streams: Vec::new(),
                     });
                 }
@@ -1538,10 +1636,8 @@ impl ExclusiveSourceHostManager {
         &self,
         slot: &mut HostSlot,
         binding_id: &str,
-        stream_key: &StreamKey,
     ) -> DetachOutcome {
         let HostSlot::Active(host) = slot else {
-            self.binding_index.lock().unwrap().remove(binding_id);
             return DetachOutcome {
                 detached: false,
                 exclusive_host_key: None,
@@ -1553,32 +1649,44 @@ impl ExclusiveSourceHostManager {
         };
 
         let host_key = host.exclusive_host_key.clone();
+        // Always resolve the binding's current stream directly under the host lock
+        // rather than relying on an unlocked `stream_key` snapshot.
+        let Some(stream_key) = host.find_binding_stream(binding_id) else {
+            return DetachOutcome {
+                detached: false,
+                exclusive_host_key: Some(host_key),
+                stream_key: None,
+                stream_stopped: false,
+                host_released: false,
+                stop_unconfirmed: false,
+            };
+        };
         let removed = host
             .streams
-            .get(stream_key)
+            .get(&stream_key)
             .and_then(|s| s.subscribers.lock().unwrap().remove(binding_id))
             .is_some();
         if !removed {
             return DetachOutcome {
                 detached: false,
                 exclusive_host_key: Some(host_key),
-                stream_key: Some(stream_key.clone()),
+                stream_key: Some(stream_key),
                 stream_stopped: false,
                 host_released: false,
                 stop_unconfirmed: false,
             };
         }
-        self.binding_index.lock().unwrap().remove(binding_id);
+        self.remove_binding_location_if_host(binding_id, &host_key);
 
         let stream_empty = host
             .streams
-            .get(stream_key)
+            .get(&stream_key)
             .is_some_and(|s| s.subscribers.lock().unwrap().is_empty());
         if !stream_empty {
             return DetachOutcome {
                 detached: true,
                 exclusive_host_key: Some(host_key),
-                stream_key: Some(stream_key.clone()),
+                stream_key: Some(stream_key),
                 stream_stopped: false,
                 host_released: false,
                 stop_unconfirmed: false,
@@ -1586,19 +1694,22 @@ impl ExclusiveSourceHostManager {
         }
 
         // Last active subscriber on this stream exited: stop stream loop.
-        let mut loop_stopped_cleanly = true;
-        if let Some(stream) = host.streams.remove(stream_key) {
-            loop_stopped_cleanly = self.stop_stream_loop(stream).await;
+        let mut loop_stop = StreamStopOutcome {
+            stopped: true,
+            fence_failed: false,
+        };
+        if let Some(stream) = host.streams.remove(&stream_key) {
+            loop_stop = self.stop_stream_loop(stream).await;
         }
 
         if !host.streams.is_empty() {
             return DetachOutcome {
                 detached: true,
                 exclusive_host_key: Some(host_key),
-                stream_key: Some(stream_key.clone()),
+                stream_key: Some(stream_key),
                 stream_stopped: true,
                 host_released: false,
-                stop_unconfirmed: !loop_stopped_cleanly,
+                stop_unconfirmed: !loop_stop.stopped,
             };
         }
 
@@ -1613,6 +1724,7 @@ impl ExclusiveSourceHostManager {
                 old_host.exclusive_host_key.clone(),
                 old_host.trusted_provider_id.clone(),
                 old_host.connection_connector_id.clone(),
+                loop_stop.fence_failed,
             )
             .await;
 
@@ -1621,23 +1733,24 @@ impl ExclusiveSourceHostManager {
             return DetachOutcome {
                 detached: true,
                 exclusive_host_key: Some(host_key),
-                stream_key: Some(stream_key.clone()),
+                stream_key: Some(stream_key),
                 stream_stopped: true,
                 host_released: false,
                 stop_unconfirmed: true,
             };
         }
-        if !loop_stopped_cleanly {
+        if !loop_stop.stopped {
             *slot = HostSlot::StopUnconfirmed(UnconfirmedHostStop {
                 exclusive_host_key: old_host.exclusive_host_key,
                 trusted_provider_id: old_host.trusted_provider_id,
                 connection_connector_id: old_host.connection_connector_id,
                 pending_stop: None,
+                fence_failed: loop_stop.fence_failed,
             });
             return DetachOutcome {
                 detached: true,
                 exclusive_host_key: Some(host_key),
-                stream_key: Some(stream_key.clone()),
+                stream_key: Some(stream_key),
                 stream_stopped: true,
                 host_released: false,
                 stop_unconfirmed: true,
@@ -1647,7 +1760,7 @@ impl ExclusiveSourceHostManager {
         DetachOutcome {
             detached: true,
             exclusive_host_key: Some(host_key),
-            stream_key: Some(stream_key.clone()),
+            stream_key: Some(stream_key),
             stream_stopped: true,
             host_released: true,
             stop_unconfirmed: false,
@@ -1656,6 +1769,7 @@ impl ExclusiveSourceHostManager {
 
     async fn replace_locked_host(
         &self,
+        host_key: &ExclusiveHostKey,
         slot: &mut HostSlot,
         new_connector_id: Option<String>,
         new_installation_compatibility: Option<String>,
@@ -1663,7 +1777,7 @@ impl ExclusiveSourceHostManager {
         match slot {
             HostSlot::Empty => {
                 return Err(SourceHostError::HostNotFound {
-                    host_key: String::new(),
+                    host_key: host_key.as_str().to_owned(),
                 })
             }
             HostSlot::StopUnconfirmed(_) => return Err(SourceHostError::StopConfirmationFailed),
@@ -1688,6 +1802,7 @@ impl ExclusiveSourceHostManager {
 
         let mut preserved = Vec::with_capacity(old_host.streams.len());
         let mut all_loops_stopped = true;
+        let mut fence_failed = false;
         for (_, stream) in old_host.streams {
             let subs = stream.subscribers.lock().unwrap().clone();
             let snapshot = PreservedStream {
@@ -1701,8 +1816,12 @@ impl ExclusiveSourceHostManager {
                 subscribers: subs,
                 prior_generation: stream.stream_generation,
             };
-            if !self.stop_stream_loop(stream).await {
+            let stop_res = self.stop_stream_loop(stream).await;
+            if !stop_res.stopped {
                 all_loops_stopped = false;
+            }
+            if stop_res.fence_failed {
+                fence_failed = true;
             }
             preserved.push(snapshot);
         }
@@ -1713,6 +1832,7 @@ impl ExclusiveSourceHostManager {
                 old_host.exclusive_host_key.clone(),
                 old_host.trusted_provider_id.clone(),
                 old_host.connection_connector_id.clone(),
+                fence_failed,
             )
             .await;
 
@@ -1720,21 +1840,27 @@ impl ExclusiveSourceHostManager {
             // Fence every stream in progress_store so any late batch from the stuck
             // old connection is immediately rejected.
             for item in &preserved {
-                let _ = self
+                match self
                     .progress_store
                     .fence_stream(&item.stream_key, item.prior_generation)
-                    .await;
-                let mut index = self.binding_index.lock().unwrap();
+                    .await
+                {
+                    Ok(_) | Err(StreamProgressError::StaleGeneration { .. }) => {}
+                    Err(_) => fence_failed = true,
+                }
                 for binding_id in item.subscribers.keys() {
-                    index.remove(binding_id);
+                    self.remove_binding_location_if_host(binding_id, &old_host.exclusive_host_key);
                 }
             }
-            *slot = HostSlot::StopUnconfirmed(unconfirmed.unwrap_or(UnconfirmedHostStop {
+            let mut stop_state = unconfirmed.unwrap_or(UnconfirmedHostStop {
                 exclusive_host_key: old_host.exclusive_host_key,
                 trusted_provider_id: old_host.trusted_provider_id,
                 connection_connector_id: old_host.connection_connector_id,
                 pending_stop: None,
-            }));
+                fence_failed,
+            });
+            stop_state.fence_failed |= fence_failed;
+            *slot = HostSlot::StopUnconfirmed(stop_state);
             return Err(SourceHostError::StopConfirmationFailed);
         }
 
@@ -1750,10 +1876,12 @@ impl ExclusiveSourceHostManager {
         let new_connection = match self.connector.open_connection(&conn_spec).await {
             Ok(conn) => conn,
             Err(err) => {
-                let mut index = self.binding_index.lock().unwrap();
                 for item in &preserved {
                     for binding_id in item.subscribers.keys() {
-                        index.remove(binding_id);
+                        self.remove_binding_location_if_host(
+                            binding_id,
+                            &old_host.exclusive_host_key,
+                        );
                     }
                 }
                 return Err(err);
@@ -1781,14 +1909,16 @@ impl ExclusiveSourceHostManager {
                 Ok(lease) => lease,
                 Err(err) => {
                     // Tear down newly opened streams and connection cleanly and clear index.
-                    {
-                        let mut index = self.binding_index.lock().unwrap();
-                        for binding_id in &all_binding_ids {
-                            index.remove(binding_id);
-                        }
+                    for binding_id in &all_binding_ids {
+                        self.remove_binding_location_if_host(
+                            binding_id,
+                            &old_host.exclusive_host_key,
+                        );
                     }
+                    let mut teardown_fence_failed = false;
                     for (_, started) in new_streams {
-                        let _ = self.stop_stream_loop(started).await;
+                        let res = self.stop_stream_loop(started).await;
+                        teardown_fence_failed |= res.fence_failed;
                     }
                     if let Some(unconfirmed) = self
                         .stop_connection_confirmed(
@@ -1796,6 +1926,7 @@ impl ExclusiveSourceHostManager {
                             old_host.exclusive_host_key.clone(),
                             old_host.trusted_provider_id.clone(),
                             connector_id,
+                            teardown_fence_failed,
                         )
                         .await
                     {
@@ -1855,20 +1986,28 @@ impl ExclusiveSourceHostManager {
         Ok(generations)
     }
 
-    async fn stop_stream_loop(&self, stream: ActiveStream) -> bool {
+    async fn stop_stream_loop(&self, stream: ActiveStream) -> StreamStopOutcome {
         stream.loop_cancel.cancel();
         let timeout = self.config.stop_confirm_timeout;
         let mut handle = stream.loop_handle;
         match tokio::time::timeout(timeout, &mut handle).await {
-            Ok(_) => true,
+            Ok(_) => StreamStopOutcome {
+                stopped: true,
+                fence_failed: false,
+            },
             Err(_) => {
                 // Stream loop did not confirm stop within timeout: fence its
                 // generation in progress_store so any late batch is rejected.
-                let _ = self
-                    .progress_store
-                    .fence_stream(&stream.stream_key, stream.stream_generation)
-                    .await;
-                false
+                let fence_failed = matches!(
+                    self.progress_store
+                        .fence_stream(&stream.stream_key, stream.stream_generation)
+                        .await,
+                    Err(err) if !matches!(err, StreamProgressError::StaleGeneration { .. })
+                );
+                StreamStopOutcome {
+                    stopped: false,
+                    fence_failed,
+                }
             }
         }
     }
@@ -1882,6 +2021,7 @@ impl ExclusiveSourceHostManager {
         exclusive_host_key: ExclusiveHostKey,
         trusted_provider_id: String,
         connection_connector_id: String,
+        fence_failed: bool,
     ) -> Option<UnconfirmedHostStop> {
         let mut stop_task = tokio::spawn(async move { connection.stop().await });
         match tokio::time::timeout(self.config.stop_confirm_timeout, &mut stop_task).await {
@@ -1891,12 +2031,14 @@ impl ExclusiveSourceHostManager {
                 trusted_provider_id,
                 connection_connector_id,
                 pending_stop: None,
+                fence_failed,
             }),
             Err(_) => Some(UnconfirmedHostStop {
                 exclusive_host_key,
                 trusted_provider_id,
                 connection_connector_id,
                 pending_stop: Some(stop_task),
+                fence_failed,
             }),
         }
     }
@@ -1904,12 +2046,15 @@ impl ExclusiveSourceHostManager {
     async fn reconcile_unconfirmed_stop(&self, slot: &mut HostSlot) {
         let finished_ok = match slot {
             HostSlot::StopUnconfirmed(unconfirmed) => {
-                if let Some(handle) = unconfirmed.pending_stop.as_mut() {
-                    if handle.is_finished() {
-                        matches!(handle.await, Ok(Ok(())))
-                    } else {
-                        false
-                    }
+                if unconfirmed
+                    .pending_stop
+                    .as_ref()
+                    .is_some_and(JoinHandle::is_finished)
+                {
+                    // Take the JoinHandle before awaiting so a failed/panicked
+                    // background stop is never polled a second time.
+                    let handle = unconfirmed.pending_stop.take().unwrap();
+                    matches!(handle.await, Ok(Ok(())))
                 } else {
                     false
                 }
@@ -1928,6 +2073,25 @@ impl ExclusiveSourceHostManager {
             .jitter_seed
             .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
         tokio::spawn(run_stream_loop(params, progress_store, config, next_seed))
+    }
+
+    fn get_or_create_binding_lock(&self, binding_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.binding_locks.lock().unwrap();
+        locks
+            .entry(binding_id.to_owned())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    fn prune_binding_lock_if_unused(&self, binding_id: &str, lock_arc: &Arc<AsyncMutex<()>>) {
+        let mut locks = self.binding_locks.lock().unwrap();
+        if let Some(current) = locks.get(binding_id) {
+            if Arc::ptr_eq(current, lock_arc) && Arc::strong_count(lock_arc) == 2 {
+                if lock_arc.try_lock().is_ok() {
+                    locks.remove(binding_id);
+                }
+            }
+        }
     }
 
     fn get_or_create_host_slot(&self, host_key: &ExclusiveHostKey) -> Arc<AsyncMutex<HostSlot>> {
@@ -1963,16 +2127,29 @@ impl ExclusiveSourceHostManager {
         validated: &ValidatedExclusiveSource,
         sub: &ActiveSubscription,
     ) {
-        self.binding_index.lock().unwrap().insert(
+        let mut index = self.binding_index.lock().unwrap();
+        if let Some(existing) = index.get(&sub.binding_id) {
+            if existing.binding_generation > sub.binding_generation {
+                return;
+            }
+        }
+        index.insert(
             sub.binding_id.clone(),
             BindingLocation {
                 host_key: validated.exclusive_host_key.clone(),
-                stream_key: validated.stream_key.clone(),
-                owner_agent_id: sub.owner_agent_id.clone(),
-                connector_id: sub.connector_id.clone(),
                 binding_generation: sub.binding_generation,
             },
         );
+    }
+
+    fn remove_binding_location_if_host(&self, binding_id: &str, host_key: &ExclusiveHostKey) {
+        let mut index = self.binding_index.lock().unwrap();
+        if index
+            .get(binding_id)
+            .is_some_and(|loc| &loc.host_key == host_key)
+        {
+            index.remove(binding_id);
+        }
     }
 
     fn record_binding_error(&self, binding_id: &str, error_code: &'static str) {
@@ -1985,6 +2162,50 @@ impl ExclusiveSourceHostManager {
             error_code,
         });
     }
+}
+
+struct StreamStopOutcome {
+    stopped: bool,
+    fence_failed: bool,
+}
+
+fn validate_target_slot_compatibility(
+    slot: &HostSlot,
+    request: &AttachSubscriptionRequest,
+    validated: &ValidatedExclusiveSource,
+) -> Result<(), SourceHostError> {
+    match slot {
+        HostSlot::Empty => Ok(()),
+        HostSlot::StopUnconfirmed(_) => Err(SourceHostError::StopConfirmationFailed),
+        HostSlot::Active(host) => validate_active_host_compatibility(host, request, validated),
+    }
+}
+
+fn validate_active_host_compatibility(
+    host: &ActiveSourceHost,
+    request: &AttachSubscriptionRequest,
+    validated: &ValidatedExclusiveSource,
+) -> Result<(), SourceHostError> {
+    if host.installation_compatibility != request.installation_compatibility {
+        return Err(SourceHostError::SourceConflict {
+            reason: "incompatible installation configuration on active exclusive host",
+        });
+    }
+    if let Some(target_stream) = host.streams.get(&validated.stream_key) {
+        if target_stream.recovery_mode != validated.recovery_mode {
+            return Err(SourceHostError::SourceConflict {
+                reason: "conflicting recovery mode on active exclusive stream",
+            });
+        }
+        if target_stream.intake_scope_digest != validated.intake_scope_digest
+            || target_stream.canonical_intake_arguments != validated.canonical_intake_arguments
+        {
+            return Err(SourceHostError::SourceConflict {
+                reason: "conflicting intake scope on active exclusive stream",
+            });
+        }
+    }
+    Ok(())
 }
 
 impl ActiveSourceHost {
@@ -2014,19 +2235,23 @@ impl ActiveSourceHost {
     }
 
     fn first_subscriber_connector(&self) -> Option<(String, String)> {
-        self.streams.values().find_map(|stream| {
-            stream
-                .subscribers
-                .lock()
-                .unwrap()
-                .values()
-                .next()
-                .map(|sub| {
-                    (
-                        sub.connector_id.clone(),
-                        sub.installation_compatibility.clone(),
-                    )
-                })
+        let mut keys: Vec<&StreamKey> = self.streams.keys().collect();
+        keys.sort();
+        keys.into_iter().find_map(|key| {
+            self.streams.get(key).and_then(|stream| {
+                stream
+                    .subscribers
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .next()
+                    .map(|sub| {
+                        (
+                            sub.connector_id.clone(),
+                            sub.installation_compatibility.clone(),
+                        )
+                    })
+            })
         })
     }
 }

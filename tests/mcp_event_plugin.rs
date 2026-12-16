@@ -2852,3 +2852,123 @@ async fn exclusive_consumption_declaration_fails_closed_without_legacy_worker() 
     mock_server.abort();
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn known_exclusive_installation_missing_consumption_declaration_fails_closed() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = tempfile::tempdir()?;
+    let poll_log = scratch.path().join("polls.log");
+    let program = scratch.path().join("agentinbox-telegram-mcp");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys
+LOG = pathlib.Path({log:?})
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method in ("server/discover", "initialize"):
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "supportedVersions": ["2026-07-28"],
+                "protocolVersion": "2025-11-25",
+                "capabilities": {{"extensions": {{"io.modelcontextprotocol/events": {{}}}}}},
+                "serverInfo": {{"name": "agentinbox-telegram-mcp", "version": "0.1.0"}}
+            }}
+        }})
+    elif method in ("notifications/initialized", "notifications/cancelled"):
+        continue
+    elif method == "events/list":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "events": [
+                    {{"name": "telegram.bot.updates", "delivery": ["poll"]}}
+                ]
+            }}
+        }})
+    elif method == "events/poll":
+        with LOG.open("a", encoding="utf-8") as fh:
+            fh.write("poll\n")
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"events": [], "cursor": None, "hasMore": False}}}})
+"#,
+        log = poll_log.to_str().unwrap(),
+    );
+    std::fs::write(&program, script)?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut mcp_cfg = ConnectorConfigFile::default();
+    mcp_cfg.instances.insert(
+        "tg-legacy".into(),
+        ConnectorInstanceConfigFile {
+            enabled: true,
+            description: None,
+            transport: ConnectorTransportConfigFile::Stdio {
+                program: program.to_string_lossy().into_owned(),
+                args: Vec::new(),
+            },
+            credential_profile: None,
+            env: BTreeMap::new(),
+            min_poll_interval_ms: Some(100),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+            idle_ttl_secs: None,
+            session_scope: None,
+            poll_scope: None,
+            exclusive_keys: Vec::new(),
+        },
+    );
+    mcp_cfg.bindings.push(ConnectorBindingConfigFile {
+        agent_id: "default".into(),
+        connector_id: "tg-legacy".into(),
+        events: vec![McpEventBindingConfigFile {
+            event_name: "telegram.bot.updates".into(),
+            allowed_arguments: BTreeMap::new(),
+            allowed_delivery: vec!["poll".into()],
+        }],
+        tools: vec![],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.connectors = mcp_cfg;
+    let (host, _base, server) = spawn_server_with_config(config).await?;
+
+    let err = host
+        .mcp_add_subscription(
+            "default",
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".into(),
+                connector_id: Some("tg-legacy".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, holon::mcp::McpHostError::UnsupportedCapability(_)),
+        "expected UnsupportedCapability for known exclusive installation missing declaration, got {err:?}"
+    );
+    assert!(host.mcp_list_subscriptions("default").await?.is_empty());
+    assert!(
+        !poll_log.exists(),
+        "known exclusive installation missing declaration must never start a legacy poll worker"
+    );
+
+    host.shutdown().await?;
+    server.abort();
+    Ok(())
+}

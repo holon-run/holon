@@ -24,8 +24,8 @@ use tokio::sync::MutexGuard as AsyncMutexGuard;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uxc_mcp::{
-    EventConsumptionError, EventConsumptionMode, EventDescriptor, EventItem, EventStreamMessage,
-    ListEventsParams, McpClient, McpError, PollEventsParams, StreamEventsParams,
+    EventDescriptor, EventItem, EventStreamMessage, ListEventsParams, McpClient, McpError,
+    PollEventsParams, StreamEventsParams,
 };
 
 const MAX_EVENT_CATALOG_PAGES: usize = 16;
@@ -82,29 +82,22 @@ pub(crate) async fn add_subscription(
     let _ = client.close().await;
     let descriptor = discovery_result?;
 
-    // Fail closed on explicit exclusive or invalid/unsupported consumption declarations
-    // rather than falling back to legacy per-binding poll/stream workers before `#5476`
-    // connects durable `holon-inbox` fan-out.
-    match descriptor.consumption_declaration() {
-        Ok(None) => {}
-        Ok(Some(decl)) if decl.mode == EventConsumptionMode::Replayable => {}
-        Ok(Some(_)) => {
+    // Fail closed on audited known-exclusive installations missing a valid v1
+    // declaration, as well as any explicit exclusive or invalid/unsupported
+    // consumption declaration, rather than falling back to legacy per-binding
+    // poll/stream workers before `#5476` connects durable `holon-inbox` fan-out.
+    let trusted_provider = source_host::derive_trusted_provider_id(&installation);
+    let known_exclusive = source_host::is_known_exclusive_provider(trusted_provider.as_deref());
+    match source_host::classify_consumption_declaration(&descriptor, known_exclusive) {
+        Ok(source_host::ConsumptionPath::ReplayableExistingPath) => {}
+        Ok(source_host::ConsumptionPath::ExclusiveSingleConsumer { .. }) => {
             return Err(McpHostError::UnsupportedCapability(format!(
                 "exclusive single-consumer event '{}' cannot start a legacy worker before durable inbox fan-out is enabled",
                 request.event_name
             )));
         }
-        Err(EventConsumptionError::UnsupportedVersion { version }) => {
-            return Err(McpHostError::UnsupportedCapability(format!(
-                "event '{}' declares unsupported io.holon.consumption schemaVersion {version}",
-                request.event_name
-            )));
-        }
-        Err(_) => {
-            return Err(McpHostError::UnsupportedCapability(format!(
-                "event '{}' declares invalid io.holon.consumption metadata",
-                request.event_name
-            )));
+        Err(err) => {
+            return Err(McpHostError::UnsupportedCapability(err.to_string()));
         }
     }
 

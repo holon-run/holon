@@ -121,11 +121,17 @@ pub fn derive_trusted_provider_id(installation: &ConnectorInstanceConfigFile) ->
     }
 }
 
+/// Returns true when the Holon-derived trusted provider identifier belongs to a
+/// known exclusive single-consumer plugin (`telegram-mcp`, `feishu-mcp`).
+pub fn is_known_exclusive_provider(trusted_provider_id: Option<&str>) -> bool {
+    matches!(trusted_provider_id, Some("telegram-mcp" | "feishu-mcp"))
+}
+
 /// Returns true when the trusted provider or descriptor name belongs to a known
 /// exclusive single-consumer source that must fail closed rather than falling
 /// back to legacy per-binding `events/poll`.
 pub fn is_known_exclusive_source(trusted_provider_id: Option<&str>, event_name: &str) -> bool {
-    matches!(trusted_provider_id, Some("telegram-mcp" | "feishu-mcp"))
+    is_known_exclusive_provider(trusted_provider_id)
         || matches!(
             event_name,
             "telegram.bot.updates" | "feishu.chat.messages" | "feishu.mentions"
@@ -386,7 +392,7 @@ pub fn validate_identity_segment(val: &str, field: &'static str) -> Result<(), S
 
 pub fn validate_intake_arguments(args: &Map<String, Value>) -> Result<(), SourceHostError> {
     for (key, value) in args {
-        if FORBIDDEN_INTAKE_ARGUMENT_KEYS.contains(&key.as_str()) {
+        if is_forbidden_intake_argument_key(key) {
             return Err(SourceHostError::InvalidIntakeArguments {
                 detail: "forbidden per-subscription or host-private key in intakeArguments",
             });
@@ -405,6 +411,11 @@ fn scan_intake_value(value: &Value) -> Result<(), SourceHostError> {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
+                if is_forbidden_intake_argument_key(k) {
+                    return Err(SourceHostError::InvalidIntakeArguments {
+                        detail: "forbidden per-subscription or host-private nested key in intakeArguments",
+                    });
+                }
                 if is_forbidden_credential_key(k) {
                     return Err(SourceHostError::InvalidIntakeArguments {
                         detail: "credential-like nested key in intakeArguments",
@@ -432,7 +443,7 @@ fn scan_intake_value(value: &Value) -> Result<(), SourceHostError> {
 
 fn scan_resolve_object(map: &Map<String, Value>) -> Result<(), SourceHostError> {
     for (k, v) in map {
-        if FORBIDDEN_RESOLVE_PRIVATE_KEYS.contains(&k.as_str()) {
+        if is_forbidden_resolve_private_key(k) {
             return Err(SourceHostError::InvalidResolveRequest(
                 "host-private identifier is forbidden in events/resolve request",
             ));
@@ -468,24 +479,45 @@ fn scan_resolve_value(value: &Value) -> Result<(), SourceHostError> {
     }
 }
 
+fn normalize_key_identifier(key: &str) -> String {
+    key.chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_forbidden_intake_argument_key(key: &str) -> bool {
+    let normalized = normalize_key_identifier(key);
+    FORBIDDEN_INTAKE_ARGUMENT_KEYS
+        .iter()
+        .any(|forbidden| normalize_key_identifier(forbidden) == normalized)
+}
+
+fn is_forbidden_resolve_private_key(key: &str) -> bool {
+    let normalized = normalize_key_identifier(key);
+    FORBIDDEN_RESOLVE_PRIVATE_KEYS
+        .iter()
+        .any(|forbidden| normalize_key_identifier(forbidden) == normalized)
+}
+
 fn is_forbidden_credential_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
+    let compact = normalize_key_identifier(key);
     const NEEDLES: &[&str] = &[
         "token",
         "secret",
         "password",
         "passwd",
-        "api_key",
         "apikey",
         "authorization",
         "bearer",
         "cookie",
-        "private_key",
         "privatekey",
-        "app_secret",
         "appsecret",
     ];
-    NEEDLES.iter().any(|needle| lower.contains(needle))
+    NEEDLES
+        .iter()
+        .any(|needle| lower.contains(needle) || compact.contains(needle))
 }
 
 fn contains_credential_marker(value: &str) -> bool {
