@@ -24,8 +24,8 @@ use tokio::sync::MutexGuard as AsyncMutexGuard;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uxc_mcp::{
-    EventDescriptor, EventItem, EventStreamMessage, ListEventsParams, McpClient, McpError,
-    PollEventsParams, StreamEventsParams,
+    EventConsumptionError, EventConsumptionMode, EventDescriptor, EventItem, EventStreamMessage,
+    ListEventsParams, McpClient, McpError, PollEventsParams, StreamEventsParams,
 };
 
 const MAX_EVENT_CATALOG_PAGES: usize = 16;
@@ -39,6 +39,7 @@ const MAX_SUMMARY_CHARS: usize = 240;
 const MAX_LABEL_CHARS: usize = 128;
 
 mod shared_poll;
+pub mod source_host;
 pub(crate) use shared_poll::PollGroups;
 
 pub(crate) async fn add_subscription(
@@ -80,6 +81,32 @@ pub(crate) async fn add_subscription(
     .await;
     let _ = client.close().await;
     let descriptor = discovery_result?;
+
+    // Fail closed on explicit exclusive or invalid/unsupported consumption declarations
+    // rather than falling back to legacy per-binding poll/stream workers before `#5476`
+    // connects durable `holon-inbox` fan-out.
+    match descriptor.consumption_declaration() {
+        Ok(None) => {}
+        Ok(Some(decl)) if decl.mode == EventConsumptionMode::Replayable => {}
+        Ok(Some(_)) => {
+            return Err(McpHostError::UnsupportedCapability(format!(
+                "exclusive single-consumer event '{}' cannot start a legacy worker before durable inbox fan-out is enabled",
+                request.event_name
+            )));
+        }
+        Err(EventConsumptionError::UnsupportedVersion { version }) => {
+            return Err(McpHostError::UnsupportedCapability(format!(
+                "event '{}' declares unsupported io.holon.consumption schemaVersion {version}",
+                request.event_name
+            )));
+        }
+        Err(_) => {
+            return Err(McpHostError::UnsupportedCapability(format!(
+                "event '{}' declares invalid io.holon.consumption metadata",
+                request.event_name
+            )));
+        }
+    }
 
     validate_arguments_against_schema(&request.arguments, descriptor.input_schema.as_ref())?;
 
@@ -798,10 +825,10 @@ fn is_get_updates_conflict(error: &McpError) -> bool {
 }
 
 #[derive(Default)]
-struct PollConflictBackoff(u32);
+pub(super) struct PollConflictBackoff(u32);
 
 impl PollConflictBackoff {
-    fn next_delay(&mut self, min_poll_ms: u64, sample: u32) -> Duration {
+    pub(super) fn next_delay(&mut self, min_poll_ms: u64, sample: u32) -> Duration {
         self.0 = self.0.saturating_add(1);
         let base_ms = min_poll_ms.max(1_000);
         let cap_ms = base_ms.max(60_000);

@@ -2657,3 +2657,198 @@ async fn mcp_session_pool_evicts_on_credential_rotation_exclusive_key_and_disabl
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn exclusive_consumption_declaration_fails_closed_without_legacy_worker() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+    let poll_calls_srv = poll_calls.clone();
+
+    let app = Router::new().route(
+        "/mcp",
+        post(move |Json(rpc): Json<Value>| {
+            let poll_calls = poll_calls_srv.clone();
+            async move {
+                let id = rpc["id"].clone();
+                let method = rpc["method"].as_str().unwrap_or("");
+                let body = match method {
+                    "server/discover" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "supportedVersions": ["2026-07-28"],
+                            "capabilities": {
+                                "extensions": { "io.modelcontextprotocol/events": {} }
+                            },
+                            "serverInfo": { "name": "exclusive-guard-test", "version": "1.0.0" }
+                        }
+                    }),
+                    "events/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "events": [
+                                {
+                                    "name": "telegram.bot.updates",
+                                    "delivery": ["poll"],
+                                    "_meta": {
+                                        "io.holon.consumption": {
+                                            "schemaVersion": 1,
+                                            "mode": "exclusive_single_consumer",
+                                            "recovery": "offset"
+                                        }
+                                    }
+                                },
+                                {
+                                    "name": "feishu.chat.messages",
+                                    "delivery": ["poll"],
+                                    "_meta": {
+                                        "io.holon.consumption": {
+                                            "schemaVersion": 2,
+                                            "mode": "exclusive_single_consumer",
+                                            "recovery": "live_only"
+                                        }
+                                    }
+                                },
+                                {
+                                    "name": "github.pr.activity",
+                                    "delivery": ["poll"],
+                                    "_meta": {
+                                        "io.holon.consumption": {
+                                            "schemaVersion": 1,
+                                            "mode": "replayable"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }),
+                    "events/poll" => {
+                        poll_calls.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "events": [],
+                                "cursor": "gh_cur_1",
+                                "hasMore": false,
+                                "nextPollMs": 200
+                            }
+                        })
+                    }
+                    _ => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "method not found" }
+                    }),
+                };
+                (StatusCode::OK, Json(body))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/mcp", listener.local_addr()?);
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut mcp_cfg = ConnectorConfigFile::default();
+    mcp_cfg.instances.insert(
+        "guard-mcp".into(),
+        ConnectorInstanceConfigFile {
+            enabled: true,
+            description: None,
+            transport: ConnectorTransportConfigFile::StreamableHttp { url },
+            credential_profile: None,
+            env: BTreeMap::new(),
+            min_poll_interval_ms: Some(100),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+            idle_ttl_secs: None,
+            session_scope: None,
+            poll_scope: None,
+            exclusive_keys: Vec::new(),
+        },
+    );
+    mcp_cfg.bindings.push(ConnectorBindingConfigFile {
+        agent_id: "default".into(),
+        connector_id: "guard-mcp".into(),
+        events: [
+            "telegram.bot.updates",
+            "feishu.chat.messages",
+            "github.pr.activity",
+        ]
+        .into_iter()
+        .map(|name| McpEventBindingConfigFile {
+            event_name: name.into(),
+            allowed_arguments: BTreeMap::new(),
+            allowed_delivery: vec!["poll".into()],
+        })
+        .collect(),
+        tools: vec![],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.connectors = mcp_cfg;
+    let (host, _base, server) = spawn_server_with_config(config).await?;
+
+    // Explicit v1 exclusive declaration must fail closed before #5476 enables durable fan-out.
+    let err_v1 = host
+        .mcp_add_subscription(
+            "default",
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".into(),
+                connector_id: Some("guard-mcp".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_v1, holon::mcp::McpHostError::UnsupportedCapability(_)),
+        "expected UnsupportedCapability, got {err_v1:?}"
+    );
+
+    // Unsupported schemaVersion must also fail closed without spawning any worker.
+    let err_v2 = host
+        .mcp_add_subscription(
+            "default",
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "feishu.chat.messages".into(),
+                connector_id: Some("guard-mcp".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_v2, holon::mcp::McpHostError::UnsupportedCapability(_)),
+        "expected UnsupportedCapability, got {err_v2:?}"
+    );
+
+    assert!(host.mcp_list_subscriptions("default").await?.is_empty());
+    assert_eq!(poll_calls.load(Ordering::SeqCst), 0);
+
+    // Explicit replayable mode remains unaffected on the existing poll path.
+    let replayable = host
+        .mcp_add_subscription(
+            "default",
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "github.pr.activity".into(),
+                connector_id: Some("guard-mcp".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(replayable.delivery_mode, "poll");
+
+    host.shutdown().await?;
+    server.abort();
+    mock_server.abort();
+    Ok(())
+}
