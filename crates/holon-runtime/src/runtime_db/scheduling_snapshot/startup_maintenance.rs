@@ -8,9 +8,30 @@ use crate::types::{AgentState, AgentStatus};
 
 // Same original business predicates, restricted to the live Wait references.
 // Foreign bodies cannot influence the old same-agent match and are not decoded.
-pub(in crate::runtime_db) const WAIT_TASK_POOL: &str = "SELECT t.payload_json FROM tasks t WHERE EXISTS(SELECT 1 FROM wait_conditions w,json_each(w.wake_sources_json) s WHERE w.status IN ('active','triggered') AND w.agent_id=t.owner_agent_id AND json_extract(s.value,'$.kind')='task_result' AND json_extract(s.value,'$.task_id')=t.task_id)";
-pub(in crate::runtime_db) const WAIT_TRIGGER_POOL: &str = "SELECT t.payload_json FROM external_triggers t WHERE EXISTS(SELECT 1 FROM wait_conditions w,json_each(w.wake_sources_json) s WHERE w.status IN ('active','triggered') AND w.agent_id=t.target_agent_id AND json_extract(s.value,'$.kind')='external_ingress' AND json_extract(s.value,'$.external_trigger_id')=t.external_trigger_id)";
-pub(in crate::runtime_db) const WAIT_TIMER_POOL: &str = "SELECT t.payload_json FROM timers t WHERE EXISTS(SELECT 1 FROM wait_conditions w WHERE w.status IN ('active','triggered') AND w.agent_id=t.agent_id AND w.kind='timer' AND w.subject_ref=t.timer_id)";
+// DISTINCT keeps shared dependencies single-charge. CROSS JOIN keeps the wait
+// keys on the outside of SQLite's lookup loop even without planner statistics.
+pub(in crate::runtime_db) const WAIT_TASK_POOL: &str = "
+    SELECT t.payload_json FROM (
+        SELECT DISTINCT w.agent_id, json_extract(s.value, '$.task_id') AS task_id
+        FROM wait_conditions w, json_each(w.wake_sources_json) s
+        WHERE w.status IN ('active', 'triggered')
+          AND json_extract(s.value, '$.kind') = 'task_result'
+    ) k CROSS JOIN tasks t
+    WHERE t.task_id = k.task_id AND t.owner_agent_id = k.agent_id";
+pub(in crate::runtime_db) const WAIT_TRIGGER_POOL: &str = "
+    SELECT t.payload_json FROM (
+        SELECT DISTINCT w.agent_id, json_extract(s.value, '$.external_trigger_id') AS trigger_id
+        FROM wait_conditions w, json_each(w.wake_sources_json) s
+        WHERE w.status IN ('active', 'triggered')
+          AND json_extract(s.value, '$.kind') = 'external_ingress'
+    ) k CROSS JOIN external_triggers t
+    WHERE t.external_trigger_id = k.trigger_id AND t.target_agent_id = k.agent_id";
+pub(in crate::runtime_db) const WAIT_TIMER_POOL: &str = "
+    SELECT t.payload_json FROM (
+        SELECT DISTINCT agent_id, subject_ref FROM wait_conditions
+        WHERE status IN ('active', 'triggered') AND kind = 'timer'
+    ) k CROSS JOIN timers t
+    WHERE t.timer_id = k.subject_ref AND t.agent_id = k.agent_id";
 struct ScopeMaterial {
     accounting: InputEvidenceScope,
     identity: Option<Arc<crate::types::AgentIdentityRecord>>,
