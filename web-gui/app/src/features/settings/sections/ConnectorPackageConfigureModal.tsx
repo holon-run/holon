@@ -16,7 +16,9 @@ import {
   compatibleBearerProfiles,
   defaultPackageInstanceId,
   isAnonymousPackageAuth,
+  isSupportedPackageAuth,
   packageRequiresBearerAuth,
+  UNSUPPORTED_PACKAGE_AUTH_ERROR,
 } from "./connector-package-helpers";
 
 interface ConnectorPackageConfigureModalProps {
@@ -55,6 +57,10 @@ export function ConnectorPackageConfigureModal({
     () => compatibleBearerProfiles(credentialStore.profiles),
     [credentialStore.profiles],
   );
+
+  // Transition guard: the GUI can only register none/bearer packages; other
+  // auth types are rejected explicitly instead of treated as anonymous.
+  const unsupportedAuth = !isSupportedPackageAuth(pkg.authType);
 
   const [connectorId, setConnectorId] = useState(() =>
     defaultPackageInstanceId(pkg.id, existingConnectorIds),
@@ -106,6 +112,8 @@ export function ConnectorPackageConfigureModal({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError(undefined);
+    // Unsupported auth is rejected here even if the disabled submit button is
+    // bypassed; it must never register as an anonymous instance.
     const built = buildPackageInstanceDefinition({
       connectorId,
       pkg,
@@ -113,7 +121,11 @@ export function ConnectorPackageConfigureModal({
       description,
     });
     if (!built.definition) {
-      setFormError(built.error ?? t("settings.connectors.package.invalidDefinition"));
+      setFormError(
+        built.error === UNSUPPORTED_PACKAGE_AUTH_ERROR
+          ? t("settings.connectors.package.unsupportedAuthRejection", { authType: pkg.authType })
+          : (built.error ?? t("settings.connectors.package.invalidDefinition")),
+      );
       return;
     }
     try {
@@ -158,6 +170,14 @@ export function ConnectorPackageConfigureModal({
         <form className="connector-modal-form" onSubmit={(event) => void handleSubmit(event)}>
           <div className="modal-body">
             {formError ? <div className="settings-error-banner">{formError}</div> : null}
+
+            {unsupportedAuth ? (
+              <div className="settings-error-banner">
+                {t("settings.connectors.package.unsupportedAuthRejection", {
+                  authType: pkg.authType,
+                })}
+              </div>
+            ) : null}
 
             <div className="settings-provider-title">
               <Badge tone={pkg.source === "official" ? "accent" : "neutral"}>
@@ -277,7 +297,7 @@ export function ConnectorPackageConfigureModal({
             <Button type="button" variant="secondary" disabled={busy} onClick={onClose}>
               {t("common.cancel")}
             </Button>
-            <Button type="submit" variant="accent" disabled={busy}>
+            <Button type="submit" variant="accent" disabled={busy || unsupportedAuth}>
               {saving ? t("settings.connectors.package.saving") : t("settings.connectors.package.saveAction")}
             </Button>
           </div>

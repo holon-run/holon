@@ -51,7 +51,29 @@ function billingEntry() {
   };
 }
 
-function packageDto(version: string, baseUrl: string) {
+function catalogWith(versions: { version: string; baseUrl: string; authType: string }[]) {
+  return {
+    origin: "https://holon.run",
+    connectors: [
+      {
+        id: "billing",
+        name: "Billing API",
+        summary: "Invoices and payments",
+        latest_version: versions[versions.length - 1]?.version ?? "1.0.0",
+        versions: versions.map((entry) => ({
+          version: entry.version,
+          protocol: "openapi3",
+          base_url: entry.baseUrl,
+          auth_type: entry.authType,
+          capabilities: ["http", "openapi3"],
+          operations: [{ method: "GET", path: "/invoices", operation_id: "listInvoices" }],
+        })),
+      },
+    ],
+  };
+}
+
+function packageDto(version: string, baseUrl: string, authType = "bearer") {
   return {
     source: "official",
     id: "billing",
@@ -60,7 +82,7 @@ function packageDto(version: string, baseUrl: string) {
     summary: "Invoices and payments",
     protocol: "openapi3",
     base_url: baseUrl,
-    auth_type: "bearer",
+    auth_type: authType,
     capabilities: ["http", "openapi3"],
     files: 3,
     installed_at: "2026-12-15T10:00:00Z",
@@ -123,6 +145,7 @@ interface RecordedRequest {
 interface HarnessOptions {
   connector?: () => unknown;
   packages?: unknown[];
+  catalog?: () => unknown;
   credentialStore?: CredentialStoreState;
   onSwitch?: (
     endpoint: "upgrade" | "rollback",
@@ -150,7 +173,7 @@ async function mountModal(options: HarnessOptions = {}) {
       });
     }
     if (url === `${control}/connector-packages/catalog?id=billing` && method === "GET") {
-      return Response.json(billingEntry());
+      return Response.json((options.catalog ?? billingEntry)());
     }
     if (url === `${control}/connectors/billing/upgrade` && method === "POST") {
       const result = options.onSwitch?.("upgrade", body!);
@@ -603,5 +626,185 @@ describe("ConnectorVersionSwitchModal", () => {
     expect(modal.container.textContent).not.toContain("Change preview");
     expect(modal.onCommitted).not.toHaveBeenCalled();
     expect(modal.button("Preview changes")).toBeTruthy();
+  });
+
+  it("rejects confirming an upgrade whose target uses unsupported auth, before and after preview", async () => {
+    const modal = await mountModal({
+      packages: [
+        packageDto("1.0.0", "https://billing.example"),
+        packageDto("2.0.0", "https://billing-v2.example", "oauth"),
+      ],
+      catalog: () =>
+        catalogWith([
+          { version: "1.0.0", baseUrl: "https://billing.example", authType: "bearer" },
+          { version: "2.0.0", baseUrl: "https://billing-v2.example", authType: "oauth" },
+          { version: "3.0.0", baseUrl: "https://billing-v3.example", authType: "oauth" },
+        ]),
+      onSwitch: (_endpoint, body) => {
+        if (!body.confirm) {
+          return {
+            body: {
+              committed: false,
+              ...switchDiffBody({
+                to_version: "3.0.0",
+                target_change: {
+                  from: "https://billing.example",
+                  to: "https://billing-v3.example",
+                },
+                auth_change: { from: "bearer", to: "oauth" },
+                newly_covered_operations: [],
+              }),
+              confirmations_required: {
+                target: true,
+                auth: true,
+                credential: false,
+                allow_operations: [],
+              },
+            },
+          };
+        }
+        return { status: 400, body: { error: "unexpected commit" } };
+      },
+    });
+
+    // Both catalog upgrade targets use unsupported auth; the rejection shows
+    // before any preview, with the newest version selected by default.
+    expect(modal.container.textContent).toContain("Current v1.0.0");
+    expect(modal.container.textContent).toContain(
+      "This GUI cannot confirm a version switch involving auth type oauth during the transition",
+    );
+
+    // Read-only preview still works.
+    await modal.click("Preview changes");
+    expect(modal.container.textContent).toContain("Change preview");
+    expect(modal.container.textContent).toContain("Auth type: bearer → oauth");
+
+    // Granting every required confirmation still leaves commit disabled.
+    const confirmButton = modal.button("Confirm and switch");
+    await modal.toggleByLabel(
+      "I confirm the target address changes to https://billing-v3.example",
+    );
+    await modal.toggleByLabel("I confirm the auth type changes to oauth");
+    expect(confirmButton.disabled).toBe(true);
+
+    // Selecting another unsupported target keeps the rejection after the plan
+    // reset; it cannot be laundered through preview or selection changes.
+    await modal.selectOption("2.0.0");
+    expect(modal.container.textContent).toContain(
+      "This GUI cannot confirm a version switch involving auth type oauth during the transition",
+    );
+    expect(modal.container.textContent).not.toContain("Change preview");
+
+    // Only the read-only preview request was ever sent.
+    expect(modal.switchRequests()).toHaveLength(1);
+    expect(modal.switchRequests().filter((request) => request.body?.confirm)).toHaveLength(0);
+  });
+
+  it("rejects a same-type switch between unsupported auth versions even without an auth change", async () => {
+    const modal = await mountModal({
+      connector: () => connectorDetail({ credentialProfile: null }),
+      packages: [packageDto("1.0.0", "https://billing.example", "oauth")],
+      catalog: () =>
+        catalogWith([
+          { version: "1.0.0", baseUrl: "https://billing.example", authType: "oauth" },
+          { version: "2.0.0", baseUrl: "https://billing-v2.example", authType: "oauth" },
+        ]),
+      onSwitch: (_endpoint, body) => {
+        if (!body.confirm) {
+          return {
+            body: {
+              committed: false,
+              ...switchDiffBody({
+                target_change: null,
+                auth_change: null,
+                newly_covered_operations: [],
+              }),
+              confirmations_required: {
+                target: false,
+                auth: false,
+                credential: false,
+                allow_operations: [],
+              },
+            },
+          };
+        }
+        return { status: 400, body: { error: "unexpected commit" } };
+      },
+    });
+
+    // The pinned current version already uses unsupported auth.
+    expect(modal.container.textContent).toContain(
+      "This GUI cannot confirm a version switch involving auth type oauth during the transition",
+    );
+
+    await modal.click("Preview changes");
+    expect(modal.container.textContent).toContain("Change preview");
+
+    // The plan itself requires no confirmations; the auth guard is the only
+    // gate and keeps the commit disabled.
+    const confirmButton = modal.button("Confirm and switch");
+    expect(confirmButton.disabled).toBe(true);
+
+    expect(modal.switchRequests()).toHaveLength(1);
+    expect(modal.switchRequests().filter((request) => request.body?.confirm)).toHaveLength(0);
+  });
+
+  it("rejects rolling back to an installed version with unsupported auth", async () => {
+    const modal = await mountModal({
+      connector: () => connectorDetail({ version: "2.0.0" }),
+      packages: [
+        packageDto("1.0.0", "https://billing.example", "oauth"),
+        packageDto("2.0.0", "https://billing-v2.example"),
+      ],
+      catalog: () =>
+        catalogWith([
+          { version: "1.0.0", baseUrl: "https://billing.example", authType: "oauth" },
+          { version: "2.0.0", baseUrl: "https://billing-v2.example", authType: "bearer" },
+        ]),
+      onSwitch: (endpoint, body) => {
+        expect(endpoint).toBe("rollback");
+        if (!body.confirm) {
+          return {
+            body: {
+              committed: false,
+              ...switchDiffBody({
+                from_version: "2.0.0",
+                to_version: "1.0.0",
+                target_change: {
+                  from: "https://billing-v2.example",
+                  to: "https://billing.example",
+                },
+                auth_change: { from: "bearer", to: "oauth" },
+                newly_covered_operations: [],
+              }),
+              confirmations_required: {
+                target: true,
+                auth: true,
+                credential: false,
+                allow_operations: [],
+              },
+            },
+          };
+        }
+        return { status: 400, body: { error: "unexpected commit" } };
+      },
+    });
+
+    expect(modal.container.textContent).toContain("Current v2.0.0");
+    expect(modal.container.textContent).toContain("v1.0.0 · oauth · https://billing.example");
+    expect(modal.container.textContent).toContain(
+      "This GUI cannot confirm a version switch involving auth type oauth during the transition",
+    );
+
+    await modal.click("Preview changes");
+    const confirmButton = modal.button("Confirm and switch");
+    await modal.toggleByLabel(
+      "I confirm the target address changes to https://billing.example",
+    );
+    await modal.toggleByLabel("I confirm the auth type changes to oauth");
+    expect(confirmButton.disabled).toBe(true);
+
+    expect(modal.switchRequests()).toHaveLength(1);
+    expect(modal.switchRequests().filter((request) => request.body?.confirm)).toHaveLength(0);
   });
 });

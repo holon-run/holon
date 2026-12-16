@@ -23,6 +23,7 @@ import {
   requiredSwitchConfirmations,
   rollbackTargets,
   switchPlanSnapshot,
+  unsupportedSwitchAuthType,
   upgradeTargets,
   type SwitchConfirmationDraft,
   type SwitchPlanSnapshot,
@@ -47,6 +48,8 @@ type SwitchMode = "upgrade" | "rollback";
  * The plan phase never installs or switches anything; the commit phase sends
  * only the confirmations the operator actually granted. A concurrent change to
  * the instance invalidates the preview and requires a fresh review.
+ * During the transition, auth the GUI cannot confirm (anything but none or
+ * bearer) is rejected without sending a commit request.
  */
 export function ConnectorVersionSwitchModal({
   connectorId,
@@ -127,6 +130,25 @@ export function ConnectorVersionSwitchModal({
   const rollbackOptions = rollbackTargets(detailPkg, packages);
   const bearerProfiles = compatibleBearerProfiles(credentialStore.profiles);
 
+  // Transition guard derived from the reviewed versions themselves, not from
+  // the diff: a same-type switch without an authChange is still rejected, and
+  // the rejection survives previews and target selection changes.
+  const currentInstalledPkg = detailPkg
+    ? (packages.find(
+        (item) =>
+          item.source === detailPkg.source &&
+          item.id === detailPkg.id &&
+          item.version === detailPkg.version,
+      ) ?? null)
+    : null;
+  const currentAuthType =
+    currentInstalledPkg?.authType ?? plan?.diff.authChange?.from ?? null;
+  const targetAuthType =
+    mode === "upgrade"
+      ? (upgradeOptions.find((entry) => entry.version === selectedTarget)?.authType ?? null)
+      : (rollbackOptions.find((entry) => entry.version === selectedTarget)?.authType ?? null);
+  const unsupportedAuth = unsupportedSwitchAuthType(currentAuthType, targetAuthType);
+
   function resetPlan() {
     setPlan(null);
     setPlanSnapshot(null);
@@ -176,6 +198,7 @@ export function ConnectorVersionSwitchModal({
         confirm: false,
         draft: emptySwitchConfirmationDraft(),
       });
+      if (!request) return;
       const result =
         mode === "upgrade"
           ? await client.upgradeConnectorPackage(connectorId, request)
@@ -214,7 +237,19 @@ export function ConnectorVersionSwitchModal({
         diff: plan.diff,
         confirmations: plan.confirmationsRequired,
         draft: reviewedDraft,
+        currentAuthType,
+        targetAuthType,
       });
+      if (!request) {
+        // Defense in depth: the confirm action is already disabled; a
+        // confirming request is never sent for auth the GUI cannot confirm.
+        setCommitError(
+          t("settings.connectors.version.unsupportedAuthRejection", {
+            authType: unsupportedAuth ?? "",
+          }),
+        );
+        return;
+      }
       const result =
         mode === "upgrade"
           ? await client.upgradeConnectorPackage(connectorId, request)
@@ -251,7 +286,12 @@ export function ConnectorVersionSwitchModal({
 
   const required = requiredSwitchConfirmations(plan?.confirmationsRequired);
   const busy = planLoading || commitLoading;
-  const canConfirm = Boolean(plan && !plan.committed && canCommitSwitch(plan.confirmationsRequired, draft));
+  const canConfirm = Boolean(
+    plan &&
+      !plan.committed &&
+      !unsupportedAuth &&
+      canCommitSwitch(plan.confirmationsRequired, draft),
+  );
   const targetOptions =
     mode === "upgrade"
       ? upgradeOptions.map((entry) => ({
@@ -331,6 +371,14 @@ export function ConnectorVersionSwitchModal({
                     {t("settings.connectors.version.currentBadge", { version: currentVersion })}
                   </Badge>
                 </div>
+
+                {unsupportedAuth ? (
+                  <div className="settings-error-banner">
+                    {t("settings.connectors.version.unsupportedAuthRejection", {
+                      authType: unsupportedAuth,
+                    })}
+                  </div>
+                ) : null}
 
                 <div className="settings-inline-actions">
                   <Button

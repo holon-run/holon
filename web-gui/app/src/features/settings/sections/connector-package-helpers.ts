@@ -15,6 +15,36 @@ export function isAnonymousPackageAuth(authType: string): boolean {
   return authType === "none";
 }
 
+/**
+ * Transition guard: auth types this GUI can configure and confirm today.
+ * Any other auth type must be rejected explicitly instead of silently
+ * behaving like an anonymous package.
+ */
+export const SUPPORTED_PACKAGE_AUTH_TYPES: readonly string[] = ["none", "bearer"];
+
+export function isSupportedPackageAuth(authType: string): boolean {
+  return SUPPORTED_PACKAGE_AUTH_TYPES.includes(authType);
+}
+
+/** Sentinel error for packages whose auth type the GUI cannot configure yet. */
+export const UNSUPPORTED_PACKAGE_AUTH_ERROR = "unsupported_package_auth_type";
+
+/**
+ * Transition guard for version switches: both the pinned current version and
+ * the selected target must use GUI-configurable auth before a confirming
+ * request can be built. Returns the offending auth type, or null when the
+ * switch is confirmable. A same-type switch without an authChange is checked
+ * the same way; auth types the GUI cannot observe stay backend-authoritative.
+ */
+export function unsupportedSwitchAuthType(
+  currentAuthType: string | null | undefined,
+  targetAuthType: string | null | undefined,
+): string | null {
+  if (currentAuthType && !isSupportedPackageAuth(currentAuthType)) return currentAuthType;
+  if (targetAuthType && !isSupportedPackageAuth(targetAuthType)) return targetAuthType;
+  return null;
+}
+
 export function packageRequiresBearerAuth(authType: string): boolean {
   return authType === "bearer";
 }
@@ -70,6 +100,10 @@ export function buildPackageInstanceDefinition(input: {
   const connectorId = input.connectorId.trim();
   const idError = validateConnectorId(connectorId);
   if (idError) return { connectorId, error: idError };
+  // Unsupported auth must never fall through as an anonymous registration.
+  if (!isSupportedPackageAuth(input.pkg.authType)) {
+    return { connectorId, error: UNSUPPORTED_PACKAGE_AUTH_ERROR };
+  }
   const profile = (input.credentialProfile ?? "").trim();
   if (packageRequiresBearerAuth(input.pkg.authType) && !profile) {
     return {
@@ -194,7 +228,14 @@ export function buildSwitchRequest(input: {
   diff?: ConnectorSwitchDiff | null;
   confirmations?: ConnectorSwitchConfirmations | null;
   draft: SwitchConfirmationDraft;
-}): ConnectorSwitchRequest {
+  currentAuthType?: string | null;
+  targetAuthType?: string | null;
+}): ConnectorSwitchRequest | null {
+  // A confirming request is never built for auth the GUI cannot confirm;
+  // previews stay read-only and unaffected.
+  if (input.confirm && unsupportedSwitchAuthType(input.currentAuthType, input.targetAuthType)) {
+    return null;
+  }
   if (!input.confirm) {
     return { to: input.targetVersion, latest: input.latest ?? false, confirm: false };
   }

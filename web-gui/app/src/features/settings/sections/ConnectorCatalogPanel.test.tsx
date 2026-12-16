@@ -424,6 +424,40 @@ describe("ConnectorCatalogPanel", () => {
     );
   });
 
+  it("rejects configuring an unsupported auth type instead of treating it as none", async () => {
+    const panel = await mountPanel({
+      packages: [packageDto({ id: "social", auth_type: "oauth", name: "Social API" })],
+    });
+
+    // Read-only display of the installed package stays available.
+    expect(panel.container.textContent).toContain("social");
+
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain(
+      "This GUI cannot configure auth type oauth during the transition",
+    );
+    expect(dialog.textContent).toContain(
+      "Only none and bearer packages can register instances"
+    );
+
+    const register = Array.from(dialog.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Register instance",
+    )!;
+    expect(register.disabled).toBe(true);
+
+    // A direct form submission (e.g. Enter key) never reaches the host.
+    const form = dialog.querySelector("form")!;
+    expect(dialog.querySelectorAll(".settings-error-banner")).toHaveLength(1);
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // The submit handler ran and surfaced the mapped rejection error.
+    expect(dialog.querySelectorAll(".settings-error-banner")).toHaveLength(2);
+    expect(panel.requests.some((request) => request.method === "PUT")).toBe(false);
+  });
+
   it("suggests a non-conflicting instance id instead of taking over an existing connector", async () => {
     const panel = await mountPanel({
       packages: [packageDto()],

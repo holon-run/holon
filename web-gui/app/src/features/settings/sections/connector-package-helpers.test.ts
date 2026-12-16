@@ -14,11 +14,14 @@ import {
   compatibleBearerProfiles,
   defaultPackageInstanceId,
   emptySwitchConfirmationDraft,
+  isSupportedPackageAuth,
   isSwitchPlanStale,
   packageDefinitionOf,
   rollbackTargets,
   switchPlanSnapshot,
+  unsupportedSwitchAuthType,
   upgradeTargets,
+  UNSUPPORTED_PACKAGE_AUTH_ERROR,
 } from "./connector-package-helpers";
 
 const billingCatalogEntry: ConnectorCatalogEntry = {
@@ -114,6 +117,34 @@ describe("connector package helpers", () => {
       enabled: true,
     });
     expect(built.definition).not.toHaveProperty("credential_profile");
+  });
+
+  it("rejects auth types the GUI cannot configure instead of treating them as none", () => {
+    expect(isSupportedPackageAuth("none")).toBe(true);
+    expect(isSupportedPackageAuth("bearer")).toBe(true);
+    expect(isSupportedPackageAuth("oauth")).toBe(false);
+    expect(isSupportedPackageAuth("apikey")).toBe(false);
+
+    const pkg = installed({ authType: "oauth" });
+    const withProfile = buildPackageInstanceDefinition({
+      connectorId: "social",
+      pkg,
+      credentialProfile: "any-profile",
+    });
+    expect(withProfile.error).toBe(UNSUPPORTED_PACKAGE_AUTH_ERROR);
+    expect(withProfile.definition).toBeUndefined();
+
+    // Without any profile the package still never registers as anonymous.
+    const anonymousLooking = buildPackageInstanceDefinition({ connectorId: "social", pkg });
+    expect(anonymousLooking.error).toBe(UNSUPPORTED_PACKAGE_AUTH_ERROR);
+    expect(anonymousLooking.definition).toBeUndefined();
+
+    expect(
+      buildPackageInstanceDefinition({
+        connectorId: "social",
+        pkg: installed({ authType: "apikey" }),
+      }).definition,
+    ).toBeUndefined();
   });
 
   it("rejects invalid connector ids and suggests non-conflicting instance ids", () => {
@@ -216,15 +247,88 @@ describe("connector package helpers", () => {
     });
 
     // Once a compatible profile exists, a commit never silently swaps it.
+    const noCredentialConfirm = buildSwitchRequest({
+      targetVersion: "2.0.0",
+      confirm: true,
+      diff,
+      confirmations: { ...confirmations, credential: false },
+      draft: complete,
+    });
+    expect(noCredentialConfirm).not.toBeNull();
+    expect(noCredentialConfirm?.credential).toBeUndefined();
+  });
+
+  it("never builds a confirming switch request for unsupported auth, with or without an auth change", () => {
+    expect(unsupportedSwitchAuthType("none", "bearer")).toBeNull();
+    expect(unsupportedSwitchAuthType(null, null)).toBeNull();
+    // Same unsupported type on both sides: no authChange, still rejected.
+    expect(unsupportedSwitchAuthType("oauth", "oauth")).toBe("oauth");
+    expect(unsupportedSwitchAuthType("none", "oauth")).toBe("oauth");
+    expect(unsupportedSwitchAuthType("oauth", "none")).toBe("oauth");
+
+    const confirmations: ConnectorSwitchConfirmations = {
+      target: true,
+      auth: false,
+      credential: false,
+      allowOperations: [],
+    };
+    const sameTypeDiff: ConnectorSwitchDiff = {
+      connectorId: "social",
+      fromVersion: "1.0.0",
+      toVersion: "2.0.0",
+      targetChange: { from: "https://social.example", to: "https://social-v2.example" },
+      authChange: null,
+      operationsAdded: [],
+      operationsRemoved: [],
+      operationsChanged: [],
+      newlyCoveredOperations: [],
+      grantsBecomingInert: [],
+      bindings: [],
+    };
+    const draft = emptySwitchConfirmationDraft();
+
+    // Previews stay read-only for unsupported auth.
+    expect(
+      buildSwitchRequest({
+        targetVersion: "2.0.0",
+        confirm: false,
+        draft,
+        currentAuthType: "oauth",
+        targetAuthType: "oauth",
+      }),
+    ).toEqual({ to: "2.0.0", latest: false, confirm: false });
+
+    // A confirming request cannot be built, even without an authChange.
     expect(
       buildSwitchRequest({
         targetVersion: "2.0.0",
         confirm: true,
-        diff,
-        confirmations: { ...confirmations, credential: false },
-        draft: complete,
-      }).credential,
-    ).toBeUndefined();
+        diff: sameTypeDiff,
+        confirmations,
+        draft: { ...draft, confirmTarget: true },
+        currentAuthType: "oauth",
+        targetAuthType: "oauth",
+      }),
+    ).toBeNull();
+
+    // Supported auth still builds the exact confirming request.
+    expect(
+      buildSwitchRequest({
+        targetVersion: "2.0.0",
+        confirm: true,
+        diff: sameTypeDiff,
+        confirmations,
+        draft: { ...draft, confirmTarget: true },
+        currentAuthType: "bearer",
+        targetAuthType: "none",
+      }),
+    ).toEqual({
+      to: "2.0.0",
+      latest: false,
+      confirm: true,
+      allowOperations: [],
+      confirmTarget: "https://social-v2.example",
+    });
   });
 
   it("invalidates a reviewed plan when the instance moved", () => {
