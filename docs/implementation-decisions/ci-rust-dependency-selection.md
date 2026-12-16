@@ -44,8 +44,11 @@ snapshot validation is available through `make snapshots-check`.
 
 Changes confined to runtime test files with a single explicit compile
 group select that group on PRs. Edited tests are resolved against its compiled
-inventory. Main pushes skip those tests. The selector reads the existing
-module cfg in source. Shared fixtures, module declarations, sources with
-ambiguous ownership, and mixed scopes follow the conservative selection.
+inventory. Main pushes skip those tests. The selector follows external module
+declarations through parent files to find both a test gate and a single
+compile group. It recognizes ordinary Rust module paths, local literal
+`#[path]` overrides and sibling `foo_tests.rs` declared in `foo.rs`.
+Shared fixtures without a unique group, `mod.rs` edits, `include!` fragments,
+ambiguous ownership and mixed scopes keep the broader selection.
 The matrix keeps the established shard names and memory budgets. Nightly
 and manual runs still build and test the complete set.

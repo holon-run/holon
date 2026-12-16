@@ -66,6 +66,88 @@ class MainImageTests(unittest.TestCase):
             self.assertFalse(selection.skip_main_image("base"))
 
 
+class RustTestLayoutTests(unittest.TestCase):
+    def test_layout_cli_checks_new_names_in_the_whole_pr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(os.environ, GIT_DIR=str(root / ".git"), GIT_WORK_TREE=directory)
+
+            def git(*args):
+                run(["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org",
+                     "-c", "commit.gpgsign=false", *args], cwd=root, env=env,
+                    capture_output=True, check=True)
+
+            def commit(files):
+                for name, body in files.items():
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(body)
+                git("add", ".")
+                git("commit", "-m", "layout")
+
+            def check(base):
+                return run([sys.executable, selection.__file__, "check-layout", base],
+                           env=env, capture_output=True, text=True)
+
+            git("init")
+            old = "#[test]\nfn existing() {}"
+            commit({"src/main.rs": old})
+            commit({
+                "src/main.rs": "#[cfg(test)] mod tests;\n#[test]\nfn existing() { f(); }",
+                "src/main/tests.rs": old,
+                "crates/demo/src/foo_tests.rs": old,
+                "crates/demo/src/foo/tests/case.rs": old,
+                "crates/demo/tests/client.rs": old,
+                "crates/demo/src/lib.rs": '/// #[test] fn example() {}\n'
+                                          'const SAMPLE: &str = r#"#[test] fn sample() {}"#;',
+            })
+            result = check("HEAD^")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            commit({
+                "src/main.rs": old + "\nmod more { #[test] fn existing() {} }",
+                "crates/demo/src/foo.rs": '#[cfg(test)]\nmod tests {\n'
+                                          '    #[tokio::test(flavor = "current_thread")]\n'
+                                          '    #[ignore]\n    async fn new_case() {}\n}',
+                "src/tail.rs": "#[cfg(test)]\n#[test] fn direct() {}",
+            })
+            result = check("HEAD~2")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("src/main.rs:3: move new test existing", result.stderr)
+            self.assertIn("src/tail.rs:2: move new test direct", result.stderr)
+            self.assertIn("crates/demo/src/foo.rs:2: move new module tests", result.stderr)
+            self.assertIn("crates/demo/src/foo.rs:3: move new test new_case", result.stderr)
+            self.assertNotIn("sample", result.stderr)
+
+    def test_only_unambiguous_test_gates_narrow_scope(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(selection, "ROOT", Path(directory)):
+            path = Path("crates/holon-runtime/src/host/tests/example.rs")
+            source = selection.ROOT / path
+            source.parent.mkdir(parents=True)
+            source.touch()
+            host = source.parents[2] / "host.rs"
+            host.write_text("#[cfg(test)]\npub(crate) mod tests;\n")
+            parent = source.parent / "mod.rs"
+            gate = '#[cfg(holon_lib_test_shard = "d")]\nmod example;\n'
+            parent.write_text(gate)
+            self.assertEqual(selection.runtime_test_group(path), "d")
+            for body in (
+                "mod example;\n",
+                gate + "mod example;\n",
+                gate + gate.replace('"d"', '"b"'),
+                '/*\n' + gate + '*/\n',
+                '#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-a"))]\n'
+                'mod example;\n',
+                '#[cfg(holon_lib_test_shard = "d")]\n#[path = "other.rs"]\nmod example;\n',
+                'include!("example.rs");\n',
+            ):
+                with self.subTest(body=body):
+                    parent.write_text(body)
+                    self.assertIsNone(selection.runtime_test_group(path))
+            parent.write_text(gate)
+            host.write_text("mod tests;\n")
+            self.assertIsNone(selection.runtime_test_group(path))
+
+
 class RustSelectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -139,6 +221,10 @@ class RustSelectionTests(unittest.TestCase):
 
     def test_runtime_unit_files_follow_explicit_module_gates(self):
         for paths, groups, jobs in (
+            (["runtime/tests/turns/wait_for_last_brief_at.rs"], ["a"], ["lib-a"]),
+            (["runtime/mutation_owner_tests/input_recovery.rs"], ["a"], ["lib-a"]),
+            (["host/tests/listen_first_tests.rs"], ["d"], ["lib-b"]),
+            (["runtime_db/input_evidence_snapshot_tests.rs"], ["b"], ["lib-b"]),
             (["runtime/tests/scheduler.rs"], ["a"], ["lib-a"]),
             (["runtime_db/reader_pool_tests.rs"], ["b"], ["lib-b"]),
             (["worktree_tests.rs"], ["d"], ["lib-b"]),
@@ -161,6 +247,8 @@ class RustSelectionTests(unittest.TestCase):
             "src/main.rs",
             "crates/holon-runtime/src/runtime/tests/support.rs",
             "crates/holon-runtime/src/runtime/tests/runtime_state.rs",
+            "crates/holon-runtime/src/host/tests/startup_owner_discovery_tests.rs",
+            "crates/holon-runtime/src/host/tests/mod.rs",
             "crates/holon-runtime/src/runtime_db/test_support/task_fixture_tests.rs",
             "crates/holon-runtime/src/runtime_db/tests.rs",
             "crates/holon-runtime/src/runtime_db/missing_tests.rs",

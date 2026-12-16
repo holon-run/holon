@@ -177,6 +177,22 @@ current source of truth.
   retiring that behavior. Use the [testing guide](docs/testing/README.md) to
   review one group at a time; there is no test-count or deletion quota.
 
+### Rust Test Organization
+
+- Put new Rust unit tests in dedicated files. For `foo.rs` or `foo/mod.rs`,
+  use `foo/tests.rs`, `foo/*_tests.rs`, or `foo/tests/*.rs`. Keep the module
+  declaration and necessary test hooks next to the implementation.
+- Reuse the existing test module when possible. Before adding a case to an
+  inline module, extract that module to a file, keeping its name, visibility
+  and `cfg` gates. Leave unrelated legacy tests alone. Use child-module access
+  instead of exposing private production APIs for tests.
+- Put integration tests in the owning crate's `tests/`. Reserve root `tests/`
+  for application and cross-crate contracts.
+- Preserve runtime shard ownership and Core/Full selection. Follow the
+  [Rust test file guide](docs/testing/README.md#rust-test-files) and run
+  `python3 scripts/ci_rust_selection.py check-layout "$(git merge-base origin/main HEAD)"`
+  on committed changes before submitting a Rust PR.
+
 ## Commit & Pull Request Guidelines
 
 - Use clear conventional commit prefixes: `feat:`, `fix:`, `docs:`, `refactor:`,
