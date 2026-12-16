@@ -289,6 +289,8 @@ holon agent delete reviewer --yes
 无活动引用或移除意图，目录与新鲜 Git 清单均确认缺失。冲突时只读核对各 ID、
 占用时序、登记路径及 `git worktree list --porcelain`。相同请求重放仅返回原决定；
 消费前证据变化会再次停住。请查删除状态确认是否完成。
+若 `workspace_resume.invalidated_at` 有值，则决定已失效，重放不能恢复本作业。
+如需重新发起删除，先用 `--resolve abandon` 放弃已停住的作业，将身份恢复为 `Active`。
 
 传入 `--expected-incarnation <N>` 会走共享的 incarnation 围栏安全清理路径，其入口、
 持久化删除作业和幂等语义与 `DeleteAgent` 工具一致。若目标当前的 incarnation 与 `N`

@@ -306,6 +306,9 @@ both on disk and in a fresh Git inventory. On conflict, check the exact IDs,
 occupancy times, registered path and `git worktree list --porcelain` read-only.
 Replaying the same decision returns its receipt; changed evidence before
 consumption parks the job again. Check deletion status for completion.
+If `workspace_resume.invalidated_at` is set, the decision is no longer valid.
+Replaying it cannot resume this job. Use `--resolve abandon` to return the
+stopped identity to `Active` before considering a new deletion.
 
 Pass `--expected-incarnation <N>` to select the shared generation-fenced safe
 cleanup path. It uses the same entry point, durable deletion job, and

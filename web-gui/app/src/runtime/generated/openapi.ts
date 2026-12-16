@@ -1476,7 +1476,7 @@ export interface paths {
         put?: never;
         /**
          * Resolve stopped agent deletion
-         * @description Abandon returns a stopped identity to active. Quarantine preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Operator control only; no agent tool.
+         * @description Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Operator control only; no agent tool.
          */
         post: operations["resolveAgentDeletion"];
         delete?: never;
