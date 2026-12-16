@@ -7,7 +7,7 @@ pub use holon_storage::usage::{
     UsageAttemptOutcome, UsageAttemptRecord, UsageDayTotal, UsageTokenCounts,
 };
 
-use super::RuntimeDb;
+use super::{write_queue::RuntimeDbWriteContext, RuntimeDb};
 
 impl RuntimeDb {
     /// Append attempt rows to the usage ledger.
@@ -19,8 +19,16 @@ impl RuntimeDb {
         if records.is_empty() {
             return Ok(());
         }
-        let connection = self.connection()?;
-        holon_storage::usage::append_usage_attempts(&connection, records)
+        let mut context =
+            RuntimeDbWriteContext::sync("runtime_db.usage_attempts", "usage_attempts");
+        if let Some(agent_id) = records.first().map(|record| record.agent_id.as_str()) {
+            if records.iter().all(|record| record.agent_id == agent_id) {
+                context = context.with_agent_id(agent_id);
+            }
+        }
+        self.transaction_with_context(context, |tx| {
+            holon_storage::usage::append_usage_attempts(tx, records)
+        })
     }
 
     pub fn usage_daily_totals(
@@ -29,15 +37,20 @@ impl RuntimeDb {
         from_day: NaiveDate,
         to_day: NaiveDate,
     ) -> Result<Vec<UsageDayTotal>> {
-        let connection = self.connection()?;
-        holon_storage::usage::usage_daily_totals(&connection, agent_id, from_day, to_day)
+        self.with_read(|connection| {
+            holon_storage::usage::usage_daily_totals(connection, agent_id, from_day, to_day)
+        })
     }
 
     pub fn usage_attempt_count(&self, agent_id: Option<&str>) -> Result<u64> {
-        let connection = self.connection()?;
-        holon_storage::usage::usage_attempt_count(&connection, agent_id)
+        self.with_read(|connection| holon_storage::usage::usage_attempt_count(connection, agent_id))
     }
 }
+
+#[cfg(holon_lib_test_shard = "b")]
+#[cfg(test)]
+#[path = "usage/writer_queue_tests.rs"]
+mod writer_queue_tests;
 
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]

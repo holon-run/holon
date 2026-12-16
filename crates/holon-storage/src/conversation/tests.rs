@@ -56,3 +56,97 @@ fn transcript_activity_source_classifies_every_entry_kind_explicitly() {
         "unregistered kinds must stay outside the closed vocabulary"
     );
 }
+
+#[test]
+fn bump_source_revision_uses_partial_activity_seq_index_and_assigns_monotonic_seq() -> Result<()> {
+    let mut connection = Connection::open_in_memory()?;
+    crate::migrations::migrate(&mut connection, |_, _| Ok(()))?;
+
+    let plan_details = |sql: &str, bind: &[&dyn rusqlite::ToSql]| -> Result<Vec<String>> {
+        let mut stmt = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let rows = stmt.query_map(bind, |row| row.get::<_, String>(3))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    };
+
+    let insert_params: &[&dyn rusqlite::ToSql] = &[
+        &"tool",
+        &"exec-1",
+        &"agent-a",
+        &"turn-1",
+        &"2026-12-16T00:00:00.000Z",
+    ];
+    let update_params: &[&dyn rusqlite::ToSql] = &[
+        &"tool",
+        &"exec-1",
+        &"turn-1",
+        &2_i64,
+        &"2026-12-16T00:00:01.000Z",
+    ];
+    for (label, sql, bind) in [
+        ("insert", INSERT_SOURCE_REVISION_SQL, insert_params),
+        ("update", UPDATE_SOURCE_REVISION_SQL, update_params),
+    ] {
+        let details = plan_details(sql, bind)?;
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("idx_conversation_sources_activity_seq")),
+            "{label}: expected partial index idx_conversation_sources_activity_seq in plan: {details:?}"
+        );
+        assert!(
+            !details
+                .iter()
+                .any(|detail| detail.contains("idx_conversation_sources_agent_turn_activity")),
+            "{label}: must not full-scan idx_conversation_sources_agent_turn_activity: {details:?}"
+        );
+    }
+
+    let writes = RevisionWrites::new(|_| Ok(()));
+    let now = Utc::now();
+    let tx = connection.transaction()?;
+    tx.execute(
+        "INSERT INTO conversation_source_revisions (
+           source_kind, source_id, agent_id, turn_id, activity_seq, revision, updated_at
+         ) VALUES ('transcript', 'null-seq', 'agent-a', NULL, NULL, 1, '2026-12-16T00:00:00.000Z')",
+        [],
+    )?;
+    assert_eq!(
+        writes.bump_source_revision_tx(&tx, "tool", "t-1", "agent-a", Some("turn-1"), now)?,
+        1
+    );
+    assert_eq!(
+        writes.bump_source_revision_tx(
+            &tx,
+            "transcript",
+            "null-seq",
+            "agent-a",
+            Some("turn-1"),
+            now,
+        )?,
+        2
+    );
+    assert_eq!(
+        writes.bump_source_revision_tx(&tx, "tool", "t-2", "agent-a", Some("turn-1"), now)?,
+        1
+    );
+    let seqs: Vec<(String, Option<i64>)> = {
+        let mut stmt = tx.prepare(
+            "SELECT source_id, activity_seq
+             FROM conversation_source_revisions
+             ORDER BY activity_seq ASC",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    tx.commit()?;
+    assert_eq!(
+        seqs,
+        vec![
+            ("t-1".to_string(), Some(1)),
+            ("null-seq".to_string(), Some(2)),
+            ("t-2".to_string(), Some(3)),
+        ]
+    );
+    Ok(())
+}
