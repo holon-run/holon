@@ -46,6 +46,21 @@ const planResponse = {
   to_version: "2.0.0",
   target_change: { from: "https://billing.example", to: "https://billing-v2.example" },
   auth_change: null,
+  plugin_change: { from: "holon-filesystem@1.2.0", to: "holon-filesystem@1.3.0" },
+  permissions_change: {
+    from: ["fs.list"],
+    to: ["fs.list", "fs.read"],
+    added: ["fs.read"],
+    removed: ["fs.write"],
+  },
+  credential_slots_change: {
+    from: ["legacy"],
+    to: ["token"],
+    added: ["token"],
+    removed: ["legacy"],
+    mapping_changed: true,
+  },
+  config_change: { added: ["root"], removed: ["tmpdir"], changed: ["timeout"] },
   operations_added: [{ method: "POST", path: "/invoices", parameters: null, request_body: {} }],
   operations_removed: [],
   operations_changed: [{ operation_id: "listInvoices", fields: ["parameters"] }],
@@ -257,6 +272,28 @@ describe("connector package client methods", () => {
     expect(plan.diff.operationsChanged).toEqual([
       { operationId: "listInvoices", fields: ["parameters"] },
     ]);
+    expect(plan.diff.pluginChange).toEqual({
+      from: "holon-filesystem@1.2.0",
+      to: "holon-filesystem@1.3.0",
+    });
+    expect(plan.diff.permissionsChange).toEqual({
+      from: ["fs.list"],
+      to: ["fs.list", "fs.read"],
+      added: ["fs.read"],
+      removed: ["fs.write"],
+    });
+    expect(plan.diff.credentialSlotsChange).toEqual({
+      from: ["legacy"],
+      to: ["token"],
+      added: ["token"],
+      removed: ["legacy"],
+      mappingChanged: true,
+    });
+    expect(plan.diff.configChange).toEqual({
+      added: ["root"],
+      removed: ["tmpdir"],
+      changed: ["timeout"],
+    });
     expect(plan.confirmationsRequired).toEqual({
       target: true,
       auth: false,
@@ -271,6 +308,10 @@ describe("connector package client methods", () => {
         from_version: "2.0.0",
         to_version: "1.0.0",
         target_change: { from: "https://billing-v2.example", to: "https://billing.example" },
+        plugin_change: null,
+        permissions_change: null,
+        credential_slots_change: null,
+        config_change: null,
         confirmations_required: null,
       }),
     );
@@ -303,6 +344,10 @@ describe("connector package client methods", () => {
     });
     expect(committed.committed).toBe(true);
     expect(committed.confirmationsRequired).toBeNull();
+    expect(committed.diff.pluginChange).toBeNull();
+    expect(committed.diff.permissionsChange).toBeNull();
+    expect(committed.diff.credentialSlotsChange).toBeNull();
+    expect(committed.diff.configChange).toBeNull();
     expect(committed.diff.fromVersion).toBe("2.0.0");
     expect(committed.diff.toVersion).toBe("1.0.0");
   });

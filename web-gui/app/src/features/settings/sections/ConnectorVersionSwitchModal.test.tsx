@@ -613,6 +613,172 @@ describe("ConnectorVersionSwitchModal", () => {
     expect(modal.onCommitted).toHaveBeenCalledTimes(1);
   });
 
+  it("switches custom instances only between locally imported versions without consulting the catalog", async () => {
+    const customPackage = (version: string, baseUrl: string) => ({
+      source: "custom",
+      id: "billing",
+      version,
+      name: "Billing API",
+      summary: "Custom imported billing",
+      protocol: "openapi3",
+      base_url: baseUrl,
+      auth_type: "bearer",
+      capabilities: ["http", "openapi3"],
+      files: 2,
+      installed_at: "2026-12-15T10:00:00Z",
+      lock_error: null,
+    });
+    const modal = await mountModal({
+      connector: () => ({
+        instance: {
+          connector_id: "billing",
+          enabled: true,
+          transport: "package",
+          credential_profile: "billing-bearer",
+          binding_count: 1,
+        },
+        definition: {
+          transport: "package",
+          source: "custom",
+          id: "billing",
+          version: "1.0.1",
+          enabled: true,
+          credential_profile: "billing-bearer",
+        },
+        bindings: [{ agent_id: "*", tools: ["*"], events: [] }],
+        catalog: null,
+      }),
+      packages: [
+        customPackage("1.0.0", "https://billing.internal"),
+        customPackage("1.0.1", "https://billing.internal"),
+        customPackage("1.0.2", "https://billing-internal-2"),
+        // Same-name official packages must never leak into custom targets.
+        packageDto("2.0.0", "https://billing-v2.example"),
+      ],
+      onSwitch: (_endpoint, body) => ({
+        body: {
+          committed: false,
+          ...switchDiffBody({
+            from_version: "1.0.1",
+            to_version: String(body.to),
+            target_change:
+              body.to === "1.0.2"
+                ? { from: "https://billing.internal", to: "https://billing-internal-2" }
+                : null,
+            auth_change: null,
+            operations_added: [],
+            operations_removed: [],
+            newly_covered_operations: [],
+            grants_becoming_inert: [],
+            bindings: [],
+          }),
+          confirmations_required: {
+            target: body.to === "1.0.2",
+            auth: false,
+            credential: false,
+            allow_operations: [],
+          },
+        },
+      }),
+    });
+
+    expect(modal.container.textContent).toContain("Current v1.0.1");
+    expect(modal.container.textContent).toContain("Upgrade to newer imported version");
+    // The official catalog is never queried for a custom-source instance.
+    expect(
+      modal.requests.some((request) => request.url.includes("/connector-packages/catalog")),
+    ).toBe(false);
+    // Upgrade offers come from locally imported versions only.
+    expect(Array.from(modal.container.querySelectorAll("option")).map((o) => o.value)).toEqual([
+      "1.0.2",
+    ]);
+    expect(modal.container.textContent).toContain("v1.0.2 · bearer · https://billing-internal-2");
+
+    await modal.click("Preview changes");
+    expect(modal.switchRequests("upgrade")[0].body).toEqual({
+      to: "1.0.2",
+      latest: false,
+      confirm: false,
+      confirm_target: null,
+      confirm_auth: null,
+      credential: null,
+      allow_operations: [],
+      config: null,
+      confirm_plugin: null,
+      confirm_permissions: [],
+      confirm_credentials: false,
+      confirm_bindings: [],
+    });
+    expect(modal.container.textContent).toContain("1.0.1 → 1.0.2");
+
+    // Rollback offers only the older imported version, never official 2.0.0.
+    await modal.click("Rollback to installed version");
+    expect(Array.from(modal.container.querySelectorAll("option")).map((o) => o.value)).toEqual([
+      "1.0.0",
+    ]);
+    await modal.click("Preview changes");
+    expect(modal.switchRequests("rollback")[0].body).toMatchObject({
+      to: "1.0.0",
+      latest: false,
+      confirm: false,
+    });
+    expect(modal.container.textContent).toContain("1.0.1 → 1.0.0");
+  });
+
+  it("keeps local rollback available when the official catalog is unreachable", async () => {
+    const modal = await mountModal({
+      connector: () => connectorDetail({ version: "2.0.0" }),
+      packages: [
+        packageDto("1.0.0", "https://billing.example"),
+        packageDto("2.0.0", "https://billing-v2.example"),
+      ],
+      catalog: () => {
+        throw new Error("catalog unreachable");
+      },
+      onSwitch: (_endpoint, body) => ({
+        body: {
+          committed: false,
+          ...switchDiffBody({
+            from_version: "2.0.0",
+            to_version: String(body.to),
+            target_change: null,
+            auth_change: null,
+            operations_added: [],
+            operations_removed: [],
+            newly_covered_operations: [],
+            grants_becoming_inert: [],
+            bindings: [],
+          }),
+          confirmations_required: {
+            target: false,
+            auth: false,
+            credential: false,
+            allow_operations: [],
+          },
+        },
+      }),
+    });
+
+    // The catalog failure degrades instead of blocking the modal: rollback
+    // needs only the local store.
+    expect(modal.container.querySelector(".settings-error-banner")).toBeNull();
+    expect(modal.container.textContent).toContain("Official catalog unavailable");
+    expect(modal.container.textContent).toContain("catalog unreachable");
+    expect(modal.container.textContent).toContain("Current v2.0.0");
+    expect(modal.button("Upgrade to catalog version").disabled).toBe(true);
+    expect(Array.from(modal.container.querySelectorAll("option")).map((o) => o.value)).toEqual([
+      "1.0.0",
+    ]);
+
+    await modal.click("Preview changes");
+    expect(modal.switchRequests("rollback")[0].body).toMatchObject({
+      to: "1.0.0",
+      latest: false,
+      confirm: false,
+    });
+    expect(modal.container.textContent).toContain("Change preview");
+  });
+
   it("keeps the old version and requires a fresh preview after a rejected commit", async () => {
     const modal = await mountModal({
       onSwitch: (_endpoint, body) => {
@@ -911,6 +1077,21 @@ describe("ConnectorVersionSwitchModal", () => {
                 to_version: "2.0.0",
                 target_change: null,
                 auth_change: null,
+                plugin_change: { from: "holon-filesystem@1.2.0", to: "holon-filesystem@1.3.0" },
+                permissions_change: {
+                  from: ["fs.list"],
+                  to: ["fs.list", "fs.read"],
+                  added: ["fs.read"],
+                  removed: ["fs.write"],
+                },
+                credential_slots_change: {
+                  from: ["legacy"],
+                  to: ["token"],
+                  added: ["token"],
+                  removed: ["legacy"],
+                  mapping_changed: true,
+                },
+                config_change: { added: ["root"], removed: ["tmpdir"], changed: ["timeout"] },
                 operations_added: [],
                 newly_covered_operations: [],
                 bindings: [],
@@ -935,6 +1116,17 @@ describe("ConnectorVersionSwitchModal", () => {
 
     await modal.click("Preview changes");
     expect(modal.container.textContent).toContain("Change preview");
+    // MCP-specific diff fields are displayed in the read-only preview.
+    expect(modal.container.textContent).toContain(
+      "Trusted plugin: holon-filesystem@1.2.0 → holon-filesystem@1.3.0",
+    );
+    expect(modal.container.textContent).toContain("Permissions: added fs.read; removed fs.write");
+    expect(modal.container.textContent).toContain(
+      "Credential slots: added token; removed legacy; mapping changed",
+    );
+    expect(modal.container.textContent).toContain(
+      "Config schema keys: added root; removed tmpdir; changed timeout",
+    );
     expect(modal.button("Confirm and switch").disabled).toBe(true);
 
     expect(modal.switchRequests()).toHaveLength(1);

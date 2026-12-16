@@ -951,6 +951,29 @@ export interface ConnectorSwitchDiff {
   toVersion: string;
   targetChange: ConnectorSwitchEndpointChange | null;
   authChange: ConnectorSwitchEndpointChange | null;
+  /** Trusted plugin id or version change, if any (MCP stdio packages). */
+  pluginChange: { from: string; to: string } | null;
+  /** Requested MCP permissions change, if any (MCP stdio packages). */
+  permissionsChange: {
+    from: string[];
+    to: string[];
+    added: string[];
+    removed: string[];
+  } | null;
+  /** Declared MCP credential slot or host mapping change, if any. */
+  credentialSlotsChange: {
+    from: string[];
+    to: string[];
+    added: string[];
+    removed: string[];
+    mappingChanged: boolean;
+  } | null;
+  /** Declared typed MCP config schema change, if any. */
+  configChange: {
+    added: string[];
+    removed: string[];
+    changed: string[];
+  } | null;
   operationsAdded: ConnectorSwitchOperation[];
   operationsRemoved: ConnectorSwitchOperation[];
   operationsChanged: ConnectorSwitchOperationChange[];

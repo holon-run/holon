@@ -129,6 +129,9 @@ export function ConnectorCatalogPanel({
   }
 
   async function handleImport(input: ConnectorPackageImportInput) {
+    // A new status message must not keep the stale "Manage bindings"
+    // action of a previously registered instance.
+    setRecentlyConfiguredId(null);
     const result = await client.importConnectorPackage(input);
     setStatusMessage(
       t("settings.connectors.import.result", {
@@ -168,6 +171,9 @@ export function ConnectorCatalogPanel({
     const target = uninstallTarget;
     setBusyKey(`uninstall:${target.source}:${target.id}@${target.version}`);
     setUninstallError(undefined);
+    // The registered instance this action pointed to may be gone; never
+    // keep a stale "Manage bindings" action on the uninstall message.
+    setRecentlyConfiguredId(null);
     try {
       await client.uninstallConnectorPackage(target.source, target.id, target.version);
       setUninstallTarget(null);

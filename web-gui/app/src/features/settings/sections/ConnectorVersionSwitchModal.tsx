@@ -21,6 +21,7 @@ import {
   isSwitchPlanStale,
   packageDefinitionOf,
   isMcpPackageProtocol,
+  localUpgradeTargets,
   requiredSwitchConfirmations,
   rollbackTargets,
   switchPlanSnapshot,
@@ -43,6 +44,23 @@ interface ConnectorVersionSwitchModalProps {
 }
 
 type SwitchMode = "upgrade" | "rollback";
+
+/** A selectable switch target, normalized across catalog and local entries. */
+interface SwitchTargetOption {
+  version: string;
+  authType: string;
+  baseUrl: string;
+  protocol: string;
+}
+
+function toTargetOption(target: {
+  version: string;
+  authType: string;
+  baseUrl: string;
+  protocol: string;
+}): SwitchTargetOption {
+  return { ...target };
+}
 
 /**
  * Explicit, confirmed version switch for a package-backed connector instance.
@@ -67,6 +85,7 @@ export function ConnectorVersionSwitchModal({
   const [detail, setDetail] = useState<ConnectorDetail | null>(null);
   const [packages, setPackages] = useState<InstalledConnectorPackage[]>([]);
   const [catalogEntry, setCatalogEntry] = useState<ConnectorCatalogEntry | undefined>();
+  const [catalogNotice, setCatalogNotice] = useState<string | undefined>();
 
   const [mode, setMode] = useState<SwitchMode>("upgrade");
   const [selectedTarget, setSelectedTarget] = useState("");
@@ -84,22 +103,39 @@ export function ConnectorVersionSwitchModal({
     async function load() {
       setLoading(true);
       setLoadError(undefined);
+      setCatalogNotice(undefined);
       try {
         const connector = await client.getConnector(connectorId);
         const ref = packageDefinitionOf(connector.definition);
         if (!ref) {
           throw new Error(t("settings.connectors.version.notPackageInstance"));
         }
-        const [installed, catalog] = await Promise.all([
-          client.listConnectorPackages(),
-          client.getConnectorCatalog(ref.id),
-        ]);
+        const installed = await client.listConnectorPackages();
         if (cancelled) return;
-        const entry = catalog.connectors.find((item) => item.id === ref.id);
         setDetail(connector);
         setPackages(installed);
+        setCatalogEntry(undefined);
+        let entry: ConnectorCatalogEntry | undefined;
+        // Custom packages never consult the official catalog: the host
+        // switches them only between locally imported versions.
+        if (ref.source !== "custom") {
+          try {
+            const catalog = await client.getConnectorCatalog(ref.id);
+            if (cancelled) return;
+            entry = catalog.connectors.find((item) => item.id === ref.id);
+          } catch (error) {
+            if (cancelled) return;
+            // Degrade instead of blocking: rollback needs only the local
+            // store, and catalog upgrade offers stay hidden until refresh.
+            setCatalogNotice(errorMessage(error));
+          }
+        }
+        if (cancelled) return;
         setCatalogEntry(entry);
-        const upgrades = upgradeTargets(ref.version, entry);
+        const upgrades =
+          ref.source === "custom"
+            ? localUpgradeTargets(ref, installed)
+            : upgradeTargets(ref.version, entry);
         const fallbacks = rollbackTargets(ref, installed);
         if (upgrades.length > 0) {
           setMode("upgrade");
@@ -127,8 +163,15 @@ export function ConnectorVersionSwitchModal({
 
   const detailPkg = packageDefinitionOf(detail?.definition ?? null);
   const currentVersion = detailPkg?.version ?? "";
-  const upgradeOptions = upgradeTargets(currentVersion, catalogEntry);
-  const rollbackOptions = rollbackTargets(detailPkg, packages);
+  const customInstance = detailPkg?.source === "custom";
+  // Custom instances upgrade only to newer locally imported versions; the
+  // official catalog is never consulted for them.
+  const upgradeOptions: SwitchTargetOption[] = customInstance
+    ? localUpgradeTargets(detailPkg, packages).map(toTargetOption)
+    : upgradeTargets(currentVersion, catalogEntry).map(toTargetOption);
+  const rollbackOptions: SwitchTargetOption[] = rollbackTargets(detailPkg, packages).map(
+    toTargetOption,
+  );
   const bearerProfiles = compatibleBearerProfiles(credentialStore.profiles);
 
   // Transition guard derived from the reviewed versions themselves, not from
@@ -145,18 +188,18 @@ export function ConnectorVersionSwitchModal({
   const currentAuthType =
     currentInstalledPkg?.authType ?? plan?.diff.authChange?.from ?? null;
   const targetAuthType =
-    mode === "upgrade"
-      ? (upgradeOptions.find((entry) => entry.version === selectedTarget)?.authType ?? null)
-      : (rollbackOptions.find((entry) => entry.version === selectedTarget)?.authType ?? null);
+    (mode === "upgrade" ? upgradeOptions : rollbackOptions).find(
+      (entry) => entry.version === selectedTarget,
+    )?.authType ?? null;
   const unsupportedAuth = unsupportedSwitchAuthType(currentAuthType, targetAuthType);
   // Transition guard: MCP stdio packages need plugin, permission, credential,
   // and binding confirmations this GUI cannot collect yet. Previews stay
   // read-only; commits are never sent for MCP packages.
   const currentProtocol = currentInstalledPkg?.protocol ?? null;
   const targetProtocol =
-    mode === "upgrade"
-      ? (upgradeOptions.find((entry) => entry.version === selectedTarget)?.protocol ?? null)
-      : (rollbackOptions.find((entry) => entry.version === selectedTarget)?.protocol ?? null);
+    (mode === "upgrade" ? upgradeOptions : rollbackOptions).find(
+      (entry) => entry.version === selectedTarget,
+    )?.protocol ?? null;
   const mcpInvolved =
     isMcpPackageProtocol(currentProtocol) || isMcpPackageProtocol(targetProtocol);
 
@@ -171,11 +214,8 @@ export function ConnectorVersionSwitchModal({
   function selectMode(next: SwitchMode) {
     setMode(next);
     resetPlan();
-    const targets =
-      next === "upgrade"
-        ? upgradeTargets(currentVersion, catalogEntry).map((entry) => entry.version)
-        : rollbackTargets(detailPkg, packages).map((entry) => entry.version);
-    setSelectedTarget(targets[0] ?? "");
+    const targets = next === "upgrade" ? upgradeOptions : rollbackOptions;
+    setSelectedTarget(targets[0]?.version ?? "");
   }
 
   function selectTarget(version: string) {
@@ -311,15 +351,10 @@ export function ConnectorVersionSwitchModal({
       canCommitSwitch(plan.confirmationsRequired, draft),
   );
   const targetOptions =
-    mode === "upgrade"
-      ? upgradeOptions.map((entry) => ({
-          version: entry.version,
-          label: `v${entry.version} · ${entry.authType} · ${entry.baseUrl}`,
-        }))
-      : rollbackOptions.map((entry) => ({
-          version: entry.version,
-          label: `v${entry.version} · ${entry.authType} · ${entry.baseUrl}`,
-        }));
+    (mode === "upgrade" ? upgradeOptions : rollbackOptions).map((entry) => ({
+      version: entry.version,
+      label: `v${entry.version} · ${entry.authType} · ${entry.baseUrl}`,
+    }));
 
   function updateDraft(patch: Partial<SwitchConfirmationDraft>) {
     setDraft((prev) => ({ ...prev, ...patch }));
@@ -390,6 +425,12 @@ export function ConnectorVersionSwitchModal({
                   </Badge>
                 </div>
 
+                {catalogNotice ? (
+                  <p className="settings-muted">
+                    {t("settings.connectors.version.catalogUnavailable", { error: catalogNotice })}
+                  </p>
+                ) : null}
+
                 {unsupportedAuth ? (
                   <div className="settings-error-banner">
                     {t("settings.connectors.version.unsupportedAuthRejection", {
@@ -410,7 +451,11 @@ export function ConnectorVersionSwitchModal({
                     disabled={busy || upgradeOptions.length === 0}
                     onClick={() => selectMode("upgrade")}
                   >
-                    {t("settings.connectors.version.upgradeHeading")}
+                    {t(
+                      customInstance
+                        ? "settings.connectors.version.upgradeHeadingImported"
+                        : "settings.connectors.version.upgradeHeading",
+                    )}
                   </Button>
                   <Button
                     type="button"
@@ -425,7 +470,11 @@ export function ConnectorVersionSwitchModal({
                 {targetOptions.length === 0 ? (
                   <p className="settings-muted">
                     {mode === "upgrade"
-                      ? t("settings.connectors.version.noUpgradeTargets")
+                      ? t(
+                          customInstance
+                            ? "settings.connectors.version.noUpgradeTargetsImported"
+                            : "settings.connectors.version.noUpgradeTargets",
+                        )
                       : t("settings.connectors.version.noRollbackTargets")}
                   </p>
                 ) : (
@@ -485,6 +534,42 @@ export function ConnectorVersionSwitchModal({
                         {t("settings.connectors.version.authChange", {
                           from: plan.diff.authChange.from,
                           to: plan.diff.authChange.to,
+                        })}
+                      </p>
+                    ) : null}
+                    {plan.diff.pluginChange ? (
+                      <p>
+                        {t("settings.connectors.version.pluginChange", {
+                          from: plan.diff.pluginChange.from,
+                          to: plan.diff.pluginChange.to,
+                        })}
+                      </p>
+                    ) : null}
+                    {plan.diff.permissionsChange ? (
+                      <p>
+                        {t("settings.connectors.version.permissionsChange", {
+                          added: plan.diff.permissionsChange.added.join(", "),
+                          removed: plan.diff.permissionsChange.removed.join(", "),
+                        })}
+                      </p>
+                    ) : null}
+                    {plan.diff.credentialSlotsChange ? (
+                      <p>
+                        {t("settings.connectors.version.credentialSlotsChange", {
+                          added: plan.diff.credentialSlotsChange.added.join(", "),
+                          removed: plan.diff.credentialSlotsChange.removed.join(", "),
+                          mappingChanged: plan.diff.credentialSlotsChange.mappingChanged
+                            ? t("settings.connectors.version.mappingChangedWord")
+                            : t("settings.connectors.version.mappingUnchangedWord"),
+                        })}
+                      </p>
+                    ) : null}
+                    {plan.diff.configChange ? (
+                      <p>
+                        {t("settings.connectors.version.configChange", {
+                          added: plan.diff.configChange.added.join(", "),
+                          removed: plan.diff.configChange.removed.join(", "),
+                          changed: plan.diff.configChange.changed.join(", "),
                         })}
                       </p>
                     ) : null}

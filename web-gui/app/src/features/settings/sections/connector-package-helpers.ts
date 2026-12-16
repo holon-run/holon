@@ -59,18 +59,13 @@ export function validateImportPackageVersion(version: string): string | null {
   return valid ? null : "invalid_import_package_version";
 }
 
-/**
- * Anonymous HTTPS (or loopback HTTP) target with no credentials, query, or
- * fragment: the same shape the host enforces for imported package targets
- * and import URLs. Client-side pre-check only; the host decides finally.
- */
-export function validateImportHttpUrl(value: string): string | null {
-  if (!value || !/^[\x21-\x7E]+$/.test(value)) return "invalid_import_url";
+function parseAnonymousHttpUrl(value: string): URL | null {
+  if (!value || !/^[\x21-\x7E]+$/.test(value)) return null;
   let parsed: URL;
   try {
     parsed = new URL(value);
   } catch {
-    return "invalid_import_url";
+    return null;
   }
   const host = parsed.hostname;
   const loopback =
@@ -78,13 +73,33 @@ export function validateImportHttpUrl(value: string): string | null {
     host === "127.0.0.1" ||
     host === "[::1]" ||
     /^127\.\d+\.\d+\.\d+$/.test(host);
-  const ok =
+  const anonymousHttp =
     (parsed.protocol === "https:" || (parsed.protocol === "http:" && loopback)) &&
     parsed.username === "" &&
-    parsed.password === "" &&
-    !parsed.search &&
-    !parsed.hash;
-  return ok ? null : "invalid_import_url";
+    parsed.password === "";
+  return anonymousHttp ? parsed : null;
+}
+
+/**
+ * Package base URL: anonymous HTTPS (or loopback HTTP) with no query or
+ * fragment, mirroring the host's `validate_package_target` rule for
+ * imported package targets. Client-side pre-check only; the host decides
+ * finally.
+ */
+export function validateImportHttpUrl(value: string): string | null {
+  const parsed = parseAnonymousHttpUrl(value);
+  return parsed && !parsed.search && !parsed.hash ? null : "invalid_import_url";
+}
+
+/**
+ * Import (document fetch) URL: anonymous HTTPS (or loopback HTTP) without
+ * embedded credentials, mirroring the host's `fetch_anonymous_document`.
+ * Query and fragment are allowed — the host uses them only for the one-shot
+ * fetch and strips them before anything is persisted. Client-side pre-check
+ * only; the host decides finally.
+ */
+export function validateImportDocumentUrl(value: string): string | null {
+  return parseAnonymousHttpUrl(value) ? null : "invalid_import_document_url";
 }
 
 /**
@@ -126,7 +141,7 @@ export function buildCustomImportRequest(input: {
   if (baseUrlError) return { error: baseUrlError };
   if (input.entrance === "url") {
     const url = (input.url ?? "").trim();
-    const urlError = validateImportHttpUrl(url);
+    const urlError = validateImportDocumentUrl(url);
     if (urlError) return { error: urlError };
     return {
       id,
@@ -283,8 +298,13 @@ export function upgradeTargets(
     .sort((a, b) => compareVersions(b.version, a.version));
 }
 
-/** Already installed versions of the same package that can be rolled back to. */
-export function rollbackTargets(
+/**
+ * Locally imported versions of the same package newer than the current one.
+ * A custom-source switch never consults the official catalog (host
+ * semantics: the target must already be imported), so its upgrade targets
+ * come from the local store.
+ */
+export function localUpgradeTargets(
   current: { source: string; id: string; version: string } | null,
   packages: readonly InstalledConnectorPackage[],
 ): InstalledConnectorPackage[] {
@@ -294,7 +314,31 @@ export function rollbackTargets(
       (pkg) =>
         pkg.source === current.source &&
         pkg.id === current.id &&
-        pkg.version !== current.version &&
+        compareVersions(pkg.version, current.version) > 0 &&
+        !pkg.lockError,
+    )
+    .slice()
+    .sort((a, b) => compareVersions(b.version, a.version));
+}
+
+/** Already installed versions of the same package that can be rolled back to. */
+export function rollbackTargets(
+  current: { source: string; id: string; version: string } | null,
+  packages: readonly InstalledConnectorPackage[],
+): InstalledConnectorPackage[] {
+  if (!current) return [];
+  // Custom packages roll back to older imported versions only (newer
+  // imported versions are offered as upgrades); official packages roll back
+  // to any other installed version, mirroring the host.
+  const custom = current.source === "custom";
+  return packages
+    .filter(
+      (pkg) =>
+        pkg.source === current.source &&
+        pkg.id === current.id &&
+        (custom
+          ? compareVersions(pkg.version, current.version) < 0
+          : pkg.version !== current.version) &&
         !pkg.lockError,
     )
     .slice()

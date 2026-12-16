@@ -445,6 +445,102 @@ describe("ConnectorCatalogPanel", () => {
     );
   });
 
+  it("does not report a credential profile as saved when saving fails", async () => {
+    const panel = await mountPanel({
+      packages: [packageDto()],
+      credentialStore: { profiles: [] },
+    });
+
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    // The runtime store resolves with undefined when saving fails.
+    panel.onSetCredential.mockResolvedValueOnce(
+      undefined as unknown as CredentialMutationResult,
+    );
+    await panel.fill('input[type="password"]', "billing-secret-token");
+    await panel.click("Save credential profile", dialog);
+    expect(panel.onSetCredential).toHaveBeenCalledTimes(1);
+    expect(dialog.textContent).toContain("Saving the credential profile failed");
+    expect(dialog.textContent).not.toContain("saved and selected");
+
+    // Registration stays blocked: the profile was never configured.
+    await panel.click("Register instance", dialog);
+    expect(dialog.textContent).toContain(
+      "A bearer token credential profile is required for bearer packages.",
+    );
+    expect(panel.requests.some((request) => request.method === "PUT")).toBe(false);
+  });
+
+  it("clears the Manage bindings action when import or uninstall replaces the status message", async () => {
+    const panel = await mountPanel({
+      packages: [packageDto()],
+    });
+
+    function bindNowButtons(): HTMLButtonElement[] {
+      return Array.from(panel.container.querySelectorAll("button")).filter(
+        (button) => button.textContent?.trim() === "Manage bindings",
+      );
+    }
+
+    // Register an instance: the status message offers to manage bindings.
+    await panel.click("Configure instance");
+    let dialog = panel.container.querySelector('[role="dialog"]')!;
+    await panel.fill('input[type="password"]', "billing-secret-token");
+    await panel.click("Save credential profile", dialog);
+    await panel.click("Register instance", dialog);
+    expect(panel.container.textContent).toContain(
+      "Connector instance billing registered for billing v1.0.0.",
+    );
+    expect(bindNowButtons()).toHaveLength(1);
+
+    // An import replaces the status message without keeping the stale
+    // binding action of the just-registered instance.
+    await panel.click("Import custom package");
+    dialog = panel.container.querySelector('[role="dialog"]')!;
+    async function setByLabel(label: string, value: string) {
+      const element = Array.from(dialog.querySelectorAll("label")).find((item) =>
+        item.textContent?.includes(label),
+      );
+      expect(element, label).toBeTruthy();
+      const field = element!.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+        "input, textarea",
+      )!;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(
+          field instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype,
+          "value",
+        )!.set!;
+        setter.call(field, value);
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+    await setByLabel("Package id", "billing");
+    await setByLabel("Version", "1.0.1");
+    await setByLabel("Base URL", "https://billing-custom.example");
+    await setByLabel("OpenAPI document", '{ "openapi": "3.0.0" }');
+    await act(async () => {
+      dialog.querySelector("form")!.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await panel.flush();
+    expect(panel.container.textContent).toContain("billing v1.0.1: installed");
+    expect(bindNowButtons()).toHaveLength(0);
+    // The import modal stays open to show the result; close it before the
+    // uninstall step.
+    await panel.click("Close", dialog);
+
+    // The same applies to uninstall.
+    await panel.clickInRow("v1.0.0", "Uninstall");
+    dialog = panel.container.querySelector('[role="dialog"]')!;
+    await panel.click("Uninstall", dialog);
+    expect(panel.container.textContent).toContain("Uninstalled billing v1.0.0.");
+    expect(bindNowButtons()).toHaveLength(0);
+  });
+
   it("rejects configuring an unsupported auth type instead of treating it as none", async () => {
     const panel = await mountPanel({
       packages: [packageDto({ id: "social", auth_type: "oauth", name: "Social API" })],

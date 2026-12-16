@@ -760,6 +760,33 @@ function mapConnectorPackageSwitch(dto: ConnectorPackageSwitchDto): ConnectorSwi
       toVersion: dto.to_version,
       targetChange: dto.target_change ?? null,
       authChange: dto.auth_change ?? null,
+      pluginChange: dto.plugin_change
+        ? { from: dto.plugin_change.from, to: dto.plugin_change.to }
+        : null,
+      permissionsChange: dto.permissions_change
+        ? {
+            from: dto.permissions_change.from ?? [],
+            to: dto.permissions_change.to ?? [],
+            added: dto.permissions_change.added ?? [],
+            removed: dto.permissions_change.removed ?? [],
+          }
+        : null,
+      credentialSlotsChange: dto.credential_slots_change
+        ? {
+            from: dto.credential_slots_change.from ?? [],
+            to: dto.credential_slots_change.to ?? [],
+            added: dto.credential_slots_change.added ?? [],
+            removed: dto.credential_slots_change.removed ?? [],
+            mappingChanged: dto.credential_slots_change.mapping_changed ?? false,
+          }
+        : null,
+      configChange: dto.config_change
+        ? {
+            added: dto.config_change.added ?? [],
+            removed: dto.config_change.removed ?? [],
+            changed: dto.config_change.changed ?? [],
+          }
+        : null,
       operationsAdded: (dto.operations_added ?? []).map(mapConnectorSwitchOperation),
       operationsRemoved: (dto.operations_removed ?? []).map(mapConnectorSwitchOperation),
       operationsChanged: (dto.operations_changed ?? []).map((change) => ({

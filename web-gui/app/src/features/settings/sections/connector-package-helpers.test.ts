@@ -21,11 +21,13 @@ import {
   isMcpPackageProtocol,
   isSupportedPackageAuth,
   isSwitchPlanStale,
+  localUpgradeTargets,
   packageDefinitionOf,
   rollbackTargets,
   switchPlanSnapshot,
   unsupportedSwitchAuthType,
   upgradeTargets,
+  validateImportDocumentUrl,
   UNSUPPORTED_PACKAGE_AUTH_ERROR,
 } from "./connector-package-helpers";
 
@@ -180,6 +182,20 @@ describe("connector package helpers", () => {
     ).toEqual(["1.0.0"]);
   });
 
+  it("splits custom-source switches between newer and older imported versions", () => {
+    const current = { source: "custom", id: "billing", version: "1.0.1" };
+    const packages = [
+      installed({ source: "custom", version: "1.0.1" }),
+      installed({ source: "custom", version: "1.0.2", baseUrl: "https://billing-custom.example" }),
+      installed({ source: "custom", version: "1.0.0" }),
+      installed({ source: "custom", version: "3.0.0", lockError: "damaged lock" }),
+      installed({ source: "official", version: "1.0.2" }),
+      installed({ id: "other", source: "custom", version: "9.9.9" }),
+    ];
+    expect(localUpgradeTargets(current, packages).map((pkg) => pkg.version)).toEqual(["1.0.2"]);
+    expect(rollbackTargets(current, packages).map((pkg) => pkg.version)).toEqual(["1.0.0"]);
+  });
+
   it("filters bearer profiles to configured bearer_token entries", () => {
     const profiles: CredentialProfileStatus[] = [
       { profile: "billing-bearer", kind: "bearer_token", configured: true, hasMaterial: true },
@@ -204,6 +220,10 @@ describe("connector package helpers", () => {
       toVersion: "2.0.0",
       targetChange: { from: "https://billing.example", to: "https://billing-v2.example" },
       authChange: { from: "none", to: "bearer" },
+      pluginChange: null,
+      permissionsChange: null,
+      credentialSlotsChange: null,
+      configChange: null,
       operationsAdded: [{ method: "POST", path: "/invoices" }],
       operationsRemoved: [],
       operationsChanged: [],
@@ -283,6 +303,10 @@ describe("connector package helpers", () => {
       toVersion: "2.0.0",
       targetChange: { from: "https://social.example", to: "https://social-v2.example" },
       authChange: null,
+      pluginChange: null,
+      permissionsChange: null,
+      credentialSlotsChange: null,
+      configChange: null,
       operationsAdded: [],
       operationsRemoved: [],
       operationsChanged: [],
@@ -446,6 +470,23 @@ describe("custom import helpers", () => {
     expect(validateImportHttpUrl("")).toBe("invalid_import_url");
   });
 
+  it("allows query and fragment on import document URLs while base URLs stay strict", () => {
+    expect(validateImportDocumentUrl("https://cdn.example/billing.json?token=1#section")).toBeNull();
+    expect(validateImportDocumentUrl("http://127.0.0.1:8080/openapi.json?refresh=1")).toBeNull();
+    expect(validateImportDocumentUrl("http://localhost:8080/openapi.json#x")).toBeNull();
+    expect(validateImportDocumentUrl("http://billing.example/doc.json")).toBe(
+      "invalid_import_document_url",
+    );
+    expect(validateImportDocumentUrl("https://user:pass@billing.example")).toBe(
+      "invalid_import_document_url",
+    );
+    expect(validateImportDocumentUrl("not a url")).toBe("invalid_import_document_url");
+    expect(validateImportDocumentUrl("")).toBe("invalid_import_document_url");
+    // Base URLs keep rejecting query and fragment, mirroring the host.
+    expect(validateImportHttpUrl("https://billing.example?token=1")).toBe("invalid_import_url");
+    expect(validateImportHttpUrl("https://billing.example#section")).toBe("invalid_import_url");
+  });
+
   it("builds a paste import with trimmed fields and defaults", () => {
     const built = buildCustomImportRequest({
       id: " billing ",
@@ -487,6 +528,23 @@ describe("custom import helpers", () => {
       url: "https://cdn.example/billing.json",
     });
     expect(
+      buildCustomImportRequest({
+        id: "billing",
+        version: "1.0.0",
+        baseUrl: "https://billing.example",
+        authType: "bearer",
+        entrance: "url",
+        url: "https://cdn.example/billing.json?token=1#section",
+      }),
+    ).toEqual({
+      id: "billing",
+      version: "1.0.0",
+      baseUrl: "https://billing.example",
+      authType: "bearer",
+      entrance: "url",
+      url: "https://cdn.example/billing.json?token=1#section",
+    });
+    expect(
       importError(
         buildCustomImportRequest({
           id: "billing",
@@ -497,7 +555,7 @@ describe("custom import helpers", () => {
           url: "http://billing.example/doc.json",
         }),
       ),
-    ).toBe("invalid_import_url");
+    ).toBe("invalid_import_document_url");
   });
 
   it("requires document text for paste and file entrances", () => {

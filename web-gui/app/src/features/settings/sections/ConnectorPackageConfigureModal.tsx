@@ -102,7 +102,13 @@ export function ConnectorPackageConfigureModal({
     }
     setCredentialSaving(true);
     try {
-      await onCreateCredential(profile, "bearer_token", material);
+      const result = await onCreateCredential(profile, "bearer_token", material);
+      if (!result) {
+        // The runtime store records the failure globally and resolves with
+        // undefined; the profile must not be reported as saved and selected.
+        setCredentialError(t("settings.connectors.package.profileSaveFailed"));
+        return;
+      }
       setCredentialProfile(profile);
       setNewSecret("");
       setCredentialStatus(t("settings.connectors.package.profileSaved", { profile }));
