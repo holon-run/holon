@@ -18,7 +18,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::Notify, task::JoinSet};
+use tokio::{
+    sync::{Barrier, Notify},
+    task::JoinSet,
+};
 use tokio_util::sync::CancellationToken;
 use uxc_mcp::{
     CollectEventsParams, CollectEventsResult, EventDescriptor, EventRecoveryMode,
@@ -116,6 +119,7 @@ struct FakeResolvePlan {
     outcome: Result<ResolvedSourceSubscription, SourceHostError>,
     delay: Duration,
     gate: Option<Arc<Notify>>,
+    barrier: Option<Arc<Barrier>>,
 }
 
 #[derive(Clone)]
@@ -190,6 +194,7 @@ impl CountingFakePlugin {
                 outcome: Ok(resolved),
                 delay: Duration::ZERO,
                 gate: None,
+                barrier: None,
             },
         );
     }
@@ -201,6 +206,7 @@ impl CountingFakePlugin {
                 outcome: Err(error),
                 delay: Duration::ZERO,
                 gate: None,
+                barrier: None,
             },
         );
     }
@@ -218,6 +224,25 @@ impl CountingFakePlugin {
                 outcome: Ok(resolved),
                 delay: Duration::ZERO,
                 gate: Some(gate),
+                barrier: None,
+            },
+        );
+    }
+
+    fn plan_resolve_barrier(
+        &self,
+        connector_id: &str,
+        event_name: &str,
+        resolved: ResolvedSourceSubscription,
+        barrier: Arc<Barrier>,
+    ) {
+        self.state.lock().unwrap().resolve_plans.insert(
+            format!("{connector_id}::{event_name}"),
+            FakeResolvePlan {
+                outcome: Ok(resolved),
+                delay: Duration::ZERO,
+                gate: None,
+                barrier: Some(barrier),
             },
         );
     }
@@ -443,6 +468,9 @@ impl ExclusiveSourceConnector for CountingFakePlugin {
         }
         if let Some(gate) = plan.gate {
             gate.notified().await;
+        }
+        if let Some(barrier) = plan.barrier {
+            barrier.wait().await;
         }
         plan.outcome
     }
@@ -2559,10 +2587,10 @@ async fn concurrent_same_binding_cross_host_attach_serializes_and_preserves_mono
         ),
     };
 
-    let gate = Arc::new(Notify::new());
+    let barrier = Arc::new(Barrier::new(2));
     plugin.plan_resolve("tg-h1", "telegram.bot.updates", bot_h1);
-    plugin.plan_resolve_gated("tg-h2", "telegram.bot.updates", bot_h2, gate.clone());
-    plugin.plan_resolve_gated("tg-h3", "telegram.bot.updates", bot_h3, gate.clone());
+    plugin.plan_resolve_barrier("tg-h2", "telegram.bot.updates", bot_h2, barrier.clone());
+    plugin.plan_resolve_barrier("tg-h3", "telegram.bot.updates", bot_h3, barrier);
     plugin.plan_resolve("tg-h4-a", "telegram.bot.updates", bot_h4_conflict);
     plugin.plan_resolve("tg-h4-b", "telegram.bot.updates", bot_h4_incompatible);
 
@@ -2620,9 +2648,6 @@ async fn concurrent_same_binding_cross_host_attach_serializes_and_preserves_mono
         mgr3.attach_subscription(req, CancellationToken::new())
             .await
     });
-
-    tokio::time::sleep(Duration::from_millis(15)).await;
-    gate.notify_waiters();
 
     let r2 = task2.await.unwrap();
     let r3 = task3.await.unwrap();
@@ -2755,13 +2780,41 @@ async fn same_host_stream_migration_does_not_cause_missed_remove_or_agent_cancel
     assert_eq!(a1.exclusive_host_key, a2.exclusive_host_key);
     assert_ne!(a1.stream_key, a2.stream_key);
 
+    // Verify old stream_s1 has zero residual subscribers and only stream_s2 remains active.
+    let mid_snap = manager.diagnostics_snapshot().await;
+    assert_eq!(mid_snap.hosts.len(), 1);
+    assert_eq!(mid_snap.hosts[0].streams.len(), 1);
+    assert_eq!(mid_snap.hosts[0].streams[0].stream_key, a2.stream_key);
+    assert_eq!(mid_snap.hosts[0].streams[0].active_subscribers, 1);
+
     // remove_subscription must find binding_m on stream_s2 and release the host cleanly.
     let removed = manager.remove_subscription("binding_m").await;
     assert!(removed.detached && removed.stream_stopped && removed.host_released);
     assert_eq!(removed.stream_key.as_ref(), Some(&a2.stream_key));
     assert_eq!(plugin.total_active_consumers(), 0);
 
-    // Repeat with concurrent migration (S1 -> S2) + cancel_agent_subscriptions("agent_m").
+    // Repeat with barrier-synchronized concurrent migration (S1 -> S2) + cancel_agent_subscriptions.
+    // Even if `cancel_agent_subscriptions` starts while `binding_m2` is still on S1 and
+    // acquires the host lock after `attach` has migrated it to S2, it must resolve the
+    // real stream under the host lock without silently missing the binding.
+    let race_barrier = Arc::new(Barrier::new(2));
+    plugin.plan_resolve_barrier(
+        "tg-s2-race",
+        "telegram.business.updates",
+        ResolvedSourceSubscription {
+            declared_recovery: Some(EventRecoveryMode::Offset),
+            resolved: make_resolve_result(
+                "offset",
+                "api.telegram.org",
+                "telegram_bot",
+                "7700200001",
+                "stream_s2",
+                "sha256:s2",
+                json!({}),
+            ),
+        },
+        race_barrier.clone(),
+    );
     manager
         .attach_subscription(
             attach_req(
@@ -2778,11 +2831,12 @@ async fn same_host_stream_migration_does_not_cause_missed_remove_or_agent_cancel
         .unwrap();
     let mgr_mig = manager.clone();
     let mgr_cancel = manager.clone();
+    let cancel_barrier = race_barrier.clone();
     let t_mig = tokio::spawn(async move {
         let mut req = attach_req(
             "binding_m2",
             "agent_m",
-            "tg-s2",
+            "tg-s2-race",
             "telegram-mcp",
             "telegram.business.updates",
             "compat:tg-v1",
@@ -2792,15 +2846,31 @@ async fn same_host_stream_migration_does_not_cause_missed_remove_or_agent_cancel
             .attach_subscription(req, CancellationToken::new())
             .await
     });
-    let t_cancel =
-        tokio::spawn(async move { mgr_cancel.cancel_agent_subscriptions("agent_m").await });
-    let _ = t_mig.await.unwrap();
-    let _ = t_cancel.await.unwrap();
+    let t_cancel = tokio::spawn(async move {
+        cancel_barrier.wait().await;
+        mgr_cancel.cancel_agent_subscriptions("agent_m").await
+    });
+    let mig_res = t_mig.await.unwrap().expect("migration succeeds");
+    let cancel_outcomes = t_cancel.await.unwrap();
 
-    // Final cancel guarantees zero residual bindings regardless of which task won the race.
-    let _ = manager.cancel_agent_subscriptions("agent_m").await;
-    assert!(manager.diagnostics_snapshot().await.hosts.is_empty());
-    assert_eq!(plugin.total_active_consumers(), 0);
+    // If cancel ran after migration, it MUST have detached binding_m2 from stream_s2 in one shot
+    // (leaving 0 hosts). If cancel ran before migration, only stream_s2 (never stream_s1) may remain.
+    let snap = manager.diagnostics_snapshot().await;
+    if !cancel_outcomes.is_empty()
+        && cancel_outcomes[0].stream_key.as_ref() == Some(&mig_res.stream_key)
+    {
+        assert!(snap.hosts.is_empty());
+        assert_eq!(plugin.total_active_consumers(), 0);
+    } else {
+        assert_eq!(snap.hosts.len(), 1);
+        assert_eq!(snap.hosts[0].streams.len(), 1);
+        assert_eq!(snap.hosts[0].streams[0].stream_key, mig_res.stream_key);
+        let cleaned = manager.cancel_agent_subscriptions("agent_m").await;
+        assert_eq!(cleaned.len(), 1);
+        assert!(cleaned[0].host_released);
+        assert!(manager.diagnostics_snapshot().await.hosts.is_empty());
+        assert_eq!(plugin.total_active_consumers(), 0);
+    }
 }
 
 #[test]

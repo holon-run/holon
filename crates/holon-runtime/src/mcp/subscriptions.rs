@@ -86,20 +86,8 @@ pub(crate) async fn add_subscription(
     // declaration, as well as any explicit exclusive or invalid/unsupported
     // consumption declaration, rather than falling back to legacy per-binding
     // poll/stream workers before `#5476` connects durable `holon-inbox` fan-out.
-    let trusted_provider = source_host::derive_trusted_provider_id(&installation);
-    let known_exclusive = source_host::is_known_exclusive_provider(trusted_provider.as_deref());
-    match source_host::classify_consumption_declaration(&descriptor, known_exclusive) {
-        Ok(source_host::ConsumptionPath::ReplayableExistingPath) => {}
-        Ok(source_host::ConsumptionPath::ExclusiveSingleConsumer { .. }) => {
-            return Err(McpHostError::UnsupportedCapability(format!(
-                "exclusive single-consumer event '{}' cannot start a legacy worker before durable inbox fan-out is enabled",
-                request.event_name
-            )));
-        }
-        Err(err) => {
-            return Err(McpHostError::UnsupportedCapability(err.to_string()));
-        }
-    }
+    ensure_legacy_consumption_allowed(&installation, &descriptor, &request.event_name)
+        .map_err(McpHostError::UnsupportedCapability)?;
 
     validate_arguments_against_schema(&request.arguments, descriptor.input_schema.as_ref())?;
 
@@ -441,12 +429,45 @@ async fn ensure_worker_running_locked(
     }
     let binding_id = binding.spec.binding_id.clone();
     let owner_agent_id = binding.spec.owner_agent_id.clone();
-    let connector_id =
-        serde_json::from_value::<PersistedMcpSubscriptionConfig>(binding.spec.config.clone())
-            .map(|cfg| cfg.connector_id)
-            .unwrap_or_default();
+    let parsed_cfg =
+        serde_json::from_value::<PersistedMcpSubscriptionConfig>(binding.spec.config.clone()).ok();
+    let connector_id = parsed_cfg
+        .as_ref()
+        .map(|cfg| cfg.connector_id.clone())
+        .unwrap_or_default();
     let generation = binding.generation;
     let config_snapshot = binding.spec.config.clone();
+
+    // Fail closed on persisted recovery and connector reload for known-exclusive
+    // installations before admitting `shared_poll` or spawning any legacy worker.
+    if let Some(sub_cfg) = parsed_cfg.as_ref() {
+        if let Ok(cfg) = load_effective_mcp_config(host) {
+            if let Some(installation) = cfg.instances.get(&sub_cfg.connector_id) {
+                let trusted_provider = source_host::derive_trusted_provider_id(installation);
+                if source_host::is_known_exclusive_provider(trusted_provider.as_deref()) {
+                    let existing = {
+                        let mut workers = host.inner.mcp_host.workers.lock().unwrap();
+                        workers.remove(&binding_id)
+                    };
+                    if let Some(existing) = existing {
+                        existing.cancel.cancel();
+                        let _ = existing.handle.await;
+                    }
+                    record_health_degraded(
+                        host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        "known exclusive event source cannot start a legacy worker before durable inbox fan-out is enabled",
+                        Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                    )
+                    .await;
+                    return false;
+                }
+            }
+        }
+    }
+
     let shared = shared_poll::admit(host, &binding);
 
     loop {
@@ -618,12 +639,53 @@ async fn run_poll_worker(
                 }
             };
             match McpClient::connect(options).await {
-                Ok(connected) => {
+                Ok(mut connected) => {
                     if cancel.is_cancelled() {
                         let _ = connected.close().await;
                         break;
                     }
-                    client = Some(connected);
+                    match verify_connected_descriptor_for_legacy_worker(
+                        &mut connected,
+                        &installation,
+                        &sub_cfg.event_name,
+                        &transport_kind,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            client = Some(connected);
+                        }
+                        Err(LegacyDescriptorCheckError::FailClosed(reason)) => {
+                            let _ = connected.close().await;
+                            record_health_degraded(
+                                &host,
+                                &owner_agent_id,
+                                &binding_id,
+                                generation,
+                                &reason,
+                                Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                            )
+                            .await;
+                            break;
+                        }
+                        Err(LegacyDescriptorCheckError::Retryable { summary, kind }) => {
+                            let _ = connected.close().await;
+                            record_health_degraded(
+                                &host,
+                                &owner_agent_id,
+                                &binding_id,
+                                generation,
+                                &summary,
+                                kind,
+                            )
+                            .await;
+                            if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+                                break;
+                            }
+                            backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                            continue;
+                        }
+                    }
                 }
                 Err(err) => {
                     let summary = if transport_kind == "stdio" {
@@ -1009,12 +1071,51 @@ async fn run_stream_worker(
         };
 
         let mut client = match McpClient::connect(options).await {
-            Ok(client) => {
+            Ok(mut client) => {
                 if cancel.is_cancelled() {
                     let _ = client.close().await;
                     break;
                 }
-                client
+                match verify_connected_descriptor_for_legacy_worker(
+                    &mut client,
+                    &installation,
+                    &sub_cfg.event_name,
+                    &transport_kind,
+                )
+                .await
+                {
+                    Ok(()) => client,
+                    Err(LegacyDescriptorCheckError::FailClosed(reason)) => {
+                        let _ = client.close().await;
+                        record_health_degraded(
+                            &host,
+                            &owner_agent_id,
+                            &binding_id,
+                            generation,
+                            &reason,
+                            Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(LegacyDescriptorCheckError::Retryable { summary, kind }) => {
+                        let _ = client.close().await;
+                        record_health_degraded(
+                            &host,
+                            &owner_agent_id,
+                            &binding_id,
+                            generation,
+                            &summary,
+                            kind,
+                        )
+                        .await;
+                        if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+                            break;
+                        }
+                        backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                        continue;
+                    }
+                }
             }
             Err(err) => {
                 record_health_degraded(
@@ -1704,6 +1805,57 @@ async fn sleep_or_cancel(
         _ = cancel.cancelled() => true,
         _ = tokio::time::sleep(effective) => false,
     }
+}
+
+enum LegacyDescriptorCheckError {
+    FailClosed(String),
+    Retryable {
+        summary: String,
+        kind: Option<McpSubscriptionFailureKind>,
+    },
+}
+
+fn ensure_legacy_consumption_allowed(
+    installation: &ConnectorInstanceConfigFile,
+    descriptor: &EventDescriptor,
+    event_name: &str,
+) -> Result<(), String> {
+    let trusted_provider = source_host::derive_trusted_provider_id(installation);
+    let known_exclusive = source_host::is_known_exclusive_provider(trusted_provider.as_deref());
+    match source_host::classify_consumption_declaration(descriptor, known_exclusive) {
+        Ok(source_host::ConsumptionPath::ReplayableExistingPath) => Ok(()),
+        Ok(source_host::ConsumptionPath::ExclusiveSingleConsumer { .. }) => Err(format!(
+            "exclusive single-consumer event '{event_name}' cannot start a legacy worker before durable inbox fan-out is enabled"
+        )),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+async fn verify_connected_descriptor_for_legacy_worker(
+    client: &mut McpClient,
+    installation: &ConnectorInstanceConfigFile,
+    event_name: &str,
+    transport_kind: &str,
+) -> Result<(), LegacyDescriptorCheckError> {
+    let descriptor = match find_event_descriptor(client, event_name).await {
+        Ok(descriptor) => descriptor,
+        Err(McpHostError::Client(err)) => {
+            let summary = if transport_kind == "stdio" {
+                stdio_poll_error_summary("events/list", &err)
+            } else {
+                err.to_string()
+            };
+            return Err(LegacyDescriptorCheckError::Retryable {
+                summary,
+                kind: diagnosis::client_failure(&err, transport_kind),
+            });
+        }
+        Err(err) => {
+            return Err(LegacyDescriptorCheckError::FailClosed(err.to_string()));
+        }
+    };
+    ensure_legacy_consumption_allowed(installation, &descriptor, event_name)
+        .map_err(LegacyDescriptorCheckError::FailClosed)
 }
 
 async fn find_event_descriptor(
