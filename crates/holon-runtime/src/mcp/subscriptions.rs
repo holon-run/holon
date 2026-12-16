@@ -9,6 +9,7 @@ use super::{
 };
 use crate::host::RuntimeHost;
 use chrono::{DateTime, TimeDelta, Utc};
+use holon_client::wire::ExclusiveEventSourcesStatus;
 use holon_config::{
     persisted_config_path, with_persisted_config_read_lock, ConnectorInstanceConfigFile,
     McpBindingError, ResolvedMcpEventBinding,
@@ -25,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uxc_mcp::{
     EventDescriptor, EventItem, EventStreamMessage, ListEventsParams, McpClient, McpError,
-    PollEventsParams, StreamEventsParams,
+    PollEventsParams, ResolveEventParams, StreamEventsParams,
 };
 
 const MAX_EVENT_CATALOG_PAGES: usize = 16;
@@ -38,8 +39,10 @@ const STREAM_AUTHORIZATION_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_SUMMARY_CHARS: usize = 240;
 const MAX_LABEL_CHARS: usize = 128;
 
+mod exclusive_dispatch;
 mod shared_poll;
 pub mod source_host;
+pub(crate) use exclusive_dispatch::{ExclusiveBindingDoctorContext, ExclusiveDispatcher};
 pub(crate) use shared_poll::PollGroups;
 
 pub(crate) async fn add_subscription(
@@ -57,9 +60,12 @@ pub(crate) async fn add_subscription(
 
     let connector_id = resolved.installation_id.clone();
     let installation = resolved.installation.clone();
+    let trusted_provider = source_host::derive_trusted_provider_id(&installation);
+    let known_exclusive = source_host::is_known_exclusive_provider(trusted_provider.as_deref());
 
     // Connect and verify server capability + EventDescriptor + inputSchema
-    // before admitting or modifying any inbox binding.
+    // (and side-effect-free `events/resolve` for exclusive sources) before
+    // admitting or modifying any inbox binding.
     let options = build_connect_options(
         &host.config().home_dir,
         &connector_id,
@@ -76,26 +82,57 @@ pub(crate) async fn add_subscription(
             )));
         }
         let descriptor = find_event_descriptor(&mut client, &request.event_name).await?;
-        Ok::<EventDescriptor, McpHostError>(descriptor)
+        let path = source_host::classify_consumption_declaration(&descriptor, known_exclusive)
+            .map_err(map_source_host_error)?;
+        validate_arguments_against_schema(&request.arguments, descriptor.input_schema.as_ref())?;
+        let delivery_mode = select_delivery_mode(
+            &descriptor.delivery,
+            &resolved,
+            request.delivery.unwrap_or_default(),
+        )?;
+
+        let exclusive_validated = match path {
+            source_host::ConsumptionPath::ReplayableExistingPath => None,
+            source_host::ConsumptionPath::ExclusiveSingleConsumer { recovery } => {
+                let provider_id = source_host::derive_exclusive_provider_id(&installation)
+                    .map_err(map_source_host_error)?;
+                let mut resolve_params = ResolveEventParams::new(request.event_name.clone());
+                resolve_params.arguments = request.arguments.clone();
+                source_host::validate_resolve_params(&resolve_params)
+                    .map_err(map_source_host_error)?;
+                let resolved_event = client
+                    .resolve_event(resolve_params)
+                    .await
+                    .map_err(map_resolve_client_error)?;
+                let validated = source_host::validate_and_derive_source(
+                    &provider_id,
+                    Some(recovery),
+                    &resolved_event,
+                )
+                .map_err(map_source_host_error)?;
+                Some((provider_id, validated))
+            }
+        };
+        Ok::<(String, Option<(String, source_host::ValidatedExclusiveSource)>), McpHostError>((
+            delivery_mode,
+            exclusive_validated,
+        ))
     }
     .await;
     let _ = client.close().await;
-    let descriptor = discovery_result?;
+    let (delivery_mode, exclusive_validated) = discovery_result?;
 
-    // Fail closed on audited known-exclusive installations missing a valid v1
-    // declaration, as well as any explicit exclusive or invalid/unsupported
-    // consumption declaration, rather than falling back to legacy per-binding
-    // poll/stream workers before `#5476` connects durable `holon-inbox` fan-out.
-    ensure_legacy_consumption_allowed(&installation, &descriptor, &request.event_name)
-        .map_err(McpHostError::UnsupportedCapability)?;
-
-    validate_arguments_against_schema(&request.arguments, descriptor.input_schema.as_ref())?;
-
-    let delivery_mode = select_delivery_mode(
-        &descriptor.delivery,
-        &resolved,
-        request.delivery.unwrap_or_default(),
-    )?;
+    let installation_scope = Map::new();
+    let compat_digest =
+        source_host::installation_compatibility_digest(&installation, &installation_scope);
+    if let Some((_, ref validated)) = exclusive_validated {
+        host.inner
+            .mcp_host
+            .exclusive
+            .check_host_compatibility(host, validated, &compat_digest)
+            .await
+            .map_err(map_source_host_error)?;
+    }
 
     let canonical_args_json = canonical_json_object(&request.arguments);
     let binding_id = mcp_subscription_binding_id(
@@ -133,6 +170,9 @@ pub(crate) async fn add_subscription(
         retire_on_terminal: request.retire_on_terminal.unwrap_or(true),
         expires_at,
         filters: request.filters,
+        exclusive: exclusive_validated
+            .as_ref()
+            .map(|(_, v)| exclusive_dispatch::metadata_from_validated(v)),
     };
     let config_value =
         serde_json::to_value(&persisted_cfg).map_err(|e| McpHostError::Storage(e.into()))?;
@@ -146,14 +186,86 @@ pub(crate) async fn add_subscription(
         config: config_value,
     };
 
-    let ensured = host
+    let mut ensured = host
         .with_inbox(move |store| {
             store.ensure_mcp_subscription_binding(&ensure_owner, &ensure_binding_id, options, now)
         })
         .await
         .map_err(McpHostError::Storage)?;
 
-    ensure_worker_running(host, ensured.binding.clone()).await;
+    if let Some((provider_id, _)) = exclusive_validated {
+        // Exclusive streams commit batches strictly against `Active | Degraded`
+        // bindings, so transition newly opened bindings to `Active` before
+        // attaching to the Source Host loop.
+        if ensured.binding.spec.status == BindingStatus::Opening {
+            let activate_owner = agent_id.to_string();
+            let activate_id = binding_id.clone();
+            let activate_gen = ensured.binding.generation;
+            ensured.binding = host
+                .with_inbox(move |store| {
+                    store.set_binding_status(
+                        BindingScope {
+                            owner_agent_id: &activate_owner,
+                            binding_id: &activate_id,
+                            generation: activate_gen,
+                        },
+                        BindingStatus::Active,
+                        Utc::now(),
+                    )
+                })
+                .await
+                .map_err(McpHostError::Storage)?;
+        }
+
+        let attach_req = source_host::AttachSubscriptionRequest {
+            binding_id: ensured.binding.spec.binding_id.clone(),
+            binding_generation: ensured.binding.generation,
+            owner_agent_id: agent_id.to_string(),
+            connector_id: connector_id.clone(),
+            trusted_provider_id: provider_id,
+            event_name: request.event_name.clone(),
+            delivery_mode: delivery_mode.clone(),
+            arguments: request.arguments.clone(),
+            installation_scope,
+            installation_compatibility: compat_digest,
+            known_exclusive_source: known_exclusive,
+            min_poll_interval_ms: installation.min_poll_interval_ms.unwrap_or(1_000),
+        };
+
+        let manager = host.inner.mcp_host.exclusive.manager(host);
+        let cancel = host.inner.mcp_host.shutdown_token.child_token();
+        if let Err(err) = manager.attach_subscription(attach_req, cancel).await {
+            if ensured.created && ensured.binding.generation == 1 {
+                let rollback_owner = agent_id.to_string();
+                let rollback_id = binding_id.clone();
+                let _ = host
+                    .with_inbox(move |store| {
+                        store.rollback_created_mcp_subscription_binding(BindingScope {
+                            owner_agent_id: &rollback_owner,
+                            binding_id: &rollback_id,
+                            generation: 1,
+                        })
+                    })
+                    .await;
+            } else {
+                record_health_degraded(
+                    host,
+                    agent_id,
+                    &binding_id,
+                    ensured.binding.generation,
+                    &err.to_string(),
+                    source_host_failure_kind(&err),
+                )
+                .await;
+            }
+            return Err(map_source_host_error(err));
+        }
+
+        host.inner.mcp_host.exclusive.ensure_drainer_started(host);
+        host.inner.mcp_host.exclusive.notify_drain();
+    } else {
+        ensure_worker_running(host, ensured.binding.clone()).await;
+    }
 
     Ok(McpSubscriptionAddResult {
         binding_id: ensured.binding.spec.binding_id,
@@ -172,11 +284,24 @@ pub(crate) async fn list_subscriptions(
     agent_id: &str,
 ) -> Result<Vec<McpSubscriptionSummary>, McpHostError> {
     let owner = agent_id.to_string();
-    let bindings = host
-        .with_inbox(move |store| store.list_mcp_subscription_bindings(&owner))
-        .await
-        .map_err(McpHostError::Storage)?;
-    Ok(bindings.into_iter().map(summary_from_binding).collect())
+    let (bindings, doctor) = tokio::join!(
+        host.with_inbox(move |store| store.list_mcp_subscription_bindings(&owner)),
+        host.inner
+            .mcp_host
+            .exclusive
+            .binding_doctor_contexts(host, agent_id, None)
+    );
+    let bindings = bindings.map_err(McpHostError::Storage)?;
+    Ok(bindings
+        .into_iter()
+        .map(|binding| {
+            let mut summary = summary_from_binding(binding);
+            if let Some(ctx) = doctor.get(&summary.binding_id) {
+                summary.gap_detected |= ctx.stream_gap_detected;
+            }
+            summary
+        })
+        .collect())
 }
 
 pub(crate) async fn subscription_status(
@@ -200,7 +325,17 @@ pub(crate) async fn subscription_status(
             "subscription '{binding_id}' not found"
         )));
     };
-    Ok(summary_from_binding(binding))
+    let mut summary = summary_from_binding(binding);
+    let doctor = host
+        .inner
+        .mcp_host
+        .exclusive
+        .binding_doctor_contexts(host, agent_id, Some(binding_id))
+        .await;
+    if let Some(ctx) = doctor.get(&summary.binding_id) {
+        summary.gap_detected |= ctx.stream_gap_detected;
+    }
+    Ok(summary)
 }
 
 pub(crate) async fn diagnostics(
@@ -220,10 +355,156 @@ pub(crate) async fn diagnostics(
         )));
     }
     let connectors = load_effective_mcp_config(host).ok();
+    let exclusive_contexts = host
+        .inner
+        .mcp_host
+        .exclusive
+        .binding_doctor_contexts(host, agent_id, binding_id)
+        .await;
     Ok(rows
         .into_iter()
-        .map(|row| diagnosis::summarize(row, connectors.as_ref()))
+        .map(|row| {
+            let exclusive_ctx = exclusive_contexts.get(&row.binding_id);
+            diagnosis::summarize(row, connectors.as_ref(), exclusive_ctx)
+        })
         .collect())
+}
+
+pub(crate) async fn exclusive_source_diagnostics(
+    host: &RuntimeHost,
+) -> Result<ExclusiveEventSourcesStatus, McpHostError> {
+    host.inner
+        .mcp_host
+        .exclusive
+        .build_diagnostics(host)
+        .await
+        .map_err(McpHostError::Storage)
+}
+
+/// Pause an active/opening/degraded MCP subscription without bumping its
+/// generation or deleting committed pending deliveries. For exclusive sources,
+/// detaches from the Source Host so pausing the last active consumer stops the
+/// collector cleanly.
+pub(crate) async fn pause_subscription(
+    host: &RuntimeHost,
+    agent_id: &str,
+    binding_id: &str,
+) -> Result<McpSubscriptionSummary, McpHostError> {
+    let owner = agent_id.to_string();
+    let id = binding_id.to_string();
+    let paused = host
+        .with_inbox(move |store| {
+            let Some(existing) = store.get_binding(&owner, &id)? else {
+                return Err(InboxError::BindingNotFound);
+            };
+            if existing.spec.kind != BindingKind::McpSubscription {
+                return Err(InboxError::BindingNotFound);
+            }
+            if existing.spec.status == BindingStatus::Revoked {
+                return Err(InboxError::BindingInactive(BindingStatus::Revoked));
+            }
+            if existing.spec.status == BindingStatus::Paused {
+                return Ok(existing);
+            }
+            let scope = BindingScope {
+                owner_agent_id: &owner,
+                binding_id: &id,
+                generation: existing.generation,
+            };
+            store.set_binding_status(scope, BindingStatus::Paused, Utc::now())
+        })
+        .await
+        .map_err(|error| match error.downcast_ref::<InboxError>() {
+            Some(InboxError::BindingNotFound | InboxError::ScopeMismatch) => {
+                McpHostError::SubscriptionNotFound(format!("subscription '{binding_id}' not found"))
+            }
+            Some(InboxError::BindingInactive(_)) => {
+                McpHostError::InvalidArguments(format!("subscription '{binding_id}' is revoked"))
+            }
+            _ => McpHostError::Storage(error),
+        })?;
+
+    stop_worker(host, binding_id).await;
+    let _ = host
+        .inner
+        .mcp_host
+        .exclusive
+        .pause_subscription(binding_id)
+        .await;
+
+    Ok(summary_from_binding(paused))
+}
+
+/// Resume a paused MCP subscription in place (preserving generation so retained
+/// pending deliveries resume ordered draining), re-acquiring the Source Host
+/// lease if it was stopped.
+pub(crate) async fn resume_subscription(
+    host: &RuntimeHost,
+    agent_id: &str,
+    binding_id: &str,
+) -> Result<McpSubscriptionSummary, McpHostError> {
+    let owner = agent_id.to_string();
+    let id = binding_id.to_string();
+    let existing = host
+        .with_inbox(move |store| store.get_binding(&owner, &id))
+        .await
+        .map_err(|error| match error.downcast_ref::<InboxError>() {
+            Some(InboxError::ScopeMismatch) => {
+                McpHostError::SubscriptionNotFound(format!("subscription '{binding_id}' not found"))
+            }
+            _ => McpHostError::Storage(error),
+        })?;
+    let Some(existing) = existing.filter(|b| b.spec.kind == BindingKind::McpSubscription) else {
+        return Err(McpHostError::SubscriptionNotFound(format!(
+            "subscription '{binding_id}' not found"
+        )));
+    };
+    if existing.spec.status == BindingStatus::Revoked {
+        return Err(McpHostError::InvalidArguments(format!(
+            "subscription '{binding_id}' is revoked"
+        )));
+    }
+    let parsed: PersistedMcpSubscriptionConfig =
+        serde_json::from_value(existing.spec.config.clone())
+            .map_err(|_| McpHostError::InvalidArguments("invalid subscription config".into()))?;
+    match authorize_subscription(host, agent_id, &parsed) {
+        Ok(inst) if inst.enabled && inst.transport.launch_permitted() => {}
+        Ok(_) => {
+            return Err(McpHostError::GrantDenied(
+                "connector installation is disabled".into(),
+            ));
+        }
+        Err(AuthorizationError::Revoked(reason)) => {
+            return Err(McpHostError::GrantDenied(reason.into()));
+        }
+        Err(AuthorizationError::Unavailable) => {
+            return Err(McpHostError::SourceUnavailable(
+                AUTHORIZATION_UNAVAILABLE.into(),
+            ));
+        }
+    }
+
+    let owner = agent_id.to_string();
+    let id = binding_id.to_string();
+    let generation = existing.generation;
+    let resumed = host
+        .with_inbox(move |store| {
+            store.set_binding_status(
+                BindingScope {
+                    owner_agent_id: &owner,
+                    binding_id: &id,
+                    generation,
+                },
+                BindingStatus::Active,
+                Utc::now(),
+            )
+        })
+        .await
+        .map_err(McpHostError::Storage)?;
+
+    ensure_worker_running(host, resumed.clone()).await;
+    host.inner.mcp_host.exclusive.notify_drain();
+    Ok(summary_from_binding(resumed))
 }
 
 /// Fence `inbox_bindings.generation` and cancel armed `WaitClaim`s **before**
@@ -259,6 +540,12 @@ pub(crate) async fn remove_subscription(
         })?;
 
     stop_worker(host, binding_id).await;
+    let _ = host
+        .inner
+        .mcp_host
+        .exclusive
+        .remove_subscription(binding_id)
+        .await;
 
     Ok(McpSubscriptionRemoveResult {
         binding_id: revoked.spec.binding_id,
@@ -274,6 +561,12 @@ pub(crate) fn spawn_persisted_subscriptions(host: &RuntimeHost) {
     }
     let host = host.clone();
     tokio::spawn(async move {
+        // Always start the pending-delivery drainer on boot so unsettled
+        // exclusive deliveries committed before a crash resume draining
+        // immediately even before new upstream batches arrive.
+        host.inner.mcp_host.exclusive.ensure_drainer_started(&host);
+        host.inner.mcp_host.exclusive.notify_drain();
+
         let bindings = match host
             .with_inbox(|store| store.list_all_bindings_by_kind(BindingKind::McpSubscription))
             .await
@@ -285,13 +578,116 @@ pub(crate) fn spawn_persisted_subscriptions(host: &RuntimeHost) {
             }
         };
         let lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
+        let cfg = load_effective_mcp_config(&host).ok();
+        let mut exclusive_requests = Vec::new();
+        let mut exclusive_meta: BTreeMap<String, (String, u64)> = BTreeMap::new();
+        let mut legacy_bindings = Vec::new();
+
         for binding in bindings {
-            if matches!(
+            if !matches!(
                 binding.spec.status,
                 BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
             ) {
-                ensure_worker_running_locked(&host, binding, &lifecycle).await;
+                continue;
             }
+            let parsed_cfg = serde_json::from_value::<PersistedMcpSubscriptionConfig>(
+                binding.spec.config.clone(),
+            )
+            .ok();
+            let Some(sub_cfg) = parsed_cfg else {
+                legacy_bindings.push(binding);
+                continue;
+            };
+            let installation = cfg
+                .as_ref()
+                .and_then(|c| c.instances.get(&sub_cfg.connector_id))
+                .cloned();
+            let trusted_provider = installation
+                .as_ref()
+                .and_then(source_host::derive_trusted_provider_id);
+            let is_exclusive = sub_cfg.exclusive.is_some()
+                || source_host::is_known_exclusive_provider(trusted_provider.as_deref());
+            if !is_exclusive {
+                legacy_bindings.push(binding);
+                continue;
+            }
+            let Some(installation) = installation else {
+                record_health_degraded(
+                    &host,
+                    &binding.spec.owner_agent_id,
+                    &binding.spec.binding_id,
+                    binding.generation,
+                    "exclusive event source connector installation is missing",
+                    Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                )
+                .await;
+                continue;
+            };
+            if binding.spec.status == BindingStatus::Opening {
+                let owner = binding.spec.owner_agent_id.clone();
+                let bid = binding.spec.binding_id.clone();
+                let gen = binding.generation;
+                let _ = host
+                    .with_inbox(move |store| {
+                        store.set_binding_status(
+                            BindingScope {
+                                owner_agent_id: &owner,
+                                binding_id: &bid,
+                                generation: gen,
+                            },
+                            BindingStatus::Active,
+                            Utc::now(),
+                        )
+                    })
+                    .await;
+            }
+            match build_attach_request(&binding, &sub_cfg, &installation) {
+                Ok(req) => {
+                    exclusive_meta.insert(
+                        binding.spec.binding_id.clone(),
+                        (binding.spec.owner_agent_id.clone(), binding.generation),
+                    );
+                    exclusive_requests.push(req);
+                }
+                Err(err) => {
+                    record_health_degraded(
+                        &host,
+                        &binding.spec.owner_agent_id,
+                        &binding.spec.binding_id,
+                        binding.generation,
+                        &err.to_string(),
+                        source_host_failure_kind(&err),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        if !exclusive_requests.is_empty() {
+            let manager = host.inner.mcp_host.exclusive.manager(&host);
+            let report = manager
+                .recover_persisted_subscriptions(exclusive_requests)
+                .await;
+            for (binding_id, err) in report.failed {
+                if let Some((owner, gen)) = exclusive_meta.get(&binding_id) {
+                    record_health_degraded(
+                        &host,
+                        owner,
+                        &binding_id,
+                        *gen,
+                        &err.to_string(),
+                        source_host_failure_kind(&err),
+                    )
+                    .await;
+                }
+            }
+            if !report.attached.is_empty() {
+                host.inner.mcp_host.exclusive.notify_drain();
+            }
+        }
+
+        for binding in legacy_bindings {
+            ensure_worker_running_locked(&host, binding, &lifecycle).await;
         }
     });
 }
@@ -315,6 +711,11 @@ pub(crate) async fn cancel_agent_subscriptions(host: &RuntimeHost, agent_id: &st
     for worker in handles {
         let _ = worker.handle.await;
     }
+    host.inner
+        .mcp_host
+        .exclusive
+        .cancel_agent_subscriptions(agent_id)
+        .await;
 }
 
 pub(crate) async fn shutdown_all(host: &RuntimeHost) {
@@ -330,6 +731,7 @@ pub(crate) async fn shutdown_all(host: &RuntimeHost) {
     for worker in workers {
         let _ = worker.handle.await;
     }
+    host.inner.mcp_host.exclusive.shutdown().await;
 }
 
 async fn stop_worker(host: &RuntimeHost, binding_id: &str) {
@@ -378,16 +780,24 @@ pub(crate) async fn restart_connector_subscriptions_locked(
         }
     }
 
-    if !connector_enabled || host.inner.mcp_host.shutdown_token.is_cancelled() {
-        return Ok((stopped, 0));
-    }
-
     let bindings = host
         .with_inbox(|store| store.list_all_bindings_by_kind(BindingKind::McpSubscription))
         .await
         .map_err(McpHostError::Storage)?;
 
-    let mut restarted = 0usize;
+    let cfg = load_effective_mcp_config(host).ok();
+    let installation = cfg
+        .as_ref()
+        .and_then(|c| c.instances.get(connector_id))
+        .cloned();
+    let trusted_provider = installation
+        .as_ref()
+        .and_then(source_host::derive_trusted_provider_id);
+
+    let mut exclusive_replacements = Vec::new();
+    let mut exclusive_binding_meta: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    let mut legacy_candidates = Vec::new();
+
     for binding in bindings {
         if !matches!(
             binding.spec.status,
@@ -403,6 +813,59 @@ pub(crate) async fn restart_connector_subscriptions_locked(
         if parsed.connector_id != connector_id {
             continue;
         }
+        let is_exclusive = parsed.exclusive.is_some()
+            || source_host::is_known_exclusive_provider(trusted_provider.as_deref());
+        if is_exclusive {
+            if connector_enabled && !host.inner.mcp_host.shutdown_token.is_cancelled() {
+                if let Some(ref inst) = installation {
+                    if let Ok(req) = build_attach_request(&binding, &parsed, inst) {
+                        exclusive_binding_meta.insert(
+                            binding.spec.binding_id.clone(),
+                            (binding.spec.owner_agent_id.clone(), binding.generation),
+                        );
+                        exclusive_replacements.push(req);
+                    }
+                }
+            }
+        } else {
+            legacy_candidates.push(binding);
+        }
+    }
+
+    let mut restarted = 0usize;
+    if host.inner.mcp_host.exclusive.existing_manager().is_some()
+        || !exclusive_replacements.is_empty()
+    {
+        let manager = host.inner.mcp_host.exclusive.manager(host);
+        let report = manager
+            .reload_connector(connector_id, connector_enabled, exclusive_replacements)
+            .await;
+        stopped += report.detached_bindings.len();
+        restarted += report.attached.len();
+        for (binding_id, err) in report.failed {
+            if let Some((owner, generation)) = exclusive_binding_meta.get(&binding_id) {
+                record_health_degraded(
+                    host,
+                    owner,
+                    &binding_id,
+                    *generation,
+                    &err.to_string(),
+                    source_host_failure_kind(&err),
+                )
+                .await;
+            }
+        }
+        if !report.attached.is_empty() {
+            host.inner.mcp_host.exclusive.ensure_drainer_started(host);
+            host.inner.mcp_host.exclusive.notify_drain();
+        }
+    }
+
+    if !connector_enabled || host.inner.mcp_host.shutdown_token.is_cancelled() {
+        return Ok((stopped, restarted));
+    }
+
+    for binding in legacy_candidates {
         if ensure_worker_running_locked(host, binding, lifecycle).await {
             restarted += 1;
         }
@@ -438,33 +901,42 @@ async fn ensure_worker_running_locked(
     let generation = binding.generation;
     let config_snapshot = binding.spec.config.clone();
 
-    // Fail closed on persisted recovery and connector reload for known-exclusive
-    // installations before admitting `shared_poll` or spawning any legacy worker.
+    // Route persisted exclusive subscriptions and known-exclusive installations
+    // strictly through `ExclusiveSourceHostManager` (never falling back to
+    // legacy `shared_poll` or per-binding workers).
     if let Some(sub_cfg) = parsed_cfg.as_ref() {
-        if let Ok(cfg) = load_effective_mcp_config(host) {
-            if let Some(installation) = cfg.instances.get(&sub_cfg.connector_id) {
-                let trusted_provider = source_host::derive_trusted_provider_id(installation);
-                if source_host::is_known_exclusive_provider(trusted_provider.as_deref()) {
-                    let existing = {
-                        let mut workers = host.inner.mcp_host.workers.lock().unwrap();
-                        workers.remove(&binding_id)
-                    };
-                    if let Some(existing) = existing {
-                        existing.cancel.cancel();
-                        let _ = existing.handle.await;
-                    }
-                    record_health_degraded(
-                        host,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        "known exclusive event source cannot start a legacy worker before durable inbox fan-out is enabled",
-                        Some(McpSubscriptionFailureKind::InvalidConfiguration),
-                    )
-                    .await;
-                    return false;
-                }
+        let cfg = load_effective_mcp_config(host).ok();
+        let installation = cfg
+            .as_ref()
+            .and_then(|c| c.instances.get(&sub_cfg.connector_id))
+            .cloned();
+        let trusted_provider = installation
+            .as_ref()
+            .and_then(source_host::derive_trusted_provider_id);
+        let is_exclusive = sub_cfg.exclusive.is_some()
+            || source_host::is_known_exclusive_provider(trusted_provider.as_deref());
+        if is_exclusive {
+            let existing = {
+                let mut workers = host.inner.mcp_host.workers.lock().unwrap();
+                workers.remove(&binding_id)
+            };
+            if let Some(existing) = existing {
+                existing.cancel.cancel();
+                let _ = existing.handle.await;
             }
+            let Some(installation) = installation else {
+                record_health_degraded(
+                    host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    "exclusive event source connector installation is missing",
+                    Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                )
+                .await;
+                return false;
+            };
+            return attach_persisted_exclusive_binding(host, binding, sub_cfg, &installation).await;
         }
     }
 
@@ -1815,6 +2287,182 @@ enum LegacyDescriptorCheckError {
     },
 }
 
+fn build_attach_request(
+    binding: &InboxBinding,
+    sub_cfg: &PersistedMcpSubscriptionConfig,
+    installation: &ConnectorInstanceConfigFile,
+) -> Result<source_host::AttachSubscriptionRequest, source_host::SourceHostError> {
+    let provider_id = source_host::derive_exclusive_provider_id(installation)?;
+    let trusted_provider = source_host::derive_trusted_provider_id(installation);
+    let known_exclusive = source_host::is_known_exclusive_provider(trusted_provider.as_deref());
+    let installation_scope = Map::new();
+    let compat_digest =
+        source_host::installation_compatibility_digest(installation, &installation_scope);
+    Ok(source_host::AttachSubscriptionRequest {
+        binding_id: binding.spec.binding_id.clone(),
+        binding_generation: binding.generation,
+        owner_agent_id: binding.spec.owner_agent_id.clone(),
+        connector_id: sub_cfg.connector_id.clone(),
+        trusted_provider_id: provider_id,
+        event_name: sub_cfg.event_name.clone(),
+        delivery_mode: sub_cfg.delivery_mode.clone(),
+        arguments: sub_cfg.arguments.clone(),
+        installation_scope,
+        installation_compatibility: compat_digest,
+        known_exclusive_source: known_exclusive,
+        min_poll_interval_ms: installation.min_poll_interval_ms.unwrap_or(1_000),
+    })
+}
+
+async fn attach_persisted_exclusive_binding(
+    host: &RuntimeHost,
+    binding: InboxBinding,
+    sub_cfg: &PersistedMcpSubscriptionConfig,
+    installation: &ConnectorInstanceConfigFile,
+) -> bool {
+    let binding_id = binding.spec.binding_id.clone();
+    let owner_agent_id = binding.spec.owner_agent_id.clone();
+    let generation = binding.generation;
+
+    let attach_req = match build_attach_request(&binding, sub_cfg, installation) {
+        Ok(req) => req,
+        Err(err) => {
+            record_health_degraded(
+                host,
+                &owner_agent_id,
+                &binding_id,
+                generation,
+                &err.to_string(),
+                source_host_failure_kind(&err),
+            )
+            .await;
+            return false;
+        }
+    };
+
+    if binding.spec.status == BindingStatus::Opening {
+        let owner = owner_agent_id.clone();
+        let bid = binding_id.clone();
+        let _ = host
+            .with_inbox(move |store| {
+                store.set_binding_status(
+                    BindingScope {
+                        owner_agent_id: &owner,
+                        binding_id: &bid,
+                        generation,
+                    },
+                    BindingStatus::Active,
+                    Utc::now(),
+                )
+            })
+            .await;
+    }
+
+    let manager = host.inner.mcp_host.exclusive.manager(host);
+    let cancel = host.inner.mcp_host.shutdown_token.child_token();
+    match manager.attach_subscription(attach_req, cancel).await {
+        Ok(_) => {
+            host.inner.mcp_host.exclusive.ensure_drainer_started(host);
+            host.inner.mcp_host.exclusive.notify_drain();
+            true
+        }
+        Err(err) => {
+            record_health_degraded(
+                host,
+                &owner_agent_id,
+                &binding_id,
+                generation,
+                &err.to_string(),
+                source_host_failure_kind(&err),
+            )
+            .await;
+            false
+        }
+    }
+}
+
+fn map_resolve_client_error(error: McpError) -> McpHostError {
+    if error.json_rpc_code() == Some(-32601) || matches!(error, McpError::UnsupportedCapability) {
+        return McpHostError::UnsupportedCapability(
+            "MCP server does not support events/resolve for exclusive event source".to_string(),
+        );
+    }
+    McpHostError::Client(error)
+}
+
+fn map_source_host_error(error: source_host::SourceHostError) -> McpHostError {
+    use source_host::SourceHostError;
+    match error {
+        SourceHostError::AuthorizationDenied { reason } => {
+            McpHostError::GrantDenied(reason.to_string())
+        }
+        SourceHostError::SourceConflict { reason } => {
+            McpHostError::SourceConflict(reason.to_string())
+        }
+        SourceHostError::ProgressStore(source_host::StreamProgressError::Conflict(reason)) => {
+            McpHostError::SourceConflict(reason)
+        }
+        SourceHostError::MissingConsumptionDeclaration { .. }
+        | SourceHostError::UnsupportedContractVersion { .. }
+        | SourceHostError::InvalidConsumptionDeclaration(_)
+        | SourceHostError::NotExclusiveSource { .. }
+        | SourceHostError::UnsupportedCapability(_) => {
+            McpHostError::UnsupportedCapability(error.to_string())
+        }
+        SourceHostError::InvalidResolveRequest(_)
+        | SourceHostError::InvalidVerifiedIdentity { .. }
+        | SourceHostError::InvalidIntakeArguments { .. }
+        | SourceHostError::StaleBindingGeneration { .. } => {
+            McpHostError::InvalidArguments(error.to_string())
+        }
+        SourceHostError::DescriptorNotFound { .. }
+        | SourceHostError::IdentityUnavailable { .. }
+        | SourceHostError::ResolveFailed { .. }
+        | SourceHostError::AuthorizationUnavailable
+        | SourceHostError::StopConfirmationFailed
+        | SourceHostError::HostNotFound { .. }
+        | SourceHostError::Cancelled
+        | SourceHostError::ShuttingDown
+        | SourceHostError::ProgressStore(_) => McpHostError::SourceUnavailable(error.to_string()),
+    }
+}
+
+fn source_host_failure_kind(
+    error: &source_host::SourceHostError,
+) -> Option<McpSubscriptionFailureKind> {
+    use source_host::SourceHostError;
+    match error {
+        SourceHostError::MissingConsumptionDeclaration { .. }
+        | SourceHostError::UnsupportedContractVersion { .. }
+        | SourceHostError::InvalidConsumptionDeclaration(_)
+        | SourceHostError::InvalidResolveRequest(_)
+        | SourceHostError::InvalidVerifiedIdentity { .. }
+        | SourceHostError::InvalidIntakeArguments { .. }
+        | SourceHostError::UnsupportedCapability(_)
+        | SourceHostError::DescriptorNotFound { .. }
+        | SourceHostError::NotExclusiveSource { .. } => {
+            Some(McpSubscriptionFailureKind::InvalidConfiguration)
+        }
+        SourceHostError::AuthorizationDenied { .. } => {
+            Some(McpSubscriptionFailureKind::CredentialsUnavailable)
+        }
+        SourceHostError::SourceConflict { .. } | SourceHostError::StopConfirmationFailed => {
+            Some(McpSubscriptionFailureKind::UpstreamConflict)
+        }
+        SourceHostError::ResolveFailed { code, .. } => match *code {
+            "AUTHENTICATION_FAILED" | "PERMISSION_DENIED" => {
+                Some(McpSubscriptionFailureKind::CredentialsUnavailable)
+            }
+            "UPSTREAM_UNAVAILABLE" | "RATE_LIMITED" => {
+                Some(McpSubscriptionFailureKind::TemporaryNetworkFailure)
+            }
+            "GET_UPDATES_CONFLICT" => Some(McpSubscriptionFailureKind::UpstreamConflict),
+            _ => Some(McpSubscriptionFailureKind::InvalidConfiguration),
+        },
+        _ => None,
+    }
+}
+
 fn ensure_legacy_consumption_allowed(
     installation: &ConnectorInstanceConfigFile,
     descriptor: &EventDescriptor,
@@ -1825,7 +2473,7 @@ fn ensure_legacy_consumption_allowed(
     match source_host::classify_consumption_declaration(descriptor, known_exclusive) {
         Ok(source_host::ConsumptionPath::ReplayableExistingPath) => Ok(()),
         Ok(source_host::ConsumptionPath::ExclusiveSingleConsumer { .. }) => Err(format!(
-            "exclusive single-consumer event '{event_name}' cannot start a legacy worker before durable inbox fan-out is enabled"
+            "exclusive single-consumer event '{event_name}' cannot run on a legacy poll/stream worker"
         )),
         Err(err) => Err(err.to_string()),
     }

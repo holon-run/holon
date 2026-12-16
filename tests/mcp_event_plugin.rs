@@ -1,3 +1,5 @@
+#[path = "mcp_event_plugin/exclusive_dispatch.rs"]
+mod exclusive_dispatch;
 #[path = "mcp_event_plugin/http_diagnostics.rs"]
 mod http_diagnostics;
 #[path = "mcp_event_plugin/poll_checkpoint.rs"]

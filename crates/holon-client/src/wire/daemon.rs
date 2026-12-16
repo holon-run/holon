@@ -150,6 +150,109 @@ pub struct DaemonDiskMonitorStatus {
     pub filesystems: Vec<DaemonDiskFilesystemStatus>,
 }
 
+/// Sanitized daemon-wide diagnostics for exclusive single-consumer event sources.
+/// Never carries credentials, raw upstream error messages, subscription arguments,
+/// raw cursors, or raw event payloads.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExclusiveEventSourcesStatus {
+    #[serde(default)]
+    pub hosts: Vec<ExclusiveHostStatus>,
+    #[serde(default)]
+    pub streams: Vec<ExclusiveStreamStatus>,
+    #[serde(default)]
+    pub bindings: Vec<ExclusiveBindingStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_binding_errors: Vec<ExclusiveBindingErrorRecord>,
+}
+
+impl ExclusiveEventSourcesStatus {
+    pub fn is_empty(&self) -> bool {
+        self.hosts.is_empty()
+            && self.streams.is_empty()
+            && self.bindings.is_empty()
+            && self.recent_binding_errors.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExclusiveHostStatus {
+    pub exclusive_host_key: String,
+    pub trusted_provider_id: String,
+    pub state: String,
+    pub fence_failed: bool,
+    pub active_stream_count: usize,
+    pub active_subscriber_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExclusiveStreamStatus {
+    pub stream_key: String,
+    pub exclusive_host_key: String,
+    pub trusted_provider_id: String,
+    pub recovery_mode: String,
+    pub active: bool,
+    pub stream_generation: u64,
+    pub active_subscribers: usize,
+    pub collected_events: u64,
+    pub deduped_events: u64,
+    pub conflict_quarantined_events: u64,
+    pub matched_deliveries: u64,
+    pub delivered_entries: u64,
+    pub committed_batches: u64,
+    pub commit_failures: u64,
+    pub conflict_count: u64,
+    pub backpressure_pauses: u64,
+    pub discarded_late_batches: u64,
+    pub fenced_batches: u64,
+    pub pending_delivery_count: u64,
+    pub max_pending_deliveries_per_stream: u64,
+    pub pending_payload_bytes: u64,
+    pub max_pending_payload_bytes_per_stream: u64,
+    pub source_dedup_count: u64,
+    pub max_source_dedup_entries_per_stream: u64,
+    pub has_committed_cursor: bool,
+    pub last_committed_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_committed_at: Option<DateTime<Utc>>,
+    pub gap_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_gap_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_gap_replayable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_gap_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_gap_observed_at: Option<DateTime<Utc>>,
+    pub backoff_active: bool,
+    pub halted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExclusiveBindingStatus {
+    pub binding_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_key: Option<String>,
+    pub binding_generation: u64,
+    pub status: String,
+    pub failure_scope: String,
+    pub pending_delivery_count: u64,
+    pub delivered_entries: u64,
+    pub delivery_attempts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at: Option<DateTime<Utc>>,
+    pub gap_detected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExclusiveBindingErrorRecord {
+    pub binding_id: String,
+    pub error_code: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeStatusResponse {
     pub ok: bool,
@@ -190,6 +293,8 @@ pub struct RuntimeStatusResponse {
     pub startup: Option<RuntimeStartupProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_monitor: Option<DaemonDiskMonitorStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_event_sources: Option<ExclusiveEventSourcesStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

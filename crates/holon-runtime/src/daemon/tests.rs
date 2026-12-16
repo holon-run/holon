@@ -242,6 +242,7 @@ fn effective_config_mismatch_summary_lists_actionable_differences() {
         last_failure_from_previous_run: None,
         runtime_db_protection: None,
         disk_monitor: None,
+        exclusive_event_sources: None,
         startup: None,
         startup_queue_failure: None,
     };

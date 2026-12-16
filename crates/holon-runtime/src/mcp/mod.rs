@@ -62,6 +62,8 @@ pub enum McpHostError {
         candidates: Vec<String>,
     },
     #[error("{0}")]
+    SourceConflict(String),
+    #[error("{0}")]
     GrantDenied(String),
     #[error("{0}")]
     InvalidArguments(String),
@@ -312,6 +314,15 @@ pub struct McpSubscriptionRemoveResult {
     pub generation: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PersistedExclusiveSubscriptionMetadata {
+    pub exclusive_host_key: String,
+    pub stream_key: String,
+    pub trusted_provider_id: String,
+    pub recovery_mode: String,
+    pub intake_scope_digest: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PersistedMcpSubscriptionConfig {
     pub connector_id: String,
@@ -325,6 +336,8 @@ pub(crate) struct PersistedMcpSubscriptionConfig {
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filters: Option<BindingFilters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive: Option<PersistedExclusiveSubscriptionMetadata>,
 }
 
 fn default_true() -> bool {
@@ -349,6 +362,7 @@ pub(crate) struct McpHostState {
     pub(crate) worker_lifecycle_lock: AsyncMutex<()>,
     pub(crate) workers: Mutex<HashMap<String, ActiveWorker>>,
     pub(crate) poll_groups: subscriptions::PollGroups,
+    pub(crate) exclusive: subscriptions::ExclusiveDispatcher,
     pub(crate) shutdown_token: CancellationToken,
     pub(crate) session_pool: McpSessionPool,
     pub(crate) session_reaper: Mutex<Option<JoinHandle<()>>>,
@@ -361,6 +375,7 @@ impl Default for McpHostState {
             worker_lifecycle_lock: AsyncMutex::new(()),
             workers: Mutex::new(HashMap::new()),
             poll_groups: Default::default(),
+            exclusive: Default::default(),
             shutdown_token: CancellationToken::new(),
             session_pool: McpSessionPool::new(),
             session_reaper: Mutex::new(None),
@@ -492,6 +507,31 @@ impl RuntimeHost {
         binding_id: &str,
     ) -> Result<McpSubscriptionRemoveResult, McpHostError> {
         subscriptions::remove_subscription(self, agent_id, binding_id).await
+    }
+
+    pub async fn mcp_pause_subscription(
+        &self,
+        agent_id: &str,
+        binding_id: &str,
+    ) -> Result<McpSubscriptionSummary, McpHostError> {
+        subscriptions::pause_subscription(self, agent_id, binding_id).await
+    }
+
+    pub async fn mcp_resume_subscription(
+        &self,
+        agent_id: &str,
+        binding_id: &str,
+    ) -> Result<McpSubscriptionSummary, McpHostError> {
+        subscriptions::resume_subscription(self, agent_id, binding_id).await
+    }
+
+    /// Return sanitized daemon-wide diagnostics for exclusive single-consumer
+    /// event sources (never includes credentials, raw errors, cursors, or
+    /// event payloads).
+    pub async fn mcp_exclusive_source_diagnostics(
+        &self,
+    ) -> Result<holon_client::wire::ExclusiveEventSourcesStatus, McpHostError> {
+        subscriptions::exclusive_source_diagnostics(self).await
     }
 
     /// Resume persisted non-revoked MCP subscriptions after host startup.

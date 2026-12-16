@@ -162,6 +162,7 @@ fn daemon_status_from_probe(
                 },
                 startup: status.startup.clone(),
                 startup_queue_failure: status.startup_queue_failure,
+                exclusive_event_sources: status.exclusive_event_sources.clone(),
             })
         }
         ProbeRuntime::Stopped { occupied_socket } => {
@@ -215,6 +216,7 @@ fn daemon_status_from_probe(
                 message,
                 startup: None,
                 startup_queue_failure: None,
+                exclusive_event_sources: None,
             })
         }
         ProbeRuntime::Unresponsive { details } => {
@@ -257,6 +259,7 @@ fn daemon_status_from_probe(
                 message: details.clone(),
                 startup: None,
                 startup_queue_failure: None,
+                exclusive_event_sources: None,
             })
         }
         ProbeRuntime::Incompatible { details } => {
@@ -301,6 +304,7 @@ fn daemon_status_from_probe(
             ),
                 startup: None,
                 startup_queue_failure: None,
+                exclusive_event_sources: None,
             })
         }
     }
@@ -1075,6 +1079,7 @@ fn stopped_status(config: &dyn DaemonConfig) -> Result<DaemonStatusView> {
         message: "runtime is not running".into(),
         startup: None,
         startup_queue_failure: None,
+        exclusive_event_sources: None,
     })
 }
 
@@ -1797,6 +1802,7 @@ fn status_from_metadata(metadata: RuntimeServiceMetadata) -> RuntimeStatusRespon
         startup_queue_failure: None,
         startup: None,
         disk_monitor: None,
+        exclusive_event_sources: None,
     }
 }
 

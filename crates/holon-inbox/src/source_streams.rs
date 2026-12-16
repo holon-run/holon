@@ -323,6 +323,18 @@ pub enum PendingDeliveryOutcome {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingPendingSummary {
+    pub binding_id: String,
+    pub binding_generation: u64,
+    pub owner_agent_id: String,
+    pub stream_key: String,
+    pub pending_count: u64,
+    pub head_attempts: u64,
+    pub head_next_retry_at: Option<DateTime<Utc>>,
+    pub head_last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PendingInvalidationResult {
     pub invalidated_count: usize,
@@ -1044,6 +1056,47 @@ impl InboxStore {
             ],
             read_pending_delivery,
         )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Summarize pending source deliveries per `(stream_key, binding_id, binding_generation)`
+    /// without loading payload blobs or raw event contents.
+    pub fn summarize_pending_source_deliveries(
+        &self,
+        owner_agent_id: Option<&str>,
+        binding_id: Option<&str>,
+    ) -> Result<Vec<BindingPendingSummary>> {
+        let mut stmt = self.conn.prepare(
+            "WITH agg AS (
+                 SELECT stream_key, binding_id, binding_generation, owner_agent_id,
+                        COUNT(*) AS pending_count, MIN(source_seq) AS min_seq
+                 FROM inbox_source_pending_deliveries
+                 WHERE (?1 IS NULL OR owner_agent_id = ?1)
+                   AND (?2 IS NULL OR binding_id = ?2)
+                 GROUP BY stream_key, binding_id, binding_generation, owner_agent_id
+             )
+             SELECT a.binding_id, a.binding_generation, a.owner_agent_id, a.stream_key,
+                    a.pending_count, p.attempts, p.next_retry_at, p.last_error
+             FROM agg a
+             JOIN inbox_source_pending_deliveries p
+               ON p.stream_key = a.stream_key
+              AND p.binding_id = a.binding_id
+              AND p.binding_generation = a.binding_generation
+              AND p.source_seq = a.min_seq
+             ORDER BY a.stream_key, a.binding_id, a.binding_generation",
+        )?;
+        let rows = stmt.query_map(params![owner_agent_id, binding_id], |row| {
+            Ok(BindingPendingSummary {
+                binding_id: row.get(0)?,
+                binding_generation: row.get(1)?,
+                owner_agent_id: row.get(2)?,
+                stream_key: row.get(3)?,
+                pending_count: row.get(4)?,
+                head_attempts: row.get(5)?,
+                head_next_retry_at: opt_date(row, 6)?,
+                head_last_error: row.get(7)?,
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

@@ -243,3 +243,124 @@ fn wait_arm_matches_retained_entries_on_terminally_retired_binding_without_armin
         InboxError::BindingInactive(BindingStatus::Paused)
     ));
 }
+
+#[test]
+fn editing_filters_bumps_generation_and_invalidates_old_pending_deliveries() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).expect("open");
+    let t0 = Utc::now();
+
+    let bid = mcp_subscription_binding_id("agent-1", "tg-bot", "telegram.bot.updates", "{}");
+    let opts_v1 = McpSubscriptionOptions {
+        notify_policy: NotifyPolicy::Coalesced,
+        quiet_window_ms: 0,
+        max_hold_ms: 0,
+        config: json!({
+            "connector_id": "tg-bot",
+            "event_name": "telegram.bot.updates",
+            "arguments": {},
+            "delivery_mode": "poll",
+            "filters": { "receive": { "include": { "group_key": ["chat:-1001"] } } }
+        }),
+    };
+    let created = store
+        .ensure_mcp_subscription_binding("agent-1", &bid, opts_v1, t0)
+        .expect("create");
+    assert_eq!(created.binding.generation, 1);
+
+    let scope_v1 = BindingScope {
+        owner_agent_id: "agent-1",
+        binding_id: &bid,
+        generation: 1,
+    };
+    store
+        .set_binding_status(scope_v1, BindingStatus::Active, t0 + TimeDelta::seconds(1))
+        .expect("activate");
+
+    let stream = store
+        .acquire_source_stream_generation(
+            &SourceStreamSpec {
+                stream_key: "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:123:updates",
+                exclusive_host_key: "host:v1:telegram-mcp:api.telegram.org:telegram_bot:123",
+                trusted_provider_id: "telegram-mcp",
+                recovery_mode: SourceRecoveryMode::Offset,
+                intake_scope_digest: "sha256:empty",
+            },
+            t0 + TimeDelta::seconds(1),
+        )
+        .expect("stream");
+
+    let provenance = json!({"authority_class": "integration_signal"});
+    let target = SourcePendingTarget {
+        binding: scope_v1,
+        source: "mcp:tg-bot",
+        event_name: "telegram.bot.updates",
+        subject: Some("msg"),
+        group_key: Some("chat:-1001"),
+        wake_class: WakeClass::Windowed,
+        summary: "msg 1",
+        provenance: &provenance,
+        projected_hints: None,
+    };
+    store
+        .commit_source_batch(
+            &SourceBatchCommit {
+                stream_key: &stream.stream_key,
+                stream_generation: stream.stream_generation,
+                lease_token: &stream.lease_token,
+                expected_committed_cursor: None,
+                expected_last_committed_seq: 0,
+                participants: &[scope_v1],
+                events: &[SourceBatchEvent {
+                    source_event_id: "tg:123:1",
+                    event_type: "message",
+                    occurred_at: t0 + TimeDelta::seconds(2),
+                    business_keys: Default::default(),
+                    payload: IncomingPayload {
+                        content_type: "application/json",
+                        bytes: br#"{"id":1}"#,
+                    },
+                    targets: &[target],
+                }],
+                cursor: CursorUpdate::Set("offset_1"),
+                gap: None,
+            },
+            t0 + TimeDelta::seconds(2),
+        )
+        .expect("commit batch");
+    assert_eq!(
+        store
+            .list_pending_source_deliveries_for_binding(scope_v1, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Editing filters bumps generation (1 -> 2) and invalidates gen-1 pending rows.
+    let opts_v2 = McpSubscriptionOptions {
+        notify_policy: NotifyPolicy::Coalesced,
+        quiet_window_ms: 0,
+        max_hold_ms: 0,
+        config: json!({
+            "connector_id": "tg-bot",
+            "event_name": "telegram.bot.updates",
+            "arguments": {},
+            "delivery_mode": "poll",
+            "filters": { "receive": { "include": { "group_key": ["chat:-1002"] } } }
+        }),
+    };
+    let edited = store
+        .ensure_mcp_subscription_binding("agent-1", &bid, opts_v2, t0 + TimeDelta::seconds(3))
+        .expect("edit filters");
+    assert!(edited.created);
+    assert_eq!(edited.binding.generation, 2);
+    assert!(store
+        .list_pending_source_deliveries_for_binding(scope_v1, 10)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store
+            .count_staged_source_events(&stream.stream_key)
+            .unwrap(),
+        0
+    );
+}

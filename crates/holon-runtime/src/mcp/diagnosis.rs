@@ -2,9 +2,9 @@
 //! credential provider is opened by a diagnostic query.
 
 use super::{
-    McpHostError, McpSubscriptionDiagnosis, McpSubscriptionDiagnosticItem,
-    McpSubscriptionReasonCode as Reason, McpSubscriptionRecovery as Recovery,
-    PersistedMcpSubscriptionConfig,
+    subscriptions::ExclusiveBindingDoctorContext, McpHostError, McpSubscriptionDiagnosis,
+    McpSubscriptionDiagnosticItem, McpSubscriptionReasonCode as Reason,
+    McpSubscriptionRecovery as Recovery, PersistedMcpSubscriptionConfig,
 };
 use holon_config::ConnectorConfigFile;
 use holon_inbox::{
@@ -47,6 +47,7 @@ pub(super) fn client_failure(error: &McpError, transport: &str) -> Option<Failur
 pub(super) fn summarize(
     row: McpSubscriptionDiagnosticRow,
     connectors: Option<&ConnectorConfigFile>,
+    exclusive: Option<&ExclusiveBindingDoctorContext>,
 ) -> McpSubscriptionDiagnosticItem {
     let config = row
         .config_json
@@ -57,6 +58,13 @@ pub(super) fn summarize(
                 && !cfg.event_name.trim().is_empty()
                 && matches!(cfg.delivery_mode.as_str(), "poll" | "stream")
         });
+    let has_checkpoint =
+        row.has_checkpoint || exclusive.is_some_and(|ctx| ctx.stream_has_checkpoint);
+    let gap_detected = row.gap_detected || exclusive.is_some_and(|ctx| ctx.stream_gap_detected);
+
+    let source_error = exclusive.and_then(|ctx| ctx.source_error_code.as_deref());
+    let target_backpressure = exclusive.is_some_and(|ctx| ctx.target_backpressure);
+
     let reason = match (&config, row.status) {
         (None, _) => Reason::InvalidConfiguration,
         (Some(cfg), _)
@@ -64,25 +72,51 @@ pub(super) fn summarize(
         {
             Reason::MissingReference
         }
-        (_, BindingStatus::Active) => Reason::Healthy,
+        (_, BindingStatus::Active) => match source_error {
+            Some("GET_UPDATES_CONFLICT") => Reason::UpstreamConflict,
+            Some("AUTHENTICATION_FAILED" | "PERMISSION_DENIED") => Reason::CredentialsUnavailable,
+            Some("UPSTREAM_UNAVAILABLE" | "RATE_LIMITED") => Reason::TemporaryNetworkFailure,
+            _ => Reason::Healthy,
+        },
         (_, BindingStatus::Opening) => Reason::Opening,
         (_, BindingStatus::Degraded) => match row.failure_kind {
             Some(Failure::InvalidConfiguration) => Reason::InvalidConfiguration,
             Some(Failure::CredentialsUnavailable) => Reason::CredentialsUnavailable,
             Some(Failure::TemporaryNetworkFailure) => Reason::TemporaryNetworkFailure,
             Some(Failure::UpstreamConflict) => Reason::UpstreamConflict,
-            None => Reason::Unknown,
+            None => match source_error {
+                Some("GET_UPDATES_CONFLICT") if !target_backpressure => Reason::UpstreamConflict,
+                Some("AUTHENTICATION_FAILED" | "PERMISSION_DENIED") if !target_backpressure => {
+                    Reason::CredentialsUnavailable
+                }
+                Some("UPSTREAM_UNAVAILABLE" | "RATE_LIMITED") if !target_backpressure => {
+                    Reason::TemporaryNetworkFailure
+                }
+                _ => Reason::Unknown,
+            },
         },
         (_, BindingStatus::Paused | BindingStatus::Revoked) => Reason::Unknown,
     };
-    let diagnosis = guidance(reason, row.status);
+
+    let mut diagnosis = guidance(reason, row.status);
+    if target_backpressure && row.status == BindingStatus::Degraded {
+        diagnosis.automatic_recovery = Recovery::Possible;
+        diagnosis.next_step = "This subscription's inbox quota is full; pending deliveries are queued in order and will resume automatically after unread entries are acknowledged.".into();
+        diagnosis.rebuild_guidance = None;
+    } else if source_error == Some("SOURCE_BACKPRESSURE")
+        && matches!(row.status, BindingStatus::Active | BindingStatus::Degraded)
+    {
+        diagnosis.automatic_recovery = Recovery::Possible;
+        diagnosis.next_step = "The exclusive event stream is paused under staging backpressure and will resume automatically once pending deliveries drain.".into();
+        diagnosis.rebuild_guidance = None;
+    }
 
     McpSubscriptionDiagnosticItem {
         binding_id: row.binding_id,
         status: row.status,
         generation: row.generation,
-        has_checkpoint: row.has_checkpoint,
-        gap_detected: row.gap_detected,
+        has_checkpoint,
+        gap_detected,
         diagnosis,
     }
 }
