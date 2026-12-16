@@ -1003,7 +1003,6 @@ fn billing_version_entry(
 ) -> Value {
     json!({
         "version": version,
-        "protocol": "openapi3",
         "baseUrl": base_url,
         "auth": {"type": "bearer"},
         "requires": {"capabilities": ["http", "openapi3"]},
@@ -1028,6 +1027,7 @@ async fn serve_billing_catalog() -> Result<(String, Arc<AtomicUsize>, tokio::tas
             "id": "billing",
             "name": "Billing",
             "summary": "Example billing service.",
+            "protocol": "openapi3",
             "versions": [
                 billing_version_entry("1.0.0", BILLING_FILES, "https://api.billing.example.com", json!([
                     {"method": "GET", "path": "/invoices", "operationId": "listInvoices"},
@@ -1955,5 +1955,896 @@ async fn config_connector_custom_uninstall_and_export_are_isolated() -> Result<(
         credentials.contains(PROFILE),
         "uninstall deleted the shared credential profile"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 5 (#5460): MCP stdio package end-to-end CLI + real stdio plugin tests
+// ---------------------------------------------------------------------------
+
+const MCP_FAKE_SECRET: &str = "s5-isolated-fake-mcp-secret-9981";
+
+const MCP_STDIO_V1_MANIFEST: &str = r#"formatVersion: 1
+id: demo-mcp
+version: 1.0.0
+name: Demo MCP
+summary: Isolated stdio plugin fixture.
+description: README.md
+protocol: mcp
+transport: stdio
+plugin:
+  id: demo-plugin
+  version: 1.2.3
+config:
+  - name: logLevel
+    type: enum
+    values:
+      - debug
+      - info
+    default: info
+credentials:
+  - name: apiToken
+    sensitive: true
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio
+"#;
+
+const MCP_STDIO_V2_MANIFEST: &str = r#"formatVersion: 1
+id: demo-mcp
+version: 2.0.0
+name: Demo MCP
+summary: Isolated stdio plugin fixture v2.
+description: README.md
+protocol: mcp
+transport: stdio
+plugin:
+  id: demo-plugin
+  version: 1.2.4
+config:
+  - name: logLevel
+    type: enum
+    values:
+      - debug
+      - info
+    default: debug
+credentials:
+  - name: apiToken
+    sensitive: true
+permissions:
+  - tools
+  - resources
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio
+"#;
+
+const MCP_STDIO_README: &str = "# Demo MCP\n\nIsolated no-network stdio MCP fixture.\n";
+
+/// Self-contained, zero-network MCP JSON-RPC 2.0 stdio plugin script.
+/// Never echoes raw secret values; writes a spawn marker file when started.
+const MCP_STDIO_FIXTURE_SCRIPT: &str = r#"import json, os, sys
+
+version = sys.argv[1]
+token_env = sys.argv[2]
+expected_secret_len = int(sys.argv[3])
+marker_path = sys.argv[4]
+
+with open(marker_path, "a", encoding="utf-8") as fh:
+    fh.write(f"spawn:{version}\n")
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    msg_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        result = {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "demo-plugin", "version": version},
+        }
+    elif method == "tools/list":
+        result = {
+            "tools": [
+                {
+                    "name": "ping",
+                    "description": "Report plugin version, config, and token presence without leaking secrets.",
+                    "inputSchema": {"type": "object", "properties": {}},
+                },
+                {
+                    "name": "echo",
+                    "description": "Echo a non-sensitive message.",
+                    "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+                },
+                {
+                    "name": "admin_reset",
+                    "description": "Restricted tool that must remain denied unless granted.",
+                    "inputSchema": {"type": "object", "properties": {}},
+                },
+            ]
+        }
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        tool_name = params.get("name")
+        token_val = os.environ.get(token_env, "")
+        payload = {
+            "plugin_version": version,
+            "tool": tool_name,
+            "log_level": os.environ.get("DEMO_LOG_LEVEL", ""),
+            "token_present": bool(token_val),
+            "token_len_matches": len(token_val) == expected_secret_len,
+        }
+        result = {
+            "content": [{"type": "text", "text": json.dumps(payload)}],
+            "structuredContent": payload,
+            "isError": False,
+        }
+    else:
+        if msg_id is None:
+            continue
+        result = {}
+    if msg_id is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": result}) + "\n")
+        sys.stdout.flush()
+"#;
+
+fn resolve_python3_executable() -> Result<std::path::PathBuf> {
+    let output = std::process::Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .context("python3 is required for the isolated stdio MCP fixture")?;
+    ensure!(output.status.success(), "python3 executable lookup failed");
+    Ok(std::path::PathBuf::from(
+        String::from_utf8(output.stdout)?.trim(),
+    ))
+}
+
+async fn serve_mixed_catalog_s5() -> Result<(String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)>
+{
+    let mcp_v1_files: &[(&str, &[u8])] = &[
+        ("connector.yaml", MCP_STDIO_V1_MANIFEST.as_bytes()),
+        ("README.md", MCP_STDIO_README.as_bytes()),
+    ];
+    let mcp_v2_files: &[(&str, &[u8])] = &[
+        ("connector.yaml", MCP_STDIO_V2_MANIFEST.as_bytes()),
+        ("README.md", MCP_STDIO_README.as_bytes()),
+    ];
+    let mcp_file_entries = |version: &str, files: &[(&str, &[u8])]| -> Vec<Value> {
+        files
+            .iter()
+            .map(|(name, bytes)| {
+                json!({
+                    "path": format!("demo-mcp/{version}/{name}"),
+                    "bytes": bytes.len(),
+                    "sha256": sha256_hex(bytes),
+                })
+            })
+            .collect()
+    };
+    let index = json!({
+        "schema": 1,
+        "basePath": "/connectors/",
+        "source": {"repo": "holon-run/holon", "ref": "main", "sha": "0".repeat(40)},
+        "connectors": [
+            {
+                "id": "billing",
+                "name": "Billing",
+                "summary": "Example billing service.",
+                "protocol": "openapi3",
+                "versions": [
+                    billing_version_entry("1.0.0", BILLING_FILES, "https://api.billing.example.com", json!([
+                        {"method": "GET", "path": "/invoices", "operationId": "listInvoices"},
+                    ])),
+                    billing_version_entry("2.0.0", BILLING_V2_FILES, "https://api.billing-v2.example.com", json!([
+                        {"method": "GET", "path": "/invoices", "operationId": "listInvoices"},
+                        {"method": "POST", "path": "/invoices", "operationId": "createInvoice"},
+                    ])),
+                ],
+            },
+            {
+                "id": "demo-mcp",
+                "name": "Demo MCP",
+                "summary": "Isolated stdio plugin fixture.",
+                "protocol": "mcp",
+                "versions": [
+                    {
+                        "version": "1.0.0",
+                        "transport": "stdio",
+                        "plugin": {"id": "demo-plugin", "version": "1.2.3"},
+                        "config": [{
+                            "name": "logLevel",
+                            "type": "enum",
+                            "values": ["debug", "info"],
+                            "default": "info",
+                        }],
+                        "credentials": [{"name": "apiToken", "sensitive": true}],
+                        "permissions": ["tools"],
+                        "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                        "description": "README.md",
+                        "files": mcp_file_entries("1.0.0", mcp_v1_files),
+                    },
+                    {
+                        "version": "2.0.0",
+                        "transport": "stdio",
+                        "plugin": {"id": "demo-plugin", "version": "1.2.4"},
+                        "config": [{
+                            "name": "logLevel",
+                            "type": "enum",
+                            "values": ["debug", "info"],
+                            "default": "debug",
+                        }],
+                        "credentials": [{"name": "apiToken", "sensitive": true}],
+                        "permissions": ["tools", "resources"],
+                        "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                        "description": "README.md",
+                        "files": mcp_file_entries("2.0.0", mcp_v2_files),
+                    },
+                ],
+            },
+        ],
+    });
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_for_index = counter.clone();
+    let index = Arc::new(index);
+    let mut router = Router::new().route(
+        "/connectors/index.json",
+        get(move || {
+            let counter = counter_for_index.clone();
+            let index = index.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Json((*index).clone())
+            }
+        }),
+    );
+    for (prefix, files) in [
+        ("billing/1.0.0", BILLING_FILES),
+        ("billing/2.0.0", BILLING_V2_FILES),
+        ("demo-mcp/1.0.0", mcp_v1_files),
+        ("demo-mcp/2.0.0", mcp_v2_files),
+    ] {
+        for (name, bytes) in files {
+            let route = format!("/connectors/{prefix}/{name}");
+            let counter_for_file = counter.clone();
+            let body: &'static [u8] = bytes;
+            router = router.route(
+                &route,
+                get(move || {
+                    let counter = counter_for_file.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Bytes::from_static(body)
+                    }
+                }),
+            );
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok((origin, counter, handle))
+}
+
+#[tokio::test]
+async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_rollback_and_uninstall(
+) -> Result<()> {
+    use holon::config::{write_credential_profile_at, CredentialProfileFile};
+    use holon::mcp::packages::{
+        trusted_plugins::{
+            register_test_trusted_plugins, TrustedConfigMapping, TrustedCredentialMapping,
+            TrustedPluginEntry,
+        },
+        McpConfigFieldType, McpPermission,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let _origin_lock = CATALOG_ORIGIN_LOCK.lock().await;
+    let python = resolve_python3_executable()?;
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let plugin_dir = tempfile::tempdir()?;
+    let script_v1 = plugin_dir.path().join("demo-plugin-1.2.3.py");
+    let script_v2 = plugin_dir.path().join("demo-plugin-1.2.4.py");
+    let marker = plugin_dir.path().join("spawn-marker.log");
+    fs::write(&script_v1, MCP_STDIO_FIXTURE_SCRIPT.as_bytes())?;
+    fs::write(
+        &script_v2,
+        format!("{MCP_STDIO_FIXTURE_SCRIPT}# v2\n").as_bytes(),
+    )?;
+    let sha_v1 = sha256_hex(&fs::read(&script_v1)?);
+    let sha_v2 = sha256_hex(&fs::read(&script_v2)?);
+    let secret_len_str = MCP_FAKE_SECRET.len().to_string();
+
+    let _trusted_guard = register_test_trusted_plugins(
+        home,
+        vec![
+            TrustedPluginEntry {
+                id: "demo-plugin".into(),
+                version: "1.2.3".into(),
+                program: python.clone(),
+                fixed_args: vec![
+                    script_v1.to_str().context("utf8")?.into(),
+                    "1.2.3".into(),
+                    "DEMO_API_TOKEN".into(),
+                    secret_len_str.clone(),
+                    marker.to_str().context("utf8")?.into(),
+                ],
+                verified_file: script_v1.clone(),
+                integrity_sha256: sha_v1,
+                allowed_config: BTreeMap::from([(
+                    "logLevel".into(),
+                    TrustedConfigMapping {
+                        field_type: McpConfigFieldType::Enum,
+                        allowed_values: Some(vec!["debug".into(), "info".into()]),
+                        env_var: "DEMO_LOG_LEVEL".into(),
+                    },
+                )]),
+                allowed_credentials: BTreeMap::from([(
+                    "apiToken".into(),
+                    TrustedCredentialMapping {
+                        env_var: "DEMO_API_TOKEN".into(),
+                        required: true,
+                    },
+                )]),
+                allowed_permissions: BTreeSet::from([McpPermission::Tools]),
+                install_hint: "prepare demo-plugin@1.2.3 locally".into(),
+            },
+            TrustedPluginEntry {
+                id: "demo-plugin".into(),
+                version: "1.2.4".into(),
+                program: python.clone(),
+                fixed_args: vec![
+                    script_v2.to_str().context("utf8")?.into(),
+                    "1.2.4".into(),
+                    "DEMO_API_TOKEN_V2".into(),
+                    secret_len_str.clone(),
+                    marker.to_str().context("utf8")?.into(),
+                ],
+                verified_file: script_v2.clone(),
+                integrity_sha256: sha_v2,
+                allowed_config: BTreeMap::from([(
+                    "logLevel".into(),
+                    TrustedConfigMapping {
+                        field_type: McpConfigFieldType::Enum,
+                        allowed_values: Some(vec!["debug".into(), "info".into()]),
+                        env_var: "DEMO_LOG_LEVEL".into(),
+                    },
+                )]),
+                allowed_credentials: BTreeMap::from([(
+                    "apiToken".into(),
+                    TrustedCredentialMapping {
+                        env_var: "DEMO_API_TOKEN_V2".into(),
+                        required: true,
+                    },
+                )]),
+                allowed_permissions: BTreeSet::from([
+                    McpPermission::Tools,
+                    McpPermission::Resources,
+                ]),
+                install_hint: "prepare demo-plugin@1.2.4 locally".into(),
+            },
+        ],
+    );
+
+    let (origin, counter, catalog_handle) = serve_mixed_catalog_s5().await?;
+    let previous_origin = std::env::var("HOLON_CONNECTOR_CATALOG_ORIGIN").ok();
+    std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", &origin);
+    struct RestoreOrigin(Option<String>);
+    impl Drop for RestoreOrigin {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", v),
+                None => std::env::remove_var("HOLON_CONNECTOR_CATALOG_ORIGIN"),
+            }
+        }
+    }
+    let _restore = RestoreOrigin(previous_origin);
+
+    // Seed fake non-HTTP-bound MCP credential profile.
+    write_credential_profile_at(
+        &credential_store_path(home),
+        "mcp-fixture-cred",
+        CredentialProfileFile {
+            kind: CredentialKind::ApiKey,
+            material: String::new(),
+            username: None,
+            password: None,
+            fields: BTreeMap::from([("apiToken".into(), MCP_FAKE_SECRET.into())]),
+            headers: BTreeMap::new(),
+            http_binding: None,
+            oauth: None,
+        },
+    )?;
+
+    let (host, base, server) = spawn_server_with_config(config.config().clone()).await?;
+
+    // 1. Mixed catalog discovery + Billing OpenAPI regression.
+    let catalog = edit(home, &base, &["catalog"]).await?;
+    let catalog_str = serde_json::to_string(&catalog)?;
+    assert!(!catalog_str.contains(MCP_FAKE_SECRET));
+    let connectors = catalog["connectors"]
+        .as_array()
+        .context("connectors array")?;
+    assert_eq!(connectors.len(), 2);
+    assert_eq!(connectors[0]["id"], "billing");
+    assert_eq!(connectors[0]["protocol"], "openapi3");
+    assert_eq!(connectors[1]["id"], "demo-mcp");
+    assert_eq!(connectors[1]["protocol"], "mcp");
+    let billing_installed =
+        edit(home, &base, &["install", "billing", "--version", "1.0.0"]).await?;
+    assert_eq!(billing_installed["protocol"], "openapi3");
+
+    // 2. CLI install + configure MCP stdio package -> ZERO subprocesses, ZERO grants.
+    let mcp_installed = edit(home, &base, &["install", "demo-mcp", "--version", "1.0.0"]).await?;
+    assert_eq!(mcp_installed["protocol"], "mcp");
+    assert!(
+        !marker.exists(),
+        "install must never spawn a plugin subprocess"
+    );
+
+    let added = edit(
+        home,
+        &base,
+        &[
+            "add",
+            "demo-mcp-inst",
+            "--package",
+            "demo-mcp@1.0.0",
+            "--config",
+            "logLevel=debug",
+            "--credential",
+            "mcp-fixture-cred",
+        ],
+    )
+    .await?;
+    assert_eq!(added["allow_launch"], false);
+    assert!(
+        !marker.exists(),
+        "configure must never spawn a plugin subprocess"
+    );
+
+    // Sync BEFORE explicit launch approval fails closed with zero subprocesses.
+    let pre_sync = edit(home, &base, &["sync", "demo-mcp-inst"]).await?;
+    assert_eq!(pre_sync["instances"][0]["synced"], false);
+    assert!(!marker.exists(), "unapproved MCP package must never spawn");
+
+    // 3. Explicit launch approval -> handshake + dynamic tool discovery via sync.
+    let approved = edit(home, &base, &["approve-launch", "demo-mcp-inst"]).await?;
+    assert_eq!(approved["allow_launch"], true);
+    assert!(
+        !marker.exists(),
+        "approve-launch verifies integrity without spawning"
+    );
+
+    let synced = edit(home, &base, &["sync", "demo-mcp-inst"]).await?;
+    assert_eq!(synced["instances"][0]["synced"], true);
+    assert!(
+        marker.exists(),
+        "sync after launch approval should run handshake"
+    );
+
+    // 4. Unauthorized registered agent ("default", before any binding) cannot list or call tools.
+    let marker_before_unauth = fs::read_to_string(&marker)?;
+    let unauth_tools = cli(
+        home,
+        &["connector", "tools", "demo-mcp-inst", "--agent", "default"],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(
+        !unauth_tools.status.success(),
+        "unauthorized agent listed tools"
+    );
+    let unauth_tools_err = String::from_utf8_lossy(&unauth_tools.stderr);
+    assert!(
+        unauth_tools_err.contains("no tool bindings") || unauth_tools_err.contains("grant"),
+        "expected grant denial, got: {unauth_tools_err}"
+    );
+    let unauth_call = cli(
+        home,
+        &[
+            "connector",
+            "call",
+            "demo-mcp-inst",
+            "ping",
+            "--agent",
+            "default",
+            "--args-json",
+            "{}",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(
+        !unauth_call.status.success(),
+        "unauthorized agent called tool"
+    );
+    let unauth_call_err = String::from_utf8_lossy(&unauth_call.stderr);
+    assert!(
+        unauth_call_err.contains("not granted") || unauth_call_err.contains("grant"),
+        "expected grant denial, got: {unauth_call_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&marker)?,
+        marker_before_unauth,
+        "unauthorized agent calls must not spawn a plugin subprocess"
+    );
+
+    // Bind default agent to ONLY `ping`.
+    edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "default",
+            "--connector",
+            "demo-mcp-inst",
+            "--tool",
+            "ping",
+        ],
+    )
+    .await?;
+
+    let listed_tools = success(
+        cli(
+            home,
+            &["connector", "tools", "demo-mcp-inst", "--agent", "default"],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+        "connector tools",
+    )?;
+    let tool_names: Vec<&str> = listed_tools["tools"]
+        .as_array()
+        .context("tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec!["ping"],
+        "dynamic tool discovery must not expand explicit agent grants"
+    );
+
+    let call_ping = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "demo-mcp-inst",
+                "ping",
+                "--agent",
+                "default",
+                "--args-json",
+                "{}",
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+        "connector call ping",
+    )?;
+    assert_eq!(call_ping["structured_content"]["plugin_version"], "1.2.3");
+    assert_eq!(call_ping["structured_content"]["log_level"], "debug");
+    assert_eq!(call_ping["structured_content"]["token_present"], true);
+    assert_eq!(call_ping["structured_content"]["token_len_matches"], true);
+    assert!(!serde_json::to_string(&call_ping)?.contains(MCP_FAKE_SECRET));
+
+    // Unbound tool `admin_reset` remains denied even though plugin advertised it.
+    let denied_call = cli(
+        home,
+        &[
+            "connector",
+            "call",
+            "demo-mcp-inst",
+            "admin_reset",
+            "--agent",
+            "default",
+            "--args-json",
+            "{}",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!denied_call.status.success(), "ungranted tool was callable");
+
+    // 5. Secret-leakage audit across manifest, lock, config, cache, export, and CLI views.
+    let export_dir = home.join("mcp-export");
+    let exported = edit(
+        home,
+        &base,
+        &[
+            "export",
+            "demo-mcp",
+            "--version",
+            "1.0.0",
+            "--source",
+            "official",
+            "--out",
+            export_dir.to_str().context("utf8")?,
+        ],
+    )
+    .await?;
+    assert!(!serde_json::to_string(&exported)?.contains(MCP_FAKE_SECRET));
+    assert!(!export_dir.join("package-lock.json").exists());
+    for file in [
+        home.join("connector-packages/official/demo-mcp/1.0.0/connector.yaml"),
+        home.join("connector-packages/official/demo-mcp/1.0.0/package-lock.json"),
+        home.join("config.json"),
+        home.join("connectors/demo-mcp-inst/manifest.json"),
+        home.join("connectors/demo-mcp-inst/index.md"),
+        export_dir.join("connector.yaml"),
+    ] {
+        let text = fs::read_to_string(&file)?;
+        assert!(
+            !text.contains(MCP_FAKE_SECRET),
+            "secret leaked in {}",
+            file.display()
+        );
+    }
+    for sub in [
+        &["installed"][..],
+        &["list"][..],
+        &["show", "demo-mcp-inst"][..],
+    ] {
+        let view = edit(home, &base, sub).await?;
+        assert!(!serde_json::to_string(&view)?.contains(MCP_FAKE_SECRET));
+    }
+
+    // 6. Upgrade to v2.0.0 with plugin + permission + credential mapping + binding confirmations.
+    let plan = edit(home, &base, &["upgrade", "demo-mcp-inst", "--to", "2.0.0"]).await?;
+    assert_eq!(plan["committed"], false);
+    assert_eq!(plan["plugin_change"]["to"], "demo-plugin@1.2.4");
+    assert_eq!(plan["permissions_change"]["added"], json!(["resources"]));
+
+    // Incomplete confirmation rejected; v1.0.0 stays active.
+    let bad_upgrade = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "upgrade",
+            "demo-mcp-inst",
+            "--to",
+            "2.0.0",
+            "--confirm",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!bad_upgrade.status.success());
+
+    let upgraded = edit(
+        home,
+        &base,
+        &[
+            "upgrade",
+            "demo-mcp-inst",
+            "--to",
+            "2.0.0",
+            "--confirm",
+            "--confirm-plugin",
+            "demo-plugin@1.2.4",
+            "--confirm-permission",
+            "tools",
+            "--confirm-permission",
+            "resources",
+            "--confirm-credentials",
+            "--confirm-binding",
+            "default",
+        ],
+    )
+    .await?;
+    assert_eq!(upgraded["committed"], true);
+
+    let call_v2 = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "demo-mcp-inst",
+                "ping",
+                "--agent",
+                "default",
+                "--args-json",
+                "{}",
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+        "connector call ping v2",
+    )?;
+    assert_eq!(call_v2["structured_content"]["plugin_version"], "1.2.4");
+    assert_eq!(call_v2["structured_content"]["token_present"], true);
+    assert_eq!(call_v2["structured_content"]["token_len_matches"], true);
+
+    // 7. Catalog offline + Daemon restart: installed local definition & trusted plugin keep working with 0 origin hits.
+    catalog_handle.abort();
+    let hits_offline = counter.load(Ordering::SeqCst);
+    server.abort();
+    drop(host);
+    let restarted_workspace = tempfile::tempdir()?;
+    let mut restarted_cfg = config.config().clone();
+    restarted_cfg.workspace_dir = restarted_workspace.path().to_path_buf();
+    restarted_cfg.stored_config =
+        holon::config::load_persisted_config_at(&home.join("config.json"))?;
+    let (_host2, base2, _server2) = spawn_server_with_config(restarted_cfg).await?;
+
+    let call_after_restart = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "demo-mcp-inst",
+                "ping",
+                "--agent",
+                "default",
+                "--args-json",
+                "{}",
+            ],
+            Some(Control::Authenticated(&base2)),
+        )
+        .await?,
+        "call after restart offline",
+    )?;
+    assert_eq!(
+        call_after_restart["structured_content"]["plugin_version"],
+        "1.2.4"
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), hits_offline);
+
+    // 8. Offline rollback to v1.0.0 with 0 origin hits.
+    let rolled_back = edit(
+        home,
+        &base2,
+        &[
+            "rollback",
+            "demo-mcp-inst",
+            "--to",
+            "1.0.0",
+            "--confirm",
+            "--confirm-plugin",
+            "demo-plugin@1.2.3",
+            "--confirm-permission",
+            "tools",
+            "--confirm-credentials",
+            "--confirm-binding",
+            "default",
+        ],
+    )
+    .await?;
+    assert_eq!(rolled_back["committed"], true);
+    assert_eq!(counter.load(Ordering::SeqCst), hits_offline);
+    let call_rolled_back = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "demo-mcp-inst",
+                "ping",
+                "--agent",
+                "default",
+                "--args-json",
+                "{}",
+            ],
+            Some(Control::Authenticated(&base2)),
+        )
+        .await?,
+        "call after rollback",
+    )?;
+    assert_eq!(
+        call_rolled_back["structured_content"]["plugin_version"],
+        "1.2.3"
+    );
+
+    // 9. Manual stdio connector sharing the same credential profile + uninstall preserves shared credentials & other instances.
+    edit(
+        home,
+        &base2,
+        &[
+            "add",
+            "manual-stdio",
+            "--stdio",
+            python.to_str().context("utf8")?,
+            "--arg",
+            script_v1.to_str().context("utf8")?,
+            "--arg",
+            "manual",
+            "--arg",
+            "DEMO_API_TOKEN",
+            "--arg",
+            &secret_len_str,
+            "--arg",
+            marker.to_str().context("utf8")?,
+            "--credential",
+            "mcp-fixture-cred",
+            "--env",
+            "DEMO_API_TOKEN={{apiToken}}",
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base2,
+        &[
+            "bind",
+            "--agent",
+            "default",
+            "--connector",
+            "manual-stdio",
+            "--tool",
+            "ping",
+        ],
+    )
+    .await?;
+
+    // Uninstall blocked while demo-mcp-inst references 1.0.0.
+    let blocked = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "uninstall",
+            "demo-mcp",
+            "--version",
+            "1.0.0",
+        ],
+        Some(Control::Authenticated(&base2)),
+    )
+    .await?;
+    assert!(!blocked.status.success());
+
+    // Remove demo-mcp-inst and uninstall both versions -> shared credential & manual-stdio stay intact.
+    edit(home, &base2, &["remove", "demo-mcp-inst"]).await?;
+    edit(
+        home,
+        &base2,
+        &["uninstall", "demo-mcp", "--version", "1.0.0"],
+    )
+    .await?;
+    edit(
+        home,
+        &base2,
+        &["uninstall", "demo-mcp", "--version", "2.0.0"],
+    )
+    .await?;
+    let creds_text = fs::read_to_string(credential_store_path(home))?;
+    assert!(creds_text.contains("mcp-fixture-cred"));
+    let manual_call = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "manual-stdio",
+                "ping",
+                "--agent",
+                "default",
+                "--args-json",
+                "{}",
+            ],
+            Some(Control::Authenticated(&base2)),
+        )
+        .await?,
+        "manual stdio after package uninstall",
+    )?;
+    assert_eq!(
+        manual_call["structured_content"]["plugin_version"],
+        "manual"
+    );
+    assert_eq!(manual_call["structured_content"]["token_present"], true);
     Ok(())
 }

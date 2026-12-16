@@ -33,7 +33,6 @@ fn billing_files() -> Vec<(&'static str, Vec<u8>)> {
 fn version_entry(version: &str, files: &[(&str, Vec<u8>)]) -> Value {
     json!({
         "version": version,
-        "protocol": "openapi3",
         "baseUrl": if version == "1.0.0" {
             "https://api.billing.example.com"
         } else {
@@ -68,6 +67,7 @@ fn billing_index() -> Value {
             "id": "billing",
             "name": "Billing",
             "summary": "Example billing service.",
+            "protocol": "openapi3",
             "versions": [
                 version_entry("1.0.0", &v1),
                 version_entry("2.0.0", &v2),
@@ -276,7 +276,7 @@ async fn verified_manifest_must_match_index_and_local_lock() {
     let index = fetch_catalog_index(&http, &origin).await.unwrap();
     let (connector, entry, _) = index.version("billing", Some("1.0.0")).unwrap();
     let mut changed = entry.clone();
-    changed.auth = HttpConnectorAuth::Basic {};
+    changed.auth = Some(HttpConnectorAuth::Basic {});
     let source = ConnectorPackageSource::Official;
     assert!(
         install_version(&http, home.path(), &origin, source, connector, &changed)
@@ -294,42 +294,44 @@ async fn verified_manifest_must_match_index_and_local_lock() {
 
 #[test]
 fn compatibility_rejects_unknown_protocol_auth_and_capabilities() {
+    let home = tempfile::tempdir().unwrap();
     let entry = CatalogVersionEntry {
         version: "1.0.0".into(),
         protocol: "grpc".into(),
         base_url: "https://api.billing.example.com".into(),
-        auth: HttpConnectorAuth::Basic {},
+        auth: Some(HttpConnectorAuth::Basic {}),
         capabilities: vec!["http".into(), "grpc".into()],
         files: vec![],
         operations: vec![],
+        mcp: None,
     };
-    let error = entry.check_compatibility().unwrap_err();
+    let error = entry.check_compatibility(home.path()).unwrap_err();
     let message = error.to_string();
-    assert!(message.contains("protocol"));
+    assert!(message.contains("protocol"), "{message}");
     let entry = CatalogVersionEntry {
         protocol: "openapi3".into(),
-        auth: HttpConnectorAuth::Headers {
+        auth: Some(HttpConnectorAuth::Headers {
             fields: vec![],
             headers: vec![],
-        },
+        }),
         capabilities: vec!["http".into()],
         ..entry.clone()
     };
     assert!(entry
-        .check_compatibility()
+        .check_compatibility(home.path())
         .unwrap_err()
         .to_string()
         .contains("auth"));
     let entry = CatalogVersionEntry {
-        auth: HttpConnectorAuth::None {},
+        auth: Some(HttpConnectorAuth::None {}),
         capabilities: vec!["http".into(), "websocket".into()],
         ..entry
     };
-    assert!(entry
-        .check_compatibility()
+    let cap_error = entry
+        .check_compatibility(home.path())
         .unwrap_err()
-        .to_string()
-        .contains("capabilities"));
+        .to_string();
+    assert!(cap_error.contains("capability"), "{cap_error}");
 }
 
 #[tokio::test]
@@ -455,6 +457,7 @@ async fn switch_diff_covers_target_auth_operations_and_bindings() {
         events: vec![],
     }];
     let diff = compute_switch_diff(
+        home.path(),
         "billing",
         &staged.lock,
         &staged.operations,
@@ -477,6 +480,7 @@ async fn switch_diff_covers_target_auth_operations_and_bindings() {
         package.lock
     };
     let diff = compute_switch_diff(
+        home.path(),
         "billing",
         &current_lock,
         &current_ops,

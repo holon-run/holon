@@ -518,7 +518,7 @@ pub async fn sync_installation(
     id: &str,
     installation: &ConnectorInstanceConfigFile,
 ) -> Result<BTreeMap<String, String>, McpHostError> {
-    if !installation.transport.is_mcp() {
+    if !installation.transport.supports_mcp() {
         let discovery = http_catalog::discover(home, id, installation, Arc::default()).await?;
         write_http_catalog(home, id, installation, discovery.service, &discovery.tools)?;
         return Ok(discovery.skipped_operations);

@@ -2797,6 +2797,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/connectors/{connector_id}/launch-approval": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Approve or revoke MCP package plugin launch
+         * @description Explicitly approve or revoke launching the locally verified stdio plugin for an MCP package connector instance. Approving verifies the local package lock, audited plugin mapping, local plugin SHA-256 integrity, typed config, and non-HTTP-bound credential profile without spawning a subprocess; revoking evicts active pooled sessions.
+         */
+        put: operations["setConnectorLaunchApproval"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/connectors/{connector_id}/rollback": {
         parameters: {
             query?: never;
@@ -6672,17 +6692,43 @@ export interface components {
                 id: string;
                 latest_version: string;
                 name: string;
+                protocol: string;
                 summary: string;
                 versions: {
                     auth_type: string;
                     base_url: string;
                     capabilities: string[];
+                    config?: {
+                        default?: string | null;
+                        name: string;
+                        /**
+                         * @description Allowed typed configuration field kinds for MCP stdio packages.
+                         * @enum {string}
+                         */
+                        type: "string" | "integer" | "boolean" | "enum";
+                        values?: string[];
+                    }[] | null;
+                    credentials?: {
+                        name: string;
+                        sensitive: boolean;
+                    }[] | null;
                     operations: {
                         method: string;
                         operation_id: string;
                         path: string;
                     }[];
+                    permissions?: ("tools" | "resources" | "prompts")[] | null;
+                    /**
+                     * @description Trusted MCP plugin reference declared in an `mcp` manifest/index entry.
+                     *      Only the host's built-in audited mapping may resolve `(id, version)` to an
+                     *      executable and fixed startup arguments.
+                     */
+                    plugin?: {
+                        id: string;
+                        version: string;
+                    } | null;
                     protocol: string;
+                    transport?: string | null;
                     version: string;
                 }[];
             }[];
@@ -6691,6 +6737,11 @@ export interface components {
         /** ConnectorDefinitionListResponse */
         ConnectorDefinitionListResponse: {
             instances: {
+                /**
+                 * @description Explicit launch approval state for MCP stdio package instances.
+                 *      Omitted for non-MCP-package connectors.
+                 */
+                allow_launch?: boolean | null;
                 /**
                  * Format: uint
                  * @default 0
@@ -6839,8 +6890,28 @@ export interface components {
                 transport: "jsonrpc";
                 url: string;
             } | {
+                /**
+                 * @description Explicit operator approval to launch a local MCP stdio plugin
+                 *      process. Defaults to false: browsing, installing, and configuring
+                 *      never launch the plugin. Must stay false for OpenAPI packages.
+                 */
+                allow_launch?: boolean;
+                /**
+                 * @description Typed configuration values for MCP stdio packages, validated
+                 *      against both the package manifest and the host's audited plugin
+                 *      mapping. Must stay empty for OpenAPI packages.
+                 */
+                config?: {
+                    [key: string]: string;
+                };
                 /** @description Connector package id from the catalog. */
                 id: string;
+                /**
+                 * @description Protocol of the pinned package (`openapi3` or `mcp`). Omitted on
+                 *      legacy stage-2 OpenAPI instances (treated as `openapi3`).
+                 * @enum {string|null}
+                 */
+                protocol?: "openapi3" | "mcp" | null;
                 /**
                  * @description Origin of an installed connector package under
                  *      `$HOLON_HOME/connector-packages/`. The install path decides the source;
@@ -6857,6 +6928,11 @@ export interface components {
                 version: string;
             });
             instance: {
+                /**
+                 * @description Explicit launch approval state for MCP stdio package instances.
+                 *      Omitted for non-MCP-package connectors.
+                 */
+                allow_launch?: boolean | null;
                 /**
                  * Format: uint
                  * @default 0
@@ -6894,6 +6970,11 @@ export interface components {
         };
         /** ConnectorDefinitionWriteResponse */
         ConnectorDefinitionWriteResponse: {
+            /**
+             * @description Explicit launch approval state for MCP stdio package instances.
+             *      Omitted for non-MCP-package connectors.
+             */
+            allow_launch?: boolean | null;
             /**
              * Format: uint
              * @default 0
@@ -7004,8 +7085,28 @@ export interface components {
             transport: "jsonrpc";
             url: string;
         } | {
+            /**
+             * @description Explicit operator approval to launch a local MCP stdio plugin
+             *      process. Defaults to false: browsing, installing, and configuring
+             *      never launch the plugin. Must stay false for OpenAPI packages.
+             */
+            allow_launch?: boolean;
+            /**
+             * @description Typed configuration values for MCP stdio packages, validated
+             *      against both the package manifest and the host's audited plugin
+             *      mapping. Must stay empty for OpenAPI packages.
+             */
+            config?: {
+                [key: string]: string;
+            };
             /** @description Connector package id from the catalog. */
             id: string;
+            /**
+             * @description Protocol of the pinned package (`openapi3` or `mcp`). Omitted on
+             *      legacy stage-2 OpenAPI instances (treated as `openapi3`).
+             * @enum {string|null}
+             */
+            protocol?: "openapi3" | "mcp" | null;
             /**
              * @description Origin of an installed connector package under
              *      `$HOLON_HOME/connector-packages/`. The install path decides the source;
@@ -7021,6 +7122,10 @@ export interface components {
              */
             version: string;
         });
+        /** ConnectorLaunchApprovalRequest */
+        ConnectorLaunchApprovalRequest: {
+            allow_launch: boolean;
+        };
         /** PackageExportResponse */
         ConnectorPackageExportResponse: {
             files: {
@@ -7079,6 +7184,34 @@ export interface components {
             installed_at?: string | null;
             /** @description Present when the directory exists but its lock is unreadable. */
             lock_error?: string | null;
+            /** @description Protocol-specific declarative metadata for an `mcp` + `stdio` package. */
+            mcp?: {
+                config?: {
+                    default?: string | null;
+                    name: string;
+                    /**
+                     * @description Allowed typed configuration field kinds for MCP stdio packages.
+                     * @enum {string}
+                     */
+                    type: "string" | "integer" | "boolean" | "enum";
+                    values?: string[];
+                }[];
+                credentials?: {
+                    name: string;
+                    sensitive: boolean;
+                }[];
+                permissions?: ("tools" | "resources" | "prompts")[];
+                /**
+                 * @description Trusted MCP plugin reference declared in an `mcp` manifest/index entry.
+                 *      Only the host's built-in audited mapping may resolve `(id, version)` to an
+                 *      executable and fixed startup arguments.
+                 */
+                plugin: {
+                    id: string;
+                    version: string;
+                };
+                transport: string;
+            } | null;
             name: string;
             /** @description `installed` or `already_present` (same content; idempotent). */
             outcome: string;
@@ -7108,6 +7241,34 @@ export interface components {
             installed_at?: string | null;
             /** @description Present when the directory exists but its lock is unreadable. */
             lock_error?: string | null;
+            /** @description Protocol-specific declarative metadata for an `mcp` + `stdio` package. */
+            mcp?: {
+                config?: {
+                    default?: string | null;
+                    name: string;
+                    /**
+                     * @description Allowed typed configuration field kinds for MCP stdio packages.
+                     * @enum {string}
+                     */
+                    type: "string" | "integer" | "boolean" | "enum";
+                    values?: string[];
+                }[];
+                credentials?: {
+                    name: string;
+                    sensitive: boolean;
+                }[];
+                permissions?: ("tools" | "resources" | "prompts")[];
+                /**
+                 * @description Trusted MCP plugin reference declared in an `mcp` manifest/index entry.
+                 *      Only the host's built-in audited mapping may resolve `(id, version)` to an
+                 *      executable and fixed startup arguments.
+                 */
+                plugin: {
+                    id: string;
+                    version: string;
+                };
+                transport: string;
+            } | null;
             name: string;
             /** @description `installed` or `already_present` (same digests; idempotent). */
             outcome: string;
@@ -7129,6 +7290,34 @@ export interface components {
                 installed_at?: string | null;
                 /** @description Present when the directory exists but its lock is unreadable. */
                 lock_error?: string | null;
+                /** @description Protocol-specific declarative metadata for an `mcp` + `stdio` package. */
+                mcp?: {
+                    config?: {
+                        default?: string | null;
+                        name: string;
+                        /**
+                         * @description Allowed typed configuration field kinds for MCP stdio packages.
+                         * @enum {string}
+                         */
+                        type: "string" | "integer" | "boolean" | "enum";
+                        values?: string[];
+                    }[];
+                    credentials?: {
+                        name: string;
+                        sensitive: boolean;
+                    }[];
+                    permissions?: ("tools" | "resources" | "prompts")[];
+                    /**
+                     * @description Trusted MCP plugin reference declared in an `mcp` manifest/index entry.
+                     *      Only the host's built-in audited mapping may resolve `(id, version)` to an
+                     *      executable and fixed startup arguments.
+                     */
+                    plugin: {
+                        id: string;
+                        version: string;
+                    };
+                    transport: string;
+                } | null;
                 name: string;
                 protocol: string;
                 source: string;
@@ -7145,6 +7334,13 @@ export interface components {
              */
             allow_operations: string[];
             /**
+             * @description Optional updated typed config map for MCP stdio packages.
+             * @default null
+             */
+            config: {
+                [key: string]: string;
+            } | null;
+            /**
              * @description Without `confirm` the request is a plan: it stages and verifies the
              *      target and returns the diff plus required confirmations, changing
              *      nothing. With `confirm` it commits the switch atomically.
@@ -7153,6 +7349,31 @@ export interface components {
             confirm: boolean;
             /** @description Required when the auth type changes; must equal the new auth type. */
             confirm_auth?: string | null;
+            /**
+             * @description Required for MCP packages when plugin, credential mapping, or
+             *      permissions change while agent bindings exist; must enumerate every
+             *      affected agent_id.
+             * @default []
+             */
+            confirm_bindings: string[];
+            /**
+             * @description Required for MCP packages when declared credential slots or audited
+             *      credential mappings change.
+             * @default false
+             */
+            confirm_credentials: boolean;
+            /**
+             * @description Required for MCP packages when requested permissions change; must
+             *      enumerate the target version's permission set.
+             * @default []
+             */
+            confirm_permissions: string[];
+            /**
+             * @description Required for MCP packages when the trusted plugin id or version
+             *      changes; must equal `<plugin.id>@<plugin.version>`.
+             * @default null
+             */
+            confirm_plugin: string | null;
             /** @description Required when the target address changes; must equal the new base URL. */
             confirm_target?: string | null;
             /**
@@ -7177,7 +7398,7 @@ export interface components {
          *      instance, including the effect on effective bindings.
          */
         ConnectorPackageSwitchResponse: {
-            /** @description Auth type change, if any. */
+            /** @description Auth type change, if any (OpenAPI packages). */
             auth_change?: {
                 from: string;
                 to: string;
@@ -7190,18 +7411,40 @@ export interface components {
             }[];
             /** @description False for a plan (nothing changed); true for a committed switch. */
             committed: boolean;
+            /** @description Declared typed MCP config schema change, if any. */
+            config_change?: {
+                added: string[];
+                changed: string[];
+                removed: string[];
+            } | null;
             /** @description Present on plans: what a follow-up confirmed request must carry. */
             confirmations_required?: {
                 /** @description Enumerate exactly these operation ids in `allow_operations`. */
                 allow_operations: string[];
                 /** @description Pass `confirm_auth` equal to the new auth type. */
                 auth: boolean;
+                /** @description Enumerate these affected agent_ids in `confirm_bindings`. */
+                bindings?: string[];
                 /** @description Pass `credential` with a compatible profile id. */
                 credential: boolean;
+                /** @description Pass `confirm_credentials: true` to confirm credential mapping changes. */
+                credentials?: boolean;
+                /** @description Enumerate these permissions in `confirm_permissions`. */
+                permissions?: string[];
+                /** @description Pass `confirm_plugin` equal to this `<plugin.id>@<plugin.version>`. */
+                plugin?: string | null;
                 /** @description Pass `confirm_target` equal to the new base URL. */
                 target: boolean;
             } | null;
             connector_id: string;
+            /** @description Declared MCP credential slot or host mapping change, if any. */
+            credential_slots_change?: {
+                added: string[];
+                from: string[];
+                mapping_changed: boolean;
+                removed: string[];
+                to: string[];
+            } | null;
             from_version: string;
             /** @description Currently granted operation ids that no longer exist in the target. */
             grants_becoming_inert: string[];
@@ -7235,7 +7478,19 @@ export interface components {
                 /** @description `requestBody` object (or null) for change detection. */
                 request_body: unknown;
             }[];
-            /** @description Target address change, if any. */
+            /** @description Requested MCP permissions change, if any (MCP stdio packages). */
+            permissions_change?: {
+                added: string[];
+                from: string[];
+                removed: string[];
+                to: string[];
+            } | null;
+            /** @description Trusted plugin id or version change, if any (MCP stdio packages). */
+            plugin_change?: {
+                from: string;
+                to: string;
+            } | null;
+            /** @description Target address change, if any (OpenAPI packages). */
             target_change?: {
                 from: string;
                 to: string;
@@ -19775,6 +20030,51 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["ConnectorEnabledRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorDefinitionWriteResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    setConnectorLaunchApproval: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connector ID. */
+                connector_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorLaunchApprovalRequest"];
             };
         };
         responses: {

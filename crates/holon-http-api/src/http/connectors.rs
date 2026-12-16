@@ -95,6 +95,10 @@ pub struct ConnectorDefinitionSummary {
     pub cached_event_count: usize,
     #[serde(default)]
     pub binding_count: usize,
+    /// Explicit launch approval state for MCP stdio package instances.
+    /// Omitted for non-MCP-package connectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_launch: Option<bool>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -146,6 +150,11 @@ pub struct ConnectorDefinitionRemoveResponse {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ConnectorEnabledRequest {
     pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ConnectorLaunchApprovalRequest {
+    pub allow_launch: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -226,6 +235,14 @@ fn installation_summary(
     binding_count: usize,
 ) -> ConnectorDefinitionSummary {
     let counts = schema::read_cached_catalog_counts(home, connector_id);
+    let allow_launch = match &installation.transport {
+        ConnectorTransportConfigFile::Package {
+            protocol: Some(crate::config::ConnectorPackageProtocol::Mcp),
+            allow_launch,
+            ..
+        } => Some(*allow_launch),
+        _ => None,
+    };
     ConnectorDefinitionSummary {
         connector_id: connector_id.to_owned(),
         enabled: installation.enabled,
@@ -242,6 +259,7 @@ fn installation_summary(
         cached_tool_count: counts.map_or(0, |c| c.tool_count),
         cached_event_count: counts.map_or(0, |c| c.event_count),
         binding_count,
+        allow_launch,
     }
 }
 
@@ -274,13 +292,11 @@ fn validate_credential_binding(
     home: &std::path::Path,
     installation: &ConnectorInstanceConfigFile,
 ) -> anyhow::Result<Option<crate::config::CredentialStoreLock>> {
-    if installation.transport.is_mcp() {
-        return Ok(None);
-    }
     if let crate::config::ConnectorTransportConfigFile::Package {
         source,
         id,
         version,
+        ..
     } = &installation.transport
     {
         let package = holon_runtime::mcp::packages::load_package(home, *source, id, version)?;
@@ -289,6 +305,9 @@ fn validate_credential_binding(
             installation,
             &package.lock,
         );
+    }
+    if installation.transport.is_mcp() {
+        return Ok(None);
     }
     let Some(profile_id) = &installation.credential_profile else {
         return Ok(None);
@@ -493,6 +512,7 @@ pub(super) async fn definition_put(
             source,
             id,
             version,
+            ..
         } => Some(
             state
                 .connector_catalog_gates
@@ -538,6 +558,7 @@ fn package_reference(
             source,
             id,
             version,
+            ..
         } => Some((*source, id.clone(), version.clone())),
         _ => None,
     }
@@ -557,6 +578,34 @@ fn definition_put_blocking(
                 .map_err(edit_error)?
                 .to_owned(),
         );
+    }
+    // Resolve package protocol from the locally locked definition before
+    // structural validation so MCP stdio packages can carry typed config
+    // without callers having to duplicate the protocol field.
+    let mut is_mcp_package = false;
+    if let ConnectorTransportConfigFile::Package {
+        source: pkg_source,
+        id,
+        version,
+        protocol,
+        ..
+    } = &mut definition.transport
+    {
+        let package = holon_runtime::mcp::packages::load_package(&home, *pkg_source, id, version)
+            .map_err(|error| edit_error(anyhow::anyhow!("{error}")))?;
+        if package.lock.is_mcp() {
+            if *protocol == Some(crate::config::ConnectorPackageProtocol::Openapi3) {
+                return Err(edit_error(anyhow::anyhow!(
+                    "package '{id}@{version}' uses protocol 'mcp', not 'openapi3'"
+                )));
+            }
+            *protocol = Some(crate::config::ConnectorPackageProtocol::Mcp);
+            is_mcp_package = true;
+        } else if *protocol == Some(crate::config::ConnectorPackageProtocol::Mcp) {
+            return Err(edit_error(anyhow::anyhow!(
+                "package '{id}@{version}' uses protocol 'openapi3', not 'mcp'"
+            )));
+        }
     }
     definition.validate(connector_id).map_err(edit_error)?;
     // Keep the package credential guard outside the closure through config save.
@@ -581,6 +630,35 @@ fn definition_put_blocking(
                 );
             }
         }
+        // Configuring an MCP package never enables plugin launch directly:
+        // launch approval must go through the explicit launch-approval step,
+        // and editing config or credential_profile revokes prior approval.
+        if is_mcp_package {
+            if let ConnectorTransportConfigFile::Package {
+                config,
+                allow_launch,
+                ..
+            } = &mut definition.transport
+            {
+                let unchanged_approved = existing.is_some_and(|prev| {
+                    prev.credential_profile == definition.credential_profile
+                        && matches!(
+                            &prev.transport,
+                            ConnectorTransportConfigFile::Package {
+                                config: prev_config,
+                                allow_launch: true,
+                                ..
+                            } if prev_config == config
+                        )
+                });
+                if *allow_launch && !unchanged_approved {
+                    anyhow::bail!(
+                        "configuring an MCP package cannot enable launch directly; \
+                         approve launch explicitly via launch-approval"
+                    );
+                }
+            }
+        }
         // An overwrite cannot undo a disable already committed by another writer.
         definition.enabled &= existing.is_none_or(|installation| installation.enabled);
         let operation = if existing.is_some() {
@@ -600,6 +678,108 @@ fn definition_put_blocking(
                 "connector_id": connector_id,
                 "operation": operation,
             }),
+        ))
+    })
+}
+
+pub(super) async fn definition_set_launch_approval(
+    State(state): State<Arc<AppState>>,
+    Path(connector_id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<ConnectorLaunchApprovalRequest>,
+) -> HttpResult<Json<ConnectorDefinitionWriteResponse>> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let source = audit_source(&headers)?;
+    let gate = state.connector_catalog_gates.lock(&connector_id).await;
+    let state_for_write = state.clone();
+    let connector_id_for_write = connector_id.clone();
+    let allow_launch = request.allow_launch;
+    let instance = spawn_config_task(move || {
+        let _gate = gate;
+        definition_set_launch_approval_blocking(
+            &state_for_write,
+            &connector_id_for_write,
+            allow_launch,
+            &source,
+        )
+    })
+    .await?;
+    if !allow_launch {
+        let _ = state
+            .host
+            .mcp_restart_connector_sessions(&connector_id)
+            .await;
+    }
+    Ok(Json(ConnectorDefinitionWriteResponse { instance }))
+}
+
+fn definition_set_launch_approval_blocking(
+    state: &AppState,
+    connector_id: &str,
+    allow_launch: bool,
+    source: &str,
+) -> Result<ConnectorDefinitionSummary, (StatusCode, Json<Value>)> {
+    let home = state.host.config().home_dir.clone();
+    let mut _credential_guard = None;
+    commit_connector_mutation(state, None, |connectors| {
+        let installation = get_installation(connectors, connector_id)?.clone();
+        let ConnectorTransportConfigFile::Package {
+            source: pkg_source,
+            id,
+            version,
+            ..
+        } = &installation.transport
+        else {
+            anyhow::bail!(
+                "connector '{connector_id}' is not an MCP stdio package; launch approval \
+                 applies only to MCP stdio package instances"
+            );
+        };
+        let package = holon_runtime::mcp::packages::load_package(&home, *pkg_source, id, version)?;
+        if !package.lock.is_mcp() {
+            anyhow::bail!(
+                "connector '{connector_id}' uses an OpenAPI package; launch approval applies \
+                 only to MCP stdio package instances"
+            );
+        }
+        let mcp_spec = package.lock.mcp_spec()?;
+        if allow_launch {
+            _credential_guard = super::connector_packages::lock_and_validate_credential_profile(
+                &home,
+                &installation,
+                &package.lock,
+            )?;
+            let trusted =
+                holon_runtime::mcp::packages::trusted_plugins::validate_mcp_spec_against_trusted(
+                    &home, mcp_spec,
+                )?;
+            holon_runtime::mcp::packages::trusted_plugins::verify_local_plugin_integrity(&trusted)?;
+        }
+        let binding_count = binding_count_for(connectors, connector_id);
+        let stored = connectors
+            .instances
+            .get_mut(connector_id)
+            .expect("get_installation verified the connector exists");
+        if let ConnectorTransportConfigFile::Package {
+            protocol,
+            allow_launch: flag,
+            ..
+        } = &mut stored.transport
+        {
+            *protocol = Some(crate::config::ConnectorPackageProtocol::Mcp);
+            *flag = allow_launch;
+        }
+        let audit = json!({
+            "source": source,
+            "agent_id": Value::Null,
+            "connector_id": connector_id,
+            "operation": if allow_launch { "approve_launch" } else { "revoke_launch" },
+            "plugin": format!("{}@{}", mcp_spec.plugin.id, mcp_spec.plugin.version),
+            "permissions": mcp_spec.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+        });
+        Ok((
+            installation_summary(&home, connector_id, stored, binding_count),
+            audit,
         ))
     })
 }

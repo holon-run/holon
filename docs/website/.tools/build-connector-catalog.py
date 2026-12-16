@@ -149,9 +149,21 @@ def read_catalog(repo: Path, sha: str) -> dict:
             if protocol == "openapi3":
                 entry["operations"] = operations(schema)
             else:
-                for optional in ("config", "credentials", "permissions"):
-                    if optional in manifest:
-                        entry[optional] = manifest[optional]
+                if "config" in manifest:
+                    entry["config"] = manifest["config"]
+                if "credentials" in manifest:
+                    # The restricted YAML reader returns strings. Emit the
+                    # validated `sensitive: true` flag as a JSON boolean to
+                    # match connectors/index.schema.json.
+                    entry["credentials"] = [
+                        {
+                            "name": slot["name"],
+                            "sensitive": slot["sensitive"] == "true",
+                        }
+                        for slot in manifest["credentials"]
+                    ]
+                if "permissions" in manifest:
+                    entry["permissions"] = manifest["permissions"]
             entry["sourcePath"] = f"connectors/{connector_id}/{version}"
             versions.append(entry)
         latest = manifests[versions[-1]["version"]]
