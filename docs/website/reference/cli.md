@@ -93,7 +93,13 @@ holon (v0.61.0)
 │   │   ├── disable Disable a connector instance
 │   │   ├── remove  Remove a connector instance, its bindings, and schema cache
 │   │   ├── bind    Bind an instance to an agent, optionally limiting exposure
-│   │   └── unbind  Remove all or part of an agent's binding
+│   │   ├── unbind  Remove all or part of an agent's binding
+│   │   ├── catalog   List connector packages published in the catalog
+│   │   ├── install   Download and verify a catalog package into the local package store
+│   │   ├── installed List locally installed connector packages
+│   │   ├── upgrade   Show the upgrade diff for a package-backed instance; commit with --confirm
+│   │   ├── rollback  Switch a package-backed instance back to an installed older version
+│   │   └── uninstall Remove an installed package once no instance references it
 │   ├── models  Model catalog and discovery
 │   │   ├── list    List available models
 │   │   └── refresh Refresh discovered models for a provider
@@ -123,6 +129,7 @@ holon (v0.61.0)
 ├── timer        Create, list, pause, resume, or cancel timers
 │   ├── create   Create a delayed or recurring timer
 │   ├── list     List active timers
+│   ├── get      Show one timer by id
 │   ├── pause    Pause a timer
 │   ├── resume   Resume a paused timer
 │   ├── edit     Edit a timer's title or trigger instruction
@@ -170,7 +177,11 @@ holon (v0.61.0)
 ├── connector    Discover and invoke host-managed connector tools (alias: mcp)
 │   ├── list     List connector instances bound to an agent
 │   ├── tools    List exposed tools on a bound connector
-│   └── call     Invoke an exposed tool through the runtime host
+│   ├── call     Invoke an exposed tool through the runtime host
+│   ├── sessions List active pooled MCP sessions for a connector
+│   ├── session  Manage an individual connector MCP session
+│   │   └── kill Terminate one active pooled MCP session by session key
+│   └── restart-sessions Evict pooled MCP sessions and restart active subscription workers for a connector
 ├── skills         Manage skills
 │   ├── catalog    List Skill Library catalog
 │   ├── add        Add a skill to the library
@@ -242,6 +253,7 @@ holon run --authority-class external-evidence "User query"  # set authority clas
 
 ```bash
 holon agent create reviewer --template code-reviewer
+holon agent create reviewer-acp --driver acp --harness-profile antigravity --acp-model <MODEL>
 holon agent repair reviewer
 holon run --agent reviewer "Review src/runtime/turn.rs"
 ```
@@ -762,6 +774,11 @@ configuration details.
 
 ### Connector packages
 
+The official connector catalog is published at
+`https://holon.run/connectors/` with a versioned index and searchable catalog
+pages. `holon config connector catalog` fetches the index from that catalog
+origin.
+
 ```bash
 # Discover packages published in the catalog
 holon config connector catalog
@@ -1042,10 +1059,14 @@ shutdown.
 holon connector list [--agent ID]
 holon connector tools <CONNECTOR_ID> [--agent ID]
 holon connector call <CONNECTOR_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-json JSON] [--args-stdin] [--agent ID]
+holon connector sessions <CONNECTOR_ID> [--agent ID]
+holon connector session kill <CONNECTOR_ID> <SESSION_KEY>
+holon connector restart-sessions <CONNECTOR_ID>
 ```
 
 `holon connector` (alias `holon mcp`) inspects and invokes tools on bound
-instances through the runtime host without handing raw credentials to agent shells.
+instances through the runtime host without handing raw credentials to agent shells,
+and manages pooled MCP tool sessions on a running daemon.
 
 - `list` returns enabled instances bound to the target agent.
 - `tools <CONNECTOR_ID>` lists the tools exposed by the agent's bindings.
@@ -1055,6 +1076,19 @@ instances through the runtime host without handing raw credentials to agent shel
   string. `--args-json` must be a JSON object; any `--arg` key overrides the
   same key in `--args-json`. `--args-stdin` reads one JSON object from stdin
   and is mutually exclusive with `--arg` and `--args-json`.
+- `sessions <CONNECTOR_ID> [--agent ID]` lists active pooled MCP tool sessions
+  for that connector (optionally filtered by `--agent`). Each item includes
+  `session_key`, `connector_id`, `scope`, `transport`, `idle`, `in_flight`,
+  `idle_ttl_secs`, `idle_for_secs`, `last_activity_at`, `reuse_count`, and
+  optional `agent_id`, `child_pid`, and `exclusive_keys`.
+- `session kill <CONNECTOR_ID> <SESSION_KEY>` terminates one active pooled
+  session by `session_key`. Empty keys are rejected; an unknown session returns
+  `session_not_found`.
+- `restart-sessions <CONNECTOR_ID>` evicts all pooled sessions for that
+  connector and cancels and rebuilds its active subscription workers while
+  preserving binding generations, remote checkpoints, and connector
+  configuration. Returns `evicted_pooled_sessions`,
+  `stopped_subscription_workers`, and `restarted_subscription_workers`.
 
 Returned MCP `image` blocks are decoded and written to
 `$AGENT_HOME/tmp/mcp-<uuid>.<ext>` (`png`, `jpg`, `webp`, or `gif`; other MIME
@@ -1142,6 +1176,10 @@ holon run --agent builder --workspace-root /path/to/project "Fix build errors"
 | Option | Description |
 |--------|-------------|
 | `--template <TEMPLATE>` | Built-in or path template |
+| `--driver <native\|acp>` | Execution driver override for the template's `[execution]` section (default: `native`) |
+| `--harness-profile <PROFILE>` | ACP harness profile (requires `--driver acp`) |
+| `--acp-role <ROLE>` | Role text for the ACP harness (requires `--driver acp`) |
+| `--acp-model <MODEL>` | Model for the ACP harness (requires `--driver acp`; saved as a per-agent ACP model request) |
 
 When `holon agent create` runs without an explicit initial message, the CLI
 derives a one-time response-language hint from the caller's locale

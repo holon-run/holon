@@ -89,7 +89,13 @@ holon (v0.61.0)
 │   │   ├── disable 停用连接器实例
 │   │   ├── remove  删除连接器实例、其绑定与 schema 缓存
 │   │   ├── bind    将实例绑定到 Agent，可选限制暴露范围
-│   │   └── unbind  移除 Agent 的全部或部分绑定
+│   │   ├── unbind  移除 Agent 的全部或部分绑定
+│   │   ├── catalog   列出目录中发布的连接器包
+│   │   ├── install   下载并校验目录包到本地包仓库
+│   │   ├── installed 列出本地已安装的连接器包
+│   │   ├── upgrade   显示包实例的升级差异；用 --confirm 提交
+│   │   ├── rollback  将包实例切回已安装的旧版本
+│   │   └── uninstall 在无实例引用后删除已安装的包
 │   ├── models  模型目录与发现
 │   │   ├── list    列出可用模型
 │   │   └── refresh 刷新某提供商已发现的模型
@@ -119,6 +125,7 @@ holon (v0.61.0)
 ├── timer        创建、列出、暂停、恢复、编辑或取消定时器
 │   ├── create   创建延时或周期性定时器
 │   ├── list     列出活跃定时器
+│   ├── get      按 id 显示单个定时器
 │   ├── pause    暂停定时器
 │   ├── resume   恢复已暂停的定时器
 │   ├── edit     编辑定时器标题或触发指令
@@ -166,7 +173,11 @@ holon (v0.61.0)
 ├── connector    发现并调用由宿主托管的连接器工具（别名：mcp）
 │   ├── list     列出绑定到 Agent 的连接器实例
 │   ├── tools    列出已绑定连接器上暴露的工具
-│   └── call     通过 runtime 宿主调用已暴露的工具
+│   ├── call     通过 runtime 宿主调用已暴露的工具
+│   ├── sessions 列出连接器当前活跃的池化 MCP 会话
+│   ├── session  管理单个连接器 MCP 会话
+│   │   └── kill 按会话键终止一个活跃的池化 MCP 会话
+│   └── restart-sessions 驱逐池化 MCP 会话并重启该连接器的活跃订阅 worker
 ├── skills         管理 skill
 │   ├── catalog    列出 Skill Library 目录
 │   ├── add        向库中添加 skill
@@ -237,6 +248,7 @@ holon run --authority-class external-evidence "User query"  # 设置权限类别
 
 ```bash
 holon agent create reviewer --template code-reviewer
+holon agent create reviewer-acp --driver acp --harness-profile antigravity --acp-model <MODEL>
 holon agent repair reviewer
 holon run --agent reviewer "Review src/runtime/turn.rs"
 ```
@@ -626,6 +638,8 @@ holon config connector remove team-events
 
 ### 连接器包
 
+官方连接器目录发布在 `https://holon.run/connectors/`，包含版本化索引与可搜索的目录页。`holon config connector catalog` 会从该目录源拉取索引。
+
 ```bash
 # 发现目录中发布的连接器包
 holon config connector catalog
@@ -872,14 +886,20 @@ Agent 的所有订阅。默认输出人类可读摘要，使用 `--json` 时输�
 holon connector list [--agent ID]
 holon connector tools <CONNECTOR_ID> [--agent ID]
 holon connector call <CONNECTOR_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-json JSON] [--args-stdin] [--agent ID]
+holon connector sessions <CONNECTOR_ID> [--agent ID]
+holon connector session kill <CONNECTOR_ID> <SESSION_KEY>
+holon connector restart-sessions <CONNECTOR_ID>
 ```
 
 `holon connector`（别名 `holon mcp`）通过 runtime 宿主查看并调用已绑定实例上的工具，
-不会向 Agent 的 shell 环境传递原始凭据。
+不会向 Agent 的 shell 环境传递原始凭据，并在运行中的 daemon 上管理池化 MCP 工具会话。
 
 - `list` 返回绑定到目标 Agent 的已启用实例。
 - `tools <CONNECTOR_ID>` 列出该 Agent 的绑定所暴露的工具。
 - `call <CONNECTOR_ID> <TOOL_NAME>` 在宿主上执行已暴露的工具。每个 `--arg KEY=VALUE` 在 `VALUE` 为合法 JSON 字面量（数字、布尔值、数组、对象或 `null`）时按 JSON 解析，否则视为普通字符串。`--args-json` 必须为 JSON 对象；若存在同名键，`--arg` 覆盖 `--args-json` 中的对应键。`--args-stdin` 从标准输入读取一个 JSON 对象，且与 `--arg`、`--args-json` 互斥。
+- `sessions <CONNECTOR_ID> [--agent ID]` 列出该连接器当前活跃的池化 MCP 工具会话（可用 `--agent` 过滤）。每项包含 `session_key`、`connector_id`、`scope`、`transport`、`idle`、`in_flight`、`idle_ttl_secs`、`idle_for_secs`、`last_activity_at`、`reuse_count`，以及可选的 `agent_id`、`child_pid` 和 `exclusive_keys`。
+- `session kill <CONNECTOR_ID> <SESSION_KEY>` 按 `session_key` 终止一个活跃的池化会话。空键会被拒绝；未知会话返回 `session_not_found`。
+- `restart-sessions <CONNECTOR_ID>` 驱逐该连接器的全部池化会话，并取消、重建其活跃订阅 worker，同时保留绑定 generation、远端 checkpoint 与连接器配置。返回 `evicted_pooled_sessions`、`stopped_subscription_workers` 与 `restarted_subscription_workers`。
 
 返回的 MCP `image` 内容块会被解码并写入
 `$AGENT_HOME/tmp/mcp-<uuid>.<ext>`（`png`、`jpg`、`webp` 或 `gif`；其他 MIME
@@ -997,6 +1017,10 @@ holon daemon restart --reset-serve-options --access local
 | 参数 | 说明 |
 |--------|-------------|
 | `--template <TEMPLATE>` | 内置模板或路径模板 |
+| `--driver <native\|acp>` | 覆盖模板 `[execution]` 段的执行驱动（默认：`native`） |
+| `--harness-profile <PROFILE>` | ACP harness profile（需要 `--driver acp`） |
+| `--acp-role <ROLE>` | ACP harness 的角色文本（需要 `--driver acp`） |
+| `--acp-model <MODEL>` | ACP harness 使用的模型（需要 `--driver acp`；保存为 Agent 级 ACP 模型请求） |
 
 当 `holon agent create` 未提供显式初始消息时，CLI 会根据调用方终端的 locale
 （依次检查 `LC_ALL`、`LC_MESSAGES`、`LANG`）推导一次性的回复语言提示，让新 Agent

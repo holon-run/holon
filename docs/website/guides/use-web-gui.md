@@ -188,7 +188,8 @@ Results include:
 ### Agent Templates
 
 Browse, install, and create agents from templates directly in the Web GUI.
-Available at `/templates`:
+Agent Templates is available as a tab under **Settings → Library**, from the
+**Settings** menu at the bottom of the left sidebar, or directly at `/templates`:
 
 - **Template catalog** — Browse installed templates with display name,
   description, and source information (local, remote URL, or synced source).
@@ -218,9 +219,9 @@ Manage the Skill Library and agent skills from the browser:
 - **Skill detail** — Click a skill to view its full metadata including
   scope, source root, and discovery path.
 
-The Skill Management page is available at `/skills` in the Web GUI.
-It is also accessible from the navigation sidebar when the daemon is
-running with the embedded GUI.
+The Skill Management page is available as a tab under **Settings → Library**,
+from the **Settings** menu at the bottom of the left sidebar, or directly at
+`/skills`.
 
 Skill installation through the Web GUI is **non-blocking** — when you
 add a skill via the browser, the install runs as a background job (see
@@ -292,14 +293,57 @@ the browser. The
 connection indicator says **Loopback address**, rather than claiming that the
 runtime is local.
 
+### Keyboard shortcuts and quick switcher
+
+Use the quick switcher (`⌘K` on macOS, `Ctrl+K` on other platforms) to jump
+between agents or run navigation commands from the keyboard:
+
+- Filter agents by name or workspace, or type `>` to filter commands (**Go to
+  Dashboard**, **Search messages**, **Create new agent**, **Toggle left
+  sidebar**, **Toggle right context panel**, **Open Settings**, **Settings ·
+  Model Providers**, **Settings · Language Models**, **Settings · Skills**,
+  **Settings · Agent Templates**, and **Keyboard shortcuts**).
+- Results are grouped under **Needs attention & unread**, **Recent**,
+  **Agents**, and **Commands**. Typing plain text also offers **Message
+  search** to search conversations for that query.
+- Press `↑` / `↓` to move selection, `Enter` to open, and `Esc` to close.
+
+Global keyboard shortcuts:
+
+| Action | macOS | Other platforms |
+| --- | --- | --- |
+| Quick switcher | `⌘K` | `Ctrl+K` |
+| Previous agent | `⌥↑` | `Alt+↑` |
+| Next agent | `⌥↓` | `Alt+↓` |
+| Previous unread or needs-attention agent | `⌥⇧↑` | `Alt+Shift+↑` |
+| Next unread or needs-attention agent | `⌥⇧↓` | `Alt+Shift+↓` |
+| Search messages | `⌘⇧F` | `Ctrl+Shift+F` |
+| Focus message input | `⇧Esc` (or `/`) | `Shift+Esc` (or `/`) |
+| Toggle left sidebar | `⌘B` | `Ctrl+B` |
+| Toggle right context panel | `⌘\` | `Ctrl+\` |
+| Expand or restore right panel | `⌘.` | `Ctrl+.` |
+| Keyboard shortcuts cheatsheet | `⌘/` (or `?`) | `Ctrl+/` (or `?`) |
+
+Global shortcuts do not fire while a dialog is open or during IME composition.
+Agent-stepping shortcuts (`Alt` / `⌥` arrows) and single-key shortcuts (`/` and
+`?`) are also ignored while typing in an input field. The shortcuts cheatsheet
+(`⌘/` or `Ctrl+/`) groups all shortcuts under **Switch agents**, **Search &
+input**, **Panels & layout**, and **Help**. Inside the sidebar agent filter,
+use `↑` / `↓` and `Enter` to select an agent.
+
 ### Settings
 
-Configure Holon from the browser:
+Configure Holon from the browser. Open **Settings** from the **Settings**
+button at the bottom of the left sidebar (gear icon, connection status dot, and
+chevron). That menu links directly to **Settings**, **Skills**, and **Agent
+Templates**, and includes a **Connection** panel with the current server
+address, connection health, **Retry connection**, and **Sign out** when signed
+in.
 
 Settings are grouped into **System & Access** (General, Access & Pairing),
-**Models & Capabilities** (Model Providers, Language Models, Image & Vision,
-Web Search, Decision, Connectors, Credentials), and **Advanced** (execution
-limits and diagnostics):
+**Models & Capabilities** (Model Providers, Language Models, Image, Web Search,
+Decision, Connectors, Credentials), **Library** (Skills, Agent Templates), and
+**Advanced** (execution limits and diagnostics):
 
 - **Model Providers** — filter your configured model services, or click
   **Connect a service** to open a searchable catalog of built-in services with
@@ -398,7 +442,10 @@ see [Workspace File Browser](#workspace-file-browser).
 
 When viewing an agent or the Dashboard, the right panel shows:
 
-- **Agent identity** — agent ID, visibility, ownership, and profile preset.
+- **Agent identity** — display name, agent ID, and incarnation when the id was
+  recreated, plus **Driver** (`Native`, or `ACP · <profile>`), **Model** (the
+  native route model, or the ACP session's confirmed or requested model), and
+  scheduling posture.
 - **Current work** — active work item, plan status, and todo list.
 - **Token usage** — cumulative and per-turn token consumption.
 - **Active children** — spawned child agents and their status.
@@ -409,6 +456,24 @@ When viewing an agent or the Dashboard, the right panel shows:
   and preview tool schemas on demand. Inbox subscription diagnostics show the
   event name, delivery mode, status, gaps, and the last error; a link opens
   **Settings → Connectors** for host-level management.
+- **Inbox webhooks** — the **Webhooks** card lists the agent's Event Inbox
+  webhooks with their wake policy, status, quiet window, max hold, and token
+  fingerprint summary; it shows an issue count badge when any webhook is
+  degraded or has an error, and an empty state when none are configured. Click
+  **Manage webhooks** to create, update, rotate, revoke, or reactivate
+  per-agent webhook URLs. The form accepts **Webhook name** (defaults to
+  `default`), **Wake policy** (`Coalesced (debounce bursts and wake)` or
+  `Quiet (store in inbox without waking)`), **Quiet window (ms)**, and
+  **Max hold (ms)**. Re-submitting an active name updates its policy and windows
+  (and clears any CLI-configured filters) while reusing the current token — it
+  is not a read-only lookup; submitting a revoked name reactivates it with a new
+  token. Treat the returned capability URL as a secret: it appears once after
+  saving or rotating with a **Copy URL** action — never paste it into chat,
+  logs, or source control. If the runtime callback base URL is loopback-only,
+  the manager warns that external senders cannot reach it until a public base
+  URL is configured. See
+  [Inbox webhooks and consumption](/reference/events-and-timers.md#inbox-webhooks-and-consumption)
+  and [Connect Event Inbox](connect-event-inbox.md).
 - **Tool latency** — per-tool call count and total duration.
 
 The inspector refreshes while it is open and stops background reads when the

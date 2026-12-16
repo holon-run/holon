@@ -32,6 +32,41 @@ HTTP connectors provide on-demand tools only. For inbound event subscriptions
 into an agent inbox, use an MCP connector
 ([Connect MCP event sources and tools](/guides/connect-mcp-event-sources.md)).
 
+## Official connector catalog
+
+For supported services, you can install a declarative connector package instead
+of typing a manual `--openapi` URL. The official catalog is published at
+`https://holon.run/connectors/` with a searchable directory page, a detail page
+for each service, and a versioned index at `/connectors/index.json` that
+records each file's size and SHA-256 digest.
+
+Each connector package contains immutable declarative data (`connector.yaml`, a
+single OpenAPI 3 document, `README.md`, and an optional icon), with no
+executable code or credentials. Released versions are never overwritten; fixes
+ship as a new version. See `connectors/README.md` in the repository for the
+manifest format and validation rules.
+
+Install a package, register an instance from it, and bind operations:
+
+```bash
+holon config connector catalog
+holon config connector install billing --version 1.0.0
+holon config connector add billing-api --package billing@1.0.0 --credential billing-prod
+holon config connector bind --agent main --connector billing-api --tool listInvoices
+```
+
+- Installing a package grants no permissions: registering the instance,
+  configuring its credential profile, and binding an agent are three separate
+  steps.
+- Switch versions with `holon config connector upgrade billing-api --to 2.0.0`
+  (omit `--confirm` first to review the diff and required confirmations) and
+  `holon config connector rollback billing-api --to 1.0.0 --confirm`.
+- `holon config connector uninstall billing --version 1.0.0` succeeds only when
+  no connector instance references that version.
+
+For all package commands and confirmation flags, see
+[CLI reference: Connector packages](/reference/cli.md#connector-packages).
+
 ## Prerequisites
 
 - A running Holon runtime (`holon daemon status` reports ready) and an active

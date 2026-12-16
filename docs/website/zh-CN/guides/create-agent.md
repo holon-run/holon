@@ -95,6 +95,26 @@ holon agent create my-agent --template https://github.com/owner/repo/tree/main/t
 
 模板目录结构、`template.toml` 与 `skills.toml` Schema 请参阅[Agent 模板参考](/zh-CN/reference/agent-templates.md)；自行编写模板请参阅[创建 Agent 模板](/zh-CN/guides/create-agent-template.md)。
 
+### 使用 ACP 执行驱动创建 Agent
+
+默认情况下，Agent 使用 Holon 的 `native` 执行驱动。传入 `--driver` 可覆盖模板的 `[execution]` 配置（`native` 或 `acp`）：
+
+```bash
+holon agent create reviewer-acp \
+  --template code-reviewer \
+  --driver acp \
+  --harness-profile antigravity \
+  --acp-role "Code reviewer" \
+  --acp-model <MODEL>
+```
+
+- `--harness-profile`、`--acp-role` 与 `--acp-model` 都要求同时指定 `--driver acp`。缺少 `--driver acp` 时，只要传入其中任一选项，CLI 就会以参数错误退出。
+- `acp` Agent 通过外部 harness 进程运行轮次（内置的 `antigravity` profile 会运行 `agy acp`）。
+- `--acp-model` 会在创建时保存一条 Agent 级 ACP 模型请求。是否接受该模型由 harness 决定；如果 harness 拒绝请求，该轮会失败，而不会静默回退到其他模型。
+- ACP Agent 不使用 Holon 顶层的 provider 模型路由。可通过 harness profile、`--acp-model` 或 Web GUI 的**模型**控件选择或更改其模型。
+
+profile 配置与模型选择的细节见 [ACP 托管代理设置](/zh-CN/reference/configuration.md#acp-托管代理设置)、[配置模型](configure-models.md)与[使用 Web GUI](use-web-gui.md#设置)。
+
 ## 另见
 
 - [创建并定制专属角色 Agent 与权限边界](customize-agent.md)

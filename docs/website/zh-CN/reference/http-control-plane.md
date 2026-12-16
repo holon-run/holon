@@ -996,6 +996,72 @@ caller 身份头（`x-holon-caller-agent-id` / `HOLON_CALLER_*`）
 要同步特定 Agent 已绑定的连接器，请使用 per-agent 同步路由。共享同步与
 实例写入要求相同的受信管理准入。
 
+以下连接器包路由使用标准控制平面准入。安装、卸载、升级与回滚包会写入
+`connector_package_write` 审计事件。
+
+**`GET /api/control/connector-packages/catalog`** — 列出连接器目录
+
+从内置目录源发现连接器包，不修改本地包仓库。传入 `?id=<package_id>` 可筛选单个连接器包。返回 `{ origin, connectors }`，每个连接器条目包含 `id`、`name`、`summary`、`latest_version` 与 `versions`（每项包含 `version`、`protocol`、`base_url`、`auth_type`、`capabilities` 与 `operations`）。目录源不可达时返回 `502 catalog_unavailable`。
+
+**`POST /api/control/connector-packages/install`** — 安装连接器包
+
+下载并校验一个目录包到本地包仓库。请求体：
+
+```json
+{ "id": "billing", "version": "1.0.0" }
+```
+
+`version` 可省略，默认使用目录中的最新版本。返回已安装包的摘要（`source`、`id`、`version`、`name`、`summary`、`protocol`、`base_url`、`auth_type`、`capabilities`、`files`、`installed_at`）以及 `outcome`（`installed` 或 `already_present`）。安装包不会授予任何权限；注册实例、配置凭据与绑定 Agent 是独立步骤。
+
+**`GET /api/control/connector-packages`** — 列出已安装的连接器包
+
+仅从本地包仓库返回 `{ packages }`，不访问网络。
+
+**`DELETE /api/control/connector-packages/:source/:id/:version`** — 卸载连接器包
+
+从本地仓库移除一个已安装包，并返回 `{ source, id, version, removed }`。只要有连接器实例仍引用该精确版本，就以 `409 package_in_use` 失败。绝不会删除凭据 profile。
+
+**`POST /api/control/connectors/:connector_id/upgrade`** 与 **`POST /api/control/connectors/:connector_id/rollback`** — 升级或回滚基于包的连接器实例
+
+使用 `ConnectorPackageSwitchRequest` 请求体，把基于包的连接器实例切换到另一个包版本：
+
+```json
+{
+  "to": "2.0.0",
+  "latest": false,
+  "confirm": false,
+  "confirm_target": "https://api.billing-v2.example.com",
+  "confirm_auth": "bearer",
+  "credential": "billing-prod",
+  "allow_operations": ["createInvoice"]
+}
+```
+
+- 升级时传入 `to`，或设置 `latest: true`，从目录暂存并校验目标版本。
+- 回滚时 `to` 必填（该版本必须已安装在本地；`latest: true` 会被拒绝），且无需访问目录。
+- 不带 `confirm: true` 时，端点只暂存并校验目标，返回 `committed: false`、切换差异与 `confirmations_required`（`target`、`auth`、`credential` 与 `allow_operations`），不改变状态。
+- 带 `confirm: true` 且提供全部所需确认（`confirm_target`、`confirm_auth`、`credential` 与 `allow_operations`）时，切换会原子提交（`committed: true`）。被拒绝或失败的切换会保留旧版本继续生效，旧包也会保留以便回滚。
+
+以下连接器 MCP 会话路由使用标准控制平面准入。
+
+**`GET /api/control/connectors/:connector_id/sessions`** — 列出活跃的池化 MCP 会话
+
+列出 `:connector_id` 当前活跃的池化 MCP 工具会话（可传可选查询参数 `agent_id` 过滤到单个 Agent）。返回 `{ ok, connector_id, agent_id?, items }`，每项包含 `session_key`、`connector_id`、`scope`、`transport`、`idle`、`in_flight`、`idle_ttl_secs`、`idle_for_secs`、`last_activity_at`、`reuse_count`，以及可选的 `agent_id`、`child_pid` 与 `exclusive_keys`。
+
+**`POST /api/control/connectors/:connector_id/sessions/kill`** — 终止一个池化 MCP 会话
+
+请求体：
+
+```json
+{ "session_key": "..." }
+```
+
+终止匹配的活跃会话，并返回 `{ ok, connector_id, session_key, child_pid?, killed }`。如果会话键不匹配任何活跃会话，返回 `404 session_not_found`。
+
+**`POST /api/control/connectors/:connector_id/sessions/restart`** — 重启连接器会话与订阅 worker
+
+驱逐 `:connector_id` 的全部池化 MCP 工具会话，并取消、重建其活跃订阅 worker，同时保留绑定 generation、远端 checkpoint 与连接器配置。返回 `{ ok, connector_id, evicted_pooled_sessions, stopped_subscription_workers, restarted_subscription_workers }`。
+
 **`GET /api/control/agents/:id/connectors`** — 列出 Agent 连接器
 
 返回目标 Agent 至少拥有一项事件或工具暴露的已启用连接器实例（`ok`、

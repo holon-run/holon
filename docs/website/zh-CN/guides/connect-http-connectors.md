@@ -20,6 +20,27 @@ order: 109
 
 HTTP 连接器仅提供按需工具。如需向 Agent inbox 接入入站事件订阅，请使用 MCP 连接器（[接入 MCP 事件源与工具](/zh-CN/guides/connect-mcp-event-sources.md)）。
 
+## 官方连接器目录
+
+对于受支持的服务，可以安装声明式连接器包，而不必手动填写 `--openapi` URL。官方目录发布在 `https://holon.run/connectors/`，包含可搜索的目录页、每个服务的详情页，以及位于 `/connectors/index.json` 的版本化索引（记录每个文件的大小与 SHA-256 摘要）。
+
+每个连接器包只包含不可变的声明式数据（`connector.yaml`、单份 OpenAPI 3 文档、`README.md` 与可选图标），不含可执行代码或凭据。已发布版本不会被覆盖，修复会以新版本发布。manifest 格式与校验规则见仓库中的 `connectors/README.md`。
+
+安装包、基于包注册实例并绑定操作：
+
+```bash
+holon config connector catalog
+holon config connector install billing --version 1.0.0
+holon config connector add billing-api --package billing@1.0.0 --credential billing-prod
+holon config connector bind --agent main --connector billing-api --tool listInvoices
+```
+
+- 安装包不会授予任何权限：注册实例、配置凭据 profile、绑定 Agent 是三个独立步骤。
+- 用 `holon config connector upgrade billing-api --to 2.0.0` 切换版本（先省略 `--confirm` 查看差异与所需确认项），再用 `holon config connector rollback billing-api --to 1.0.0 --confirm` 回退。
+- 仅当没有任何连接器实例引用该版本时，`holon config connector uninstall billing --version 1.0.0` 才会成功。
+
+全部包命令与确认参数见 [CLI 参考：连接器包](/zh-CN/reference/cli.md#连接器包)。
+
 ## 前置条件
 
 - 已运行的 Holon runtime（`holon daemon status` 报告就绪），以及一个活跃的目标 Agent（例如 `main`）。

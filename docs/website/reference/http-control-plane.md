@@ -1129,6 +1129,108 @@ JSON body to sync one enabled instance. Each result includes `connector_id`,
 bound to a specific agent, use the per-agent sync route. Shared sync requires
 the same trusted management admission as instance writes.
 
+The connector package routes below use standard control-plane admission.
+Package installs, uninstalls, upgrades, and rollbacks write
+`connector_package_write` audit events.
+
+**`GET /api/control/connector-packages/catalog`** — List the connector catalog
+
+Discovers connector packages from the built-in catalog origin without modifying
+the local package store. Pass `?id=<package_id>` to filter to one connector
+package. Returns `{ origin, connectors }`, where each connector row includes
+`id`, `name`, `summary`, `latest_version`, and `versions` (each with `version`,
+`protocol`, `base_url`, `auth_type`, `capabilities`, and `operations`). Returns
+`502` with `catalog_unavailable` when the catalog origin cannot be reached.
+
+**`POST /api/control/connector-packages/install`** — Install a connector package
+
+Downloads and verifies one catalog package into the local package store.
+Request body:
+
+```json
+{ "id": "billing", "version": "1.0.0" }
+```
+
+`version` is optional and defaults to the latest catalog version. Returns the
+installed package summary (`source`, `id`, `version`, `name`, `summary`,
+`protocol`, `base_url`, `auth_type`, `capabilities`, `files`, `installed_at`)
+together with `outcome` (`installed` or `already_present`). Installing a
+package grants no permissions; registering instances, configuring credentials,
+and binding agents are separate steps.
+
+**`GET /api/control/connector-packages`** — List installed connector packages
+
+Returns `{ packages }` from the local package store only, without network
+access.
+
+**`DELETE /api/control/connector-packages/:source/:id/:version`** — Uninstall a connector package
+
+Removes one installed package from the local store and returns `{ source, id,
+version, removed }`. Fails with `409 package_in_use` while any connector
+instance still references that exact version. Never deletes credential
+profiles.
+
+**`POST /api/control/connectors/:connector_id/upgrade`** and **`POST /api/control/connectors/:connector_id/rollback`** — Upgrade or roll back a package-backed connector instance
+
+Switches a package-backed connector instance to another package version using a
+`ConnectorPackageSwitchRequest` body:
+
+```json
+{
+  "to": "2.0.0",
+  "latest": false,
+  "confirm": false,
+  "confirm_target": "https://api.billing-v2.example.com",
+  "confirm_auth": "bearer",
+  "credential": "billing-prod",
+  "allow_operations": ["createInvoice"]
+}
+```
+
+- On `upgrade`, pass `to` or set `latest: true` to stage and verify the target
+  from the catalog.
+- On `rollback`, `to` is required (must be already installed locally;
+  `latest: true` is rejected) and no catalog access is needed.
+- Without `confirm: true`, the endpoint only stages and verifies the target and
+  returns `committed: false`, the switch diff, and `confirmations_required`
+  (`target`, `auth`, `credential`, and `allow_operations`) without changing
+  state.
+- With `confirm: true` and every required confirmation (`confirm_target`,
+  `confirm_auth`, `credential`, and `allow_operations`), the switch commits
+  atomically (`committed: true`). A rejected or failed switch keeps the old
+  version active, and the old package stays installed for rollback.
+
+The connector MCP session routes below use standard control-plane admission.
+
+**`GET /api/control/connectors/:connector_id/sessions`** — List active pooled MCP sessions
+
+Lists active pooled MCP tool sessions for `:connector_id` (pass optional query
+`agent_id` to filter to one agent). Returns `{ ok, connector_id, agent_id?,
+items }`, where each item includes `session_key`, `connector_id`, `scope`,
+`transport`, `idle`, `in_flight`, `idle_ttl_secs`, `idle_for_secs`,
+`last_activity_at`, `reuse_count`, and optional `agent_id`, `child_pid`, and
+`exclusive_keys`.
+
+**`POST /api/control/connectors/:connector_id/sessions/kill`** — Terminate one pooled MCP session
+
+Request body:
+
+```json
+{ "session_key": "..." }
+```
+
+Terminates the matching active session and returns `{ ok, connector_id,
+session_key, child_pid?, killed }`. Returns `404 session_not_found` if the
+session key does not match an active session.
+
+**`POST /api/control/connectors/:connector_id/sessions/restart`** — Restart connector sessions and subscription workers
+
+Evicts all pooled MCP tool sessions for `:connector_id` and cancels and
+rebuilds its active subscription workers while preserving binding generations,
+remote checkpoints, and connector configuration. Returns `{ ok, connector_id,
+evicted_pooled_sessions, stopped_subscription_workers,
+restarted_subscription_workers }`.
+
 **`GET /api/control/agents/:id/connectors`** — List agent connectors
 
 Returns enabled connector instances bound to the target agent with at least

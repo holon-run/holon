@@ -133,6 +133,36 @@ schema are in the [Agent templates reference](/reference/agent-templates.md).
 To author your own template, follow
 [Create an agent template](/guides/create-agent-template.md).
 
+### Create an agent with an ACP driver
+
+By default, agents use Holon's `native` execution driver. Pass `--driver` to
+override the template's `[execution]` section (`native` or `acp`):
+
+```bash
+holon agent create reviewer-acp \
+  --template code-reviewer \
+  --driver acp \
+  --harness-profile antigravity \
+  --acp-role "Code reviewer" \
+  --acp-model <MODEL>
+```
+
+- `--harness-profile`, `--acp-role`, and `--acp-model` require `--driver acp`.
+  Passing any of them without `--driver acp` exits with a CLI argument error.
+- An `acp` agent runs turns through an external harness process (the built-in
+  `antigravity` profile runs `agy acp`).
+- `--acp-model` saves a per-agent ACP model request at creation time. The
+  harness decides whether to accept that model; if it rejects the request, the
+  turn fails instead of silently falling back to another model.
+- ACP agents do not use Holon's top-level provider model routes. Choose or
+  change their model through the harness profile, `--acp-model`, or the Web
+  GUI **Model** control.
+
+See [ACP Harness Settings](/reference/configuration.md#acp-harness-settings),
+[Configure models](configure-models.md), and
+[Use the Web GUI](use-web-gui.md#settings) for profile configuration and model
+selection details.
+
 ## See also
 
 - [Create and customize a dedicated role agent with permission boundaries](customize-agent.md)
