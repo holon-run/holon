@@ -32,6 +32,11 @@ use crate::types::{
 #[path = "agent_deletion_cleanup/supervised_admission_tests.rs"]
 mod supervised_admission_tests;
 
+#[cfg(holon_lib_test_shard = "b")]
+#[cfg(test)]
+#[path = "agent_deletion_cleanup/export_and_ownership_tests.rs"]
+mod export_and_ownership_tests;
+
 #[path = "agent_deletion_cleanup/readonly_stop.rs"]
 mod readonly_stop;
 
@@ -178,12 +183,17 @@ use holon_storage::single_receipt_scope_agent;
 
 macro_rules! receipt_member {
     () => {
+        receipt_member!("scopes_json")
+    };
+    ($column:literal) => {
         concat!(
             "((",
-            single_receipt_scope_agent!(),
+            single_receipt_scope_agent!($column),
             ") = ?1 OR ((",
-            single_receipt_scope_agent!(),
-            ") IS NULL AND EXISTS(SELECT 1 FROM json_each(scopes_json) s
+            single_receipt_scope_agent!($column),
+            ") IS NULL AND EXISTS(SELECT 1 FROM json_each(",
+            $column,
+            ") s
                 WHERE json_extract(s.value,'$.agent_id') = ?1)))"
         )
     };
@@ -489,52 +499,56 @@ pub(crate) fn export_private_history(
     agent_id: &str,
     expected_incarnation: u64,
 ) -> Result<serde_json::Value> {
-    // Serialize the identity fence and every SELECT with admission and purge.
-    // This writer snapshot issues no writes, including no cleanup proof.
-    db.transaction(|tx| {
-        fenced_identity_tx(tx, agent_id, expected_incarnation)?;
-        assert_safe_ownership_tx(tx, agent_id)?;
-        assert_payload_ownership_tx(tx, agent_id)?;
-        assert_search_schema_tx(tx)?;
-        let mut tables = serde_json::Map::new();
-        for (table, predicate) in private_history_selections_tx(tx)? {
-            let mut statement = tx.prepare(&format!(
-                "SELECT * FROM {} WHERE {predicate}",
-                quoted(table)
-            ))?;
-            let names: Vec<String> = statement
-                .column_names()
-                .into_iter()
-                .map(String::from)
-                .collect();
-            let mut rows = statement.query([agent_id])?;
-            let mut exported = Vec::new();
-            while let Some(row) = rows.next()? {
-                let mut object = serde_json::Map::new();
-                for (index, name) in names.iter().enumerate() {
-                    use rusqlite::types::ValueRef;
-                    let value = match row.get_ref(index)? {
-                        ValueRef::Null => serde_json::Value::Null,
-                        ValueRef::Integer(value) => value.into(),
-                        ValueRef::Real(value) => serde_json::Number::from_f64(value)
-                            .context("non-finite SQLite number cannot be archived")?
-                            .into(),
-                        ValueRef::Text(value) => std::str::from_utf8(value)?.into(),
-                        ValueRef::Blob(value) => serde_json::json!({"$sqlite_blob": value}),
-                    };
-                    object.insert(name.clone(), value);
-                }
-                exported.push(serde_json::Value::Object(object));
+    // Open a dedicated `query_only` DEFERRED snapshot so archive export can
+    // read FTS5 virtual tables (`memory_documents_fts`) under one atomic
+    // post-fence MVCC view without holding the SQLite write lock or occupying a
+    // RuntimeDbWriteQueue turn.
+    let mut connection = db.connection()?;
+    connection.pragma_update(None, "query_only", true)?;
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    fenced_identity_tx(&tx, agent_id, expected_incarnation)?;
+    assert_safe_ownership_tx(&tx, agent_id)?;
+    assert_payload_ownership_tx(&tx, agent_id)?;
+    assert_search_schema_tx(&tx)?;
+    let mut tables = serde_json::Map::new();
+    for (table, predicate) in private_history_selections_tx(&tx)? {
+        let mut statement = tx.prepare(&format!(
+            "SELECT * FROM {} WHERE {predicate}",
+            quoted(table)
+        ))?;
+        let names: Vec<String> = statement
+            .column_names()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mut rows = statement.query([agent_id])?;
+        let mut exported = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut object = serde_json::Map::new();
+            for (index, name) in names.iter().enumerate() {
+                use rusqlite::types::ValueRef;
+                let value = match row.get_ref(index)? {
+                    ValueRef::Null => serde_json::Value::Null,
+                    ValueRef::Integer(value) => value.into(),
+                    ValueRef::Real(value) => serde_json::Number::from_f64(value)
+                        .context("non-finite SQLite number cannot be archived")?
+                        .into(),
+                    ValueRef::Text(value) => std::str::from_utf8(value)?.into(),
+                    ValueRef::Blob(value) => serde_json::json!({"$sqlite_blob": value}),
+                };
+                object.insert(name.clone(), value);
             }
-            tables.insert(table.to_owned(), exported.into());
+            exported.push(serde_json::Value::Object(object));
         }
-        Ok(serde_json::json!({
-            "format": "holon.agent-private-history.v1",
-            "agent_id": agent_id,
-            "incarnation": expected_incarnation,
-            "tables": tables,
-        }))
-    })
+        tables.insert(table.to_owned(), exported.into());
+    }
+    tx.commit()?;
+    Ok(serde_json::json!({
+        "format": "holon.agent-private-history.v1",
+        "agent_id": agent_id,
+        "incarnation": expected_incarnation,
+        "tables": tables,
+    }))
 }
 
 fn private_history_selections_tx(tx: &Transaction<'_>) -> Result<Vec<(&'static str, String)>> {
@@ -1407,25 +1421,39 @@ fn assert_command_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<(
             .context("shared command history requires explicit ownership resolution")?;
     }
     if table_exists(tx, "dispatch_memory_auto_commands")? {
+        let auto_side_mismatch = exists(
+            tx,
+            "WITH matching_auto AS MATERIALIZED (
+               SELECT command_nonce, payload_json
+               FROM dispatch_memory_auto_commands a
+               WHERE EXISTS(SELECT 1 FROM json_each(a.payload_json,'$.base.scopes') s
+                         WHERE json_extract(s.value,'$.agent_id') = ?1)
+             )
+             SELECT EXISTS(SELECT 1 FROM matching_auto a
+               LEFT JOIN input_mutation_receipts r USING(command_nonce)
+               WHERE r.command_nonce IS NULL
+                  OR json(json_extract(a.payload_json,'$.base.scopes')) IS NOT json(r.scopes_json)
+                  OR json(json_extract(a.payload_json,'$.final_descriptor.scopes')) IS NOT json(r.scopes_json))",
+            agent_id,
+        )?;
+        let receipt_side_mismatch =
+            !auto_side_mismatch && exists(tx, AUTO_COMMAND_RECEIPT_SIDE_MISMATCH_SQL, agent_id)?;
         ensure!(
-            !exists(
-                tx,
-                "SELECT EXISTS(SELECT 1 FROM dispatch_memory_auto_commands a
-                 LEFT JOIN input_mutation_receipts r USING(command_nonce)
-                 WHERE (EXISTS(SELECT 1 FROM json_each(a.payload_json,'$.base.scopes') s
-                           WHERE json_extract(s.value,'$.agent_id') = ?1)
-                     OR EXISTS(SELECT 1 FROM json_each(r.scopes_json) s
-                           WHERE json_extract(s.value,'$.agent_id') = ?1))
-                   AND (r.command_nonce IS NULL
-                     OR json(json_extract(a.payload_json,'$.base.scopes')) IS NOT json(r.scopes_json)
-                     OR json(json_extract(a.payload_json,'$.final_descriptor.scopes')) IS NOT json(r.scopes_json)))",
-                agent_id,
-            )?,
+            !auto_side_mismatch && !receipt_side_mismatch,
             "automatic command history has no matching original ownership source"
         );
     }
     Ok(())
 }
+
+const AUTO_COMMAND_RECEIPT_SIDE_MISMATCH_SQL: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM input_mutation_receipts r
+       JOIN dispatch_memory_auto_commands a USING(command_nonce)
+       WHERE ",
+    receipt_member!("r.scopes_json"),
+    " AND (json(json_extract(a.payload_json,'$.base.scopes')) IS NOT json(r.scopes_json)
+        OR json(json_extract(a.payload_json,'$.final_descriptor.scopes')) IS NOT json(r.scopes_json)))"
+);
 
 // Historical IDs in another agent's payload do not own or pin these rows.
 // Live invocation consumers resolve the durable identity fence before reading
