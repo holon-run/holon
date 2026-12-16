@@ -128,6 +128,12 @@ impl InboxStore {
                                AND admission_status IN ('armed','matched_pending')",
                             params![owner, binding_id, existing.generation, stamped],
                         )?;
+                        crate::source_streams::invalidate_binding_generation_pending_tx(
+                            &tx,
+                            binding_id,
+                            existing.generation,
+                            Some(&stamped),
+                        )?;
                         true
                     }
                 }

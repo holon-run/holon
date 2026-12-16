@@ -243,6 +243,12 @@ impl InboxStore {
                 now
             ],
         )?;
+        crate::source_streams::invalidate_binding_generation_pending_tx(
+            &tx,
+            scope.binding_id,
+            scope.generation,
+            Some(&now),
+        )?;
         finish_binding(tx, scope.binding_id)
     }
 }

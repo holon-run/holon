@@ -18,6 +18,7 @@ impl InboxStore {
             .checked_sub_signed(acked_retention)
             .ok_or(InboxError::Invalid("timestamp out of range"))?;
         let now = stamp(now);
+        let max_source_dedup_entries = self.config.max_source_dedup_entries_per_stream;
         let tx = self.write()?;
 
         let floors = {
@@ -77,17 +78,21 @@ impl InboxStore {
             "DELETE FROM inbox_dedup_tombstones WHERE expires_at <= ?1",
             [&now],
         )?;
+        let source_dedup_deleted =
+            crate::source_streams::prune_source_dedup_tx(&tx, max_source_dedup_entries, &now)?;
         tx.commit()?;
         Ok(PruneResult {
             entries_deleted,
             tombstones_deleted,
             floors_advanced,
+            source_dedup_deleted,
         })
     }
 
     /// Remove all rows owned by an agent. Entry deletion cascades to payloads.
     pub fn purge_agent(&mut self, owner: &str) -> Result<()> {
         let tx = self.write()?;
+        crate::source_streams::invalidate_owner_pending_tx(&tx, owner, None)?;
         tx.execute(
             "DELETE FROM inbox_wait_claims WHERE owner_agent_id = ?1",
             params![owner],
