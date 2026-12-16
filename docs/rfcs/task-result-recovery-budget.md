@@ -165,20 +165,24 @@ idempotent, and the scanner drains all pending diagnostics, not only one batch.
 The diagnostic creates no model turn, completion report, or recovery wake.
 Scheduler-recovery inspection exposes the durable recovery state for diagnosis.
 
-## Identity-targeted operator rearm
+## Identity-targeted offline rearm
 
-After inspecting the unresolved result, an operator can explicitly start a new
-recovery epoch:
+After inspecting the unresolved result, a local maintenance call can explicitly
+start a new recovery epoch:
 
 ```sh
 holon debug scheduler-recovery --agent AGENT_ID --apply --rearm-task-result RESULT_IDENTITY
 ```
 
-This is a separately authorized offline operator repair, not a live
-cross-agent control operation. A missing caller declaration does not prove
-operator authority. It cannot be combined with broad affected-agent or
-message-targeted repair. The daemon must be stopped before apply. A verified
-database backup is required by default; `--no-backup` is an explicit opt-out.
+This is an explicit offline maintenance repair, not a live cross-agent control
+operation. In line with the peer control-plane contract (#5203, #5470), CLI
+admission does not gate on `HOLON_CALLER_*`: absent and declared callers share
+the same execution rules, malformed caller declarations fail closed, and any
+declared caller is recorded as provenance on the `task_result_recovery_rearmed`
+audit event. It cannot be combined with broad affected-agent or
+message-targeted repair. The daemon must be stopped before apply (exclusive
+maintenance lock). A verified database backup is required by default;
+`--no-backup` is an explicit opt-out.
 
 Rearm rejects a missing identity or mismatched agent, and makes no change to an
 already settled or unpaused obligation. A changed record increments its epoch,

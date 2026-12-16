@@ -596,3 +596,216 @@ async fn device_code_and_client_credentials_use_isolated_profiles() -> Result<()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn oauth_family_matches_across_callers_with_provenance_and_redaction() -> Result<()> {
+    use holon::types::{HOLON_CALLER_AGENT_ID_ENV, HOLON_CALLER_AUTHORITY_CLASS_ENV};
+
+    let (mock, _server) = server(false).await?;
+    let resource = mock.resource();
+
+    // Malformed caller context fails closed without touching local state.
+    let bad_home = tempfile::tempdir()?;
+    let mut bad = cli(bad_home.path());
+    bad.env(HOLON_CALLER_AGENT_ID_ENV, "bad/id")
+        .env(HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction")
+        .args(["logout", "demo"]);
+    let bad_out = timeout(LIMIT, bad.output()).await??;
+    ensure!(!bad_out.status.success(), "malformed caller must fail");
+    ensure!(
+        String::from_utf8_lossy(&bad_out.stderr).contains(HOLON_CALLER_AGENT_ID_ENV),
+        "malformed caller error must mention {HOLON_CALLER_AGENT_ID_ENV}"
+    );
+
+    let run_with_caller =
+        |home: &Path, caller: Option<&str>, args: &[&str], input: Option<&str>| {
+            let home = home.to_path_buf();
+            let caller = caller.map(str::to_owned);
+            let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            let input = input.map(str::to_owned);
+            async move {
+                let mut cmd = cli(&home);
+                cmd.env("RUST_LOG", "debug");
+                if let Some(id) = caller {
+                    cmd.env(HOLON_CALLER_AGENT_ID_ENV, id)
+                        .env(HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction");
+                }
+                cmd.args(&args);
+                if input.is_some() {
+                    cmd.stdin(Stdio::piped());
+                }
+                let mut child = cmd.spawn()?;
+                if let Some(input) = input {
+                    child
+                        .stdin
+                        .take()
+                        .ok_or_else(|| anyhow!("stdin missing"))?
+                        .write_all(format!("{input}\n").as_bytes())
+                        .await?;
+                }
+                Ok::<Output, anyhow::Error>(timeout(LIMIT, child.wait_with_output()).await??)
+            }
+        };
+
+    for caller in [None, Some("peer-a"), Some("peer-b")] {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+
+        // --offline remains rejected identically across all callers.
+        let mut offline_cmd = Command::new(env!("CARGO_BIN_EXE_holon"));
+        offline_cmd
+            .env_clear()
+            .env("HOME", home)
+            .env("HOLON_HOME", home.join("holon"))
+            .env("PATH", home)
+            .args([
+                "config",
+                "credentials",
+                "--offline",
+                "oauth",
+                "logout",
+                "demo",
+            ]);
+        if let Some(id) = caller {
+            offline_cmd
+                .env(HOLON_CALLER_AGENT_ID_ENV, id)
+                .env(HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction");
+        }
+        let offline_out = timeout(LIMIT, offline_cmd.output()).await??;
+        ensure!(
+            !offline_out.status.success(),
+            "--offline must fail for oauth"
+        );
+        ensure!(
+            String::from_utf8_lossy(&offline_out.stderr).contains("--offline is not supported"),
+            "unexpected offline oauth diagnostic"
+        );
+
+        let start_args = [
+            "start",
+            "local",
+            "--endpoint",
+            &resource,
+            "--redirect-uri",
+            REDIRECT,
+            "--scope",
+            "read",
+        ];
+
+        // 1. Success flow: start -> complete -> refresh -> logout
+        let start_out = run_with_caller(home, caller, &start_args, None).await?;
+        let pending = success(&start_out, &mock)?;
+        ensure!(
+            String::from_utf8_lossy(&start_out.stderr).contains(&format!("caller={caller:?}")),
+            "start did not record caller provenance"
+        );
+        let id = pending["session_id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("missing session ID"))?;
+        let good = callback(
+            &Url::parse(pending["authorization_url"].as_str().unwrap_or_default())?,
+            &mock,
+        )?;
+        let complete_out = run_with_caller(
+            home,
+            caller,
+            &["complete", "local", "--session-id", id],
+            Some(good.as_str()),
+        )
+        .await?;
+        let completed = success(&complete_out, &mock)?;
+        ensure!(completed["configured"] == true && completed["kind"] == "oauth");
+        ensure!(
+            String::from_utf8_lossy(&complete_out.stderr).contains(&format!("caller={caller:?}")),
+            "complete did not record caller provenance"
+        );
+
+        let refresh_out = run_with_caller(home, caller, &["refresh", "local"], None).await?;
+        let refreshed = success(&refresh_out, &mock)?;
+        ensure!(refreshed["configured"] == true && refreshed["kind"] == "oauth");
+        ensure!(
+            String::from_utf8_lossy(&refresh_out.stderr).contains(&format!("caller={caller:?}")),
+            "refresh did not record caller provenance"
+        );
+
+        // 2. Provider rejection (failed token exchange consumes session & redacts secret).
+        let reject_start = run_with_caller(home, caller, &start_args, None).await?;
+        let reject_id = success(&reject_start, &mock)?["session_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let reject_out = run_with_caller(
+            home,
+            caller,
+            &["complete", "local", "--session-id", &reject_id],
+            Some("denied-code"),
+        )
+        .await?;
+        redacted(&reject_out, &mock, &[])?;
+        ensure!(
+            !reject_out.status.success() && !session_file(home, &reject_id).exists(),
+            "provider rejection failed or left session behind for caller={caller:?}"
+        );
+
+        // 3. Expired session rejection (consumes expired session & redacts secret).
+        let exp_start = run_with_caller(home, caller, &start_args, None).await?;
+        let exp_id = success(&exp_start, &mock)?["session_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let exp_path = session_file(home, &exp_id);
+        let mut expired: Value = serde_json::from_slice(&fs::read(&exp_path)?)?;
+        expired["created_at"] = json!(1);
+        expired["expires_at"] = json!(901);
+        fs::write(&exp_path, serde_json::to_vec(&expired)?)?;
+        let exp_out = run_with_caller(
+            home,
+            caller,
+            &["complete", "local", "--session-id", &exp_id],
+            Some(good.as_str()),
+        )
+        .await?;
+        redacted(&exp_out, &mock, &[])?;
+        ensure!(
+            !exp_out.status.success()
+                && String::from_utf8_lossy(&exp_out.stderr).contains("expired")
+                && !exp_path.exists(),
+            "expired session was not rejected for caller={caller:?}"
+        );
+
+        // 4. Logout removes local OAuth profile and logs caller provenance.
+        let logout_out = run_with_caller(home, caller, &["logout", "local"], None).await?;
+        let logged_out = success(&logout_out, &mock)?;
+        ensure!(logged_out["configured"] == false && logged_out["kind"] == "oauth");
+        ensure!(
+            String::from_utf8_lossy(&logout_out.stderr).contains(&format!("caller={caller:?}")),
+            "logout did not record caller provenance"
+        );
+
+        // 5. Non-browser login (--flow client_credentials) works identically across callers.
+        let login_out = run_with_caller(
+            home,
+            caller,
+            &[
+                "login",
+                "machine",
+                "--endpoint",
+                &resource,
+                "--flow",
+                "client_credentials",
+                "--client-id",
+                CLIENT,
+                "--client-secret-stdin",
+            ],
+            Some(&mock.client_secret),
+        )
+        .await?;
+        let logged_in = success(&login_out, &mock)?;
+        ensure!(logged_in["configured"] == true && logged_in["kind"] == "oauth");
+        ensure!(
+            String::from_utf8_lossy(&login_out.stderr).contains(&format!("caller={caller:?}")),
+            "login did not record caller provenance"
+        );
+    }
+    Ok(())
+}

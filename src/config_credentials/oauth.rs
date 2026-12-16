@@ -34,7 +34,7 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_INPUT: usize = 16 * 1024;
 const CALLBACK_PATH: &str = "/oauth/callback";
 
-pub(super) async fn handle(path: &Path, command: Command) -> Result<()> {
+pub(super) async fn handle(path: &Path, caller: Option<&str>, command: Command) -> Result<()> {
     let output = match command {
         Command::Start {
             profile,
@@ -42,6 +42,7 @@ pub(super) async fn handle(path: &Path, command: Command) -> Result<()> {
             options,
         } => {
             let profile = normalize_credential_profile_id(&profile)?;
+            tracing::debug!(?caller, operation = "start", %profile, "oauth credential operation");
             let redirect = redirect(&redirect_uri)?;
             let http = protocol::http()?;
             let (session, authorize) = start(&http, profile, options, redirect).await?;
@@ -59,6 +60,7 @@ pub(super) async fn handle(path: &Path, command: Command) -> Result<()> {
             authorization_response,
         } => {
             let profile = normalize_credential_profile_id(&profile)?;
+            tracing::debug!(?caller, operation = "complete", %profile, "oauth credential operation");
             let input = match authorization_response {
                 Some(input) => input,
                 None => read_line()?,
@@ -76,6 +78,7 @@ pub(super) async fn handle(path: &Path, command: Command) -> Result<()> {
             mut options,
         } => {
             let profile = normalize_credential_profile_id(&profile)?;
+            tracing::debug!(?caller, operation = "login", %profile, ?flow, "oauth credential operation");
             let http = protocol::http()?;
             if flow == Flow::AuthorizationCode {
                 login_pkce(path, &http, profile, options, redirect_uri).await
@@ -119,10 +122,14 @@ pub(super) async fn handle(path: &Path, command: Command) -> Result<()> {
             }?
         }
         Command::Refresh { profile } => {
-            refresh(path, &normalize_credential_profile_id(&profile)?).await?
+            let profile = normalize_credential_profile_id(&profile)?;
+            tracing::debug!(?caller, operation = "refresh", %profile, "oauth credential operation");
+            refresh(path, &profile).await?
         }
         Command::Logout { profile } => {
-            logout(path, &normalize_credential_profile_id(&profile)?).await?
+            let profile = normalize_credential_profile_id(&profile)?;
+            tracing::debug!(?caller, operation = "logout", %profile, "oauth credential operation");
+            logout(path, &profile).await?
         }
     };
     println!("{output}");

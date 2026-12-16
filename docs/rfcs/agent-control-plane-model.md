@@ -120,9 +120,13 @@ Shared connector writes, quarantine retry, queue dispositions, dead-letter
 acknowledgement and AgentHome recovery confirmation use ordinary control
 admission. Retry and ACK still check incarnation and resource state. Ordinary
 workspace exit does not confirm recovery; explicit confirmation restores
-control in verified AgentHome without resuming pending project work. Offline
-database repair and local credential-file maintenance are not peer HTTP
-operations. Trigger `reveal` and `ensure` use ordinary control admission
+control in verified AgentHome without resuming pending project work. Offline database repair and local credential-file maintenance are not peer HTTP
+operations, but their CLI entry points (`config credentials oauth`, offline
+HTTP/`--package` bindings, and `debug scheduler-recovery --rearm-task-result`)
+likewise do not reject declared callers (#5470): they enforce real execution
+conditions (exclusive maintenance locks, explicit flags such as `--apply` or
+`--confirm-binding`, validation, and OAuth provider consent) while preserving
+caller provenance. Trigger `reveal` and `ensure` use ordinary control admission
 (#5205). Trusted-local access and supported sessions can therefore also read
 eligible non-default triggers by ID under the explicit target. Caller labels
 neither grant nor restrict access. Public callbacks still require their own

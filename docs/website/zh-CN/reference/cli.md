@@ -589,14 +589,16 @@ holon docs models --json         # 输出结构化 JSON（亦可使用 --output 
 
 本地维护时先停止 daemon，再显式指定离线模式，例如
 `holon config credentials --offline list`。此模式要求独占维护锁，不触发重载。
-OAuth 仍仅限本地操作员，不接受 `--offline`。
+OAuth 仍为本地工作流（不按 caller 拒绝，支持无头环境使用 `oauth start` /
+`oauth complete`，服务商授权仍在服务商侧完成），不接受 `--offline`。
 
-手工配置 OpenAPI 凭据时，请使用独立的 profile，通过受信任的密码管理器将 JSON
-管道传入 `holon config credentials --offline set billing-local --kind api_key --fields-json-stdin`。
-输入包含 `http_binding.target`（完整 HTTPS 基址，或回环 HTTP）、
+手工配置 OpenAPI 或 `--package` 凭据时，请使用独立的 profile，通过受信任的密码管理器将 JSON
+管道传入 `holon config credentials --offline set billing-local --kind api_key --fields-json-stdin`（已安装官方包附加 `--package ID@VERSION`）。
+手工 HTTP 绑定输入包含 `http_binding.target`（完整 HTTPS 基址，或回环 HTTP）、
 `http_binding.auth`（完整的 `headers` 声明）和 `fields`（各具名字段的值）。
-不要额外指定 `headers`、`material`，也不要将敏感值放进命令参数。在控制终端
-核对目标和映射后输入 `yes` 确认。修改目标或映射必须重新确认。实例选择该
+不要额外指定 `headers`、`material`，也不要将敏感值放进命令参数。可在控制终端
+核对目标和映射后输入 `yes` 确认，或在无终端场景下核实 profile、目标、字段映射与包版本（例如经消息与用户确认）后附加 `--confirm-binding`。
+`--confirm-binding` 仅替代终端答复，不代表权限或用户身份，仍执行完整的目标、映射和包校验；未指定且无可用控制终端时快速失败（退出 1），不写入并输出脱敏的重试命令。修改目标或映射必须重新确认。实例选择该
 profile 和向 Agent 授权是两个独立步骤。
 
 ```bash
