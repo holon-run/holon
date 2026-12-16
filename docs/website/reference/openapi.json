@@ -3234,6 +3234,57 @@
         ],
         "type": "object"
       },
+      "AgentInvocationReceipt": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "task_handle": {
+            "properties": {
+              "initial_output": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "enum": [
+                  "queued",
+                  "running",
+                  "cancelling",
+                  "completed",
+                  "failed",
+                  "cancelled",
+                  "interrupted"
+                ],
+                "type": "string"
+              },
+              "task_id": {
+                "type": "string"
+              },
+              "task_kind": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "task_id",
+              "task_kind",
+              "status"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "agent_id",
+          "created",
+          "task_handle"
+        ],
+        "title": "AgentInvocationReceipt",
+        "type": "object"
+      },
       "AgentLatestBrief": {
         "additionalProperties": false,
         "description": "Latest Brief anchor derived from canonical Brief storage, not a second UI-summary table.",
@@ -3600,6 +3651,233 @@
           "workspace_id",
           "workspace_anchor"
         ],
+        "type": "object"
+      },
+      "AgentMessageDeliveryReceipt": {
+        "properties": {
+          "accepted_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery_id": {
+            "type": "string"
+          },
+          "idempotent_replay": {
+            "type": "boolean"
+          },
+          "lifecycle_snapshot": {
+            "properties": {
+              "derived_grant": {
+                "enum": [
+                  "persistent_independent_peer_invocation",
+                  "persistent_independent_peer_message",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "identity_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "identity_status": {
+                "enum": [
+                  "active",
+                  "deleting",
+                  "deleted",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "matched_rule_index": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "message_policy_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "principal_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "principal_kind": {
+                "enum": [
+                  "operator",
+                  "supervising_parent",
+                  "peer_agent",
+                  "external_ingress",
+                  "runtime_capability"
+                ],
+                "type": "string"
+              },
+              "route": {
+                "type": "string"
+              },
+              "runtime_status": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "principal_kind",
+              "route"
+            ],
+            "type": "object"
+          },
+          "message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "enum": [
+              "accepted",
+              "rejected"
+            ],
+            "type": "string"
+          },
+          "rejection_code": {
+            "enum": [
+              "target_not_found",
+              "message_not_authorized",
+              "invalid_message",
+              "invalid_correlation",
+              "invalid_priority",
+              "idempotency_conflict",
+              "agent_stopped",
+              "agent_deleting",
+              "agent_deleted",
+              "queue_unavailable",
+              "message_chain_budget_exhausted",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "routing_context": {
+            "description": "Trusted runtime routing metadata for an agent-to-agent message.\n\n The body is untrusted content; these values are populated by the runtime\n from the delivery caller and the currently handled message.",
+            "properties": {
+              "correlation_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "in_reply_to_message_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "message_id": {
+                "type": "string"
+              },
+              "original_reply_to_agent_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "original_sender_agent_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "recipient_agent_id": {
+                "type": "string"
+              },
+              "reply_to_agent_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sender_agent_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "message_id",
+              "recipient_agent_id"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "dispatched",
+              "consumed",
+              "failed",
+              "cancelled_by_deletion",
+              "rejected"
+            ],
+            "type": "string"
+          },
+          "target_agent_id": {
+            "type": "string"
+          },
+          "terminal_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "delivery_id",
+          "target_agent_id",
+          "outcome",
+          "state",
+          "idempotent_replay",
+          "retryable",
+          "lifecycle_snapshot"
+        ],
+        "title": "AgentMessageDeliveryReceipt",
         "type": "object"
       },
       "AgentModelSource": {
@@ -10895,6 +11173,421 @@
         "title": "ConnectorSyncResponse",
         "type": "object"
       },
+      "ControlAgentEnqueueRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "authority_class": {
+            "enum": [
+              "operator_instruction",
+              "runtime_instruction",
+              "integration_signal",
+              "external_evidence",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "invocation_context": {
+            "description": "Declaration-based provenance supplied to a CLI launched by an agent.\n\n These values describe the caller and its source activation, but are not\n authentication material. A local process can forge them.",
+            "properties": {
+              "caller_agent_id": {
+                "type": "string"
+              },
+              "inherited_authority_class": {
+                "enum": [
+                  "operator_instruction",
+                  "runtime_instruction",
+                  "integration_signal",
+                  "external_evidence",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_activation_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_task_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_turn_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_work_item_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "caller_agent_id"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "priority": {
+            "enum": [
+              "interject",
+              "next",
+              "normal",
+              "background",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "ControlAgentEnqueueRequest",
+        "type": "object"
+      },
+      "ControlAgentInvokeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "authority_class": {
+            "enum": [
+              "operator_instruction",
+              "runtime_instruction",
+              "integration_signal",
+              "external_evidence",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "initial_message": {
+            "type": "string"
+          },
+          "invocation_context": {
+            "description": "Declaration-based provenance supplied to a CLI launched by an agent.\n\n These values describe the caller and its source activation, but are not\n authentication material. A local process can forge them.",
+            "properties": {
+              "caller_agent_id": {
+                "type": "string"
+              },
+              "inherited_authority_class": {
+                "enum": [
+                  "operator_instruction",
+                  "runtime_instruction",
+                  "integration_signal",
+                  "external_evidence",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_activation_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_task_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_turn_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_work_item_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "caller_agent_id"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "target": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "existing_agent",
+                    "type": "string"
+                  },
+                  "reply_timeout_ms": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "agent_id"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "execution_driver": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "harness_profile": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "kind": {
+                        "type": "string"
+                      },
+                      "model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "role": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "const": "new_subagent",
+                    "type": "string"
+                  },
+                  "model": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "allow_fallback": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      },
+                      "max_output_tokens": {
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "model": {
+                        "type": "string"
+                      },
+                      "provider": {
+                        "type": "string"
+                      },
+                      "reasoning_effort": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "temperature": {
+                        "format": "double",
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "provider",
+                      "model"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "template": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "workspace_mode": {
+                    "default": "inherit",
+                    "enum": [
+                      "inherit",
+                      "worktree"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "target",
+          "initial_message"
+        ],
+        "title": "ControlAgentInvokeRequest",
+        "type": "object"
+      },
+      "ControlAgentSendMessageRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "authority_class": {
+            "enum": [
+              "operator_instruction",
+              "runtime_instruction",
+              "integration_signal",
+              "external_evidence",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "forward": {
+            "default": false,
+            "type": "boolean"
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "invocation_context": {
+            "description": "Declaration-based provenance supplied to a CLI launched by an agent.\n\n These values describe the caller and its source activation, but are not\n authentication material. A local process can forge them.",
+            "properties": {
+              "caller_agent_id": {
+                "type": "string"
+              },
+              "inherited_authority_class": {
+                "enum": [
+                  "operator_instruction",
+                  "runtime_instruction",
+                  "integration_signal",
+                  "external_evidence",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_activation_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_task_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_turn_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_work_item_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "caller_agent_id"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "reply_context_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_agent_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_agent_id",
+          "message"
+        ],
+        "title": "ControlAgentSendMessageRequest",
+        "type": "object"
+      },
       "ControlPromptAttachment": {
         "discriminator": {
           "mapping": {
@@ -16778,6 +17471,38 @@
           "message_id"
         ],
         "title": "EnqueueResponse",
+        "type": "object"
+      },
+      "EnqueueResult": {
+        "properties": {
+          "enqueued": {
+            "type": "boolean"
+          },
+          "follow_up_text": {
+            "type": "string"
+          },
+          "priority": {
+            "enum": [
+              "interject",
+              "next",
+              "normal",
+              "background"
+            ],
+            "type": "string"
+          },
+          "summary_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enqueued",
+          "priority",
+          "follow_up_text"
+        ],
+        "title": "EnqueueResult",
         "type": "object"
       },
       "ErrorResponse": {
@@ -37117,6 +37842,83 @@
         ]
       }
     },
+    "/api/control/agents/{agent_id}/enqueue": {
+      "post": {
+        "description": "Enqueue an internal follow-up message for the target agent using the Enqueue tool contract and self-enqueue authority cap.",
+        "operationId": "controlEnqueueAgent",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ControlAgentEnqueueRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnqueueResult"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Enqueue internal follow-up",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/control/agents/{agent_id}/external-triggers": {
       "get": {
         "description": "Read-only diagnostic list of retained active and revoked external triggers for the target agent. Cursor pagination over (created_at desc, external_trigger_id desc) with an optional exact 16-hex token fingerprint filter. Returns metadata and fingerprints only; tokens, full hashes, and callback URLs are never included. The top-level callback_base_url_is_loopback flag reports whether the configured callback host is localhost, 127.0.0.1, or ::1; it does not establish that any other host is publicly reachable.",
@@ -38533,6 +39335,83 @@
         ]
       }
     },
+    "/api/control/agents/{agent_id}/invoke": {
+      "post": {
+        "description": "Invoke an existing agent or create and invoke a supervised subagent as the path agent, returning a tracked invocation task handle.",
+        "operationId": "controlInvokeAgent",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ControlAgentInvokeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentInvocationReceipt"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Invoke agent",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/control/agents/{agent_id}/model": {
       "post": {
         "description": "Set an agent model override and optional reasoning effort.",
@@ -39400,6 +40279,83 @@
           }
         ],
         "summary": "Apply scheduler repair",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/send-message": {
+      "post": {
+        "description": "Send a direct agent-to-agent message as the path agent using the shared agent messaging service and caller authority.",
+        "operationId": "controlSendAgentMessage",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ControlAgentSendMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentMessageDeliveryReceipt"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Send agent message",
         "tags": [
           "control"
         ]

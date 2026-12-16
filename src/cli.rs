@@ -2048,6 +2048,30 @@ pub enum AgentDriverArg {
     Acp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum AgentOutputFormat {
+    Auto,
+    Json,
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum AgentWorkspaceModeArg {
+    Inherit,
+    Worktree,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum AgentEnqueuePriorityArg {
+    Interject,
+    Next,
+    Normal,
+    Background,
+}
+
 #[derive(Debug, Args)]
 pub struct AgentCreateOptions {
     #[arg(long)]
@@ -2198,6 +2222,162 @@ pub enum AgentCommands {
     Trigger {
         #[command(subcommand)]
         command: AgentTriggerCommands,
+    },
+    /// Send a direct message to another agent as the caller agent (mirrors SendAgentMessage)
+    #[command(
+        name = "send",
+        group(
+            ArgGroup::new("send_message_input")
+                .required(true)
+                .args(["message", "stdin"])
+        )
+    )]
+    Send {
+        /// Target agent ID to receive the message
+        target_agent_id: String,
+        /// Message text to send (mutually exclusive with --stdin)
+        message: Option<String>,
+        /// Read the message body from stdin
+        #[arg(long)]
+        stdin: bool,
+        /// Sender agent ID; defaults to HOLON_CALLER_AGENT_ID in agent mode or the configured default agent in operator mode
+        #[arg(long, value_name = "AGENT_ID")]
+        from: Option<String>,
+        /// Forward the currently active admitted agent message route
+        #[arg(long)]
+        forward: bool,
+        /// Explicit admitted message ID to reply to or forward
+        #[arg(long, value_name = "ID")]
+        reply_context_id: Option<String>,
+        /// Optional correlation ID for tracing across messages
+        #[arg(long, value_name = "ID")]
+        correlation_id: Option<String>,
+        /// Optional client idempotency key for safe retries
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: Option<String>,
+        /// Output format (`auto`, `json`, or `text`)
+        #[arg(long, value_enum, default_value_t = AgentOutputFormat::Auto)]
+        output: AgentOutputFormat,
+    },
+    /// Invoke an existing agent or spawn and invoke a supervised subagent (mirrors InvokeAgent)
+    #[command(
+        name = "invoke",
+        group(
+            ArgGroup::new("invoke_target")
+                .required(true)
+                .args(["agent", "new_subagent"])
+        ),
+        group(
+            ArgGroup::new("invoke_message_input")
+                .required(true)
+                .args(["message", "stdin"])
+        )
+    )]
+    Invoke {
+        /// Initial message text for the invocation (mutually exclusive with --stdin)
+        message: Option<String>,
+        /// Read the initial message from stdin
+        #[arg(long)]
+        stdin: bool,
+        /// Invoking parent/caller agent ID; defaults to HOLON_CALLER_AGENT_ID in agent mode or the configured default agent in operator mode
+        #[arg(long, value_name = "AGENT_ID")]
+        from: Option<String>,
+        /// Existing target agent ID to invoke
+        #[arg(long, value_name = "AGENT_ID")]
+        agent: Option<String>,
+        /// Create and invoke a new supervised subagent
+        #[arg(long)]
+        new_subagent: bool,
+        /// Reply timeout in milliseconds when invoking an existing agent (0 = unlimited)
+        #[arg(
+            long,
+            value_name = "MS",
+            requires = "agent",
+            conflicts_with = "new_subagent"
+        )]
+        reply_timeout_ms: Option<u64>,
+        /// Agent template ID for a new subagent
+        #[arg(
+            long,
+            value_name = "TEMPLATE",
+            requires = "new_subagent",
+            conflicts_with = "agent"
+        )]
+        template: Option<String>,
+        /// Optional display name for a new subagent
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "new_subagent",
+            conflicts_with = "agent"
+        )]
+        name: Option<String>,
+        /// Workspace projection mode for a new subagent (`inherit` or `worktree`)
+        #[arg(long, value_enum, requires = "new_subagent", conflicts_with = "agent")]
+        workspace_mode: Option<AgentWorkspaceModeArg>,
+        /// Native model spec (`provider/model`) for a new subagent
+        #[arg(
+            long,
+            value_name = "SPEC",
+            requires = "new_subagent",
+            conflicts_with = "agent"
+        )]
+        model: Option<String>,
+        /// Execution driver for a new subagent (`native` or `acp`)
+        #[arg(long, value_enum, requires = "new_subagent", conflicts_with = "agent")]
+        driver: Option<AgentDriverArg>,
+        /// ACP harness profile for a new subagent (requires --driver acp)
+        #[arg(
+            long,
+            value_name = "PROFILE",
+            requires = "new_subagent",
+            conflicts_with = "agent"
+        )]
+        acp_profile: Option<String>,
+        /// Role text for the ACP harness (requires --driver acp)
+        #[arg(
+            long,
+            value_name = "ROLE",
+            requires = "new_subagent",
+            conflicts_with = "agent"
+        )]
+        acp_role: Option<String>,
+        /// Model for the ACP harness (requires --driver acp)
+        #[arg(
+            long,
+            value_name = "MODEL",
+            requires = "new_subagent",
+            conflicts_with = "agent"
+        )]
+        acp_model: Option<String>,
+        /// Output format (`auto`, `json`, or `text`)
+        #[arg(long, value_enum, default_value_t = AgentOutputFormat::Auto)]
+        output: AgentOutputFormat,
+    },
+    /// Enqueue an internal follow-up message for an agent (mirrors Enqueue)
+    #[command(
+        name = "enqueue",
+        group(
+            ArgGroup::new("enqueue_text_input")
+                .required(true)
+                .args(["text", "stdin"])
+        )
+    )]
+    Enqueue {
+        /// Follow-up text to enqueue (mutually exclusive with --stdin)
+        text: Option<String>,
+        /// Read the follow-up text from stdin
+        #[arg(long)]
+        stdin: bool,
+        /// Target agent ID; defaults to HOLON_CALLER_AGENT_ID in agent mode or the configured default agent in operator mode
+        #[arg(long, value_name = "AGENT_ID")]
+        agent: Option<String>,
+        /// Queue priority (`interject`, `next`, `normal`, or `background`)
+        #[arg(long, value_enum, default_value_t = AgentEnqueuePriorityArg::Next)]
+        priority: AgentEnqueuePriorityArg,
+        /// Output format (`auto`, `json`, or `text`)
+        #[arg(long, value_enum, default_value_t = AgentOutputFormat::Auto)]
+        output: AgentOutputFormat,
     },
 }
 
@@ -2907,6 +3087,9 @@ mod tests {
         assert!(entries.iter().any(|entry| entry.path == "template.show"));
     }
 }
+
+#[cfg(test)]
+mod agent_control_tests;
 
 #[cfg(test)]
 mod prompt_tests;

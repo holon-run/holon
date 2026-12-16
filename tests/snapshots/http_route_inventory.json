@@ -3111,6 +3111,33 @@
   },
   {
     "method": "post",
+    "path": "/api/control/agents/{agent_id}/enqueue",
+    "handler": "control_enqueue_agent",
+    "operation_id": "controlEnqueueAgent",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ControlAgentEnqueueRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/agents/{agent_id}/external-triggers/ensure",
     "handler": "ensure_external_trigger",
     "operation_id": "ensureExternalTrigger",
@@ -3282,6 +3309,33 @@
       }
     ],
     "request_schema": "InboxWebhookRotateRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/invoke",
+    "handler": "control_invoke_agent",
+    "operation_id": "controlInvokeAgent",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ControlAgentInvokeRequest",
     "request_strict": true,
     "response_content_types": [
       "application/json"
@@ -3507,6 +3561,33 @@
       }
     ],
     "request_schema": "SchedulerRepairRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/send-message",
+    "handler": "control_send_agent_message",
+    "operation_id": "controlSendAgentMessage",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ControlAgentSendMessageRequest",
     "request_strict": true,
     "response_content_types": [
       "application/json"

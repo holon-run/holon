@@ -928,6 +928,18 @@ pub fn router(state: AppState) -> Router {
             )),
         )
         .route(
+            "/control/agents/{agent_id}/send-message",
+            post(control::control_send_agent_message),
+        )
+        .route(
+            "/control/agents/{agent_id}/invoke",
+            post(control::control_invoke_agent),
+        )
+        .route(
+            "/control/agents/{agent_id}/enqueue",
+            post(control::control_enqueue_agent),
+        )
+        .route(
             "/control/agents/{agent_id}/operator-bindings",
             post(control::create_operator_transport_binding),
         )

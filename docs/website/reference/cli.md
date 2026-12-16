@@ -368,6 +368,20 @@ Agent shell, omit `AGENT_ID` or pass `self` to rename the current Agent.
 Outside an Agent shell, pass the target ID. Display names can repeat and
 may contain `/`, `\`, or `:`; renaming never changes the Agent ID.
 
+### Agent messaging, invocation, and internal enqueue
+
+```bash
+holon agent send reviewer "Please check PR #42"
+holon agent invoke --agent reviewer "Audit the latest diff" --reply-timeout-ms 60000
+holon agent invoke --new-subagent "Run targeted tests" --driver acp --workspace-mode worktree
+holon agent enqueue "Verify follow-up checks" --priority next
+```
+
+- `holon agent send <TARGET_AGENT_ID> [<MESSAGE>] [--stdin] [--from <AGENT_ID>] [--forward] [--reply-context-id <ID>] [--correlation-id <ID>] [--idempotency-key <KEY>] [--output auto|json|text]` sends a direct agent-to-agent message via `POST /api/control/agents/{agent_id}/send-message` (matching `SendAgentMessage`), preserving the caller agent identity and inherited authority class instead of submitting an operator prompt.
+- `holon agent invoke` calls `POST /api/control/agents/{agent_id}/invoke` (matching `InvokeAgent`) with either `--agent <TARGET_AGENT_ID>` (`[--reply-timeout-ms <MS>]`) or `--new-subagent` (`[--template <ID>] [--name <NAME>] [--workspace-mode inherit|worktree] [--model <SPEC>] [--driver native|acp] [--acp-profile <PROFILE>] [--acp-role <ROLE>] [--acp-model <MODEL>]`), returning an `AgentInvocationReceipt` whose `task_handle.task_id` can be observed with `holon task status`.
+- `holon agent enqueue [<TEXT>] [--stdin] [--agent <AGENT_ID>] [--priority interject|next|normal|background] [--output auto|json|text]` calls `POST /api/control/agents/{agent_id}/enqueue` (matching `Enqueue`) to enqueue an `InternalFollowup` message subject to the `for_self_enqueue()` authority cap.
+- All three commands default `--from` / `--agent` to `HOLON_CALLER_AGENT_ID` in agent mode (including ACP subagents without `HOLON_CALLER_SOURCE_*`) or the configured default agent in operator mode, fail closed on malformed `HOLON_CALLER_*` contexts, and never allow privilege escalation via flags or headers.
+
 ```bash
 holon inbox webhook --agent reviewer list
 holon inbox webhook --agent reviewer url --name default

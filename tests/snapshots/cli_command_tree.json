@@ -238,6 +238,60 @@
     "aliases": []
   },
   {
+    "path": "agent.enqueue",
+    "positionals": [
+      {
+        "name": "text",
+        "value_name": "TEXT",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "priority",
+        "short": null,
+        "default_value": "next",
+        "possible_values": [
+          "interject",
+          "next",
+          "normal",
+          "background"
+        ],
+        "required": false
+      },
+      {
+        "long": "stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "agent.get",
     "positionals": [
       {
@@ -255,6 +309,134 @@
         "possible_values": [
           "compact",
           "full"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.invoke",
+    "positionals": [
+      {
+        "name": "message",
+        "value_name": "MESSAGE",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "acp-model",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "acp-profile",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "acp-role",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "driver",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "native",
+          "acp"
+        ],
+        "required": false
+      },
+      {
+        "long": "from",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "model",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "name",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "new-subagent",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "reply-timeout-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "template",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "workspace-mode",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "inherit",
+          "worktree"
         ],
         "required": false
       }
@@ -384,6 +566,85 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.send",
+    "positionals": [
+      {
+        "name": "target_agent_id",
+        "value_name": "TARGET_AGENT_ID",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "message",
+        "value_name": "MESSAGE",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "correlation-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "forward",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "from",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "idempotency-key",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "reply-context-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
         "required": false
       }
     ],

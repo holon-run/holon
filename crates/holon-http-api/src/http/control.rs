@@ -18,12 +18,14 @@ use crate::{
 };
 use anyhow::Context as _;
 use holon_client::wire::{
-    RuntimeCredentialMutationResponse, RuntimeProviderHeaderUpdate, SetRuntimeCredentialRequest,
-    WorkspaceListEntry, WorkspaceListQuery, WorkspaceListResponse,
+    ControlAgentEnqueueRequest, ControlAgentExecutionDriverInput, ControlAgentInvokeRequest,
+    ControlAgentInvokeTarget, ControlAgentSendMessageRequest, RuntimeCredentialMutationResponse,
+    RuntimeProviderHeaderUpdate, SetRuntimeCredentialRequest, WorkspaceListEntry,
+    WorkspaceListQuery, WorkspaceListResponse,
 };
 use holon_domain::{
     CallbackDeliveryMode, ExternalTriggerRecord, ExternalTriggerStatus,
-    HOLON_CALLER_AGENT_ID_HEADER,
+    HOLON_CALLER_AGENT_ID_HEADER, TOOL_ENQUEUE_SUBSYSTEM,
 };
 use schemars::JsonSchema;
 
@@ -3377,6 +3379,478 @@ pub async fn control_prompt(
                 "accepted".into()
             }
         }),
+    }))
+}
+
+fn validate_control_provenance_field(
+    name: &str,
+    value: Option<&str>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if value.is_empty() || value != value.trim() || value.chars().any(char::is_control) {
+        return Err(bad_request(format!(
+            "invocation_context.{name} must be a trimmed non-empty value without control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve effective authority and optional declared caller for agent-aware
+/// control mutations. Declared caller metadata is audit/default provenance only,
+/// never an isolation gate; malformed or conflicting caller declarations fail
+/// closed with 400 and never fall back to operator authority.
+fn resolve_control_agent_authority<'a>(
+    headers: &'a HeaderMap,
+    provided_authority: Option<AuthorityClass>,
+    invocation_context: Option<&crate::types::AgentInvocationContext>,
+) -> Result<(Option<&'a str>, AuthorityClass), (StatusCode, Json<Value>)> {
+    let header_caller = declared_control_caller(headers)?;
+    let Some(context) = invocation_context else {
+        return Ok((
+            header_caller,
+            provided_authority.unwrap_or(AuthorityClass::OperatorInstruction),
+        ));
+    };
+    validate_control_provenance_field("caller_agent_id", Some(context.caller_agent_id.as_str()))?;
+    holon_domain::ids::validate_agent_id_format(&context.caller_agent_id)
+        .map_err(|_| bad_request("invocation_context.caller_agent_id is not a valid agent id"))?;
+    if let Some(header_caller) = header_caller {
+        if header_caller != context.caller_agent_id {
+            return Err(bad_request(format!(
+                "{HOLON_CALLER_AGENT_ID_HEADER} conflicts with invocation_context.caller_agent_id"
+            )));
+        }
+    }
+    validate_control_provenance_field("source_task_id", context.source_task_id.as_deref())?;
+    validate_control_provenance_field("source_turn_id", context.source_turn_id.as_deref())?;
+    validate_control_provenance_field(
+        "source_work_item_id",
+        context.source_work_item_id.as_deref(),
+    )?;
+    validate_control_provenance_field(
+        "source_activation_id",
+        context.source_activation_id.as_deref(),
+    )?;
+    let inherited = context.inherited_authority_class.ok_or_else(|| {
+        bad_request(
+            "invocation_context.inherited_authority_class is required when invocation_context is present",
+        )
+    })?;
+    if let Some(provided) = provided_authority {
+        if provided != inherited {
+            return Err(bad_request(
+                "authority_class conflicts with declared invocation context",
+            ));
+        }
+    }
+    Ok((header_caller, inherited))
+}
+
+fn validate_optional_non_empty_control_field(
+    field: &str,
+    value: Option<String>,
+) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(bad_request(format!("{field} must not be empty")));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn reject_legacy_agent_invocation_value(value: &Value) -> Result<(), (StatusCode, Json<Value>)> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    let legacy_fields = ["preset", "profile_preset", "visibility", "ownership"];
+    let found = legacy_fields
+        .into_iter()
+        .find(|field| object.contains_key(*field))
+        .or_else(|| {
+            object
+                .get("target")
+                .and_then(Value::as_object)
+                .and_then(|target| {
+                    legacy_fields
+                        .into_iter()
+                        .find(|field| target.contains_key(*field))
+                })
+        });
+    let Some(field) = found else {
+        return Ok(());
+    };
+    Err(http_error(
+        StatusCode::BAD_REQUEST,
+        HttpErrorEnvelope::new(
+            "legacy_agent_invocation_input",
+            format!("InvokeAgent no longer accepts the legacy `{field}` field"),
+        )
+        .hint(
+            "select target.kind=existing_agent or target.kind=new_subagent without legacy identity presets",
+        )
+        .extension("field", field),
+    ))
+}
+
+fn normalize_trimmed_optional(value: Option<String>) -> Option<String> {
+    value.and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+async fn resolve_control_invocation_driver(
+    runtime: &crate::runtime::RuntimeHandle,
+    template: Option<&str>,
+    input: Option<ControlAgentExecutionDriverInput>,
+    native_model: bool,
+) -> Result<(Option<crate::types::AgentExecutionDriver>, Option<String>), (StatusCode, Json<Value>)>
+{
+    use crate::types::{AgentExecutionDriver, AgentExecutionDriverKind};
+
+    let (driver, acp_model) = if let Some(input) = input {
+        let kind = AgentExecutionDriverKind::from_id(&input.kind).ok_or_else(|| {
+            bad_request("unsupported target.execution_driver.kind; expected native or acp")
+        })?;
+        if kind == AgentExecutionDriverKind::Native
+            && (input.model.is_some() || input.harness_profile.is_some() || input.role.is_some())
+        {
+            return Err(bad_request(
+                "target.execution_driver.model, harness_profile and role require kind=acp",
+            ));
+        }
+        (
+            Some(AgentExecutionDriver {
+                kind,
+                harness_profile: normalize_trimmed_optional(input.harness_profile),
+                role: normalize_trimmed_optional(input.role),
+            }),
+            normalize_trimmed_optional(input.model),
+        )
+    } else if let Some(template) = template.filter(|_| native_model) {
+        let resolved = runtime
+            .template_execution_driver(template)
+            .await
+            .map_err(error_response)?
+            .unwrap_or_default();
+        (Some(resolved), None)
+    } else {
+        (None, None)
+    };
+    if native_model && driver.as_ref().is_some_and(|d| !d.is_native()) {
+        return Err(bad_request(
+            "ACP agents do not accept a native provider target.model",
+        ));
+    }
+    Ok((driver, acp_model))
+}
+
+pub async fn control_send_agent_message(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<ControlAgentSendMessageRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let (declared_caller, authority_class) = resolve_control_agent_authority(
+        &headers,
+        request.authority_class,
+        request.invocation_context.as_ref(),
+    )?;
+    let target_agent_id = request.target_agent_id.trim().to_string();
+    if target_agent_id.is_empty() {
+        return Err(bad_request("target_agent_id must not be empty"));
+    }
+    if let Err(error) = holon_domain::ids::validate_agent_id_format(&target_agent_id) {
+        return Err(bad_request(format!(
+            "target_agent_id is not a valid agent id: {error}"
+        )));
+    }
+    let message = request.message.trim().to_string();
+    if message.is_empty() {
+        return Err(bad_request("message must not be empty"));
+    }
+    let reply_context_id =
+        validate_optional_non_empty_control_field("reply_context_id", request.reply_context_id)?;
+    let correlation_id =
+        validate_optional_non_empty_control_field("correlation_id", request.correlation_id)?;
+    let idempotency_key =
+        validate_optional_non_empty_control_field("idempotency_key", request.idempotency_key)?;
+    let runtime = state
+        .host
+        .get_operator_agent(&agent_id)
+        .await
+        .map_err(agent_access_error)?;
+    let admission_context = control_admission_context(&state);
+    let client_idempotency_key = idempotency_key.unwrap_or_else(crate::ids::message_id);
+    let receipt = runtime
+        .agent_messaging_service()
+        .send(
+            crate::types::AgentMessageSendRequest {
+                target_agent_id: target_agent_id.clone(),
+                content: MessageBody::Text { text: message },
+                client_idempotency_key,
+                correlation_id,
+                causation_id: None,
+                requested_priority: Some(Priority::Normal),
+                forward: request.forward,
+                reply_context_id,
+            },
+            authority_class,
+        )
+        .await
+        .map_err(|error| {
+            if matches!(
+                error.downcast_ref::<crate::types::AgentMessageDeliveryError>(),
+                Some(crate::types::AgentMessageDeliveryError::IdempotencyConflict { .. })
+            ) {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "code": "idempotency_conflict",
+                        "error": "idempotency_key was reused with different message content",
+                        "retryable": false,
+                    })),
+                )
+            } else {
+                error_response(error)
+            }
+        })?;
+    if let Err(error) = runtime
+        .append_audit_event(
+            "control_agent_send_message",
+            json!({
+                "sender_agent_id": agent_id,
+                "target_agent_id": target_agent_id,
+                "delivery_id": receipt.delivery_id,
+                "declared_caller": declared_caller,
+                "invocation_context": request.invocation_context,
+                "authority_class": authority_class,
+                "admission_context": admission_context,
+            }),
+        )
+        .await
+    {
+        tracing::warn!(
+            agent_id,
+            delivery_id = %receipt.delivery_id,
+            error = %error,
+            "agent message send succeeded but control_agent_send_message audit append failed"
+        );
+    }
+    Ok(Json(receipt))
+}
+
+pub async fn control_invoke_agent(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(raw_body): ApiJson<Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    reject_legacy_agent_invocation_value(&raw_body)?;
+    let request: ControlAgentInvokeRequest = serde_json::from_value(raw_body)
+        .map_err(|error| bad_request(format!("invalid invoke request: {error}")))?;
+    let (declared_caller, authority_class) = resolve_control_agent_authority(
+        &headers,
+        request.authority_class,
+        request.invocation_context.as_ref(),
+    )?;
+    let initial_message = request.initial_message.trim().to_string();
+    if initial_message.is_empty() {
+        return Err(bad_request("initial_message must not be empty"));
+    }
+    let runtime = state
+        .host
+        .get_operator_agent(&agent_id)
+        .await
+        .map_err(agent_access_error)?;
+    let admission_context = control_admission_context(&state);
+    let (target, execution_driver, acp_model) = match request.target {
+        ControlAgentInvokeTarget::ExistingAgent {
+            agent_id: target_agent_id,
+            reply_timeout_ms,
+        } => {
+            let target_agent_id = target_agent_id.trim().to_string();
+            if target_agent_id.is_empty() {
+                return Err(bad_request("target.agent_id must not be empty"));
+            }
+            if let Err(error) = holon_domain::ids::validate_agent_id_format(&target_agent_id) {
+                return Err(bad_request(format!(
+                    "target.agent_id is not a valid agent id: {error}"
+                )));
+            }
+            (
+                crate::types::InvokeAgentTarget::ExistingAgent {
+                    agent_id: target_agent_id,
+                    reply_timeout_ms,
+                },
+                None,
+                None,
+            )
+        }
+        ControlAgentInvokeTarget::NewSubagent {
+            template,
+            name,
+            workspace_mode,
+            model,
+            execution_driver,
+        } => {
+            let name = match name {
+                Some(name) => Some(
+                    crate::types::normalize_agent_name(&name)
+                        .map_err(|error| bad_request(format!("target.name is invalid: {error}")))?,
+                ),
+                None => None,
+            };
+            let template = normalize_trimmed_optional(template);
+            let (driver, acp_model) = resolve_control_invocation_driver(
+                &runtime,
+                template.as_deref(),
+                execution_driver,
+                model.is_some(),
+            )
+            .await?;
+            let model_resolution = runtime
+                .resolve_agent_model_request("InvokeAgent", model)
+                .await
+                .map_err(error_response)?;
+            (
+                crate::types::InvokeAgentTarget::NewSubagent {
+                    template,
+                    name,
+                    workspace_mode,
+                    model_resolution: Some(model_resolution),
+                },
+                driver,
+                acp_model,
+            )
+        }
+    };
+    let receipt = runtime
+        .agent_invocation_service()
+        .invoke_with_execution_driver(
+            crate::types::InvokeAgentRequest {
+                target,
+                message: initial_message,
+                authority_class,
+            },
+            execution_driver,
+            acp_model,
+        )
+        .await
+        .map_err(error_response)?;
+    if let Err(error) = runtime
+        .append_audit_event(
+            "control_agent_invoke",
+            json!({
+                "caller_agent_id": agent_id,
+                "invoked_agent_id": receipt.agent_id,
+                "created": receipt.created,
+                "task_id": receipt.task_handle.task_id,
+                "declared_caller": declared_caller,
+                "invocation_context": request.invocation_context,
+                "authority_class": authority_class,
+                "admission_context": admission_context,
+            }),
+        )
+        .await
+    {
+        tracing::warn!(
+            agent_id,
+            task_id = %receipt.task_handle.task_id,
+            error = %error,
+            "agent invocation succeeded but control_agent_invoke audit append failed"
+        );
+    }
+    Ok(Json(receipt))
+}
+
+pub async fn control_enqueue_agent(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<ControlAgentEnqueueRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let (declared_caller, authority_class) = resolve_control_agent_authority(
+        &headers,
+        request.authority_class,
+        request.invocation_context.as_ref(),
+    )?;
+    let text = request.text.trim().to_string();
+    if text.is_empty() {
+        return Err(bad_request("text must not be empty"));
+    }
+    let priority = request.priority.unwrap_or(Priority::Next);
+    let runtime = state
+        .host
+        .get_operator_agent(&agent_id)
+        .await
+        .map_err(agent_access_error)?;
+    let admission_context = control_admission_context(&state);
+    let agent_state = runtime.agent_state().await.map_err(error_response)?;
+    // Unlike the in-turn `Enqueue` tool, control-plane HTTP/CLI calls may arrive
+    // while the target agent is idle between turns, so fall back to the active
+    // focused `current_work_item_id` when no active execution binding or turn
+    // work item is set.
+    let work_item_id = agent_state
+        .current_execution_binding
+        .as_ref()
+        .and_then(|binding| binding.work_item_id.clone())
+        .or(agent_state.current_turn_work_item_id)
+        .or(agent_state.current_work_item_id);
+    let effective_authority = authority_class.for_self_enqueue();
+    let mut message = crate::types::MessageEnvelope::new(
+        agent_id.clone(),
+        MessageKind::InternalFollowup,
+        MessageOrigin::System {
+            subsystem: TOOL_ENQUEUE_SUBSYSTEM.into(),
+        },
+        effective_authority,
+        priority.clone(),
+        MessageBody::Text { text: text.clone() },
+    )
+    .with_admission(
+        MessageDeliverySurface::RuntimeSystem,
+        crate::types::AdmissionContext::RuntimeOwned,
+    );
+    message.work_item_id = work_item_id.clone();
+    let enqueued = runtime.enqueue(message).await.map_err(error_response)?;
+    if let Err(error) = runtime
+        .append_audit_event(
+            "control_agent_enqueue",
+            json!({
+                "target_agent_id": agent_id,
+                "message_id": enqueued.id,
+                "priority": priority,
+                "work_item_id": work_item_id,
+                "declared_caller": declared_caller,
+                "invocation_context": request.invocation_context,
+                "provided_authority": authority_class,
+                "effective_authority": effective_authority,
+                "admission_context": admission_context,
+            }),
+        )
+        .await
+    {
+        tracing::warn!(
+            agent_id,
+            message_id = %enqueued.id,
+            error = %error,
+            "agent enqueue succeeded but control_agent_enqueue audit append failed"
+        );
+    }
+    Ok(Json(crate::types::EnqueueResult {
+        enqueued: true,
+        priority,
+        follow_up_text: text.clone(),
+        summary_text: Some(format!("enqueued follow-up: {text}")),
     }))
 }
 

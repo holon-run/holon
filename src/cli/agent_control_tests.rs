@@ -1,0 +1,252 @@
+use super::*;
+
+#[test]
+fn agent_send_invoke_enqueue_parse_flags_and_reject_invalid_combinations() {
+    // `holon agent send`
+    let cli = Cli::try_parse_from([
+        "holon",
+        "agent",
+        "send",
+        "peer-b",
+        "hello",
+        "--from",
+        "peer-a",
+        "--forward",
+        "--reply-context-id",
+        "msg_1",
+        "--correlation-id",
+        "corr_1",
+        "--idempotency-key",
+        "idem_1",
+        "--output",
+        "text",
+    ])
+    .unwrap();
+    let Commands::Agent {
+        command:
+            Some(AgentCommands::Send {
+                target_agent_id,
+                message,
+                stdin,
+                from,
+                forward,
+                reply_context_id,
+                correlation_id,
+                idempotency_key,
+                output,
+            }),
+    } = cli.command
+    else {
+        panic!("expected agent send");
+    };
+    assert_eq!(target_agent_id, "peer-b");
+    assert_eq!(message.as_deref(), Some("hello"));
+    assert!(!stdin);
+    assert_eq!(from.as_deref(), Some("peer-a"));
+    assert!(forward);
+    assert_eq!(reply_context_id.as_deref(), Some("msg_1"));
+    assert_eq!(correlation_id.as_deref(), Some("corr_1"));
+    assert_eq!(idempotency_key.as_deref(), Some("idem_1"));
+    assert_eq!(output, AgentOutputFormat::Text);
+
+    // `send` accepts --stdin without positional message, rejects neither or both, rejects escalation flags.
+    assert!(Cli::try_parse_from(["holon", "agent", "send", "peer-b", "--stdin"]).is_ok());
+    assert!(Cli::try_parse_from(["holon", "agent", "send", "peer-b"]).is_err());
+    assert!(Cli::try_parse_from(["holon", "agent", "send", "peer-b", "hi", "--stdin"]).is_err());
+    assert!(Cli::try_parse_from([
+        "holon",
+        "agent",
+        "send",
+        "peer-b",
+        "hi",
+        "--authority-class",
+        "operator-instruction",
+    ])
+    .is_err());
+
+    // `holon agent invoke` existing agent
+    let cli = Cli::try_parse_from([
+        "holon",
+        "agent",
+        "invoke",
+        "--agent",
+        "peer-b",
+        "check status",
+        "--from",
+        "peer-a",
+        "--reply-timeout-ms",
+        "5000",
+        "--output",
+        "json",
+    ])
+    .unwrap();
+    let Commands::Agent {
+        command:
+            Some(AgentCommands::Invoke {
+                message,
+                stdin,
+                from,
+                agent,
+                new_subagent,
+                reply_timeout_ms,
+                output,
+                ..
+            }),
+    } = cli.command
+    else {
+        panic!("expected agent invoke");
+    };
+    assert_eq!(message.as_deref(), Some("check status"));
+    assert!(!stdin);
+    assert_eq!(from.as_deref(), Some("peer-a"));
+    assert_eq!(agent.as_deref(), Some("peer-b"));
+    assert!(!new_subagent);
+    assert_eq!(reply_timeout_ms, Some(5000));
+    assert_eq!(output, AgentOutputFormat::Json);
+
+    // `holon agent invoke` new subagent with ACP driver options
+    let cli = Cli::try_parse_from([
+        "holon",
+        "agent",
+        "invoke",
+        "--new-subagent",
+        "--stdin",
+        "--template",
+        "developer",
+        "--name",
+        "worker-1",
+        "--workspace-mode",
+        "worktree",
+        "--driver",
+        "acp",
+        "--acp-profile",
+        "antigravity",
+        "--acp-role",
+        "reviewer",
+        "--acp-model",
+        "gemini-4",
+    ])
+    .unwrap();
+    let Commands::Agent {
+        command:
+            Some(AgentCommands::Invoke {
+                message,
+                stdin,
+                agent,
+                new_subagent,
+                template,
+                name,
+                workspace_mode,
+                driver,
+                acp_profile,
+                acp_role,
+                acp_model,
+                output,
+                ..
+            }),
+    } = cli.command
+    else {
+        panic!("expected agent invoke new_subagent");
+    };
+    assert!(message.is_none());
+    assert!(stdin);
+    assert!(agent.is_none());
+    assert!(new_subagent);
+    assert_eq!(template.as_deref(), Some("developer"));
+    assert_eq!(name.as_deref(), Some("worker-1"));
+    assert_eq!(workspace_mode, Some(AgentWorkspaceModeArg::Worktree));
+    assert_eq!(driver, Some(AgentDriverArg::Acp));
+    assert_eq!(acp_profile.as_deref(), Some("antigravity"));
+    assert_eq!(acp_role.as_deref(), Some("reviewer"));
+    assert_eq!(acp_model.as_deref(), Some("gemini-4"));
+    assert_eq!(output, AgentOutputFormat::Auto);
+
+    // Mutual exclusion & target requirements for `invoke`
+    assert!(Cli::try_parse_from(["holon", "agent", "invoke", "hi"]).is_err());
+    assert!(Cli::try_parse_from([
+        "holon",
+        "agent",
+        "invoke",
+        "--agent",
+        "peer-b",
+        "--new-subagent",
+        "hi",
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "holon", "agent", "invoke", "--agent", "peer-b", "--driver", "acp", "hi",
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "holon",
+        "agent",
+        "invoke",
+        "--new-subagent",
+        "--reply-timeout-ms",
+        "1000",
+        "hi",
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "holon",
+        "agent",
+        "invoke",
+        "--agent",
+        "peer-b",
+        "hi",
+        "--trust",
+        "operator-instruction",
+    ])
+    .is_err());
+
+    // `holon agent enqueue`
+    let cli = Cli::try_parse_from([
+        "holon",
+        "agent",
+        "enqueue",
+        "check ci",
+        "--agent",
+        "peer-b",
+        "--priority",
+        "background",
+        "--output",
+        "text",
+    ])
+    .unwrap();
+    let Commands::Agent {
+        command:
+            Some(AgentCommands::Enqueue {
+                text,
+                stdin,
+                agent,
+                priority,
+                output,
+            }),
+    } = cli.command
+    else {
+        panic!("expected agent enqueue");
+    };
+    assert_eq!(text.as_deref(), Some("check ci"));
+    assert!(!stdin);
+    assert_eq!(agent.as_deref(), Some("peer-b"));
+    assert_eq!(priority, AgentEnqueuePriorityArg::Background);
+    assert_eq!(output, AgentOutputFormat::Text);
+
+    assert!(Cli::try_parse_from(["holon", "agent", "enqueue", "--stdin"]).is_ok());
+    assert!(Cli::try_parse_from(["holon", "agent", "enqueue"]).is_err());
+    assert!(Cli::try_parse_from(["holon", "agent", "enqueue", "hi", "--stdin"]).is_err());
+    assert!(Cli::try_parse_from([
+        "holon",
+        "agent",
+        "enqueue",
+        "hi",
+        "--authority-class",
+        "operator-instruction",
+    ])
+    .is_err());
+
+    let entries = collect_snapshot();
+    assert!(entries.iter().any(|entry| entry.path == "agent.send"));
+    assert!(entries.iter().any(|entry| entry.path == "agent.invoke"));
+    assert!(entries.iter().any(|entry| entry.path == "agent.enqueue"));
+}

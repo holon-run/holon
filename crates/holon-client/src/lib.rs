@@ -521,7 +521,7 @@ impl LocalClient {
     }
 
     pub async fn configured_default_agent_id(&self) -> Result<Option<String>> {
-        let response: Value = self.get_json("/").await?;
+        let response: Value = self.get_control_json("/").await?;
         Ok(response
             .get("default_agent")
             .and_then(Value::as_str)
@@ -929,6 +929,33 @@ impl LocalClient {
             },
         )
         .await
+    }
+
+    pub async fn send_agent_message(
+        &self,
+        agent_id: &str,
+        request: &crate::wire::ControlAgentSendMessageRequest,
+    ) -> Result<holon_domain::AgentMessageDeliveryReceipt> {
+        self.post_control_json(&format!("/control/agents/{agent_id}/send-message"), request)
+            .await
+    }
+
+    pub async fn invoke_agent(
+        &self,
+        agent_id: &str,
+        request: &crate::wire::ControlAgentInvokeRequest,
+    ) -> Result<holon_domain::AgentInvocationReceipt> {
+        self.post_control_json(&format!("/control/agents/{agent_id}/invoke"), request)
+            .await
+    }
+
+    pub async fn enqueue_agent_followup(
+        &self,
+        agent_id: &str,
+        request: &crate::wire::ControlAgentEnqueueRequest,
+    ) -> Result<holon_domain::EnqueueResult> {
+        self.post_control_json(&format!("/control/agents/{agent_id}/enqueue"), request)
+            .await
     }
 
     pub async fn abort_current_run(&self, agent_id: &str, run_id: Option<String>) -> Result<Value> {
