@@ -5,6 +5,46 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Capacity review: 2026-12-17
+
+Pinned models.dev SHA-256
+`8f9893ecfc9814e1e53f18487094a4a7e1d2304d0b5f5dbba3c5b19f528b765a`.
+Review the [endpoint decisions](endpoint-review.md#2026-12-17-endpoint-review)
+separately from the isolated refresh proposals. Coverage: 607 → 605 routes
+(three additions, five removals; two additions replace renamed Volcengine IDs).
+The supplement ledger goes from 62 to 61 models (Gemini 4 Argon removed);
+supplement routes are unchanged.
+
+- Volcengine renamed its two dated native Responses IDs from
+  `deepseek-v4-1-flash-1214-261214` and
+  `deepseek-v4-1-flash-1214-economy-261214` to
+  `deepseek-v4-1-flash-261214` and
+  `deepseek-v4-1-flash-economy-261214`. The official Responses reference
+  still gives a 131,072 output default; context and output hard caps remain
+  unknown. Only the route names change.
+- `qianfan@default/deepseek-v4.1-flash-1214`: Qianfan publishes a 393,216
+  output ceiling and a "1M" context abbreviation. Keep context, output default
+  and effort controls unknown, supports_reasoning true and image_input false.
+  The existing preferred Qianfan route is unchanged.
+- Gemini retirements: `gemini-4-argon` (shutdown 2026-12-15) and
+  `gemini-2.5-flash` / `gemini-2.5-pro` (shutdown 2026-12-01) are removed
+  after their official auto-routing dates. `gemini-2.5-flash-lite` stays,
+  as do `gemini-3.5-flash` and `gemini-3.7-flash` (auto-routing without a
+  shutdown date) and the `-latest` aliases.
+- DashScope `deepseek-v4.1-flash-1214` on the default endpoint is deferred:
+  the general API model page publishes 1,000,000 context and 393,216 maximum
+  output, while the shared canonical model entry is scoped to the Beijing
+  Token Plan (1,000,000 / 384,000). Do not share plan metadata across
+  endpoints; revisit after endpoint-specific capacity scoping.
+- `dashscope@default/glm-5.2-fast-preview` is deferred: the model card and
+  GLM guide give a Prime-mode Chat Completions example (1,048,576 context,
+  131,072 maximum output, seven Chat effort levels), but the
+  Anthropic-compatible Messages page (updated 2026-12-15) lists only
+  `glm-5.3`, `glm-5.2`, `glm-5.1`, and `glm-5`, and Anthropic-compatible
+  mode does not support `reasoning_effort`. `dashscope@default` is
+  Anthropic Messages in Holon, so neither the route nor the Chat facts are
+  adopted.
+
 ## Capacity review: 2026-12-16
 
 Pinned models.dev SHA-256

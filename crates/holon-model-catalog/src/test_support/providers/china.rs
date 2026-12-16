@@ -398,6 +398,7 @@ fn reviewed_qianfan_model(
 
 const REVIEWED_QIANFAN_CHAT_MODELS: &[(&str, u32, bool, bool)] = &[
     ("deepseek-v4.1-flash-1017", 393_216, true, false),
+    ("deepseek-v4.1-flash-1214", 393_216, true, false),
     ("deepseek-v4.1-flash", 393_216, true, false),
     ("deepseek-v4-pro-0813", 393_216, true, false),
     ("deepseek-v4-pro", 393_216, true, false),
@@ -1495,13 +1496,10 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
                 "doubao-seed-2-2-turbo-261215",
                 "Doubao Seed 2.2 Turbo 261215",
             ),
+            ("deepseek-v4-1-flash-261214", "DeepSeek V4.1 Flash 261214"),
             (
-                "deepseek-v4-1-flash-1214-261214",
-                "DeepSeek V4.1 Flash 1214 261214",
-            ),
-            (
-                "deepseek-v4-1-flash-1214-economy-261214",
-                "DeepSeek V4.1 Flash 1214 Economy 261214",
+                "deepseek-v4-1-flash-economy-261214",
+                "DeepSeek V4.1 Flash Economy 261214",
             ),
             ("deepseek-v4-1-flash-261017", "DeepSeek V4.1 Flash 261017"),
             ("deepseek-v4-1-flash-260910", "DeepSeek V4.1 Flash 260910"),
@@ -1532,8 +1530,8 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
                 "deepseek-v4-1-flash-261017"
                 | "deepseek-v4-1-flash-260910"
                 | "deepseek-v4-1-flash-economy-261017"
-                | "deepseek-v4-1-flash-1214-261214"
-                | "deepseek-v4-1-flash-1214-economy-261214" => Some(131_072),
+                | "deepseek-v4-1-flash-261214"
+                | "deepseek-v4-1-flash-economy-261214" => Some(131_072),
                 _ => None,
             },
             max_output_tokens_upper_limit: (model == "kimi-k3-1-pro").then_some(1_048_576),
@@ -1616,8 +1614,8 @@ fn volcengine_native_responses_ids_keep_protocol_and_unknown_limits_scoped() {
         "doubao-seed-2-1-pro-260915",
         "doubao-seed-2-1-lite-260915",
         "doubao-seed-2-2-turbo-261215",
-        "deepseek-v4-1-flash-1214-261214",
-        "deepseek-v4-1-flash-1214-economy-261214",
+        "deepseek-v4-1-flash-261214",
+        "deepseek-v4-1-flash-economy-261214",
         "deepseek-v4-1-flash-261017",
         "deepseek-v4-1-flash-260910",
         "deepseek-v4-1-flash-economy-261017",
@@ -2126,6 +2124,7 @@ fn qianfan_reviewed_chat_ids_keep_context_and_output_defaults_unknown() {
         (
             &[
                 "deepseek-v4.1-flash-1017",
+                "deepseek-v4.1-flash-1214",
                 "deepseek-v4.1-flash",
                 "deepseek-v4-pro-0813",
                 "deepseek-v4-pro",
@@ -2145,7 +2144,7 @@ fn qianfan_reviewed_chat_ids_keep_context_and_output_defaults_unknown() {
             65_536,
         ),
     ];
-    assert_eq!(REVIEWED_QIANFAN_CHAT_MODELS.len(), 14);
+    assert_eq!(REVIEWED_QIANFAN_CHAT_MODELS.len(), 15);
     for &(ids, ceiling) in groups {
         for id in ids {
             let model_ref = ModelRef::new(provider_id("qianfan"), *id);

@@ -2513,51 +2513,9 @@
       "source": "conservative_builtin"
     },
     {
-      "model_ref": "gemini/gemini-2.5-flash",
-      "display_name": "Gemini 2.5 Flash",
-      "description": "Holon built-in runtime metadata for the gemini/gemini-2.5-flash compatible provider model.",
-      "context_window_tokens": 1048576,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": 65536,
-      "max_output_tokens_upper_limit": 65536,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "built_in_catalog"
-    },
-    {
       "model_ref": "gemini/gemini-2.5-flash-lite",
       "display_name": "Gemini 2.5 Flash-Lite",
       "description": "Holon built-in runtime metadata for the gemini/gemini-2.5-flash-lite compatible provider model.",
-      "context_window_tokens": 1048576,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": 65536,
-      "max_output_tokens_upper_limit": 65536,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "built_in_catalog"
-    },
-    {
-      "model_ref": "gemini/gemini-2.5-pro",
-      "display_name": "Gemini 2.5 Pro",
-      "description": "Holon built-in runtime metadata for the gemini/gemini-2.5-pro compatible provider model.",
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": null,
@@ -4625,6 +4583,27 @@
       "source": "conservative_builtin"
     },
     {
+      "model_ref": "qianfan/deepseek-v4.1-flash-1214",
+      "display_name": "deepseek-v4.1-flash-1214",
+      "description": "Qianfan Chat deepseek-v4.1-flash-1214; exact context and output default unconfirmed.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": 393216,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
       "model_ref": "qianfan/ernie-5.0-thinking-exp",
       "display_name": "ernie-5.0-thinking-exp",
       "description": "Qianfan Chat ernie-5.0-thinking-exp; exact context and output default unconfirmed.",
@@ -6621,60 +6600,6 @@
       "source": "built_in_catalog"
     },
     {
-      "model_ref": "volcengine/deepseek-v4-1-flash-1214-261214",
-      "display_name": "DeepSeek V4.1 Flash 1214 261214",
-      "description": "Volcengine native Responses API DeepSeek V4.1 Flash 1214 261214; abbreviated token limits remain unknown; K3.1 output defaults conflict across official pages.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": 131072,
-      "max_output_tokens_upper_limit": null,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
-        "none",
-        "low",
-        "high",
-        "max"
-      ],
-      "source": "conservative_builtin"
-    },
-    {
-      "model_ref": "volcengine/deepseek-v4-1-flash-1214-economy-261214",
-      "display_name": "DeepSeek V4.1 Flash 1214 Economy 261214",
-      "description": "Volcengine native Responses API DeepSeek V4.1 Flash 1214 Economy 261214; abbreviated token limits remain unknown; K3.1 output defaults conflict across official pages.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": 131072,
-      "max_output_tokens_upper_limit": null,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
-        "none",
-        "low",
-        "high",
-        "max"
-      ],
-      "source": "conservative_builtin"
-    },
-    {
       "model_ref": "volcengine/deepseek-v4-1-flash-260910",
       "display_name": "DeepSeek V4.1 Flash 260910",
       "description": "Volcengine native Responses API DeepSeek V4.1 Flash 260910; abbreviated token limits remain unknown; K3.1 output defaults conflict across official pages.",
@@ -6729,9 +6654,63 @@
       "source": "conservative_builtin"
     },
     {
+      "model_ref": "volcengine/deepseek-v4-1-flash-261214",
+      "display_name": "DeepSeek V4.1 Flash 261214",
+      "description": "Volcengine native Responses API DeepSeek V4.1 Flash 261214; abbreviated token limits remain unknown; K3.1 output defaults conflict across official pages.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "conservative_builtin"
+    },
+    {
       "model_ref": "volcengine/deepseek-v4-1-flash-economy-261017",
       "display_name": "DeepSeek V4.1 Flash Economy 261017",
       "description": "Volcengine native Responses API DeepSeek V4.1 Flash Economy 261017; abbreviated token limits remain unknown; K3.1 output defaults conflict across official pages.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "volcengine/deepseek-v4-1-flash-economy-261214",
+      "display_name": "DeepSeek V4.1 Flash Economy 261214",
+      "description": "Volcengine native Responses API DeepSeek V4.1 Flash Economy 261214; abbreviated token limits remain unknown; K3.1 output defaults conflict across official pages.",
       "context_window_tokens": null,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": null,
@@ -9544,27 +9523,7 @@
       }
     },
     {
-      "route_ref": "gemini@default/gemini-2.5-flash",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
       "route_ref": "gemini@default/gemini-2.5-flash-lite",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "gemini@default/gemini-2.5-pro",
       "policy": {
         "display_name": null,
         "description": null,
@@ -11487,6 +11446,16 @@
     },
     {
       "route_ref": "qianfan@default/deepseek-v4.1-flash-1017",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "qianfan@default/deepseek-v4.1-flash-1214",
       "policy": {
         "display_name": null,
         "description": null,
@@ -13481,26 +13450,6 @@
       }
     },
     {
-      "route_ref": "volcengine@default/deepseek-v4-1-flash-1214-261214",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "volcengine@default/deepseek-v4-1-flash-1214-economy-261214",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
       "route_ref": "volcengine@default/deepseek-v4-1-flash-260910",
       "policy": {
         "display_name": null,
@@ -13521,7 +13470,27 @@
       }
     },
     {
+      "route_ref": "volcengine@default/deepseek-v4-1-flash-261214",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "volcengine@default/deepseek-v4-1-flash-economy-261017",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "volcengine@default/deepseek-v4-1-flash-economy-261214",
       "policy": {
         "display_name": null,
         "description": null,
@@ -15574,16 +15543,8 @@
       "route_ref": "fireworks@default/accounts/fireworks/models/qwen3p7-plus"
     },
     {
-      "model_ref": "gemini/gemini-2.5-flash",
-      "route_ref": "gemini@default/gemini-2.5-flash"
-    },
-    {
       "model_ref": "gemini/gemini-2.5-flash-lite",
       "route_ref": "gemini@default/gemini-2.5-flash-lite"
-    },
-    {
-      "model_ref": "gemini/gemini-2.5-pro",
-      "route_ref": "gemini@default/gemini-2.5-pro"
     },
     {
       "model_ref": "gemini/gemini-3.1-flash-lite",
@@ -15952,6 +15913,10 @@
     {
       "model_ref": "qianfan/deepseek-v4.1-flash-1017",
       "route_ref": "qianfan@default/deepseek-v4.1-flash-1017"
+    },
+    {
+      "model_ref": "qianfan/deepseek-v4.1-flash-1214",
+      "route_ref": "qianfan@default/deepseek-v4.1-flash-1214"
     },
     {
       "model_ref": "qianfan/ernie-5.0-thinking-exp",
@@ -16330,14 +16295,6 @@
       "route_ref": "volcengine@coding/deepseek-v3-2-251201"
     },
     {
-      "model_ref": "volcengine/deepseek-v4-1-flash-1214-261214",
-      "route_ref": "volcengine@default/deepseek-v4-1-flash-1214-261214"
-    },
-    {
-      "model_ref": "volcengine/deepseek-v4-1-flash-1214-economy-261214",
-      "route_ref": "volcengine@default/deepseek-v4-1-flash-1214-economy-261214"
-    },
-    {
       "model_ref": "volcengine/deepseek-v4-1-flash-260910",
       "route_ref": "volcengine@default/deepseek-v4-1-flash-260910"
     },
@@ -16346,8 +16303,16 @@
       "route_ref": "volcengine@default/deepseek-v4-1-flash-261017"
     },
     {
+      "model_ref": "volcengine/deepseek-v4-1-flash-261214",
+      "route_ref": "volcengine@default/deepseek-v4-1-flash-261214"
+    },
+    {
       "model_ref": "volcengine/deepseek-v4-1-flash-economy-261017",
       "route_ref": "volcengine@default/deepseek-v4-1-flash-economy-261017"
+    },
+    {
+      "model_ref": "volcengine/deepseek-v4-1-flash-economy-261214",
+      "route_ref": "volcengine@default/deepseek-v4-1-flash-economy-261214"
     },
     {
       "model_ref": "volcengine/deepseek-v4-flash",

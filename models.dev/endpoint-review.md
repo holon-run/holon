@@ -9,6 +9,57 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-17: endpoint review
+
+- Volcengine's [model list](https://ark.volcengine.com/region:cn-beijing/docs/model-list.md),
+  [Responses reference](https://ark.volcengine.com/region:cn-beijing/docs/create-model-responses-api.md)
+  and [release notice](https://ark.volcengine.com/region:cn-beijing/docs/model-release-announcement.md)
+  now identify the two 1214 native Responses models as
+  `deepseek-v4-1-flash-261214` and `deepseek-v4-1-flash-economy-261214`
+  (output defaults 131,072), matching the upstream `volcengine` provider.
+  Replace the December 16 IDs `deepseek-v4-1-flash-1214-261214` and
+  `deepseek-v4-1-flash-1214-economy-261214`; do not convert abbreviated
+  context or output text into hard limits. The dotted subscription selector
+  `deepseek-v4.1-flash-1214` and the legacy `glm-5.2` compatibility alias
+  stay unchanged.
+- Gemini [deprecations](https://ai.google.dev/gemini-api/docs/deprecations)
+  give elapsed shutdown dates for `gemini-4-argon` (December 15, 2026:
+  existing projects auto-route to `gemini-4-carbon`, new projects cannot
+  call it), `gemini-2.5-flash` and `gemini-2.5-pro` (both December 1, 2026:
+  auto-routing to `gemini-3.5-flash-lite` and `gemini-3.8-flash`). Remove
+  those three `gemini@default` routes. Keep `gemini-2.5-flash-lite`
+  (explicitly not deprecated), `gemini-3.5-flash` and `gemini-3.7-flash`
+  (auto-routing without shutdown dates), and the `-latest` aliases.
+- Baidu Qianfan's [model list](https://cloud.baidu.com/doc/qianfan/s/rmh4stp0j)
+  lists `deepseek-v4.1-flash-1214` with a 393,216 output ceiling. Add
+  `qianfan@default/deepseek-v4.1-flash-1214`, keeping the abbreviated context
+  unknown and preserving the existing preferred route.
+- Deferred: DashScope's [DeepSeek V4.1 Flash page](https://help.aliyun.com/zh/model-studio/deepseek-v4-1-flash)
+  and upstream `alibaba` now list `deepseek-v4.1-flash-1214` on the general
+  API (1,000,000 context, 393,216 maximum output). The canonical
+  `dashscope/deepseek-v4.1-flash-1214` model entry is scoped to the Beijing
+  Token Plan (1,000,000 / 384,000); do not add a default route that would
+  inherit those plan facts. Upstream `alibaba-cn`'s
+  `vanchin/deepseek-v4.1-flash-1214` is recorded only, consistent with the
+  other unrouted `vanchin/*` IDs.
+- Deferred: DashScope's [GLM-5.2 Fast Preview card](https://help.aliyun.com/en/model-studio/glm-5-2-fast.md)
+  and [GLM guide](https://help.aliyun.com/en/model-studio/glm.md) give a
+  Prime-mode Chat Completions example with 1,048,576 context and 131,072
+  maximum output, and upstream `alibaba`/`alibaba-cn` list the ID. The
+  [Anthropic-compatible Messages page](https://www.alibabacloud.com/help/en/model-studio/anthropic-api-messages)
+  (updated December 15, 2026) lists only `glm-5.3`, `glm-5.2`, `glm-5.1`
+  and `glm-5`, and the guide states Anthropic-compatible mode does not
+  support `reasoning_effort`. Since `dashscope@default` is Anthropic
+  Messages, do not route it or carry the Chat effort levels there until
+  endpoint/protocol-specific evidence exists.
+- Rechecked Tencent TokenHub/Token Plan, DashScope Coding/Token Plans, MiniMax
+  M Plan, StepFun, Xiaomi, Moonshot, Volcengine plans, GitHub Copilot
+  (runtime-discovered), OpenCode Go (runtime discovery) and OpenAI Codex:
+  no additional confirmed route changes. OpenAI Realtime 2.1/mini remain
+  listed and are retained again. Partial Chutes, NVIDIA, Synthetic, NearAI and
+  OpenCode Go listings without retirement notices stay unchanged pending
+  review; Mistral and Venice evidence remained unreachable.
+
 ## 2026-12-16: endpoint review
 
 - Volcengine [Coding](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview.md)

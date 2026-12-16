@@ -314,8 +314,6 @@ fn gemini_catalog_tracks_current_generate_content_models() {
         "gemini-3.5-flash",
         "gemini-3.1-pro-preview",
         "gemini-3.1-flash-lite",
-        "gemini-2.5-pro",
-        "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
     ];
 
@@ -343,6 +341,13 @@ fn gemini_catalog_tracks_current_generate_content_models() {
                 .is_none(),
             "{removed_model} should not be registered"
         );
+    }
+    let catalog = BuiltInModelCatalog::new();
+    for removed_model in ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-4-argon"] {
+        let model_ref = ModelRef::new(ProviderId::gemini(), removed_model);
+        assert!(catalog.get(&model_ref).is_none(), "{removed_model}");
+        let route = ModelRouteRef::parse(&format!("gemini@default/{removed_model}")).unwrap();
+        assert!(catalog.get_route(&route).is_none(), "{removed_model}");
     }
 }
 
@@ -1842,6 +1847,7 @@ fn qianfan_catalog_tracks_current_v2_models_limits_and_modalities() {
             "deepseek-v4-pro-0813",
             "deepseek-v4.1-flash",
             "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1214",
             "ernie-5.0-thinking-exp",
             "ernie-5.1",
             "ernie-light-dt-1.0",
@@ -3106,8 +3112,8 @@ fn volcengine_dated_responses_defaults_do_not_apply_to_plans() {
     let catalog = BuiltInModelCatalog::new();
     for (model, output) in [
         ("doubao-seed-2-2-turbo-261215", 262_144),
-        ("deepseek-v4-1-flash-1214-261214", 131_072),
-        ("deepseek-v4-1-flash-1214-economy-261214", 131_072),
+        ("deepseek-v4-1-flash-261214", 131_072),
+        ("deepseek-v4-1-flash-economy-261214", 131_072),
     ] {
         let route = ModelRouteRef::parse(&format!("volcengine@default/{model}")).unwrap();
         assert!(catalog.get_route(&route).is_some(), "{model}");
@@ -3124,6 +3130,13 @@ fn volcengine_dated_responses_defaults_do_not_apply_to_plans() {
         for endpoint in ["coding", "plan"] {
             assert_no_plan_fallback(&catalog, &format!("volcengine@{endpoint}/{model}"));
         }
+    }
+    for obsolete in [
+        "deepseek-v4-1-flash-1214-261214",
+        "deepseek-v4-1-flash-1214-economy-261214",
+    ] {
+        let route = ModelRouteRef::parse(&format!("volcengine@default/{obsolete}")).unwrap();
+        assert!(catalog.get_route(&route).is_none(), "{obsolete}");
     }
 }
 
