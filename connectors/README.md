@@ -55,6 +55,75 @@ python3 scripts/validate-connectors.py --base origin/main
 Client installation, custom schema import, and GUI integration are tracked
 separately in [#5351](https://github.com/holon-run/holon/issues/5351).
 
+## MCP stdio definitions (stage 5)
+
+`protocol: mcp` definitions describe an MCP server that the host starts
+locally over stdio. The same CI rules apply, and the definition stays
+declarative only:
+
+```yaml
+formatVersion: 1
+id: demo-mcp
+version: 1.0.0
+name: Demo MCP
+summary: Example stdio plugin definition.
+description: README.md
+protocol: mcp
+transport: stdio
+plugin:
+  id: demo-plugin
+  version: 1.2.3
+config:
+  - name: logLevel
+    type: enum
+    values:
+      - debug
+      - info
+    default: info
+credentials:
+  - name: apiToken
+    sensitive: true
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio
+```
+
+- No OpenAPI document: an `mcp` version directory holds `connector.yaml`,
+  the description file, and an optional icon.
+- `version` is the definition version; `plugin.version` is the exact plugin
+  version. Both are stable three-part numbers, and floating versions are
+  rejected.
+- Trust is decided by the host, never by the catalog. Only the client's
+  built-in audited mapping may resolve `plugin.id` + `plugin.version` into
+  a verified local plugin and fixed startup arguments. A definition must
+  not declare a command, script, arguments, download URL, environment, or
+  floating version, and CI rejects such fields explicitly.
+- `config` declares typed fields (`string`, `integer`, `boolean`, `enum`);
+  the allowed keys are additionally constrained by the host mapping.
+- `credentials` declares slot names only. Values live in host credential
+  profiles and never enter the catalog.
+- `permissions` declares the required MCP feature areas (`tools`,
+  `resources`, `prompts`); changes across versions are re-confirmed by the
+  operator.
+- The published index is a single list: `/connectors/index.json` keeps
+  `schema: 1` with one non-empty `connectors` array in which every entry
+  declares its `protocol` explicitly. There is no top-level `mcp` array and
+  no compatibility fallback (schema v1 was never released). A connector id
+  keeps one protocol across all of its versions, so switching protocol
+  requires a new id, and required capabilities are closed per protocol:
+  `openapi3` entries may require only `http`/`openapi3`, while `mcp`
+  entries require exactly `mcp` and `mcp-stdio`. The official site must
+  also publish at least one OpenAPI entry (a content rule, not a schema
+  limit): a pure MCP directory is expressible but cannot be the whole
+  official catalog.
+
+Real plugin presets migrate into this catalog in stage 6; until then MCP
+fixtures live only in the CI tests.
+
+
 ## HTTP credential declarations
 
 `none`, `bearer` and `basic` take only `type`. Basic uses the host's username

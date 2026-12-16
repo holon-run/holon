@@ -47,6 +47,7 @@ async function fetchRoute(route, accept = "text/html") {
 assert.equal(index.schema, 1, "index must use schema version 1");
 assert.ok(index.source.sha.length === 40, "index must pin the catalog source SHA");
 assert.equal(index.basePath, "/connectors/", "index must declare the connectors basePath");
+assert.ok(!("mcp" in index), "the single-array index must not carry a top-level mcp key");
 
 // The index is the one artifact clients consume directly: serve it through
 // the Worker as well, byte-identical to the generated content copy.
@@ -80,16 +81,34 @@ for (const prefix of ["", "/zh-CN"]) {
   assert.ok(document?.chunkCount > 0, `${prefix}: connector catalog must be indexed for search`);
 }
 
+// The single `connectors` array branches on the explicit entry protocol.
+// OpenAPI and MCP entries stay structurally disjoint: MCP versions carry no
+// baseUrl, auth, or operations, and declare an exact plugin id + version.
 for (const connector of index.connectors) {
+  assert.ok(["openapi3", "mcp"].includes(connector.protocol),
+    "every index entry must declare an explicit protocol");
   for (const version of connector.versions) {
-    assert.ok(version.protocol === "openapi3", "first catalog release supports openapi3 only");
-    assert.ok(["none", "bearer", "basic", "headers"].includes(version.auth.type), "auth type must be declared");
-    if (version.auth.type === "headers") {
-      assert.ok(version.auth.fields.length > 0 && version.auth.fields.every((field) => field.sensitive === true));
-      assert.equal(version.auth.headers.length, version.auth.fields.length);
+    if (connector.protocol === "openapi3") {
+      assert.ok(["none", "bearer", "basic", "headers"].includes(version.auth.type), "auth type must be declared");
+      if (version.auth.type === "headers") {
+        assert.ok(version.auth.fields.length > 0 && version.auth.fields.every((field) => field.sensitive === true));
+        assert.equal(version.auth.headers.length, version.auth.fields.length);
+      }
+      assert.ok(Array.isArray(version.requires.capabilities) && version.requires.capabilities.length > 0
+        && version.requires.capabilities.every((capability) => ["http", "openapi3"].includes(capability)),
+        "openapi3 entries must require a non-empty subset of the http/openapi3 capabilities");
+    } else {
+      assert.equal(version.transport, "stdio", "mcp entries must declare stdio transport");
+      assert.ok(typeof version.plugin?.id === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(version.plugin.id),
+        "mcp entries must declare a plugin id");
+      assert.ok(typeof version.plugin?.version === "string" && /^[0-9]+\.[0-9]+\.[0-9]+$/.test(version.plugin.version),
+        "mcp entries must declare an exact plugin version");
+      for (const forbidden of ["baseUrl", "auth", "operations"]) {
+        assert.ok(!(forbidden in version), `mcp entries must not declare ${forbidden}`);
+      }
+      assert.deepEqual([...version.requires.capabilities].sort(), ["mcp", "mcp-stdio"],
+        "mcp entries must require exactly the mcp and mcp-stdio capabilities");
     }
-    assert.ok(Array.isArray(version.requires.capabilities) && version.requires.capabilities.length > 0,
-      "requires.capabilities must be a non-empty list");
     for (const file of version.files) {
       const response = await fetchRoute(`/connectors/${file.path}`);
       const bytes = Buffer.from(await response.arrayBuffer());

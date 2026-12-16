@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://holon.run/connectors/index.schema.json",
   "title": "Holon connector catalog index (schema v1)",
-  "description": "Published at /connectors/index.json by the website build. Versioned connector data is immutable; index fields are additive between minor revisions of schema v1. Distributes declarative data only.",
+  "description": "Published at /connectors/index.json by the website build. Versioned connector data is immutable; index fields are additive between minor revisions of schema v1. Distributes declarative data only. Protocol-branched since stage 5: one non-empty 'connectors' array in which every entry declares its protocol explicitly ('openapi3' or 'mcp'); there is no top-level 'mcp' array and no second index, and schema v1 was never released, so no compatibility fallback is defined. A connector id keeps one protocol across all versions, and required capabilities are closed per protocol.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "basePath", "source", "connectors"],
@@ -35,32 +35,132 @@
     "connectors": {
       "type": "array",
       "minItems": 1,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "name", "summary", "versions"],
-        "properties": {
-          "id": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
-          "name": { "type": "string", "minLength": 1 },
-          "summary": { "type": "string", "minLength": 1 },
-          "versions": {
-            "type": "array",
-            "minItems": 1,
-            "description": "Ascending semantic order (major.minor.patch, numeric compare); the last entry is the latest version.",
-            "items": { "$ref": "#/$defs/version" }
-          }
-        }
-      }
+      "description": "The single protocol-branched catalog list. Every entry declares its protocol explicitly; ids are unique and an id keeps one protocol across all of its versions, so switching protocol requires a new id.",
+      "items": { "$ref": "#/$defs/connector" }
     }
   },
   "$defs": {
-    "version": {
+    "connector": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "protocol", "baseUrl", "auth", "requires", "description", "files", "operations", "sourcePath"],
+      "required": ["id", "name", "summary", "protocol", "versions"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+        "name": { "type": "string", "minLength": 1 },
+        "summary": { "type": "string", "minLength": 1 },
+        "protocol": {
+          "enum": ["openapi3", "mcp"],
+          "description": "Client protocol every version of this id targets. Fixed per id: switching protocol requires publishing a new connector id."
+        },
+        "versions": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Ascending semantic order (major.minor.patch, numeric compare); the last entry is the latest version. Entry shape follows the declared protocol."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "protocol": { "const": "openapi3" } }, "required": ["protocol"] },
+          "then": { "properties": { "versions": { "items": { "$ref": "#/$defs/openapiVersion" } } } }
+        },
+        {
+          "if": { "properties": { "protocol": { "const": "mcp" } }, "required": ["protocol"] },
+          "then": { "properties": { "versions": { "items": { "$ref": "#/$defs/mcpVersion" } } } }
+        }
+      ]
+    },
+    "mcpVersion": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Version entry of an 'mcp' connector; the entry-level protocol selects this shape.",
+      "required": ["version", "transport", "plugin", "requires", "description", "files", "sourcePath"],
       "properties": {
         "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
-        "protocol": { "enum": ["openapi3"] },
+        "transport": { "const": "stdio" },
+        "plugin": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "version"],
+          "properties": {
+            "id": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+            "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" }
+          }
+        },
+        "requires": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["capabilities"],
+          "properties": {
+            "capabilities": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": { "enum": ["mcp", "mcp-stdio"] },
+              "description": "Exactly the mcp and mcp-stdio capabilities."
+            }
+          }
+        },
+        "config": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "description": "Typed configuration fields, additionally constrained by the host's audited mapping.",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "type"],
+            "properties": {
+              "name": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$" },
+              "type": { "enum": ["string", "integer", "boolean", "enum"] },
+              "values": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+              "default": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "credentials": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "description": "Credential slot names only; values never leave the host credential store.",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "sensitive"],
+            "properties": {
+              "name": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$" },
+              "sensitive": { "const": true }
+            }
+          }
+        },
+        "permissions": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": { "enum": ["tools", "resources", "prompts"] }
+        },
+        "description": {
+          "type": "string",
+          "description": "Relative path of the human-readable description file inside the version directory."
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Byte-identical fixed resources; paths are relative to basePath.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "bytes", "sha256"],
+            "properties": {
+              "path": { "type": "string", "pattern": "^[a-z0-9-]+/[0-9]+\\.[0-9]+\\.[0-9]+/[A-Za-z0-9._/-]+$" },
+              "bytes": { "type": "integer", "minimum": 1 },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+          }
+        },
+        "sourcePath": {
+          "type": "string",
+          "description": "Repository-relative path of this version's sources at the pinned SHA."
+        }
+      }
+    },
+    "openapiVersion": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Version entry of an 'openapi3' connector; the entry-level protocol selects this shape.",
+      "required": ["version", "baseUrl", "auth", "requires", "description", "files", "operations", "sourcePath"],
+      "properties": {
+        "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
         "baseUrl": { "type": "string" },
         "auth": {
           "oneOf": [
@@ -101,7 +201,13 @@
           "additionalProperties": false,
           "required": ["capabilities"],
           "properties": {
-            "capabilities": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+            "capabilities": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "enum": ["http", "openapi3"] },
+              "description": "Non-empty deduplicated subset of the http and openapi3 client capabilities."
+            }
           }
         },
         "description": {

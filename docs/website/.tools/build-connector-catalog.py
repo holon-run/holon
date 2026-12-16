@@ -9,8 +9,16 @@ Generated surfaces (per locale for pages, single copy for data):
 
 - ``/connectors/``            searchable directory page
 - ``/connectors/<id>/``       shareable service detail page
-- ``/connectors/index.json``  version-1 index with per-file size and SHA-256
+- ``/connectors/index.json``  version-1 index with per-file size and SHA-256,
+                              protocol-branched: one non-empty ``connectors``
+                              array where every entry declares its protocol
+                              explicitly; there is no top-level ``mcp`` array
+                              and no compatibility fallback
 - ``/connectors/<id>/<version>/<file>`` byte-identical fixed resources
+
+The catalog distributes declarative data only. MCP definitions declare a
+trusted plugin id with an exact plugin version; the host resolves plugins
+through its built-in audited mapping, never through catalog data.
 """
 
 from __future__ import annotations
@@ -79,6 +87,28 @@ def version_key(version: str):
     return parts
 
 
+def version_files(version_dir: Path, connector_id: str, version: str) -> list:
+    files = []
+    for relative in ["connector.yaml"] + sorted(
+        path.name for path in version_dir.iterdir() if path.name != "connector.yaml"
+    ):
+        data = (version_dir / relative).read_bytes()
+        files.append({
+            "path": f"{connector_id}/{version}/{relative}",
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        })
+    return files
+
+
+def display_connectors(catalog: dict) -> list:
+    """One record per connector id; the single index array is already merged."""
+    connectors = sorted(catalog["connectors"], key=lambda connector: connector["id"])
+    for connector in connectors:
+        connector["versions"].sort(key=lambda version: version_key(version["version"]))
+    return connectors
+
+
 def read_catalog(repo: Path, sha: str) -> dict:
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("source SHA must be a full lowercase commit SHA")
@@ -88,47 +118,57 @@ def read_catalog(repo: Path, sha: str) -> dict:
     for connector_id in sorted(entry.name for entry in root.iterdir() if entry.is_dir()):
         versions = []
         manifests = {}
+        protocol = None
         for version in sorted((path.name for path in (root / connector_id).iterdir()), key=version_key):
             version_dir = root / connector_id / version
             manifest = YAML.parse_file(version_dir / "connector.yaml")
-            # The restricted YAML reader returns strings. The validated
-            # `sensitive: true` flag must be a boolean in the public index.
-            for field in manifest["auth"].get("fields", []):
-                field["sensitive"] = field["sensitive"] == "true"
             manifests[version] = manifest
-            schema_path = version_dir / str(manifest["apiSchema"])
-            schema = YAML.parse_file(schema_path)
-            files = []
-            for relative in ["connector.yaml"] + sorted(
-                path.name for path in version_dir.iterdir() if path.name != "connector.yaml"
-            ):
-                data = (version_dir / relative).read_bytes()
-                files.append({
-                    "path": f"{connector_id}/{version}/{relative}",
-                    "bytes": len(data),
-                    "sha256": hashlib.sha256(data).hexdigest(),
-                })
-            versions.append({
-                "version": version,
-                "protocol": manifest["protocol"],
-                "baseUrl": manifest["baseUrl"],
-                "auth": manifest["auth"],
-                "requires": manifest["requires"],
-                "description": manifest.get("description", "README.md"),
-                "files": files,
-                "operations": operations(schema),
-                "sourcePath": f"connectors/{connector_id}/{version}",
-            })
-        latest = versions[-1]
-        manifest = manifests[latest["version"]]
+            if protocol is None:
+                protocol = manifest["protocol"]
+            elif manifest["protocol"] != protocol:
+                # Unreachable after validate_catalog enforces protocol fixity
+                # per id; kept explicit so the generator contract is total.
+                raise ValueError(
+                    f"connectors/{connector_id}: versions switch protocol "
+                    f"({protocol} -> {manifest['protocol']}); publish a new id instead")
+            entry = {"version": version}
+            if protocol == "openapi3":
+                # The restricted YAML reader returns strings. The validated
+                # `sensitive: true` flag must be a boolean in the public index.
+                for field in manifest["auth"].get("fields", []):
+                    field["sensitive"] = field["sensitive"] == "true"
+                schema = YAML.parse_file(version_dir / str(manifest["apiSchema"]))
+                entry["baseUrl"] = manifest["baseUrl"]
+                entry["auth"] = manifest["auth"]
+            else:
+                entry["transport"] = manifest["transport"]
+                entry["plugin"] = manifest["plugin"]
+            entry["requires"] = manifest["requires"]
+            entry["description"] = manifest.get("description", "README.md")
+            entry["files"] = version_files(version_dir, connector_id, version)
+            if protocol == "openapi3":
+                entry["operations"] = operations(schema)
+            else:
+                for optional in ("config", "credentials", "permissions"):
+                    if optional in manifest:
+                        entry[optional] = manifest[optional]
+            entry["sourcePath"] = f"connectors/{connector_id}/{version}"
+            versions.append(entry)
+        latest = manifests[versions[-1]["version"]]
         connectors.append({
             "id": connector_id,
-            "name": manifest["name"],
-            "summary": manifest["summary"],
+            "name": latest["name"],
+            "summary": latest["summary"],
+            "protocol": protocol,
             "versions": versions,
         })
     if not connectors:
         raise ValueError("official connector catalog is empty")
+    if not any(connector["protocol"] == "openapi3" for connector in connectors):
+        # Content rule for the official site, not a schema limit: one protocol
+        # may express a pure MCP catalog, but holon.run also publishes OpenAPI.
+        raise ValueError("official connector catalog must publish at least "
+                         "one openapi3 connector")
     return {"schema": 1, "basePath": "/connectors/",
             "source": {"repo": "holon-run/holon", "ref": sha, "sha": sha},
             "connectors": connectors}
@@ -148,20 +188,31 @@ def render_directory(catalog: dict, locale: str) -> str:
         f'summary: {json.dumps(summary, ensure_ascii=False)}\n---\n',
         '<div class="connector-directory">',
         f'<h1>{title}</h1><p>{escape(summary)}</p>',
-        '<ul class="connector-list">',
     ]
-    for connector in catalog["connectors"]:
-        href = f'{base}/connectors/{connector["id"]}/'
-        versions = ", ".join(version["version"] for version in connector["versions"])
-        result.append(
-            '<li class="connector-entry">'
-            f'<h2><a href="{href}">{escape(connector["name"])}</a></h2>'
-            f'<p>{escape(connector["summary"])}</p>'
-            f'<p class="connector-meta"><code>{escape(connector["id"])}</code> · '
-            f'{"版本" if zh else "versions"}: {escape(versions)}</p></li>'
-        )
+    connectors = catalog["connectors"]
+    sections = [
+        ("openapi3", [c for c in connectors if c["protocol"] == "openapi3"]),
+        ("mcp", [c for c in connectors if c["protocol"] == "mcp"]),
+    ]
+    sections = [(protocol, entries) for protocol, entries in sections if entries]
+    for protocol, entries in sections:
+        if len(sections) > 1:
+            label = "MCP stdio" if protocol == "mcp" else "OpenAPI"
+            heading = f'{label} {"连接器" if zh else "connectors"}'
+            result.append(f'<h2 class="connector-protocol">{escape(heading)}</h2>')
+        result.append('<ul class="connector-list">')
+        for connector in entries:
+            href = f'{base}/connectors/{connector["id"]}/'
+            versions = ", ".join(version["version"] for version in connector["versions"])
+            result.append(
+                '<li class="connector-entry">'
+                f'<h2><a href="{href}">{escape(connector["name"])}</a></h2>'
+                f'<p>{escape(connector["summary"])}</p>'
+                f'<p class="connector-meta"><code>{escape(connector["id"])}</code> · '
+                f'{"版本" if zh else "versions"}: {escape(versions)}</p></li>'
+            )
+        result.append('</ul>')
     result.extend([
-        '</ul>',
         '<p><a href="/connectors/index.json">/connectors/index.json</a> · '
         f'<a href="{GITHUB}/tree/{catalog["source"]["sha"]}/connectors">{"目录源码" if zh else "Catalog source"}</a> · '
         f'<code>{catalog["source"]["sha"]}</code></p>',
@@ -189,23 +240,66 @@ def render_detail(catalog: dict, connector: dict, locale: str) -> str:
         capabilities = '</code> <code>'.join(
             escape(capability) for capability in version["requires"]["capabilities"]
         )
+        facts = [
+            f'<dt>{"协议" if zh else "Protocol"}</dt><dd><code>{escape(connector["protocol"])}</code></dd>',
+        ]
+        tail = []
+        if connector["protocol"] == "openapi3":
+            facts.append(
+                f'<dt>{"目标地址" if zh else "Base URL"}</dt><dd><code>{escape(version["baseUrl"])}</code></dd>')
+            facts.append(
+                f'<dt>{"认证" if zh else "Authentication"}</dt><dd><code>{escape(version["auth"]["type"])}</code></dd>')
+            facts.append(
+                f'<dt>{"所需能力" if zh else "Required capabilities"}</dt><dd><code>{capabilities}</code></dd>')
+            tail.append(f'<h3>{"操作" if zh else "Operations"}</h3>')
+            tail.append('<ul class="connector-operations">')
+            for operation in version["operations"]:
+                tail.append(
+                    f'<li><code>{escape(operation["method"])}</code> <code>{escape(operation["path"])}</code>'
+                    f' — <code>{escape(operation["operationId"])}</code></li>'
+                )
+            tail.append('</ul>')
+        else:
+            plugin = version["plugin"]
+            facts.append(
+                f'<dt>{"传输" if zh else "Transport"}</dt><dd><code>{escape(version["transport"])}</code></dd>')
+            facts.append(
+                f'<dt>{"插件" if zh else "Plugin"}</dt>'
+                f'<dd><code>{escape(plugin["id"])}@{escape(plugin["version"])}</code></dd>')
+            facts.append(
+                f'<dt>{"所需能力" if zh else "Required capabilities"}</dt><dd><code>{capabilities}</code></dd>')
+            if "permissions" in version:
+                permissions = '</code> <code>'.join(
+                    escape(permission) for permission in version["permissions"]
+                )
+                facts.append(
+                    f'<dt>{"所需权限" if zh else "Required permissions"}</dt><dd><code>{permissions}</code></dd>')
+            if "config" in version:
+                tail.append(f'<h3>{"类型化配置" if zh else "Typed configuration"}</h3>')
+                tail.append('<ul class="connector-config">')
+                for field in version["config"]:
+                    line = f'<li><code>{escape(field["name"])}</code> · <code>{escape(field["type"])}</code>'
+                    if field.get("values"):
+                        values = ", ".join(escape(value) for value in field["values"])
+                        line += f' · {"取值" if zh else "values"}: {values}'
+                    if field.get("default"):
+                        line += f' · {"默认" if zh else "default"}: <code>{escape(field["default"])}</code>'
+                    tail.append(line + '</li>')
+                tail.append('</ul>')
+            if "credentials" in version:
+                tail.append(f'<h3>{"凭据槽" if zh else "Credential slots"}</h3>')
+                tail.append('<ul class="connector-credentials">')
+                for slot in version["credentials"]:
+                    tail.append(f'<li><code>{escape(slot["name"])}</code> · '
+                                f'{"仅槽名，值保存在宿主凭据库" if zh else "slot name only; values stay in the host credential store"}</li>')
+                tail.append('</ul>')
         result.extend([
             f'<h2>{escape(version["version"])}</h2>',
             '<dl class="connector-facts">',
-            f'<dt>{"协议" if zh else "Protocol"}</dt><dd><code>{escape(version["protocol"])}</code></dd>',
-            f'<dt>{"目标地址" if zh else "Base URL"}</dt><dd><code>{escape(version["baseUrl"])}</code></dd>',
-            f'<dt>{"认证" if zh else "Authentication"}</dt><dd><code>{escape(version["auth"]["type"])}</code></dd>',
-            f'<dt>{"所需能力" if zh else "Required capabilities"}</dt><dd><code>{capabilities}</code></dd>',
+            *facts,
             '</dl>',
-            f'<h3>{"操作" if zh else "Operations"}</h3>',
-            '<ul class="connector-operations">',
+            *tail,
         ])
-        for operation in version["operations"]:
-            result.append(
-                f'<li><code>{escape(operation["method"])}</code> <code>{escape(operation["path"])}</code>'
-                f' — <code>{escape(operation["operationId"])}</code></li>'
-            )
-        result.append('</ul>')
         result.append(f'<h3>{"固定资源" if zh else "Fixed resources"}</h3>')
         result.append('<ul class="connector-files">')
         for file in version["files"]:
@@ -242,7 +336,7 @@ def build(repo: Path, output: Path, sha: str):
         directory = prefix / "connectors"
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "README.md").write_text(render_directory(catalog, locale), encoding="utf-8")
-        for connector in catalog["connectors"]:
+        for connector in display_connectors(catalog):
             detail = directory / connector["id"]
             detail.mkdir(exist_ok=True)
             (detail / "README.md").write_text(render_detail(catalog, connector, locale), encoding="utf-8")
@@ -251,7 +345,7 @@ def build(repo: Path, output: Path, sha: str):
         json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     root = repo / "connectors"
-    for connector in catalog["connectors"]:
+    for connector in display_connectors(catalog):
         for version in connector["versions"]:
             version_dir = data / connector["id"] / version["version"]
             version_dir.mkdir(parents=True, exist_ok=True)
