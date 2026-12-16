@@ -192,4 +192,27 @@ describe("keyboard-shortcuts", () => {
     expect(stepAttentionAgentSelection([a, b, c], "b", 1, readState)?.id).toBe("c");
     expect(stepAttentionAgentSelection([a], "a", 1, {})).toBeUndefined();
   });
+
+  it("orders multiple attention agents by newest operator signal", () => {
+    const older = makeAgent("older", {
+      name: "Alpha",
+      operatorAttention: {
+        kind: "deletion_needs_attention",
+        reason: "agent deletion needs attention",
+        since: "2026-10-01T00:00:00Z",
+      },
+    });
+    const newer = makeAgent("newer", {
+      name: "Zeta",
+      operatorAttention: {
+        kind: "waiting_for_operator",
+        reason: "Needs reply",
+        since: "2026-12-15T10:00:00Z",
+      },
+    });
+
+    // Input order puts the older signal first; selection should surface the newest.
+    expect(stepAttentionAgentSelection([older, newer], undefined, 1, {})?.id).toBe("newer");
+    expect(stepAttentionAgentSelection([older, newer], undefined, -1, {})?.id).toBe("older");
+  });
 });

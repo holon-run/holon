@@ -1,8 +1,10 @@
 import {
   SIDEBAR_SUBAGENT_INITIAL_LIMIT,
+  compareAgentsByRosterRank,
   deriveSidebarSubtreeState,
   type SidebarRosterModel,
 } from "../app/sidebar-roster";
+import type { AgentRosterActivity } from "../runtime/read-state";
 import type { AgentSummary } from "../runtime/types";
 
 export interface BriefReadSummary {
@@ -454,13 +456,17 @@ export function stepAttentionAgentSelection(
   currentAgentId: string | undefined,
   direction: 1 | -1,
   briefReadStateByAgentId: Readonly<Record<string, BriefReadSummary | undefined>>,
+  rosterActivityByAgentId: Readonly<Record<string, AgentRosterActivity>> = {},
 ): AgentSummary | undefined {
   const flagged = orderedAgents
     .filter((agent) => agentHasUnreadOrAttention(agent, briefReadStateByAgentId))
     .sort((left, right) => {
       const leftAttention = left.operatorAttention ? 0 : 1;
       const rightAttention = right.operatorAttention ? 0 : 1;
-      return leftAttention - rightAttention;
+      if (leftAttention !== rightAttention) return leftAttention - rightAttention;
+      // Share the roster ranking so attention cycling keeps the same stable
+      // operator-signal order as the sidebar and quick switch.
+      return compareAgentsByRosterRank(left, right, rosterActivityByAgentId);
     });
   if (flagged.length === 0) return undefined;
   const targets = flagged.map((agent) => ({ agentId: agent.id, agent }));
