@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -56,6 +57,39 @@ paths:
       responses:
         '200':
           description: OK
+"""
+
+
+# Isolated MCP stdio fixture: a fake plugin id and version, fake credential
+# slot names, no network target, no executable, no real secret. Real presets
+# migrate into the catalog in a later stage; fixtures stay in tests only.
+MCP_MANIFEST = """formatVersion: 1
+id: demo-mcp
+version: 1.0.0
+name: Demo MCP
+summary: Isolated stdio plugin fixture.
+description: README.md
+protocol: mcp
+transport: stdio
+plugin:
+  id: demo-plugin
+  version: 1.2.3
+config:
+  - name: logLevel
+    type: enum
+    values:
+      - debug
+      - info
+    default: info
+credentials:
+  - name: apiToken
+    sensitive: true
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio
 """
 
 
@@ -249,6 +283,164 @@ class CatalogValidationTests(unittest.TestCase):
         catalog = self.prepare()
         write(catalog / "loose.yaml", "a: b\n")
         self.assert_rejected(catalog, "catalog root")
+
+
+class McpCatalogValidationTests(unittest.TestCase):
+    """MCP stdio definitions: isolated fixtures, protocol-strict validation."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="connectors-mcp-test-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def validate(self, catalog: Path):
+        return VALIDATOR["validate_catalog"](catalog)
+
+    def assert_rejected(self, catalog: Path, pattern: str):
+        with self.assertRaisesRegex(ValueError, pattern):
+            self.validate(catalog)
+
+    def prepare(self, manifest: str = MCP_MANIFEST):
+        catalog = self.root / "connectors"
+        if catalog.exists():
+            shutil.rmtree(catalog)
+        write(catalog / "connector.schema.json", "{}\n")
+        write(catalog / "demo-mcp/1.0.0/connector.yaml", manifest)
+        write(catalog / "demo-mcp/1.0.0/README.md", DESCRIPTION)
+        return catalog
+
+    def prepare_mixed(self):
+        catalog = self.prepare()
+        write(catalog / "billing/1.0.0/connector.yaml", MANIFEST)
+        write(catalog / "billing/1.0.0/README.md", DESCRIPTION)
+        write(catalog / "billing/1.0.0/openapi.yaml", OPENAPI)
+        return catalog
+
+    def replace(self, catalog: Path, *edits):
+        manifest = MCP_MANIFEST
+        for old, new in edits:
+            assert old in manifest, old
+            manifest = manifest.replace(old, new)
+        write(catalog / "demo-mcp/1.0.0/connector.yaml", manifest)
+        return manifest
+
+    def test_accepts_an_isolated_mcp_stdio_definition(self) -> None:
+        connectors = self.validate(self.prepare())
+        self.assertEqual(sorted(connectors), ["demo-mcp"])
+        self.assertEqual(sorted(connectors["demo-mcp"]), ["1.0.0"])
+
+    def test_accepts_a_mixed_catalog(self) -> None:
+        connectors = self.validate(self.prepare_mixed())
+        self.assertEqual(sorted(connectors), ["billing", "demo-mcp"])
+
+    def test_rejects_command_injection_fields(self) -> None:
+        catalog = self.prepare()
+        for key in ("command", "cmd", "script", "shell", "args", "env",
+                    "url", "download", "npm", "npx"):
+            with self.subTest(key=key):
+                write(catalog / "demo-mcp/1.0.0/connector.yaml",
+                      MCP_MANIFEST + f"{key}: npx -y demo-plugin\n")
+                self.assert_rejected(catalog, "must not declare command, script, argument")
+        with self.subTest(subject="plugin"):
+            self.replace(catalog, ("  version: 1.2.3", "  version: 1.2.3\n  args: --verbose"))
+            self.assert_rejected(catalog, "plugin must not declare command")
+
+    def test_rejects_floating_plugin_versions(self) -> None:
+        catalog = self.prepare()
+        for plugin_version in ("1.x", "^1.2.3", "latest", "*", "1.2"):
+            with self.subTest(plugin_version=plugin_version):
+                self.replace(catalog, ("  version: 1.2.3", f"  version: {plugin_version}"))
+                self.assert_rejected(catalog, "exact three-part number")
+
+    def test_rejects_unknown_transport_or_missing_plugin(self) -> None:
+        catalog = self.prepare()
+        self.replace(catalog, ("transport: stdio", "transport: sse"))
+        self.assert_rejected(catalog, "unsupported transport")
+        self.replace(catalog, ("transport: stdio\n", ""))
+        self.assert_rejected(catalog, "missing required field: transport")
+        self.replace(catalog, ("plugin:\n  id: demo-plugin\n  version: 1.2.3\n", ""))
+        self.assert_rejected(catalog, "missing required field: plugin")
+
+    def test_rejects_protocol_field_mixing(self) -> None:
+        catalog = self.prepare()
+        write(catalog / "demo-mcp/1.0.0/connector.yaml",
+              MCP_MANIFEST + "baseUrl: https://api.example.com\n")
+        self.assert_rejected(catalog, "unknown manifest fields: baseUrl")
+        catalog = self.prepare()
+        write(catalog / "demo-mcp/1.0.0/connector.yaml",
+              MANIFEST + "transport: stdio\n")
+        self.assert_rejected(catalog, "unknown manifest fields: transport")
+
+    def test_rejects_invalid_config_declarations(self) -> None:
+        catalog = self.prepare()
+        values_block = "    values:\n      - debug\n      - info\n"
+        for edits, pattern in (
+            ((("type: enum", "type: colour"),), "unknown config field type"),
+            (((values_block, ""),), "must declare unique non-empty values"),
+            ((("      - info", "      - debug"),), "must declare unique non-empty values"),
+            ((("type: enum", "type: string"),), "must declare values only for enum type"),
+            ((("default: info", "default: verbose"),), "default must be one of its values"),
+            ((("type: enum", "type: boolean"), (values_block, ""),
+              ("default: info", "default: maybe")), "default must be true or false"),
+            ((("type: enum", "type: integer"), (values_block, "")), "default must be an integer"),
+            ((("name: logLevel", "name: token"),), "reserved, or duplicate config field"),
+        ):
+            with self.subTest(edits=edits):
+                self.replace(catalog, *edits)
+                self.assert_rejected(catalog, pattern)
+        with self.subTest(case="duplicate names"):
+            duplicate = ("  - name: logLevel\n    type: enum\n"
+                         + values_block + "    default: info\n"
+                         "  - name: logLevel\n    type: string\n")
+            self.replace(catalog, ("config:\n  - name: logLevel\n    type: enum\n"
+                                   + values_block + "    default: info\n",
+                                   "config:\n" + duplicate))
+            self.assert_rejected(catalog, "duplicate config field")
+
+    def test_rejects_invalid_credential_slots(self) -> None:
+        catalog = self.prepare()
+        slot = "- name: apiToken\n    sensitive: true"
+        for edits, pattern in (
+            ((("sensitive: true", "sensitive: false"),), "credential slot"),
+            ((("name: apiToken", "name: password"),), "credential slot"),
+            (((slot, slot + "\n  - name: apiToken\n    sensitive: true"),),
+             "credential slot"),
+            (((slot, slot + "\n    token: smuggled"),),
+             "credential slot supports only name and sensitive"),
+        ):
+            with self.subTest(edits=edits):
+                self.replace(catalog, *edits)
+                self.assert_rejected(catalog, pattern)
+
+    def test_rejects_unknown_and_duplicate_permissions(self) -> None:
+        catalog = self.prepare()
+        self.replace(catalog, ("permissions:\n  - tools", "permissions:\n  - network"))
+        self.assert_rejected(catalog, "unknown permission")
+        self.replace(catalog, ("permissions:\n  - tools", "permissions:\n  - tools\n  - tools"))
+        self.assert_rejected(catalog, "duplicate permission")
+
+    def test_mcp_requires_mcp_client_capabilities(self) -> None:
+        catalog = self.prepare()
+        self.replace(catalog, ("    - mcp\n    - mcp-stdio", "    - http\n    - openapi3"))
+        self.assert_rejected(catalog, "must require the capabilities")
+        self.replace(catalog, ("    - mcp\n    - mcp-stdio", "    - mcp\n    - teleport"))
+        self.assert_rejected(catalog, "unknown capability")
+
+    def test_rejects_undeclared_files_in_mcp_versions(self) -> None:
+        catalog = self.prepare()
+        write(catalog / "demo-mcp/1.0.0/openapi.yaml", OPENAPI)
+        self.assert_rejected(catalog, "not declared by connector.yaml")
+
+    def test_catalog_validation_spawns_no_subprocess(self) -> None:
+        catalog = self.prepare_mixed()
+
+        def forbidden(*arguments, **keywords):
+            raise AssertionError("catalog validation must never spawn a subprocess")
+
+        with mock.patch.multiple("subprocess", run=forbidden, Popen=forbidden,
+                                 check_output=forbidden, check_call=forbidden):
+            connectors = self.validate(catalog)
+        self.assertEqual(sorted(connectors), ["billing", "demo-mcp"])
 
 
 class HistoryValidationTests(unittest.TestCase):

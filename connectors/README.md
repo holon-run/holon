@@ -55,6 +55,68 @@ python3 scripts/validate-connectors.py --base origin/main
 Client installation, custom schema import, and GUI integration are tracked
 separately in [#5351](https://github.com/holon-run/holon/issues/5351).
 
+## MCP stdio definitions (stage 5)
+
+`protocol: mcp` definitions describe an MCP server that the host starts
+locally over stdio. The same CI rules apply, and the definition stays
+declarative only:
+
+```yaml
+formatVersion: 1
+id: demo-mcp
+version: 1.0.0
+name: Demo MCP
+summary: Example stdio plugin definition.
+description: README.md
+protocol: mcp
+transport: stdio
+plugin:
+  id: demo-plugin
+  version: 1.2.3
+config:
+  - name: logLevel
+    type: enum
+    values:
+      - debug
+      - info
+    default: info
+credentials:
+  - name: apiToken
+    sensitive: true
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio
+```
+
+- No OpenAPI document: an `mcp` version directory holds `connector.yaml`,
+  the description file, and an optional icon.
+- `version` is the definition version; `plugin.version` is the exact plugin
+  version. Both are stable three-part numbers, and floating versions are
+  rejected.
+- Trust is decided by the host, never by the catalog. Only the client's
+  built-in audited mapping may resolve `plugin.id` + `plugin.version` into
+  a verified local plugin and fixed startup arguments. A definition must
+  not declare a command, script, arguments, download URL, environment, or
+  floating version, and CI rejects such fields explicitly.
+- `config` declares typed fields (`string`, `integer`, `boolean`, `enum`);
+  the allowed keys are additionally constrained by the host mapping.
+- `credentials` declares slot names only. Values live in host credential
+  profiles and never enter the catalog.
+- `permissions` declares the required MCP feature areas (`tools`,
+  `resources`, `prompts`); changes across versions are re-confirmed by the
+  operator.
+- The published index stays backward compatible: `/connectors/index.json`
+  keeps the OpenAPI 3 view in `connectors` that existing clients install
+  from, and MCP definitions are published in the additive `mcp` array that
+  newer clients read alongside it.
+
+Real plugin presets migrate into this catalog in stage 6; until then MCP
+fixtures live only in the CI tests.
+
+
 ## HTTP credential declarations
 
 `none`, `bearer` and `basic` take only `type`. Basic uses the host's username

@@ -62,7 +62,7 @@ for (const prefix of ["", "/zh-CN"]) {
   const directoryText = await directory.text();
   assert.ok(directoryText.includes("connector-directory"), `${prefix}: directory page renders`);
   assert.ok(!directoryText.includes("connector-detail"), `${prefix}: directory must not render detail markup`);
-  for (const connector of index.connectors) {
+  for (const connector of [...index.connectors, ...(index.mcp ?? [])]) {
     const detail = await fetchRoute(`${prefix}/connectors/${connector.id}/`);
     const detailText = await detail.text();
     // Strong detail-page assertions: the routing must not degrade to the
@@ -103,8 +103,39 @@ for (const connector of index.connectors) {
   }
 }
 
+// The additive `mcp` array carries MCP stdio definitions for newer clients.
+// It must stay structurally disjoint from the OpenAPI view: no baseUrl, no
+// auth, no operations, and an exact plugin id + version on every entry.
+for (const connector of index.mcp ?? []) {
+  for (const version of connector.versions) {
+    assert.ok(version.protocol === "mcp", "mcp index entries must declare protocol mcp");
+    assert.equal(version.transport, "stdio", "mcp index entries must declare stdio transport");
+    assert.ok(typeof version.plugin?.id === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(version.plugin.id),
+      "mcp index entries must declare a plugin id");
+    assert.ok(typeof version.plugin?.version === "string" && /^[0-9]+\.[0-9]+\.[0-9]+$/.test(version.plugin.version),
+      "mcp index entries must declare an exact plugin version");
+    for (const forbidden of ["baseUrl", "auth", "operations"]) {
+      assert.ok(!(forbidden in version), `mcp index entries must not declare ${forbidden}`);
+    }
+    assert.ok(Array.isArray(version.requires.capabilities) && version.requires.capabilities.length > 0,
+      "requires.capabilities must be a non-empty list");
+    assert.ok(version.requires.capabilities.includes("mcp") && version.requires.capabilities.includes("mcp-stdio"),
+      "mcp index entries must require the mcp and mcp-stdio capabilities");
+    for (const file of version.files) {
+      const response = await fetchRoute(`/connectors/${file.path}`);
+      const bytes = Buffer.from(await response.arrayBuffer());
+      assert.equal(bytes.length, file.bytes, `/connectors/${file.path}: byte count mismatch`);
+      assert.equal(
+        createHash("sha256").update(bytes).digest("hex"),
+        file.sha256,
+        `/connectors/${file.path}: SHA-256 digest mismatch`,
+      );
+    }
+  }
+}
+
 console.log(
   `Connector bundle: ${index.connectors.length} connector(s), ` +
-  `${index.connectors.reduce((total, entry) => total + entry.versions.length, 0)} version(s), ` +
+  `${index.connectors.reduce((total, entry) => total + entry.versions.length, 0) + (index.mcp ?? []).reduce((total, entry) => total + entry.versions.length, 0)} version(s), ` +
   `pages, search index and byte-exact fixed resources verified at ${index.source.sha}.`,
 );

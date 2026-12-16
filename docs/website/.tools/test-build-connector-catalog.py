@@ -6,10 +6,12 @@ the real generator and catalog validator are loaded without invoking their CLIs.
 """
 
 import hashlib
+import shutil
 import importlib.util
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -49,6 +51,38 @@ paths:
           description: OK
 """
 
+# Isolated MCP stdio fixture: fake plugin id and exact version, fake
+# credential slot, no network target, no executable. Real presets migrate
+# into the catalog in a later stage; fixtures stay in tests only.
+MCP_MANIFEST = """formatVersion: 1
+id: demo-mcp
+version: 1.0.0
+name: Demo MCP
+summary: Isolated stdio plugin fixture.
+description: README.md
+protocol: mcp
+transport: stdio
+plugin:
+  id: demo-plugin
+  version: 1.2.3
+config:
+  - name: logLevel
+    type: enum
+    values:
+      - debug
+      - info
+    default: info
+credentials:
+  - name: apiToken
+    sensitive: true
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio
+"""
+
 DESCRIPTION = "# Billing\n\nExample service.\n"
 
 
@@ -65,6 +99,7 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.output.mkdir(parents=True)
         self.write(self.connectors / "connector.schema.json", "{}\n")
         self.add_version("billing", "1.0.0")
+        self.add_mcp_version()
         self.add_version("billing", "2.0.0", base_url="https://api.billing-v2.example.com")
         # v2 adds a write operation, mirroring the checked-in Billing sample.
         self.write(self.connectors / "billing/2.0.0/openapi.yaml", OPENAPI.replace(
@@ -88,6 +123,14 @@ class ConnectorCatalogTests(unittest.TestCase):
         ).replace("https://api.billing.example.com", base_url))
         self.write(directory / "README.md", DESCRIPTION)
         self.write(directory / "openapi.yaml", OPENAPI)
+        return directory
+
+    def add_mcp_version(self, connector_id="demo-mcp", version="1.0.0", *, plugin_version="1.2.3"):
+        directory = self.connectors / connector_id / version
+        self.write(directory / "connector.yaml", MCP_MANIFEST.replace(
+            "version: 1.0.0", f"version: {version}"
+        ).replace("  version: 1.2.3", f"  version: {plugin_version}"))
+        self.write(directory / "README.md", DESCRIPTION)
         return directory
 
     def build(self):
@@ -162,6 +205,108 @@ class ConnectorCatalogTests(unittest.TestCase):
             BUILDER.build(self.repo, self.connectors, SHA)
         with self.assertRaises(ValueError):
             BUILDER.build(self.repo, self.site, SHA)
+
+    def test_single_protocol_catalog_renders_without_partition_headings(self):
+        shutil.rmtree(self.connectors / "demo-mcp")
+        self.build()
+        for locale in ("", "zh-CN/"):
+            text = (self.output / locale / "connectors/README.md").read_text(encoding="utf-8")
+            self.assertNotIn("connector-protocol", text)
+        index = json.loads((self.output / "connectors/index.json").read_text(encoding="utf-8"))
+        self.assertNotIn("mcp", index)
+        self.assert_old_client_view(index)
+
+
+    def assert_old_client_view(self, index):
+        """Mirror the stage-2 client's index parse rules over the OpenAPI view."""
+        self.assertEqual(index["schema"], 1)
+        self.assertEqual(index["basePath"], "/connectors/")
+        billing = next(entry for entry in index["connectors"] if entry["id"] == "billing")
+        self.assertTrue(billing["versions"])
+        for version in billing["versions"]:
+            self.assertEqual(version["protocol"], "openapi3")
+            self.assertTrue(version["baseUrl"].startswith("https://"))
+            self.assertTrue(version["requires"]["capabilities"])
+            self.assertTrue(version["files"])
+
+    def test_index_partitions_protocols_for_old_and_new_clients(self):
+        self.build()
+        index = json.loads((self.output / "connectors/index.json").read_text(encoding="utf-8"))
+        # Old clients read the OpenAPI view only: every entry keeps the v1
+        # shape with baseUrl, capabilities, and files, so Billing stays
+        # installable without a client update.
+        self.assert_old_client_view(index)
+        self.assertEqual(sorted(entry["id"] for entry in index["connectors"]), ["billing"])
+        # New clients read the additive mcp array alongside it and can tell
+        # the two protocols apart.
+        self.assertEqual(sorted(entry["id"] for entry in index["mcp"]), ["demo-mcp"])
+        mcp = index["mcp"][0]["versions"][0]
+        self.assertEqual(mcp["protocol"], "mcp")
+        self.assertEqual(mcp["transport"], "stdio")
+        self.assertEqual(mcp["plugin"], {"id": "demo-plugin", "version": "1.2.3"})
+        self.assertEqual(mcp["requires"]["capabilities"], ["mcp", "mcp-stdio"])
+        self.assertEqual(mcp["permissions"], ["tools"])
+        for forbidden in ("baseUrl", "auth", "operations"):
+            self.assertNotIn(forbidden, mcp)
+        openapi = index["connectors"][0]["versions"][0]
+        self.assertEqual(openapi["protocol"], "openapi3")
+        self.assertNotEqual(openapi["protocol"], mcp["protocol"])
+
+    def test_pages_distinguish_protocols_in_the_mixed_catalog(self):
+        self.build()
+        for locale in ("", "zh-CN/"):
+            directory = self.output / locale / "connectors/README.md"
+            text = directory.read_text(encoding="utf-8")
+            self.assertIn("Demo MCP", text)
+            self.assertIn("Billing", text)
+            self.assertIn("OpenAPI", text)
+            self.assertIn("MCP stdio", text)
+            detail = self.output / locale / "connectors/demo-mcp/README.md"
+            mcp_text = detail.read_text(encoding="utf-8")
+            self.assertIn("stdio", mcp_text)
+            self.assertIn("demo-plugin@1.2.3", mcp_text)
+            self.assertIn("logLevel", mcp_text)
+            self.assertIn("apiToken", mcp_text)
+            self.assertIn("tools", mcp_text)
+            self.assertNotIn("connector-operations", mcp_text)
+            self.assertNotIn("Base URL", mcp_text)
+            self.assertNotIn("目标地址", mcp_text)
+            billing = self.output / locale / "connectors/billing/README.md"
+            billing_text = billing.read_text(encoding="utf-8")
+            self.assertIn("api.billing.example.com", billing_text)
+            self.assertIn("connector-operations", billing_text)
+
+    def test_index_digests_detect_tampering_across_protocols(self):
+        first = self.build()
+        for view in (first["connectors"], first["mcp"]):
+            published = view[0]["versions"][0]["files"][0]
+            target = self.output / "connectors" / published["path"]
+            target.write_bytes(b"tampered bytes\n")
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            self.assertNotEqual(digest, published["sha256"],
+                                "a tampered published file must not match its recorded digest")
+        # A source change becomes a digest change on rebuild: the index
+        # always pins the bytes it publishes.
+        source = self.connectors / "demo-mcp/1.0.0/README.md"
+        source.write_text(DESCRIPTION + "changed\n", encoding="utf-8")
+        second = self.build()
+        self.assertNotEqual(second["mcp"][0]["versions"][0]["files"][1]["sha256"],
+                            first["mcp"][0]["versions"][0]["files"][1]["sha256"])
+
+    def test_rejects_invalid_mcp_catalog_before_publishing(self):
+        self.add_mcp_version(plugin_version="latest")
+        with self.assertRaises(ValueError):
+            self.build()
+
+    def test_generator_build_spawns_no_subprocess(self):
+        def forbidden(*arguments, **keywords):
+            raise AssertionError("the isolated catalog build must never spawn a subprocess")
+
+        with mock.patch.multiple("subprocess", run=forbidden, Popen=forbidden,
+                                 check_output=forbidden, check_call=forbidden):
+            catalog = self.build()
+        self.assertEqual(len(catalog["connectors"][0]["versions"]), 3)
+        self.assertEqual(len(catalog["mcp"][0]["versions"]), 1)
 
 
 if __name__ == "__main__":

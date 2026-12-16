@@ -1,7 +1,8 @@
 ---
 title: RFC: Connector Catalog (Stage 1 — Definitions, Validation, Website Publication)
 date: 2026-12-15
-status: accepted (stage 1 of #5351)
+status: accepted (stage 1 of #5351; catalog layer extended in stage 5 of
+  #5460 for MCP stdio definitions)
 ---
 
 # RFC: Connector Catalog
@@ -69,6 +70,43 @@ because they are still in the repository. `check-connector-bundle.mjs`
 verifies the generated Worker actually serves every indexed file with the
 recorded size and digest, that both locale pages render, and that the
 directory page is present in the search index.
+
+## Protocol partition and MCP stdio definitions (stage 5)
+
+Stage 5 ([#5460](https://github.com/holon-run/holon/issues/5460)) extends
+the on-disk contract and the website publication to a second protocol
+without changing what existing clients read.
+
+- `protocol: mcp` + `transport: stdio` manifests declare a trusted plugin
+  id with an exact plugin version, typed config fields, credential slots,
+  and required MCP permissions (`tools`, `resources`, `prompts`). They
+  carry no OpenAPI document, no `baseUrl`, and no `auth`. The definition
+  version (`version`) and the plugin version (`plugin.version`) are
+  distinct stable three-part numbers. Immutability (`--base`), per-file
+  digests, and the local lock are reused unchanged.
+- Command-injection rejection: the catalog distributes declarative data
+  only. Manifest, plugin, config, and credential-slot key sets are closed,
+  and fields named like commands, scripts, arguments, download URLs,
+  environments, or package managers fail with an explicit error. Catalog
+  validation and the isolated build spawn zero subprocesses; git is used
+  only by the CLI history mode and the release SHA lookup.
+- Index partition: `/connectors/index.json` keeps schema v1 with the
+  OpenAPI 3 view in `connectors`. The stage-2 client requires a non-empty
+  `baseUrl` on every entry of that array and rejects unknown protocols at
+  install, so MCP entries can never join it. MCP definitions are published
+  in the additive top-level `mcp` array; the stage-2 client's index parser
+  ignores unknown top-level fields, so it keeps discovering and installing
+  OpenAPI connectors (for example Billing) without an update. Newer
+  clients read both arrays and can search and distinguish the two
+  protocols.
+- The directory and detail pages render both protocols, partitioned by
+  protocol headings when the catalog is mixed, and the bundle check
+  verifies MCP pages and per-file sizes and SHA-256 digests exactly like
+  the OpenAPI view.
+- Real plugin presets migrate in stage 6. Until then MCP definitions exist
+  only as isolated fixtures inside the CI tests: fake plugin ids, fake
+  credential slot names, no network target, no executable, no subprocess.
+
 
 ## Trust boundary
 

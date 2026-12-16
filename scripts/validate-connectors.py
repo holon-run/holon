@@ -7,8 +7,14 @@ Checks the declarative data under ``connectors/``:
   no path traversal, no undeclared or missing files)
 - manifest identity (declared id/version must match the directory)
 - manifest fields against ``connectors/connector.schema.json`` rules
-- API schema shape (OpenAPI 3 single document with at least one operation)
+- protocol-specific shape: OpenAPI 3 definitions need a single-document API
+  schema with at least one operation; ``mcp`` definitions declare a stdio
+  transport, a trusted plugin id with an exact plugin version, typed config,
+  credential slots, and required permissions instead of an API schema
 - credential-like fields must not appear anywhere in a definition
+- catalog definitions never carry commands, scripts, arguments, download
+  URLs, or environment variables; the host resolves plugins through its own
+  built-in audited mapping
 
 With ``--base <git-ref>`` it additionally rejects history rewrites: every
 ``connectors/<id>/<version>/`` file that exists at the base ref must still
@@ -33,11 +39,16 @@ FORMAT_VERSION = 1
 CONNECTOR_ID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 ALLOWED_ROOT_FILES = {"connector.schema.json", "index.schema.json", "README.md"}
-MANIFEST_KEYS = {
+COMMON_MANIFEST_KEYS = {
     "formatVersion", "id", "version", "name", "summary", "description",
-    "protocol", "baseUrl", "apiSchema", "icon", "auth", "requires",
+    "protocol", "icon", "requires",
 }
-PROTOCOLS = {"openapi3"}
+OPENAPI_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {"baseUrl", "apiSchema", "auth"}
+MCP_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {
+    "transport", "plugin", "config", "credentials", "permissions",
+}
+PROTOCOLS = {"openapi3", "mcp"}
+TRANSPORTS = {"stdio"}
 AUTH_TYPES = {"none", "bearer", "basic", "headers"}
 RESERVED_HEADERS = set("""
     host content-length transfer-encoding connection upgrade te trailer proxy-authorization
@@ -45,10 +56,25 @@ RESERVED_HEADERS = set("""
     proxy-authenticate user-agent via forwarded
 """.split())
 RESERVED_FIELDS = {"secret", "material", "token", "username", "password", "access_token", "refresh_token"}
-KNOWN_CAPABILITIES = {"http", "openapi3"}
+KNOWN_CAPABILITIES = {"http", "openapi3", "mcp", "mcp-stdio"}
+MCP_REQUIRED_CAPABILITIES = {"mcp", "mcp-stdio"}
+KNOWN_PERMISSIONS = {"tools", "resources", "prompts"}
+CONFIG_TYPES = {"string", "integer", "boolean", "enum"}
 CAPABILITY = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 BASE_URL = re.compile(r"^https://[a-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?$")
 RELATIVE_PATH = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+IDENTIFIER = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{0,63}")
+INTEGER = re.compile(r"-?[0-9]+")
+# A definition distributes declarative data only. The host resolves an MCP
+# plugin through its built-in audited mapping, so the catalog must never
+# carry executable or download declarations; unknown keys in this set fail
+# with an explicit command-injection error instead of a generic one.
+FORBIDDEN_MANIFEST_KEYS = {
+    "command", "cmd", "script", "shell", "exec", "executable", "binary",
+    "args", "argv", "env", "environment", "url", "download", "downloadUrl",
+    "install", "installer", "npm", "npx", "package", "image", "container",
+    "pull", "path",
+}
 CREDENTIAL_KEY = re.compile(
     r"(?i)^(?:.*[_-])?(?:secret|password|passwd|token|api[_-]?key|access[_-]?key|"
     r"private[_-]?key|credential)(?:s|_id)?$"
@@ -94,15 +120,16 @@ def validate_relative_path(value, location: str, field: str) -> Path:
     return Path(value)
 
 
-def scan_credentials(node, location: str) -> None:
+def scan_credentials(node, location: str, allowed_containers=frozenset()) -> None:
     if isinstance(node, dict):
         for key, value in node.items():
-            if isinstance(key, str) and CREDENTIAL_KEY.match(key):
+            if (isinstance(key, str) and key not in allowed_containers
+                    and CREDENTIAL_KEY.match(key)):
                 fail(location, f"credential-like field is not allowed in a definition: {key}")
-            scan_credentials(value, location)
+            scan_credentials(value, location, allowed_containers)
     elif isinstance(node, list):
         for item in node:
-            scan_credentials(item, location)
+            scan_credentials(item, location, allowed_containers)
 
 
 def validate_auth(auth, location: str) -> None:
@@ -144,15 +171,124 @@ def validate_auth(auth, location: str) -> None:
         unused.remove(match[1])
 
 
+def reject_forbidden_keys(keys, location: str, subject: str) -> None:
+    forbidden = sorted(key for key in keys if key in FORBIDDEN_MANIFEST_KEYS)
+    if forbidden:
+        fail(location, f"{subject} must not declare command, script, argument, "
+             f"environment, or download fields: {', '.join(forbidden)}")
+
+
+def validate_plugin(plugin, location: str) -> None:
+    if not isinstance(plugin, dict):
+        fail(location, "plugin must be a mapping")
+    extra = set(plugin) - {"id", "version"}
+    reject_forbidden_keys(extra, location, "plugin")
+    if extra:
+        fail(location, "plugin must declare exactly an id and a version")
+    for field in ("id", "version"):
+        if field not in plugin:
+            fail(location, f"plugin is missing required field: {field}")
+    if not CONNECTOR_ID.match(str(plugin["id"])):
+        fail(location, "plugin id must match " + CONNECTOR_ID.pattern)
+    if not VERSION.match(str(plugin["version"])):
+        fail(location, "plugin version must be an exact three-part number "
+             "(floating versions are not allowed)")
+
+
+def validate_config(fields, location: str) -> None:
+    if not isinstance(fields, list) or not fields:
+        fail(location, "config must be a non-empty list of typed fields")
+    seen = set()
+    for field in fields:
+        if not isinstance(field, dict):
+            fail(location, "config field must be a mapping")
+        extra = set(field) - {"name", "type", "values", "default"}
+        reject_forbidden_keys(extra, location, "config field")
+        if extra:
+            fail(location, "config field supports only name, type, values, and default")
+        for required in ("name", "type"):
+            if required not in field:
+                fail(location, f"config field is missing required key: {required}")
+        name, kind = field["name"], field["type"]
+        if (not isinstance(name, str) or not IDENTIFIER.fullmatch(name)
+                or name in seen or name in RESERVED_FIELDS):
+            fail(location, "invalid, reserved, or duplicate config field name")
+        seen.add(name)
+        if kind not in CONFIG_TYPES:
+            fail(location, f"unknown config field type {kind!r} (allowed: {sorted(CONFIG_TYPES)})")
+        values = field.get("values")
+        if kind == "enum":
+            if (not isinstance(values, list) or not values
+                    or any(not isinstance(value, str) or not value.strip() for value in values)
+                    or len(set(values)) != len(values)):
+                fail(location, f"enum config field {name!r} must declare unique non-empty values")
+        elif values not in (None, ""):
+            fail(location, f"config field {name!r} must declare values only for enum type")
+        if "default" in field:
+            default = field["default"]
+            require_text(default, location, "config field default")
+            if kind == "boolean" and default not in ("true", "false"):
+                fail(location, f"boolean config field {name!r} default must be true or false")
+            if kind == "integer" and not INTEGER.fullmatch(default):
+                fail(location, f"integer config field {name!r} default must be an integer")
+            if kind == "enum" and default not in values:
+                fail(location, f"enum config field {name!r} default must be one of its values")
+
+
+def validate_credential_slots(slots, location: str) -> None:
+    if not isinstance(slots, list) or not slots:
+        fail(location, "credentials must be a non-empty list of slots")
+    seen = set()
+    for slot in slots:
+        if not isinstance(slot, dict):
+            fail(location, "credential slot must be a mapping")
+        extra = set(slot) - {"name", "sensitive"}
+        reject_forbidden_keys(extra, location, "credential slot")
+        if extra:
+            fail(location, "credential slot supports only name and sensitive")
+        for required in ("name", "sensitive"):
+            if required not in slot:
+                fail(location, f"credential slot is missing required key: {required}")
+        name = slot["name"]
+        if (not isinstance(name, str) or not IDENTIFIER.fullmatch(name)
+                or slot["sensitive"] != "true" or name in seen or name in RESERVED_FIELDS):
+            fail(location, "invalid, reserved, or duplicate credential slot")
+        seen.add(name)
+
+
+def validate_permissions(permissions, location: str) -> None:
+    if not isinstance(permissions, list) or not permissions:
+        fail(location, "permissions must be a non-empty list")
+    seen = set()
+    for permission in permissions:
+        require_text(permission, location, "permissions item")
+        if permission not in KNOWN_PERMISSIONS:
+            fail(location, f"unknown permission {permission!r} (allowed: {sorted(KNOWN_PERMISSIONS)})")
+        if permission in seen:
+            fail(location, f"duplicate permission: {permission}")
+        seen.add(permission)
+
+
 def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
     location = f"connectors/{connector_id}/{version}/connector.yaml"
     if not isinstance(manifest, dict):
         fail(location, "manifest must be a mapping")
-    unknown = sorted(set(manifest) - MANIFEST_KEYS)
+    if manifest.get("protocol") not in PROTOCOLS:
+        protocol = manifest.get("protocol")
+        if isinstance(protocol, str) and protocol:
+            fail(location, f"unsupported protocol {protocol!r} (allowed: {sorted(PROTOCOLS)})")
+        fail(location, f"protocol must be one of {sorted(PROTOCOLS)}")
+    allowed = OPENAPI_MANIFEST_KEYS if manifest["protocol"] == "openapi3" else MCP_MANIFEST_KEYS
+    unknown = sorted(set(manifest) - allowed)
+    reject_forbidden_keys(unknown, location, "manifest")
     if unknown:
         fail(location, f"unknown manifest fields: {', '.join(unknown)}")
-    for field in ("formatVersion", "id", "version", "name", "summary", "protocol",
-                  "baseUrl", "apiSchema", "auth", "requires"):
+    required = ["formatVersion", "id", "version", "name", "summary", "protocol", "requires"]
+    if manifest["protocol"] == "openapi3":
+        required += ["baseUrl", "apiSchema", "auth"]
+    else:
+        required += ["transport", "plugin"]
+    for field in required:
         if field not in manifest:
             fail(location, f"missing required field: {field}")
     if manifest["formatVersion"] != str(FORMAT_VERSION):
@@ -167,22 +303,30 @@ def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
         fail(location, "version must be a stable three-part number")
     require_text(manifest["name"], location, "name")
     require_text(manifest["summary"], location, "summary")
-    if manifest["protocol"] not in PROTOCOLS:
-        fail(location, f"unsupported protocol {manifest['protocol']!r} (allowed: {sorted(PROTOCOLS)})")
-    require_text(manifest["baseUrl"], location, "baseUrl")
-    if not BASE_URL.match(manifest["baseUrl"]):
-        fail(location, "baseUrl must be an https:// URL restricted to the catalog character set")
-    validate_relative_path(manifest["apiSchema"], location, "apiSchema")
-    if manifest["apiSchema"] == "connector.yaml":
-        fail(location, "apiSchema must not reference the manifest itself")
+    if manifest["protocol"] == "openapi3":
+        require_text(manifest["baseUrl"], location, "baseUrl")
+        if not BASE_URL.match(manifest["baseUrl"]):
+            fail(location, "baseUrl must be an https:// URL restricted to the catalog character set")
+        validate_relative_path(manifest["apiSchema"], location, "apiSchema")
+        if manifest["apiSchema"] == "connector.yaml":
+            fail(location, "apiSchema must not reference the manifest itself")
+        validate_auth(manifest["auth"], location)
+    else:
+        if manifest["transport"] not in TRANSPORTS:
+            fail(location, f"unsupported transport {manifest['transport']!r} (allowed: {sorted(TRANSPORTS)})")
+        validate_plugin(manifest["plugin"], location)
+        if "config" in manifest:
+            validate_config(manifest["config"], location)
+        if "credentials" in manifest:
+            validate_credential_slots(manifest["credentials"], location)
+        if "permissions" in manifest:
+            validate_permissions(manifest["permissions"], location)
     description = manifest.get("description", "README.md")
     validate_relative_path(description, location, "description")
     if description == "connector.yaml":
         fail(location, "description must not reference the manifest itself")
     if "icon" in manifest:
         validate_relative_path(manifest["icon"], location, "icon")
-
-    validate_auth(manifest["auth"], location)
 
     requires = manifest["requires"]
     if not isinstance(requires, dict):
@@ -202,7 +346,11 @@ def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
         if capability in seen:
             fail(location, f"duplicate capability: {capability}")
         seen.add(capability)
-    scan_credentials(manifest, location)
+    if manifest["protocol"] == "mcp" and not MCP_REQUIRED_CAPABILITIES <= seen:
+        fail(location, f"mcp definitions must require the capabilities "
+             f"{sorted(MCP_REQUIRED_CAPABILITIES)}")
+    scan_credentials(manifest, location,
+                     {"credentials"} if manifest["protocol"] == "mcp" else frozenset())
 
 
 def validate_api_schema(document, location: str) -> None:
@@ -249,8 +397,9 @@ def validate_version_dir(version_dir: Path, connector_id: str, version: str) -> 
     manifest = YAML.parse_file(manifest_path)
     validate_manifest(manifest, connector_id, version)
     description = manifest.get("description", "README.md")
-    api_schema = manifest["apiSchema"]
-    declared = {"connector.yaml", str(description), str(api_schema)}
+    api_schema = manifest["apiSchema"] if manifest["protocol"] == "openapi3" else None
+    declared = {"connector.yaml", str(description)}
+    declared.update({str(api_schema)} if api_schema else set())
     if "icon" in manifest:
         declared.add(str(manifest["icon"]))
     for reference in declared - {"connector.yaml"}:
@@ -265,8 +414,9 @@ def validate_version_dir(version_dir: Path, connector_id: str, version: str) -> 
         relative = path.relative_to(version_dir).as_posix()
         if relative not in declared:
             fail(f"{location}/{relative}", "file is not declared by connector.yaml")
-    schema_document = YAML.parse_file(version_dir / str(api_schema))
-    validate_api_schema(schema_document, f"{location}/{api_schema}")
+    if api_schema:
+        schema_document = YAML.parse_file(version_dir / str(api_schema))
+        validate_api_schema(schema_document, f"{location}/{api_schema}")
     return manifest
 
 

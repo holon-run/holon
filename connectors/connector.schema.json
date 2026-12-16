@@ -2,118 +2,214 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://holon.run/connectors/connector.schema.json",
   "title": "Holon connector manifest (format v1)",
-  "description": "Declarative connector definition checked into connectors/<id>/<version>/connector.yaml. Distributes data only: no executable code, no commands, no credentials.",
+  "description": "Declarative connector definition checked into connectors/<id>/<version>/connector.yaml. Protocol-specific: an openapi3 definition targets an HTTP service; an mcp definition targets a stdio plugin that the client resolves through its built-in audited mapping. Distributes data only: no executable code, no commands, no arguments, no download URLs, no environment variables, no credentials, no floating versions.",
   "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "formatVersion",
-    "id",
-    "version",
-    "name",
-    "summary",
-    "protocol",
-    "baseUrl",
-    "apiSchema",
-    "auth",
-    "requires"
+  "oneOf": [
+    { "$ref": "#/$defs/openapi3Manifest" },
+    { "$ref": "#/$defs/mcpManifest" }
   ],
-  "properties": {
+  "$defs": {
     "formatVersion": {
       "const": 1,
       "description": "Manifest format version, tracked separately from the connector package version."
     },
-    "id": {
+    "connectorId": {
       "type": "string",
       "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
       "description": "Connector id; must equal the connectors/<id> directory name."
     },
-    "version": {
+    "packageVersion": {
       "type": "string",
       "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
       "description": "Stable three-part package version; must equal the version directory name. A released version is immutable."
     },
-    "name": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Human-readable service name."
-    },
-    "summary": {
-      "type": "string",
-      "minLength": 1,
-      "description": "One-line summary of the service."
-    },
-    "description": {
+    "name": { "type": "string", "minLength": 1, "description": "Human-readable service name." },
+    "summary": { "type": "string", "minLength": 1, "description": "One-line summary of the service." },
+    "descriptionFile": {
       "type": "string",
       "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
       "default": "README.md",
       "description": "Relative path of the human-readable description file inside the version directory. Must stay inside the package."
-    },
-    "protocol": {
-      "enum": ["openapi3"],
-      "description": "Client protocol the definition targets. First catalog release supports single-document OpenAPI 3 only."
-    },
-    "baseUrl": {
-      "type": "string",
-      "pattern": "^https://[a-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?$",
-      "description": "Target service address. HTTPS only."
-    },
-    "apiSchema": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
-      "description": "Relative path of the OpenAPI 3 document inside the version directory. External $ref is not allowed."
     },
     "icon": {
       "type": "string",
       "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
       "description": "Optional icon file inside the version directory."
     },
-    "auth": {
-      "oneOf": [
-        {
-          "type": "object", "additionalProperties": false, "required": ["type"],
-          "properties": { "type": { "enum": ["none", "bearer", "basic"] } }
+    "sensitiveName": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$",
+      "not": { "enum": ["secret", "material", "token", "username", "password", "access_token", "refresh_token"] }
+    },
+    "capabilities": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": ["http", "openapi3", "mcp", "mcp-stdio"],
+        "description": "Client capability required to use this connector."
+      }
+    },
+    "openapi3Manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["formatVersion", "id", "version", "name", "summary", "protocol", "baseUrl", "apiSchema", "auth", "requires"],
+      "properties": {
+        "formatVersion": { "$ref": "#/$defs/formatVersion" },
+        "id": { "$ref": "#/$defs/connectorId" },
+        "version": { "$ref": "#/$defs/packageVersion" },
+        "name": { "$ref": "#/$defs/name" },
+        "summary": { "$ref": "#/$defs/summary" },
+        "description": { "$ref": "#/$defs/descriptionFile" },
+        "icon": { "$ref": "#/$defs/icon" },
+        "protocol": {
+          "const": "openapi3",
+          "description": "Client protocol the definition targets: a single-document OpenAPI 3 HTTP service."
         },
-        {
-          "type": "object", "additionalProperties": false, "required": ["type", "fields", "headers"],
-          "properties": {
-            "type": { "const": "headers" },
-            "fields": {
-              "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
-              "items": {
-                "type": "object", "additionalProperties": false, "required": ["name", "sensitive"],
-                "properties": {
-                  "name": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$", "not": { "enum": ["secret", "material", "token", "username", "password", "access_token", "refresh_token"] } },
-                  "sensitive": { "const": true }
-                }
-              }
+        "baseUrl": {
+          "type": "string",
+          "pattern": "^https://[a-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?$",
+          "description": "Target service address. HTTPS only."
+        },
+        "apiSchema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
+          "description": "Relative path of the OpenAPI 3 document inside the version directory. External $ref is not allowed."
+        },
+        "auth": {
+          "oneOf": [
+            {
+              "type": "object", "additionalProperties": false, "required": ["type"],
+              "properties": { "type": { "enum": ["none", "bearer", "basic"] } }
             },
-            "headers": {
-              "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
-              "items": {
-                "type": "object", "additionalProperties": false, "required": ["name", "template"],
-                "properties": {
-                  "name": { "type": "string", "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$" },
-                  "template": { "type": "string", "pattern": "^(Bearer )?\\{\\{[A-Za-z][A-Za-z0-9_]{0,63}\\}\\}$" }
+            {
+              "type": "object", "additionalProperties": false, "required": ["type", "fields", "headers"],
+              "properties": {
+                "type": { "const": "headers" },
+                "fields": {
+                  "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+                  "items": {
+                    "type": "object", "additionalProperties": false, "required": ["name", "sensitive"],
+                    "properties": {
+                      "name": { "$ref": "#/$defs/sensitiveName" },
+                      "sensitive": { "const": true }
+                    }
+                  }
+                },
+                "headers": {
+                  "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+                  "items": {
+                    "type": "object", "additionalProperties": false, "required": ["name", "template"],
+                    "properties": {
+                      "name": { "type": "string", "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$" },
+                      "template": { "type": "string", "pattern": "^(Bearer )?\\{\\{[A-Za-z][A-Za-z0-9_]{0,63}\\}\\}$" }
+                    }
+                  }
                 }
               }
             }
-          }
+          ]
+        },
+        "requires": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["capabilities"],
+          "properties": { "capabilities": { "$ref": "#/$defs/capabilities" } }
         }
-      ]
+      }
     },
-    "requires": {
+    "mcpManifest": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["capabilities"],
+      "required": ["formatVersion", "id", "version", "name", "summary", "protocol", "transport", "plugin", "requires"],
       "properties": {
-        "capabilities": {
+        "formatVersion": { "$ref": "#/$defs/formatVersion" },
+        "id": { "$ref": "#/$defs/connectorId" },
+        "version": { "$ref": "#/$defs/packageVersion" },
+        "name": { "$ref": "#/$defs/name" },
+        "summary": { "$ref": "#/$defs/summary" },
+        "description": { "$ref": "#/$defs/descriptionFile" },
+        "icon": { "$ref": "#/$defs/icon" },
+        "protocol": {
+          "const": "mcp",
+          "description": "Client protocol the definition targets: an MCP server started locally by the host."
+        },
+        "transport": {
+          "const": "stdio",
+          "description": "Only stdio transport in format v1. The host launches the verified local plugin itself; the catalog never declares a command, script, arguments, download URL, or environment."
+        },
+        "plugin": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "version"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+              "description": "Trusted plugin id. Only the client's built-in audited mapping may resolve id + version into a verified local plugin and fixed startup arguments."
+            },
+            "version": {
+              "type": "string",
+              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+              "description": "Exact plugin version. Distinct from the definition version; floating versions are not allowed."
+            }
+          }
+        },
+        "config": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
+          "description": "Typed configuration fields. Allowed keys are additionally constrained by the host's audited mapping.",
           "items": {
-            "enum": ["http", "openapi3"],
-            "description": "Client capability required to use this connector."
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "type"],
+            "properties": {
+              "name": { "$ref": "#/$defs/sensitiveName" },
+              "type": { "enum": ["string", "integer", "boolean", "enum"] },
+              "values": {
+                "type": "array", "minItems": 1, "uniqueItems": true,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "default": { "type": "string", "minLength": 1 }
+            },
+            "if": { "properties": { "type": { "const": "enum" } } },
+            "then": { "required": ["values"] },
+            "else": { "not": { "required": ["values"] } }
           }
+        },
+        "credentials": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "Credential slots declare names only. Values live in host credential profiles referenced at configuration time and are never distributed by the catalog.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "sensitive"],
+            "properties": {
+              "name": { "$ref": "#/$defs/sensitiveName" },
+              "sensitive": { "const": true }
+            }
+          }
+        },
+        "permissions": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "MCP feature areas the plugin requires. Changes across versions must be re-confirmed by the operator.",
+          "items": { "enum": ["tools", "resources", "prompts"] }
+        },
+        "requires": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["capabilities"],
+          "properties": { "capabilities": { "$ref": "#/$defs/capabilities" } },
+          "allOf": [
+            { "properties": { "capabilities": { "contains": { "const": "mcp" } } } },
+            { "properties": { "capabilities": { "contains": { "const": "mcp-stdio" } } } }
+          ],
+          "description": "An mcp definition must require the mcp and mcp-stdio client capabilities."
         }
       }
     }
