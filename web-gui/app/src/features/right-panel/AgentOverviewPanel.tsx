@@ -48,7 +48,7 @@ interface AgentOverviewPanelProps {
   onOpenTask: (task: TaskSummary) => void;
   onOpenConversation?: (target: TaskTargetRef) => void;
   onRefreshAgentSkills: () => void;
-  onDisableAgentSkill: (name: string) => void;
+  onDisableAgentSkill?: (name: string) => void;
   onOpenSkill: (skillId: string) => void;
   onOpenSkillManager: () => void;
   connection?: RuntimeConnection;
@@ -75,7 +75,7 @@ function AgentSkillItem({
 }: {
   skill: SkillCatalogEntry;
   disabled?: boolean;
-  onDisable: (name: string) => void;
+  onDisable?: (name: string) => void;
   onOpen: (skillId: string) => void;
 }) {
   const { t } = useTranslation();
@@ -89,7 +89,7 @@ function AgentSkillItem({
         </div>
         <small>{cleanSkillDescription(skill.description) || skill.path || skill.name}</small>
       </button>
-      {canDisable ? (
+      {canDisable && onDisable ? (
         <div className="agent-skill-row-actions">
           <button type="button" disabled={disabled} onClick={() => onDisable(skill.name)}>
             {t("rightPanel.disable")}
@@ -107,7 +107,7 @@ function ManageAgentSkillItem({
 }: {
   skill: SkillCatalogEntry;
   disabled?: boolean;
-  onEnable: (name: string) => void;
+  onEnable?: (name: string) => void;
 }) {
   const { t } = useTranslation();
   return (
@@ -117,11 +117,13 @@ function ManageAgentSkillItem({
         <StatusBadge className="state-chip" kind="connection" value={skill.scope} showLabel />
       </div>
       <small>{cleanSkillDescription(skill.description) || skill.skillId}</small>
-      <div className="agent-skill-row-actions">
-        <button type="button" disabled={disabled} onClick={() => onEnable(skill.name)}>
-          {t("rightPanel.enable")}
-        </button>
-      </div>
+      {onEnable ? (
+        <div className="agent-skill-row-actions">
+          <button type="button" disabled={disabled} onClick={() => onEnable(skill.name)}>
+            {t("rightPanel.enable")}
+          </button>
+        </div>
+      ) : null}
     </li>
   );
 }
@@ -889,7 +891,7 @@ export function AgentSkillManagerPanel({
   skillCatalogLoading?: boolean;
   availableSkillCatalogLoading?: boolean;
   onRefreshAvailableSkills: () => void;
-  onEnableAgentSkill: (name: string) => void;
+  onEnableAgentSkill?: (name: string) => void;
 }) {
 
   const { t } = useTranslation();  const [skillQuery, setSkillQuery] = useState("");

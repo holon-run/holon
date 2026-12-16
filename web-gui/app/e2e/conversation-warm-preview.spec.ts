@@ -239,6 +239,15 @@ for (const result of ["available", "reloaded", "offline", "forbidden", "missing"
           if (width > 760) {
             await toggle.click();
             await expect(page.locator(".side-panel")).toBeVisible();
+            // Same roster entry, but only the stopped case has released admission.
+            const overview = page.locator(".side-panel .agent-overview-stack");
+            await expect(overview).toBeVisible();
+            if (result === "available") {
+              await expect(overview.locator(".lifecycle-btn, .agent-rename-toggle, .agent-skill-row-actions")).toHaveCount(0);
+            } else {
+              await expect(overview.locator(".lifecycle-start")).toHaveCount(1);
+              await expect(overview.locator(".lifecycle-delete")).toHaveCount(1);
+            }
             await assertNoticeAlignment();
             await toggle.click();
             await expect(page.locator(".side-panel")).not.toBeVisible();

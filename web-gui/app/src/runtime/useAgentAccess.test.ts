@@ -30,6 +30,7 @@ vi.mock("./agent-presentation-cache", async (original) => ({
 import { RuntimeHttpError } from "./client";
 import { ConversationHttpError } from "@holon/conversation-sdk";
 import { useAgentAccess } from "./useAgentAccess";
+import type { RuntimeStoreState } from "./runtime-store";
 import { AGENT_ACCESS_KEEP_ALIVE, agentAccessRejection, agentAccessRecordCount, clearAgentAccessRecords } from "./agent-access-records";
 import { acquireConversationScope, disposeAllConversationScopes, resolveConversationScopeKey, useConversationScopeStore } from "./conversation-scope-store";
 
@@ -107,6 +108,29 @@ afterEach(() => {
 });
 
 describe("route-selected agent admission", () => {
+  const runtime = () => ({
+    bootstrap: { connection: mocks.connection, agents: [] }, currentUser: mocks.user, currentUserLoaded: mocks.userLoaded,
+  } as unknown as RuntimeStoreState);
+
+  it("binds management to live admission even for a child outside the roster", async () => {
+    await render();
+    const target = current.management!;
+    expect(target.isAdmitted(runtime())).toBe(true);
+    mocks.user = { ...mocks.user, userId: "bob" };
+    expect(target.isAdmitted(runtime())).toBe(false);
+    mocks.user = { ...mocks.user, userId: "alice" };
+    await render("other");
+    await render();
+    expect(current.management?.isAdmitted(runtime())).toBe(true);
+    expect(target.isAdmitted(runtime())).toBe(false);
+    const fresh = current.management!;
+    act(() => {
+      current.rejectInput(new RuntimeHttpError("POST", "/input", 403));
+      expect(fresh.isAdmitted(runtime())).toBe(false);
+    });
+    expect(current.management).toBeUndefined();
+  });
+
   const reconciliationPending = () => new RuntimeHttpError("GET", "/state", 503,
     "Reconciliation pending", "agent_reconciliation_pending");
 
@@ -116,6 +140,7 @@ describe("route-selected agent admission", () => {
     expect(current.status).toBe("error");
     expect(current.agent).toBeUndefined();
     expect(current.historyRead).toEqual({ agentId: "private-child", incarnation: 1 });
+    expect(current.management).toBeUndefined();
     expect(mocks.persist).not.toHaveBeenCalled();
     mocks.state.mockResolvedValue({ id: "private-child", incarnation: 1 });
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
@@ -245,6 +270,7 @@ describe("route-selected agent admission", () => {
       expect(current.status).toBe("available");
       expect(current.agent?.acceptsInput).toBe(true);
       expect(current.error).toBeTruthy();
+      expect(current.management?.isAdmitted(runtime())).toBe(true);
       withChild(childDetail());
       await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
       expect(current.status).toBe("available");
@@ -314,6 +340,7 @@ describe("route-selected agent admission", () => {
     await render();
     expect(current.status).toBe("revalidating");
     expect(current.agent?.name).toBe("Cached child");
+    expect(current.management).toBeUndefined();
     expect(current.agent?.acceptsInput).toBe(false);
     expect(mocks.identity).toHaveBeenCalledTimes(1);
     expect(mocks.state).toHaveBeenCalledTimes(1);

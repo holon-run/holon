@@ -45,8 +45,8 @@ interface RightSidePanelProps {
   onOpenConversation?: (target: TaskTargetRef) => void;
   onRefreshAgentSkills: () => void;
   onRefreshAvailableSkills: (options?: { force?: boolean }) => void;
-  onEnableAgentSkill: (name: string) => void;
-  onDisableAgentSkill: (name: string) => void;
+  onEnableAgentSkill?: (name: string) => void;
+  onDisableAgentSkill?: (name: string) => void;
   onOpenSkill: (skillId: string) => void;
   onOpenConnectorSettings?: () => void;
   onShowAgentOverview: () => void;

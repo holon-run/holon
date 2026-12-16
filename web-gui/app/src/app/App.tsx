@@ -1251,12 +1251,10 @@ export function App() {
     ? (sidebarRoster.displayNameById.get(sidebarKbActiveTarget.agentId) ?? sidebarKbActiveTarget.agentId)
     : "";
 
-  const canManageSelectedAgent = Boolean(
-    selectedAgent
-    && (agentAccess.status === "available" || rosterAgent?.id === selectedAgent.id)
-    && agentAccess.historyRead === undefined
-    && selectedAgent.lifecycle.toLowerCase() !== "deleted",
-  );
+  const management = selectedAgent && agentAccess.management?.agentId === selectedAgent.id
+    && agentAccess.management.incarnation === selectedAgent.incarnation
+    && selectedAgent.lifecycle.toLowerCase() !== "deleted"
+    ? agentAccess.management : undefined;
 
   return (
     <div
@@ -1827,9 +1825,9 @@ export function App() {
             key={activeAgent.id}
             agent={activeAgent}
             sendDisabledReason={sendDisabledReason}
-            onStartAgent={inputStopped && !inputInitializing && rosterAgent?.id === activeAgent.id
+            onStartAgent={management && inputStopped && !inputInitializing && rosterAgent?.id === activeAgent.id
               && rosterAgent.incarnation === activeAgent.incarnation
-              ? () => controlAgent(activeAgent.id, "start") : undefined}
+              ? () => controlAgent(management, "start") : undefined}
             parentAgentId={agentAccess.parentAgentId ?? fromAgentParam}
             parentAgentName={resolveAgentDisplayName(agentAccess.parentAgentId ?? fromAgentParam, sidebarRoster.displayNameById)}
             parentTaskId={agentAccess.parentTaskId}
@@ -2071,12 +2069,13 @@ export function App() {
           width={panelLayout.width}
           onResize={panelLayout.resizePanel}
           agent={selectedAgent}
-          onControlAgent={canManageSelectedAgent ? async (action) => { await controlAgent(selectedAgent.id, action); } : undefined}
-          onDeleteAgent={canManageSelectedAgent ? async () => {
-            await deleteAgent(selectedAgent.id, true);
-            pushBrowserRoute("dashboard");
+          onControlAgent={management ? (action) => controlAgent(management, action) : undefined}
+          onDeleteAgent={management ? async () => {
+            if (await deleteAgent(management, true) && useRuntimeStore.getState().route === "dashboard") {
+              pushBrowserRoute("dashboard");
+            }
           } : undefined}
-          onRenameAgent={isAgentRenameable(selectedAgent) ? async (name) => { await renameAgentAction(selectedAgent.id, name); } : undefined}
+          onRenameAgent={management && isAgentRenameable(selectedAgent) ? (name) => renameAgentAction(management, name) : undefined}
           connection={bootstrap.connection}
           skillCatalog={agentSkillCatalog}
           availableSkillCatalog={skillCatalog}
@@ -2106,12 +2105,8 @@ export function App() {
           onRefreshAvailableSkills={(options) => {
             void refreshSkillCatalog(options);
           }}
-          onEnableAgentSkill={(name) => {
-            void enableAgentSkill(selectedAgent.id, name);
-          }}
-          onDisableAgentSkill={(name) => {
-            void disableAgentSkill(selectedAgent.id, name);
-          }}
+          onEnableAgentSkill={management ? (name) => { void enableAgentSkill(management, name); } : undefined}
+          onDisableAgentSkill={management ? (name) => { void disableAgentSkill(management, name); } : undefined}
           onOpenSkill={(skillId) => navigateSkill(skillId, selectedAgent.id)}
           onOpenConnectorSettings={() => openSettingsTab("connectors")}
           onShowAgentOverview={showAgentOverview}

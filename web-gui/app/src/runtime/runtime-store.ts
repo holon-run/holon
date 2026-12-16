@@ -375,6 +375,23 @@ export interface FoldedSubagentsState {
   error?: string;
 }
 
+interface AgentManagementTarget {
+  agentId: string;
+  incarnation: number;
+  isAdmitted: (state: RuntimeStoreState) => boolean;
+}
+
+function isCurrentManagementTarget(state: RuntimeStoreState, target: AgentManagementTarget): boolean {
+  if (!target || state.route !== "agent" || state.selectedAgentId !== target.agentId) return false;
+  const roster = state.bootstrap.agents.find((agent) => agent.id === target.agentId);
+  const detail = state.sessionsByAgentId[target.agentId]?.detail?.agent;
+  // An admitted supervised child need not appear in the roster. A conflicting identity is different.
+  return [roster, detail].every((agent) => !agent || (
+    agent.id === target.agentId && (agent.incarnation === undefined || agent.incarnation === target.incarnation)
+    && agent.lifecycle.toLowerCase() !== "deleted"
+  )) && target.isAdmitted(state);
+}
+
 export interface RuntimeStoreState {
   route: RouteKey;
   selectedAgentId: string;
@@ -510,8 +527,8 @@ export interface RuntimeStoreState {
   dismissSkillJob: (jobId: string) => void;
   checkSkillCatalog: (name?: string) => Promise<boolean>;
   refreshAgentSkillCatalog: (agentId: string | undefined, options?: { force?: boolean }) => Promise<void>;
-  enableAgentSkill: (agentId: string | undefined, name: string) => Promise<boolean>;
-  disableAgentSkill: (agentId: string | undefined, name: string) => Promise<boolean>;
+  enableAgentSkill: (target: AgentManagementTarget, name: string) => Promise<boolean>;
+  disableAgentSkill: (target: AgentManagementTarget, name: string) => Promise<boolean>;
   refreshCredentialStore: () => Promise<void>;
   setCredential: (profile: string, kind: string, material: string, options?: SetCredentialOptions) => Promise<CredentialMutationResult | undefined>;
   deleteCredential: (profile: string) => Promise<void>;
@@ -533,9 +550,9 @@ export interface RuntimeStoreState {
   refreshAgentAcpModels: (agentId: string) => Promise<void>;
   setAgentModel: (agentId: string | undefined, model: string, reasoningEffort?: string, serviceTier?: string) => Promise<void>;
   clearAgentModel: (agentId: string | undefined) => Promise<void>;
-  controlAgent: (agentId: string | undefined, action: AgentControlAction) => Promise<void>;
-  deleteAgent: (agentId: string | undefined, cascadeSupervisedChildren?: boolean) => Promise<void>;
-  renameAgent: (agentId: string | undefined, name: string) => Promise<void>;
+  controlAgent: (target: AgentManagementTarget, action: AgentControlAction) => Promise<void>;
+  deleteAgent: (target: AgentManagementTarget, cascadeSupervisedChildren?: boolean) => Promise<boolean>;
+  renameAgent: (target: AgentManagementTarget, name: string) => Promise<void>;
   loadFoldedSubagents: (rootAgentId: string, options?: { append?: boolean; refresh?: boolean; limit?: number }) => Promise<void>;
   clearFoldedSubagentsForRoot: (rootAgentId: string) => void;
   /** Operator-triggered per-agent sync retry over the roster HTTP cycle (#3808 slice 2). */
@@ -3029,8 +3046,9 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     ? refreshSkillCatalogResource(set, get, agentId, options)
     : Promise.resolve(),
 
-  enableAgentSkill: async (agentId, name) => {
-    if (!agentId) return false;
+  enableAgentSkill: async (target, name) => {
+    if (!isCurrentManagementTarget(get(), target)) return false;
+    const { agentId } = target;
     const request = captureClientRequest();
     const scopeKey = skillCatalogScopeKey(get(), agentId);
     set((state) => ({
@@ -3065,8 +3083,9 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
   },
 
-  disableAgentSkill: async (agentId, name) => {
-    if (!agentId) return false;
+  disableAgentSkill: async (target, name) => {
+    if (!isCurrentManagementTarget(get(), target)) return false;
+    const { agentId } = target;
     const request = captureClientRequest();
     const scopeKey = skillCatalogScopeKey(get(), agentId);
     set((state) => ({
@@ -3874,25 +3893,30 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
     }
   },
 
-  controlAgent: async (agentId, action) => {
-    if (!agentId) return;
+  controlAgent: async (target, action) => {
+    if (!isCurrentManagementTarget(get(), target)) return;
+    const { agentId } = target;
     const request = captureClientRequest();
+    const current = () => isCurrentClientRequest(request) && isCurrentManagementTarget(get(), target);
     try {
       await request.client.controlAgent(agentId, action);
-      if (!isCurrentClientRequest(request)) return;
+      if (!current()) return;
       refreshSelectedAgentResources(agentId);
       await get().refreshBootstrap({ background: true });
     } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
+      if (!current()) return;
       throw error;
     }
   },
-  renameAgent: async (agentId, name) => {
-    if (!agentId) return;
+  renameAgent: async (target, name) => {
+    if (!isCurrentManagementTarget(get(), target)) return;
+    const { agentId } = target;
     const request = captureClientRequest();
+    const current = () => isCurrentClientRequest(request) && isCurrentManagementTarget(get(), target);
     try {
       const detail = await request.client.renameAgent(agentId, name);
-      if (!isCurrentClientRequest(request)) return;
+      if (!current()) return;
+      if (detail?.identity?.incarnation !== undefined && detail.identity.incarnation !== target.incarnation) return;
       const nextName = detail?.identity?.name === null ? undefined : (detail?.identity?.name ?? name.trim());
       const nextCanRename = detail?.identity?.can_rename;
       patchAgentAccessIdentity(agentId, {
@@ -3942,6 +3966,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
         };
       });
       if (!refreshSelectedAgentResources(agentId)) await get().refreshAgentState(agentId);
+      if (!current()) return;
       if (get().discovery.mode === "authoritative") {
         // The authoritative roster owns the displayed identity; one snapshot
         // refresh applies the new name (and any concurrent roster change).
@@ -3950,7 +3975,7 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
         await get().refreshBootstrap({ background: true });
       }
     } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
+      if (!current()) return;
       throw error;
     }
   },
@@ -4043,13 +4068,16 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
       return { foldedSubagentsByRootId: next };
     });
   },
-  deleteAgent: async (agentId, cascadeSupervisedChildren = true) => {
-    if (!agentId) return;
+  deleteAgent: async (target, cascadeSupervisedChildren = true) => {
+    if (!isCurrentManagementTarget(get(), target)) return false;
+    const { agentId } = target;
     const request = captureClientRequest();
+    const current = () => isCurrentClientRequest(request) && isCurrentManagementTarget(get(), target);
     try {
       await request.client.deleteAgent(agentId, cascadeSupervisedChildren);
-      if (!isCurrentClientRequest(request)) return;
+      if (!current()) return false;
       await agentSessionRepository.deleteCachedSession(agentId);
+      if (!current()) return false;
       set((state) => {
         const sessionsByAgentId = { ...state.sessionsByAgentId };
         const rosterActivityByAgentId = { ...state.rosterActivityByAgentId };
@@ -4080,6 +4108,10 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
           }
         }
         return {
+          selectedAgentId: "",
+          route: "dashboard",
+          rightPanelView: undefined,
+          rightPanelViewStack: [],
           sessionsByAgentId,
           rosterActivityByAgentId,
           ...(foldedChanged ? { foldedSubagentsByRootId: nextFolded } : {}),
@@ -4090,20 +4122,11 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
         // applies the deletion (and any concurrent roster change) atomically.
         globalSyncCoordinator.refreshRoster(get, set);
       } else {
-        await get().refreshBootstrap({ background: true });
+        void get().refreshBootstrap({ background: true });
       }
-      // If we deleted the currently selected agent, clean up and reset to dashboard
-      // so the UI doesn't stay on a stale agent page that errors on refresh.
-      if (get().selectedAgentId === agentId) {
-        set({
-          selectedAgentId: "",
-          route: "dashboard",
-          rightPanelView: undefined,
-          rightPanelViewStack: [],
-        });
-      }
+      return true;
     } catch (error) {
-      if (!isCurrentClientRequest(request)) return;
+      if (!current()) return false;
       throw error;
     }
   },

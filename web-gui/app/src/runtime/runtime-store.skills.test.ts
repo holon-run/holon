@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useRuntimeStore } from "./runtime-store";
 import type { AgentSummary } from "./types";
 
+const management = { agentId: "agent-a", incarnation: 1, isAdmitted: () => true };
 const initialState = useRuntimeStore.getState();
 const json = (body: unknown) => new Response(JSON.stringify(body), {
   headers: { "content-type": "application/json" },
@@ -78,6 +79,7 @@ describe("Skill catalog freshness and invalidation", () => {
     vi.stubGlobal("fetch", fetchMock);
     await useRuntimeStore.getState().setRuntimeConnection({ mode: "local" });
     useRuntimeStore.setState({
+      route: "agent",
       selectedAgentId: "agent-a",
       discovery: { mode: "authoritative", freshness: "fresh", retryAttempt: 0, identity: {
         runtimeId: "runtime-1", visibilityScopeId: "scope-1", eventLogEpoch: "epoch-1",
@@ -223,7 +225,7 @@ describe("Skill catalog freshness and invalidation", () => {
       await refreshBoth();
       await useRuntimeStore.getState().refreshAgentSkillCatalog("agent-b");
       const other = useRuntimeStore.getState().agentSkillCatalogByAgentId["agent-b"];
-      expect(await useRuntimeStore.getState()[method]("agent-a", "enabled")).toBe(true);
+      expect(await useRuntimeStore.getState()[method](management, "enabled")).toBe(true);
       expect([reads(), reads("agent-a"), reads("agent-b")]).toEqual([2, 2, 1]);
       expect(useRuntimeStore.getState().agentSkillCatalogByAgentId["agent-b"]).toBe(other);
     },
@@ -236,7 +238,7 @@ describe("Skill catalog freshness and invalidation", () => {
     const old = useRuntimeStore.getState().refreshAgentSkillCatalog("agent-a");
     await Promise.resolve();
     read = (agentId) => json(agentId ? { skills: [skill("after-write")] } : { catalog: [] });
-    expect(await useRuntimeStore.getState().enableAgentSkill("agent-a", "after-write")).toBe(true);
+    expect(await useRuntimeStore.getState().enableAgentSkill(management, "after-write")).toBe(true);
     finish(json({ skills: [skill("before-write")] }));
     await old;
     expect(reads("agent-a")).toBe(3);
@@ -246,7 +248,7 @@ describe("Skill catalog freshness and invalidation", () => {
   it("retains durable mutation success when its follow-up reads fail", async () => {
     await refreshBoth();
     read = () => new Response("offline", { status: 503 });
-    expect(await useRuntimeStore.getState().disableAgentSkill("agent-a", "enabled")).toBe(true);
+    expect(await useRuntimeStore.getState().disableAgentSkill(management, "enabled")).toBe(true);
     expect(useRuntimeStore.getState().skillCatalog.stale).toBe(true);
     expect(useRuntimeStore.getState().agentSkillCatalogByAgentId["agent-a"].stale).toBe(true);
   });
@@ -255,7 +257,7 @@ describe("Skill catalog freshness and invalidation", () => {
     await refreshBoth();
     let finish!: (response: Response) => void;
     write = () => new Promise<Response>((resolve) => { finish = resolve; });
-    const old = useRuntimeStore.getState().enableAgentSkill("agent-a", "enabled");
+    const old = useRuntimeStore.getState().enableAgentSkill(management, "enabled");
     setIncarnation(2);
     finish(json({ ok: true }));
     expect(await old).toBe(false);
@@ -265,7 +267,7 @@ describe("Skill catalog freshness and invalidation", () => {
   it("does not invalidate catalogs on a rejected mutation", async () => {
     await refreshBoth();
     write = () => new Response("rejected", { status: 403 });
-    expect(await useRuntimeStore.getState().enableAgentSkill("agent-a", "enabled")).toBe(false);
+    expect(await useRuntimeStore.getState().enableAgentSkill(management, "enabled")).toBe(false);
     expect([reads(), reads("agent-a")]).toEqual([1, 1]);
     expect(useRuntimeStore.getState().skillCatalog.stale).toBe(false);
   });
@@ -275,7 +277,7 @@ describe("Skill catalog freshness and invalidation", () => {
       await refreshBoth();
       let finish!: (response: Response) => void;
       write = () => new Promise<Response>((resolve) => { finish = resolve; });
-      const old = useRuntimeStore.getState()[method]("agent-a", "enabled");
+      const old = useRuntimeStore.getState()[method](management, "enabled");
       setIncarnation(2);
       await useRuntimeStore.getState().refreshAgentSkillCatalog("agent-a", { force: false });
       finish(new Response("old-incarnation rejected", { status: 403 }));
