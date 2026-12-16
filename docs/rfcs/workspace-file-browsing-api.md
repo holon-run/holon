@@ -247,6 +247,15 @@ registry rows, non-removed entries over tombstones, and canonical
 not a permanent content identity; path reuse after cleanup is outside this
 contract.
 
+When no registered root claims an absolute path, resolution also recognizes an
+existing linked Git worktree of a registered workspace. The worktree's `.git`
+file must point into that workspace anchor's `.git/worktrees` administration
+directory, and the admin `gitdir` file must point back to the worktree. The
+resolver returns the server-derived `git_worktree_root:<workspace_id>:<path>`
+root id, and file reads accept that id only after repeating the same Git
+metadata check. Removed registered roots still take precedence, and forged or
+missing worktree metadata keeps the existing unresolved/not-found behavior.
+
 ## Optional desktop integration
 
 `holon serve --desktop-integration` (also accepted by `daemon start/restart`)

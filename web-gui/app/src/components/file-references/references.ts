@@ -92,3 +92,25 @@ export function createHeadingSlugger(): (text: string) => string {
     return slug;
   };
 }
+
+export interface CodeLineRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * Parse GitHub-style line fragments such as `L12` or `L12-L34`. Non-line
+ * fragments (for example Markdown heading slugs) return null so callers keep
+ * the file open without treating them as errors.
+ */
+export function parseCodeLineFragment(fragment: string | undefined): CodeLineRange | null {
+  if (!fragment) return null;
+  const match = /^#?L(\d+)(?:-L?(\d+))?$/i.exec(fragment.trim());
+  if (!match) return null;
+  const first = Number.parseInt(match[1], 10);
+  const second = match[2] ? Number.parseInt(match[2], 10) : first;
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(second) || first < 1 || second < 1) {
+    return null;
+  }
+  return { start: Math.min(first, second), end: Math.max(first, second) };
+}

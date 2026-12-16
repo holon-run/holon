@@ -34,7 +34,7 @@ import { useFileIdentity } from "../../components/file-references/use-references
 import { createRuntimeClient } from "../../runtime/client";
 import { connectionLocation } from "../../runtime/connection-location";
 import { triggerBlobDownload, triggerHrefDownload } from "./download";
-import { buildPlainCodeHtml, normalizeShikiLineBreaks } from "./source-view";
+import { applyCodeLineHighlight, buildPlainCodeHtml, normalizeShikiLineBreaks } from "./source-view";
 
 interface FileBrowserPanelProps {
   agentId?: string;
@@ -480,6 +480,15 @@ function FileBrowserPanelView({ identity, agentId, workspaceId, executionRootId,
     () => (selectedFile?.content != null ? buildPlainCodeHtml(selectedFile.content) : ""),
     [selectedFile?.content],
   );
+
+  // Line fragments on code previews are best-effort: an inaccurate or
+  // out-of-range line still opens the file normally. The effect re-runs when
+  // async Shiki HTML replaces the plain fallback so highlights survive the swap.
+  useEffect(() => {
+    const container = contentScrollRef.current;
+    if (!container?.classList.contains("file-browser-code")) return;
+    applyCodeLineHighlight(container, fragment);
+  }, [fragment, selectedFile?.path, selectedFile?.content, highlightedHtml, plainCodeHtml, showRendered, isMarkdownFile]);
 
   const loadDir = useCallback(
     async (path: string) => {

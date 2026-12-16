@@ -5,7 +5,7 @@ import { useRuntimeStore } from "../runtime/runtime-store";
 import type { RuntimeCitation, WorkspaceFileLocation, ResolvedFileLocation } from "../runtime/types";
 import { collectMarkdownReferences, remarkFileReferences } from "./file-references/markdown";
 import { useFileIdentity, useReferences } from "./file-references/use-references";
-import { filePreviewUrl, type FileTarget } from "./file-references/references";
+import { filePreviewUrl, parseCodeLineFragment, type FileTarget } from "./file-references/references";
 import { remarkHolonGfm } from "./remark-holon-gfm";
 
 interface MarkdownContentProps {
@@ -208,7 +208,7 @@ function MarkdownContentView({ text, citations, compact = false, baseFile, fragm
   };
   useEffect(() => {
     setFragmentError(undefined);
-    if (fragment) scrollToFragment(fragment);
+    if (fragment && !parseCodeLineFragment(fragment)) scrollToFragment(fragment);
   }, [fragment, visibleText, baseKey]);
   const openFile = onOpenFile ?? ((target: FileTarget) => {
     const store = useRuntimeStore.getState();

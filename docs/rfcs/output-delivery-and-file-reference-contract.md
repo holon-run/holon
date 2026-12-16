@@ -94,8 +94,12 @@ seconds; active streaming blocks retain their already resolved references while
 resolving additions. Failed requests can be retried. Content and identity changes
 discard late replies. Missing document context, unsupported local queries and
 protocols, missing files, and removed roots never become website-root navigation
-or implicit canonical fallback. Windows paths, `file://`, and line-number syntax
-remain outside this consumer's first version.
+or implicit canonical fallback. Windows paths remain outside this consumer's
+first version. `file://` URLs are supported: absolute paths inside registered
+roots or an existing linked Git worktree of a registered workspace resolve to a
+complete location. Code previews accept GitHub-style line fragments (`#L12`,
+`#L12-L34`), scroll to and highlight the requested range, and keep the file open
+normally when the line range is inaccurate or out of range.
 
 ## Delivery Contract
 
@@ -159,8 +163,9 @@ Location resolution follows these rules:
 - a path identifies a location, not a content snapshot, permanent identity,
   browser-local path, access credential, or authorization grant.
 
-The first rollout targets Unix host paths. Windows path syntax and a new
-line-number grammar are outside this RFC's initial scope.
+The first rollout targets Unix host paths. Windows path syntax remains outside
+this RFC's scope; code previews accept the GitHub `Lx-Ly` fragment form on a
+best-effort basis without controlling whether the file opens.
 
 ## Markdown Encoding
 
@@ -240,4 +245,4 @@ consumers. An issue or pull request being closed is not sufficient by itself.
 - migrating historical briefs or assistant messages;
 - treating a filesystem path as a public URL or access capability;
 - guaranteeing that every Markdown renderer makes an absolute path clickable;
-- defining Windows paths or a line-number syntax in the initial rollout.
+- defining Windows paths or line-number syntax beyond the code-preview `Lx-Ly` fragment.
