@@ -1,7 +1,7 @@
 //! Attempt-level usage ledger facade over `usage_attempts`.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,6 +21,8 @@ const USAGE_BATCH_WINDOW: Duration = Duration::from_millis(250);
 const USAGE_BATCH_MAX_RECORDS: usize = 64;
 const USAGE_BATCH_FLUSH_CHUNK: usize = 256;
 const MAX_BUFFERED_USAGE_ATTEMPTS: usize = 16_384;
+const USAGE_BATCH_MAX_WRITE_ATTEMPTS: u8 = 3;
+const USAGE_BATCH_RETRY_BACKOFF: Duration = Duration::from_millis(40);
 
 pub(super) struct UsageAttemptBatcher {
     shared: Arc<UsageBatcherShared>,
@@ -30,19 +32,28 @@ struct UsageBatcherShared {
     writer: RuntimeDbWriter,
     enqueued_generation: AtomicU64,
     flushed_generation: AtomicU64,
+    has_unreported_error: AtomicBool,
     state: Mutex<UsageBatcherState>,
     wake_worker: Condvar,
     wake_waiters: Condvar,
 }
 
+struct PendingUsageAttempt {
+    generation: u64,
+    attempts: u8,
+    is_sync: bool,
+    record: UsageAttemptRecord,
+}
+
 #[derive(Default)]
 struct UsageBatcherState {
-    pending: VecDeque<(u64, UsageAttemptRecord)>,
+    pending: VecDeque<PendingUsageAttempt>,
     first_pending_at: Option<Instant>,
     enqueued_generation: u64,
     flushed_generation: u64,
     flush_requested_generation: u64,
     last_flush_error: Option<(u64, String)>,
+    unreported_flush_error: Option<(u64, bool, String)>,
     closed: bool,
     worker: Option<JoinHandle<()>>,
 }
@@ -54,6 +65,7 @@ impl UsageAttemptBatcher {
                 writer,
                 enqueued_generation: AtomicU64::new(0),
                 flushed_generation: AtomicU64::new(0),
+                has_unreported_error: AtomicBool::new(false),
                 state: Mutex::new(UsageBatcherState::default()),
                 wake_worker: Condvar::new(),
                 wake_waiters: Condvar::new(),
@@ -114,7 +126,12 @@ impl UsageAttemptBatcher {
             .enqueued_generation
             .store(generation, Ordering::Release);
         for record in records {
-            state.pending.push_back((generation, record));
+            state.pending.push_back(PendingUsageAttempt {
+                generation,
+                attempts: 0,
+                is_sync: flush_now,
+                record,
+            });
         }
         if state.first_pending_at.is_none() {
             state.first_pending_at = Some(Instant::now());
@@ -130,15 +147,22 @@ impl UsageAttemptBatcher {
 
     fn flush(&self) -> Result<()> {
         let target = self.shared.enqueued_generation.load(Ordering::Acquire);
-        if target == 0 || self.shared.flushed_generation.load(Ordering::Acquire) >= target {
+        if !self.shared.has_unreported_error.load(Ordering::Acquire)
+            && (target == 0 || self.shared.flushed_generation.load(Ordering::Acquire) >= target)
+        {
             return Ok(());
         }
         let baseline = self.shared.flushed_generation.load(Ordering::Acquire);
-        self.wait_for_generation(baseline, target)
+        self.wait_for_generation(baseline, target, true)
     }
 
-    fn wait_for_generation(&self, error_after_generation: u64, target: u64) -> Result<()> {
-        if target == 0 {
+    fn wait_for_generation(
+        &self,
+        error_after_generation: u64,
+        target: u64,
+        consume_unreported_barrier_error: bool,
+    ) -> Result<()> {
+        if target == 0 && !self.shared.has_unreported_error.load(Ordering::Acquire) {
             return Ok(());
         }
         blocking::at_blocking_boundary(|| {
@@ -161,9 +185,29 @@ impl UsageAttemptBatcher {
                         .map_err(|_| anyhow!("runtime db usage batcher mutex poisoned"))?;
                 }
             }
+            if consume_unreported_barrier_error {
+                if let Some((_, _, message)) = state.unreported_flush_error.take() {
+                    self.shared
+                        .has_unreported_error
+                        .store(false, Ordering::Release);
+                    drop(state);
+                    self.shared.writer.ensure_protected()?;
+                    return Err(anyhow!(message));
+                }
+            }
             if let Some((failed_gen, message)) = &state.last_flush_error {
                 if *failed_gen > error_after_generation && *failed_gen <= target {
                     let message = message.clone();
+                    if state
+                        .unreported_flush_error
+                        .as_ref()
+                        .is_some_and(|(gen, has_async, _)| *gen == *failed_gen && !*has_async)
+                    {
+                        state.unreported_flush_error = None;
+                        self.shared
+                            .has_unreported_error
+                            .store(false, Ordering::Release);
+                    }
                     drop(state);
                     self.shared.writer.ensure_protected()?;
                     return Err(anyhow!(message));
@@ -199,7 +243,7 @@ impl Drop for UsageAttemptBatcher {
 impl UsageBatcherShared {
     fn run_worker(&self) {
         loop {
-            let (batch, committed_generation) = {
+            let (popped, committed_generation) = {
                 let Ok(mut state) = self.state.lock() else {
                     return;
                 };
@@ -234,44 +278,97 @@ impl UsageBatcherShared {
                     state = next_state;
                 }
                 let take_count = state.pending.len().min(USAGE_BATCH_FLUSH_CHUNK);
-                let mut batch = Vec::with_capacity(take_count);
+                let mut popped = Vec::with_capacity(take_count);
                 for _ in 0..take_count {
-                    if let Some((_, record)) = state.pending.pop_front() {
-                        batch.push(record);
+                    if let Some(item) = state.pending.pop_front() {
+                        popped.push(item);
                     }
                 }
                 let committed_generation = match state.pending.front() {
-                    Some((next_generation, _)) => next_generation.saturating_sub(1),
+                    Some(next) => next.generation.saturating_sub(1),
                     None => {
                         state.first_pending_at = None;
                         state.enqueued_generation
                     }
                 };
-                (batch, committed_generation)
+                (popped, committed_generation)
             };
 
-            let write_result = self.write_batch(&batch);
-            let Ok(mut state) = self.state.lock() else {
-                return;
-            };
-            if let Err(error) = write_result {
-                let error_message = format!("{error:#}");
-                tracing::warn!(
-                    error = %error_message,
-                    records = batch.len(),
-                    "runtime db usage attempt batch write failed"
-                );
-                state.last_flush_error = Some((
-                    committed_generation.max(state.flushed_generation + 1),
-                    error_message,
-                ));
+            let records: Vec<UsageAttemptRecord> =
+                popped.iter().map(|item| item.record.clone()).collect();
+            let write_result = self.write_batch(&records);
+            match write_result {
+                Ok(()) => {
+                    let Ok(mut state) = self.state.lock() else {
+                        return;
+                    };
+                    if committed_generation > state.flushed_generation {
+                        state.flushed_generation = committed_generation;
+                        self.flushed_generation
+                            .store(committed_generation, Ordering::Release);
+                    }
+                    self.wake_waiters.notify_all();
+                }
+                Err(error) => {
+                    let error_message = format!("{error:#}");
+                    let max_attempts = popped
+                        .iter()
+                        .map(|item| item.attempts.saturating_add(1))
+                        .max()
+                        .unwrap_or(USAGE_BATCH_MAX_WRITE_ATTEMPTS);
+                    let can_retry = max_attempts < USAGE_BATCH_MAX_WRITE_ATTEMPTS
+                        && self.writer.ensure_protected().is_ok();
+                    if can_retry {
+                        tracing::warn!(
+                            error = %error_message,
+                            records = popped.len(),
+                            attempt = max_attempts,
+                            max_attempts = USAGE_BATCH_MAX_WRITE_ATTEMPTS,
+                            "runtime db usage attempt batch write failed; retrying batch"
+                        );
+                        {
+                            let Ok(mut state) = self.state.lock() else {
+                                return;
+                            };
+                            for mut item in popped.into_iter().rev() {
+                                item.attempts = item.attempts.saturating_add(1);
+                                state.pending.push_front(item);
+                            }
+                            if state.first_pending_at.is_none() {
+                                state.first_pending_at = Some(Instant::now() - USAGE_BATCH_WINDOW);
+                            }
+                        }
+                        thread::sleep(USAGE_BATCH_RETRY_BACKOFF);
+                        continue;
+                    }
+
+                    let has_async = popped.iter().any(|item| !item.is_sync);
+                    tracing::warn!(
+                        error = %error_message,
+                        records = popped.len(),
+                        attempts = max_attempts,
+                        "runtime db usage attempt batch write failed permanently; dropping batch"
+                    );
+                    let Ok(mut state) = self.state.lock() else {
+                        return;
+                    };
+                    let failed_gen = committed_generation.max(state.flushed_generation + 1);
+                    state.last_flush_error = Some((failed_gen, error_message.clone()));
+                    let prior_async = state
+                        .unreported_flush_error
+                        .as_ref()
+                        .is_some_and(|(_, async_flag, _)| *async_flag);
+                    state.unreported_flush_error =
+                        Some((failed_gen, has_async || prior_async, error_message));
+                    self.has_unreported_error.store(true, Ordering::Release);
+                    if committed_generation > state.flushed_generation {
+                        state.flushed_generation = committed_generation;
+                        self.flushed_generation
+                            .store(committed_generation, Ordering::Release);
+                    }
+                    self.wake_waiters.notify_all();
+                }
             }
-            if committed_generation > state.flushed_generation {
-                state.flushed_generation = committed_generation;
-                self.flushed_generation
-                    .store(committed_generation, Ordering::Release);
-            }
-            self.wake_waiters.notify_all();
         }
     }
 
@@ -319,7 +416,7 @@ impl RuntimeDb {
         }
         let target = self.usage_batcher.enqueue(records.to_vec(), true)?;
         self.usage_batcher
-            .wait_for_generation(target.saturating_sub(1), target)
+            .wait_for_generation(target.saturating_sub(1), target, false)
     }
 
     pub fn usage_daily_totals(

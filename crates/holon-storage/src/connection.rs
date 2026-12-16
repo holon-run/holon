@@ -545,12 +545,8 @@ impl ActiveReaderLeaseSnapshot {
 
 fn configure_connection(connection: &Connection) -> Result<()> {
     connection.busy_timeout(RUNTIME_DB_BUSY_TIMEOUT)?;
-    connection.execute_batch(
-        r#"
-PRAGMA foreign_keys = ON;
-PRAGMA cache_size = -8192;
-"#,
-    )?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "cache_size", RUNTIME_DB_READER_CACHE_SIZE_KIB)?;
     Ok(())
 }
 
@@ -561,9 +557,9 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA wal_autocheckpoint = 10000;
 PRAGMA mmap_size = 268435456;
-PRAGMA cache_size = -64000;
 "#,
     )?;
+    connection.pragma_update(None, "cache_size", RUNTIME_DB_WRITER_CACHE_SIZE_KIB)?;
     Ok(())
 }
 

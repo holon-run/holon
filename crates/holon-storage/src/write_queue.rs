@@ -266,6 +266,13 @@ impl RuntimeDbWriter {
         connection: Connection,
         diagnostics: &'static StorageDiagnostics,
     ) -> Result<Self> {
+        // Connection-local page cache budget applies immediately without writing
+        // page 1 before `configure_new_database_auto_vacuum` can run on fresh DBs.
+        connection.pragma_update(
+            None,
+            "cache_size",
+            crate::connection::RUNTIME_DB_WRITER_CACHE_SIZE_KIB,
+        )?;
         #[cfg(unix)]
         let database_identity = RuntimeDbFileIdentity::bind(&path, &connection)?;
         let queue = runtime_db_write_queue(&path)?;

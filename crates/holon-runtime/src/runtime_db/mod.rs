@@ -706,6 +706,7 @@ impl RuntimeDb {
             );
         }
         let connection = open_connection(&path)?;
+        configure_persistent_database(&connection)?;
         let has_migration_table: bool = connection.query_row(
             "SELECT EXISTS(
                SELECT 1 FROM sqlite_master
