@@ -3212,10 +3212,7 @@ INSERT INTO scheduler_rollout_command_results (
             |row| row.get(0),
         )?;
         assert_eq!(conflict_count, 1);
-        for &table in RETAINED_SCHEDULER_AUDIT_TABLES
-            .iter()
-            .filter(|&&table| table != "scheduler_rollout_command_results")
-        {
+        for table in RETAINED_SCHEDULER_AUDIT_TABLES {
             let foreign_key_count: i64 = connection.query_row(
                 &format!("SELECT COUNT(*) FROM pragma_foreign_key_list('{table}')"),
                 [],
@@ -7367,7 +7364,7 @@ CREATE TABLE storage_domains (
         db.connection()?.execute_batch(
             "DROP TABLE deletion_resources;
              DROP TABLE deletion_handoffs;
-             DELETE FROM schema_migrations WHERE version=142;",
+             DELETE FROM schema_migrations WHERE version>=142;",
         )?;
         drop(db);
 

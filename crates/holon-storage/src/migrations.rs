@@ -94,7 +94,6 @@ pub const RETAINED_SCHEDULER_AUDIT_TABLES: &[&str] = &[
     "scheduler_continuation_admissions",
     "scheduler_protocol_command_results",
     "scheduler_protocol_command_conflict_attempts",
-    "scheduler_rollout_command_results",
 ];
 
 pub const RETIRED_SCHEDULER_TABLES: &[&str] = &[

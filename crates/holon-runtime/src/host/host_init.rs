@@ -914,16 +914,17 @@ mod startup_observation_tests {
 
         let home = tempfile::tempdir()?;
         let config = test_config(&home)?;
-        // Seed a current DB, then rewind the latest migration (v142) so
-        // reopening triggers a real cross-version backup + migration.
+        // Seed a current DB, then rewind the latest migration so reopening
+        // triggers a real cross-version backup + single migration step.
+        let latest_version = crate::runtime_db::migrations::max_known_migration_version();
         {
             let db = RuntimeDb::open_and_migrate(
                 config.runtime_db_path(),
                 config.runtime_db_lock_path(),
             )?;
-            db.connection()?.execute_batch(
-                "DROP TABLE deletion_resources; DROP TABLE deletion_handoffs;
-                 DELETE FROM schema_migrations WHERE version = 142;",
+            db.connection()?.execute(
+                "DELETE FROM schema_migrations WHERE version = ?1",
+                [latest_version],
             )?;
         }
 
@@ -959,7 +960,7 @@ mod startup_observation_tests {
         );
         assert!(
             logs.contains("finished runtime database migration")
-                && logs.contains("migration_version=142"),
+                && logs.contains(&format!("migration_version={latest_version}")),
             "cross-version upgrade must emit existing migration timing log:\n{logs}"
         );
         let schema_counters = find_line(&logs, "storage_prepare.schema_migrate", "counters")
@@ -1555,7 +1556,7 @@ mod startup_observation_tests {
             host.shutdown().await?;
         }
 
-        // 3. Cross-version upgrade needed: rewind v142 -> exactly 1 backup + 1 migration during storage_prepare, 0 host_init opens.
+        // 3. Cross-version upgrade needed: rewind latest migration -> exactly 1 backup + 1 migration during storage_prepare, 0 host_init opens.
         {
             {
                 let db = RuntimeDb::open_and_migrate(
@@ -1564,8 +1565,7 @@ mod startup_observation_tests {
                 )?;
                 let conn = db.connection()?;
                 conn.execute_batch(
-                    "DROP TABLE deletion_resources; DROP TABLE deletion_handoffs;
-                     DELETE FROM schema_migrations WHERE version = 142;",
+                    "DELETE FROM schema_migrations WHERE version = (SELECT MAX(version) FROM schema_migrations);",
                 )?;
             }
             let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
@@ -1837,14 +1837,15 @@ mod startup_observation_tests {
         {
             let home = tempfile::tempdir()?;
             let config = test_config(&home)?;
+            let latest_version = crate::runtime_db::migrations::max_known_migration_version();
             {
                 let db = RuntimeDb::open_and_migrate(
                     config.runtime_db_path(),
                     config.runtime_db_lock_path(),
                 )?;
                 db.connection()?.execute_batch(
-                    "DROP TABLE deletion_resources; DROP TABLE deletion_handoffs;
-                     DELETE FROM schema_migrations WHERE version = 142;",
+                    "CREATE TABLE event_history_acks (id TEXT PRIMARY KEY);
+                     DELETE FROM schema_migrations WHERE version = (SELECT MAX(version) FROM schema_migrations);",
                 )?;
             }
 
@@ -1880,7 +1881,7 @@ mod startup_observation_tests {
                 RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path()).is_ok(),
                 "failed preparation must release maintenance lease"
             );
-            // Verify failed preparation left v141 intact without either v142 table.
+            // Verify failed preparation left the pre-upgrade schema intact without running v143.
             {
                 let conn = rusqlite::Connection::open_with_flags(
                     config.runtime_db_path(),
@@ -1890,14 +1891,14 @@ mod startup_observation_tests {
                     conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                         r.get(0)
                     })?;
-                assert_eq!(max_ver, 141);
+                assert_eq!(max_ver, latest_version - 1);
                 let table_exists: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
-                      AND name IN ('deletion_handoffs', 'deletion_resources'))",
+                      AND name = 'event_history_acks')",
                     [],
                     |r| r.get(0),
                 )?;
-                assert!(!table_exists);
+                assert!(table_exists);
             }
 
             // Independent restart without fault succeeds cleanly with 1 backup, 1 migration, 0 host_init DB opens.
