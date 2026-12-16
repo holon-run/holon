@@ -1476,7 +1476,7 @@ export interface paths {
         put?: never;
         /**
          * Resolve stopped agent deletion
-         * @description Abandon returns a stopped identity to active. Quarantine preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Operator control only; no agent tool.
+         * @description Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Operator control only; no agent tool.
          */
         post: operations["resolveAgentDeletion"];
         delete?: never;
@@ -4081,6 +4081,21 @@ export interface components {
                 status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                workspace_resume?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
             }[];
             ok: boolean;
         };
@@ -4183,6 +4198,21 @@ export interface components {
                 status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                workspace_resume?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
             };
             ok: boolean;
         };
@@ -4273,6 +4303,21 @@ export interface components {
                 status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                workspace_resume?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
             };
             ok: boolean;
         };
@@ -4357,6 +4402,21 @@ export interface components {
                 status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                workspace_resume?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
             } | null;
         };
         /** AgentDetail */
@@ -4586,6 +4646,21 @@ export interface components {
                 status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                workspace_resume?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
             } | null;
             display_name: string;
             /**
@@ -10710,6 +10785,13 @@ export interface components {
             decision: "abandon" | {
                 quarantine_worktree: {
                     execution_root_id: string;
+                };
+            } | {
+                resume_workspace: {
+                    deletion_id: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
                 };
             };
         };

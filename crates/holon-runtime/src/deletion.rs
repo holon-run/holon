@@ -1013,7 +1013,13 @@ impl RuntimeHost {
         // purging private history. Persist a restart at the cancellation gate,
         // rather than skipping the new contract. A completed purge must not
         // replay writers (including the Quiesce audit) and recreate residue.
-        if job.phase > AgentDeletionPhase::Quiesce {
+        // A pending resume must stop on changed settlement evidence, not
+        // rewind into phases that could repair or overwrite that evidence.
+        let resume = job.phase == AgentDeletionPhase::Workspace
+            && job.workspace_resume.as_ref().is_some_and(|receipt| {
+                receipt.consumed_at.is_none() && receipt.invalidated_at.is_none()
+            });
+        if job.phase > AgentDeletionPhase::Quiesce && !resume {
             let ready = if job.phase > AgentDeletionPhase::Index {
                 crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(
                     self.runtime_db(),
@@ -1082,7 +1088,21 @@ impl RuntimeHost {
                 continue;
             }
 
-            let result = if *phase == AgentDeletionPhase::Finalize {
+            let result = if resume && *phase == AgentDeletionPhase::Workspace {
+                match self.consume_workspace_resume(&job).await {
+                    Ok(advanced) => {
+                        // Consumption and the Workspace checkpoint committed together.
+                        job = advanced;
+                        continue;
+                    }
+                    Err(error) => {
+                        if let Some(receipt) = &mut job.workspace_resume {
+                            receipt.invalidated_at = Some(Utc::now());
+                        }
+                        Err(mark_ownership_unresolved(error))
+                    }
+                }
+            } else if *phase == AgentDeletionPhase::Finalize {
                 self.deletion_phase_finalize(&job).await.map(Some)
             } else {
                 self.execute_deletion_phase(&agent_id, *phase, &job)
@@ -1565,11 +1585,23 @@ impl RuntimeHost {
         job: Option<&AgentDeletionJob>,
     ) -> Result<Vec<ExecutionRootEntry>> {
         let roots = self.runtime_db().execution_root_entries().latest_all()?;
-        let occupied: std::collections::HashSet<String> = self
-            .runtime_db()
-            .workspace_occupancies()
-            .latest_all()?
-            .into_iter()
+        let occupancies = self.runtime_db().workspace_occupancies().latest_all()?;
+        Ok(Self::relatable_worktree_roots(
+            agent_id,
+            job,
+            roots,
+            &occupancies,
+        ))
+    }
+
+    pub(crate) fn relatable_worktree_roots(
+        agent_id: &str,
+        job: Option<&AgentDeletionJob>,
+        roots: Vec<ExecutionRootEntry>,
+        occupancies: &[crate::types::WorkspaceOccupancyRecord],
+    ) -> Vec<ExecutionRootEntry> {
+        let occupied: std::collections::HashSet<&str> = occupancies
+            .iter()
             .filter(|occupancy| {
                 // Workspace releases the entire set before processing the
                 // first root. Keep the remaining associations across stops.
@@ -1578,9 +1610,9 @@ impl RuntimeHost {
                         .released_at
                         .is_none_or(|released| job.is_some_and(|job| released >= job.created_at))
             })
-            .map(|occupancy| occupancy.execution_root_id)
+            .map(|occupancy| occupancy.execution_root_id.as_str())
             .collect();
-        Ok(roots
+        roots
             .into_iter()
             .filter(|root| {
                 root.removed_at.is_none()
@@ -1591,9 +1623,9 @@ impl RuntimeHost {
                                 .authorized_agent_ids
                                 .iter()
                                 .any(|id| id == agent_id)
-                    }) || occupied.contains(&root.execution_root_id))
+                    }) || occupied.contains(root.execution_root_id.as_str()))
             })
-            .collect())
+            .collect()
     }
 
     /// Validate or reclaim managed worktrees relatable to the agent (#4770
@@ -3360,6 +3392,7 @@ mod tests {
             updated_at: now,
             completed_at: None,
             residue_verified_at: None,
+            workspace_resume: None,
         }
     }
 

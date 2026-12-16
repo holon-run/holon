@@ -293,8 +293,22 @@ registration or a checkout mismatch; for a matching checkout with only an orphan
 occupancy, it releases the occupancy and leaves normal removal checks in place.
 The `agent_deletion_worktree_resolved` audit event records the operator, job,
 root, time, reason and any checkout difference. Repeat for separate blockers.
-For missing legacy paths, `workspace reconcile --apply` can archive only with
-complete Git absence evidence and no live references.
+Quarantine requires a durable relation: registration by the agent, authorization
+or a matching occupancy acquired during this incarnation, no earlier than
+registration and no later than deletion, still held or released during deletion.
+
+If the sole remaining linked worktree was selected by a **released occupancy
+predating registration**, use deletion status to identify the stopped job:
+`holon agent delete <AGENT_ID> --resolve resume-workspace --expected-incarnation <N> --deletion-id <JOB> --execution-root-id <ID>`.
+This operator decision retains the unowned registration. It requires a settled
+Workspace ownership stop, no live references or removal intent, and absence
+both on disk and in a fresh Git inventory. On conflict, check the exact IDs,
+occupancy times, registered path and `git worktree list --porcelain` read-only.
+Replaying the same decision returns its receipt; changed evidence before
+consumption parks the job again. Check deletion status for completion.
+If `workspace_resume.invalidated_at` is set, the decision is no longer valid.
+Replaying it cannot resume this job. Use `--resolve abandon` to return the
+stopped identity to `Active` before considering a new deletion.
 
 Pass `--expected-incarnation <N>` to select the shared generation-fenced safe
 cleanup path. It uses the same entry point, durable deletion job, and

@@ -279,8 +279,18 @@ holon agent delete reviewer --yes
 这不会删除目录或分支。归属不明或检出身份不一致的注册会被归档；若身份匹配且
 仅有孤立占用，则只释放占用，保留正常移除检查。审计事件
 `agent_deletion_worktree_resolved` 记录操作者、作业、注册、时间、原因及检出差异。
-多个阻塞项逐一处置。旧注册仅在路径消失、Git 清单均确认缺失且无活动引用时，
-才可用 `workspace reconcile --apply` 归档。
+多个阻塞项逐一处置。隔离要求持久关联：该 Agent 是注册人、获授权，或本代在
+注册后至作业创建时取得匹配占用，仍持有或在作业创建后才释放。
+
+若仅剩一个因**注册前取得、作业创建后释放的占用**而入选的关联工作树，先查删除
+状态确认原作业，再由操作员执行
+`holon agent delete <AGENT_ID> --resolve resume-workspace --expected-incarnation <N> --deletion-id <JOB> --execution-root-id <ID>`。
+此操作保留未归属登记，要求执行已停止并结算、作业停在 Workspace 归属阻塞，
+无活动引用或移除意图，目录与新鲜 Git 清单均确认缺失。冲突时只读核对各 ID、
+占用时序、登记路径及 `git worktree list --porcelain`。相同请求重放仅返回原决定；
+消费前证据变化会再次停住。请查删除状态确认是否完成。
+若 `workspace_resume.invalidated_at` 有值，则决定已失效，重放不能恢复本作业。
+如需重新发起删除，先用 `--resolve abandon` 放弃已停住的作业，将身份恢复为 `Active`。
 
 传入 `--expected-incarnation <N>` 会走共享的 incarnation 围栏安全清理路径，其入口、
 持久化删除作业和幂等语义与 `DeleteAgent` 工具一致。若目标当前的 incarnation 与 `N`

@@ -102,6 +102,13 @@
         "required": false
       },
       {
+        "long": "deletion-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "execution-root-id",
         "short": null,
         "default_value": null,
@@ -131,7 +138,8 @@
         "default_value": null,
         "possible_values": [
           "abandon",
-          "quarantine-worktree"
+          "quarantine-worktree",
+          "resume-workspace"
         ],
         "required": false
       },

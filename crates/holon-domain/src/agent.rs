@@ -763,6 +763,12 @@ pub enum AgentDeletionResolution {
     Abandon,
     /// Resolve a blocked registration without touching the checkout.
     QuarantineWorktree { execution_root_id: String },
+    /// Resume this job only, retaining the unowned registration.
+    ResumeWorkspace {
+        incarnation: u64,
+        deletion_id: String,
+        execution_root_id: String,
+    },
 }
 
 /// Cleanup scope reported when an operator abandons a stopped deletion.
@@ -827,6 +833,18 @@ impl AgentDeletionPhase {
     }
 }
 
+/// Durable receipt, not authority to skip a root on any other job or stop.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct WorkspaceResumeDecision {
+    pub incarnation: u64,
+    pub execution_root_id: String,
+    pub stopped_at: DateTime<Utc>,
+    pub decided_at: DateTime<Utc>,
+    pub evidence_sha256: String,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub invalidated_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, JsonSchema, PartialEq, Eq)]
 pub struct AgentDeletionJob {
     pub deletion_id: String,
@@ -858,6 +876,7 @@ pub struct AgentDeletionJob {
     /// legacy residue scan; marker-less historical Completed jobs converge by
     /// getting the marker after one verification pass.
     pub residue_verified_at: Option<DateTime<Utc>>,
+    pub workspace_resume: Option<WorkspaceResumeDecision>,
 }
 
 #[derive(Serialize)]
@@ -892,6 +911,8 @@ struct AgentDeletionJobSer<'a> {
     completed_at: &'a Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     residue_verified_at: &'a Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_resume: &'a Option<WorkspaceResumeDecision>,
 }
 
 #[derive(Deserialize)]
@@ -927,6 +948,8 @@ struct AgentDeletionJobDe {
     completed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     residue_verified_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    workspace_resume: Option<WorkspaceResumeDecision>,
 }
 
 impl Serialize for AgentDeletionJob {
@@ -952,6 +975,7 @@ impl Serialize for AgentDeletionJob {
             updated_at: self.updated_at,
             completed_at: &self.completed_at,
             residue_verified_at: &self.residue_verified_at,
+            workspace_resume: &self.workspace_resume,
         }
         .serialize(serializer)
     }
@@ -992,6 +1016,7 @@ impl<'de> Deserialize<'de> for AgentDeletionJob {
             updated_at: raw.updated_at,
             completed_at: raw.completed_at,
             residue_verified_at: raw.residue_verified_at,
+            workspace_resume: raw.workspace_resume,
         })
     }
 }

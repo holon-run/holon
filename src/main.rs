@@ -8185,6 +8185,7 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             wait,
             timeout,
             resolve,
+            deletion_id,
             execution_root_id,
             json,
         }) => {
@@ -8198,6 +8199,7 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                 wait,
                 timeout,
                 resolve,
+                deletion_id,
                 execution_root_id,
                 json,
             )
@@ -8383,6 +8385,7 @@ async fn handle_agent_delete(
     wait: bool,
     timeout: Option<u64>,
     resolve: Option<DeletionResolveDecision>,
+    deletion_id: Option<String>,
     execution_root_id: Option<String>,
     json: bool,
 ) -> Result<()> {
@@ -8391,6 +8394,8 @@ async fn handle_agent_delete(
             config,
             agent_id,
             decision,
+            expected_incarnation,
+            deletion_id,
             execution_root_id,
             json,
         )
@@ -8522,16 +8527,28 @@ async fn handle_agent_deletion_resolution(
     config: &AppConfig,
     agent_id: &str,
     decision: DeletionResolveDecision,
+    expected_incarnation: Option<u64>,
+    deletion_id: Option<String>,
     execution_root_id: Option<String>,
     json: bool,
 ) -> Result<()> {
     let client = LocalClient::new(config.clone())?
         .with_caller_agent_id(cli_invocation_context()?.map(|context| context.caller_agent_id))?;
+    if decision != DeletionResolveDecision::ResumeWorkspace && deletion_id.is_some() {
+        anyhow::bail!("--deletion-id requires --resolve resume-workspace");
+    }
     let decision = match decision {
         DeletionResolveDecision::Abandon if execution_root_id.is_some() => {
-            anyhow::bail!("--execution-root-id requires --resolve quarantine-worktree")
+            anyhow::bail!(
+                "--execution-root-id requires --resolve quarantine-worktree or resume-workspace"
+            )
         }
         DeletionResolveDecision::Abandon => AgentDeletionResolution::Abandon,
+        DeletionResolveDecision::ResumeWorkspace => AgentDeletionResolution::ResumeWorkspace {
+            incarnation: expected_incarnation.context("missing --expected-incarnation")?,
+            deletion_id: deletion_id.context("missing --deletion-id")?,
+            execution_root_id: execution_root_id.context("missing --execution-root-id")?,
+        },
         DeletionResolveDecision::QuarantineWorktree => {
             AgentDeletionResolution::QuarantineWorktree {
                 execution_root_id: execution_root_id.context("missing --execution-root-id")?,

@@ -1992,6 +1992,28 @@ fn agent_delete_expected_incarnation_rejects_public_target_without_fallback() {
 }
 
 #[test]
+fn agent_delete_resume_requires_all_scope_fields() {
+    let home = tempfile::tempdir().unwrap();
+    let scope = [
+        ("--expected-incarnation", "1"),
+        ("--deletion-id", "exact-job"),
+        ("--execution-root-id", "exact-root"),
+    ];
+    for (missing, _) in scope {
+        let mut args = vec!["agent", "delete", "target", "--resolve", "resume-workspace"];
+        for (flag, value) in scope {
+            if flag != missing {
+                args.extend([flag, value]);
+            }
+        }
+        let output = isolated_holon_command(&home).args(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(missing), "{stderr}");
+    }
+}
+
+#[test]
 fn agent_delete_expected_incarnation_conflicts_with_admin_flags() {
     let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
     // Usage errors fail before any server contact is needed.

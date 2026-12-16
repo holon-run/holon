@@ -197,6 +197,45 @@ failure recorded. Record the decision, principal, job,
 root, time and checkout evidence in the same transaction. No agent tool,
 automatic timeout or inference from caller declarations grants this decision.
 
+Quarantine requires a durable relation: registration by the fenced agent,
+authorization, or a matching holder/workspace/root occupancy acquired in the
+current incarnation at or after registration and by job creation. For a
+stopped job the occupancy must still be held or have been released no earlier
+than job creation. Being enumerated for cleanup is not sufficient.
+
+### Resume one Workspace stop without reclaiming a registration
+
+Read deletion status for the exact incarnation and deletion ID. Check the
+registered roots, active projections, tasks, occupancy history, path and
+`git -C <workspace> worktree list --porcelain` without changing them. For
+an unloaded, settled `Deleting` incarnation stopped in `Workspace` with
+`NeedsAttention / terminal_invariant / ownership_resolution`, the operator
+can request:
+
+```sh
+holon agent delete <agent> --resolve resume-workspace --expected-incarnation <n> \
+  --deletion-id <job> --execution-root-id <root>
+```
+
+Only the sole remaining linked worktree selected by the original job qualifies.
+It must have no registrant, authorization, outstanding removal intent, live
+reference, occupancy or reuse conflict. A released record must match holder,
+workspace and root, with incarnation creation ≤ acquisition < registration
+creation ≤ job creation ≤ release ≤ stop. This explains the ownership block;
+it grants no ownership. Both filesystem absence and a fresh successful Git
+inventory omitting the checkout are required. Neither proves the original
+repository instance. Missing or conflicting evidence, a failed check or an
+ambiguous selection returns `409` with read-only checks, not a repair.
+
+The server records the operator, decision and evidence with the pending job.
+The worker rechecks before advancing Workspace, retaining the registration
+without changing Git, the directory or any branch. A change invalidates the
+decision and parks the job again. The receipt in `workspace_resume` survives
+restart; identical retries return that decision, never another exemption.
+Later phases and retention policy still apply. Read status to confirm the
+outcome. No automatic retry of historical stops or workspace reconcile is
+triggered; completed deletions and cleanup repairs cannot take new decisions.
+
 A future multi-process runtime sharing one
 database would require explicit owner leases and fenced updates; that contract
 is not implied by the current single-daemon model.
@@ -206,6 +245,8 @@ is not implied by the current single-daemon model.
 The authenticated operator control plane exposes:
 
 - `DELETE /api/control/agents/{agent_id}` to create or return the deletion job;
+- `POST /api/control/agents/{agent_id}/deletion/resolve` for an explicit
+  decision, e.g. `{"decision":{"resume_workspace":{"incarnation":1,"deletion_id":"job","execution_root_id":"root"}}}`;
 - `GET /api/control/agents/{agent_id}/delete-status` to read identity and job.
 
 Status semantics are:
