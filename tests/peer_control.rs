@@ -1142,7 +1142,18 @@ async fn u6_workspace_state_switch_and_worktree_commands_preserve_peer_target_se
         "{status_text}"
     );
     let list_text = f
-        .command(None, &["workspace", "worktree", "list", "--agent", B, "--output", "text"])
+        .command(
+            None,
+            &[
+                "workspace",
+                "worktree",
+                "list",
+                "--agent",
+                B,
+                "--output",
+                "text",
+            ],
+        )
         .output()
         .await?;
     assert!(list_text.status.success());
