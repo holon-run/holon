@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use crate::evidence::{content_hash, upsert_execution_root_entry_tx};
+use crate::evidence::{content_hash, upsert_execution_root_entry_unchecked_tx};
 use crate::legacy_scheduler_wire::{
     ActivationBinding, ActivationCause, ActivationOrigin, ActivationPriority, ActivationTrust,
     AdmitActivationCommand, WorkDemand,
@@ -6283,7 +6283,9 @@ fn backfill_execution_root_entries(transaction: &Transaction<'_>) -> Result<()> 
             created_at,
             removed_at: None,
         };
-        upsert_execution_root_entry_tx(transaction, &entry)?;
+        // v56 reconstructs existing evidence before the v142 admission
+        // tables exist. It does not grant a new user access to a root.
+        upsert_execution_root_entry_unchecked_tx(transaction, &entry)?;
     }
     Ok(())
 }

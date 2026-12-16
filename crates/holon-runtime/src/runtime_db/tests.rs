@@ -2,9 +2,9 @@
 #[cfg(test)]
 use crate::runtime_db::connection::open_connection;
 #[cfg(test)]
-use crate::runtime_db::evidence::insert_audit_event_tx;
+use crate::runtime_db::evidence::content_hash;
 #[cfg(test)]
-use crate::runtime_db::evidence::{content_hash, upsert_execution_root_entry_tx};
+use crate::runtime_db::evidence::insert_audit_event_tx;
 #[cfg(test)]
 use crate::runtime_db::migrations::{
     apply_migration, apply_release_baseline, backfill_wait_condition_payload_columns,
@@ -9414,7 +9414,11 @@ CREATE TABLE storage_domains (
         )?;
         {
             let transaction = connection.transaction()?;
-            upsert_execution_root_entry_tx(&transaction, &existing)?;
+            // Seed v55 evidence before live admission tables are available.
+            holon_storage::evidence::upsert_execution_root_entry_unchecked_tx(
+                &transaction,
+                &existing,
+            )?;
             transaction.commit()?;
         }
 

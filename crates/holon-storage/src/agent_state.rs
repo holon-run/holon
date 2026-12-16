@@ -17,19 +17,11 @@ pub fn upsert_agent_state_at_tx(
     if record.current_run_id.is_some() || record.status == AgentStatus::AwakeRunning {
         crate::reclamation::ensure_work_admission_tx(tx, &record.id)?;
     }
-    if (!record.attached_workspaces.is_empty()
+    if !record.attached_workspaces.is_empty()
         || record.active_workspace_entry.is_some()
-        || record.worktree_session.is_some())
-        && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM deletion_handoffs h
-                JOIN agent_deletion_jobs j ON j.deletion_id=h.deletion_id
-                JOIN agent_identities i ON i.agent_id=h.agent_id
-              WHERE h.agent_id=?1 AND i.status!='active' AND h.handed_off_at IS NOT NULL)",
-            [&record.id],
-            |r| r.get::<_, bool>(0),
-        )?
+        || record.worktree_session.is_some()
     {
-        anyhow::bail!("agent_cleanup_fenced: workspace handoff already complete");
+        crate::reclamation::ensure_workspace_state_admission_tx(tx, &record.id)?;
     }
     admit_payload(record)?;
     let payload_json = serde_json::to_string(record)?;

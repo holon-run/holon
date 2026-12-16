@@ -6,19 +6,40 @@
 use anyhow::{bail, Result};
 use rusqlite::{OptionalExtension, Transaction};
 
-/// Versioned jobs fence admission independently of cancellation mode.
-pub fn ensure_work_admission_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
-    // Historical migrations can write scheduling evidence before the
-    // handoff schema exists. Only a deleting generation needs policy lookup.
-    let job: Option<(String, bool)> = tx.query_row(
+// Historical migrations write state and scheduling evidence before v142.
+// Only a deleting generation needs a handoff lookup.
+fn inactive_deletion_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<Option<(String, bool)>> {
+    Ok(tx.query_row(
         "SELECT j.deletion_id, COALESCE(json_extract(j.payload_json,'$.mode')='parent_cleanup',0)
          FROM agent_deletion_jobs j
          JOIN agent_identities i ON i.agent_id = j.agent_id
          WHERE j.agent_id = ?1 AND i.status != 'active'",
         [agent_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
-    let Some((id, parent_cleanup)) = job else {
+    ).optional()?)
+}
+
+pub(crate) fn ensure_workspace_state_admission_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+) -> Result<()> {
+    let Some((id, _)) = inactive_deletion_tx(tx, agent_id)? else {
+        return Ok(());
+    };
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM deletion_handoffs
+          WHERE deletion_id=?1 AND agent_id=?2 AND handed_off_at IS NOT NULL)",
+        [&id, agent_id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        bail!("agent_cleanup_fenced: workspace handoff already complete");
+    }
+    Ok(())
+}
+
+/// Versioned jobs fence admission independently of cancellation mode.
+pub fn ensure_work_admission_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+    let Some((id, parent_cleanup)) = inactive_deletion_tx(tx, agent_id)? else {
         return Ok(());
     };
     if parent_cleanup

@@ -1880,7 +1880,7 @@ mod startup_observation_tests {
                 RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path()).is_ok(),
                 "failed preparation must release maintenance lease"
             );
-            // Verify schema remained at v140 and index was not created.
+            // Verify failed preparation left v141 intact without either v142 table.
             {
                 let conn = rusqlite::Connection::open_with_flags(
                     config.runtime_db_path(),
@@ -1890,13 +1890,14 @@ mod startup_observation_tests {
                     conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                         r.get(0)
                     })?;
-                assert_eq!(max_ver, 140);
-                let index_exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_audit_events_execution_recovered')",
+                assert_eq!(max_ver, 141);
+                let table_exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                      AND name IN ('deletion_handoffs', 'deletion_resources'))",
                     [],
                     |r| r.get(0),
                 )?;
-                assert!(!index_exists);
+                assert!(!table_exists);
             }
 
             // Independent restart without fault succeeds cleanly with 1 backup, 1 migration, 0 host_init DB opens.

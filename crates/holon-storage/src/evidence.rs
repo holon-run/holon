@@ -385,7 +385,8 @@ pub fn upsert_execution_root_entry_tx(
     upsert_execution_root_entry_unchecked_tx(tx, record)
 }
 
-/// Deletion-job authoritative write (#4770 rule 4): records the removal
+/// Authoritative writes only: pre-fence schema backfill or deletion-job
+/// state (#4770 rule 4). The deletion job records the removal
 /// intent before the destructive git command. Admission fences guard new
 /// users and ownership changes; the running deletion job writing its own
 /// removal intent must not be fenced by itself.
