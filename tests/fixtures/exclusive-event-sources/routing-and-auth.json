@@ -1,0 +1,681 @@
+{
+  "schemaVersion": 1,
+  "matchingCases": [
+    {
+      "id": "route_same_group_two_agents_and_split_group",
+      "coverage": ["same_group_and_split_groups"],
+      "subscriptions": [
+        {
+          "bindingId": "sub_tg_alpha_a",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_a",
+          "eventName": "telegram.bot.updates",
+          "status": "active",
+          "agentAlive": true,
+          "hasGrant": true,
+          "route": {
+            "schemaVersion": 1,
+            "mode": "filtered",
+            "anyOf": [
+              { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["-1001001"] }] }
+            ]
+          }
+        },
+        {
+          "bindingId": "sub_tg_alpha_b",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_b",
+          "eventName": "telegram.bot.updates",
+          "status": "active",
+          "agentAlive": true,
+          "hasGrant": true,
+          "route": {
+            "schemaVersion": 1,
+            "mode": "filtered",
+            "anyOf": [
+              { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["-1001001"] }] }
+            ]
+          }
+        },
+        {
+          "bindingId": "sub_tg_beta_c",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_c",
+          "eventName": "telegram.bot.updates",
+          "status": "active",
+          "agentAlive": true,
+          "hasGrant": true,
+          "route": {
+            "schemaVersion": 1,
+            "mode": "filtered",
+            "anyOf": [
+              { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["-1002002"] }] }
+            ]
+          }
+        }
+      ],
+      "events": [
+        {
+          "sourceEventId": "telegram:7700112233:9001",
+          "eventType": "message",
+          "eligibleDescriptors": ["telegram.bot.updates"],
+          "timestamp": "2026-12-16T08:10:00Z",
+          "routingKeys": {
+            "chat_id": ["-1001001"],
+            "update_type": ["message"]
+          },
+          "payload": { "updateId": 9001, "chatId": "-1001001" },
+          "expectedMatchedBindings": ["sub_tg_alpha_a", "sub_tg_alpha_b"]
+        },
+        {
+          "sourceEventId": "telegram:7700112233:9002",
+          "eventType": "message",
+          "eligibleDescriptors": ["telegram.bot.updates"],
+          "timestamp": "2026-12-16T08:10:05Z",
+          "routingKeys": {
+            "chat_id": ["-1002002"],
+            "update_type": ["message"]
+          },
+          "payload": { "updateId": 9002, "chatId": "-1002002" },
+          "expectedMatchedBindings": ["sub_tg_beta_c"]
+        },
+        {
+          "sourceEventId": "telegram:7700112233:9003",
+          "eventType": "message",
+          "eligibleDescriptors": ["telegram.bot.updates"],
+          "timestamp": "2026-12-16T08:10:10Z",
+          "routingKeys": {
+            "chat_id": ["-1009999"],
+            "update_type": ["message"]
+          },
+          "payload": { "updateId": 9003, "chatId": "-1009999" },
+          "expectedMatchedBindings": []
+        }
+      ]
+    },
+    {
+      "id": "route_cross_descriptor_multivalue_and_or_missing_and_auth_intersection",
+      "coverage": ["cross_descriptor", "no_match"],
+      "subscriptions": [
+        {
+          "bindingId": "sub_fs_chats_ab",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_a",
+          "eventName": "feishu.chat.messages",
+          "status": "active",
+          "agentAlive": true,
+          "hasGrant": true,
+          "route": {
+            "schemaVersion": 1,
+            "mode": "filtered",
+            "anyOf": [
+              {
+                "allOf": [
+                  { "key": "event_type", "op": "eq", "values": ["im.message.receive_v1"] },
+                  { "key": "chat_id", "op": "in", "values": ["oc_group_alpha", "oc_group_gamma"] }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "bindingId": "sub_fs_mentions_bot",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_b",
+          "eventName": "feishu.mentions",
+          "status": "active",
+          "agentAlive": true,
+          "hasGrant": true,
+          "route": {
+            "schemaVersion": 1,
+            "mode": "filtered",
+            "anyOf": [
+              {
+                "allOf": [
+                  { "key": "event_type", "op": "eq", "values": ["im.message.receive_v1"] },
+                  { "key": "mention_open_id", "op": "eq", "values": ["ou_bot_example_01"] }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "bindingId": "sub_fs_or_branches_and_not_in",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_c",
+          "eventName": "feishu.chat.messages",
+          "status": "active",
+          "agentAlive": true,
+          "hasGrant": true,
+          "route": {
+            "schemaVersion": 1,
+            "mode": "filtered",
+            "anyOf": [
+              {
+                "allOf": [
+                  { "key": "chat_id", "op": "eq", "values": ["oc_group_delta"] }
+                ]
+              },
+              {
+                "allOf": [
+                  { "key": "chat_id", "op": "not_in", "values": ["oc_group_alpha", "oc_group_muted"] },
+                  { "key": "event_type", "op": "eq", "values": ["im.message.receive_v1"] }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "bindingId": "sub_fs_all_chats_granted",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_d",
+          "eventName": "feishu.chat.messages",
+          "status": "active",
+          "agentAlive": true,
+          "hasGrant": true,
+          "route": {
+            "schemaVersion": 1,
+            "mode": "match_all"
+          }
+        },
+        {
+          "bindingId": "sub_fs_all_chats_ungranted",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_ungranted",
+          "eventName": "feishu.chat.messages",
+          "status": "active",
+          "agentAlive": true,
+          "hasGrant": false,
+          "route": {
+            "schemaVersion": 1,
+            "mode": "match_all"
+          }
+        },
+        {
+          "bindingId": "sub_fs_paused_binding",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_paused",
+          "eventName": "feishu.chat.messages",
+          "status": "paused",
+          "agentAlive": true,
+          "hasGrant": true,
+          "route": {
+            "schemaVersion": 1,
+            "mode": "match_all"
+          }
+        },
+        {
+          "bindingId": "sub_fs_all_chats_blocked_by_receive_filter",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_filtered",
+          "connectorId": "feishu-main",
+          "eventName": "feishu.chat.messages",
+          "deliveryMode": "poll",
+          "status": "active",
+          "agentAlive": true,
+          "grant": {
+            "installationEnabled": true,
+            "connectorId": "feishu-main",
+            "allowedEvents": ["feishu.chat.messages"],
+            "allowedDeliveryModes": ["poll"]
+          },
+          "filters": {
+            "receive": {
+              "exclude": { "group_key": ["chat:oc_group_alpha"] }
+            }
+          },
+          "route": {
+            "schemaVersion": 1,
+            "mode": "match_all"
+          }
+        },
+        {
+          "bindingId": "sub_fs_wrong_delivery_mode_grant",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_wrong_mode",
+          "connectorId": "feishu-main",
+          "eventName": "feishu.chat.messages",
+          "deliveryMode": "poll",
+          "status": "active",
+          "agentAlive": true,
+          "grant": {
+            "installationEnabled": true,
+            "connectorId": "feishu-main",
+            "allowedEvents": ["feishu.chat.messages"],
+            "allowedDeliveryModes": ["webhook"]
+          },
+          "route": {
+            "schemaVersion": 1,
+            "mode": "match_all"
+          }
+        },
+        {
+          "bindingId": "sub_fs_wrong_connector_grant",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_wrong_connector",
+          "connectorId": "feishu-main",
+          "eventName": "feishu.chat.messages",
+          "deliveryMode": "poll",
+          "status": "active",
+          "agentAlive": true,
+          "grant": {
+            "installationEnabled": true,
+            "connectorId": "feishu-other",
+            "allowedEvents": ["feishu.chat.messages"],
+            "allowedDeliveryModes": ["poll"]
+          },
+          "route": {
+            "schemaVersion": 1,
+            "mode": "match_all"
+          }
+        },
+        {
+          "bindingId": "sub_fs_stale_snapshot_generation",
+          "bindingGeneration": 2,
+          "snapshotBindingGeneration": 1,
+          "ownerAgentId": "agent_stale_gen",
+          "eventName": "feishu.chat.messages",
+          "status": "active",
+          "agentAlive": true,
+          "hasGrant": true,
+          "route": {
+            "schemaVersion": 1,
+            "mode": "match_all"
+          }
+        }
+      ],
+      "events": [
+        {
+          "sourceEventId": "feishu:event:ev_101",
+          "eventType": "im.message.receive_v1",
+          "eligibleDescriptors": ["feishu.chat.messages", "feishu.mentions"],
+          "timestamp": "2026-12-16T08:20:00Z",
+          "routingKeys": {
+            "event_type": ["im.message.receive_v1"],
+            "chat_id": ["oc_group_alpha"],
+            "mention_open_id": ["ou_other_user", "ou_bot_example_01"]
+          },
+          "inboxHints": {
+            "groupKey": "chat:oc_group_alpha"
+          },
+          "payload": { "chatId": "oc_group_alpha", "messageId": "om_101" },
+          "expectedMatchedBindings": ["sub_fs_chats_ab", "sub_fs_mentions_bot", "sub_fs_all_chats_granted"]
+        },
+        {
+          "sourceEventId": "feishu:event:ev_102_descriptor_restricted",
+          "eventType": "im.message.receive_v1",
+          "eligibleDescriptors": ["feishu.chat.messages"],
+          "timestamp": "2026-12-16T08:20:05.12345Z",
+          "routingKeys": {
+            "event_type": ["im.message.receive_v1"],
+            "chat_id": ["oc_group_gamma"],
+            "mention_open_id": ["ou_bot_example_01"]
+          },
+          "inboxHints": {
+            "groupKey": "chat:oc_group_gamma"
+          },
+          "payload": { "chatId": "oc_group_gamma", "messageId": "om_102" },
+          "expectedMatchedBindings": ["sub_fs_chats_ab", "sub_fs_or_branches_and_not_in", "sub_fs_all_chats_granted", "sub_fs_all_chats_blocked_by_receive_filter"]
+        },
+        {
+          "sourceEventId": "feishu:event:ev_103_missing_chat_id_fail_closed",
+          "eventType": "im.message.receive_v1",
+          "eligibleDescriptors": ["feishu.chat.messages"],
+          "timestamp": "2026-12-16T08:20:10Z",
+          "routingKeys": {
+            "event_type": ["im.message.receive_v1"]
+          },
+          "payload": { "messageId": "om_103" },
+          "expectedMatchedBindings": ["sub_fs_all_chats_granted", "sub_fs_all_chats_blocked_by_receive_filter"]
+        },
+        {
+          "sourceEventId": "feishu:event:ev_104_ungranted_descriptor_no_match",
+          "eventType": "im.message.reaction.created_v1",
+          "eligibleDescriptors": ["feishu.reactions"],
+          "timestamp": "2026-12-16T08:20:15Z",
+          "routingKeys": {
+            "event_type": ["im.message.reaction.created_v1"],
+            "chat_id": ["oc_group_alpha"]
+          },
+          "payload": { "chatId": "oc_group_alpha", "messageId": "om_104" },
+          "expectedMatchedBindings": []
+        }
+      ]
+    }
+  ],
+  "invalidPredicateCases": [
+    {
+      "id": "pred_empty_any_of",
+      "coverage": ["illegal_conditions"],
+      "predicate": {
+        "schemaVersion": 1,
+        "mode": "filtered",
+        "anyOf": []
+      },
+      "expectedError": "invalid_route_predicate"
+    },
+    {
+      "id": "pred_empty_all_of",
+      "coverage": ["illegal_conditions"],
+      "predicate": {
+        "schemaVersion": 1,
+        "mode": "filtered",
+        "anyOf": [{ "allOf": [] }]
+      },
+      "expectedError": "invalid_route_predicate"
+    },
+    {
+      "id": "pred_empty_values",
+      "coverage": ["illegal_conditions"],
+      "predicate": {
+        "schemaVersion": 1,
+        "mode": "filtered",
+        "anyOf": [
+          { "allOf": [{ "key": "chat_id", "op": "in", "values": [] }] }
+        ]
+      },
+      "expectedError": "invalid_route_predicate"
+    },
+    {
+      "id": "pred_eq_with_multiple_values",
+      "coverage": ["illegal_conditions"],
+      "predicate": {
+        "schemaVersion": 1,
+        "mode": "filtered",
+        "anyOf": [
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["a", "b"] }] }
+        ]
+      },
+      "expectedError": "invalid_route_predicate"
+    },
+    {
+      "id": "pred_unknown_operator_regex",
+      "coverage": ["illegal_conditions"],
+      "predicate": {
+        "schemaVersion": 1,
+        "mode": "filtered",
+        "anyOf": [
+          { "allOf": [{ "key": "chat_id", "op": "regex", "values": ["^oc_.*$"] }] }
+        ]
+      },
+      "expectedError": "invalid_route_predicate"
+    },
+    {
+      "id": "pred_script_injection_field",
+      "coverage": ["illegal_conditions"],
+      "predicate": {
+        "schemaVersion": 1,
+        "mode": "filtered",
+        "script": "return true;",
+        "anyOf": [
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["oc_1"] }] }
+        ]
+      },
+      "expectedError": "invalid_route_predicate"
+    },
+    {
+      "id": "pred_match_all_with_any_of",
+      "coverage": ["illegal_conditions"],
+      "predicate": {
+        "schemaVersion": 1,
+        "mode": "match_all",
+        "anyOf": [
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["oc_1"] }] }
+        ]
+      },
+      "expectedError": "invalid_route_predicate"
+    },
+    {
+      "id": "pred_match_all_with_null_any_of",
+      "coverage": ["illegal_conditions"],
+      "predicate": {
+        "schemaVersion": 1,
+        "mode": "match_all",
+        "anyOf": null
+      },
+      "expectedError": "invalid_route_predicate"
+    },
+    {
+      "id": "pred_key_with_trailing_newline",
+      "coverage": ["illegal_conditions"],
+      "predicate": {
+        "schemaVersion": 1,
+        "mode": "filtered",
+        "anyOf": [
+          { "allOf": [{ "key": "chat_id\n", "op": "eq", "values": ["oc_1"] }] }
+        ]
+      },
+      "expectedError": "invalid_route_predicate"
+    },
+    {
+      "id": "pred_exceeds_max_branches",
+      "coverage": ["illegal_conditions"],
+      "predicate": {
+        "schemaVersion": 1,
+        "mode": "filtered",
+        "anyOf": [
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c01"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c02"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c03"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c04"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c05"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c06"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c07"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c08"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c09"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c10"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c11"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c12"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c13"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c14"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c15"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c16"] }] },
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["c17"] }] }
+        ]
+      },
+      "expectedError": "invalid_route_predicate"
+    }
+  ],
+  "invalidEnvelopeCases": [
+    {
+      "id": "env_forbidden_target_agent_id",
+      "coverage": ["illegal_conditions"],
+      "event": {
+        "sourceEventId": "telegram:7700112233:9010",
+        "eventType": "message",
+        "eligibleDescriptors": ["telegram.bot.updates"],
+        "timestamp": "2026-12-16T08:25:00Z",
+        "routingKeys": { "chat_id": ["-1001001"] },
+        "targetAgentId": "agent_admin",
+        "payload": { "updateId": 9010 }
+      },
+      "expectedError": "forbidden_target_field"
+    },
+    {
+      "id": "env_missing_source_event_id",
+      "coverage": ["illegal_conditions"],
+      "event": {
+        "sourceEventId": "",
+        "eventType": "im.message.receive_v1",
+        "eligibleDescriptors": ["feishu.chat.messages"],
+        "timestamp": "2026-12-16T08:25:05Z",
+        "routingKeys": { "chat_id": ["oc_group_alpha"] },
+        "payload": { "messageId": "om_missing_id" }
+      },
+      "expectedError": "missing_source_event_id"
+    },
+    {
+      "id": "env_missing_timestamp",
+      "coverage": ["illegal_conditions"],
+      "event": {
+        "sourceEventId": "feishu:event:ev_no_ts",
+        "eventType": "im.message.receive_v1",
+        "eligibleDescriptors": ["feishu.chat.messages"],
+        "routingKeys": { "chat_id": ["oc_group_alpha"] },
+        "payload": { "messageId": "om_no_ts" }
+      },
+      "expectedError": "invalid_event_envelope"
+    },
+    {
+      "id": "env_payload_too_large",
+      "coverage": ["illegal_conditions"],
+      "maxPayloadBytes": 32,
+      "event": {
+        "sourceEventId": "telegram:7700112233:9011",
+        "eventType": "message",
+        "eligibleDescriptors": ["telegram.bot.updates"],
+        "timestamp": "2026-12-16T08:25:10Z",
+        "routingKeys": { "chat_id": ["-1001001"] },
+        "payload": { "text": "this payload exceeds thirty-two utf8 bytes" }
+      },
+      "expectedError": "payload_too_large"
+    },
+    {
+      "id": "env_operation_key_without_entity_key",
+      "coverage": ["illegal_conditions"],
+      "event": {
+        "sourceEventId": "feishu:event:ev_bad_op",
+        "eventType": "im.message.receive_v1",
+        "eligibleDescriptors": ["feishu.chat.messages"],
+        "timestamp": "2026-12-16T08:25:12Z",
+        "routingKeys": { "chat_id": ["oc_group_alpha"] },
+        "operationKey": "v1:feishu:open.feishu.cn:oc_group_alpha:message:om_1:created:1",
+        "payload": { "messageId": "om_1" }
+      },
+      "expectedError": "invalid_business_key"
+    },
+    {
+      "id": "env_invalid_inbox_hints_wake_class",
+      "coverage": ["illegal_conditions"],
+      "event": {
+        "sourceEventId": "feishu:event:ev_bad_hint",
+        "eventType": "im.message.receive_v1",
+        "eligibleDescriptors": ["feishu.chat.messages"],
+        "timestamp": "2026-12-16T08:25:15Z",
+        "routingKeys": { "chat_id": ["oc_group_alpha"] },
+        "inboxHints": { "wakeClass": "urgent_override" },
+        "payload": { "messageId": "om_bad_hint" }
+      },
+      "expectedError": "invalid_event_envelope"
+    }
+  ],
+  "invalidGapCases": [
+    {
+      "id": "gap_replayable_true_rejected",
+      "coverage": ["feishu_non_replayable_gap", "illegal_conditions"],
+      "gap": {
+        "kind": "live_disconnect",
+        "replayable": true,
+        "reason": "must_reject_false_replay_claim",
+        "sinceCursor": "feishu_v1_ep1_seq1",
+        "observedAt": "2026-12-16T08:26:00Z"
+      },
+      "expectedError": "invalid_gap"
+    }
+  ],
+  "invalidRpcErrorCases": [
+    {
+      "id": "rpc_err_bool_schema_version_rejected",
+      "coverage": ["illegal_conditions"],
+      "rpcError": {
+        "code": -32000,
+        "message": "conflict",
+        "data": {
+          "schemaVersion": true,
+          "code": "GET_UPDATES_CONFLICT",
+          "scope": "host",
+          "retryable": true
+        }
+      },
+      "expectedError": "invalid_error"
+    },
+    {
+      "id": "rpc_err_extra_field_and_bad_retry_after_rejected",
+      "coverage": ["illegal_conditions"],
+      "rpcError": {
+        "code": -32000,
+        "message": "conflict",
+        "data": {
+          "schemaVersion": 1,
+          "code": "GET_UPDATES_CONFLICT",
+          "scope": "host",
+          "retryable": true,
+          "retryAfterMs": "2000"
+        }
+      },
+      "expectedError": "invalid_error"
+    }
+  ],
+  "projectionIsolationCases": [
+    {
+      "id": "proj_feishu_cross_descriptor_isolated_visible_entries",
+      "coverage": ["cross_descriptor"],
+      "description": "Projected agent-visible entries must isolate each subscription's eventName and descriptorHints and never leak routingKeys, peer bindings, or streamCursor.",
+      "streamCursor": "feishu_v1_ep1_seq9",
+      "event": {
+        "sourceEventId": "feishu:event:ev_301",
+        "eventType": "im.message.receive_v1",
+        "eligibleDescriptors": ["feishu.chat.messages", "feishu.mentions"],
+        "timestamp": "2026-12-16T08:50:00Z",
+        "routingKeys": {
+          "event_type": ["im.message.receive_v1"],
+          "chat_id": ["oc_group_alpha"],
+          "mention_open_id": ["ou_bot_example_01"]
+        },
+        "payload": { "chatId": "oc_group_alpha", "messageId": "om_301" },
+        "inboxHints": {
+          "subject": "Feishu message in oc_group_alpha",
+          "groupKey": "chat:oc_group_alpha",
+          "summary": "@bot check release",
+          "wakeClass": "windowed"
+        },
+        "descriptorHints": {
+          "feishu.mentions": {
+            "wakeClass": "immediate"
+          }
+        }
+      },
+      "matchedSubscriptions": [
+        {
+          "bindingId": "sub_fs_chat_alpha",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_a",
+          "eventName": "feishu.chat.messages"
+        },
+        {
+          "bindingId": "sub_fs_mentions_bot",
+          "bindingGeneration": 1,
+          "ownerAgentId": "agent_b",
+          "eventName": "feishu.mentions"
+        }
+      ],
+      "expectedVisibleByBinding": {
+        "sub_fs_chat_alpha": {
+          "ownerAgentId": "agent_a",
+          "bindingId": "sub_fs_chat_alpha",
+          "bindingGeneration": 1,
+          "externalEventId": "feishu:event:ev_301",
+          "eventName": "feishu.chat.messages",
+          "authorityClass": "integration_signal",
+          "wakeClass": "windowed"
+        },
+        "sub_fs_mentions_bot": {
+          "ownerAgentId": "agent_b",
+          "bindingId": "sub_fs_mentions_bot",
+          "bindingGeneration": 1,
+          "externalEventId": "feishu:event:ev_301",
+          "eventName": "feishu.mentions",
+          "authorityClass": "integration_signal",
+          "wakeClass": "immediate"
+        }
+      },
+      "forbiddenVisibleKeys": [
+        "routingKeys",
+        "eligibleDescriptors",
+        "matchedBindings",
+        "streamCursor",
+        "descriptorHints"
+      ]
+    }
+  ]
+}

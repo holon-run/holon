@@ -5,6 +5,8 @@ status: draft
 issue:
   - 4772
   - 5140
+  - 5471
+  - 5472
 ---
 
 # RFC: MCP Event Plugin Contract and UXC Embedded Host
@@ -186,6 +188,14 @@ group state survive a restart: a partially committed batch resumes independently
 from the per-binding ledger. This adds no recovery for upstream truncation.
 Restoring a grant does not restart a retired binding; the agent must subscribe
 explicitly.
+
+`shared_poll` applies **only** to audited replayable, non-consuming poll sources
+(such as the GitHub descriptors above). Single-consumer sources whose upstream
+streams cannot be independently replayed per binding (such as Telegram Bot API
+`getUpdates` and Feishu/Lark long-connection live events) MUST NOT use
+`shared_poll` or legacy per-binding `events/poll` workers; they follow the
+[Exclusive Single-Consumer Event Sources (Contract v1)](#exclusive-single-consumer-event-sources-contract-v1-5471--5472)
+contract below.
 
 ---
 
@@ -519,6 +529,558 @@ decoded into `$AGENT_HOME/tmp/mcp-<uuid>.<ext>` and replaced with
 
 ---
 
+## Exclusive Single-Consumer Event Sources (Contract v1, #5471 / #5472)
+
+Single-consumer event sources—such as Telegram Bot API `getUpdates` (exclusive
+offset queue where concurrent pollers collide with HTTP `409`) and Feishu/Lark
+application long connections (live push stream where multiple receivers split or
+drop occurrences without replay)—cannot be served safely by per-binding workers
+or replay-oriented `shared_poll`.
+
+Holon adopts a three-layer separation inspired by AgentInbox's
+`Host / Stream / Subscription` division, implemented natively inside Holon's
+connector/runtime and `inbox.db` layers without reviving a standalone daemon,
+an internal EventBus, a full historical log, or config-alias grouping:
+
+| Layer | Owner & Invariant |
+| :--- | :--- |
+| **Source Host** | The plugin owns upstream authentication, stable upstream identity verification, protocol execution, live connection management, and reconnection; embedded `uxc::mcp` carries the transport. Holon owns one daemon-local exclusive lease per `(trusted_provider_id, verified_environment, verified_principal_kind, verified_principal_id)`. Connector aliases cannot bypass exclusivity, and agent authorizations are never merged across shared hosts. |
+| **Stream** | Each independently advancing upstream sequence owns one intake loop, one `stream_generation` fence, one source deduplication table, one bounded pending-delivery staging buffer, and one committed checkpoint in `inbox.db`. One Telegram bot's updates and one Feishu app's live event stream are each collected once—never split per chat, per descriptor, or per agent. |
+| **Subscription** | The plugin validates subscription arguments and compiles them into a bounded generic routing predicate, while collected events carry stable `sourceEventId`, `eventType`, `eligibleDescriptors`, and opaque `routingKeys`. Holon owns generic predicate evaluation, authorization intersection, generation fencing, per-target ordered delivery, wake gating, and independent ACK. A plugin can never designate target agents. |
+
+This contract introduces no cross-daemon leader election, keeps `per_agent`
+tool sessions isolated, leaves existing replayable sources (including GitHub
+`shared_poll` and Tier 1 webhooks) on their existing paths, and performs no
+legacy cursor migration, dual-read, or silent fallback for exclusive sources.
+
+### 1. Trust & Identity Ownership Boundary
+
+Every identifier in the exclusive contract has a single authoritative owner:
+
+| Identifier / Field | Authoritative Owner | Rules |
+| :--- | :--- | :--- |
+| `trusted_provider_id` | **Holon trusted installation** | Derived solely from Holon's operator-registered installation / audited catalog mapping (for example `telegram-mcp`, `feishu-mcp`). Never accepted from plugin self-reporting. |
+| `connector_id` (alias), `credential_profile`, raw secrets | **Holon trusted installation** | Used only to locate configuration and inject credentials into the plugin transport. **Never** used in `exclusive_host_key` or `stream_key`, and **never** echoed in diagnostics or events. |
+| `owner_agent_id`, `binding_id`, `binding_generation`, grants, `receive`/`wake` filters | **Holon control plane & `inbox.db`** | Authoritative for authorization, fan-out isolation, wake gating, and ACK. Plugins never receive or assert target agents. |
+| `verifiedUpstream` (`environment`, `principalKind`, `principalId`) | **Plugin (verified against upstream)** | Verified by the plugin against the upstream API/handshake using host-injected credentials (e.g., Telegram `getMe().id`, Feishu app ID + domain). Must be stable, non-empty, and credential-free; never a token, token hash, connector alias, or chat/group ID. |
+| `stream` (`streamId`, `intakeScopeDigest`, `intakeArguments`) | **Plugin (from installation scope)** | Identifies the single independent upstream sequence and canonical installation-wide intake scope (e.g. Telegram installation `allowedUpdates`). Must not embed per-subscription filters such as `chatId`. |
+| `route` (`RoutePredicate`), `routingKeys`, `sourceEventId`, `eventType`, `eligibleDescriptors`, `cursor`, `gap` | **Plugin (untrusted wire output, host-validated)** | Strictly schema- and bound-checked by Holon before use; cannot widen grants, execute code, or select agents. |
+
+### 2. Versioned Consumption Declaration (`events/list`)
+
+An MCP event plugin declares exclusive single-consumer semantics on each
+`EventDescriptor` returned by `events/list` under the standard MCP `_meta`
+extension key `"io.holon.consumption"`:
+
+```json
+{
+  "name": "telegram.bot.updates",
+  "description": "Single-consumer Telegram bot updates stream.",
+  "inputSchema": { "type": "object" },
+  "payloadSchema": { "type": "object" },
+  "delivery": ["poll"],
+  "_meta": {
+    "io.holon.consumption": {
+      "schemaVersion": 1,
+      "mode": "exclusive_single_consumer",
+      "recovery": "offset"
+    }
+  }
+}
+```
+
+Normative rules:
+
+- **`schemaVersion`**: Required integer; contract v1 requires `schemaVersion == 1`.
+- **`mode`**: Closed enum:
+  - `"exclusive_single_consumer"` — single-consumer stream using `events/resolve`
+    and `events/collect`.
+  - `"replayable"` — optional explicit marker for ordinary replayable sources
+    that continue on the existing `events/poll` / `shared_poll` path.
+- **`recovery`**:
+  - Required when `mode == "exclusive_single_consumer"`; closed enum:
+    - `"offset"` — upstream holds an unconfirmed queue whose progress is
+      confirmed only when the next `events/collect` sends the last durably
+      committed cursor (e.g., Telegram Bot API `getUpdates`).
+    - `"live_only"` — upstream delivers live push events with no historical
+      replay across disconnects or restarts; at-least-once delivery starts only
+      after Holon commits the collected batch (e.g., Feishu long connection).
+  - Forbidden or optional `"cursor_replay"` for `mode == "replayable"`.
+- **Closed object & unknown extensions**: `_meta["io.holon.consumption"]` accepts
+  only `{ "schemaVersion", "mode", "recovery" }`; extra fields or credential-like
+  keys are rejected. Unrelated keys under `EventDescriptor._meta` (for example
+  `_meta["com.example.trace"]`) MUST be ignored by UXC and Holon and MUST NOT be
+  misrecognized as an exclusive consumption declaration.
+- **Known exclusive sources fail closed**: Known exclusive sources (including
+  `telegram-mcp` / `telegram.bot.updates` and `feishu-mcp` /
+  `feishu.chat.messages`, `feishu.mentions`, plus any installation configured as
+  exclusive) MUST declare valid v1 `"exclusive_single_consumer"` metadata. If a
+  known exclusive source omits `_meta["io.holon.consumption"]`, reports an
+  unsupported `schemaVersion`, supplies an invalid `mode`/`recovery`, or fails
+  identity resolution, Holon MUST stop and report a structured error—never
+  falling back to legacy per-binding `events/poll`, migrating old cursors, or
+  dual-reading legacy state.
+- **Existing replayable sources unchanged**: Replayable sources without
+  `"exclusive_single_consumer"` (such as `agentinbox-github-mcp`'s
+  `github.repo.events`, `github.repo.ci_runs`, `github.pr.activity`, and
+  `github.pr.checks_settled`) continue on their existing per-binding or
+  `shared_poll` path without calling `events/resolve` or `events/collect`.
+
+### 3. Side-Effect-Free Resolution (`events/resolve`)
+
+Before acquiring a Source Host lease or attaching a subscription, Holon calls
+the dedicated JSON-RPC method `events/resolve` over `uxc::mcp`:
+
+**Request (`events/resolve` params)**:
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "feishu.mentions",
+  "arguments": {
+    "openId": "ou_bot_example_01",
+    "chatId": "oc_group_alpha"
+  },
+  "installationScope": {}
+}
+```
+
+- `schemaVersion`: required `1`.
+- `name`: required event descriptor name.
+- `arguments`: required JSON object previously validated against
+  `EventDescriptor.inputSchema`.
+- `installationScope`: optional non-secret installation-level parameters (such
+  as Telegram installation `allowedUpdates`). Never includes raw secrets,
+  `connector_id` alias, `owner_agent_id`, or `binding_id`.
+
+**Hard side-effect prohibition**: `events/resolve` MUST be strictly read-only
+with respect to upstream event consumption. Implementing plugins MUST NOT:
+
+- open a long-lived WebSocket, SSE, or background receiver connection;
+- call `getUpdates` or pull/drain any upstream event queue;
+- acknowledge or advance any upstream offset or cursor;
+- start background intake timers or mutate durable state.
+
+Read-only upstream identity verification (such as Telegram `getMe` or Feishu
+app/bot identity lookup) and pure local argument compilation are permitted.
+Ordinary `tools/call` invocations MUST likewise never spawn extra event
+receivers.
+
+**Response (`events/resolve` result)**:
+
+```json
+{
+  "schemaVersion": 1,
+  "consumption": {
+    "mode": "exclusive_single_consumer",
+    "recovery": "live_only"
+  },
+  "verifiedUpstream": {
+    "environment": "open.feishu.cn",
+    "principalKind": "feishu_app",
+    "principalId": "cli_example_app_01"
+  },
+  "stream": {
+    "streamId": "live_events",
+    "intakeScopeDigest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "intakeArguments": {}
+  },
+  "route": {
+    "schemaVersion": 1,
+    "mode": "filtered",
+    "anyOf": [
+      {
+        "allOf": [
+          { "key": "event_type", "op": "eq", "values": ["im.message.receive_v1"] },
+          { "key": "chat_id", "op": "eq", "values": ["oc_group_alpha"] },
+          { "key": "mention_open_id", "op": "eq", "values": ["ou_bot_example_01"] }
+        ]
+      }
+    ]
+  }
+}
+```
+
+**Deterministic Host Keys**:
+
+Holon computes both keys locally using RFC 3986 percent-encoding (bytes outside
+`[A-Za-z0-9._~-]` encoded as uppercase `%HH`) over normalized segments:
+
+```text
+exclusive_host_key = host:v1:<trusted_provider_id>:<verified_environment>:<verified_principal_kind>:<verified_principal_id>
+stream_key         = stream:v1:<trusted_provider_id>:<verified_environment>:<verified_principal_kind>:<verified_principal_id>:<stream_id>
+```
+
+Key and sharing invariants:
+
+- **Same source, different connector aliases**: Two installations
+  (`tg-alias-ops`, `tg-alias-dev`) whose credentials resolve to the same
+  `(trusted_provider_id, environment, principalKind, principalId)` produce the
+  **identical** `exclusive_host_key` and (for the same `streamId`) `stream_key`,
+  and MUST share one Source Host lease.
+- **Distinct sources**: Different `trusted_provider_id`, different
+  `environment` (e.g. `open.feishu.cn` vs `open.larksuite.com`), or different
+  `principalId` produce distinct `exclusive_host_key`s and independent Source
+  Hosts.
+- **Cross-descriptor sharing**: Distinct descriptors on the same app (e.g.
+  `feishu.chat.messages` and `feishu.mentions`) that resolve to the same
+  `verifiedUpstream` and `streamId = "live_events"` share one `exclusive_host_key`
+  and one `stream_key`.
+- **Conflict refusal**: If a subscription resolves to an active
+  `exclusive_host_key` / `stream_key` with a conflicting `consumption.recovery`
+  or conflicting `stream.intakeScopeDigest` (for example two aliases on the same
+  Telegram bot configured with incompatible installation `allowedUpdates`), Holon
+  MUST reject the conflicting attachment (`source_conflict`) rather than opening
+  a second consumer or silently merging/widening installation scopes.
+- **Identity validation**: `verifiedUpstream.environment`, `principalKind`, and
+  `principalId` must each be non-empty, `1..=128` UTF-8 bytes, and free of
+  whitespace, userinfo (`@`), query/fragment delimiters (`?`, `#`), or
+  credential markers.
+- **`events/resolve` & `intakeArguments` hygiene**: `events/resolve` requests
+  carry only `{ "schemaVersion", "name", "arguments", "installationScope" }`
+  (never `ownerAgentId`, `bindingId`, or `connectorId` aliases).
+  `stream.intakeArguments` carries only installation-wide intake parameters and
+  MUST NOT contain per-subscription filter keys (such as `chatId`, `chatIds`,
+  `allChats`, `openId`, `mentionOpenId`, `agentId`, `ownerAgentId`, or
+  `bindingId`).
+
+### 4. Exclusive Intake (`events/collect`), Event Envelope, Cursor, and Gap
+
+Holon's single Source Host collector for an active `stream_key` fetches batches
+through the dedicated JSON-RPC method `events/collect`:
+
+**Request (`events/collect` params)**:
+
+```json
+{
+  "schemaVersion": 1,
+  "streamId": "updates",
+  "intakeArguments": {
+    "allowedUpdates": ["edited_message", "message"]
+  },
+  "cursor": null,
+  "maxEvents": 100,
+  "maxAgeMs": 86400000
+}
+```
+
+- `cursor` is always present on the wire: `null` when no stream cursor is
+  committed, or the exact opaque string from the last **durably committed**
+  `inbox.db` source-ingest transaction.
+- `intakeArguments` carries ONLY installation-wide stream parameters from
+  `events/resolve`, never per-subscription filters (`chatId`, `openId`, etc.).
+- **Single-page confirmation rule (`offset` sources)**: Inside one
+  `events/collect` RPC, an `offset` plugin (Telegram) MUST NOT perform a second
+  upstream `getUpdates` call that would acknowledge uncommitted events before
+  Holon commits the first batch to `inbox.db`.
+
+**Response (`events/collect` result)**:
+
+```json
+{
+  "schemaVersion": 1,
+  "streamId": "updates",
+  "events": [
+    {
+      "sourceEventId": "telegram:7700112233:9001",
+      "eventType": "message",
+      "eligibleDescriptors": ["telegram.bot.updates"],
+      "timestamp": "2026-12-16T08:10:00Z",
+      "routingKeys": {
+        "chat_id": ["-1001001"],
+        "update_type": ["message"]
+      },
+      "payload": {
+        "updateId": 9001,
+        "updateType": "message",
+        "chatId": "-1001001",
+        "messageId": 42,
+        "update": { "update_id": 9001 }
+      },
+      "inboxHints": {
+        "subject": "Telegram message",
+        "groupKey": "chat:-1001001",
+        "summary": "Deploy ready",
+        "wakeClass": "windowed"
+      }
+    }
+  ],
+  "cursor": "tg_v1_offset_9001",
+  "hasMore": false,
+  "nextPollMs": 2000,
+  "gap": null
+}
+```
+
+**Cursor update semantics** (preserving exact wire distinction in UXC):
+
+| `result.cursor` on wire | Committed `stream_cursor` transition |
+| :--- | :--- |
+| Non-empty string | Replaces `committed_cursor` atomically inside the source-ingest transaction. |
+| Empty string `""` | Explicitly leaves existing `committed_cursor` unchanged (distinguishable from `null`/omitted). |
+| `null` or omitted | Clears `committed_cursor` to `NULL` (next `events/collect` sends `cursor: null`). |
+| Any other JSON type | Protocol error (`expected string or null, got <actual>` — never logging the value); transaction aborted and `committed_cursor` preserved. |
+
+**Structured Gap (`result.gap`)**:
+
+When an upstream discontinuity, retention expiry, buffer overflow, or restart
+invalidates continuity, the plugin returns a structured `gap` object (or `null`
+when continuous). UXC and Holon MUST NOT collapse a non-null `gap` into a
+healthy empty page:
+
+```json
+{
+  "kind": "live_disconnect",
+  "replayable": false,
+  "reason": "long_connection_reconnected",
+  "sinceCursor": "feishu_v1_epoch_a_seq_18",
+  "observedAt": "2026-12-16T08:15:00Z"
+}
+```
+
+Allowed `gap.kind` values (all defined v1 gap kinds MUST carry
+`replayable: false`; any `replayable: true` for a defined v1 gap kind is
+rejected as an invalid gap object):
+
+- `"upstream_retention_exceeded"` — `offset` source checkpoint aged past
+  upstream retention (e.g., Telegram >24h); `replayable: false`.
+- `"live_disconnect"` — `live_only` transport disconnected/reconnected;
+  `replayable: false`.
+- `"buffer_overflow"` — `live_only` plugin in-process buffer overflowed before
+  host collection; `replayable: false`.
+- `"process_restart"` — `live_only` plugin process or daemon restarted and
+  invalidated prior epoch cursor; `replayable: false`.
+- `"cursor_expired"` — upstream rejected cursor as expired/superseded;
+  `replayable: false`.
+- `"host_backpressure_overflow"` — host-emitted gap when a `live_only` stream
+  hits hard staging capacity and cannot pause upstream without dropping live
+  events; `replayable: false` (never used to skip events on `offset` sources).
+
+`result.gap` is a closed object containing only `{ "kind", "replayable",
+"reason", "sinceCursor", "observedAt" }` (`sinceCursor` is string or `null`;
+`observedAt` is RFC 3339 UTC). Plugins MUST NOT fabricate replay or invent
+exact dropped-event counts for non-replayable gaps.
+
+**Collected Event Envelope vs. Agent-Visible Event**:
+
+Every item in `events[]` is an internal **Collected Event Envelope**:
+
+- `sourceEventId` (required non-empty string, `<= 256` bytes): stable
+  provider-scoped identity for source-level deduplication within `stream_key`
+  (e.g. `telegram:<bot_id>:<update_id>`, `feishu:event:<event_id>`, or
+  namespaced fallback `feishu:message:<message_id>` only for safely
+  identifiable message types). Missing/empty `sourceEventId` fails validation
+  and is quarantined/diagnosed—never assigned a random ID.
+- `eventType` (required non-empty string, `<= 128` bytes): canonical upstream
+  event type.
+- `eligibleDescriptors` (required non-empty array of descriptor names): the
+  descriptors on this plugin that the event is eligible to satisfy.
+- `timestamp` (required RFC 3339 UTC timestamp).
+- `routingKeys` (required map of `string -> string[]`): opaque normalized
+  multi-values evaluated by Holon (`<= 32` keys, key regex
+  `^[a-z][a-z0-9_.-]{0,63}$`, `<= 128` values per key, each value `1..=256`
+  UTF-8 bytes).
+- `payload` (required JSON value, bounded by `runtime.inbox_max_payload_bytes`).
+- `entityKey`, `operationKey` (optional validated business keys per
+  [Business identity and delivery identity](./holon-event-inbox.md#business-identity-and-delivery-identity)).
+- `inboxHints` and optional `descriptorHints[descriptorName]`: advisory
+  `subject`, `groupKey`, `summary`, `wakeClass`, `lifecycle.terminal`.
+- **Forbidden fields**: The `CollectedEvent` envelope top level (and
+  `inboxHints` / `descriptorHints`) MUST NOT contain `ownerAgentId`,
+  `targetAgentId`, `targetAgents`, `bindingId`, `bindingIds`, or
+  `authorityClass`. Presence of any target-agent or authority-override field in
+  envelope metadata is a contract violation (`forbidden_target_field`) and MUST
+  be rejected. Nested keys inside opaque provider `payload` are treated
+  strictly as untrusted external data and are never interpreted by Holon as
+  routing targets or authority.
+
+When Holon projects a matched event into a subscription's `inbox_entries` row,
+the **Agent-Visible Event** contains ONLY that binding's projected `event_name`,
+`payload`, normalized inbox metadata, and `AuthorityClass::IntegrationSignal`.
+Holon NEVER exposes `routingKeys`, fan-out target lists, other bindings'
+arguments/errors, unmatched stream events, or `stream_cursor` to any agent.
+
+### 5. Bounded Generic Routing Predicates & Authorization Intersection
+
+Plugins compile subscription arguments into a closed, bounded, non-executable
+`RoutePredicate` in Disjunctive Normal Form (DNF, depth `<= 2`):
+
+```json
+{
+  "schemaVersion": 1,
+  "mode": "filtered",
+  "anyOf": [
+    {
+      "allOf": [
+        { "key": "event_type", "op": "in", "values": ["im.message.receive_v1"] },
+        { "key": "chat_id", "op": "in", "values": ["oc_group_alpha", "oc_group_gamma"] }
+      ]
+    }
+  ]
+}
+```
+
+Evaluation and validation rules:
+
+1. **Conjunction & Disjunction**: When `mode == "filtered"`, `anyOf` is a
+   non-empty OR list of branches; each branch's `allOf` is a non-empty AND list
+   of atomic terms. Empty `anyOf`, empty `allOf`, or empty `values` is invalid
+   and MUST be rejected (`invalid_route_predicate`).
+2. **Multi-value atomic operators** (closed enum; no regex, scripts, expressions,
+   or extra keys):
+   - `"eq"`: requires `len(values) == 1`; matches iff `values[0] ∈ E`, where
+     `E = event.routingKeys.get(key)`. Comparison is exact UTF-8 byte equality
+     (no trimming or case folding).
+   - `"in"`: requires `len(values) >= 1`; matches iff `E ∩ values != ∅`.
+   - `"not_in"`: requires `len(values) >= 1`; matches iff `E` is **non-empty**
+     AND `E ∩ values == ∅`.
+3. **Missing field fail-closed**: If `key` is absent from `event.routingKeys`
+   or `event.routingKeys[key]` is empty `[]`, **every** atomic operator (`eq`,
+   `in`, `not_in`) evaluates to `false`. Missing fields never relax a filter.
+4. **Explicit match-all**: Matching all events for a descriptor requires
+   `"mode": "match_all"` with `anyOf` omitted (supplying `anyOf`, including
+   `anyOf: null`, with `mode: "match_all"` is invalid). Plugins emit
+   `mode: "match_all"` only when the subscription explicitly requests it (e.g.,
+   Feishu `allChats: true`, or Telegram without a `chatId` filter).
+5. **Hard bounds**:
+   - `1 <= len(anyOf) <= 16`
+   - `1 <= len(allOf) <= 16` per branch
+   - Total atomic terms across all branches `<= 64`
+   - `1 <= len(values) <= 128` per term (`== 1` for `"eq"`)
+   - `key` matches `^[a-z][a-z0-9_.-]{0,63}$`; each value `1..=256` UTF-8 bytes
+   - Closed objects: unknown fields (such as `script`, `expr`, `regex`,
+     `targetAgentId`) MUST be rejected.
+6. **Authorization intersection**: A collected event `e` matches subscription
+   `B` if and only if **all five** conditions hold:
+   1. `B.status == "active"`, `B.generation == snapshot.binding_generation`, and
+      `B.owner_agent_id` is alive.
+   2. `B.owner_agent_id` holds an active Holon operator grant for
+      `(B.connector_id, B.event_name, B.delivery_mode)` on an enabled
+      installation bound to the verified host and compatible stream.
+   3. `B.event_name ∈ e.eligibleDescriptors`.
+   4. `eval(B.compiled_route, e.routingKeys) == true`.
+   5. `B`'s local Holon `filters.receive` accepts the projected event.
+
+   Neither `routingKeys` nor `mode: "match_all"` ever grants access or overrides
+   operator grants, descriptor eligibility, or local `receive`/`wake` filters.
+
+### 6. Structured Errors & Redaction
+
+`events/resolve` and `events/collect` return standard JSON-RPC errors whose
+optional `error.data` carries a closed, sanitized classification:
+
+```json
+{
+  "code": -32000,
+  "message": "upstream conflict",
+  "data": {
+    "schemaVersion": 1,
+    "code": "GET_UPDATES_CONFLICT",
+    "scope": "host",
+    "retryable": true,
+    "retryAfterMs": 2000
+  }
+}
+```
+
+`error.data` is a closed object accepting only `{ "schemaVersion", "code",
+"scope", "retryable", "retryAfterMs" }` (`schemaVersion` must be integer `1`,
+never boolean; `retryAfterMs`, when present, must be a non-negative integer).
+Allowlisted `error.data.code` values: `GET_UPDATES_CONFLICT`,
+`AUTHENTICATION_FAILED`, `PERMISSION_DENIED`, `INVALID_ARGUMENTS`,
+`INVALID_CURSOR`, `CURSOR_EXPIRED`, `UNSUPPORTED_CONTRACT_VERSION`,
+`IDENTITY_UNAVAILABLE`, `UPSTREAM_UNAVAILABLE`, `RATE_LIMITED`. Allowed `scope`
+values: `"host"`, `"stream"`, `"subscription"`, `"protocol"`.
+
+- `GET_UPDATES_CONFLICT` is handled at the **Source Host** connection level
+  using the jittered backoff `[B, min(C, B * 2^n)]`, never via per-binding
+  retries.
+- Host diagnostics record only the allowlisted `code`, numeric JSON-RPC code,
+  `scope`, and sanitized fixed summaries—never raw `error.message`, credentials,
+  or unvalidated `error.data` payloads.
+- UXC MUST NOT downgrade a structured error or non-null `gap` into a successful
+  empty page.
+
+### 7. State Machine, Cross-Repo Cutover Order, and Explicit Rebuild
+
+The end-to-end persistence and delivery state machine (`Resolve -> Exclusive
+Lease -> Atomic Source Commit -> Per-Target Ordered Delivery -> Independent
+ACK`), batch cut points, retention bounds, capacity exhaustion, and crash
+recovery rules are specified normatively in
+[Holon Event Inbox — Exclusive Single-Consumer Streams](./holon-event-inbox.md#exclusive-single-consumer-streams-staging-and-fan-out-5471--5472).
+
+**Cross-Repo Cutover Sequence (`#5471`)**:
+
+1. **Contract & Offline Vectors (`holon-run/holon` #5472)**: Lock both RFCs and
+   the machine-readable positive/negative test vectors plus offline validator.
+2. **UXC Transport & Holon Pin (`holon-run/uxc` -> `holon-run/holon` #5473)**:
+   Add v1 descriptor `_meta["io.holon.consumption"]`, `events/resolve`,
+   `events/collect`, `routingKeys`, `gap`, and structured error transport in
+   `holon-run/uxc`, publish a clean upstream commit, then pin that SHA in
+   Holon's `Cargo.toml` / `Cargo.lock` (passing the shared vectors across the
+   real serialization boundary without local path dependencies).
+3. **Inbox Exclusive Storage (`holon-run/holon` #5474, parallel with #5473/#5475)**:
+   Implement stream checkpoint, source dedup, atomic batch commit, bounded
+   pending deliveries, and conditional per-target drain in `crates/holon-inbox`.
+4. **Source Host Lease Manager (`holon-run/holon` #5475, after #5473)**:
+   Implement daemon-local exclusive host leases, generation fencing, and
+   stop-before-replace lifecycle alongside `shared_poll.rs`.
+5. **Runtime Fan-Out & Diagnostics (`holon-run/holon` #5476, after #5474 & #5475)**:
+   Wire `Source Host` to `holon-inbox`, enforce batch cut points and
+   authorization intersection, and expose sanitized diagnostics in existing
+   status/doctor views.
+6. **Telegram Plugin (`holon-run/agentinbox` -> `holon-run/holon` #5477, after #5476)**:
+   Upgrade `plugins/telegram-mcp` to v1 exclusive `offset` contract, verify
+   against fake Bot API + Holon integration tests, and record pinned versions.
+7. **Feishu Plugin (`holon-run/agentinbox` -> `holon-run/holon` #5478, after #5477)**:
+   Upgrade `plugins/feishu-mcp` to v1 exclusive `live_only` contract across
+   `feishu.chat.messages` and `feishu.mentions`, verify against fake long
+   connection + Holon integration tests, and record pinned versions.
+8. **Live Acceptance (`holon-run/holon` #5467, after #5478)**: Record sanitized
+   live verification against real Telegram bot and Feishu tenant.
+
+**Explicit Local/Test Environment Rebuild (Zero Automatic Deletion)**:
+
+Holon never automatically deletes `inbox.db`, migrates old per-chat Telegram or
+Feishu cursors, or falls back to legacy per-binding workers. To rebuild an
+existing pre-release test environment onto contract v1:
+
+1. Stop the local Holon daemon (`holon daemon stop`).
+2. Before or after upgrading, explicitly remove legacy exclusive-source bindings
+   (`holon inbox sub list`, then `holon inbox sub remove <binding_id>` for old
+   Telegram/Feishu bindings only—leaving unrelated GitHub or webhook bindings
+   intact).
+3. If resetting an isolated test environment's inbox ledger from scratch,
+   manually back up or remove only that isolated test `$HOLON_HOME/inbox.db`
+   (alongside `inbox.db-wal` and `inbox.db-shm`) while the daemon is stopped.
+4. Install/upgrade `holon` and the contract-v1 plugin binaries
+   (`agentinbox-telegram-mcp`, `agentinbox-feishu-mcp`).
+5. Start the daemon and run `holon config connector sync` to refresh
+   materialized descriptors and confirm `_meta["io.holon.consumption"]` is
+   present.
+6. Re-create subscriptions with `holon inbox sub add`. Telegram resumes from
+   the current unconfirmed upstream queue (no historical chat backfill); Feishu
+   begins from the live tail with no historical replay.
+
+### 8. Offline Cross-Repo Test Vectors & Validation
+
+Credential-free, machine-readable positive and negative vectors covering
+declarations, alias/distinct/cross-descriptor identity, routing/authorization
+intersection, Telegram commit-before-confirm and retention gaps, Feishu
+`live_only` gaps and lifecycle transitions, stale-generation fencing, and
+ordinary GitHub replayable control cases live under
+[tests/fixtures/exclusive-event-sources/](../../tests/fixtures/exclusive-event-sources/README.md).
+Validate them offline without Rust or network access via:
+
+```sh
+make validate-exclusive-event-contract
+# or directly:
+python3 scripts/validate-exclusive-event-contract-test.py
+python3 scripts/validate-exclusive-event-contract.py
+```
+
+---
+
 ## Rollout & Migration Path (`#4772`)
 
 1. **`uxc` Embedded Prerequisite (`holon-run/uxc#481`)**: Ship conflict-free
@@ -550,3 +1112,4 @@ decoded into `$AGENT_HOME/tmp/mcp-<uuid>.<ext>` and replaced with
 | **Clean child lifecycle & credential safety** | Removing a `Stdio` subscription or shutting down `RuntimeHost` closes and reaps child processes within `McpTimeouts::close`; `McpError` and binding `last_error` never leak credential secrets or raw auth headers. |
 | **Local schema materialization** | `config mcp add/sync` produce `manifest.json`, `index.md`, and per-entry JSON with sanitized names and zero secret material; `remove` deletes the cache; sync failures never roll back the config write. |
 | **Granted prompt catalog** | Ungranted agents get no `connector_usage_contract`; granted agents see only granted entries, inline `<= 10` tools, folded indexes (pruned scoped index for partial event grants), byte-stable rebuilds, and sync hints instead of fabricated paths for unenumerated events. |
+| **Exclusive single-consumer contract (v1, #5471/#5472)** | Known exclusive sources require valid v1 `_meta["io.holon.consumption"]` and side-effect-free `events/resolve` (fail closed without legacy fallback); same verified upstream across connector aliases or shared-stream descriptors uses one `exclusive_host_key`/`stream_key`; bounded predicates fail closed on missing fields and respect full authorization intersection; collected envelopes never leak cross-subscription data or designate target agents; ordinary replayable sources (GitHub) continue on their existing path; offline vectors pass `make validate-exclusive-event-contract`. |

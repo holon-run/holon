@@ -12,6 +12,8 @@ on:
       - 'agent_templates/**'
       - 'connectors/**'
       - 'scripts/validate-connectors*.py'
+      - 'scripts/validate-exclusive-event-contract*.py'
+      - 'tests/fixtures/exclusive-event-sources/**'
       - 'scripts/yaml_subset.py'
       - 'scripts/validate-agent-templates*.py'
       - '.github/workflows/docs-site.yml'
@@ -26,6 +28,8 @@ on:
       - 'agent_templates/**'
       - 'connectors/**'
       - 'scripts/validate-connectors*.py'
+      - 'scripts/validate-exclusive-event-contract*.py'
+      - 'tests/fixtures/exclusive-event-sources/**'
       - 'scripts/yaml_subset.py'
       - 'scripts/validate-agent-templates*.py'
       - '.github/workflows/docs-site.yml'
@@ -69,6 +73,8 @@ jobs:
           python3 docs/website/.tools/test-build-template-catalog.py
           python3 scripts/validate-connectors.py
           python3 scripts/validate-connectors-test.py
+          python3 scripts/validate-exclusive-event-contract.py
+          python3 scripts/validate-exclusive-event-contract-test.py
           python3 docs/website/.tools/test-build-connector-catalog.py
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
             git fetch --no-tags --depth=1 origin "${BASE_BRANCH}"

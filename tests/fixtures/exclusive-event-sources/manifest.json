@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "contractRef": "holon-run/holon#5471#5472",
+  "files": {
+    "declarations": "declarations.json",
+    "identityAndLeases": "identity-and-leases.json",
+    "routingAndAuth": "routing-and-auth.json",
+    "telegramOffsetScenarios": "telegram-offset-scenarios.json",
+    "feishuLiveScenarios": "feishu-live-scenarios.json",
+    "githubControlVectors": "github-control-vectors.json"
+  },
+  "requiredCoverageCategories": [
+    "same_source_different_aliases",
+    "distinct_sources",
+    "cross_descriptor",
+    "same_group_and_split_groups",
+    "no_match",
+    "illegal_conditions",
+    "stale_generation",
+    "invalid_declaration",
+    "telegram_commit_before_confirm",
+    "telegram_non_replayable_gap",
+    "feishu_non_replayable_gap",
+    "github_replayable_control"
+  ]
+}

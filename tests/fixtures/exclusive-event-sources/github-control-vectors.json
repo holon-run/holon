@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "description": "Control vectors proving ordinary replayable GitHub sources remain on the existing per-binding / shared_poll path with zero exclusive lease, resolve, or collect RPCs.",
+  "cases": [
+    {
+      "id": "github_pr_activity_stays_on_replayable_path",
+      "coverage": ["github_replayable_control"],
+      "trustedProviderId": "github-mcp",
+      "knownExclusiveSource": false,
+      "descriptor": {
+        "name": "github.pr.activity",
+        "description": "Replayable PR activity stream.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["repo", "number"],
+          "properties": {
+            "repo": { "type": "string" },
+            "number": { "type": "integer" }
+          }
+        },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"]
+      },
+      "bindings": [
+        {
+          "bindingId": "sub_gh_a",
+          "ownerAgentId": "agent_a",
+          "arguments": { "repo": "holon-run/holon", "number": 5472 },
+          "initialCursor": "gh_cursor_a_1"
+        },
+        {
+          "bindingId": "sub_gh_b",
+          "ownerAgentId": "agent_b",
+          "arguments": { "repo": "holon-run/holon", "number": 5472 },
+          "initialCursor": "gh_cursor_b_9"
+        }
+      ],
+      "expectedPath": "replayable_existing_path",
+      "expectedExclusiveLeaseCount": 0,
+      "expectedResolveCalls": 0,
+      "expectedCollectCalls": 0,
+      "expectedIndependentBindingCursors": true
+    },
+    {
+      "id": "github_repo_events_with_unknown_meta_stays_replayable",
+      "coverage": ["github_replayable_control"],
+      "trustedProviderId": "github-mcp",
+      "knownExclusiveSource": false,
+      "descriptor": {
+        "name": "github.repo.events",
+        "description": "Replayable repo events with unrelated _meta extension.",
+        "inputSchema": {
+          "type": "object",
+          "required": ["repo"],
+          "properties": {
+            "repo": { "type": "string" }
+          }
+        },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"],
+        "_meta": {
+          "io.example.vendor": {
+            "mode": "exclusive_single_consumer",
+            "schemaVersion": 1
+          }
+        }
+      },
+      "bindings": [
+        {
+          "bindingId": "sub_gh_repo_a",
+          "ownerAgentId": "agent_a",
+          "arguments": { "repo": "holon-run/holon" },
+          "initialCursor": null
+        }
+      ],
+      "expectedPath": "replayable_existing_path",
+      "expectedExclusiveLeaseCount": 0,
+      "expectedResolveCalls": 0,
+      "expectedCollectCalls": 0,
+      "expectedIndependentBindingCursors": true
+    }
+  ]
+}

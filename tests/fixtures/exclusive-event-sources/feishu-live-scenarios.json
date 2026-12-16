@@ -1,0 +1,301 @@
+{
+  "schemaVersion": 1,
+  "streamKey": "stream:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_example_app_01:live_events",
+  "recovery": "live_only",
+  "maxPendingDeliveries": 3,
+  "initialStreamGeneration": 1,
+  "initialSubscriptions": [
+    {
+      "bindingId": "sub_fs_chat_alpha",
+      "bindingGeneration": 1,
+      "ownerAgentId": "agent_a",
+      "eventName": "feishu.chat.messages",
+      "status": "active",
+      "agentAlive": true,
+      "hasGrant": true,
+      "quotaFull": false,
+      "route": {
+        "schemaVersion": 1,
+        "mode": "filtered",
+        "anyOf": [
+          {
+            "allOf": [
+              { "key": "event_type", "op": "eq", "values": ["im.message.receive_v1"] },
+              { "key": "chat_id", "op": "eq", "values": ["oc_group_alpha"] }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "bindingId": "sub_fs_mentions_bot",
+      "bindingGeneration": 1,
+      "ownerAgentId": "agent_b",
+      "eventName": "feishu.mentions",
+      "status": "active",
+      "agentAlive": true,
+      "hasGrant": true,
+      "quotaFull": false,
+      "route": {
+        "schemaVersion": 1,
+        "mode": "filtered",
+        "anyOf": [
+          {
+            "allOf": [
+              { "key": "event_type", "op": "eq", "values": ["im.message.receive_v1"] },
+              { "key": "mention_open_id", "op": "eq", "values": ["ou_bot_example_01"] }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "fs_step_1_cross_descriptor_single_stream_fanout",
+      "coverage": ["cross_descriptor"],
+      "action": "collect_batch",
+      "streamGeneration": 1,
+      "expectedRequestCursor": null,
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "live_events",
+        "events": [
+          {
+            "sourceEventId": "feishu:event:ev_201",
+            "eventType": "im.message.receive_v1",
+            "eligibleDescriptors": ["feishu.chat.messages", "feishu.mentions"],
+            "timestamp": "2026-12-16T08:40:00Z",
+            "routingKeys": {
+              "event_type": ["im.message.receive_v1"],
+              "chat_id": ["oc_group_alpha"],
+              "mention_open_id": ["ou_bot_example_01"]
+            },
+            "payload": { "chatId": "oc_group_alpha", "messageId": "om_201" },
+            "inboxHints": {
+              "subject": "Feishu message in oc_group_alpha",
+              "groupKey": "chat:oc_group_alpha",
+              "summary": "@bot check release",
+              "wakeClass": "windowed"
+            },
+            "descriptorHints": {
+              "feishu.mentions": { "wakeClass": "immediate" }
+            }
+          }
+        ],
+        "cursor": "feishu_v1_ep1_seq1",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": null
+      },
+      "expectedOutcome": "committed",
+      "expectedMatchedByEvent": {
+        "feishu:event:ev_201": ["sub_fs_chat_alpha", "sub_fs_mentions_bot"]
+      },
+      "expectedCommittedCursor": "feishu_v1_ep1_seq1",
+      "expectedPendingCounts": { "sub_fs_chat_alpha": 1, "sub_fs_mentions_bot": 1 }
+    },
+    {
+      "id": "fs_step_2_live_disconnect_non_replayable_gap_on_empty_events",
+      "coverage": ["feishu_non_replayable_gap"],
+      "action": "collect_batch",
+      "streamGeneration": 1,
+      "expectedRequestCursor": "feishu_v1_ep1_seq1",
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "live_events",
+        "events": [],
+        "cursor": "feishu_v1_ep1_seq1_gap1",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": {
+          "kind": "live_disconnect",
+          "replayable": false,
+          "reason": "long_connection_reconnected",
+          "sinceCursor": "feishu_v1_ep1_seq1",
+          "observedAt": "2026-12-16T08:41:00Z"
+        }
+      },
+      "expectedOutcome": "committed_with_gap",
+      "expectedCommittedCursor": "feishu_v1_ep1_seq1_gap1",
+      "expectedGapDetected": true,
+      "expectedGapKind": "live_disconnect",
+      "expectedGapReplayable": false
+    },
+    {
+      "id": "fs_step_3_process_restart_gap_preserves_already_committed_pending",
+      "coverage": ["feishu_non_replayable_gap"],
+      "action": "collect_batch",
+      "streamGeneration": 1,
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "live_events",
+        "events": [],
+        "cursor": "feishu_v1_ep2_seq0",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": {
+          "kind": "process_restart",
+          "replayable": false,
+          "reason": "plugin_epoch_changed_no_upstream_replay",
+          "sinceCursor": "feishu_v1_ep1_seq1_gap1",
+          "observedAt": "2026-12-16T08:42:00Z"
+        }
+      },
+      "expectedOutcome": "committed_with_gap",
+      "expectedCommittedCursor": "feishu_v1_ep2_seq0",
+      "expectedGapDetected": true,
+      "expectedGapKind": "process_restart",
+      "expectedGapReplayable": false,
+      "expectedPendingCounts": { "sub_fs_chat_alpha": 1, "sub_fs_mentions_bot": 1 }
+    },
+    {
+      "id": "fs_step_4_buffer_overflow_non_replayable_gap",
+      "coverage": ["feishu_non_replayable_gap"],
+      "action": "collect_batch",
+      "streamGeneration": 1,
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "live_events",
+        "events": [],
+        "cursor": "feishu_v1_ep2_seq513",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": {
+          "kind": "buffer_overflow",
+          "replayable": false,
+          "reason": "live_ring_buffer_overflow",
+          "sinceCursor": "feishu_v1_ep2_seq0",
+          "observedAt": "2026-12-16T08:43:00Z"
+        }
+      },
+      "expectedOutcome": "committed_with_gap",
+      "expectedCommittedCursor": "feishu_v1_ep2_seq513",
+      "expectedGapDetected": true,
+      "expectedGapKind": "buffer_overflow",
+      "expectedGapReplayable": false
+    },
+    {
+      "id": "fs_step_5_live_only_capacity_overflow_preserves_committed_pending_and_records_gap",
+      "coverage": ["feishu_non_replayable_gap"],
+      "action": "collect_batch",
+      "streamGeneration": 1,
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "live_events",
+        "events": [
+          {
+            "sourceEventId": "feishu:event:ev_202",
+            "eventType": "im.message.receive_v1",
+            "eligibleDescriptors": ["feishu.chat.messages", "feishu.mentions"],
+            "timestamp": "2026-12-16T08:44:00Z",
+            "routingKeys": {
+              "event_type": ["im.message.receive_v1"],
+              "chat_id": ["oc_group_alpha"],
+              "mention_open_id": ["ou_bot_example_01"]
+            },
+            "payload": { "chatId": "oc_group_alpha", "messageId": "om_202" }
+          }
+        ],
+        "cursor": "feishu_v1_ep2_seq514",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": null
+      },
+      "expectedOutcome": "live_only_backpressure_gap",
+      "expectedCommittedCursor": "feishu_v1_ep2_seq514",
+      "expectedDedupAbsent": ["feishu:event:ev_202"],
+      "expectedGapDetected": true,
+      "expectedGapKind": "host_backpressure_overflow",
+      "expectedGapReplayable": false,
+      "expectedPendingCounts": { "sub_fs_chat_alpha": 1, "sub_fs_mentions_bot": 1 }
+    },
+    {
+      "id": "fs_step_6_pause_first_binding_leaves_second_draining_and_host_active",
+      "coverage": ["cross_descriptor"],
+      "action": "pause_and_drain",
+      "pauseBindingId": "sub_fs_chat_alpha",
+      "expectedDelivered": { "sub_fs_chat_alpha": [], "sub_fs_mentions_bot": ["feishu:event:ev_201"] },
+      "expectedPendingCounts": { "sub_fs_chat_alpha": 1, "sub_fs_mentions_bot": 0 },
+      "expectedHostActive": true
+    },
+    {
+      "id": "fs_step_7_pause_last_active_binding_stops_host_while_retaining_pending",
+      "coverage": ["cross_descriptor"],
+      "action": "pause_and_drain",
+      "pauseBindingId": "sub_fs_mentions_bot",
+      "expectedDelivered": { "sub_fs_chat_alpha": [], "sub_fs_mentions_bot": [] },
+      "expectedPendingCounts": { "sub_fs_chat_alpha": 1, "sub_fs_mentions_bot": 0 },
+      "expectedHostActive": false
+    },
+    {
+      "id": "fs_step_8_resume_first_binding_reacquires_host_bumps_generation_and_drains_retained",
+      "coverage": ["cross_descriptor"],
+      "action": "resume_and_drain",
+      "resumeBindingId": "sub_fs_chat_alpha",
+      "expectedDelivered": { "sub_fs_chat_alpha": ["feishu:event:ev_201"], "sub_fs_mentions_bot": [] },
+      "expectedPendingCounts": { "sub_fs_chat_alpha": 0, "sub_fs_mentions_bot": 0 },
+      "expectedStoredPayloadCount": 0,
+      "expectedStreamGeneration": 2,
+      "expectedHostActive": true
+    },
+    {
+      "id": "fs_step_9_resume_second_then_collect_and_revoke_second_binding",
+      "coverage": ["cross_descriptor"],
+      "action": "resume_and_drain",
+      "resumeBindingId": "sub_fs_mentions_bot",
+      "expectedHostActive": true
+    },
+    {
+      "id": "fs_step_10_collect_new_event_for_creator_removal_and_revoke_checks",
+      "coverage": ["cross_descriptor"],
+      "action": "collect_batch",
+      "streamGeneration": 2,
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "live_events",
+        "events": [
+          {
+            "sourceEventId": "feishu:event:ev_203",
+            "eventType": "im.message.receive_v1",
+            "eligibleDescriptors": ["feishu.chat.messages", "feishu.mentions"],
+            "timestamp": "2026-12-16T08:45:00Z",
+            "routingKeys": {
+              "event_type": ["im.message.receive_v1"],
+              "chat_id": ["oc_group_alpha"],
+              "mention_open_id": ["ou_bot_example_01"]
+            },
+            "payload": { "chatId": "oc_group_alpha", "messageId": "om_203" }
+          }
+        ],
+        "cursor": "feishu_v1_ep2_seq515",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": null
+      },
+      "expectedOutcome": "committed",
+      "expectedMatchedByEvent": {
+        "feishu:event:ev_203": ["sub_fs_chat_alpha", "sub_fs_mentions_bot"]
+      },
+      "expectedPendingCounts": { "sub_fs_chat_alpha": 1, "sub_fs_mentions_bot": 1 }
+    },
+    {
+      "id": "fs_step_11_remove_creator_binding_leaves_host_active_for_remaining_binding",
+      "coverage": ["cross_descriptor"],
+      "action": "remove_binding",
+      "removeBindingId": "sub_fs_chat_alpha",
+      "expectedPendingCounts": { "sub_fs_chat_alpha": 0, "sub_fs_mentions_bot": 1 },
+      "expectedStoredPayloadCount": 1,
+      "expectedHostActive": true
+    },
+    {
+      "id": "fs_step_12_revoke_last_binding_invalidates_pending_frees_payload_and_stops_host",
+      "coverage": ["cross_descriptor"],
+      "action": "revoke_binding",
+      "revokeBindingId": "sub_fs_mentions_bot",
+      "expectedPendingCounts": { "sub_fs_mentions_bot": 0 },
+      "expectedStoredPayloadCount": 0,
+      "expectedHostActive": false
+    }
+  ]
+}
