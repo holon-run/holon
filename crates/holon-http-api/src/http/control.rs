@@ -1935,6 +1935,11 @@ pub async fn delete_agent(
             .await
             .map_err(agent_access_error)?;
         return Ok(Json(AgentDeletionResponse {
+            resources: state
+                .host
+                .runtime_db()
+                .deletion_resource_counts(&job.deletion_id)
+                .map_err(error_response)?,
             ok: true,
             created,
             identity: crate::types::AgentIdentityView::from_record(
@@ -1956,6 +1961,11 @@ pub async fn delete_agent(
         .await
         .map_err(agent_access_error)?;
     Ok(Json(AgentDeletionResponse {
+        resources: state
+            .host
+            .runtime_db()
+            .deletion_resource_counts(&job.deletion_id)
+            .map_err(error_response)?,
         ok: true,
         created,
         identity: crate::types::AgentIdentityView::from_record(
@@ -1978,12 +1988,84 @@ pub async fn agent_deletion_status(
         .operator_agent_deletion_status(&agent_id)
         .map_err(agent_access_error)?;
     Ok(Json(AgentDeletionStatusResponse {
+        resources: job
+            .as_ref()
+            .map(|job| {
+                state
+                    .host
+                    .runtime_db()
+                    .deletion_resource_counts(&job.deletion_id)
+            })
+            .transpose()
+            .map_err(error_response)?
+            .flatten(),
         identity: crate::types::AgentIdentityView::from_record(
             &identity,
             &state.host.config().default_agent_id,
         ),
         job,
     }))
+}
+
+fn require_resource_operator(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let admission =
+        super::control_admission(headers, state).map_err(authentication_error_response)?;
+    if matches!(admission, super::ControlAdmission::Local) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"authenticated operator required"})),
+        ));
+    }
+    declared_control_caller(headers)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceQuery {
+    deletion_id: Option<String>,
+    incarnation: Option<u64>,
+}
+
+pub async fn deletion_resources(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ResourceQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    require_resource_operator(&headers, &state)?;
+    let original = match (query.deletion_id.as_deref(), query.incarnation) {
+        (None, None) => None,
+        (Some(id), Some(n)) => Some((id, n)),
+        _ => return Err(bad_request("provide both deletion_id and incarnation")),
+    };
+    Ok(Json(
+        state
+            .host
+            .operator_deletion_resources(original)
+            .map_err(error_response)?,
+    ))
+}
+
+pub async fn retry_deletion_resource(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<holon_client::wire::RetryDeletionResource>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    require_resource_operator(&headers, &state)?;
+    if !state
+        .host
+        .retry_deletion_resource(&request)
+        .map_err(error_response)?
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error":"stale or ineligible resource; inspect the original deletion"})),
+        ));
+    }
+    Ok((StatusCode::ACCEPTED, Json(json!({"accepted":true}))))
 }
 
 #[derive(Debug, Default, Deserialize)]

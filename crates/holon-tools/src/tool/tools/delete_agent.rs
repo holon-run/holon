@@ -19,6 +19,8 @@ pub struct DeleteAgentArgs {
 #[derive(Serialize, JsonSchema)]
 pub struct DeleteAgentResult {
     pub deletion: crate::types::AgentDeletionJob,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<holon_domain::DeletionResourceCounts>,
 }
 
 pub fn definition() -> Result<BuiltinToolDefinition> {

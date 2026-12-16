@@ -2100,9 +2100,21 @@ pub enum AgentCommands {
         #[arg(long)]
         json: bool,
     },
-    /// List deletion jobs parked in needs_attention (operator triage)
+    /// List stopped identity jobs or inspect external resources after identity deletion
     #[command(name = "deletions")]
     Deletions {
+        /// List unresolved resources, or select a historical deletion by id and incarnation
+        #[arg(long, conflicts_with = "status")]
+        resources: bool,
+        #[arg(long,requires_all=["resources","incarnation"])]
+        deletion_id: Option<String>,
+        #[arg(long, requires = "deletion_id")]
+        incarnation: Option<u64>,
+        /// Retry one retained execution root; never forces Git cleanup
+        #[arg(long,requires_all=["deletion_id","expected_version"])]
+        retry_root: Option<String>,
+        #[arg(long, requires = "retry_root")]
+        expected_version: Option<u64>,
         /// Deletion job status filter; only needs_attention is supported
         #[arg(long, value_enum, default_value_t = DeletionStatusFilter::NeedsAttention)]
         status: DeletionStatusFilter,

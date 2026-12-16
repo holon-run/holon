@@ -1196,6 +1196,33 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agent-deletions/resources",
+    "handler": "deletion_resources",
+    "operation_id": "listDeletionResources",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "deletion_id",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "incarnation",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/tree",
     "handler": "agent_tree",
     "operation_id": "agentTree",

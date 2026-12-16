@@ -499,6 +499,14 @@ fn component_schemas() -> Map<String, Value> {
         component_schema::<AgentDeletionStatusResponse>(),
     );
     schemas.insert(
+        "DeletionResources".into(),
+        component_schema::<Vec<holon_client::wire::DeletionResource>>(),
+    );
+    schemas.insert(
+        "RetryDeletionResource".into(),
+        component_schema::<holon_client::wire::RetryDeletionResource>(),
+    );
+    schemas.insert(
         "AgentDeletionListResponse".into(),
         component_schema::<AgentDeletionListResponse>(),
     );

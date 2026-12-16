@@ -285,7 +285,26 @@ to block until the deletion job completes. It requires `--yes` in
 non-interactive mode. If a deletion job stops in `needs_attention`, run
 `holon agent delete <AGENT_ID> --resolve abandon` to abandon it and return the identity to `Active`.
 
-To **continue** a Workspace ownership stop, or resolve residue of a completed
+For new jobs, acceptance is not completion. `--wait` waits for identity deletion,
+not Git. Once the identity is deleted the name is reusable. The runtime checks
+each external worktree once, keeps branches, and retains unsafe trees. A retained
+tree becoming clean does not schedule another attempt. The original parent can
+see counts on its authorized receipt, not root details.
+
+Authenticated operators can list unresolved resources, inspect a specific
+deletion even after name reuse, or request a retry of one eligible root:
+
+```bash
+holon agent deletions --resources --json
+holon agent deletions --resources --deletion-id <JOB> --incarnation <N>
+holon agent deletions --resources --deletion-id <JOB> --incarnation <N> --retry-root <ROOT> --expected-version <VERSION>
+```
+
+Check `reason`, `retryable` and `next_step` first. Retry acceptance does not
+guarantee removal. There is no force option; an outdated version is rejected.
+Task-retained trees remain the task's responsibility.
+
+For legacy jobs, to **continue** a Workspace ownership stop, or resolve residue of a completed
 deletion, inspect `holon workspace reconcile <WORKSPACE_ID>` and run
 `holon agent delete <AGENT_ID> --resolve quarantine-worktree --execution-root-id <ID>`.
 This operator decision preserves files and branches. It tombstones an unowned

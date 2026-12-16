@@ -1019,6 +1019,32 @@ impl LocalClient {
             .await
     }
 
+    pub async fn deletion_resources(
+        &self,
+        original: Option<(&str, u64)>,
+    ) -> Result<Vec<wire::DeletionResource>> {
+        let mut path = "/control/agent-deletions/resources".to_owned();
+        if let Some((id, incarnation)) = original {
+            anyhow::ensure!(
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+                "invalid deletion id"
+            );
+            path.push_str(&format!("?deletion_id={id}&incarnation={incarnation}"));
+        }
+        self.get_control_json(&path).await
+    }
+
+    pub async fn retry_deletion_resource(
+        &self,
+        request: &wire::RetryDeletionResource,
+    ) -> Result<Value> {
+        self.post_control_json("/control/agent-deletions/resources", request)
+            .await
+    }
+
     /// Operator-scoped resolution for a stopped deletion job.
     pub async fn resolve_agent_deletion(
         &self,

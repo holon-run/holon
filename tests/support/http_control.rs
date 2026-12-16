@@ -1180,7 +1180,9 @@ pub async fn control_agent_deletion_abandon_resolves_needs_attention() -> Result
 /// `/api/control/agent-deletions` lists needs-attention jobs with the full
 /// diagnostic set for operator triage.
 pub async fn control_status_and_agent_deletions_list_needs_attention_jobs() -> Result<()> {
-    let config = test_config();
+    let config = TestConfigBuilder::new()
+        .with_control_token("secret")
+        .build_retained();
     std::fs::create_dir_all(&config.workspace_dir)?;
     init_git_repo(&config.workspace_dir)?;
     let host = RuntimeHost::new_with_provider(config.clone(), Arc::new(StubProvider::new("ok")))?;
@@ -1238,6 +1240,39 @@ pub async fn control_status_and_agent_deletions_list_needs_attention_jobs() -> R
     );
     assert_eq!(status["activity"]["state"], serde_json::json!("idle"));
 
+    let resources = format!("{base}/api/control/agent-deletions/resources");
+    for caller in [None, Some("parent"), Some(agent_id)] {
+        let mut get = client.get(&resources);
+        let mut retry = client.post(&resources).json(&serde_json::json!({
+            "deletion_id": job.deletion_id, "incarnation": 1,
+            "execution_root_id":"unknown", "expected_version":1
+        }));
+        if let Some(id) = caller {
+            get = get.header("x-holon-caller-agent-id", id);
+            retry = retry.header("x-holon-caller-agent-id", id);
+        }
+        for request in [&get, &retry] {
+            assert!(request
+                .try_clone()
+                .unwrap()
+                .send()
+                .await?
+                .status()
+                .is_client_error());
+        }
+        let items: serde_json::Value = get
+            .bearer_auth("secret")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(items, serde_json::json!([]));
+        assert_eq!(
+            retry.bearer_auth("secret").send().await?.status().as_u16(),
+            409
+        );
+    }
     let list: serde_json::Value = client
         .get(format!("{base}/api/control/agent-deletions"))
         .bearer_auth("secret")
