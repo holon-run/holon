@@ -339,6 +339,23 @@ pub fn delete_all_for_agent_in(connection: &Connection, agent_id: &str) -> Resul
         .map_err(Into::into)
 }
 
+pub fn delete_batch_for_agent_in(
+    connection: &Connection,
+    agent_id: &str,
+    limit: usize,
+) -> Result<usize> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    connection
+        .execute(
+            "DELETE FROM runtime_index_outbox
+             WHERE rowid IN (
+               SELECT rowid FROM runtime_index_outbox WHERE agent_id = ?1 LIMIT ?2
+             )",
+            params![agent_id, limit],
+        )
+        .map_err(Into::into)
+}
+
 pub fn has_acknowledged_rows(
     connection: &Connection,
     agent_id: &str,

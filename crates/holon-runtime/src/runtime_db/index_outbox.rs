@@ -25,17 +25,26 @@ impl RuntimeIndexOutboxRepository<'_> {
             .transaction(|tx| insert_runtime_index_changes_tx(tx, changes))
     }
 
-    /// Delete all runtime-index outbox rows for one agent while preserving its
-    /// monotonic produced watermark.
+    /// Delete all runtime-index outbox rows for one agent in bounded batches
+    /// while preserving its monotonic produced watermark.
     pub fn delete_all_for_agent(&self, agent_id: &str) -> Result<usize> {
-        self.db.transaction_with_context(
-            crate::runtime_db::write_queue::RuntimeDbWriteContext::sync(
-                "runtime_db.index_outbox.delete_agent",
-                "runtime_index_outbox",
-            )
-            .with_agent_id(agent_id),
-            |tx| delete_all_for_agent_in(tx, agent_id),
-        )
+        const OUTBOX_DELETE_BATCH_ROWS: usize = 500;
+
+        let mut total_deleted = 0usize;
+        loop {
+            let deleted = self.db.transaction_with_context(
+                crate::runtime_db::write_queue::RuntimeDbWriteContext::sync(
+                    "runtime_db.index_outbox.delete_agent",
+                    "runtime_index_outbox",
+                )
+                .with_agent_id(agent_id),
+                |tx| delete_batch_for_agent_in(tx, agent_id, OUTBOX_DELETE_BATCH_ROWS),
+            )?;
+            total_deleted = total_deleted.saturating_add(deleted);
+            if deleted < OUTBOX_DELETE_BATCH_ROWS {
+                return Ok(total_deleted);
+            }
+        }
     }
 
     pub fn high_watermark(&self) -> Result<i64> {

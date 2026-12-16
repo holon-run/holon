@@ -1978,25 +1978,30 @@ impl RuntimeHost {
 
     /// Index: clear private history only after any requested archive is sealed.
     async fn deletion_phase_index(&self, agent_id: &str) -> Result<()> {
-        self.runtime_db()
-            .runtime_index_outbox()
-            .delete_all_for_agent(agent_id)?;
-        // The memory index is a shared SQLite database. Remove all rows
-        // belonging to this agent.
-        let storage = self.agent_storage(&self.config().default_agent_id)?;
-        crate::memory::index::delete_agent_memory_index_projection(
-            &storage.shared_indexes_dir(),
-            agent_id,
-        )?;
-        let identity = self
-            .agent_identity_record(agent_id)?
-            .ok_or_else(|| anyhow!("deletion identity not found"))?;
-        crate::runtime_db::agent_deletion_cleanup::purge_private_history(
-            self.runtime_db(),
-            agent_id,
-            identity.incarnation,
-            Utc::now(),
-        )?;
+        let host = self.clone();
+        let target_agent = agent_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            host.runtime_db()
+                .runtime_index_outbox()
+                .delete_all_for_agent(&target_agent)?;
+            // The memory index is a shared SQLite database. Remove all rows
+            // belonging to this agent.
+            let storage = host.agent_storage(&host.config().default_agent_id)?;
+            crate::memory::index::delete_agent_memory_index_projection(
+                &storage.shared_indexes_dir(),
+                &target_agent,
+            )?;
+            let identity = host
+                .agent_identity_record(&target_agent)?
+                .ok_or_else(|| anyhow!("deletion identity not found"))?;
+            crate::runtime_db::agent_deletion_cleanup::purge_private_history(
+                host.runtime_db(),
+                &target_agent,
+                identity.incarnation,
+                Utc::now(),
+            )
+        })
+        .await??;
         // Stop live MCP subscription workers for this agent before clearing
         // its inbox ledger so no worker or stdio child outlives the identity.
         self.cancel_agent_mcp_subscriptions(agent_id).await;

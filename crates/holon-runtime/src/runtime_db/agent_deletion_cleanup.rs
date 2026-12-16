@@ -260,12 +260,15 @@ const PURGE_ONLY_TABLES: &[(&str, &str)] = &[
 ];
 
 pub(super) const FINALIZE_ARTIFACT_TABLE: &str = "pending_artifact_deletions";
+pub(crate) const PURGE_DELETE_BATCH_ROWS: usize = 500;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct CleanupProof {
     incarnation: u64,
     settled: bool,
     purged: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    purge_started: bool,
 }
 
 /// The host must fence admission and unload execution before calling this.
@@ -397,54 +400,166 @@ pub(crate) fn settle_execution(
     })
 }
 
-/// Erase only proven private rows, atomically. Live resources must already be cancelled.
+/// Erase only proven private rows in bounded writer batches. Live resources must
+/// already be cancelled.
 pub(crate) fn purge_private_history(
     db: &RuntimeDb,
     agent_id: &str,
     expected_incarnation: u64,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    db.transaction(|tx| {
-        fenced_identity_tx(tx, agent_id, expected_incarnation)?;
-        let proof = proof_tx(tx, agent_id)?.context("deletion execution has not been settled")?;
-        ensure!(
-            proof.incarnation == expected_incarnation && proof.settled,
-            "deletion execution settlement proof does not match incarnation"
-        );
-        assert_execution_settled_tx(tx, agent_id)?;
-        assert_no_live_resources_tx(tx, agent_id)?;
-        assert_safe_ownership_tx(tx, agent_id)?;
-        assert_payload_ownership_tx(tx, agent_id)?;
-        assert_search_schema_tx(tx)?;
+    purge_private_history_with_batch_rows(
+        db,
+        agent_id,
+        expected_incarnation,
+        now,
+        PURGE_DELETE_BATCH_ROWS,
+    )
+}
 
-        let guards = checked_fixed_delete_guards_tx(tx)?;
-        for (name, _) in &guards {
-            tx.execute_batch(&format!("DROP TRIGGER {}", quoted(name)))?;
-        }
-        let mut selections = Vec::new();
-        for &(table, predicate) in PURGE_ONLY_TABLES {
-            if table_exists(tx, table)? {
-                selections.push((table, predicate.to_owned()));
+pub(crate) fn purge_private_history_with_batch_rows(
+    db: &RuntimeDb,
+    agent_id: &str,
+    expected_incarnation: u64,
+    now: DateTime<Utc>,
+    batch_rows: usize,
+) -> Result<()> {
+    ensure!(batch_rows > 0, "purge delete batch rows must be positive");
+    let mut table_cursor = 0usize;
+    loop {
+        let context = super::write_queue::RuntimeDbWriteContext::sync(
+            "runtime_db.agent_deletion.purge_batch",
+            "private_history",
+        )
+        .with_agent_id(agent_id);
+        let (done, next_cursor) = db.transaction_with_context(context, |tx| {
+            fenced_identity_tx(tx, agent_id, expected_incarnation)?;
+            let proof =
+                proof_tx(tx, agent_id)?.context("deletion execution has not been settled")?;
+            ensure!(
+                proof.incarnation == expected_incarnation && proof.settled,
+                "deletion execution settlement proof does not match incarnation"
+            );
+            assert_execution_settled_tx(tx, agent_id)?;
+            assert_no_live_resources_tx(tx, agent_id)?;
+            if proof.purge_started && !proof.purged {
+                assert_safe_ownership_without_commands_tx(tx, agent_id)?;
+            } else {
+                assert_safe_ownership_tx(tx, agent_id)?;
             }
+            assert_payload_ownership_tx(tx, agent_id)?;
+            assert_search_schema_tx(tx)?;
+
+            let guards = checked_fixed_delete_guards_tx(tx)?;
+            for (name, _) in &guards {
+                tx.execute_batch(&format!("DROP TRIGGER {}", quoted(name)))?;
+            }
+            let mut selections = Vec::new();
+            for &(table, predicate) in PURGE_ONLY_TABLES {
+                if table_exists(tx, table)? {
+                    selections.push((table, predicate.to_owned()));
+                }
+            }
+            selections.extend(private_history_selections_tx(tx)?);
+
+            let mut idx = table_cursor.min(selections.len());
+            let mut remaining = batch_rows;
+            while idx < selections.len() && remaining > 0 {
+                let (table, predicate) = &selections[idx];
+                let sql = batched_delete_sql(table, predicate);
+                let limit = i64::try_from(remaining).unwrap_or(i64::MAX);
+                let deleted = tx
+                    .execute(&sql, params![agent_id, limit])
+                    .with_context(|| format!("clearing deletion-private table {table}"))?;
+                remaining = remaining.saturating_sub(deleted);
+                if deleted == 0 || remaining > 0 {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+
+            for (_, sql) in &guards {
+                tx.execute_batch(sql)?;
+            }
+            ensure!(
+                checked_fixed_delete_guards_tx(tx)? == guards,
+                "deletion guards were not restored verbatim"
+            );
+
+            if idx >= selections.len() {
+                write_proof_with_state_tx(tx, agent_id, expected_incarnation, true, false, now)?;
+                assert_private_history_cleared_tx(tx, agent_id)?;
+                Ok((true, idx))
+            } else {
+                if !proof.purge_started {
+                    write_proof_with_state_tx(
+                        tx,
+                        agent_id,
+                        expected_incarnation,
+                        false,
+                        true,
+                        now,
+                    )?;
+                }
+                Ok((false, idx))
+            }
+        })?;
+        if done {
+            return Ok(());
         }
-        selections.extend(private_history_selections_tx(tx)?);
-        for (table, predicate) in selections {
-            tx.execute(
-                &format!("DELETE FROM {} WHERE {predicate}", quoted(table)),
-                [agent_id],
+        table_cursor = next_cursor;
+    }
+}
+
+fn without_rowid_primary_key(table: &str) -> Option<&'static [&'static str]> {
+    match table {
+        "current_read_prune_tombstones"
+        | "input_evidence_prune_tombstones"
+        | "input_evidence_ownership_audit" => {
+            Some(&["agent_id", "identity_incarnation", "family", "record_id"])
+        }
+        "acp_model_requests" => Some(&["agent_id"]),
+        "provider_recovery_budget_baselines" => Some(&["agent_id", "root_message_id"]),
+        "provider_recovery_successors" => Some(&["agent_id", "root_message_id", "source_turn_id"]),
+        "queue_dispatch_order" => Some(&["agent_id", "message_id"]),
+        "queue_message_dispositions" => Some(&["agent_id", "identity_incarnation", "message_id"]),
+        _ => None,
+    }
+}
+
+fn batched_delete_sql(table: &str, predicate: &str) -> String {
+    let quoted_table = quoted(table);
+    match without_rowid_primary_key(table) {
+        Some([single_pk]) => {
+            let col = quoted(single_pk);
+            format!(
+                "DELETE FROM {quoted_table}
+                 WHERE {col} IN (
+                   SELECT {col} FROM {quoted_table} WHERE ({predicate}) LIMIT ?2
+                 )"
             )
-            .with_context(|| format!("clearing deletion-private table {table}"))?;
         }
-        for (_, sql) in &guards {
-            tx.execute_batch(sql)?;
+        Some(pk_cols) => {
+            let cols = pk_cols
+                .iter()
+                .map(|col| quoted(col))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "DELETE FROM {quoted_table}
+                 WHERE ({cols}) IN (
+                   SELECT {cols} FROM {quoted_table} WHERE ({predicate}) LIMIT ?2
+                 )"
+            )
         }
-        ensure!(
-            checked_fixed_delete_guards_tx(tx)? == guards,
-            "deletion guards were not restored verbatim"
-        );
-        write_proof_tx(tx, agent_id, expected_incarnation, true, now)?;
-        assert_private_history_cleared_tx(tx, agent_id)
-    })
+        None => format!(
+            "DELETE FROM {quoted_table}
+             WHERE rowid IN (
+               SELECT rowid FROM {quoted_table} WHERE ({predicate}) LIMIT ?2
+             )"
+        ),
+    }
 }
 
 fn checked_fixed_delete_guards_tx(tx: &Transaction<'_>) -> Result<Vec<(String, String)>> {
@@ -950,7 +1065,11 @@ fn unclassified_ownership_schema(tx: &Transaction<'_>) -> Result<Vec<(String, Ve
 }
 
 fn assert_safe_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
-    assert_safe_ownership_inner(tx, agent_id).map_err(mark_ownership_assert)
+    assert_safe_ownership_inner(tx, agent_id, true).map_err(mark_ownership_assert)
+}
+
+fn assert_safe_ownership_without_commands_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+    assert_safe_ownership_inner(tx, agent_id, false).map_err(mark_ownership_assert)
 }
 
 /// Mark an ownership invariant violation, but keep a storage/IO failure on the
@@ -967,8 +1086,14 @@ fn mark_ownership_assert(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn assert_safe_ownership_inner(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
-    assert_command_ownership_tx(tx, agent_id)?;
+fn assert_safe_ownership_inner(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    check_commands: bool,
+) -> Result<()> {
+    if check_commands {
+        assert_command_ownership_tx(tx, agent_id)?;
+    }
     if table_exists(tx, "source_revision_repair_block_sources")? {
         ensure!(
             !exists(
@@ -1228,6 +1353,24 @@ fn assert_child_receipt_owner_tx(
             &prepared,
             &receipt,
         );
+    }
+    if prepared.family() == super::input_mutation_receipts::InputMutationFamily::Retention
+        && matches!(
+            &receipt.outcome.result,
+            InputMutationResult::Retention { .. }
+        )
+    {
+        if table_exists(tx, "dispatch_memory_auto_commands")? {
+            ensure!(
+                !exists(
+                    tx,
+                    "SELECT EXISTS(SELECT 1 FROM dispatch_memory_auto_commands WHERE command_nonce=?1)",
+                    nonce
+                )?,
+                "retention receipt unexpectedly owns automatic command history"
+            );
+        }
+        return Ok(());
     }
     if matches!(&receipt.outcome.result, InputMutationResult::Transition) {
         return assert_child_message_wait_receipt_owner_tx(tx, purge_agent_id, &prepared, &receipt);
@@ -1575,6 +1718,17 @@ fn write_proof_tx(
     purged: bool,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    write_proof_with_state_tx(tx, agent_id, incarnation, purged, false, now)
+}
+
+fn write_proof_with_state_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    incarnation: u64,
+    purged: bool,
+    purge_started: bool,
+    now: DateTime<Utc>,
+) -> Result<()> {
     tx.execute(
         "INSERT INTO runtime_metadata(key,value,created_at,updated_at) VALUES (?1,?2,?3,?3)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -1583,7 +1737,8 @@ fn write_proof_tx(
             serde_json::to_string(&CleanupProof {
                 incarnation,
                 settled: true,
-                purged
+                purged,
+                purge_started,
             })?,
             now.to_rfc3339()
         ],
