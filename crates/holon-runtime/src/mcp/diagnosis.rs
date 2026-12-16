@@ -63,6 +63,7 @@ pub(super) fn summarize(
     let gap_detected = row.gap_detected || exclusive.is_some_and(|ctx| ctx.stream_gap_detected);
 
     let source_error = exclusive.and_then(|ctx| ctx.source_error_code.as_deref());
+    let stream_halted = exclusive.is_some_and(|ctx| ctx.stream_halted);
     let target_backpressure = exclusive.is_some_and(|ctx| ctx.target_backpressure);
 
     let reason = match (&config, row.status) {
@@ -75,8 +76,15 @@ pub(super) fn summarize(
         (_, BindingStatus::Active) => match source_error {
             Some("GET_UPDATES_CONFLICT") => Reason::UpstreamConflict,
             Some("AUTHENTICATION_FAILED" | "PERMISSION_DENIED") => Reason::CredentialsUnavailable,
-            Some("UPSTREAM_UNAVAILABLE" | "RATE_LIMITED") => Reason::TemporaryNetworkFailure,
-            _ => Reason::Healthy,
+            Some("UPSTREAM_UNAVAILABLE" | "RATE_LIMITED" | "PROGRESS_COMMIT_FAILED") => {
+                Reason::TemporaryNetworkFailure
+            }
+            Some("INVALID_CURSOR" | "STREAM_ID_MISMATCH" | "PROTOCOL_ERROR") => {
+                Reason::InvalidConfiguration
+            }
+            Some(_) => Reason::Unknown,
+            None if stream_halted => Reason::Unknown,
+            None => Reason::Healthy,
         },
         (_, BindingStatus::Opening) => Reason::Opening,
         (_, BindingStatus::Degraded) => match row.failure_kind {
@@ -89,8 +97,15 @@ pub(super) fn summarize(
                 Some("AUTHENTICATION_FAILED" | "PERMISSION_DENIED") if !target_backpressure => {
                     Reason::CredentialsUnavailable
                 }
-                Some("UPSTREAM_UNAVAILABLE" | "RATE_LIMITED") if !target_backpressure => {
+                Some("UPSTREAM_UNAVAILABLE" | "RATE_LIMITED" | "PROGRESS_COMMIT_FAILED")
+                    if !target_backpressure =>
+                {
                     Reason::TemporaryNetworkFailure
+                }
+                Some("INVALID_CURSOR" | "STREAM_ID_MISMATCH" | "PROTOCOL_ERROR")
+                    if !target_backpressure =>
+                {
+                    Reason::InvalidConfiguration
                 }
                 _ => Reason::Unknown,
             },
@@ -109,6 +124,11 @@ pub(super) fn summarize(
         diagnosis.automatic_recovery = Recovery::Possible;
         diagnosis.next_step = "The exclusive event stream is paused under staging backpressure and will resume automatically once pending deliveries drain.".into();
         diagnosis.rebuild_guidance = None;
+    } else if stream_halted && matches!(row.status, BindingStatus::Active | BindingStatus::Degraded)
+    {
+        diagnosis.automatic_recovery = Recovery::NotPossible;
+        diagnosis.next_step = "The exclusive event stream halted after a non-retryable fault and is no longer collecting events. Inspect connector and stream status, resolve the fault, and reload or recreate the subscription.".into();
+        diagnosis.rebuild_guidance = Some(REBUILD.into());
     }
 
     McpSubscriptionDiagnosticItem {

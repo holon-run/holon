@@ -194,6 +194,11 @@ pub(crate) async fn add_subscription(
         .map_err(McpHostError::Storage)?;
 
     if let Some((provider_id, _)) = exclusive_validated {
+        // Stop any legacy per-binding / shared_poll worker before attaching
+        // to the exclusive Source Host so a route-path transition can never
+        // leave two collectors running for the same binding.
+        stop_worker(host, &binding_id).await;
+
         // Exclusive streams commit batches strictly against `Active | Degraded`
         // bindings, so transition newly opened bindings to `Active` before
         // attaching to the Source Host loop.
@@ -264,6 +269,15 @@ pub(crate) async fn add_subscription(
         host.inner.mcp_host.exclusive.ensure_drainer_started(host);
         host.inner.mcp_host.exclusive.notify_drain();
     } else {
+        // Detach any prior-generation exclusive subscription before starting a
+        // replayable worker so switching off the exclusive path never leaves
+        // both collectors consuming the same upstream.
+        let _ = host
+            .inner
+            .mcp_host
+            .exclusive
+            .remove_subscription_if_generation_at_most(&binding_id, ensured.binding.generation)
+            .await;
         ensure_worker_running(host, ensured.binding.clone()).await;
     }
 
@@ -429,7 +443,7 @@ pub(crate) async fn pause_subscription(
         .inner
         .mcp_host
         .exclusive
-        .pause_subscription(binding_id)
+        .remove_subscription_if_generation_at_most(binding_id, paused.generation)
         .await;
 
     Ok(summary_from_binding(paused))
@@ -544,7 +558,7 @@ pub(crate) async fn remove_subscription(
         .inner
         .mcp_host
         .exclusive
-        .remove_subscription(binding_id)
+        .remove_subscription_if_generation_at_most(binding_id, revoked.generation)
         .await;
 
     Ok(McpSubscriptionRemoveResult {
@@ -818,13 +832,36 @@ pub(crate) async fn restart_connector_subscriptions_locked(
         if is_exclusive {
             if connector_enabled && !host.inner.mcp_host.shutdown_token.is_cancelled() {
                 if let Some(ref inst) = installation {
-                    if let Ok(req) = build_attach_request(&binding, &parsed, inst) {
-                        exclusive_binding_meta.insert(
-                            binding.spec.binding_id.clone(),
-                            (binding.spec.owner_agent_id.clone(), binding.generation),
-                        );
-                        exclusive_replacements.push(req);
+                    match build_attach_request(&binding, &parsed, inst) {
+                        Ok(req) => {
+                            exclusive_binding_meta.insert(
+                                binding.spec.binding_id.clone(),
+                                (binding.spec.owner_agent_id.clone(), binding.generation),
+                            );
+                            exclusive_replacements.push(req);
+                        }
+                        Err(err) => {
+                            record_health_degraded(
+                                host,
+                                &binding.spec.owner_agent_id,
+                                &binding.spec.binding_id,
+                                binding.generation,
+                                &err.to_string(),
+                                source_host_failure_kind(&err),
+                            )
+                            .await;
+                        }
                     }
+                } else {
+                    record_health_degraded(
+                        host,
+                        &binding.spec.owner_agent_id,
+                        &binding.spec.binding_id,
+                        binding.generation,
+                        "exclusive event source connector installation is missing",
+                        Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                    )
+                    .await;
                 }
             }
         } else {

@@ -48,6 +48,8 @@ struct FakeExclusiveMcp {
     hold_collect: Arc<AtomicBool>,
     /// Optional conflict mode on `events/resolve` (returns different intakeScopeDigest).
     alt_scope_digest: Arc<Mutex<Option<String>>>,
+    /// Optional toggle for `switch.test.event` declaring exclusive vs replayable.
+    switch_event_exclusive: Arc<AtomicBool>,
 }
 
 impl FakeExclusiveMcp {
@@ -73,6 +75,7 @@ impl FakeExclusiveMcp {
             collect_entered: Arc::new(Mutex::new(None)),
             hold_collect: Arc::new(AtomicBool::new(false)),
             alt_scope_digest: Arc::new(Mutex::new(None)),
+            switch_event_exclusive: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -186,6 +189,26 @@ async fn handle_fake_exclusive_mcp(
                         "name": "legacy.exclusive.sim",
                         "delivery": ["poll"],
                         "inputSchema": { "type": "object" }
+                    },
+                    if state.switch_event_exclusive.load(Ordering::SeqCst) {
+                        json!({
+                            "name": "switch.test.event",
+                            "delivery": ["poll"],
+                            "inputSchema": { "type": "object" },
+                            "_meta": {
+                                "io.holon.consumption": {
+                                    "schemaVersion": 1,
+                                    "mode": "exclusive_single_consumer",
+                                    "recovery": "offset"
+                                }
+                            }
+                        })
+                    } else {
+                        json!({
+                            "name": "switch.test.event",
+                            "delivery": ["poll"],
+                            "inputSchema": { "type": "object" }
+                        })
                     }
                 ])
             } else {
@@ -1718,7 +1741,7 @@ async fn exclusive_slow_target_backpressure_live_gap_wake_and_diagnostic_isolati
         "gap": {
             "kind": "live_disconnect",
             "replayable": false,
-            "reason": "long_connection_reconnected",
+            "reason": "secret-gap-reason-leak-5476: token=xyz",
             "sinceCursor": "fs_c0",
             "observedAt": "2026-12-16T08:20:00Z"
         }
@@ -1758,7 +1781,26 @@ async fn exclusive_slow_target_backpressure_live_gap_wake_and_diagnostic_isolati
     )
     .await?;
 
-    // Verify `holon inbox sub doctor` surfaces `gap_detected == true` on Agent A's Feishu binding!
+    // Verify `holon inbox sub doctor` surfaces `gap_detected == true` on Agent A's Feishu binding
+    // and that raw upstream `gap.reason` text is never echoed in runtime status or doctor!
+    let live_status = runtime_status_json(&client, &base).await?;
+    assert!(
+        !live_status
+            .to_string()
+            .contains("secret-gap-reason-leak-5476"),
+        "raw upstream gap.reason must never leak into runtime status: {live_status}"
+    );
+    let live_stream_status = live_status["exclusive_event_sources"]["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["recovery_mode"] == "live_only")
+        .unwrap();
+    assert_eq!(
+        live_stream_status["last_gap_reason"],
+        "host_staging_capacity_exceeded"
+    );
+
     let fs_doctor = expect_json(
         client
             .get(format!(
@@ -1772,6 +1814,12 @@ async fn exclusive_slow_target_backpressure_live_gap_wake_and_diagnostic_isolati
     )
     .await?;
     assert_eq!(fs_doctor["subscription"]["gap_detected"], true);
+    assert!(
+        !fs_doctor
+            .to_string()
+            .contains("secret-gap-reason-leak-5476"),
+        "raw upstream gap.reason must never leak into doctor"
+    );
 
     host.shutdown().await?;
     server.abort();
@@ -2000,6 +2048,376 @@ async fn exclusive_restart_recovery_at_both_commit_boundaries_and_late_fencing()
     assert_eq!(staged_after, 0);
 
     host3.shutdown().await?;
+    mock_srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn exclusive_review_regressions_sole_filter_edit_halted_doctor_ttl_terminal_and_route_switch(
+) -> Result<()> {
+    let fake = FakeExclusiveMcp::new("offset", "6600112233");
+    let (url, mock_srv) = spawn_fake_exclusive_mcp(fake.clone()).await?;
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config
+        .stored_config
+        .connectors
+        .instances
+        .insert("tg".into(), http_connector(&url, None));
+    config.stored_config.connectors.bindings.extend([
+        grant_events(
+            AGENT_A,
+            "tg",
+            &["telegram.bot.updates", "switch.test.event"],
+            &[],
+        ),
+        grant_events(AGENT_B, "tg", &["telegram.bot.updates"], &[]),
+    ]);
+    support::persist_reload_config(&mut config)?;
+
+    let host = RuntimeHost::new(config.clone())?;
+    host.mount_inbox_with_config(InboxConfig {
+        max_unread_count: 1,
+        ..InboxConfig::default()
+    })
+    .await?;
+    host.create_named_agent(AGENT_A, None).await?;
+    host.create_named_agent(AGENT_B, None).await?;
+    let (base, server) = spawn_status_server_for_host(host.clone(), &config).await?;
+    let client = Client::new();
+
+    // ── 1. Sole subscriber filter edit during in-flight collect must NOT kill the stream ──
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *fake.collect_entered.lock().unwrap() = Some(entered.clone());
+    *fake.collect_gate.lock().unwrap() = Some(release.clone());
+    fake.hold_collect.store(true, Ordering::SeqCst);
+
+    let mut ev501 = tg_event(501, "-1001", "gen1-inflight");
+    ev501["inboxHints"]["groupKey"] = json!("chat:-1001:keep");
+    fake.push_collect_page(json!({
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [ev501],
+        "cursor": "c_501",
+        "hasMore": false,
+        "nextPollMs": 30,
+        "gap": null
+    }));
+
+    let sub_a = host
+        .mcp_add_subscription(
+            AGENT_A,
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".into(),
+                connector_id: Some("tg".into()),
+                arguments: serde_json::from_value(json!({"chatId": "-1001"}))?,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("sole-subscriber collector should enter held events/collect");
+
+    // Edit sole subscriber A's filter while gen-1 batch is in flight -> bumps gen 1 -> gen 2.
+    let edited_a = host
+        .mcp_add_subscription(
+            AGENT_A,
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".into(),
+                connector_id: Some("tg".into()),
+                arguments: serde_json::from_value(json!({"chatId": "-1001"}))?,
+                filters: Some(BindingFilters {
+                    receive: Some(EventFilter {
+                        include: Some(EventMatch {
+                            group_key: Some(vec!["chat:-1001:keep".into()]),
+                            ..Default::default()
+                        }),
+                        exclude: None,
+                    }),
+                    wake: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(edited_a.binding_id, sub_a.binding_id);
+    assert_eq!(edited_a.generation, 2);
+
+    // Queue post-edit events right behind the in-flight batch, then release the held collect!
+    let mut ev502 = tg_event(502, "-1001", "filtered-out-by-gen2");
+    ev502["inboxHints"]["groupKey"] = json!("chat:-1001:drop");
+    let mut ev503 = tg_event(503, "-1001", "accepted-by-gen2");
+    ev503["inboxHints"]["groupKey"] = json!("chat:-1001:keep");
+    fake.push_collect_page(json!({
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [ev502, ev503],
+        "cursor": "c_503",
+        "hasMore": false,
+        "nextPollMs": 30,
+        "gap": null
+    }));
+
+    fake.hold_collect.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+
+    // Stream MUST stay alive and deliver ev503 under gen 2 without needing a manual re-attach!
+    assert_eq!(
+        wait_for_event_count(&host, AGENT_A, 1).await?,
+        vec!["telegram:7700112233:503"]
+    );
+    let diag_live = host.mcp_exclusive_source_diagnostics().await?;
+    assert!(diag_live.streams[0].active);
+    assert!(!diag_live.streams[0].halted);
+
+    // ── 2. Halted stream reports non-healthy in owner-scoped doctor AND recovers on new attach ──
+    fake.push_collect_error(json!({
+        "code": -32000,
+        "message": "cursor rejected",
+        "data": {
+            "schemaVersion": 1,
+            "code": "INVALID_CURSOR",
+            "scope": "stream",
+            "retryable": false
+        }
+    }));
+    wait_until("stream halted on non-retryable INVALID_CURSOR", || {
+        let host = host.clone();
+        async move {
+            let d = host.mcp_exclusive_source_diagnostics().await?;
+            Ok(d.streams.iter().any(|s| {
+                s.halted
+                    && !s.active
+                    && s.connection_error_code.as_deref() == Some("INVALID_CURSOR")
+            }))
+        }
+    })
+    .await?;
+
+    let halted_doctor = expect_json(
+        client
+            .get(format!(
+                "{base}/api/control/agents/{AGENT_A}/inbox/subscriptions/{}?view=diagnosis",
+                sub_a.binding_id
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_ne!(
+        halted_doctor["subscription"]["diagnosis"]["reason_code"], "healthy",
+        "halted exclusive stream must never report healthy: {halted_doctor}"
+    );
+    assert_eq!(
+        halted_doctor["subscription"]["diagnosis"]["reason_code"],
+        "invalid_configuration"
+    );
+    assert_eq!(
+        halted_doctor["subscription"]["diagnosis"]["automatic_recovery"],
+        "not_possible"
+    );
+
+    // Attaching B on the same stream MUST replace the dead/halted stream loop instead of reusing it!
+    host.with_inbox(|store| store.ack_through(AGENT_A, 1, Utc::now()))
+        .await?;
+    let sub_b = host
+        .mcp_add_subscription(
+            AGENT_B,
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".into(),
+                connector_id: Some("tg".into()),
+                arguments: serde_json::from_value(json!({"chatId": "-1001"}))?,
+                retire_on_terminal: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let polls_before = fake.collect_log.lock().unwrap().len();
+    wait_until(
+        "replacement stream loop actively polling after halted recovery",
+        || {
+            let fake = fake.clone();
+            async move { Ok(fake.collect_log.lock().unwrap().len() > polls_before) }
+        },
+    )
+    .await?;
+
+    // ── 3. Terminal retirement invalidates remaining pending deliveries and detaches host ──
+    host.mcp_remove_subscription(AGENT_A, &sub_a.binding_id)
+        .await?;
+    let polls_before = fake.collect_log.lock().unwrap().len();
+    wait_until("collector settled with only B attached", || {
+        let fake = fake.clone();
+        async move { Ok(fake.collect_log.lock().unwrap().len() > polls_before) }
+    })
+    .await?;
+
+    let mut ev701 = tg_event(701, "-1001", "terminal-event");
+    ev701["inboxHints"]["lifecycle"] = json!({ "terminal": true });
+    let ev702 = tg_event(702, "-1001", "trailing-pending-after-terminal");
+    fake.push_collect_page(json!({
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [ev701, ev702],
+        "cursor": "c_702",
+        "hasMore": false,
+        "nextPollMs": 30,
+        "gap": null
+    }));
+
+    assert_eq!(
+        wait_for_event_count(&host, AGENT_B, 1).await?,
+        vec!["telegram:7700112233:701"]
+    );
+    wait_until(
+        "terminal retirement cleared trailing pending row and detached host",
+        || {
+            let host = host.clone();
+            let bid = sub_b.binding_id.clone();
+            async move {
+                let status = host.mcp_subscription_status(AGENT_B, &bid).await?;
+                let d = host.mcp_exclusive_source_diagnostics().await?;
+                Ok(status.status == BindingStatus::Paused
+                    && d.hosts.is_empty()
+                    && d.streams.iter().all(|s| s.pending_delivery_count == 0))
+            }
+        },
+    )
+    .await?;
+
+    // ── 4. TTL expiration clears pending rows and immediately detaches host from drainer ──
+    host.with_inbox(|store| store.ack_through(AGENT_B, 1, Utc::now()))
+        .await?;
+    let sub_ttl = host
+        .mcp_add_subscription(
+            AGENT_B,
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".into(),
+                connector_id: Some("tg".into()),
+                arguments: serde_json::from_value(json!({"chatId": "-1001"}))?,
+                ttl_ms: Some(1_000),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let polls_before = fake.collect_log.lock().unwrap().len();
+    wait_until("collector polling for TTL subscription", || {
+        let fake = fake.clone();
+        async move { Ok(fake.collect_log.lock().unwrap().len() > polls_before) }
+    })
+    .await?;
+    // Push 2 events while max_unread_count = 1 -> ev710 fills quota, ev711 stays pending until TTL expires!
+    fake.push_collect_page(json!({
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [
+            tg_event(710, "-1001", "fills-quota"),
+            tg_event(711, "-1001", "pending-when-ttl-expires")
+        ],
+        "cursor": "c_711",
+        "hasMore": false,
+        "nextPollMs": 30,
+        "gap": null
+    }));
+    wait_for_event_count(&host, AGENT_B, 2).await?;
+    wait_until(
+        "TTL expiry retired binding, cleared pending rows, and detached host",
+        || {
+            let host = host.clone();
+            let bid = sub_ttl.binding_id.clone();
+            async move {
+                let status = host.mcp_subscription_status(AGENT_B, &bid).await?;
+                let d = host.mcp_exclusive_source_diagnostics().await?;
+                Ok(status.status == BindingStatus::Paused
+                    && d.hosts.is_empty()
+                    && d.streams.iter().all(|s| s.pending_delivery_count == 0))
+            }
+        },
+    )
+    .await?;
+
+    // ── 5. Route-path switch (exclusive -> legacy -> exclusive) on same binding never leaves dual collectors ──
+    fake.switch_event_exclusive.store(true, Ordering::SeqCst);
+    let sw1 = host
+        .mcp_add_subscription(
+            AGENT_A,
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "switch.test.event".into(),
+                connector_id: Some("tg".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(sw1.generation, 1);
+    assert_eq!(
+        host.mcp_exclusive_source_diagnostics().await?.hosts.len(),
+        1
+    );
+
+    // Switch descriptor to replayable (legacy) -> bumps generation (1 -> 2) and detaches exclusive host!
+    fake.switch_event_exclusive.store(false, Ordering::SeqCst);
+    fake.legacy_queue.lock().unwrap().push_back(json!({
+        "eventId": "switch-legacy-1",
+        "name": "switch.test.event",
+        "timestamp": "2026-12-16T08:40:00Z",
+        "data": { "mode": "legacy" }
+    }));
+    let sw2 = host
+        .mcp_add_subscription(
+            AGENT_A,
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "switch.test.event".into(),
+                connector_id: Some("tg".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(sw2.binding_id, sw1.binding_id);
+    assert_eq!(sw2.generation, 2);
+    assert!(
+        host.mcp_exclusive_source_diagnostics()
+            .await?
+            .hosts
+            .is_empty(),
+        "switching exclusive -> legacy must detach exclusive host"
+    );
+    wait_for_event_count(&host, AGENT_A, 2).await?;
+
+    // Switch back to exclusive -> bumps generation (2 -> 3), stops legacy worker, and re-attaches exclusive host!
+    let legacy_calls_before = fake.legacy_poll_calls.load(Ordering::SeqCst);
+    fake.switch_event_exclusive.store(true, Ordering::SeqCst);
+    let sw3 = host
+        .mcp_add_subscription(
+            AGENT_A,
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "switch.test.event".into(),
+                connector_id: Some("tg".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(sw3.binding_id, sw1.binding_id);
+    assert_eq!(sw3.generation, 3);
+    assert_eq!(
+        host.mcp_exclusive_source_diagnostics().await?.hosts.len(),
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        fake.legacy_poll_calls.load(Ordering::SeqCst),
+        legacy_calls_before,
+        "switching legacy -> exclusive must stop the legacy poll worker"
+    );
+
+    host.shutdown().await?;
+    server.abort();
     mock_srv.abort();
     Ok(())
 }

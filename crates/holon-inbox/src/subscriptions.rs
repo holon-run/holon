@@ -87,7 +87,10 @@ impl InboxStore {
                     BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded => {
                         let existing_filters = BindingFilters::from_config(&existing.spec.config)?;
                         let next_filters = BindingFilters::from_config(&options.config)?;
-                        if existing_filters != next_filters {
+                        let existing_exclusive = existing.spec.config.get("exclusive");
+                        let next_exclusive = options.config.get("exclusive");
+                        if existing_filters != next_filters || existing_exclusive != next_exclusive
+                        {
                             if existing.generation == i64::MAX as u64 {
                                 return Err(InboxError::Invalid("binding generation exhausted"));
                             }
@@ -244,10 +247,17 @@ impl InboxStore {
         if binding.spec.status == BindingStatus::Revoked {
             return Err(InboxError::BindingInactive(BindingStatus::Revoked));
         }
+        let stamped = stamp(now);
         tx.execute(
             "UPDATE inbox_bindings SET status='paused',last_error=?2,mcp_failure_kind=NULL,updated_at=?3
              WHERE binding_id=?1",
-            params![scope.binding_id, reason, stamp(now)],
+            params![scope.binding_id, reason, stamped],
+        )?;
+        crate::source_streams::invalidate_binding_generation_pending_tx(
+            &tx,
+            scope.binding_id,
+            scope.generation,
+            Some(&stamped),
         )?;
         let updated = crate::bindings::binding_by_id(&tx, scope.binding_id)?
             .ok_or(InboxError::BindingNotFound)?;

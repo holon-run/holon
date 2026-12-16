@@ -155,6 +155,7 @@ pub(crate) struct ExclusiveBindingDoctorContext {
     pub is_exclusive: bool,
     pub stream_has_checkpoint: bool,
     pub stream_gap_detected: bool,
+    pub stream_halted: bool,
     pub source_error_code: Option<String>,
     pub target_backpressure: bool,
     pub pending_delivery_count: u64,
@@ -370,14 +371,17 @@ impl ExclusiveDispatcher {
         Ok(())
     }
 
-    pub(crate) async fn pause_subscription(&self, binding_id: &str) -> Option<DetachOutcome> {
+    pub(crate) async fn remove_subscription_if_generation_at_most(
+        &self,
+        binding_id: &str,
+        max_generation: u64,
+    ) -> Option<DetachOutcome> {
         let manager = self.existing_manager()?;
-        Some(manager.pause_subscription(binding_id).await)
-    }
-
-    pub(crate) async fn remove_subscription(&self, binding_id: &str) -> Option<DetachOutcome> {
-        let manager = self.existing_manager()?;
-        Some(manager.remove_subscription(binding_id).await)
+        Some(
+            manager
+                .remove_subscription_if_generation_at_most(binding_id, max_generation)
+                .await,
+        )
     }
 
     pub(crate) async fn cancel_agent_subscriptions(&self, agent_id: &str) {
@@ -497,6 +501,7 @@ impl ExclusiveDispatcher {
                     stream_has_checkpoint: durable_stream
                         .is_some_and(|s| s.committed_cursor.is_some() || s.last_committed_seq > 0),
                     stream_gap_detected: durable_stream.is_some_and(|s| s.gap_detected),
+                    stream_halted: live_stream.is_some_and(|s| s.halted),
                     source_error_code: live_stream
                         .and_then(|s| s.last_error_code)
                         .map(str::to_owned),
@@ -607,7 +612,7 @@ impl ExclusiveDispatcher {
                 exclusive_host_key,
                 trusted_provider_id,
                 recovery_mode,
-                active: live.is_some(),
+                active: live.is_some_and(|(_, l)| !l.halted),
                 stream_generation,
                 active_subscribers: live.map_or(0, |(_, l)| l.active_subscribers),
                 collected_events: runtime_metrics.collected_events,
@@ -640,7 +645,7 @@ impl ExclusiveDispatcher {
                 gap_detected: durable.as_ref().is_some_and(|d| d.gap_detected),
                 last_gap_kind: last_gap.map(|g| gap_kind_label(g.kind).to_owned()),
                 last_gap_replayable: last_gap.map(|g| g.replayable),
-                last_gap_reason: last_gap.map(|g| truncate_chars(&g.reason, 160)),
+                last_gap_reason: last_gap.map(|g| sanitized_gap_reason(g.kind).to_owned()),
                 last_gap_observed_at: last_gap.map(|g| g.observed_at),
                 backoff_active: live.is_some_and(|(_, l)| l.backoff_active),
                 halted: live.is_some_and(|(_, l)| l.halted),
@@ -1037,9 +1042,18 @@ impl StreamProgressStore for InboxStreamProgressStore {
                     retry_after: Some(OFFSET_BACKPRESSURE_RETRY_AFTER),
                 })
             }
-            Ok(TxCommitResult::NoActiveParticipants { detach_bindings }) => {
+            Ok(TxCommitResult::NoActiveParticipants {
+                detach_bindings,
+                saw_upgraded_participant,
+            }) => {
                 spawn_detach_bindings(self.manager_ref.clone(), detach_bindings);
-                Err(StreamProgressError::StaleLeaseToken)
+                if saw_upgraded_participant || self.manager_ref.get().is_some() {
+                    Ok(StreamCommitOutcome::RetryParticipantsChanged {
+                        retry_after: Some(Duration::from_millis(25)),
+                    })
+                } else {
+                    Err(StreamProgressError::StaleLeaseToken)
+                }
             }
             Err(error) => Err(map_inbox_progress_error(error)),
         }
@@ -1061,6 +1075,7 @@ enum TxCommitResult {
     },
     NoActiveParticipants {
         detach_bindings: Vec<(String, u64)>,
+        saw_upgraded_participant: bool,
     },
 }
 
@@ -1103,6 +1118,7 @@ fn commit_source_batch_tx(
 ) -> holon_inbox::Result<TxCommitResult> {
     let mut verified_participants = Vec::with_capacity(request.participants.len());
     let mut detach_bindings = Vec::new();
+    let mut saw_upgraded_participant = false;
 
     for snapshot in &request.participants {
         let scope = BindingScope {
@@ -1132,6 +1148,7 @@ fn commit_source_batch_tx(
                 // Binding was upgraded to a newer generation (e.g., filter edit) while
                 // this batch was in flight; exclude the stale snapshot without detaching
                 // the newer generation.
+                saw_upgraded_participant = true;
                 continue;
             }
             Ok(_) | Err(InboxError::ScopeMismatch) => {
@@ -1147,6 +1164,16 @@ fn commit_source_batch_tx(
             detach_bindings.push((snapshot.binding_id.clone(), snapshot.binding_generation));
             continue;
         };
+
+        if !sub_cfg
+            .exclusive
+            .as_ref()
+            .is_some_and(|meta| meta.stream_key == request.stream_key.as_str())
+        {
+            let _ = store.invalidate_binding_pending_source_deliveries(scope, now);
+            detach_bindings.push((snapshot.binding_id.clone(), snapshot.binding_generation));
+            continue;
+        }
 
         if sub_cfg.expires_at.is_some_and(|ttl| ttl <= now) {
             let _ = store.retire_mcp_subscription_binding(scope, "retired: ttl expired", now);
@@ -1201,7 +1228,10 @@ fn commit_source_batch_tx(
     }
 
     if verified_participants.is_empty() {
-        return Ok(TxCommitResult::NoActiveParticipants { detach_bindings });
+        return Ok(TxCommitResult::NoActiveParticipants {
+            detach_bindings,
+            saw_upgraded_participant,
+        });
     }
 
     let mut prepared_events = Vec::with_capacity(request.batch.events.len());
@@ -1614,18 +1644,28 @@ fn deliver_one_pending_tx(
                     TargetAuthorizationCheck::Revoked
                 }
                 Ok(sub_cfg) => {
-                    retire_on_terminal = sub_cfg.retire_on_terminal;
-                    if sub_cfg.expires_at.is_some_and(|ttl| ttl <= now) {
+                    if !sub_cfg
+                        .exclusive
+                        .as_ref()
+                        .is_some_and(|meta| meta.stream_key == pending.stream_key)
+                    {
+                        revoke_reason = Some("revoked: subscription moved off exclusive stream");
+                        TargetAuthorizationCheck::Revoked
+                    } else if sub_cfg.expires_at.is_some_and(|ttl| ttl <= now) {
                         let _ = store.retire_mcp_subscription_binding(
                             scope,
                             "retired: ttl expired",
                             now,
                         );
-                        return Ok(DeliverOneResult::Deferred);
-                    }
-                    match check_agent_alive(host, &pending.owner_agent_id) {
-                        Ok(true) => {
-                            match authorize_subscription(host, &pending.owner_agent_id, &sub_cfg) {
+                        return Ok(DeliverOneResult::Invalidated { detach: true });
+                    } else {
+                        retire_on_terminal = sub_cfg.retire_on_terminal;
+                        match check_agent_alive(host, &pending.owner_agent_id) {
+                            Ok(true) => match authorize_subscription(
+                                host,
+                                &pending.owner_agent_id,
+                                &sub_cfg,
+                            ) {
                                 Ok(inst) if inst.enabled && inst.transport.launch_permitted() => {
                                     TargetAuthorizationCheck::Authorized
                                 }
@@ -1640,13 +1680,13 @@ fn deliver_one_pending_tx(
                                 Err(AuthorizationError::Unavailable) => {
                                     return Ok(DeliverOneResult::Deferred);
                                 }
+                            },
+                            Ok(false) => {
+                                revoke_reason = Some("revoked: owner agent is not active");
+                                TargetAuthorizationCheck::Revoked
                             }
+                            Err(()) => return Ok(DeliverOneResult::Deferred),
                         }
-                        Ok(false) => {
-                            revoke_reason = Some("revoked: owner agent is not active");
-                            TargetAuthorizationCheck::Revoked
-                        }
-                        Err(()) => return Ok(DeliverOneResult::Deferred),
                     }
                 }
             }
@@ -1841,6 +1881,17 @@ fn gap_kind_label(kind: SourceGapKind) -> &'static str {
         SourceGapKind::ProcessRestart => "process_restart",
         SourceGapKind::CursorExpired => "cursor_expired",
         SourceGapKind::HostBackpressureOverflow => "host_backpressure_overflow",
+    }
+}
+
+fn sanitized_gap_reason(kind: SourceGapKind) -> &'static str {
+    match kind {
+        SourceGapKind::UpstreamRetentionExceeded => "upstream_retention_exceeded",
+        SourceGapKind::LiveDisconnect => "live_connection_disconnected",
+        SourceGapKind::BufferOverflow => "upstream_buffer_overflow",
+        SourceGapKind::ProcessRestart => "plugin_process_restarted",
+        SourceGapKind::CursorExpired => "upstream_cursor_expired",
+        SourceGapKind::HostBackpressureOverflow => "host_staging_capacity_exceeded",
     }
 }
 

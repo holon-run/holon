@@ -411,6 +411,10 @@ pub enum StreamCommitOutcome {
     /// Offset stream hit staging capacity backpressure; `committed_cursor` did
     /// NOT advance and the loop should pause before retrying the same cursor.
     BackpressurePause { retry_after: Option<Duration> },
+    /// All frozen batch participants changed generation or left while the batch
+    /// was in flight; `committed_cursor` did NOT advance and the loop should
+    /// re-snapshot active subscribers without halting or marking a fault.
+    RetryParticipantsChanged { retry_after: Option<Duration> },
 }
 
 /// Errors returned by [`StreamProgressStore`].
@@ -683,6 +687,21 @@ pub struct ExclusiveSourceHostManager {
     binding_index: StdMutex<HashMap<String, BindingLocation>>,
     recent_errors: StdMutex<Vec<BindingDiagnosticRecord>>,
     jitter_seed: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenerationFence {
+    Exact(u64),
+    AtMost(u64),
+}
+
+impl GenerationFence {
+    fn matches(self, generation: u64) -> bool {
+        match self {
+            Self::Exact(expected) => generation == expected,
+            Self::AtMost(max_generation) => generation <= max_generation,
+        }
+    }
 }
 
 impl ExclusiveSourceHostManager {
@@ -1008,7 +1027,15 @@ impl ExclusiveSourceHostManager {
                     }
                 }
 
-                if let Some(stream) = host.streams.get_mut(&validated.stream_key) {
+                let existing_stream_live =
+                    host.streams.get(&validated.stream_key).is_some_and(|s| {
+                        !s.loop_handle.is_finished() && !s.diagnostics.lock().unwrap().halted
+                    });
+                if existing_stream_live {
+                    let stream = host
+                        .streams
+                        .get_mut(&validated.stream_key)
+                        .expect("stream checked live above");
                     let count = {
                         let mut subs = stream.subscribers.lock().unwrap();
                         subs.insert(new_sub.binding_id.clone(), new_sub.clone());
@@ -1024,14 +1051,36 @@ impl ExclusiveSourceHostManager {
                         active_stream_subscribers: count,
                     })
                 } else {
-                    // New independent stream sharing the existing active Source Host connection.
-                    let active_stream = self
-                        .start_stream_on_connection(
+                    // Replace a finished/halted stream (carrying over any existing
+                    // subscribers) or start a new independent stream on the active
+                    // Source Host connection.
+                    let mut carry_over_subs: BTreeMap<String, ActiveSubscription> = BTreeMap::new();
+                    if let Some(dead_stream) = host.streams.remove(&validated.stream_key) {
+                        carry_over_subs = dead_stream.subscribers.lock().unwrap().clone();
+                        let _ = self.stop_stream_loop(dead_stream).await;
+                    }
+                    carry_over_subs.insert(new_sub.binding_id.clone(), new_sub.clone());
+                    let carry_over_ids: Vec<String> = carry_over_subs.keys().cloned().collect();
+                    let count = carry_over_subs.len();
+                    let active_stream = match self
+                        .start_stream_with_subscribers(
                             host.connection.clone(),
                             validated,
-                            new_sub.clone(),
+                            carry_over_subs.into_values().collect(),
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(stream) => stream,
+                        Err(err) => {
+                            let mut index = self.binding_index.lock().unwrap();
+                            for id in carry_over_ids {
+                                if id != new_sub.binding_id {
+                                    index.remove(&id);
+                                }
+                            }
+                            return Err(err);
+                        }
+                    };
                     let stream_generation = active_stream.stream_generation;
                     host.streams
                         .insert(validated.stream_key.clone(), active_stream);
@@ -1042,7 +1091,7 @@ impl ExclusiveSourceHostManager {
                         stream_generation,
                         reused_host: true,
                         reused_stream: false,
-                        active_stream_subscribers: 1,
+                        active_stream_subscribers: count,
                     })
                 }
             }
@@ -1159,20 +1208,33 @@ impl ExclusiveSourceHostManager {
         binding_id: &str,
         expected_generation: u64,
     ) -> DetachOutcome {
-        self.detach_subscription(binding_id, Some(expected_generation))
+        self.detach_subscription(
+            binding_id,
+            Some(GenerationFence::Exact(expected_generation)),
+        )
+        .await
+    }
+
+    /// Detach `binding_id` only if its currently attached generation is less
+    /// than or equal to `max_generation`. Prevents an in-flight pause, revoke,
+    /// or route switch from detaching a concurrent newer binding generation.
+    pub async fn remove_subscription_if_generation_at_most(
+        &self,
+        binding_id: &str,
+        max_generation: u64,
+    ) -> DetachOutcome {
+        self.detach_subscription(binding_id, Some(GenerationFence::AtMost(max_generation)))
             .await
     }
 
     async fn detach_subscription(
         &self,
         binding_id: &str,
-        expected_generation: Option<u64>,
+        fence: Option<GenerationFence>,
     ) -> DetachOutcome {
         let binding_arc = self.get_or_create_binding_lock(binding_id);
         let _binding_guard = binding_arc.lock().await;
-        let outcome = self
-            .detach_subscription_locked(binding_id, expected_generation)
-            .await;
+        let outcome = self.detach_subscription_locked(binding_id, fence).await;
         drop(_binding_guard);
         self.prune_binding_lock_if_unused(binding_id, &binding_arc);
         outcome
@@ -1181,7 +1243,7 @@ impl ExclusiveSourceHostManager {
     async fn detach_subscription_locked(
         &self,
         binding_id: &str,
-        expected_generation: Option<u64>,
+        fence: Option<GenerationFence>,
     ) -> DetachOutcome {
         loop {
             let Some(loc) = self.binding_index.lock().unwrap().get(binding_id).cloned() else {
@@ -1194,7 +1256,7 @@ impl ExclusiveSourceHostManager {
                     stop_unconfirmed: false,
                 };
             };
-            if expected_generation.is_some_and(|gen| loc.binding_generation != gen) {
+            if fence.is_some_and(|f| !f.matches(loc.binding_generation)) {
                 return DetachOutcome {
                     detached: false,
                     exclusive_host_key: None,
@@ -1217,7 +1279,7 @@ impl ExclusiveSourceHostManager {
                 .get(binding_id)
                 .is_some_and(|cur| {
                     cur.host_key == loc.host_key
-                        && expected_generation.is_none_or(|gen| cur.binding_generation == gen)
+                        && fence.is_none_or(|f| f.matches(cur.binding_generation))
                 });
             if !still_matches {
                 drop(slot);
@@ -1860,7 +1922,7 @@ impl ExclusiveSourceHostManager {
                                 discarded_late_batches: diag.discarded_late_batches,
                                 fenced_batches: diag.fenced_batches,
                                 backoff_active: diag.backoff_active,
-                                halted: diag.halted,
+                                halted: diag.halted || s.loop_handle.is_finished(),
                                 last_error_code: diag.last_error_code,
                             }
                         })
@@ -2778,6 +2840,16 @@ async fn run_stream_loop(
                     diag.last_error_code = Some("SOURCE_BACKPRESSURE");
                 }
                 let delay = retry_after.unwrap_or(config.backpressure_backoff);
+                if sleep_or_cancel(delay, &params.cancel).await {
+                    break;
+                }
+            }
+            Ok(StreamCommitOutcome::RetryParticipantsChanged { retry_after }) => {
+                // Frozen batch participants changed generation or were detached
+                // while in flight: keep committed_cursor unchanged, do not mark
+                // a fault, and re-snapshot active subscribers on the next cycle.
+                burst_pages = 0;
+                let delay = retry_after.unwrap_or(Duration::from_millis(25));
                 if sleep_or_cancel(delay, &params.cancel).await {
                     break;
                 }
