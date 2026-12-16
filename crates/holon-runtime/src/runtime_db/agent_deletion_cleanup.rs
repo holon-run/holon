@@ -489,52 +489,56 @@ pub(crate) fn export_private_history(
     agent_id: &str,
     expected_incarnation: u64,
 ) -> Result<serde_json::Value> {
-    // Serialize the identity fence and every SELECT with admission and purge.
-    // This writer snapshot issues no writes, including no cleanup proof.
-    db.transaction(|tx| {
-        fenced_identity_tx(tx, agent_id, expected_incarnation)?;
-        assert_safe_ownership_tx(tx, agent_id)?;
-        assert_payload_ownership_tx(tx, agent_id)?;
-        assert_search_schema_tx(tx)?;
-        let mut tables = serde_json::Map::new();
-        for (table, predicate) in private_history_selections_tx(tx)? {
-            let mut statement = tx.prepare(&format!(
-                "SELECT * FROM {} WHERE {predicate}",
-                quoted(table)
-            ))?;
-            let names: Vec<String> = statement
-                .column_names()
-                .into_iter()
-                .map(String::from)
-                .collect();
-            let mut rows = statement.query([agent_id])?;
-            let mut exported = Vec::new();
-            while let Some(row) = rows.next()? {
-                let mut object = serde_json::Map::new();
-                for (index, name) in names.iter().enumerate() {
-                    use rusqlite::types::ValueRef;
-                    let value = match row.get_ref(index)? {
-                        ValueRef::Null => serde_json::Value::Null,
-                        ValueRef::Integer(value) => value.into(),
-                        ValueRef::Real(value) => serde_json::Number::from_f64(value)
-                            .context("non-finite SQLite number cannot be archived")?
-                            .into(),
-                        ValueRef::Text(value) => std::str::from_utf8(value)?.into(),
-                        ValueRef::Blob(value) => serde_json::json!({"$sqlite_blob": value}),
-                    };
-                    object.insert(name.clone(), value);
-                }
-                exported.push(serde_json::Value::Object(object));
+    // Open a dedicated `query_only` DEFERRED snapshot so archive export can
+    // read FTS5 virtual tables (`memory_documents_fts`) under one atomic
+    // post-fence MVCC view without holding the SQLite write lock or occupying a
+    // RuntimeDbWriteQueue turn.
+    let mut connection = db.connection()?;
+    connection.pragma_update(None, "query_only", true)?;
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    fenced_identity_tx(&tx, agent_id, expected_incarnation)?;
+    assert_safe_ownership_tx(&tx, agent_id)?;
+    assert_payload_ownership_tx(&tx, agent_id)?;
+    assert_search_schema_tx(&tx)?;
+    let mut tables = serde_json::Map::new();
+    for (table, predicate) in private_history_selections_tx(&tx)? {
+        let mut statement = tx.prepare(&format!(
+            "SELECT * FROM {} WHERE {predicate}",
+            quoted(table)
+        ))?;
+        let names: Vec<String> = statement
+            .column_names()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mut rows = statement.query([agent_id])?;
+        let mut exported = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut object = serde_json::Map::new();
+            for (index, name) in names.iter().enumerate() {
+                use rusqlite::types::ValueRef;
+                let value = match row.get_ref(index)? {
+                    ValueRef::Null => serde_json::Value::Null,
+                    ValueRef::Integer(value) => value.into(),
+                    ValueRef::Real(value) => serde_json::Number::from_f64(value)
+                        .context("non-finite SQLite number cannot be archived")?
+                        .into(),
+                    ValueRef::Text(value) => std::str::from_utf8(value)?.into(),
+                    ValueRef::Blob(value) => serde_json::json!({"$sqlite_blob": value}),
+                };
+                object.insert(name.clone(), value);
             }
-            tables.insert(table.to_owned(), exported.into());
+            exported.push(serde_json::Value::Object(object));
         }
-        Ok(serde_json::json!({
-            "format": "holon.agent-private-history.v1",
-            "agent_id": agent_id,
-            "incarnation": expected_incarnation,
-            "tables": tables,
-        }))
-    })
+        tables.insert(table.to_owned(), exported.into());
+    }
+    tx.commit()?;
+    Ok(serde_json::json!({
+        "format": "holon.agent-private-history.v1",
+        "agent_id": agent_id,
+        "incarnation": expected_incarnation,
+        "tables": tables,
+    }))
 }
 
 fn private_history_selections_tx(tx: &Transaction<'_>) -> Result<Vec<(&'static str, String)>> {
@@ -1407,24 +1411,40 @@ fn assert_command_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<(
             .context("shared command history requires explicit ownership resolution")?;
     }
     if table_exists(tx, "dispatch_memory_auto_commands")? {
+        let auto_side_mismatch = exists(
+            tx,
+            "WITH matching_auto AS MATERIALIZED (
+               SELECT command_nonce, payload_json
+               FROM dispatch_memory_auto_commands a
+               WHERE EXISTS(SELECT 1 FROM json_each(a.payload_json,'$.base.scopes') s
+                         WHERE json_extract(s.value,'$.agent_id') = ?1)
+             )
+             SELECT EXISTS(SELECT 1 FROM matching_auto a
+               LEFT JOIN input_mutation_receipts r USING(command_nonce)
+               WHERE r.command_nonce IS NULL
+                  OR json(json_extract(a.payload_json,'$.base.scopes')) IS NOT json(r.scopes_json)
+                  OR json(json_extract(a.payload_json,'$.final_descriptor.scopes')) IS NOT json(r.scopes_json))",
+            agent_id,
+        )?;
+        let receipt_side_mismatch =
+            !auto_side_mismatch && exists(tx, &auto_command_receipt_side_mismatch_sql(), agent_id)?;
         ensure!(
-            !exists(
-                tx,
-                "SELECT EXISTS(SELECT 1 FROM dispatch_memory_auto_commands a
-                 LEFT JOIN input_mutation_receipts r USING(command_nonce)
-                 WHERE (EXISTS(SELECT 1 FROM json_each(a.payload_json,'$.base.scopes') s
-                           WHERE json_extract(s.value,'$.agent_id') = ?1)
-                     OR EXISTS(SELECT 1 FROM json_each(r.scopes_json) s
-                           WHERE json_extract(s.value,'$.agent_id') = ?1))
-                   AND (r.command_nonce IS NULL
-                     OR json(json_extract(a.payload_json,'$.base.scopes')) IS NOT json(r.scopes_json)
-                     OR json(json_extract(a.payload_json,'$.final_descriptor.scopes')) IS NOT json(r.scopes_json)))",
-                agent_id,
-            )?,
+            !auto_side_mismatch && !receipt_side_mismatch,
             "automatic command history has no matching original ownership source"
         );
     }
     Ok(())
+}
+
+fn auto_command_receipt_side_mismatch_sql() -> String {
+    let receipt_member = RECEIPT_MEMBER.replace("scopes_json", "r.scopes_json");
+    format!(
+        "SELECT EXISTS(SELECT 1 FROM input_mutation_receipts r
+           JOIN dispatch_memory_auto_commands a USING(command_nonce)
+           WHERE {receipt_member}
+             AND (json(json_extract(a.payload_json,'$.base.scopes')) IS NOT json(r.scopes_json)
+               OR json(json_extract(a.payload_json,'$.final_descriptor.scopes')) IS NOT json(r.scopes_json)))"
+    )
 }
 
 // Historical IDs in another agent's payload do not own or pin these rows.
@@ -3588,6 +3608,143 @@ mod tests {
             );
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn export_private_history_reads_snapshot_without_blocking_on_writer_queue() -> Result<()> {
+        use std::sync::{Arc, Barrier};
+
+        let (_dir, db) = fixture()?;
+        message(&db, "a", "message-a")?;
+        fence(&db)?;
+
+        let writer_entered = Arc::new(Barrier::new(2));
+        let release_writer = Arc::new(Barrier::new(2));
+        let db_writer = db.clone();
+        let entered_clone = Arc::clone(&writer_entered);
+        let release_clone = Arc::clone(&release_writer);
+        let holder = std::thread::spawn(move || -> Result<()> {
+            db_writer.transaction(|_tx| {
+                entered_clone.wait();
+                release_clone.wait();
+                Ok(())
+            })
+        });
+
+        writer_entered.wait();
+        let archive = export_private_history(&db, "a", 1)?;
+        assert_eq!(archive["agent_id"], "a");
+        assert_eq!(archive["tables"]["messages"].as_array().unwrap().len(), 1);
+        release_writer.wait();
+        holder.join().expect("writer holder thread")?;
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_command_ownership_uses_receipt_scope_index_and_rejects_mismatches() -> Result<()> {
+        let (_dir, db) = fixture()?;
+        fence(&db)?;
+        settle_execution(&db, "a", 1, Utc::now())?;
+
+        db.with_read(|connection| {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                auto_command_receipt_side_mismatch_sql()
+            );
+            let mut stmt = connection.prepare(&sql)?;
+            let details = stmt
+                .query_map(["a"], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(
+                details
+                    .iter()
+                    .any(|detail| detail.contains("idx_input_mutation_receipt_single_agent")),
+                "receipt-side ownership check must use idx_input_mutation_receipt_single_agent: {details:?}"
+            );
+            assert!(
+                !details
+                    .iter()
+                    .any(|detail| detail.contains("SCAN r") || detail.contains("SCAN input_mutation_receipts")),
+                "receipt-side ownership check must not full-scan input_mutation_receipts: {details:?}"
+            );
+            Ok(())
+        })?;
+
+        let scopes_a = r#"[{"agent_id":"a","identity_incarnation":1}]"#;
+        let scopes_b = r#"[{"agent_id":"b","identity_incarnation":1}]"#;
+        let scopes_ab = r#"[{"agent_id":"a","identity_incarnation":1},{"agent_id":"b","identity_incarnation":1}]"#;
+
+        let set_auto_and_receipt = |auto_base: &str,
+                                    auto_final: &str,
+                                    receipt_scopes: Option<&str>|
+         -> Result<()> {
+            db.transaction(|tx| {
+                tx.execute("DELETE FROM dispatch_memory_auto_commands", [])?;
+                tx.execute("DELETE FROM input_mutation_receipts", [])?;
+                let payload = serde_json::json!({
+                    "base": { "scopes": serde_json::from_str::<serde_json::Value>(auto_base)? },
+                    "final_descriptor": { "scopes": serde_json::from_str::<serde_json::Value>(auto_final)? },
+                })
+                .to_string();
+                let digest_a = "a".repeat(64);
+                let digest_b = "b".repeat(64);
+                let digest_c = "c".repeat(64);
+                let digest_d = "d".repeat(64);
+                tx.execute(
+                    "INSERT INTO dispatch_memory_auto_commands(
+                       command_nonce, base_command_digest, final_command_digest, metadata_digest, payload_json
+                     ) VALUES ('nonce-1', ?1, ?2, ?3, ?4)",
+                    rusqlite::params![digest_a, digest_b, digest_c, payload],
+                )?;
+                if let Some(scopes) = receipt_scopes {
+                    tx.execute(
+                        "INSERT INTO input_mutation_receipts(
+                           command_nonce, family, phase_version, command_digest, scope_digest,
+                           scopes_json, prepared_at, prepared_json, outcome_json, committed_at, result_digest
+                         ) VALUES (
+                           'nonce-1', 'audit', 1, ?1, ?1,
+                           ?2, '2026-12-16T00:00:00Z', '{}', '{}', '2026-12-16T00:00:00Z', ?1
+                         )",
+                        rusqlite::params![digest_d, scopes],
+                    )?;
+                }
+                Ok(())
+            })
+        };
+
+        for (case, base, final_desc, receipt) in [
+            ("missing_receipt", scopes_a, scopes_a, None),
+            ("base_mismatch", scopes_a, scopes_b, Some(scopes_b)),
+            ("final_mismatch", scopes_a, scopes_b, Some(scopes_a)),
+            (
+                "receipt_single_mismatch",
+                scopes_b,
+                scopes_b,
+                Some(scopes_a),
+            ),
+        ] {
+            set_auto_and_receipt(base, final_desc, receipt)?;
+            let err = format!("{:#}", export_private_history(&db, "a", 1).unwrap_err());
+            assert!(
+                err.contains("automatic command history has no matching original ownership source"),
+                "case={case}: unexpected error {err}"
+            );
+        }
+
+        // Multi-scope receipt mismatch is also caught by both the receipt-side
+        // SQL predicate and export_private_history's shared-command fence.
+        set_auto_and_receipt(scopes_b, scopes_b, Some(scopes_ab))?;
+        db.transaction(|tx| {
+            assert!(exists(tx, &auto_command_receipt_side_mismatch_sql(), "a")?);
+            Ok(())
+        })?;
+        assert!(export_private_history(&db, "a", 1).is_err());
+
+        // Consistent single-agent pair passes export and purge.
+        set_auto_and_receipt(scopes_a, scopes_a, Some(scopes_a))?;
+        assert!(export_private_history(&db, "a", 1).is_ok());
+        purge_private_history(&db, "a", 1, Utc::now())?;
         Ok(())
     }
 }
