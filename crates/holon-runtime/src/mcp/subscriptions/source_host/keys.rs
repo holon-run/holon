@@ -166,12 +166,17 @@ pub fn installation_compatibility_digest(
             source,
             id,
             version,
+            protocol,
+            config,
+            allow_launch: _,
         } => {
             serde_json::json!({
                 "kind": "package",
                 "source": source.as_str(),
                 "id": id,
                 "version": version,
+                "protocol": protocol,
+                "config": config,
             })
         }
         ConnectorTransportConfigFile::Openapi { url, .. } => {
