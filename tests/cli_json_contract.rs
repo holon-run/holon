@@ -2429,33 +2429,121 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
         response.json().expect("decode search response")
     };
 
-    // Index freshness advances while the local daemon indexes in the background,
-    // so parity comparisons ignore that volatile block and assert it separately.
-    let stable_payload = |mut value: Value| -> Value {
-        if let Some(object) = value.as_object_mut() {
-            object.remove("index_status");
-            object.remove("index_status_by_agent");
+    fn assert_search_payload_shape(payload: &Value) {
+        let object = payload
+            .as_object()
+            .unwrap_or_else(|| panic!("search payload should be an object: {payload}"));
+        assert!(
+            object.get("query").is_some_and(Value::is_string),
+            "{payload}"
+        );
+        assert!(object.get("limit").is_some_and(Value::is_u64), "{payload}");
+        assert!(
+            object.get("results").is_some_and(Value::is_array),
+            "{payload}"
+        );
+        assert!(
+            object.get("index_status_by_agent").is_none(),
+            "single-agent search should omit index_status_by_agent: {payload}"
+        );
+        let index_status = object
+            .get("index_status")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("search payload should include index_status: {payload}"));
+        assert!(
+            index_status.get("freshness").is_some_and(Value::is_string),
+            "{payload}"
+        );
+        for field in ["cursor", "high_watermark", "lag"] {
+            assert!(
+                index_status.get(field).is_some_and(Value::is_i64),
+                "index_status.{field} should be an integer: {payload}"
+            );
         }
-        value
+        for field in ["pending_count", "oldest_pending_age_ms"] {
+            if let Some(value) = index_status.get(field) {
+                assert!(
+                    value.is_i64(),
+                    "index_status.{field} should be an integer: {payload}"
+                );
+            }
+        }
+        for field in [
+            "indexing_needed",
+            "results_may_be_incomplete",
+            "consumption_was_limited",
+        ] {
+            if let Some(value) = index_status.get(field) {
+                assert!(
+                    value.is_boolean(),
+                    "index_status.{field} should be a boolean: {payload}"
+                );
+            }
+        }
+        for field in ["skipped_error_count", "rebuild_documents_processed"] {
+            if let Some(value) = index_status.get(field) {
+                assert!(
+                    value.is_u64(),
+                    "index_status.{field} should be an unsigned integer: {payload}"
+                );
+            }
+        }
+        for field in [
+            "last_indexed_at",
+            "rebuild_phase",
+            "rebuild_started_at",
+            "rebuild_last_progress_at",
+        ] {
+            if let Some(value) = index_status.get(field) {
+                assert!(
+                    value.is_string(),
+                    "index_status.{field} should be a string: {payload}"
+                );
+            }
+        }
+        if let Some(value) = index_status.get("stale_reasons") {
+            assert!(
+                value
+                    .as_array()
+                    .is_some_and(|reasons| reasons.iter().all(Value::is_string)),
+                "index_status.stale_reasons should be an array of strings: {payload}"
+            );
+        }
+    }
+
+    // The daemon indexes in the background. Wait until the index settles before
+    // sampling so each CLI/HTTP parity pair observes the same index state.
+    let stable_http_search = |body: Value| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let payload = http_search(body.clone());
+            assert_search_payload_shape(&payload);
+            if payload["index_status"]["freshness"] == "fresh" {
+                return payload;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "memory index did not settle within 30s; last payload: {payload}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
     };
 
-    let http_default = http_search(json!({"query": query}));
+    let assert_parity = |label: &str, cli: &Value, http: &Value| {
+        assert_search_payload_shape(cli);
+        assert_search_payload_shape(http);
+        assert_eq!(cli, http, "{label} output should match HTTP");
+    };
+
+    let http_default = stable_http_search(json!({"query": query}));
     let cli_auto = run_json_with_env(&home, &["memory", "search", query], &envs);
-    assert_eq!(
-        stable_payload(cli_auto.clone()),
-        stable_payload(http_default.clone()),
-        "auto output should match HTTP"
-    );
+    assert_parity("auto", &cli_auto, &http_default);
     let cli_json = run_json_with_env(
         &home,
         &["memory", "search", query, "--output", "json"],
         &envs,
     );
-    assert_eq!(
-        stable_payload(cli_json),
-        stable_payload(http_default),
-        "json output should match HTTP"
-    );
+    assert_parity("json", &cli_json, &http_default);
     assert!(cli_auto.get("results").is_some());
     assert!(cli_auto
         .get("index_status")
@@ -2463,17 +2551,13 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
         .is_some());
     assert!(cli_auto.get("index_status_by_agent").is_none());
 
-    let http_agent = http_search(json!({"query": query, "agent_ids": ["main"]}));
+    let http_agent = stable_http_search(json!({"query": query, "agent_ids": ["main"]}));
     let cli_agent = run_json_with_env(
         &home,
         &["memory", "search", query, "--agent", "main"],
         &envs,
     );
-    assert_eq!(
-        stable_payload(cli_agent),
-        stable_payload(http_agent),
-        "agent filter output should match HTTP"
-    );
+    assert_parity("agent filter", &cli_agent, &http_agent);
 
     let mut command = isolated_holon_command(&home);
     for (key, value) in envs {
@@ -2487,7 +2571,7 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
     assert!(all_agents.stdout.is_empty());
     assert!(String::from_utf8_lossy(&all_agents.stderr).contains("--all-agents"));
 
-    let http_filtered = http_search(json!({
+    let http_filtered = stable_http_search(json!({
         "query": query,
         "agent_ids": ["main"],
         "types": ["message"],
@@ -2510,11 +2594,7 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
         ],
         &envs,
     );
-    assert_eq!(
-        stable_payload(cli_filtered.clone()),
-        stable_payload(http_filtered),
-        "filtered output should match HTTP"
-    );
+    assert_parity("filtered", &cli_filtered, &http_filtered);
     assert_eq!(cli_filtered["limit"], 5);
 
     let mut command = isolated_holon_command(&home);
