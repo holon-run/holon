@@ -11,8 +11,8 @@ mod input_evidence_ownership_upgrade;
 
 pub(crate) use migrations::*;
 pub use migrations::{
-    Migration, RETIRED_SHADOW_QUALIFICATION_TABLES, RETIRED_SHADOW_QUALIFICATION_VIEWS,
-    STORAGE_DOMAINS_RETIREMENT_VERSION,
+    Migration, RETIRED_DEAD_LEGACY_TABLES, RETIRED_SHADOW_QUALIFICATION_TABLES,
+    RETIRED_SHADOW_QUALIFICATION_VIEWS, STORAGE_DOMAINS_RETIREMENT_VERSION,
 };
 
 #[cfg(test)]
@@ -106,7 +106,7 @@ pub(crate) fn rewind_canonical_input_evidence_schema_for_test(
              DROP INDEX idx_transcript_entries_input_evidence_recent;
              DROP INDEX idx_transcript_entries_input_evidence_turn;",
         )?;
-        connection.execute("DROP TABLE input_evidence_ownership_audit", [])?;
+        connection.execute("DROP TABLE IF EXISTS input_evidence_ownership_audit", [])?;
         connection.execute("DROP TABLE input_evidence_prune_tombstones", [])?;
         for (_, table, _) in input_evidence_ownership_upgrade::TABLES {
             connection.execute_batch(&format!(
@@ -261,13 +261,69 @@ pub(super) fn migrate_observed(
     })
 }
 
+pub(super) const LEGACY_DISPATCH_SEALS_BACKFILLED_KEY: &str = "legacy_dispatch_seals_backfilled_v1";
+
 /// Seals current dispatches that the fixed v99 upgrade could not seal because a
-/// clean shutdown had already cleared the State run (#4445). Runs after schema
-/// migration and before agent recovery on every open; the routine is
-/// idempotent and proves each address from the migrated database alone.
+/// clean shutdown had already cleared the State run (#4445). Runs directly for
+/// targeted recovery/test callers without consulting the completion marker.
+#[cfg(test)]
 pub(super) fn backfill_legacy_dispatch_seals(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction()?;
     let inserted = super::dispatch_memory::backfill_legacy_dispatch_seals_tx(&transaction)?;
+    transaction.commit()?;
+    if inserted > 0 {
+        tracing::info!(
+            inserted,
+            "sealed legacy current dispatches missed by the fixed v99 upgrade"
+        );
+    }
+    Ok(())
+}
+
+/// Runs `backfill_legacy_dispatch_seals_tx` at most once per migrated database,
+/// recording completion in `runtime_metadata` so subsequent startups skip it.
+pub(super) fn ensure_legacy_dispatch_seals_backfilled(connection: &mut Connection) -> Result<()> {
+    use rusqlite::OptionalExtension as _;
+
+    let metadata_ready: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_metadata')",
+        [],
+        |row| row.get(0),
+    )?;
+    if metadata_ready {
+        let already_done: Option<String> = connection
+            .query_row(
+                "SELECT value FROM runtime_metadata WHERE key = ?1",
+                [LEGACY_DISPATCH_SEALS_BACKFILLED_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if already_done.as_deref() == Some("1") {
+            return Ok(());
+        }
+    }
+
+    let transaction = connection.transaction()?;
+    let inserted = super::dispatch_memory::backfill_legacy_dispatch_seals_tx(&transaction)?;
+    let can_persist_marker: bool = metadata_ready
+        && transaction.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'
+             ) AND EXISTS(
+                 SELECT 1 FROM schema_migrations WHERE version = 99
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+    if can_persist_marker {
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        transaction.execute(
+            "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+             VALUES (?1, '1', ?2, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+            rusqlite::params![LEGACY_DISPATCH_SEALS_BACKFILLED_KEY, now],
+        )?;
+    }
     transaction.commit()?;
     if inserted > 0 {
         tracing::info!(

@@ -1030,8 +1030,13 @@ pub(super) fn backfill_legacy_dispatch_seals_tx(tx: &Transaction<'_>) -> Result<
              FROM agent_identities WHERE json_valid(payload_json)
          ),
          readable_turns AS MATERIALIZED (
-             SELECT agent_id,turn_id,turn_index,terminal_kind,created_at,payload_json
-             FROM turn_records WHERE json_valid(payload_json)
+             SELECT DISTINCT t.agent_id,t.turn_id,t.turn_index,t.terminal_kind,t.created_at,t.payload_json
+             FROM readable_states s
+             JOIN turn_records t
+               ON t.turn_id = CASE WHEN json_type(s.payload_json,'$.current_turn_id')='text'
+                                   THEN json_extract(s.payload_json,'$.current_turn_id') END
+              AND t.agent_id = s.agent_id
+             WHERE json_valid(t.payload_json)
          )
          INSERT INTO dispatch_memory_legacy_dispatches(agent_id,identity_incarnation,turn_id,source_message_id,turn_index)
          SELECT s.agent_id,json_extract(i.payload_json,'$.incarnation'),t.turn_id,json_extract(s.payload_json,'$.current_execution_binding.source_message_id'),t.turn_index

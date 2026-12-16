@@ -1601,7 +1601,6 @@ mod tests {
             "scheduler_activation_inputs",
             "scheduler_protocol_command_results",
             "scheduler_protocol_command_conflict_attempts",
-            "scheduler_rollout_command_results",
         ] {
             let count: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -1609,6 +1608,12 @@ mod tests {
                 |row| row.get(0),
             )?;
             assert_eq!(count, 1, "missing table {table}");
+        }
+        for table in crate::runtime_db::migrations::RETIRED_DEAD_LEGACY_TABLES {
+            assert!(
+                !table_exists(&connection, table)?,
+                "fresh schema must drop dead legacy table {table}"
+            );
         }
         for table in RETIRED_SCHEDULER_TABLES {
             assert!(
@@ -3187,11 +3192,6 @@ INSERT INTO scheduler_rollout_command_results (
                 "outcome_json",
                 r#"{"audit":"command"}"#,
             ),
-            (
-                "scheduler_rollout_command_results",
-                "outcome_json",
-                r#"{"audit":"rollout"}"#,
-            ),
         ] {
             let payload: String = connection.query_row(
                 &format!("SELECT {payload_column} FROM {table}"),
@@ -3200,6 +3200,10 @@ INSERT INTO scheduler_rollout_command_results (
             )?;
             assert_eq!(payload, expected_payload, "changed evidence in {table}");
         }
+        assert!(
+            !table_exists(&connection, "scheduler_rollout_command_results")?,
+            "v143 must retire dead scheduler_rollout_command_results table"
+        );
         let conflict_count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM scheduler_protocol_command_conflict_attempts
              WHERE existing_payload_hash = 'hash-a'
@@ -3208,7 +3212,10 @@ INSERT INTO scheduler_rollout_command_results (
             |row| row.get(0),
         )?;
         assert_eq!(conflict_count, 1);
-        for table in RETAINED_SCHEDULER_AUDIT_TABLES {
+        for &table in RETAINED_SCHEDULER_AUDIT_TABLES
+            .iter()
+            .filter(|&&table| table != "scheduler_rollout_command_results")
+        {
             let foreign_key_count: i64 = connection.query_row(
                 &format!("SELECT COUNT(*) FROM pragma_foreign_key_list('{table}')"),
                 [],

@@ -6,7 +6,10 @@
 //! that address from the migrated database and refuse every unprovable case.
 
 use super::*;
-use crate::runtime_db::migrations::{apply_migration, backfill_legacy_dispatch_seals, MIGRATIONS};
+use crate::runtime_db::migrations::{
+    apply_migration, backfill_legacy_dispatch_seals, ensure_legacy_dispatch_seals_backfilled,
+    LEGACY_DISPATCH_SEALS_BACKFILLED_KEY, MIGRATIONS,
+};
 
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -240,5 +243,39 @@ fn backfill_never_overwrites_existing_responsibility_records() -> Result<()> {
             1
         )]
     );
+    Ok(())
+}
+
+#[test]
+fn startup_seal_backfill_records_completion_marker_and_skips_repeat_scans() -> Result<()> {
+    let f = stopped_upgrade_fixture()?;
+    let mut connection = f.db.connection()?;
+    let marker: Option<String> = connection
+        .query_row(
+            "SELECT value FROM runtime_metadata WHERE key = ?1",
+            [LEGACY_DISPATCH_SEALS_BACKFILLED_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    assert_eq!(marker.as_deref(), Some("1"));
+
+    // Subsequent open-time calls skip scanning once the completion marker is set.
+    ensure_legacy_dispatch_seals_backfilled(&mut connection)?;
+    assert!(seal_rows(&connection)?.is_empty());
+
+    // Clearing the marker simulates a newly upgraded pre-marker database: the
+    // first call seals the stopped pre-v99 turn and persists the marker again.
+    connection.execute(
+        "DELETE FROM runtime_metadata WHERE key = ?1",
+        [LEGACY_DISPATCH_SEALS_BACKFILLED_KEY],
+    )?;
+    ensure_legacy_dispatch_seals_backfilled(&mut connection)?;
+    assert_eq!(seal_rows(&connection)?.len(), 1);
+    let marker_after: String = connection.query_row(
+        "SELECT value FROM runtime_metadata WHERE key = ?1",
+        [LEGACY_DISPATCH_SEALS_BACKFILLED_KEY],
+        |row| row.get(0),
+    )?;
+    assert_eq!(marker_after, "1");
     Ok(())
 }
