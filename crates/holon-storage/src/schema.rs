@@ -407,11 +407,26 @@ pub const CONTROL_TRANSITION_SCHEMA: &str = include_str!("schema/control_transit
 #[macro_export]
 macro_rules! single_receipt_scope_agent {
     () => {
-        "CASE WHEN json_valid(scopes_json)=0 THEN NULL
-          WHEN json_type(scopes_json)='array'
-          AND json_array_length(scopes_json)=1
-          AND json_type(scopes_json,'$[0]')='object'
-          THEN json_extract(scopes_json,'$[0].agent_id') END"
+        $crate::single_receipt_scope_agent!("scopes_json")
+    };
+    ($column:literal) => {
+        concat!(
+            "CASE WHEN json_valid(",
+            $column,
+            ")=0 THEN NULL
+          WHEN json_type(",
+            $column,
+            ")='array'
+          AND json_array_length(",
+            $column,
+            ")=1
+          AND json_type(",
+            $column,
+            ",'$[0]')='object'
+          THEN json_extract(",
+            $column,
+            ",'$[0].agent_id') END"
+        )
     };
 }
 
