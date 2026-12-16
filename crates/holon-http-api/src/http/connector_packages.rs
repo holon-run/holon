@@ -174,6 +174,12 @@ fn default_import_auth_type() -> String {
     "none".to_owned()
 }
 
+/// Body limit for the import route: the document cap plus JSON escaping
+/// headroom, keeping the paste entrance consistent with the file and URL
+/// entrances instead of the framework default. The runtime still enforces
+/// the exact document cap after deserialization.
+pub(super) const IMPORT_BODY_LIMIT_BYTES: usize = 2 * packages::CUSTOM_IMPORT_MAX_BYTES as usize;
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PackageImportResponse {
     #[serde(flatten)]

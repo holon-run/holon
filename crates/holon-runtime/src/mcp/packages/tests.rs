@@ -910,3 +910,167 @@ async fn custom_import_rejects_documents_over_the_size_cap() {
         .unwrap_err();
     assert!(error.to_string().contains("exceeds the"), "{error}");
 }
+
+#[tokio::test]
+async fn custom_import_url_connect_failure_omits_the_query_from_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    // Reserve a port, then close it: the fetch fails at connect, the
+    // branch where the raw transport error used to carry the full URL.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = listener.local_addr().unwrap();
+    drop(listener);
+    let request = custom_import_request(CustomImportInput::Url {
+        url: format!("http://{closed}/doc.json?token=seekrit"),
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    let chain = format!("{error:#}");
+    assert!(chain.contains("unreachable"), "{chain}");
+    assert!(
+        !chain.contains("seekrit") && !chain.contains("token="),
+        "query parameters leaked into the error chain: {chain}"
+    );
+}
+
+#[tokio::test]
+async fn custom_import_url_body_failure_omits_the_query_from_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    // A hand-rolled origin that answers 200 with a Content-Length it never
+    // delivers: the fetch fails while reading the body, after the URL has
+    // been attached to the transport error.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buffer = [0u8; 2048];
+            let _ = socket.read(&mut buffer).await;
+            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\npartial";
+            let _ = socket.write_all(response).await;
+        }
+    });
+    let request = custom_import_request(CustomImportInput::Url {
+        url: format!("http://{addr}/doc.json?token=seekrit"),
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    let chain = format!("{error:#}");
+    assert!(
+        chain.contains("import document read failed"),
+        "expected the body-read failure branch: {chain}"
+    );
+    assert!(
+        !chain.contains("seekrit") && !chain.contains("token="),
+        "query parameters leaked into the error chain: {chain}"
+    );
+}
+
+#[tokio::test]
+async fn custom_import_from_file_reads_regular_files_under_the_cap() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    let file_path = home.path().join("document.yaml");
+    std::fs::write(&file_path, V1_SCHEMA).unwrap();
+    let request = custom_import_request(CustomImportInput::File { path: file_path });
+    let (outcome, lock) = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, InstallOutcome::Installed));
+    assert_eq!(lock.origin, "custom:file");
+
+    // A file over the cap is rejected from metadata, before any byte is
+    // read into memory: the error names the actual file size.
+    let oversized_path = home.path().join("oversized.yaml");
+    let oversized = std::fs::File::create(&oversized_path).unwrap();
+    oversized.set_len(CUSTOM_IMPORT_MAX_BYTES + 1).unwrap();
+    drop(oversized);
+    let request = custom_import_request(CustomImportInput::File {
+        path: oversized_path,
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains(&format!(
+            "is {} bytes, over the",
+            CUSTOM_IMPORT_MAX_BYTES + 1
+        )),
+        "expected the metadata size rejection: {error}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_import_from_file_rejects_special_files_without_blocking() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+
+    // A FIFO would block the open forever: it must be rejected from
+    // metadata before any read.
+    let fifo_path = home.path().join("fifo.yaml");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let request = custom_import_request(CustomImportInput::File { path: fifo_path });
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        import_custom_package(&http, home.path(), &request),
+    )
+    .await
+    .expect("importing a FIFO must fail fast, not block")
+    .unwrap_err();
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+
+    // Device files stream without end and are rejected the same way.
+    let request = custom_import_request(CustomImportInput::File {
+        path: "/dev/zero".into(),
+    });
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        import_custom_package(&http, home.path(), &request),
+    )
+    .await
+    .expect("importing a device file must fail fast, not stream")
+    .unwrap_err();
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+}
+
+#[tokio::test]
+async fn custom_import_rejects_empty_and_duplicate_operation_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let http = catalog_http_client().unwrap();
+    // An empty operationId is present but names no operation; a duplicate
+    // would silently overwrite the first in the manifest inventory.
+    let empty = V1_SCHEMA.replace("operationId: listInvoices", "operationId: ''");
+    let request = custom_import_request(CustomImportInput::Document {
+        bytes: empty.as_bytes().to_vec(),
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("empty operationId"), "{error}");
+
+    let duplicated = V1_SCHEMA.replacen(
+        "paths:",
+        "paths:\n  /duplicates:\n    get:\n      operationId: listInvoices\n      responses:\n        '200':\n          description: ok",
+        1,
+    );
+    let request = custom_import_request(CustomImportInput::Document {
+        bytes: duplicated.as_bytes().to_vec(),
+    });
+    let error = import_custom_package(&http, home.path(), &request)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("used by more than one operation"),
+        "{error}"
+    );
+}

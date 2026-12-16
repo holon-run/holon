@@ -810,7 +810,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/control/connector-packages/import",
-            post(connector_packages::import_custom),
+            post(connector_packages::import_custom).layer(DefaultBodyLimit::max(
+                connector_packages::IMPORT_BODY_LIMIT_BYTES,
+            )),
         )
         .route(
             "/control/connector-packages/{source}/{id}/{version}/export",

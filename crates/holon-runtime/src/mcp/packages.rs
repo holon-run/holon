@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     collections::BTreeSet,
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -1586,7 +1587,8 @@ pub struct CustomImportRequest {
 }
 
 /// Cap for one imported OpenAPI document, matching the per-file catalog cap.
-const CUSTOM_IMPORT_MAX_BYTES: u64 = MAX_PACKAGE_FILE_BYTES;
+/// Public so HTTP route wiring can align its body limit with the same cap.
+pub const CUSTOM_IMPORT_MAX_BYTES: u64 = MAX_PACKAGE_FILE_BYTES;
 /// Longest accepted display name and summary in the generated manifest.
 const CUSTOM_NAME_MAX_CHARS: usize = 128;
 const CUSTOM_SUMMARY_MAX_CHARS: usize = 512;
@@ -1610,12 +1612,15 @@ async fn fetch_anonymous_document(http: &reqwest::Client, url: &str) -> Result<(
     }
     let mut response = http.get(parsed.as_str()).send().await.map_err(|error| {
         let sanitized = sanitized_url(&parsed);
-        if error.is_timeout() {
+        let timeout = error.is_timeout();
+        let connect = error.is_connect();
+        let reason = sanitized_transport_reason(error);
+        if timeout {
             anyhow!("import URL {sanitized} timed out")
-        } else if error.is_connect() {
-            anyhow!("import URL {sanitized} is unreachable: {error}")
+        } else if connect {
+            anyhow!("import URL {sanitized} is unreachable: {reason}")
         } else {
-            anyhow!("import URL {sanitized} fetch failed: {error}")
+            anyhow!("import URL {sanitized} fetch failed: {reason}")
         }
     })?;
     let status = response.status();
@@ -1635,11 +1640,12 @@ async fn fetch_anonymous_document(http: &reqwest::Client, url: &str) -> Result<(
         }
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("import document read failed")?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        anyhow!(
+            "import document read failed: {}",
+            sanitized_transport_reason(error)
+        )
+    })? {
         if bytes.len() as u64 + chunk.len() as u64 > CUSTOM_IMPORT_MAX_BYTES {
             bail!(
                 "import document exceeds the {} byte cap",
@@ -1649,6 +1655,60 @@ async fn fetch_anonymous_document(http: &reqwest::Client, url: &str) -> Result<(
         bytes.extend_from_slice(&chunk);
     }
     Ok((bytes, sanitized_url(&parsed)))
+}
+
+/// Render one transport error's cause chain without the request URL: the
+/// reqwest `Display` embeds the full URL, query included, and these
+/// messages can reach HTTP responses and CLI stderr. The lifecycle RFC
+/// requires sanitized URLs in error messages.
+fn sanitized_transport_reason(error: reqwest::Error) -> String {
+    let stripped = error.without_url();
+    let mut reason = stripped.to_string();
+    let mut source = std::error::Error::source(&stripped);
+    while let Some(cause) = source {
+        reason.push_str(": ");
+        reason.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    reason
+}
+
+/// Read one import file under the shared document cap. Only regular files
+/// are accepted: a FIFO or device file would block the open forever or
+/// stream without end. The size is checked from metadata before the read,
+/// and the read itself is capped so a file that grows after the check
+/// still cannot load more than the cap into memory.
+fn read_import_file(path: &Path) -> Result<Vec<u8>> {
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("import file {}", path.display()))?;
+    if metadata.is_dir() {
+        bail!("import file {} is a directory", path.display());
+    }
+    if !metadata.is_file() {
+        bail!("import file {} is not a regular file", path.display());
+    }
+    if metadata.len() > CUSTOM_IMPORT_MAX_BYTES {
+        bail!(
+            "import file {} is {} bytes, over the {} byte cap",
+            path.display(),
+            metadata.len(),
+            CUSTOM_IMPORT_MAX_BYTES
+        );
+    }
+    let file =
+        std::fs::File::open(path).with_context(|| format!("import file {}", path.display()))?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(CUSTOM_IMPORT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("import file {}", path.display()))?;
+    if bytes.len() as u64 > CUSTOM_IMPORT_MAX_BYTES {
+        bail!(
+            "import file {} exceeds the {} byte cap",
+            path.display(),
+            CUSTOM_IMPORT_MAX_BYTES
+        );
+    }
+    Ok(bytes)
 }
 
 /// Strip userinfo, query, and fragment: the persisted origin never carries
@@ -1709,25 +1769,43 @@ fn reject_external_references(document: &Value) -> Result<()> {
 }
 
 /// Reject OpenAPI operations without an `operationId`: nothing importable
-/// can be built from them, mirroring stage-1 catalog validation.
+/// can be built from them, mirroring stage-1 catalog validation. Ids must
+/// also be non-empty and unique: the generated manifest, bindings, and
+/// grants all key operations by `operationId`, so an empty or duplicated
+/// id would silently drop or misname operations.
 fn reject_operations_without_ids(document: &Value) -> Result<()> {
     let Some(paths) = document.get("paths").and_then(Value::as_object) else {
         return Ok(());
     };
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for (path, item) in paths {
         let Some(operations) = item.as_object() else {
             continue;
         };
         for (method, operation) in operations {
-            if HTTP_METHODS.contains(&method.as_str())
-                && operation
-                    .get("operationId")
-                    .and_then(Value::as_str)
-                    .is_none()
-            {
+            if !HTTP_METHODS.contains(&method.as_str()) {
+                continue;
+            }
+            let Some(operation_id) = operation
+                .get("operationId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
                 bail!(
                     "operation {method} {path} has no operationId; the document has no \
                      importable operations"
+                );
+            };
+            if operation_id.trim().is_empty() {
+                bail!(
+                    "operation {method} {path} has an empty operationId; operation ids \
+                     must be non-empty"
+                );
+            }
+            if !seen.insert(operation_id.clone()) {
+                bail!(
+                    "operationId '{operation_id}' is used by more than one operation; \
+                     operation ids must be unique"
                 );
             }
         }
@@ -1783,16 +1861,19 @@ pub async fn import_custom_package(
     };
     let (document_bytes, origin) = match &request.input {
         CustomImportInput::File { path } => {
-            if path.is_dir() {
-                bail!("import file {} is a directory", path.display());
-            }
-            let bytes =
-                std::fs::read(path).with_context(|| format!("import file {}", path.display()))?;
+            // Bounded read on the blocking pool: the size is checked from
+            // metadata before any byte is read, and the async worker is
+            // never blocked on filesystem IO.
+            let path = path.clone();
+            let bytes = tokio::task::spawn_blocking(move || read_import_file(&path))
+                .await
+                .map_err(|error| anyhow!("import file read task failed: {error}"))??;
             (bytes, "custom:file".to_owned())
         }
         CustomImportInput::Document { bytes } => (bytes.clone(), "custom:paste".to_owned()),
         CustomImportInput::Url { url } => fetch_anonymous_document(http, url).await?,
     };
+
     if document_bytes.len() as u64 > CUSTOM_IMPORT_MAX_BYTES {
         bail!(
             "import document exceeds the {} byte cap",

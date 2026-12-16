@@ -2654,7 +2654,7 @@ export interface paths {
         };
         /**
          * Export connector package files
-         * @description Return the secret-free declarative files of an installed package for contribution: the manifest and document only, re-verified against the local lock first. Credential profiles, grants, bindings, and the local lock file are never exported.
+         * @description Return the secret-free declarative files of an installed package for contribution: exactly the files recorded in the package lock, for example the manifest, document, and any extra files such as a README, each re-verified against the lock first. Credential profiles, grants, bindings, and the local lock file are never exported.
          */
         get: operations["exportConnectorPackage"];
         put?: never;
