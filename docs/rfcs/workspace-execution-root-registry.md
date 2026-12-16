@@ -93,6 +93,18 @@ generation being removed, not permission to remove a replacement at its path.
 Existing registrations without generation evidence are not upgraded from
 whatever checkout happens to occupy their paths.
 
+For [versioned deletion](agent-deletion-lifecycle.md#external-resource-handoff-v1),
+the registrar is historical provenance, not a grant to a later agent with
+the same name. Only a runtime-created linked checkout registered by the
+deleted incarnation can qualify. Under the root cleanup lease, verify the
+original generation, repository, Git inventory and administration directory,
+exclusive use, no occupancy, cleanliness and lock state. Persist an exact
+generation intent and recheck before ordinary `git worktree remove`; keep
+the branch. Never force or recursively delete. A crash with an outstanding
+intent is not permission to repeat Git: reconcile only with matching evidence
+and absence on both disk and Git inventory. Missing paths alone, changed
+generations, timeouts and uncertain results are retained for inspection.
+
 An explicit `RemoveWorktree` instead targets the **current** linked checkout
 in the caller's attached workspace, regardless of creator. Both ID and path
 require a live registration matching Git's inventory, root, common and admin
