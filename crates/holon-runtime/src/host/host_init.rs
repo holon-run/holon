@@ -913,7 +913,7 @@ mod startup_observation_tests {
 
         let home = tempfile::tempdir()?;
         let config = test_config(&home)?;
-        // Seed a current DB, then rewind the latest migration (v141) so
+        // Seed a current DB, then rewind the latest migration (v142) so
         // reopening triggers a real cross-version backup + migration.
         {
             let db = RuntimeDb::open_and_migrate(
@@ -921,8 +921,8 @@ mod startup_observation_tests {
                 config.runtime_db_lock_path(),
             )?;
             db.connection()?.execute_batch(
-                "DROP INDEX idx_audit_events_execution_recovered;
-                 DELETE FROM schema_migrations WHERE version = 141;",
+                "DROP TABLE deletion_resources; DROP TABLE deletion_handoffs;
+                 DELETE FROM schema_migrations WHERE version = 142;",
             )?;
         }
 
@@ -958,7 +958,7 @@ mod startup_observation_tests {
         );
         assert!(
             logs.contains("finished runtime database migration")
-                && logs.contains("migration_version=141"),
+                && logs.contains("migration_version=142"),
             "cross-version upgrade must emit existing migration timing log:\n{logs}"
         );
         let schema_counters = find_line(&logs, "storage_prepare.schema_migrate", "counters")
@@ -1554,7 +1554,7 @@ mod startup_observation_tests {
             host.shutdown().await?;
         }
 
-        // 3. Cross-version upgrade needed: rewind v141 -> exactly 1 backup + 1 migration during storage_prepare, 0 host_init opens.
+        // 3. Cross-version upgrade needed: rewind v142 -> exactly 1 backup + 1 migration during storage_prepare, 0 host_init opens.
         {
             {
                 let db = RuntimeDb::open_and_migrate(
@@ -1563,8 +1563,8 @@ mod startup_observation_tests {
                 )?;
                 let conn = db.connection()?;
                 conn.execute_batch(
-                    "DROP INDEX idx_audit_events_execution_recovered;
-                     DELETE FROM schema_migrations WHERE version = 141;",
+                    "DROP TABLE deletion_resources; DROP TABLE deletion_handoffs;
+                     DELETE FROM schema_migrations WHERE version = 142;",
                 )?;
             }
             let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
@@ -1583,7 +1583,7 @@ mod startup_observation_tests {
                     .matches("finished runtime database migration")
                     .count(),
                 1,
-                "cross-version upgrade must apply migration v141 exactly once:\n{prep_logs}"
+                "cross-version upgrade must apply migration v142 exactly once:\n{prep_logs}"
             );
             assert_eq!(
                 prep_logs
@@ -1842,8 +1842,8 @@ mod startup_observation_tests {
                     config.runtime_db_lock_path(),
                 )?;
                 db.connection()?.execute_batch(
-                    "DROP INDEX idx_audit_events_execution_recovered;
-                     DELETE FROM schema_migrations WHERE version = 141;",
+                    "DROP TABLE deletion_resources; DROP TABLE deletion_handoffs;
+                     DELETE FROM schema_migrations WHERE version = 142;",
                 )?;
             }
 

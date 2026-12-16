@@ -8,16 +8,26 @@ use rusqlite::{OptionalExtension, Transaction};
 
 /// Versioned jobs fence admission independently of cancellation mode.
 pub fn ensure_work_admission_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
-    let fenced: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_deletion_jobs j
+    // Historical migrations can write scheduling evidence before the
+    // handoff schema exists. Only a deleting generation needs policy lookup.
+    let job: Option<(String, bool)> = tx.query_row(
+        "SELECT j.deletion_id, COALESCE(json_extract(j.payload_json,'$.mode')='parent_cleanup',0)
+         FROM agent_deletion_jobs j
          JOIN agent_identities i ON i.agent_id = j.agent_id
-         WHERE j.agent_id = ?1 AND i.status != 'active'
-           AND (json_extract(j.payload_json, '$.mode') = 'parent_cleanup'
-                OR EXISTS (SELECT 1 FROM deletion_handoffs h WHERE h.deletion_id=j.deletion_id)))",
+         WHERE j.agent_id = ?1 AND i.status != 'active'",
         [agent_id],
-        |row| row.get(0),
-    )?;
-    if fenced {
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((id, parent_cleanup)) = job else {
+        return Ok(());
+    };
+    if parent_cleanup
+        || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deletion_handoffs WHERE deletion_id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
         bail!("agent_cleanup_fenced: agent {agent_id} is being deleted");
     }
     Ok(())

@@ -7349,6 +7349,52 @@ CREATE TABLE storage_domains (
     }
 
     #[test]
+    fn deletion_upgrade_preserves_legacy_replay_and_only_pins_new_jobs() -> Result<()> {
+        let (_temp_dir, db_path, lock_path) = temp_paths()?;
+        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
+        let old = agent_identity("legacy", 1);
+        db.agent_identities().upsert(&old)?;
+        let (_, legacy_job, _) =
+            db.agent_deletions()
+                .begin("legacy", old.revision, "original", true)?;
+        db.connection()?.execute_batch(
+            "DROP TABLE deletion_resources;
+             DROP TABLE deletion_handoffs;
+             DELETE FROM schema_migrations WHERE version=142;",
+        )?;
+        drop(db);
+
+        let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
+        let (_, replay, created) =
+            db.agent_deletions()
+                .begin("legacy", old.revision, "retry", false)?;
+        assert!(!created);
+        assert_eq!(legacy_job, replay);
+        let new = agent_identity("new", 1);
+        db.agent_identities().upsert(&new)?;
+        let (_, new_job, _) = db
+            .agent_deletions()
+            .begin("new", new.revision, "operator", false)?;
+        drop(db);
+        let reopened = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
+        let (count, id, incarnation, policy): (i64, String, u64, i64) =
+            reopened.connection()?.query_row(
+                "SELECT COUNT(*), deletion_id, incarnation, policy_version FROM deletion_handoffs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        assert_eq!(
+            (count, id, incarnation, policy),
+            (1, new_job.deletion_id, new.incarnation, 1)
+        );
+        assert_eq!(
+            reopened.agent_deletions().latest_for_agent("legacy")?,
+            Some(legacy_job)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn agent_deletion_begin_is_idempotent_and_survives_reopen() -> Result<()> {
         let (_temp_dir, db_path, lock_path) = temp_paths()?;
         let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
@@ -7739,6 +7785,7 @@ CREATE TABLE storage_domains (
             identity.incarnation,
             Utc::now(),
         )?;
+        crate::runtime_db::agent_deletion_cleanup::handoff::transfer_fixture(db, job)?;
         crate::runtime_db::agent_deletion_cleanup::purge_private_history(
             db,
             &job.agent_id,
@@ -8446,6 +8493,15 @@ CREATE TABLE storage_domains (
 
         drop(db);
         let reopened = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
+        for (generation, job) in [(1, first_job), (2, second_completed)] {
+            assert!(reopened.connection()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM deletion_handoffs
+                   WHERE agent_id='reborn-twice' AND incarnation=?1 AND deletion_id=?2
+                     AND completed_at IS NOT NULL)",
+                rusqlite::params![generation, job.deletion_id],
+                |r| r.get::<_, bool>(0),
+            )?);
+        }
         assert!(
             reopened
                 .observer_sync_foundations()?

@@ -3532,7 +3532,7 @@ mod tests {
             Ok(())
         })?;
         let now = Utc::now();
-        db.tasks().upsert(&TaskRecord {
+        let task = TaskRecord {
             id: "live-task".into(),
             agent_id: "a".into(),
             kind: TaskKind::CommandTask,
@@ -3544,7 +3544,10 @@ mod tests {
             summary: None,
             detail: None,
             recovery: None,
-        })?;
+        };
+        assert!(db.tasks().upsert(&task).unwrap_err().to_string().contains("agent_cleanup_fenced"));
+        // Simulate pre-existing inconsistent storage without bypassing admission in production.
+        db.transaction(|tx| holon_storage::task::write_task_row_tx(tx, &task))?;
         assert!(purge_private_history(&db, "a", 1, Utc::now())
             .unwrap_err()
             .to_string()

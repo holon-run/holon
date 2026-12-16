@@ -40,7 +40,7 @@ fn recovered_execution_index_upgrades_and_reopens_without_parsing_audits() -> Re
     apply_migration(&mut db, tombstones, unexpected_runtime_backfill)?;
     assert_eq!(current_schema_version(&db)?, 140);
     apply_migration(&mut db, migration, unexpected_runtime_backfill)?;
-    assert_eq!(current_schema_version(&db)?, 142);
+    assert_eq!(current_schema_version(&db)?, 141);
     drop(db);
 
     let mut db = file_connection(&path)?;
