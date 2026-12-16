@@ -10203,6 +10203,181 @@
         "title": "ConnectorInstanceConfigFile",
         "type": "object"
       },
+      "ConnectorPackageExportResponse": {
+        "properties": {
+          "files": {
+            "items": {
+              "properties": {
+                "bytes": {
+                  "description": "File bytes, base64-encoded. Declarative content only: no credential\n material, profiles, grants, or bindings are ever exported.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "Version-local file path inside the package.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "id",
+          "version",
+          "files"
+        ],
+        "title": "PackageExportResponse",
+        "type": "object"
+      },
+      "ConnectorPackageImportRequest": {
+        "properties": {
+          "authType": {
+            "default": "none",
+            "description": "Auth the package requires: `none` or `bearer` (custom packages only).",
+            "type": "string"
+          },
+          "baseUrl": {
+            "description": "Base URL the imported connector targets.",
+            "type": "string"
+          },
+          "document": {
+            "description": "Import a pasted document (full text).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file": {
+            "description": "Import the document from a host-local file path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "description": "Display name recorded in the package; defaults to the document's\n `info.title`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "description": "Short summary; defaults to the document's `info.description`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "Import from an anonymous HTTPS (or loopback HTTP) URL. Redirects are\n never followed; sensitive URL parameters are never persisted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "baseUrl"
+        ],
+        "title": "PackageImportRequest",
+        "type": "object"
+      },
+      "ConnectorPackageImportResponse": {
+        "description": "Summary row for `list installed` responses.",
+        "properties": {
+          "auth_type": {
+            "type": "string"
+          },
+          "base_url": {
+            "type": "string"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "files": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "installed_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lock_error": {
+            "description": "Present when the directory exists but its lock is unreadable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`installed` or `already_present` (same content; idempotent).",
+            "type": "string"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "id",
+          "version",
+          "name",
+          "summary",
+          "protocol",
+          "base_url",
+          "auth_type",
+          "capabilities",
+          "files",
+          "outcome"
+        ],
+        "title": "PackageImportResponse",
+        "type": "object"
+      },
       "ConnectorPackageInstallRequest": {
         "properties": {
           "id": {
@@ -40959,6 +41134,64 @@
         ]
       }
     },
+    "/api/control/connector-packages/import": {
+      "post": {
+        "description": "Import a custom OpenAPI 3 document from a file, paste, or anonymous HTTPS URL into the custom package store. The document is validated (single document, in-document references only, one of none or bearer auth), the manifest is completed, and the full local copy is digest-locked; the URL fetch follows host outbound rules, never follows redirects, never sends credentials, and never persists URL parameters. Importing grants no permissions; a same version with different content is rejected.",
+        "operationId": "importConnectorPackage",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorPackageImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageImportResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Import a custom connector package",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/control/connector-packages/install": {
       "post": {
         "description": "Download one catalog version into $HOLON_HOME/connector-packages after verifying every file against the index digests and checking client compatibility. Installing a package grants no tool permissions; instances, credential profiles, and agent bindings are separate explicit steps.",
@@ -41060,6 +41293,54 @@
           }
         ],
         "summary": "Uninstall a connector package",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connector-packages/{source}/{id}/{version}/export": {
+      "get": {
+        "description": "Return the secret-free declarative files of an installed package for contribution: the manifest and document only, re-verified against the local lock first. Credential profiles, grants, bindings, and the local lock file are never exported.",
+        "operationId": "exportConnectorPackage",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageExportResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Export connector package files",
         "tags": [
           "control"
         ]

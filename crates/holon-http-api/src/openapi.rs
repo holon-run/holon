@@ -1,6 +1,7 @@
 use crate::http::connector_packages::{
-    CatalogListResponse, PackageInstallRequest, PackageInstallResponse, PackageListResponse,
-    PackageSwitchRequest, PackageSwitchResponse, PackageUninstallResponse,
+    CatalogListResponse, PackageExportResponse, PackageImportRequest, PackageImportResponse,
+    PackageInstallRequest, PackageInstallResponse, PackageListResponse, PackageSwitchRequest,
+    PackageSwitchResponse, PackageUninstallResponse,
 };
 use crate::http::connectors::{
     ConnectorBindingRemoveRequest, ConnectorBindingRemoveResponse, ConnectorBindingUpsertRequest,
@@ -115,6 +116,18 @@ fn component_schemas() -> Map<String, Value> {
     schemas.insert(
         "ConnectorPackageInstallRequest".into(),
         component_schema::<PackageInstallRequest>(),
+    );
+    schemas.insert(
+        "ConnectorPackageImportRequest".into(),
+        component_schema::<PackageImportRequest>(),
+    );
+    schemas.insert(
+        "ConnectorPackageImportResponse".into(),
+        component_schema::<PackageImportResponse>(),
+    );
+    schemas.insert(
+        "ConnectorPackageExportResponse".into(),
+        component_schema::<PackageExportResponse>(),
     );
     schemas.insert(
         "ConnectorPackageInstallResponse".into(),

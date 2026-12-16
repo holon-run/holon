@@ -16,7 +16,8 @@ use crate::config::{
     credential_store_path, load_credential_store_at, load_persisted_config_at,
     normalize_credential_profile_id, validate_http_connector_credential_profile,
     ConnectorBindingConfigFile, ConnectorConfigFile, ConnectorInstanceConfigFile,
-    McpEventBindingConfigFile, PersistedConfigSaveOutcome, PersistedConfigTransaction,
+    ConnectorPackageSource, ConnectorTransportConfigFile, McpEventBindingConfigFile,
+    PersistedConfigSaveOutcome, PersistedConfigTransaction,
 };
 use axum::{
     extract::{Path, State},
@@ -527,6 +528,21 @@ pub(super) async fn definition_put(
     }))
 }
 
+/// The exact package reference of a transport, or `None` for non-package
+/// transports.
+fn package_reference(
+    transport: &ConnectorTransportConfigFile,
+) -> Option<(ConnectorPackageSource, String, String)> {
+    match transport {
+        ConnectorTransportConfigFile::Package {
+            source,
+            id,
+            version,
+        } => Some((*source, id.clone(), version.clone())),
+        _ => None,
+    }
+}
+
 fn definition_put_blocking(
     state: &AppState,
     connector_id: &str,
@@ -548,6 +564,23 @@ fn definition_put_blocking(
     commit_connector_mutation(state, None, |connectors| {
         _credential_guard = validate_credential_binding(&home, &definition)?;
         let existing = connectors.instances.get(connector_id);
+        // A registered instance ID cannot be re-pointed at a different
+        // package (or transport kind): same-name custom and official
+        // packages coexist, and a new package takes a new instance ID
+        // instead of taking over the old configuration or bindings.
+        if let Some(existing) = existing {
+            let existing_package = package_reference(&existing.transport);
+            let new_package = package_reference(&definition.transport);
+            if existing_package != new_package
+                && (existing_package.is_some() || new_package.is_some())
+            {
+                anyhow::bail!(
+                    "connector '{connector_id}' is already registered with a different \
+                     transport; register the package under a new connector ID, or switch \
+                     versions through upgrade or rollback"
+                );
+            }
+        }
         // An overwrite cannot undo a disable already committed by another writer.
         definition.enabled &= existing.is_none_or(|installation| installation.enabled);
         let operation = if existing.is_some() {

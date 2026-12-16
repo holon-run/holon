@@ -806,6 +806,20 @@ holon config connector catalog --id billing
 # Download and verify one exact version into the local package store
 holon config connector install billing --version 1.0.0
 
+# Import a custom OpenAPI 3 document from a file, a paste, or a URL
+holon config connector import billing-custom --version 1.0.0 \
+  --base-url https://api.billing.example.com --auth bearer \
+  --file ./billing-openapi.yaml
+curl -s https://partner.example.com/openapi.yaml | \
+  holon config connector import billing-custom --version 1.0.0 \
+    --base-url https://api.billing.example.com --auth bearer --stdin
+holon config connector import billing-custom --version 1.0.0 \
+  --base-url https://api.billing.example.com --auth bearer \
+  --url 'https://partner.example.com/openapi.yaml'
+
+# Export the secret-free definition files of a custom package for contribution
+holon config connector export billing-custom --version 1.0.0 --out ./contrib
+
 # List installed packages (local store only, no network access)
 holon config connector installed
 
@@ -814,6 +828,11 @@ holon config connector add billing-api \
   --package billing@1.0.0 \
   --credential billing-prod
 holon config connector bind --agent main --connector billing-api --tool listInvoices
+
+# Register an instance from an imported custom package
+holon config connector add billing-partner \
+  --package billing-custom@1.0.0 --source custom \
+  --credential billing-partner
 
 # Review the upgrade diff, then commit it
 holon config connector upgrade billing-api --to 2.0.0
@@ -843,6 +862,21 @@ failed switch keeps the old version active, and the old package stays
 installed so `rollback` can restore it. `uninstall` is refused while an
 instance still references that version and never deletes shared credential
 profiles.
+
+Custom imports land in `$HOLON_HOME/connector-packages/custom/<id>/<version>/`
+with the same digest lock: re-importing the same content is a no-op, the same
+version with different content is rejected, and changes import as a new
+version. The document must be a single OpenAPI 3 file with in-document
+references only; external `$ref` targets are rejected with their position.
+URL imports follow the host outbound rules (HTTPS, or loopback HTTP for
+tests), never follow redirects, never send credentials, and never persist URL
+parameters. Importing grants nothing, custom packages support only `none` or
+`bearer` auth, and a registered instance ID cannot be re-pointed at another
+package — same-name custom and official packages coexist under separate
+instance IDs. Version switches of a custom instance resolve the target from
+the imported local versions, never from the catalog. `export` re-verifies the
+package and writes only the declarative files: no lock file, profiles, grants,
+or bindings.
 
 ### Custom provider
 

@@ -60,6 +60,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             graphql,
             jsonrpc,
             package,
+            source: package_source,
             schema_url,
             headers,
             disabled,
@@ -109,7 +110,10 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                     // must already be installed; the daemon fails closed when
                     // the exact version is missing or corrupted.
                     ConnectorTransportConfigFile::Package {
-                        source: ConnectorPackageSource::Official,
+                        source: match package_source {
+                            ConnectorPackageSourceArg::Official => ConnectorPackageSource::Official,
+                            ConnectorPackageSourceArg::Custom => ConnectorPackageSource::Custom,
+                        },
                         id: package_id.to_owned(),
                         version: version.to_owned(),
                     }
@@ -221,6 +225,79 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                 )
                 .await
         }
+        ConfigConnectorCommands::Import {
+            id,
+            version,
+            base_url,
+            file,
+            stdin,
+            url,
+            name,
+            summary,
+            auth,
+        } => {
+            super::mcp::validate_segment(&id, "connector package id")?;
+            super::mcp::validate_segment(&version, "connector package version")?;
+            let document = if stdin {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+                Some(text)
+            } else {
+                None
+            };
+            client
+                .post_control_json(
+                    "/control/connector-packages/import",
+                    &json!({
+                        "id": id,
+                        "version": version,
+                        "baseUrl": base_url,
+                        "file": file,
+                        "document": document,
+                        "url": url,
+                        "name": name,
+                        "summary": summary,
+                        "authType": auth,
+                    }),
+                )
+                .await
+        }
+        ConfigConnectorCommands::Export {
+            id,
+            version,
+            source,
+            out,
+        } => {
+            super::mcp::validate_segment(&id, "connector package id")?;
+            super::mcp::validate_segment(&version, "connector package version")?;
+            let source = match source {
+                ConnectorPackageSourceArg::Official => "official",
+                ConnectorPackageSourceArg::Custom => "custom",
+            };
+            let target = std::path::Path::new(&out);
+            if target.exists() {
+                bail!("export target '{out}' already exists; pass a new directory");
+            }
+            let path = control_path(&["connector-packages", source, &id, &version, "export"]);
+            let export = client.get_control_json(&path).await?;
+            write_export_files(&export, target)?;
+            let files: Vec<&str> = export["files"]
+                .as_array()
+                .map(|files| {
+                    files
+                        .iter()
+                        .filter_map(|file| file["path"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "source": source,
+                "id": id,
+                "version": version,
+                "out": out,
+                "files": files,
+            }))
+        }
         ConfigConnectorCommands::Installed => {
             client.get_control_json("/control/connector-packages").await
         }
@@ -301,6 +378,36 @@ async fn switch_request(
 ) -> Result<Value> {
     let path = control_path(&["connectors", connector_id, operation]);
     client.post_control_json(&path, body).await
+}
+
+/// Write exported package files (version-local paths plus base64 bytes from
+/// the control plane) into a new directory. Paths are checked defensively
+/// before any write; content is declarative package data only.
+fn write_export_files(export: &Value, target: &std::path::Path) -> Result<()> {
+    use anyhow::Context as _;
+    use base64::Engine as _;
+    let files = export["files"]
+        .as_array()
+        .context("export response lists no files")?;
+    for file in files {
+        let relative = file["path"].as_str().context("export file has no path")?;
+        for segment in relative.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." || segment.starts_with('.') {
+                bail!("export file path '{relative}' is unsafe");
+            }
+        }
+        let encoded = file["bytes"].as_str().context("export file has no bytes")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .context("export file bytes are not valid base64")?;
+        let path = target.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("export directory {}", parent.display()))?;
+        }
+        std::fs::write(&path, bytes).with_context(|| format!("export file {}", path.display()))?;
+    }
+    Ok(())
 }
 
 async fn set_enabled(client: &LocalClient, connector_id: &str, enabled: bool) -> Result<Value> {

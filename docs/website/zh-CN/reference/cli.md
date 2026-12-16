@@ -664,6 +664,20 @@ holon config connector catalog --id billing
 # 下载并校验一个精确版本到本地包仓库
 holon config connector install billing --version 1.0.0
 
+# 从文件、粘贴或 URL 导入自定义 OpenAPI 3 文档
+holon config connector import billing-custom --version 1.0.0 \
+  --base-url https://api.billing.example.com --auth bearer \
+  --file ./billing-openapi.yaml
+cat ./billing-openapi.yaml | holon config connector import billing-custom \
+  --version 1.0.0 \
+  --base-url https://api.billing.example.com --auth bearer --stdin
+holon config connector import billing-custom --version 1.0.0 \
+  --base-url https://api.billing.example.com --auth bearer \
+  --url 'https://partner.example.com/openapi.yaml'
+
+# 导出无密定义文件用于贡献
+holon config connector export billing-custom --version 1.0.0 --out ./contrib
+
 # 列出已安装的包（只读本地仓库，不访问网络）
 holon config connector installed
 
@@ -672,6 +686,11 @@ holon config connector add billing-api \
   --package billing@1.0.0 \
   --credential billing-prod
 holon config connector bind --agent main --connector billing-api --tool listInvoices
+
+# 基于导入的自定义包注册实例
+holon config connector add billing-partner \
+  --package billing-custom@1.0.0 --source custom \
+  --credential billing-partner
 
 # 先查看升级差异，再确认提交
 holon config connector upgrade billing-api --to 2.0.0
@@ -696,6 +715,16 @@ holon config connector uninstall billing --version 1.0.0
 被拒绝或失败的切换保留旧版本继续生效，旧包也会保留在仓库中以便
 `rollback` 回退。只要仍有实例引用该版本，`uninstall` 就会被拒绝，并且
 不会删除共享的凭据 Profile。
+
+自定义导入保存在 `$HOLON_HOME/connector-packages/custom/<id>/<version>/`，
+使用同样的摘要锁：相同内容重复导入是无操作，同版本不同内容会被拒绝，
+改动必须以新版本导入。文档必须是单文件 OpenAPI 3 且仅含文内引用；外部
+`$ref` 会连同位置一起被拒绝。URL 导入遵守宿主出站规则（HTTPS，测试可用
+环回 HTTP），不跟随重定向、不发送凭据、不持久化 URL 参数。导入本身不授
+予任何权限，自定义包仅支持 `none` 或 `bearer` 认证；已注册的实例 ID 不
+能被改指向其他包——同名自定义包与官方包以不同实例 ID 并存。自定义实例
+的版本切换只从已导入的本地版本解析目标，绝不访问目录。`export` 会先重新
+校验包，并且只写声明式文件：不含 lock 文件、Profile、授权或绑定。
 
 ### 自定义提供商
 

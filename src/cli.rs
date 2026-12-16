@@ -1156,6 +1156,9 @@ pub enum ConfigConnectorCommands {
         /// Install from a catalog package pinned as ID@VERSION (stage 2 of #5351).
         #[arg(long, value_name = "ID@VERSION")]
         package: Option<String>,
+        /// Package store the --package reference lives in (custom imports use custom).
+        #[arg(long, value_enum, requires = "package", default_value = "official")]
+        source: ConnectorPackageSourceArg,
         #[arg(long, value_name = "URL")]
         openapi: Option<String>,
         #[arg(long, value_name = "URL")]
@@ -1261,6 +1264,54 @@ pub enum ConfigConnectorCommands {
         /// Exact package version; defaults to the latest catalog version.
         #[arg(long)]
         version: Option<String>,
+    },
+    /// Import a custom OpenAPI 3 document into the custom package store (stage 3 of #5351).
+    #[command(group(
+        ArgGroup::new("import_input")
+            .required(true)
+            .args(["file", "stdin", "url"])
+    ))]
+    Import {
+        /// Package id to register the imported copy under.
+        id: String,
+        /// Exact package version for the imported copy.
+        #[arg(long)]
+        version: String,
+        /// Base URL the connector targets; must match the document's first server when present.
+        #[arg(long, value_name = "BASE_URL")]
+        base_url: String,
+        /// Import the OpenAPI document from a local file.
+        #[arg(long, value_name = "PATH")]
+        file: Option<String>,
+        /// Import an OpenAPI document pasted on stdin.
+        #[arg(long)]
+        stdin: bool,
+        /// Import the OpenAPI document from an anonymous HTTPS URL (no redirects, no credentials).
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// Display name recorded in the package; defaults to the document's info.title.
+        #[arg(long)]
+        name: Option<String>,
+        /// Short summary recorded in the package; defaults to info.description.
+        #[arg(long)]
+        summary: Option<String>,
+        /// Authentication the package requires (custom packages: none or bearer).
+        #[arg(long, value_parser = ["none", "bearer"], default_value = "none")]
+        auth: String,
+    },
+    /// Export an installed package's secret-free definition files for contribution.
+    Export {
+        /// Installed connector package id.
+        id: String,
+        /// Exact installed package version.
+        #[arg(long)]
+        version: String,
+        /// Package store the version lives in (contribution exports come from custom).
+        #[arg(long, value_enum, default_value = "custom")]
+        source: ConnectorPackageSourceArg,
+        /// Directory to write the exported files into; must not exist yet.
+        #[arg(long, value_name = "DIR")]
+        out: String,
     },
     /// List locally installed connector packages (no network access).
     Installed,

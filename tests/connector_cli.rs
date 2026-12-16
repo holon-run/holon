@@ -25,6 +25,7 @@ use std::{
     time::Duration,
 };
 use support::{spawn_server_with_config, TestConfig, TestConfigBuilder};
+use tokio::io::AsyncWriteExt;
 use tokio::{net::TcpListener, process::Command, time::timeout};
 
 const PROFILE: &str = "fixture-connector-profile";
@@ -976,20 +977,49 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+const BILLING_V2_FILES: &[(&str, &[u8])] = &[
+    (
+        "connector.yaml",
+        include_bytes!("../connectors/billing/2.0.0/connector.yaml"),
+    ),
+    (
+        "openapi.yaml",
+        include_bytes!("../connectors/billing/2.0.0/openapi.yaml"),
+    ),
+    (
+        "README.md",
+        include_bytes!("../connectors/billing/2.0.0/README.md"),
+    ),
+];
+
+/// Serializes tests that set HOLON_CONNECTOR_CATALOG_ORIGIN in-process.
+static CATALOG_ORIGIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn billing_version_entry(
+    version: &str,
+    files: &[(&str, &[u8])],
+    base_url: &str,
+    operations: Value,
+) -> Value {
+    json!({
+        "version": version,
+        "protocol": "openapi3",
+        "baseUrl": base_url,
+        "auth": {"type": "bearer"},
+        "requires": {"capabilities": ["http", "openapi3"]},
+        "files": files.iter().map(|(name, bytes)| json!({
+            "path": format!("billing/{version}/{name}"),
+            "bytes": bytes.len(),
+            "sha256": sha256_hex(bytes),
+        })).collect::<Vec<_>>(),
+        "operations": operations,
+    })
+}
+
 /// Serve the stage-1 catalog contract for one pinned Billing version.
 /// Returns the origin URL, a request counter, and the server task.
 async fn serve_billing_catalog() -> Result<(String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)>
 {
-    let files = BILLING_FILES
-        .iter()
-        .map(|(name, bytes)| {
-            json!({
-                "path": format!("billing/1.0.0/{name}"),
-                "bytes": bytes.len(),
-                "sha256": sha256_hex(bytes),
-            })
-        })
-        .collect::<Vec<_>>();
     let index = json!({
         "schema": 1,
         "basePath": "/connectors/",
@@ -998,19 +1028,15 @@ async fn serve_billing_catalog() -> Result<(String, Arc<AtomicUsize>, tokio::tas
             "id": "billing",
             "name": "Billing",
             "summary": "Example billing service.",
-            "versions": [{
-                "version": "1.0.0",
-                "protocol": "openapi3",
-                "baseUrl": "https://api.billing.example.com",
-                "auth": {"type": "bearer"},
-                "requires": {"capabilities": ["http", "openapi3"]},
-                "files": files,
-                "operations": [{
-                    "method": "GET",
-                    "path": "/invoices",
-                    "operationId": "listInvoices",
-                }],
-            }],
+            "versions": [
+                billing_version_entry("1.0.0", BILLING_FILES, "https://api.billing.example.com", json!([
+                    {"method": "GET", "path": "/invoices", "operationId": "listInvoices"},
+                ])),
+                billing_version_entry("2.0.0", BILLING_V2_FILES, "https://api.billing-v2.example.com", json!([
+                    {"method": "GET", "path": "/invoices", "operationId": "listInvoices"},
+                    {"method": "POST", "path": "/invoices", "operationId": "createInvoice"},
+                ])),
+            ],
         }],
     });
     let counter = Arc::new(AtomicUsize::new(0));
@@ -1027,18 +1053,20 @@ async fn serve_billing_catalog() -> Result<(String, Arc<AtomicUsize>, tokio::tas
             }
         }),
     );
-    for &(name, bytes) in BILLING_FILES {
-        let counter_for_file = counter.clone();
-        router = router.route(
-            &format!("/connectors/billing/1.0.0/{name}"),
-            get(move || {
-                let counter = counter_for_file.clone();
-                async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    Bytes::from_static(bytes)
-                }
-            }),
-        );
+    for (version, files) in [("1.0.0", BILLING_FILES), ("2.0.0", BILLING_V2_FILES)] {
+        for &(name, bytes) in files {
+            let counter_for_file = counter.clone();
+            router = router.route(
+                &format!("/connectors/billing/{version}/{name}"),
+                get(move || {
+                    let counter = counter_for_file.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Bytes::from_static(bytes)
+                    }
+                }),
+            );
+        }
     }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
@@ -1052,6 +1080,7 @@ async fn serve_billing_catalog() -> Result<(String, Arc<AtomicUsize>, tokio::tas
 /// through `holon config connector`.
 #[tokio::test]
 async fn config_connector_package_install_configure_and_bind_from_cli() -> Result<()> {
+    let _origin_lock = CATALOG_ORIGIN_LOCK.lock().await;
     let (origin, counter, catalog) = serve_billing_catalog().await?;
     std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", &origin);
 
@@ -1127,5 +1156,804 @@ async fn config_connector_package_install_configure_and_bind_from_cli() -> Resul
 
     std::env::remove_var("HOLON_CONNECTOR_CATALOG_ORIGIN");
     catalog.abort();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3 (#5455): custom import, local versions, and secret-free export
+// ---------------------------------------------------------------------------
+
+const CUSTOM_DOC: &str = include_str!("../connectors/billing/1.0.0/openapi.yaml");
+const CUSTOM_V2_DOC: &str = include_str!("../connectors/billing/2.0.0/openapi.yaml");
+
+/// Run one `config connector` command with the document piped on stdin
+/// (the paste import entrance).
+async fn edit_with_stdin(home: &Path, base: &str, args: &[&str], document: &str) -> Result<Value> {
+    let command = ["config", "connector"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>();
+    let addr = base
+        .strip_prefix("http://")
+        .context("expected local HTTP base")?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_holon"))
+        .env_clear()
+        .env("HOME", home)
+        .env("HOLON_HOME", home)
+        .current_dir(home)
+        .kill_on_drop(true)
+        .env("HOLON_MODEL", "openai/gpt-5.4")
+        .env("HOLON_HTTP_ADDR", addr)
+        .env("HOLON_CONTROL_AUTH_MODE", "required")
+        .env("HOLON_CONTROL_TOKEN", CONTROL_TOKEN)
+        .args(&command)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(document.as_bytes()).await?;
+    }
+    let output = timeout(Duration::from_secs(10), child.wait_with_output()).await??;
+    success(output, args[0])
+}
+
+/// Serve the custom OpenAPI document for URL imports; returns the origin
+/// URL, a request counter, and the server task. `/redirect` answers with a
+/// redirect so tests can prove it is never followed.
+async fn serve_custom_document() -> Result<(String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)>
+{
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_for_doc = counter.clone();
+    let router = Router::new()
+        .route(
+            "/openapi.yaml",
+            get(move || {
+                let counter = counter_for_doc.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    CUSTOM_DOC
+                }
+            }),
+        )
+        .route(
+            "/redirect",
+            get(|| async { axum::response::Redirect::to("/openapi.yaml") }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok((origin, counter, server))
+}
+
+/// Acceptance group 1: all three entrances import, list, and configure a
+/// local version; illegal references, over-limit documents, redirects, and
+/// outbound rejections fail without residue, credential leaks, or persisted
+/// sensitive URL parameters.
+#[tokio::test]
+async fn config_connector_imports_custom_package_from_file_paste_and_url() -> Result<()> {
+    let (origin, counter, doc_server) = serve_custom_document().await?;
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+
+    // File entrance.
+    let source_file = home.join("billing-openapi.yaml");
+    fs::write(&source_file, CUSTOM_DOC)?;
+    let imported = edit(
+        home,
+        &base,
+        &[
+            "import",
+            "billing-custom",
+            "--version",
+            "1.0.0",
+            "--base-url",
+            "https://api.billing.example.com",
+            "--auth",
+            "bearer",
+            "--file",
+            source_file.to_str().context("utf-8 path")?,
+        ],
+    )
+    .await?;
+    assert_eq!(imported["source"], "custom");
+    assert_eq!(imported["id"], "billing-custom");
+    assert_eq!(imported["version"], "1.0.0");
+    assert_eq!(imported["outcome"], "installed");
+    assert_eq!(imported["auth_type"], "bearer");
+
+    // Paste entrance (stdin): the same content re-imports as a no-op.
+    let repeat = edit_with_stdin(
+        home,
+        &base,
+        &[
+            "import",
+            "billing-custom",
+            "--version",
+            "1.0.0",
+            "--base-url",
+            "https://api.billing.example.com",
+            "--auth",
+            "bearer",
+            "--stdin",
+        ],
+        CUSTOM_DOC,
+    )
+    .await?;
+    assert_eq!(repeat["outcome"], "already_present");
+
+    // URL entrance carrying a sensitive query parameter: the parameter is
+    // used for the fetch only and never lands on disk.
+    let url = format!("{origin}/openapi.yaml?token=seekrit");
+    let from_url = edit(
+        home,
+        &base,
+        &[
+            "import",
+            "billing-url",
+            "--version",
+            "1.0.0",
+            "--base-url",
+            "https://api.billing.example.com",
+            "--auth",
+            "bearer",
+            "--url",
+            &url,
+        ],
+    )
+    .await?;
+    assert_eq!(from_url["outcome"], "installed");
+    let lock_text = fs::read_to_string(
+        home.join("connector-packages/custom/billing-url/1.0.0/package-lock.json"),
+    )?;
+    check_no_credential_material(&lock_text)?;
+    assert!(
+        !lock_text.contains("seekrit"),
+        "sensitive URL params persisted"
+    );
+
+    // Listing shows both custom entries.
+    let listed = edit(home, &base, &["installed"]).await?;
+    let rows = listed["packages"].as_array().context("packages array")?;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["source"], "custom");
+    }
+
+    // A document with an external reference is rejected with its position,
+    // and the failed import leaves no half-finished package.
+    let broken = CUSTOM_DOC.replace(
+        "                  type: object",
+        "                  $ref: 'https://schemas.example.com/invoice.json'",
+    );
+    let broken_file = home.join("broken-openapi.yaml");
+    fs::write(&broken_file, &broken)?;
+    let output = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "import",
+            "billing-broken",
+            "--version",
+            "1.0.0",
+            "--base-url",
+            "https://api.billing.example.com",
+            "--auth",
+            "bearer",
+            "--file",
+            broken_file.to_str().context("utf-8 path")?,
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!output.status.success(), "external reference accepted");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("external reference"), "{stderr}");
+    assert!(
+        !home
+            .join("connector-packages/custom/billing-broken")
+            .exists(),
+        "failed import left residue"
+    );
+
+    // An over-limit document is rejected.
+    let mut oversized = vec![b' '; 33 * 1024 * 1024];
+    oversized[..CUSTOM_DOC.len()].copy_from_slice(CUSTOM_DOC.as_bytes());
+    let oversized_file = home.join("oversized-openapi.yaml");
+    fs::write(&oversized_file, &oversized)?;
+    let output = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "import",
+            "billing-oversized",
+            "--version",
+            "1.0.0",
+            "--base-url",
+            "https://api.billing.example.com",
+            "--auth",
+            "bearer",
+            "--file",
+            oversized_file.to_str().context("utf-8 path")?,
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!output.status.success(), "over-limit document accepted");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("exceeds the"), "{stderr}");
+
+    // Redirects are never followed, and non-loopback plain HTTP is refused.
+    let redirect_url = format!("{origin}/redirect");
+    let output = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "import",
+            "billing-redirect",
+            "--version",
+            "1.0.0",
+            "--base-url",
+            "https://api.billing.example.com",
+            "--auth",
+            "bearer",
+            "--url",
+            &redirect_url,
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!output.status.success(), "redirect followed");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("redirect"), "{stderr}");
+    let output = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "import",
+            "billing-outbound",
+            "--version",
+            "1.0.0",
+            "--base-url",
+            "https://api.billing.example.com",
+            "--auth",
+            "bearer",
+            "--url",
+            "http://10.0.0.1/openapi.yaml",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!output.status.success(), "plain HTTP accepted");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("HTTPS"), "{stderr}");
+
+    // Configuring the local version: instance, credential, explicit binding.
+    let added = edit(
+        home,
+        &base,
+        &[
+            "add",
+            "billing-custom",
+            "--package",
+            "billing-custom@1.0.0",
+            "--source",
+            "custom",
+            "--credential",
+            PROFILE,
+        ],
+    )
+    .await?;
+    assert_eq!(added["connector_id"], "billing-custom");
+    assert_eq!(added["transport"], "package");
+    let bound = edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "demo-agent",
+            "--connector",
+            "billing-custom",
+        ],
+    )
+    .await?;
+    assert_eq!(bound["bound"], true);
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "exactly one source fetch"
+    );
+
+    doc_server.abort();
+    Ok(())
+}
+
+/// Acceptance group 2: after the source stops, the cache is cleared, and the
+/// daemon restarts, the bound custom tools still load with zero requests to
+/// the source; a corrupted local copy reports an error without falling back.
+#[tokio::test]
+async fn config_connector_custom_package_loads_offline_without_falling_back() -> Result<()> {
+    let (origin, counter, doc_server) = serve_custom_document().await?;
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, server) = spawn_server_with_config(config.config().clone()).await?;
+
+    let url = format!("{origin}/openapi.yaml");
+    edit(
+        home,
+        &base,
+        &[
+            "import",
+            "billing-custom",
+            "--version",
+            "1.0.0",
+            "--base-url",
+            "https://api.billing.example.com",
+            "--auth",
+            "bearer",
+            "--url",
+            &url,
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "billing-custom",
+            "--package",
+            "billing-custom@1.0.0",
+            "--source",
+            "custom",
+            "--credential",
+            PROFILE,
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "demo-agent",
+            "--connector",
+            "billing-custom",
+        ],
+    )
+    .await?;
+    let synced = edit(home, &base, &["sync", "billing-custom"]).await?;
+    assert_eq!(synced["instances"][0]["synced"], true);
+    let show = edit(home, &base, &["show", "billing-custom"]).await?;
+    assert_eq!(show["instance"]["cached_tool_count"], 1);
+    let requests = counter.load(Ordering::SeqCst);
+    assert!(requests >= 1);
+
+    // Stop the import URL, clear the regenerable cache, restart the daemon.
+    doc_server.abort();
+    let _ = doc_server.await;
+    fs::remove_dir_all(home.join("connectors/billing-custom"))?;
+    // The test helper re-inits the (disposable) workspace on spawn; the
+    // connector state that must survive the restart lives in HOLON_HOME.
+    fs::remove_dir_all(config.config().workspace_dir.clone())?;
+    server.abort();
+    let (_host, base2, _server2) = spawn_server_with_config(config.config().clone()).await?;
+
+    // The bound tool still loads with zero requests to the dead source.
+    let synced = edit(home, &base2, &["sync", "billing-custom"]).await?;
+    assert_eq!(synced["instances"][0]["synced"], true);
+    let show = edit(home, &base2, &["show", "billing-custom"]).await?;
+    assert_eq!(show["instance"]["cached_tool_count"], 1);
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        requests,
+        "the stopped source was contacted"
+    );
+
+    // A corrupted local copy is an explicit error; no fallback, no re-fetch.
+    fs::write(
+        home.join("connector-packages/custom/billing-custom/1.0.0/openapi.yaml"),
+        "tampered",
+    )?;
+    let synced = edit(home, &base2, &["sync", "billing-custom"]).await?;
+    assert_eq!(
+        synced["instances"][0]["synced"], false,
+        "corrupted copy loaded"
+    );
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        requests,
+        "corruption triggered a source request"
+    );
+    Ok(())
+}
+
+/// Acceptance group 3: same-name official and custom packages coexist;
+/// official upgrades and instance ID conflicts do not change custom items,
+/// old instances, or bindings; same version with different content is
+/// rejected, and a new version requires an explicit switch.
+#[tokio::test]
+async fn config_connector_custom_and_official_billing_coexist() -> Result<()> {
+    let _origin_lock = CATALOG_ORIGIN_LOCK.lock().await;
+    let (origin, _counter, catalog) = serve_billing_catalog().await?;
+    std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", &origin);
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+
+    // The official billing package plus a bound official instance.
+    edit(home, &base, &["install", "billing", "--version", "1.0.0"]).await?;
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "billing",
+            "--package",
+            "billing@1.0.0",
+            "--credential",
+            PROFILE,
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &["bind", "--agent", "demo-agent", "--connector", "billing"],
+    )
+    .await?;
+
+    // A custom package with the SAME id imports beside the official one and
+    // takes a different instance ID.
+    let custom = edit_with_stdin(
+        home,
+        &base,
+        &[
+            "import",
+            "billing",
+            "--version",
+            "1.0.0",
+            "--base-url",
+            "https://api.billing.example.com",
+            "--auth",
+            "bearer",
+            "--stdin",
+        ],
+        CUSTOM_DOC,
+    )
+    .await?;
+    assert_eq!(custom["source"], "custom");
+    assert_eq!(custom["outcome"], "installed");
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "billing-custom",
+            "--package",
+            "billing@1.0.0",
+            "--source",
+            "custom",
+            "--credential",
+            PROFILE,
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "demo-agent",
+            "--connector",
+            "billing-custom",
+        ],
+    )
+    .await?;
+
+    // Both sources are listed for the same package id.
+    let listed = edit(home, &base, &["installed"]).await?;
+    let mut sources = Vec::new();
+    for row in listed["packages"].as_array().context("packages array")? {
+        if row["id"] == "billing" {
+            sources.push(row["source"].as_str().unwrap_or_default().to_owned());
+        }
+    }
+    assert_eq!(sources, ["official", "custom"]);
+
+    // Re-pointing the existing "billing" instance at the custom package is
+    // rejected; the instance keeps its official configuration and bindings.
+    let output = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "add",
+            "billing",
+            "--package",
+            "billing@1.0.0",
+            "--source",
+            "custom",
+            "--credential",
+            PROFILE,
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!output.status.success(), "instance ID conflict accepted");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("different transport"), "{stderr}");
+    let show = edit(home, &base, &["show", "billing"]).await?;
+    assert_eq!(show["definition"]["source"], "official");
+    assert_eq!(show["definition"]["version"], "1.0.0");
+    assert_eq!(show["instance"]["binding_count"], 1);
+
+    // Same version with different content is rejected.
+    let changed = CUSTOM_DOC.replace(
+        "List invoices for the authenticated account",
+        "List invoices",
+    );
+    let repeat = edit_with_stdin(
+        home,
+        &base,
+        &[
+            "import",
+            "billing",
+            "--version",
+            "1.0.0",
+            "--base-url",
+            "https://api.billing.example.com",
+            "--auth",
+            "bearer",
+            "--stdin",
+        ],
+        &changed,
+    )
+    .await;
+    assert!(
+        repeat.is_err(),
+        "same version with different content accepted"
+    );
+
+    // A new custom version imports but never auto-switches the instance.
+    let upgraded = edit_with_stdin(
+        home,
+        &base,
+        &[
+            "import",
+            "billing",
+            "--version",
+            "2.0.0",
+            "--base-url",
+            "https://api.billing-v2.example.com",
+            "--auth",
+            "bearer",
+            "--stdin",
+        ],
+        CUSTOM_V2_DOC,
+    )
+    .await?;
+    assert_eq!(upgraded["outcome"], "installed");
+    let show = edit(home, &base, &["show", "billing-custom"]).await?;
+    assert_eq!(show["definition"]["version"], "1.0.0", "auto-switched");
+
+    // The explicit switch plans the diff and requires confirmations.
+    let plan = edit(home, &base, &["upgrade", "billing-custom", "--to", "2.0.0"]).await?;
+    assert_eq!(plan["committed"], false);
+    assert_eq!(plan["confirmations_required"]["target"], true);
+    let allow = plan["confirmations_required"]["allow_operations"]
+        .as_array()
+        .context("allow_operations")?
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(allow, ["createInvoice"]);
+
+    // Committing the switch is explicit; the custom instance moves to 2.0.0.
+    let switched = edit(
+        home,
+        &base,
+        &[
+            "upgrade",
+            "billing-custom",
+            "--to",
+            "2.0.0",
+            "--confirm",
+            "--confirm-target",
+            "https://api.billing-v2.example.com",
+            "--allow-operation",
+            "createInvoice",
+        ],
+    )
+    .await?;
+    assert_eq!(switched["committed"], true);
+    let show = edit(home, &base, &["show", "billing-custom"]).await?;
+    assert_eq!(show["definition"]["version"], "2.0.0");
+    assert_eq!(show["definition"]["source"], "custom");
+
+    // An official upgrade of the official instance leaves every custom item
+    // untouched: same instances, versions, and bindings.
+    let official = edit(
+        home,
+        &base,
+        &[
+            "upgrade",
+            "billing",
+            "--to",
+            "2.0.0",
+            "--confirm",
+            "--confirm-target",
+            "https://api.billing-v2.example.com",
+            "--allow-operation",
+            "createInvoice",
+        ],
+    )
+    .await?;
+    assert_eq!(official["committed"], true);
+    let show = edit(home, &base, &["show", "billing"]).await?;
+    assert_eq!(show["definition"]["version"], "2.0.0");
+    assert_eq!(show["definition"]["source"], "official");
+    assert_eq!(show["instance"]["binding_count"], 1);
+    let show = edit(home, &base, &["show", "billing-custom"]).await?;
+    assert_eq!(show["definition"]["version"], "2.0.0");
+    assert_eq!(show["definition"]["source"], "custom");
+    assert_eq!(show["instance"]["binding_count"], 1);
+    let listed = edit(home, &base, &["installed"]).await?;
+    let mut custom_versions = Vec::new();
+    for row in listed["packages"].as_array().context("packages array")? {
+        if row["source"] == "custom" && row["id"] == "billing" {
+            custom_versions.push(row["version"].as_str().unwrap_or_default().to_owned());
+        }
+    }
+    assert_eq!(custom_versions, ["1.0.0", "2.0.0"]);
+
+    std::env::remove_var("HOLON_CONNECTOR_CATALOG_ORIGIN");
+    catalog.abort();
+    Ok(())
+}
+
+/// Acceptance group 4: a referenced custom version cannot be uninstalled;
+/// after the reference is removed, uninstall keeps the shared profile and
+/// other custom definitions; export is secret-free and carries no bindings.
+#[tokio::test]
+async fn config_connector_custom_uninstall_and_export_are_isolated() -> Result<()> {
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+
+    // Two custom packages: one bound, one independent.
+    let source_file = home.join("billing-openapi.yaml");
+    fs::write(&source_file, CUSTOM_DOC)?;
+    let source_path = source_file.to_str().context("utf-8 path")?;
+    for id in ["billing-custom", "billing-other"] {
+        edit(
+            home,
+            &base,
+            &[
+                "import",
+                id,
+                "--version",
+                "1.0.0",
+                "--base-url",
+                "https://api.billing.example.com",
+                "--auth",
+                "bearer",
+                "--file",
+                source_path,
+            ],
+        )
+        .await?;
+    }
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "billing-custom",
+            "--package",
+            "billing-custom@1.0.0",
+            "--source",
+            "custom",
+            "--credential",
+            PROFILE,
+        ],
+    )
+    .await?;
+    edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "demo-agent",
+            "--connector",
+            "billing-custom",
+        ],
+    )
+    .await?;
+
+    // Export carries the secret-free definition files only.
+    let out_dir = home.join("export-out");
+    let exported = edit(
+        home,
+        &base,
+        &[
+            "export",
+            "billing-custom",
+            "--version",
+            "1.0.0",
+            "--out",
+            out_dir.to_str().context("utf-8 path")?,
+        ],
+    )
+    .await?;
+    let files = exported["files"]
+        .as_array()
+        .context("export files")?
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(files, ["openapi.yaml", "connector.yaml"]);
+    for name in &files {
+        let text = fs::read_to_string(out_dir.join(name))?;
+        check_no_credential_material(&text)?;
+    }
+    assert!(!out_dir.join("package-lock.json").exists());
+
+    // Uninstall is blocked while the instance references the version.
+    let output = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "uninstall",
+            "billing-custom",
+            "--version",
+            "1.0.0",
+            "--source",
+            "custom",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!output.status.success(), "referenced version uninstalled");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("billing-custom"), "{stderr}");
+
+    // Removing the instance releases the reference; uninstall then keeps
+    // the shared profile and the other custom definition.
+    edit(home, &base, &["remove", "billing-custom"]).await?;
+    edit(
+        home,
+        &base,
+        &[
+            "uninstall",
+            "billing-custom",
+            "--version",
+            "1.0.0",
+            "--source",
+            "custom",
+        ],
+    )
+    .await?;
+    let listed = edit(home, &base, &["installed"]).await?;
+    let rows = listed["packages"].as_array().context("packages array")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "billing-other");
+    let credentials = fs::read_to_string(credential_store_path(home))?;
+    assert!(
+        credentials.contains(PROFILE),
+        "uninstall deleted the shared credential profile"
+    );
     Ok(())
 }

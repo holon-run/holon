@@ -809,6 +809,14 @@ pub fn router(state: AppState) -> Router {
             post(connector_packages::install),
         )
         .route(
+            "/control/connector-packages/import",
+            post(connector_packages::import_custom),
+        )
+        .route(
+            "/control/connector-packages/{source}/{id}/{version}/export",
+            get(connector_packages::export),
+        )
+        .route(
             "/control/connector-packages",
             get(connector_packages::installed_list),
         )

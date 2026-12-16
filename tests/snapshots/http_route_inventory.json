@@ -1817,6 +1817,22 @@
   },
   {
     "method": "get",
+    "path": "/api/control/connector-packages/{source}/{id}/{version}/export",
+    "handler": "export",
+    "operation_id": "exportConnectorPackage",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/connectors",
     "handler": "definitions_list",
     "operation_id": "listConnectors",
@@ -3967,6 +3983,22 @@
     ],
     "request_schema": "ExitWorkspaceRequest",
     "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connector-packages/import",
+    "handler": "import_custom",
+    "operation_id": "importConnectorPackage",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "ConnectorPackageImportRequest",
+    "request_strict": null,
     "response_content_types": [
       "application/json"
     ],

@@ -19,9 +19,11 @@ locking, offline and corrupted-copy behavior, reference-checked uninstall, and
 upgrade/rollback with diffs, re-confirmation, atomic commit, and old-version
 retention.
 
-The GUI panel and custom schema import are stages 3 and 4 and are explicitly
-out of scope here. Source spec: issue #5351 and the "规格定稿 · A" and
-"拆分口径" comments (2026-12-14/15, jolestar).
+It also covers the stage 3 custom schema import and secret-free export
+([#5455](https://github.com/holon-run/holon/issues/5455)).
+
+The GUI panel (stage 4) remains out of scope. Source spec: issue #5351 and
+the "规格定稿 · A" and "拆分口径" comments (2026-12-14/15, jolestar).
 
 ## Discovery and trust boundary
 
@@ -46,7 +48,8 @@ out of scope here. Source spec: issue #5351 and the "规格定稿 · A" and
 - Installed packages live at
   `$HOLON_HOME/connector-packages/{official,custom}/<id>/<version>/`. The
   install path decides the source; a manifest never declares its own origin.
-  Stage 2 installs from the official catalog only; custom imports are stage 3.
+  Catalog installs always land in `official`; every import entrance lands in
+  `custom`. Same-name ids across the two stores coexist.
 - Each version directory holds the downloaded package files plus a local
   `package-lock.json` that pins the schema version, source, origin, id,
   exact version, name, summary, protocol, target base URL, auth type,
@@ -61,6 +64,59 @@ out of scope here. Source spec: issue #5351 and the "规格定稿 · A" and
 - A released version is immutable: installing the same version with the same
   digests is an idempotent no-op, and installing the same version with
   different digests is rejected instead of overwritten.
+
+## Custom import and export (stage 3)
+
+- `holon config connector import` ingests a custom OpenAPI 3 document
+  through one of three entrances: a host-local file, a pasted document
+  (stdin), or an anonymous HTTPS URL. All three share the stage-1 document
+  validator and the stage-2 package lifecycle; the import path decides the
+  `custom` source.
+- The import request supplies the package id, exact three-part version,
+  base URL, and auth (`none` or `bearer` only; official packages keep
+  `basic` and `headers`). The host completes the stage-1 `connector.yaml`
+  manifest from the request, defaulting the display name and summary to the
+  document's `info.title` and `info.description`, and saves the full local
+  document copy beside it with a digest lock. Released versions are
+  immutable here too: re-importing the same content is a no-op, and the same
+  version with different content is rejected — changes import as a new
+  version.
+- The document must be a single OpenAPI 3 document with at least one
+  operation carrying an `operationId`. Every `$ref` must be an in-document
+  JSON pointer; an external reference is rejected with its document
+  position, and no external file or network resource is ever read.
+- The URL entrance follows the host outbound rules — HTTPS anywhere, plain
+  HTTP on loopback only — and rejects URLs with embedded credentials. The
+  fetch is anonymous, bounded by the shared catalog client's timeouts and
+  the per-file size cap, and never follows redirects. Query parameters and
+  fragments serve the single fetch only: the persisted lock origin, audit
+  entries, and error messages carry a sanitized URL (no userinfo, query, or
+  fragment).
+- Importing grants nothing. Registering an instance, configuring its
+  credential profile, and binding an agent remain the separate stage-2
+  steps, reusing the same switch confirmations, rollback, and
+  reference-checked uninstall.
+- A registered instance ID cannot be re-pointed: saving a package transport
+  over an existing instance with a different package reference (source, id,
+  or version — or a non-package transport) is rejected. Same-name custom and
+  official packages coexist, and a custom package instance takes a new
+  instance ID instead of taking over the old configuration or bindings.
+- Version switches of a custom instance never consult the catalog: `upgrade`
+  and `rollback` both resolve the target from the imported versions in the
+  local store, with the same diff, confirmation, and atomic commit rules as
+  official switches.
+- `holon config connector export` writes the secret-free declarative files
+  of an installed package (manifest and document) into a new directory for
+  contribution. The package is re-verified first; the local lock file,
+  credential profiles, grants, and bindings are never exported.
+
+Stage 3 adds the control-plane routes
+`POST /control/connector-packages/import` and
+`GET /control/connector-packages/{source}/{id}/{version}/export`, with the
+CLI entry points `holon config connector import` (`--file`, `--stdin`, or
+`--url`), `holon config connector export ID --version V [--source custom]
+--out DIR`, and `holon config connector add --package ID@VERSION --source
+custom` to register an instance from an imported package.
 
 ## Instance lifecycle and the four separate steps
 
@@ -177,9 +233,7 @@ does not create an instance or authorize an agent.
   the commit. A version or binding change since the plan invalidates the
   reviewed diff and the commit is refused.
 
-## Non-goals (stage 2)
+## Non-goals
 
-- Custom schema import from a file, paste, or URL, and the local custom
-  package source (stage 3).
 - GUI panels and dual-endpoint consistency (stage 4).
 - Executable plugins or downloaded commands.

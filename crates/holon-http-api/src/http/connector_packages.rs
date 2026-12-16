@@ -16,22 +16,25 @@ use super::{
 use crate::config::{normalize_credential_profile_id, PersistedConfigTransaction};
 use crate::config::{
     ConnectorBindingConfigFile, ConnectorConfigFile, ConnectorInstanceConfigFile,
-    ConnectorPackageSource, ConnectorTransportConfigFile,
+    ConnectorPackageSource, ConnectorTransportConfigFile, HttpConnectorAuth,
 };
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use holon_runtime::mcp::packages::{
-    self, compute_switch_diff, inspect_installed, install_version, list_installed, stage_version,
-    CatalogIndex, InstallOutcome, InstalledPackageSummary, OperationFacts, PackageLock,
-    PackageSwitchDiff,
+    self, compute_switch_diff, export_package, inspect_installed, install_version, list_installed,
+    stage_version, CatalogIndex, CustomImportInput, CustomImportRequest, InstallOutcome,
+    InstalledPackageSummary, OperationFacts, PackageLock, PackageSwitchDiff,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 type HttpResult<T> = Result<T, (StatusCode, Json<Value>)>;
@@ -141,6 +144,59 @@ pub struct PackageInstallResponse {
     pub package: InstalledPackageSummary,
     /// `installed` or `already_present` (same digests; idempotent).
     pub outcome: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PackageImportRequest {
+    pub id: String,
+    pub version: String,
+    /// Base URL the imported connector targets.
+    #[serde(rename = "baseUrl")]
+    pub base_url: String,
+    /// Import the document from a host-local file path.
+    pub file: Option<String>,
+    /// Import a pasted document (full text).
+    pub document: Option<String>,
+    /// Import from an anonymous HTTPS (or loopback HTTP) URL. Redirects are
+    /// never followed; sensitive URL parameters are never persisted.
+    pub url: Option<String>,
+    /// Display name recorded in the package; defaults to the document's
+    /// `info.title`.
+    pub name: Option<String>,
+    /// Short summary; defaults to the document's `info.description`.
+    pub summary: Option<String>,
+    /// Auth the package requires: `none` or `bearer` (custom packages only).
+    #[serde(rename = "authType", default = "default_import_auth_type")]
+    pub auth_type: String,
+}
+
+fn default_import_auth_type() -> String {
+    "none".to_owned()
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PackageImportResponse {
+    #[serde(flatten)]
+    pub package: InstalledPackageSummary,
+    /// `installed` or `already_present` (same content; idempotent).
+    pub outcome: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PackageExportFile {
+    /// Version-local file path inside the package.
+    pub path: String,
+    /// File bytes, base64-encoded. Declarative content only: no credential
+    /// material, profiles, grants, or bindings are ever exported.
+    pub bytes: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PackageExportResponse {
+    pub source: String,
+    pub id: String,
+    pub version: String,
+    pub files: Vec<PackageExportFile>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -355,6 +411,124 @@ fn summary_from_lock(lock: &PackageLock) -> InstalledPackageSummary {
     }
 }
 
+/// `POST /control/connector-packages/import`: import a custom OpenAPI 3
+/// document into the custom package store from one of three entrances: a
+/// host-local file, a pasted document, or an anonymous HTTPS URL. The
+/// document is validated (single document, in-document references only),
+/// the manifest is completed from the request, and the full local copy is
+/// digest-locked. Importing grants nothing: registering an instance,
+/// configuring a credential profile, and binding an agent stay separate.
+/// A same version with different content is rejected; the same content is
+/// an idempotent no-op.
+pub(super) async fn import_custom(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<PackageImportRequest>,
+) -> HttpResult<Json<PackageImportResponse>> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let audit_source = audit_source(&headers)?;
+    ConnectorPackageSource::validate_package_id(&request.id)
+        .map_err(|error| bad_request(error.to_string()))?;
+    ConnectorPackageSource::validate_package_version(&request.version)
+        .map_err(|error| bad_request(error.to_string()))?;
+    let auth = match request.auth_type.as_str() {
+        "none" => HttpConnectorAuth::None {},
+        "bearer" => HttpConnectorAuth::Bearer {},
+        other => {
+            return Err(bad_request(format!(
+                "custom packages support none or bearer auth only, not '{other}'"
+            )))
+        }
+    };
+    let entrances = [
+        request.file.is_some(),
+        request.document.is_some(),
+        request.url.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    if entrances != 1 {
+        return Err(bad_request(
+            "pass exactly one import entrance: file, document, or url",
+        ));
+    }
+    let input = if let Some(path) = &request.file {
+        CustomImportInput::File {
+            path: PathBuf::from(path),
+        }
+    } else if let Some(document) = &request.document {
+        CustomImportInput::Document {
+            bytes: document.clone().into_bytes(),
+        }
+    } else {
+        let url = request
+            .url
+            .clone()
+            .expect("one entrance is present and not file or document");
+        CustomImportInput::Url { url }
+    };
+    let entrance = match &input {
+        CustomImportInput::File { .. } => "file",
+        CustomImportInput::Document { .. } => "paste",
+        CustomImportInput::Url { .. } => "url",
+    };
+    let import = CustomImportRequest {
+        id: request.id.clone(),
+        version: request.version.clone(),
+        name: request.name.clone(),
+        summary: request.summary.clone(),
+        base_url: request.base_url.clone(),
+        auth,
+        input,
+    };
+    let gate = state
+        .connector_catalog_gates
+        .lock(&package_gate_key(
+            ConnectorPackageSource::Custom,
+            &request.id,
+            &request.version,
+        ))
+        .await;
+    let home = state.host.config().home_dir.clone();
+    let http = packages::catalog_http_client().map_err(error_response)?;
+    let (outcome, lock) = packages::import_custom_package(&http, &home, &import)
+        .await
+        .map_err(|error| {
+            error
+                .downcast()
+                .map(package_state_error)
+                .unwrap_or_else(|error| bad_request(error.to_string()))
+        })?;
+    drop(gate);
+    // The audit carries the sanitized origin only: URL query parameters
+    // never reach persistent storage.
+    append_package_audit(
+        &state,
+        json!({
+            "source": audit_source,
+            "operation": "import",
+            "package_source": "custom",
+            "id": request.id,
+            "version": request.version,
+            "entrance": entrance,
+            "origin": lock.origin,
+            "outcome": match outcome {
+                InstallOutcome::Installed => "installed",
+                InstallOutcome::AlreadyPresent => "already_present",
+            },
+        }),
+    )?;
+    let package = summary_from_lock(&lock);
+    Ok(Json(PackageImportResponse {
+        package,
+        outcome: match outcome {
+            InstallOutcome::Installed => "installed".to_owned(),
+            InstallOutcome::AlreadyPresent => "already_present".to_owned(),
+        },
+    }))
+}
+
 /// `GET /control/connector-packages`: list installed packages from the local
 /// store only. No network access.
 pub(super) async fn installed_list(
@@ -368,6 +542,41 @@ pub(super) async fn installed_list(
     })
     .await?;
     Ok(Json(PackageListResponse { packages }))
+}
+
+/// `GET /control/connector-packages/{source}/{id}/{version}/export`: return
+/// the secret-free declarative files of an installed package for
+/// contribution. The package is re-verified first; the local lock file,
+/// credential profiles, grants, and bindings are never exported.
+pub(super) async fn export(
+    State(state): State<Arc<AppState>>,
+    Path((source_raw, id, version)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> HttpResult<Json<PackageExportResponse>> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let source_kind = ConnectorPackageSource::parse(&source_raw)
+        .ok_or_else(|| bad_request(format!("unknown package source '{source_raw}'")))?;
+    ConnectorPackageSource::validate_package_id(&id)
+        .map_err(|error| bad_request(error.to_string()))?;
+    ConnectorPackageSource::validate_package_version(&version)
+        .map_err(|error| bad_request(error.to_string()))?;
+    let home = state.host.config().home_dir.clone();
+    let files = export_package(&home, source_kind, &id, &version)
+        .await
+        .map_err(package_state_error)?;
+    let files = files
+        .into_iter()
+        .map(|file| PackageExportFile {
+            path: file.path,
+            bytes: STANDARD.encode(file.bytes),
+        })
+        .collect();
+    Ok(Json(PackageExportResponse {
+        source: source_kind.as_str().to_owned(),
+        id,
+        version,
+        files,
+    }))
 }
 
 fn referencing_connectors(
@@ -650,6 +859,8 @@ pub(super) fn lock_and_validate_credential_profile(
 /// verifies the target from the catalog and returns the diff; with `confirm`
 /// it installs the target package and commits the switch in one audited
 /// configuration transaction, keeping the old package for rollback.
+/// A custom-source instance never consults the catalog: the target must
+/// already be imported, and the same confirmation rules apply.
 pub(super) async fn upgrade(
     State(state): State<Arc<AppState>>,
     Path(connector_id): Path<String>,
@@ -718,10 +929,13 @@ async fn switch_package(
     .await?;
 
     // Resolve and verify the target: staged from the catalog (upgrade) or
-    // loaded from the local store (rollback). Anonymous and side-effect
-    // free; credentials are never sent anywhere in this phase.
-    let target: (PackageLock, BTreeMap<String, OperationFacts>) = match kind {
-        SwitchKind::Upgrade => {
+    // loaded from the local store (rollback, and every switch of a custom
+    // package: custom versions arrive by import, never from the catalog).
+    // Anonymous and side-effect free; credentials are never sent anywhere
+    // in this phase.
+    let target: (PackageLock, BTreeMap<String, OperationFacts>) = match (kind, current.source_kind)
+    {
+        (SwitchKind::Upgrade, ConnectorPackageSource::Official) => {
             let origin = packages::resolve_catalog_origin()
                 .map_err(|error| bad_request(error.to_string()))?;
             let http = packages::catalog_http_client().map_err(error_response)?;
@@ -745,8 +959,31 @@ async fn switch_package(
             // `staged` is dropped here for the plan path; the commit path
             // re-stages below so nothing unverified is ever committed.
         }
-        SwitchKind::Rollback => {
+        (SwitchKind::Rollback, ConnectorPackageSource::Official) => {
             let target_version = request.to.clone().unwrap_or_default();
+            if target_version == current.current_version {
+                return Err(bad_request(format!(
+                    "connector '{connector_id}' already uses package version {}",
+                    current.current_version
+                )));
+            }
+            let (package, _document, operations) = inspect_installed(
+                &home,
+                current.source_kind,
+                &current.package_id,
+                &target_version,
+            )
+            .await
+            .map_err(|error| package_state_error(error))?;
+            (package.lock.clone(), operations)
+        }
+        (_, ConnectorPackageSource::Custom) => {
+            let target_version = request.to.clone().unwrap_or_default();
+            if target_version.is_empty() {
+                return Err(bad_request(
+                    "custom packages switch to an imported version; pass the target version",
+                ));
+            }
             if target_version == current.current_version {
                 return Err(bad_request(format!(
                     "connector '{connector_id}' already uses package version {}",
@@ -825,7 +1062,11 @@ async fn switch_package(
     // The committed package is the one verified under the gate, so the
     // enforced diff must describe exactly that content and not the earlier
     // planning copy.
-    let (gate, target_lock, target_ops) = if kind == SwitchKind::Upgrade {
+    // Custom switches (and every rollback) resolve the target from the
+    // local store under the gate instead of re-staging from the catalog.
+    let (gate, target_lock, target_ops) = if kind == SwitchKind::Upgrade
+        && current.source_kind == ConnectorPackageSource::Official
+    {
         // Re-stage under the gate so an unverified package is never
         // committed: fetch the index again, verify digests, then atomically
         // install. A failure here leaves the current version untouched.
