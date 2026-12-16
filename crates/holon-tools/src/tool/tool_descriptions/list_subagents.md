@@ -19,5 +19,6 @@ blocker and observed_since when available, without changing list membership.
 List visibility, an empty invocation task status, and a null blocker are
 incomplete diagnostics—never deletion permission. DeleteAgent independently
 rechecks current canonical supervision, incarnation, ephemerality, lifecycle
-attachment, capability, execution, files, and worktrees. Do not stop valid work
-merely to make cleanup eligible.
+attachment, capability, execution, and protected files. For new jobs, external
+worktree retention is not a deletion blocker. Do not stop valid work merely
+to make cleanup eligible.

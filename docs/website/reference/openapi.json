@@ -1379,6 +1379,51 @@
           },
           "ok": {
             "type": "boolean"
+          },
+          "resources": {
+            "description": "Content-free summary for an already authorized deletion receipt.",
+            "properties": {
+              "checking": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "operator_required": {
+                "type": "boolean"
+              },
+              "pending": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "removed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "resolved_elsewhere": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "retained": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pending",
+              "checking",
+              "removed",
+              "retained",
+              "resolved_elsewhere",
+              "operator_required"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1731,6 +1776,51 @@
               "attempts",
               "created_at",
               "updated_at"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "resources": {
+            "description": "Content-free summary for an already authorized deletion receipt.",
+            "properties": {
+              "checking": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "operator_required": {
+                "type": "boolean"
+              },
+              "pending": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "removed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "resolved_elsewhere": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "retained": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pending",
+              "checking",
+              "removed",
+              "retained",
+              "resolved_elsewhere",
+              "operator_required"
             ],
             "type": [
               "object",
@@ -16398,6 +16488,65 @@
         "title": "DeleteAgentRequest",
         "type": "object"
       },
+      "DeletionResources": {
+        "items": {
+          "properties": {
+            "attempt_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "deletion_id": {
+              "type": "string"
+            },
+            "execution_root_id": {
+              "type": "string"
+            },
+            "incarnation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "next_step": {
+              "type": "string"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "status": {
+              "type": "string"
+            },
+            "updated_at": {
+              "type": "string"
+            },
+            "version": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "deletion_id",
+            "incarnation",
+            "execution_root_id",
+            "status",
+            "retryable",
+            "next_step",
+            "version",
+            "updated_at"
+          ],
+          "type": "object"
+        },
+        "title": "Array_of_DeletionResource",
+        "type": "array"
+      },
       "DesktopCapabilities": {
         "properties": {
           "reveal_in_finder": {
@@ -23928,6 +24077,35 @@
           "results"
         ],
         "title": "ResolveFileReferencesResponse",
+        "type": "object"
+      },
+      "RetryDeletionResource": {
+        "additionalProperties": false,
+        "properties": {
+          "deletion_id": {
+            "type": "string"
+          },
+          "execution_root_id": {
+            "type": "string"
+          },
+          "expected_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "incarnation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deletion_id",
+          "incarnation",
+          "execution_root_id",
+          "expected_version"
+        ],
+        "title": "RetryDeletionResource",
         "type": "object"
       },
       "RevealFileRequest": {
@@ -35321,6 +35499,144 @@
         ]
       }
     },
+    "/api/control/agent-deletions/resources": {
+      "get": {
+        "description": "Authenticated operator only. Lists unresolved resources after identity completion. Supply both original deletion_id and incarnation for history, including settled roots.",
+        "operationId": "listDeletionResources",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "deletion_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "incarnation",
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletionResources"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List deletion resources",
+        "tags": [
+          "control"
+        ]
+      },
+      "post": {
+        "description": "Authenticated operator only. Accept one versioned retry for a retryable retained root. Never forces removal or reopens identity deletion.",
+        "operationId": "retryDeletionResource",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetryDeletionResource"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "accepted"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Retry accepted; inspect the original deletion for the outcome."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Stale version or ineligible resource."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Retry one retained root",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/control/agents/tree": {
       "get": {
         "description": "Return the authenticated operator Agent tree built from canonical lineage.",
@@ -36444,7 +36760,7 @@
     },
     "/api/control/agents/{agent_id}/delete-status": {
       "get": {
-        "description": "Return the identity tombstone and current or completed deletion job.",
+        "description": "Return the identity tombstone and current or completed deletion job. Resource counts settle separately from identity completion.",
         "operationId": "agentDeleteStatus",
         "parameters": [
           {

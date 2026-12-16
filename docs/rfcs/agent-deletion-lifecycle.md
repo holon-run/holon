@@ -177,7 +177,7 @@ retry_budget_exhausted`. Both leave `next_attempt_at` empty and keep
 `last_error` to one actionable layer plus the root cause, without repeating a
 context that nested assertion layers already added.
 
-Dirty, foreign, or shared worktrees and a workspace root held by another agent
+For unversioned jobs, dirty, foreign, or shared worktrees and a workspace root held by another agent
 carry the same marker: the Workspace phase cannot clear them by retrying, so
 they settle in `NeedsAttention` too. A failed `git worktree remove` stays
 retryable because it can be a transient lock.
@@ -247,7 +247,15 @@ The authenticated operator control plane exposes:
 - `DELETE /api/control/agents/{agent_id}` to create or return the deletion job;
 - `POST /api/control/agents/{agent_id}/deletion/resolve` for an explicit
   decision, e.g. `{"decision":{"resume_workspace":{"incarnation":1,"deletion_id":"job","execution_root_id":"root"}}}`;
-- `GET /api/control/agents/{agent_id}/delete-status` to read identity and job.
+- `GET /api/control/agents/{agent_id}/delete-status` to read identity and job;
+- `GET /api/control/agent-deletions?status=needs_attention` to list parked jobs;
+- `GET /api/control/agent-deletions/resources` to list unresolved resources
+  after identity completion, or supply both `deletion_id` and `incarnation`
+  to include settled roots for that deletion. Treat the ID as an opaque query
+  value, including IDs such as `deletion:child-terminal:lease_1`;
+- `POST /api/control/agent-deletions/resources` to retry one eligible retained
+  root at its observed version (`202 Accepted` for admission, `409 Conflict`
+  for a stale version or ineligible root). This does not reopen deletion.
 
 Status semantics are:
 
@@ -463,8 +471,8 @@ and capability policy, and the request identifies the child's incarnation.
 The `parent_cleanup` deletion mode fences new execution and references only
 after protected work and resources pass admission. It cooperatively joins owned
 runtime work and never cancels legitimate work to make deletion possible.
-Protected artifacts, descendants, dirty/shared/occupied or foreign worktrees
-block this mode.
+Protected artifacts and descendants still block this mode. External worktree
+conditions no longer block admission for new jobs.
 Retries preserve the durable job and parent result. Missing parent/task evidence
 at startup is not authorization to archive a child or remove its home.
 
@@ -478,11 +486,40 @@ home data. The separate `delete_on_terminal` child lifecycle also admits
 `mode=delete` and uses that destructive policy; operator deletion is not its
 exclusive source. Persisted job modes remain compatible.
 
-Both policies reject symlinked homes, paths outside the runtime agents root,
-and dirty/shared/occupied or foreign worktrees. Worktree cleanup requires an
-exclusively owned, runtime-created, clean registered worktree and successful
-`git worktree remove`; it never force-removes or falls back to directory deletion.
-The operator policy releases its stopped agent's occupancies, not other agents'.
+Both policies reject symlinked homes, paths outside the runtime agents root
+and removal of a Home that would also discard a protected checkout.
+
+### External resource handoff (v1)
+
+New deletion jobs, including cascaded jobs, persist the policy version and
+target incarnation at admission. Existing jobs and historical cleanup repair
+keep their original rules, including on replay and manual resolution. Never
+infer a policy from the job phase, identity revision or daemon version.
+
+After fencing and verified exit, Workspace atomically snapshots associations
+(including occupancy alone), detaches bindings and passive projections,
+revokes authorization and releases only this incarnation's occupancies. A
+failed handoff blocks completion. Canonical and ordinary roots only detach.
+Missing ownership evidence is a reason to retain, not a reason to keep the
+identity alive. The identity can be recreated after `Completed`, without
+waiting for Git. Neither a retained root nor a later retry changes that fact.
+
+Each linked root has a separate record keyed by deletion ID, incarnation and
+execution root ID. These survive private-history purge, Home removal and
+replacement of the current identity's job. Retain minimal content-free audit
+with the tombstone: no path snapshots, file contents or Git output. Completion
+dispatches one bounded attempt per root. Startup only resumes unfinished
+attempts for completed jobs; no periodic retries, including when a dirty tree
+later becomes clean. See the [registry](workspace-execution-root-registry.md)
+for the physical removal boundary.
+
+Acceptance is not completion. Authorized parent receipts report counts and
+whether operator action is needed, never historical details. Only an
+authenticated operator may list outstanding items, look up the original
+deletion and incarnation, or retry a retryable retained root by exact key
+and record version. A retry rechecks all evidence; it never grants force or
+authority over the current checkout. No retry for missing original ownership,
+a replacement checkout, or task-retained work.
 
 Home classification treats identity configuration and runtime state
 (`.holon/`, `memory/`, `skills/`, `work-items/`) and command/tool output

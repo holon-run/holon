@@ -178,6 +178,27 @@
     "positionals": [],
     "flags": [
       {
+        "long": "deletion-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "expected-version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "incarnation",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "json",
         "short": null,
         "default_value": null,
@@ -185,6 +206,23 @@
           "true",
           "false"
         ],
+        "required": false
+      },
+      {
+        "long": "resources",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "retry-root",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
         "required": false
       },
       {

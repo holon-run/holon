@@ -433,6 +433,7 @@ pub(crate) struct HostInner {
     daemon_retention_token: CancellationToken,
     daemon_retention_handle: Mutex<Option<JoinHandle<()>>>,
     pub(crate) daemon_deletion_token: CancellationToken,
+    pub(crate) deletion_worker_epoch: String,
     pub(crate) daemon_deletion_notify: Arc<Notify>,
     pub(crate) daemon_deletion_handle: Mutex<Option<JoinHandle<()>>>,
     pub(crate) agent_home_cleanup_lock: AsyncMutex<()>,

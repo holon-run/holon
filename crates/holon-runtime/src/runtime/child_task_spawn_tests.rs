@@ -2489,7 +2489,7 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         "queued_or_claimed_input"
     );
 
-    // Case 7: Unsafe (dirty) managed worktree -> active_blocker, not deleted.
+    // Case 7: A shared, dirty managed worktree is not a deletion blocker.
     let repo =
         crate::runtime::http_test_support::enter_worktree_spawn_test_project(&home, &host, &parent)
             .await?;
@@ -2511,62 +2511,35 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         std::path::Path::new(&wt_entry.cwd).join("tracked"),
         "dirty edit\n",
     )?;
-    // First: parent-shared/occupied worktree blocks deletion with workspace_occupancy.
-    let wt_occ_err = delete_agent::execute(
-        &parent,
-        &serde_json::json!({ "agent_id": wt_child, "incarnation": 1 }),
-    )
-    .await
-    .expect_err("shared/occupied worktree must block deletion");
-    let wt_occ_tool_err = tool_error_from_anyhow(&wt_occ_err);
-    assert_eq!(wt_occ_tool_err.kind, "agent_cleanup_blocked");
+    // Reading local status can start a resource refresh. Wait for that
+    // independent exit gate, but never mask a workspace rejection.
+    let delete_idle = |id: String| {
+        let parent = &parent;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+            let args = serde_json::json!({ "agent_id": id, "incarnation": 1 });
+            loop {
+                match delete_agent::execute(parent, &args).await {
+                    Err(error) if error.to_string().contains("resource_refresh_exit_pending") => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    result => break result,
+                }
+            }
+        })
+    };
+    let accepted = delete_idle(wt_child.clone()).await??;
+    assert!(!format!("{accepted:?}").contains(&wt_entry.execution_root_id));
     assert_eq!(
-        wt_occ_tool_err.details.as_ref().unwrap()["category"],
-        "active_blocker"
-    );
-    assert_eq!(
-        wt_occ_tool_err.details.as_ref().unwrap()["blocker"],
-        "workspace_occupancy"
-    );
-    // Second: even when exclusively registered to the child, a dirty git worktree blocks
-    // deletion with dirty_or_unknown_worktree.
-    let mut root = parent
-        .runtime_db()
-        .execution_root_entries()
-        .get(&wt_entry.execution_root_id)?
-        .expect("execution root entry for child worktree");
-    if let Some(meta) = root.worktree.as_mut() {
-        meta.registered_by_agent_id = Some(wt_child.clone());
-        meta.authorized_agent_ids = vec![wt_child.clone()];
-    }
-    parent.runtime_db().execution_root_entries().upsert(&root)?;
-    let wt_err = delete_agent::execute(
-        &parent,
-        &serde_json::json!({ "agent_id": wt_child, "incarnation": 1 }),
-    )
-    .await
-    .expect_err("dirty worktree must block deletion");
-    let wt_tool_err = tool_error_from_anyhow(&wt_err);
-    assert_eq!(wt_tool_err.kind, "agent_cleanup_blocked");
-    assert_eq!(
-        wt_tool_err.details.as_ref().unwrap()["category"],
-        "active_blocker"
-    );
-    assert_eq!(
-        wt_tool_err.details.as_ref().unwrap()["blocker"],
-        "dirty_or_unknown_worktree"
+        std::fs::read_to_string(std::path::Path::new(&wt_entry.cwd).join("tracked"))?,
+        "dirty edit\n"
     );
     assert_eq!(
         host.agent_identity_record(&wt_child)?.unwrap().status,
-        AgentRegistryStatus::Active
+        AgentRegistryStatus::Deleting
     );
 
     // Case 8: Legitimate supervising parent meeting all conditions -> DeleteAgent succeeds!
-    let ok_res = delete_agent::execute(
-        &parent,
-        &serde_json::json!({ "agent_id": child_id, "incarnation": 1 }),
-    )
-    .await?;
+    let ok_res = delete_idle(child_id.clone()).await??;
     assert_eq!(
         ok_res.envelope.result.as_ref().unwrap()["deletion"]["agent_id"],
         child_id

@@ -750,6 +750,15 @@ async fn deleted_holder_worktree_resolution_resumes_multiple_legacy_stops() {
 }
 
 #[cfg(holon_lib_test_shard = "d")]
+fn use_legacy_deletion_policy(host: &RuntimeHost, deletion_id: &str) {
+    // Historical residue fixtures must predate revocation and its admission fence.
+    host.runtime_db().transaction(|tx| {
+        assert_eq!(tx.execute("DELETE FROM deletion_handoffs WHERE deletion_id=?1", [deletion_id])?, 1);
+        Ok(())
+    }).unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
 async fn deleted_holder_worktree_resolution_releases_then_quarantines_renamed_checkout() {
     let (_home, host) = test_host();
@@ -778,8 +787,10 @@ async fn deleted_holder_worktree_resolution_releases_then_quarantines_renamed_ch
         released_at: None,
     };
     let (_, job, _) = host.begin_public_agent_deletion(&child.agent_id, false, "operator").await.unwrap();
+    use_legacy_deletion_policy(&host, &job.deletion_id);
     host.execute_deletion_job(job.clone()).await.unwrap();
     let (_, peer_job, _) = host.begin_public_agent_deletion(&other.agent_id, false, "operator").await.unwrap();
+    use_legacy_deletion_policy(&host, &peer_job.deletion_id);
     host.execute_deletion_job(peer_job).await.unwrap();
     // Historical residue with a real, completed deletion and no live agent.
     db.execution_root_entries().upsert(&root).unwrap();
@@ -850,6 +861,7 @@ async fn deleted_holder_worktree_resolution_distinguishes_replacement_and_unavai
     git(&["worktree", "add", "-q", "-b", "feature", path]);
     let root = register_deletion_worktree_fixture(&host, &child, &repo, &checkout);
     let (_, job, _) = host.begin_public_agent_deletion(&child.agent_id, false, "operator").await.unwrap();
+    use_legacy_deletion_policy(&host, &job.deletion_id);
     host.execute_deletion_job(job).await.unwrap();
     db.execution_root_entries().upsert(&root).unwrap();
     let resolve = || host.resolve_agent_deletion(&child.agent_id,
@@ -889,10 +901,10 @@ async fn both_deletion_policies_preserve_unsafe_worktrees() {
     let (_home, host) = test_host();
     let parent = host.default_runtime().await.unwrap();
     for case in ["dirty", "shared", "occupied", "foreign", "git-refusal"] {
-        for parent_cleanup in [true, false] {
+        for (parent_cleanup, legacy) in [(true, false), (false, false), (false, true)] {
             let child = retained_cleanup_fixture(
                 &host,
-                &format!("cleanup-worktree-{case}-{parent_cleanup}"),
+                &format!("cleanup-worktree-{case}-{parent_cleanup}-{legacy}"),
             );
             let dir = tempdir().unwrap();
             let repo = dir.path().join("repo");
@@ -981,12 +993,35 @@ async fn both_deletion_policies_preserve_unsafe_worktrees() {
                     .unwrap()
                     .1)
             };
-            let error = if !parent_cleanup || case == "git-refusal" {
-                let job = result.unwrap();
-                host.execute_deletion_job(job).await.unwrap_err()
-            } else {
-                result.unwrap_err()
-            };
+            let job = result.unwrap();
+            if !legacy {
+                let id = job.deletion_id.clone();
+                host.execute_deletion_job(job).await.unwrap();
+                assert_eq!(
+                    host.agent_identity_record(&child.agent_id).unwrap().unwrap().status,
+                    AgentRegistryStatus::Deleted
+                );
+                let rows = settled_deletion_resources(&host, &id, child.incarnation).await;
+                let expected = match case {
+                    "dirty" => "dirty",
+                    "shared" => "shared",
+                    "foreign" => "ownership_unproven",
+                    "git-refusal" => "git_failed",
+                    _ => "in_use",
+                };
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].status, "retained");
+                assert_eq!(rows[0].reason.as_deref(), Some(expected), "{case}");
+                assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "keep");
+                let saved = host.runtime_db().execution_root_entries()
+                    .get(&root.execution_root_id).unwrap().unwrap().worktree.unwrap();
+                assert!(!saved.authorized_agent_ids.contains(&child.agent_id));
+                assert_eq!(saved.authorized_agent_ids.contains(&"peer".into()), case == "shared");
+                continue;
+            }
+            // Simulate an operator job admitted before the policy migration.
+            use_legacy_deletion_policy(&host, &job.deletion_id);
+            let error = host.execute_deletion_job(job).await.unwrap_err();
             let expected = match case {
                 "dirty" => "dirty_or_unknown_worktree",
                 "shared" => "shared_worktree",
@@ -1002,11 +1037,7 @@ async fn both_deletion_policies_preserve_unsafe_worktrees() {
                     .unwrap()
                     .unwrap()
                     .status,
-                if parent_cleanup && case != "git-refusal" {
-                    AgentRegistryStatus::Active
-                } else {
-                    AgentRegistryStatus::Deleting
-                }
+                AgentRegistryStatus::Deleting
             );
             assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "keep");
             let job = host
@@ -1014,9 +1045,7 @@ async fn both_deletion_policies_preserve_unsafe_worktrees() {
                 .agent_deletions()
                 .latest_for_agent(&child.agent_id)
                 .unwrap();
-            if parent_cleanup && case != "git-refusal" {
-                assert!(job.is_none());
-            } else if case == "git-refusal" {
+            if case == "git-refusal" {
                 assert_eq!(
                     job.expect("retryable job should remain").status,
                     AgentDeletionStatus::RetryableFailed

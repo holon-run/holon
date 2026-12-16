@@ -17,7 +17,16 @@ pub(crate) async fn execute(
         .delete_supervised_child(&args.agent_id, args.incarnation)
         .await
         .map_err(map_delete_agent_error)?;
-    serialize_success(NAME, &DeleteAgentResult { deletion: job })
+    let resources = runtime
+        .runtime_db()
+        .deletion_resource_counts(&job.deletion_id)?;
+    serialize_success(
+        NAME,
+        &DeleteAgentResult {
+            deletion: job,
+            resources,
+        },
+    )
 }
 
 #[cfg(test)]

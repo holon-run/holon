@@ -110,11 +110,10 @@ impl RuntimeHandle {
                     .attached_workspaces
                     .iter()
                     .any(|workspace_id| workspace_id == &entry.workspace_id)
-                    || entry
-                        .worktree
-                        .as_ref()
-                        .and_then(|worktree| worktree.registered_by_agent_id.as_deref())
-                        == Some(state.id.as_str())
+                    || entry.worktree.as_ref().is_some_and(|tree| {
+                        tree.registered_by_agent_id.as_ref() == Some(&state.id)
+                            && tree.registered_by_incarnation == Some(self.instance_incarnation())
+                    })
             })
             .map(|entry| entry.workspace_id.clone())
             .collect::<HashSet<_>>();
@@ -143,11 +142,10 @@ impl RuntimeHandle {
                     .attached_workspaces
                     .iter()
                     .any(|workspace_id| workspace_id == &entry.workspace_id)
-                    || entry
-                        .worktree
-                        .as_ref()
-                        .and_then(|worktree| worktree.registered_by_agent_id.as_deref())
-                        == Some(state.id.as_str())
+                    || entry.worktree.as_ref().is_some_and(|tree| {
+                        tree.registered_by_agent_id.as_ref() == Some(&state.id)
+                            && tree.registered_by_incarnation == Some(self.instance_incarnation())
+                    })
             })
             .collect::<Vec<_>>();
         let mut inventory = WorkspaceGitInventory::default();
@@ -1639,16 +1637,22 @@ impl RuntimeHandle {
             .map(|entry| entry.created_at)
             .unwrap_or_else(chrono::Utc::now);
         let previous_worktree = existing.as_ref().and_then(|entry| entry.worktree.as_ref());
-        let registered_by_agent_id = previous_worktree
-            .and_then(|worktree| worktree.registered_by_agent_id.clone())
-            .or_else(|| Some(agent_id.to_string()));
-        let registered_by_incarnation = previous_worktree
-            .and_then(|worktree| worktree.registered_by_incarnation)
-            .or_else(|| Some(self.instance_incarnation()));
+        // Refreshing a registration must not fill a missing generation
+        // from the observer, including a new incarnation with the same id.
+        let (registered_by_agent_id, registered_by_incarnation) = match previous_worktree {
+            Some(tree) => (
+                tree.registered_by_agent_id.clone(),
+                tree.registered_by_incarnation,
+            ),
+            None => (
+                Some(agent_id.to_string()),
+                Some(self.instance_incarnation()),
+            ),
+        };
         let mut authorized_agent_ids = previous_worktree
             .map(|worktree| worktree.authorized_agent_ids.clone())
             .unwrap_or_default();
-        if authorized_agent_ids.is_empty() {
+        if previous_worktree.is_none() && authorized_agent_ids.is_empty() {
             if let Some(owner) = registered_by_agent_id.as_ref() {
                 authorized_agent_ids.push(owner.clone());
             }

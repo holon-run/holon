@@ -17,6 +17,12 @@ pub fn upsert_agent_state_at_tx(
     if record.current_run_id.is_some() || record.status == AgentStatus::AwakeRunning {
         crate::reclamation::ensure_work_admission_tx(tx, &record.id)?;
     }
+    if !record.attached_workspaces.is_empty()
+        || record.active_workspace_entry.is_some()
+        || record.worktree_session.is_some()
+    {
+        crate::reclamation::ensure_workspace_state_admission_tx(tx, &record.id)?;
+    }
     admit_payload(record)?;
     let payload_json = serde_json::to_string(record)?;
     let status = match record.status {

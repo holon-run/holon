@@ -285,7 +285,23 @@ holon agent delete reviewer --yes
 模式下需要 `--yes`。如果删除任务停在 `needs_attention`，可执行
 `holon agent delete <AGENT_ID> --resolve abandon` 放弃本次删除并将身份恢复为 `Active`。
 
-若要**继续**因工作树归属不明而停下的删除，或处置删除完成后的残留，请先用
+新作业受理不代表已删除。`--wait` 只等身份删除，不等 Git。身份删除完成后即可
+同名重建。运行时对外部工作树逐一尝试回收一次，保留分支；不安全的树即使后来
+变干净也不会自动重试。原父方只能在有权获取的回执中查看汇总。
+
+通过认证的操作员可列出未结资源，按原作业和代次查看详情（包括同名重建后），
+或指定当前版本重试单个可重试的根：
+
+```bash
+holon agent deletions --resources --json
+holon agent deletions --resources --deletion-id <JOB> --incarnation <N>
+holon agent deletions --resources --deletion-id <JOB> --incarnation <N> --retry-root <ROOT> --expected-version <VERSION>
+```
+
+请先核对 `reason`、`retryable` 和 `next_step`。重试受理不等于已回收，版本过期
+会被拒绝，不支持强制删除。任务保留的工作树仍由原任务处置。
+
+对旧作业，若要**继续**因工作树归属不明而停下的删除，或处置删除完成后的残留，请先用
 `holon workspace reconcile <WORKSPACE_ID>` 查明注册，再由操作员执行
 `holon agent delete <AGENT_ID> --resolve quarantine-worktree --execution-root-id <ID>`。
 这不会删除目录或分支。归属不明或检出身份不一致的注册会被归档；若身份匹配且

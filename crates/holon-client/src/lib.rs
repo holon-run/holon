@@ -1019,6 +1019,22 @@ impl LocalClient {
             .await
     }
 
+    pub async fn deletion_resources(
+        &self,
+        original: Option<(&str, u64)>,
+    ) -> Result<Vec<wire::DeletionResource>> {
+        self.get_control_json(&deletion_resources_path(original)?)
+            .await
+    }
+
+    pub async fn retry_deletion_resource(
+        &self,
+        request: &wire::RetryDeletionResource,
+    ) -> Result<Value> {
+        self.post_control_json("/control/agent-deletions/resources", request)
+            .await
+    }
+
     /// Operator-scoped resolution for a stopped deletion job.
     pub async fn resolve_agent_deletion(
         &self,
@@ -2242,6 +2258,20 @@ struct ErrorPayload {
     context: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     correlation: Box<RuntimeErrorContext>,
+}
+
+fn deletion_resources_path(original: Option<(&str, u64)>) -> Result<String> {
+    let mut path = "/control/agent-deletions/resources".to_owned();
+    if let Some((id, incarnation)) = original {
+        anyhow::ensure!(!id.is_empty(), "invalid deletion id");
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("deletion_id", id)
+            .append_pair("incarnation", &incarnation.to_string())
+            .finish();
+        path.push('?');
+        path.push_str(&query);
+    }
+    Ok(path)
 }
 
 fn event_stream_path(agent_id: &str, request: &EventStreamRequest) -> Result<String> {

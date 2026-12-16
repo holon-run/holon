@@ -1196,6 +1196,33 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agent-deletions/resources",
+    "handler": "deletion_resources",
+    "operation_id": "listDeletionResources",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "deletion_id",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "incarnation",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/tree",
     "handler": "agent_tree",
     "operation_id": "agentTree",
@@ -1618,6 +1645,38 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/subscriptions/{binding_id}",
+    "handler": "subscriptions_status",
+    "operation_id": "getInboxSubscriptionStatus",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "binding_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "view",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/{agent_id}/inbox/webhooks",
     "handler": "webhooks_list",
     "operation_id": "listInboxWebhooks",
@@ -1763,6 +1822,28 @@
     "operation_id": "listConnectors",
     "tag": "control",
     "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/connectors/{connector_id}",
+    "handler": "definition_show",
+    "operation_id": "getConnector",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
     "request_schema": null,
     "request_strict": null,
     "response_content_types": [
@@ -2768,6 +2849,22 @@
   },
   {
     "method": "post",
+    "path": "/api/control/agent-deletions/resources",
+    "handler": "retry_deletion_resource",
+    "operation_id": "retryDeletionResource",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "RetryDeletionResource",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/agents/{agent_id}/acp-interactions/{interaction_id}",
     "handler": "resolve_acp_interaction",
     "operation_id": "resolveAcpInteraction",
@@ -3091,6 +3188,28 @@
   },
   {
     "method": "post",
+    "path": "/api/control/agents/{agent_id}/inbox/subscriptions",
+    "handler": "subscriptions_add",
+    "operation_id": "addInboxSubscription",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "McpSubscriptionAddRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/agents/{agent_id}/inbox/webhooks/ensure",
     "handler": "webhooks_ensure",
     "operation_id": "ensureInboxWebhook",
@@ -3360,6 +3479,28 @@
   },
   {
     "method": "post",
+    "path": "/api/control/agents/{agent_id}/scheduler-repair",
+    "handler": "scheduler_repair_apply",
+    "operation_id": "applySchedulerRepair",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "SchedulerRepairRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/agents/{agent_id}/skills/disable",
     "handler": "disable_skill",
     "operation_id": "disableSkill",
@@ -3618,6 +3759,28 @@
     ],
     "request_schema": "CancelTimerRequest",
     "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/timezone",
+    "handler": "set_agent_timezone",
+    "operation_id": "setAgentTimezone",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "SetAgentTimezoneRequest",
+    "request_strict": false,
     "response_content_types": [
       "application/json"
     ],
@@ -3981,6 +4144,22 @@
   },
   {
     "method": "post",
+    "path": "/api/control/runtime/decision/local-onnx/preset/{preset}",
+    "handler": "runtime_decision_local_onnx_preset_download",
+    "operation_id": "runtimeDecisionLocalOnnxPresetDownload",
+    "tag": "runtime",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/runtime/decision/test",
     "handler": "runtime_decision_test",
     "operation_id": "testDecision",
@@ -4329,6 +4508,55 @@
     "tag": "templates",
     "parameters": [],
     "request_schema": "SyncTemplateRemoteSourcesRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "put",
+    "path": "/api/control/agents/{agent_id}/connectors/{connector_id}/binding",
+    "handler": "binding_upsert",
+    "operation_id": "ensureAgentConnectorBinding",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorBindingUpsertRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "put",
+    "path": "/api/control/connectors/{connector_id}",
+    "handler": "definition_put",
+    "operation_id": "ensureConnector",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "connector_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "ConnectorInstanceConfigFile",
     "request_strict": null,
     "response_content_types": [
       "application/json"

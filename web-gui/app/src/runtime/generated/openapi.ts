@@ -1121,6 +1121,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agent-deletions/resources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List deletion resources
+         * @description Authenticated operator only. Lists unresolved resources after identity completion. Supply both original deletion_id and incarnation for history, including settled roots.
+         */
+        get: operations["listDeletionResources"];
+        put?: never;
+        /**
+         * Retry one retained root
+         * @description Authenticated operator only. Accept one versioned retry for a retryable retained root. Never forces removal or reopens identity deletion.
+         */
+        post: operations["retryDeletionResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/tree": {
         parameters: {
             query?: never;
@@ -1454,7 +1478,7 @@ export interface paths {
         };
         /**
          * Agent deletion status
-         * @description Return the identity tombstone and current or completed deletion job.
+         * @description Return the identity tombstone and current or completed deletion job. Resource counts settle separately from identity completion.
          */
         get: operations["agentDeleteStatus"];
         put?: never;
@@ -4320,6 +4344,20 @@ export interface components {
                 } | null;
             };
             ok: boolean;
+            /** @description Content-free summary for an already authorized deletion receipt. */
+            resources?: {
+                /** Format: uint64 */
+                checking: number;
+                operator_required: boolean;
+                /** Format: uint64 */
+                pending: number;
+                /** Format: uint64 */
+                removed: number;
+                /** Format: uint64 */
+                resolved_elsewhere: number;
+                /** Format: uint64 */
+                retained: number;
+            } | null;
         };
         /** AgentDeletionStatusResponse */
         AgentDeletionStatusResponse: {
@@ -4417,6 +4455,20 @@ export interface components {
                     /** Format: date-time */
                     stopped_at: string;
                 } | null;
+            } | null;
+            /** @description Content-free summary for an already authorized deletion receipt. */
+            resources?: {
+                /** Format: uint64 */
+                checking: number;
+                operator_required: boolean;
+                /** Format: uint64 */
+                pending: number;
+                /** Format: uint64 */
+                removed: number;
+                /** Format: uint64 */
+                resolved_elsewhere: number;
+                /** Format: uint64 */
+                retained: number;
             } | null;
         };
         /** AgentDetail */
@@ -8471,6 +8523,21 @@ export interface components {
              */
             expected_incarnation?: number | null;
         };
+        /** Array_of_DeletionResource */
+        DeletionResources: {
+            attempt_id?: string | null;
+            deletion_id: string;
+            execution_root_id: string;
+            /** Format: uint64 */
+            incarnation: number;
+            next_step: string;
+            reason?: string | null;
+            retryable: boolean;
+            status: string;
+            updated_at: string;
+            /** Format: uint64 */
+            version: number;
+        }[];
         /** DesktopCapabilities */
         DesktopCapabilities: {
             reveal_in_finder: boolean;
@@ -10842,6 +10909,15 @@ export interface components {
                 /** @constant */
                 status: "unresolved";
             })[];
+        };
+        /** RetryDeletionResource */
+        RetryDeletionResource: {
+            deletion_id: string;
+            execution_root_id: string;
+            /** Format: uint64 */
+            expected_version: number;
+            /** Format: uint64 */
+            incarnation: number;
         };
         /** RevealFileRequest */
         RevealFileRequest: {
@@ -15297,6 +15373,100 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentDeletionListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listDeletionResources: {
+        parameters: {
+            query?: {
+                deletion_id?: string;
+                incarnation?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletionResources"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    retryDeletionResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RetryDeletionResource"];
+            };
+        };
+        responses: {
+            /** @description Retry accepted; inspect the original deletion for the outcome. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        accepted: boolean;
+                    };
+                };
+            };
+            /** @description Stale version or ineligible resource. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description Client error JSON response. */

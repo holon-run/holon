@@ -655,6 +655,7 @@ fn detach_workspace_projection_tx(
     upsert_agent_state_tx(tx, &state)
 }
 
+pub(crate) mod handoff;
 #[path = "agent_deletion_cleanup/workspace_resume.rs"]
 mod workspace_resume;
 #[path = "agent_deletion_cleanup/worktree_resolution.rs"]
@@ -849,6 +850,7 @@ const RETAINED_TABLES: &[&str] = &[
     "agent_identities",
     "agent_identity_reservations",
     "agent_deletion_jobs",
+    "deletion_handoffs",
     "agent_lineages",
     "agent_supervisions",
     // Append-only usage history: the ledger spec keeps attempts out of the
@@ -3231,6 +3233,7 @@ mod tests {
             fence(&db)?;
             let job = db.agent_deletions().latest_for_agent("a")?.unwrap();
             settle_execution(&db, "a", 1, Utc::now())?;
+            handoff::transfer_fixture(&db, &job)?;
             purge_private_history(&db, "a", 1, Utc::now())?;
             assert_private_history_cleared(&db, "a")?;
 
@@ -3530,7 +3533,7 @@ mod tests {
             Ok(())
         })?;
         let now = Utc::now();
-        db.tasks().upsert(&TaskRecord {
+        let task = TaskRecord {
             id: "live-task".into(),
             agent_id: "a".into(),
             kind: TaskKind::CommandTask,
@@ -3542,7 +3545,15 @@ mod tests {
             summary: None,
             detail: None,
             recovery: None,
-        })?;
+        };
+        assert!(db
+            .tasks()
+            .upsert(&task)
+            .unwrap_err()
+            .to_string()
+            .contains("agent_cleanup_fenced"));
+        // Simulate pre-existing inconsistent storage without bypassing admission in production.
+        db.transaction(|tx| holon_storage::task::write_task_row_tx(tx, &task))?;
         assert!(purge_private_history(&db, "a", 1, Utc::now())
             .unwrap_err()
             .to_string()

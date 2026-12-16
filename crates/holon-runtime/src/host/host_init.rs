@@ -471,6 +471,7 @@ impl RuntimeHost {
                 daemon_retention_token: CancellationToken::new(),
                 daemon_retention_handle: Mutex::new(None),
                 daemon_deletion_token: CancellationToken::new(),
+                deletion_worker_epoch: uuid::Uuid::new_v4().to_string(),
                 daemon_deletion_notify: Arc::new(Notify::new()),
                 daemon_deletion_handle: Mutex::new(None),
                 agent_home_cleanup_lock: AsyncMutex::new(()),
@@ -913,7 +914,7 @@ mod startup_observation_tests {
 
         let home = tempfile::tempdir()?;
         let config = test_config(&home)?;
-        // Seed a current DB, then rewind the latest migration (v141) so
+        // Seed a current DB, then rewind the latest migration (v142) so
         // reopening triggers a real cross-version backup + migration.
         {
             let db = RuntimeDb::open_and_migrate(
@@ -921,8 +922,8 @@ mod startup_observation_tests {
                 config.runtime_db_lock_path(),
             )?;
             db.connection()?.execute_batch(
-                "DROP INDEX idx_audit_events_execution_recovered;
-                 DELETE FROM schema_migrations WHERE version = 141;",
+                "DROP TABLE deletion_resources; DROP TABLE deletion_handoffs;
+                 DELETE FROM schema_migrations WHERE version = 142;",
             )?;
         }
 
@@ -958,7 +959,7 @@ mod startup_observation_tests {
         );
         assert!(
             logs.contains("finished runtime database migration")
-                && logs.contains("migration_version=141"),
+                && logs.contains("migration_version=142"),
             "cross-version upgrade must emit existing migration timing log:\n{logs}"
         );
         let schema_counters = find_line(&logs, "storage_prepare.schema_migrate", "counters")
@@ -1554,7 +1555,7 @@ mod startup_observation_tests {
             host.shutdown().await?;
         }
 
-        // 3. Cross-version upgrade needed: rewind v141 -> exactly 1 backup + 1 migration during storage_prepare, 0 host_init opens.
+        // 3. Cross-version upgrade needed: rewind v142 -> exactly 1 backup + 1 migration during storage_prepare, 0 host_init opens.
         {
             {
                 let db = RuntimeDb::open_and_migrate(
@@ -1563,8 +1564,8 @@ mod startup_observation_tests {
                 )?;
                 let conn = db.connection()?;
                 conn.execute_batch(
-                    "DROP INDEX idx_audit_events_execution_recovered;
-                     DELETE FROM schema_migrations WHERE version = 141;",
+                    "DROP TABLE deletion_resources; DROP TABLE deletion_handoffs;
+                     DELETE FROM schema_migrations WHERE version = 142;",
                 )?;
             }
             let lease = RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
@@ -1583,7 +1584,7 @@ mod startup_observation_tests {
                     .matches("finished runtime database migration")
                     .count(),
                 1,
-                "cross-version upgrade must apply migration v141 exactly once:\n{prep_logs}"
+                "cross-version upgrade must apply migration v142 exactly once:\n{prep_logs}"
             );
             assert_eq!(
                 prep_logs
@@ -1842,8 +1843,8 @@ mod startup_observation_tests {
                     config.runtime_db_lock_path(),
                 )?;
                 db.connection()?.execute_batch(
-                    "DROP INDEX idx_audit_events_execution_recovered;
-                     DELETE FROM schema_migrations WHERE version = 141;",
+                    "DROP TABLE deletion_resources; DROP TABLE deletion_handoffs;
+                     DELETE FROM schema_migrations WHERE version = 142;",
                 )?;
             }
 
@@ -1879,7 +1880,7 @@ mod startup_observation_tests {
                 RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path()).is_ok(),
                 "failed preparation must release maintenance lease"
             );
-            // Verify schema remained at v140 and index was not created.
+            // Verify failed preparation left v141 intact without either v142 table.
             {
                 let conn = rusqlite::Connection::open_with_flags(
                     config.runtime_db_path(),
@@ -1889,13 +1890,14 @@ mod startup_observation_tests {
                     conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                         r.get(0)
                     })?;
-                assert_eq!(max_ver, 140);
-                let index_exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_audit_events_execution_recovered')",
+                assert_eq!(max_ver, 141);
+                let table_exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                      AND name IN ('deletion_handoffs', 'deletion_resources'))",
                     [],
                     |r| r.get(0),
                 )?;
-                assert!(!index_exists);
+                assert!(!table_exists);
             }
 
             // Independent restart without fault succeeds cleanly with 1 backup, 1 migration, 0 host_init DB opens.

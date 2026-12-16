@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::host::RuntimeHost;
+mod resources;
 use crate::runtime::join_once::JoinOnce;
 use crate::system::WorkspaceProjectionKind;
 use crate::types::deletion_failure::{classify_deletion_failure, deletion_failure_message};
@@ -301,7 +302,11 @@ impl RuntimeHost {
                 _ = sweep.tick() => {
                     if !startup_recovery_complete {
                         match self.runtime_db().agent_deletions().recover_running_jobs(Utc::now()) {
-                            Ok(recovered) => { startup_recovery_complete = true; info!(recovered, "deletion startup recovery complete"); }
+                            Ok(recovered) => {
+                                startup_recovery_complete = true;
+                                self.dispatch_deletion_resources(None);
+                                info!(recovered, "deletion startup recovery complete");
+                            }
                             Err(error) => { warn!(%error, "deletion startup recovery failed"); sweep.reset_after(DELETION_COORDINATOR_ERROR_DELAY); continue; }
                         }
                     }
@@ -1239,7 +1244,7 @@ impl RuntimeHost {
             AgentDeletionPhase::Workspace => self.deletion_phase_workspace(job, policy).await,
             AgentDeletionPhase::Archive => self.deletion_phase_archive(agent_id, job).await,
             AgentDeletionPhase::Index => self.deletion_phase_index(agent_id).await,
-            AgentDeletionPhase::Home => self.deletion_phase_home(agent_id, policy).await,
+            AgentDeletionPhase::Home => self.deletion_phase_home(job, policy).await,
             AgentDeletionPhase::Finalize => {
                 unreachable!("finalize uses the atomic repository path")
             }
@@ -1628,25 +1633,6 @@ impl RuntimeHost {
             .collect()
     }
 
-    /// Validate or reclaim managed worktrees relatable to the agent (#4770
-    /// rules 2-5). No force-removal or directory fallback. The precheck never
-    /// releases occupancy and takes no cleanup lease while the target still
-    /// holds its own passive projection; the lease and the destructive removal
-    /// run only in the Workspace phase, after the target runtime exited and its
-    /// verified self occupancies were released.
-    pub(crate) async fn check_agent_deletion_workspaces(
-        &self,
-        agent_id: &str,
-        remove: bool,
-    ) -> Result<()> {
-        anyhow::ensure!(!remove, "workspace reclaim requires a running deletion job");
-        for root in self.agent_relatable_worktree_roots(agent_id, None)? {
-            self.process_relatable_worktree(agent_id, root, None)
-                .await?;
-        }
-        Ok(())
-    }
-
     /// Reject a reclaim while another live holder occupies the execution root
     /// (#4770 rule 3). The target's own occupancy is expected here: it is
     /// released in the workspace phase before reclamation runs.
@@ -1888,6 +1874,20 @@ impl RuntimeHost {
         policy: AgentDeletionPolicy,
     ) -> Result<()> {
         let agent_id = job.agent_id.as_str();
+        if self.has_resource_policy(job)? {
+            anyhow::ensure!(
+                self.deletion_runtime_absent(agent_id).await,
+                "agent exit not confirmed"
+            );
+            anyhow::ensure!(
+                crate::runtime_db::agent_deletion_cleanup::handoff::transfer(
+                    self.runtime_db(),
+                    job
+                )?,
+                "missing deletion handoff"
+            );
+            return Ok(());
+        }
         // Capture the relatable roots before releasing occupancies: the
         // occupancy association disappears once this job settles it (#4770
         // rule 5).
@@ -2009,8 +2009,23 @@ impl RuntimeHost {
         Ok(())
     }
 
+    fn has_resource_policy(&self, job: &AgentDeletionJob) -> Result<bool> {
+        self.runtime_db().with_read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM deletion_handoffs WHERE deletion_id=?1)",
+                [&job.deletion_id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// Home: rename agent home to trash then delete.
-    async fn deletion_phase_home(&self, agent_id: &str, policy: AgentDeletionPolicy) -> Result<()> {
+    async fn deletion_phase_home(
+        &self,
+        job: &AgentDeletionJob,
+        policy: AgentDeletionPolicy,
+    ) -> Result<()> {
+        let agent_id = job.agent_id.as_str();
         let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
         let data_dir = self.agent_data_dir(agent_id);
         // Refuse to delete anything that is not a runtime-managed directory:
@@ -2019,6 +2034,23 @@ impl RuntimeHost {
         let agents_root = self.config().data_dir.join("agents");
         // Rename to a trash name first to avoid partial-state visibility.
         let trash_dir = self.resolve_agent_home_trash_dir(agent_id, policy)?;
+        if self.has_resource_policy(job)? {
+            for root in self.runtime_db().execution_root_entries().latest_all()? {
+                anyhow::ensure!(
+                    root.removed_at.is_some()
+                        || root.root_kind != WorkspaceProjectionKind::GitWorktreeRoot
+                        || !(root.filesystem_path.starts_with(&data_dir)
+                            || root.filesystem_path.starts_with(&trash_dir)),
+                    "agent home contains a registered linked checkout"
+                );
+            }
+            for home in [&data_dir, &trash_dir] {
+                if agent_home_present(home)? {
+                    ensure_deletable_agent_home(home, &agents_root)?;
+                    ensure_no_linked_checkout(home)?;
+                }
+            }
+        }
         if !agent_home_present(&data_dir)? {
             // The home is already gone, but a previous attempt may have
             // renamed it to trash and failed before removing the trash.
@@ -2133,6 +2165,13 @@ impl RuntimeHost {
             )
             .await?;
         info!(agent_id = %job.agent_id, "agent identity finalized as Deleted");
+        // Avoid scheduling a worker for a legacy job or an empty handoff.
+        // A failed read must not undo completion or suppress dispatch.
+        match self.runtime_db().deletion_resource_counts(&job.deletion_id) {
+            Ok(None) => {}
+            Ok(Some(counts)) if counts.pending == 0 => {}
+            _ => self.dispatch_deletion_resources(Some(job.deletion_id.clone())),
+        }
         Ok(completed_job)
     }
 
@@ -2307,6 +2346,28 @@ fn deletion_retry_delay(job: &AgentDeletionJob) -> Duration {
         u128::from(stable_hash) % (jitter_bound + 1)
     };
     Duration::from_millis(u64::try_from(base_millis + jitter).unwrap_or(u64::MAX))
+}
+
+// Even an unregistered linked checkout in disposable scratch must not be
+// recursively removed. Inspect directory entries only; never follow links
+// or invoke Git during identity deletion.
+fn ensure_no_linked_checkout(home: &Path) -> Result<()> {
+    let mut pending = vec![home.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else {
+                anyhow::ensure!(
+                    entry.file_name() != ".git",
+                    "agent home contains a possible linked checkout"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate that an agent home path is safe to delete: it must be a real
@@ -2529,6 +2590,11 @@ mod tests {
             &identity.agent_id,
             identity.incarnation,
             Utc::now(),
+        )
+        .unwrap();
+        crate::runtime_db::agent_deletion_cleanup::handoff::transfer_fixture(
+            host.runtime_db(),
+            &job,
         )
         .unwrap();
         crate::runtime_db::agent_deletion_cleanup::purge_private_history(

@@ -8205,8 +8205,48 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             )
             .await
         }
-        Some(AgentCommands::Deletions { status, json }) => {
-            handle_agent_deletions(config, status, json).await
+        Some(AgentCommands::Deletions {
+            status,
+            json,
+            resources,
+            deletion_id,
+            incarnation,
+            retry_root,
+            expected_version,
+        }) => {
+            if !resources {
+                return handle_agent_deletions(config, status, json).await;
+            }
+            let client = LocalClient::new(config.clone())?;
+            if let Some(execution_root_id) = retry_root {
+                let request = holon::client::wire::RetryDeletionResource {
+                    deletion_id: deletion_id.context("missing original deletion id")?,
+                    incarnation: incarnation.context("missing original incarnation")?,
+                    execution_root_id,
+                    expected_version: expected_version
+                        .context("missing expected resource version")?,
+                };
+                return print_json(&client.retry_deletion_resource(&request).await?);
+            }
+            let resources = client
+                .deletion_resources(deletion_id.as_deref().zip(incarnation))
+                .await?;
+            if json {
+                return print_json(&serde_json::to_value(resources)?);
+            }
+            for entry in resources {
+                eprintln!(
+                    "{} incarnation={} root={} version={} {} {}: {}",
+                    entry.deletion_id,
+                    entry.incarnation,
+                    entry.execution_root_id,
+                    entry.version,
+                    entry.status,
+                    entry.reason.as_deref().unwrap_or("-"),
+                    entry.next_step
+                );
+            }
+            Ok(())
         }
         Some(AgentCommands::Create { agent_id, options }) => {
             post_control_json(
@@ -8499,7 +8539,7 @@ async fn handle_agent_delete(
 
     if wait {
         let timeout_secs = timeout.unwrap_or(300);
-        wait_for_deletion(&client, agent_id, timeout_secs).await?;
+        wait_for_deletion(&client, agent_id, &response.job.deletion_id, timeout_secs).await?;
     }
     Ok(())
 }
@@ -8637,7 +8677,12 @@ async fn handle_agent_deletions(
     Ok(())
 }
 
-async fn wait_for_deletion(client: &LocalClient, agent_id: &str, timeout_secs: u64) -> Result<()> {
+async fn wait_for_deletion(
+    client: &LocalClient,
+    agent_id: &str,
+    deletion_id: &str,
+    timeout_secs: u64,
+) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         if tokio::time::Instant::now() >= deadline {
@@ -8650,9 +8695,22 @@ async fn wait_for_deletion(client: &LocalClient, agent_id: &str, timeout_secs: u
         tokio::time::sleep(Duration::from_secs(2)).await;
         let status = client.get_agent_deletion_status(agent_id).await?;
         if let Some(ref job) = status.job {
+            anyhow::ensure!(
+                job.deletion_id == deletion_id,
+                "deletion changed; inspect the original job {deletion_id}"
+            );
             match job.status {
                 AgentDeletionStatus::Completed => {
                     eprintln!("Deleted agent \"{agent_id}\"");
+                    if let Some(counts) = status.resources {
+                        eprintln!(
+                            "External roots: pending={}, checking={}, removed={}, retained={}, resolved elsewhere={}",
+                            counts.pending, counts.checking, counts.removed, counts.retained, counts.resolved_elsewhere
+                        );
+                        if counts.retained > 0 {
+                            eprintln!("Operator attention: holon agent deletions --resources");
+                        }
+                    }
                     return Ok(());
                 }
                 AgentDeletionStatus::RetryableFailed => {

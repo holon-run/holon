@@ -207,8 +207,6 @@ impl RuntimeHost {
                 &self.config().data_dir.join("agents"),
                 policy,
             )?;
-            self.check_agent_deletion_workspaces(agent_id, false)
-                .await?;
         }
         let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
         #[cfg(any(test, feature = "http-test-support"))]
@@ -393,9 +391,6 @@ impl RuntimeHost {
                 policy,
             )
             .map_err(|error| forbidden(format!("{error:#}")))?;
-            self.check_agent_deletion_workspaces(agent_id, false)
-                .await
-                .map_err(|error| forbidden(format!("{error:#}")))?;
         }
         let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
         let mut facts = self

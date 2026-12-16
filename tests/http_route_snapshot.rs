@@ -101,7 +101,7 @@ fn render_live_inventory() -> String {
             route
         })
         .collect();
-    assert_eq!(routes.len(), 206, "unexpected parsed HTTP route count");
+    assert_eq!(routes.len(), 216, "unexpected parsed HTTP route count");
 
     let openapi = holon::openapi::generate_openapi_json();
     let mut entries = Vec::new();
@@ -127,7 +127,7 @@ fn parse_axum_routes(source: &str) -> Vec<HttpRoute> {
         let call_start = offset + relative_start + ".route(".len();
         let call_end = balanced_call_end(source, call_start)
             .unwrap_or_else(|| panic!("unterminated .route(...) call near byte {call_start}"));
-        routes.push(parse_route_call(&source[call_start..call_end]));
+        routes.extend(parse_route_call(&source[call_start..call_end]));
         offset = call_end;
     }
     routes.sort();
@@ -166,12 +166,16 @@ fn balanced_call_end(source: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn parse_route_call(call: &str) -> HttpRoute {
+fn parse_route_call(call: &str) -> Vec<HttpRoute> {
     let (path, after_path) = parse_first_string(call);
     let call_tail = after_path.trim_start_matches(|ch: char| ch == ',' || ch.is_whitespace());
+    let mut routes = Vec::new();
     for method in ["delete", "get", "patch", "post", "put"] {
         let prefix = format!("{method}(");
         if let Some(handler_start) = call_tail.find(&prefix) {
+            if handler_start != 0 && !call_tail[..handler_start].ends_with('.') {
+                continue;
+            }
             let handler_start = handler_start + prefix.len();
             let handler_end = call_tail[handler_start..]
                 .find(')')
@@ -185,14 +189,15 @@ fn parse_route_call(call: &str) -> HttpRoute {
                 .next()
                 .unwrap_or_else(|| panic!("empty handler name for route {path}"))
                 .to_string();
-            return HttpRoute {
+            routes.push(HttpRoute {
                 method: method.to_string(),
-                path,
+                path: path.clone(),
                 handler,
-            };
+            });
         }
     }
-    panic!("unsupported route call: {call}");
+    assert!(!routes.is_empty(), "unsupported route call: {call}");
+    routes
 }
 
 fn parse_first_string(call: &str) -> (String, &str) {

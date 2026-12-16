@@ -1141,8 +1141,121 @@ async fn tool_and_operator_deletion_remove_real_runtime_outputs() {
 }
 
 #[cfg(holon_lib_test_shard = "d")]
+async fn settled_deletion_resources(
+    host: &RuntimeHost,
+    deletion: &str,
+    incarnation: u64,
+) -> Vec<holon_client::wire::DeletionResource> {
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            let rows = host.operator_deletion_resources(Some((deletion, incarnation))).unwrap();
+            if !rows.is_empty() && rows.iter().all(|r| !matches!(r.status.as_str(), "pending" | "checking")) {
+                return rows;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.unwrap()
+}
+
+#[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
-async fn both_deletion_policies_remove_clean_owned_git_worktrees() {
+async fn deletion_handoff_rolls_back_and_restart_only_reconciles_old_intents() -> Result<()> {
+    use crate::runtime_db::agent_deletion_cleanup::{handoff, purge_private_history, settle_execution};
+
+    let (_home, host) = test_host();
+    let config = (*host.config()).clone();
+    let child = retained_cleanup_fixture(&host, "recover-worktree");
+    let agent = &child.agent_id;
+    let dir = tempdir()?;
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo)?;
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git").current_dir(&repo).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "fixture"]);
+    let db = host.runtime_db();
+    for name in ["after-git", "before-git", "pending", "replacement", "missing", "sole-occupancy"] {
+        let path = dir.path().join(name);
+        git(&["worktree", "add", "-b", name, path.to_str().unwrap()]);
+        let mut root = register_deletion_worktree_fixture(&host, &child, &repo, &path);
+        root.execution_root_id = name.to_owned();
+        if name == "sole-occupancy" {
+            root.worktree = None;
+        }
+        db.execution_root_entries().upsert(&root)?;
+        if name == "sole-occupancy" {
+            db.workspace_occupancies().upsert(&crate::types::WorkspaceOccupancyRecord {
+                occupancy_id: "only".into(),
+                execution_root_id: root.execution_root_id,
+                workspace_id: root.workspace_id,
+                holder_agent_id: agent.clone(),
+                access_mode: crate::system::WorkspaceAccessMode::ExclusiveWrite,
+                acquired_at: Utc::now(),
+                released_at: None,
+            })?;
+        }
+    }
+    let (_, job, _) = host.begin_public_agent_deletion(agent, false, "operator").await?;
+    assert!(handoff::transfer_fixture(db, &job).is_err(), "exit is not settled");
+    settle_execution(db, agent, child.incarnation, Utc::now())?;
+    for event in ["UPDATE ON execution_root_entries", "INSERT ON deletion_resources",
+                  "UPDATE OF handed_off_at ON deletion_handoffs"] {
+        db.connection()?.execute_batch(&format!(
+            "CREATE TRIGGER stop_handoff BEFORE {event} BEGIN SELECT RAISE(ABORT,'fault'); END;"
+        ))?;
+        assert!(handoff::transfer_fixture(db, &job).is_err(), "{event}");
+        db.connection()?.execute_batch("DROP TRIGGER stop_handoff;")?;
+        assert!(db.deletion_resource_counts(&job.deletion_id)?.is_none());
+        assert!(db.execution_root_entries().get("pending")?.unwrap()
+                .worktree.unwrap().authorized_agent_ids.contains(agent));
+        assert!(db.agent_deletions().finalize(&job).is_err());
+    }
+    handoff::transfer_fixture(db, &job)?;
+    handoff::transfer_fixture(db, &job)?;
+    assert_eq!(db.deletion_resource_counts(&job.deletion_id)?.unwrap().pending, 6);
+    assert!(db.workspace_occupancies().latest_all()?.iter()
+        .all(|o| o.holder_agent_id != *agent || o.released_at.is_some()));
+    assert!(db.execution_root_entries().get("pending")?.unwrap().worktree.unwrap()
+        .authorized_agent_ids.is_empty());
+    assert!(host.operator_deletion_resources(None)?.is_empty());
+    purge_private_history(db, agent, child.incarnation, Utc::now())?;
+    db.agent_deletions().finalize(&job)?;
+    // Two durable intents on opposite sides of Git, plus a completed identity
+    // whose remaining roots were never dispatched.
+    db.connection()?.execute_batch(
+        "UPDATE deletion_resources SET status='checking',intent_at=updated_at,attempt_id=execution_root_id
+         WHERE execution_root_id IN ('after-git','before-git');"
+    )?;
+    git(&["worktree", "remove", "../after-git"]);
+    git(&["worktree", "remove", "../replacement"]);
+    git(&["worktree", "add", "../replacement", "replacement"]);
+    std::fs::rename(dir.path().join("missing"), dir.path().join("moved"))?;
+    host.shutdown().await?;
+    drop(host);
+    let restarted = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
+    restarted.dispatch_deletion_resources(None);
+    let rows = settled_deletion_resources(&restarted, &job.deletion_id, child.incarnation).await;
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0].status, "removed", "{rows:?}");
+    assert_eq!(rows[0].attempt_id.as_deref(), Some("after-git"));
+    assert_eq!(rows[1].status, "retained");
+    assert_eq!(rows[2].reason.as_deref(), Some("path_missing"));
+    assert_eq!(rows[3].status, "removed");
+    assert_eq!(rows[4].reason.as_deref(), Some("generation_unproven"));
+    assert_eq!(rows[5].reason.as_deref(), Some("ownership_unproven"));
+    assert!(dir.path().join("sole-occupancy").exists());
+    assert!(dir.path().join("replacement").exists());
+    assert!(dir.path().join("before-git").exists());
+    assert!(!dir.path().join("pending").exists());
+    restarted.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn both_deletion_policies_finish_before_git_and_settle_mixed_roots() {
     let (_home, host) = test_host();
     let parent = host.default_runtime().await.unwrap();
     for parent_cleanup in [true, false] {
@@ -1187,10 +1300,33 @@ async fn both_deletion_policies_remove_clean_owned_git_worktrees() {
             worktree.to_str().unwrap(),
         ]);
         let root = register_deletion_worktree_fixture(&host, &child, &repo, &worktree);
+        let dirty = dir.path().join("dirty");
+        git(&["-C", repo.to_str().unwrap(), "worktree", "add", "-b", "dirty", dirty.to_str().unwrap()]);
+        let mut dirty_root = register_deletion_worktree_fixture(&host, &child, &repo, &dirty);
+        dirty_root.execution_root_id.push_str("-dirty");
+        host.runtime_db().execution_root_entries().upsert(&dirty_root).unwrap();
+        let sentinel = dirty.join("notes");
+        std::fs::write(&sentinel, "preserve").unwrap();
         host.runtime_db()
             .execution_root_entries()
             .upsert(&root)
             .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let hook = dir.path().join("monitor");
+            std::fs::write(&hook, r#"#!/bin/sh
+cd "$(dirname "$0")"
+touch waiting
+for i in $(seq 1 200); do
+    test -f release && break
+    sleep .05
+done
+printf 'token\0/\0'
+"#).unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            git(&["-C", repo.to_str().unwrap(), "config", "core.fsmonitor", hook.to_str().unwrap()]);
+        }
         let job = if parent_cleanup {
             host.begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
                 .await
@@ -1201,7 +1337,54 @@ async fn both_deletion_policies_remove_clean_owned_git_worktrees() {
                 .unwrap()
                 .1
         };
+        let id = job.deletion_id.clone();
         host.execute_deletion_job(job).await.unwrap();
+        #[cfg(unix)]
+        {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !dir.path().join("waiting").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            let job = host.runtime_db().agent_deletions().latest_for_agent(&child.agent_id).unwrap().unwrap();
+            assert_eq!(job.status, AgentDeletionStatus::Completed);
+            assert!(worktree.exists());
+            let counts = host.runtime_db().deletion_resource_counts(&id).unwrap().unwrap();
+            assert_eq!((counts.checking, counts.pending), (1, 1));
+            // A late startup scan must not settle or steal a live check.
+            host.dispatch_deletion_resources(None);
+            // Exercise the same deadline machinery against the blocked
+            // fixture, without shortening the production worker's budget.
+            let probe = worktree.clone();
+            let error = tokio::task::spawn_blocking(move || {
+                use crate::runtime::worktree_evidence::{run_git, with_git_budget};
+                with_git_budget(std::time::Duration::from_millis(150), || {
+                    run_git(&probe, &["status", "--porcelain"])
+                }).unwrap_err()
+            }).await.unwrap();
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+            std::fs::write(dir.path().join("release"), "").unwrap();
+        }
+        let rows = settled_deletion_resources(&host, &id, child.incarnation).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status, "removed", "{rows:?}");
+        assert_eq!(rows[1].reason.as_deref(), Some("dirty"));
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserve");
+        git(&["-C", repo.to_str().unwrap(), "show-ref", "--verify", "refs/heads/cleanup-fixture"]);
+        std::fs::remove_file(sentinel).unwrap();
+        host.dispatch_deletion_resources(None);
+        let retry = holon_client::wire::RetryDeletionResource {
+            deletion_id: id.clone(),
+            incarnation: child.incarnation,
+            execution_root_id: dirty_root.execution_root_id,
+            expected_version: rows[1].version,
+        };
+        assert!(host.retry_deletion_resource(&retry).unwrap());
+        assert!(!host.retry_deletion_resource(&retry).unwrap());
+        let retried = settled_deletion_resources(&host, &id, child.incarnation).await;
+        assert_eq!(retried[0].attempt_id, rows[0].attempt_id);
+        assert_eq!(retried[1].status, "removed", "{retried:?}");
+        assert!(!dirty.exists());
         assert!(!worktree.exists());
         assert!(repo.exists());
         let listing = git(&[
@@ -1229,6 +1412,24 @@ async fn both_deletion_policies_remove_clean_owned_git_worktrees() {
         );
     }
     host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn deletion_cannot_recursively_remove_a_linked_checkout_in_disposable_home_scratch() -> Result<()> {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "cleanup-linked-scratch");
+    let path = host.agent_data_dir(&child.agent_id).join("tmp/linked");
+    fs::create_dir_all(&path)?;
+    fs::write(path.join(".git"), "gitdir: unavailable")?;
+    fs::write(path.join("artifact"), "keep")?;
+    let (_, job, _) = host.begin_public_agent_deletion(&child.agent_id, false, "operator").await?;
+    let error = host.execute_deletion_job(job).await.unwrap_err();
+    assert!(error.to_string().contains("linked checkout"), "{error:#}");
+    assert_eq!(fs::read_to_string(path.join("artifact"))?, "keep");
+    assert!(host.operator_deletion_resources(None)?.is_empty());
+    host.shutdown().await?;
+    Ok(())
 }
 
 #[cfg(holon_lib_test_shard = "d")]

@@ -12,6 +12,25 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 #[test]
+fn deletion_resource_history_preserves_opaque_ids() {
+    let path = "/control/agent-deletions/resources";
+    assert_eq!(super::deletion_resources_path(None).unwrap(), path);
+    assert!(super::deletion_resources_path(Some(("", 7))).is_err());
+    for id in ["deletion:child-terminal:lease_1", "a+b&incarnation=2#%"] {
+        let target = super::deletion_resources_path(Some((id, 7))).unwrap();
+        let url = url::Url::parse(&format!("http://localhost{target}")).unwrap();
+        assert_eq!(url.path(), path);
+        assert_eq!(
+            url.query_pairs().into_owned().collect::<Vec<_>>(),
+            [
+                ("deletion_id".into(), id.into()),
+                ("incarnation".into(), "7".into())
+            ]
+        );
+    }
+}
+
+#[test]
 fn api_paths_match_the_nested_router_root() {
     assert_eq!(api_path("/"), "/api");
     assert_eq!(api_path("/api"), "/api");

@@ -159,6 +159,7 @@ fn terminal_ephemeral_child_deletion_is_atomic_and_idempotent() -> Result<()> {
         child.incarnation,
         Utc::now(),
     )?;
+    crate::runtime_db::agent_deletion_cleanup::handoff::transfer_fixture(&db, &first_job)?;
     crate::runtime_db::agent_deletion_cleanup::purge_private_history(
         &db,
         &child.agent_id,

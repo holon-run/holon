@@ -696,6 +696,17 @@ impl AgentIdentityRecord {
     }
 }
 
+/// Content-free summary for an already authorized deletion receipt.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DeletionResourceCounts {
+    pub pending: u64,
+    pub checking: u64,
+    pub removed: u64,
+    pub retained: u64,
+    pub resolved_elsewhere: u64,
+    pub operator_required: bool,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentDeletionStatus {

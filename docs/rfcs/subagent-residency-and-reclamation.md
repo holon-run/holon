@@ -85,12 +85,16 @@ An idle child's passive projection on its own verified exclusive worktree is a
 resource to reclaim, not a reason to block deletion. Preflight does not release
 it. Final admission serializes the deletion fence with new work and workspace
 use; only after the runtime exits does cleanup release the verified projection.
-Other holders and shared roots still block safe deletion.
+Other holders and shared roots block *physical removal*, not new identity
+deletions. Cleanup diagnostics follow the same distinction. The parent's
+receipt reports resource counts separately from identity status; it confers
+neither historical access nor retry authority.
 
 Task worktrees must be registered with their workspace, creating incarnation,
 and Git identity. Cleanup removes only the same registered, clean, unlocked
 linked worktree, without force or branch deletion. A failed or uncertain removal
-leaves the deletion job and its cleanup responsibility intact. A legacy root
+leaves a separate resource record for new jobs. Task-retained review trees
+remain under task disposition. A legacy root
 with missing identity needs read-only operator inspection; its name, path, or
 presence in `git worktree list` is not proof of ownership.
 
