@@ -110,13 +110,51 @@ fn public_describe_runtime_error_preserves_retryable_operation_hint() {
         Some("retry the operation")
     );
     assert!(!public_desc.source_chain.is_empty());
+    assert!(
+        !public_desc.safe_context.contains_key("missing_evidence"),
+        "context-attached RuntimeDbRetryableError must not report missing_evidence"
+    );
+    assert!(!public_desc.safe_context.contains_key("call_site"));
 
     let msg_desc = describe_message_error(&retryable_err);
     assert!(msg_desc.source_chain.is_empty());
+    assert!(!msg_desc.safe_context.contains_key("missing_evidence"));
+    assert!(!msg_desc.safe_context.contains_key("call_site"));
     assert_eq!(
         msg_desc.recovery_hint.as_deref(),
         Some("Check the original receipt, tool executions and external effects; do not resend without confirmation")
     );
+}
+
+#[test]
+fn exhausted_task_transition_preserves_rolled_back_transaction_evidence() {
+    use crate::runtime::{
+        resident_task::{TaskFamily, TaskKey},
+        TaskTransitionRetryExhausted,
+    };
+    use crate::runtime_db::task_snapshot::TaskSnapshotError;
+
+    let domain_err = mark_persistence_failure(
+        AnyhowError::new(TaskSnapshotError::CanonicalChanged(TaskKey::new(
+            TaskFamily::Task,
+            "task-5457",
+        ))),
+        PersistenceCertainty::DefinitelyNotCommitted,
+        Phase::Callback,
+        None,
+    );
+    let exhausted = AnyhowError::new(TaskTransitionRetryExhausted::new(domain_err));
+    let desc = describe_runtime_error(&exhausted);
+    assert_eq!(desc.domain, RuntimeErrorDomain::Task);
+    assert_eq!(desc.code, "task_canonical_changed");
+    assert!(desc.retryable);
+    assert_eq!(desc.safe_context["phase"], "callback");
+    assert_eq!(desc.safe_context["certainty"], "definitely_not_committed");
+    assert_eq!(
+        desc.safe_context["persistence_certainty"],
+        "definitely_not_committed"
+    );
+    assert!(!desc.safe_context.contains_key("missing_evidence"));
 }
 
 #[test]

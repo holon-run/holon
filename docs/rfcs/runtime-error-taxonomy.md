@@ -49,14 +49,17 @@ Recovery errors report the recovery transaction's certainty; that certainty
 cannot establish absence of the original business receipt or release its
 frozen command descriptor.
 
-Across foreign `std::error::Error::source` boundaries, transaction certainty
-and recovery markers remain readable. A successful outer rollback never
-replaces an inner indeterminate COMMIT or rollback outcome.
+Across foreign `std::error::Error::source` boundaries (including runtime retry
+and lifecycle wrappers), transaction certainty, retryable storage markers, and
+recovery markers remain readable. A successful outer rollback never replaces an
+inner indeterminate COMMIT or rollback outcome.
 `persistence_certainty=indeterminate` with a known commit/rollback phase is
-positive evidence of uncertainty; a bare lock without transaction certainty
-instead records `missing_evidence=no_transaction_marker` (and at the message
-processing boundary, `call_site=message_processing`) without guessing a
-transaction phase. Recovery diagnostics identify `attempt=recovery` separately
+positive evidence of uncertainty; a bare SQLite lock without transaction
+certainty or a `RuntimeDbRetryableError` marker instead records
+`missing_evidence=no_transaction_marker` (and at the message processing
+boundary, `call_site=message_processing`) without guessing a transaction phase.
+Non-lock domain conflicts and `RuntimeDbRetryableError` errors do not emit
+`missing_evidence`. Recovery diagnostics identify `attempt=recovery` separately
 from `attempt=original`. Only static storage labels, result codes, and outcome
 facts cross into message diagnostics, never underlying SQLite or wrapper text.
 Specialized tool settlement errors keep their own code and replay prohibition.

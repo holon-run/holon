@@ -292,7 +292,7 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
             ("phase".into(), phase.into()),
         ]);
         safe_context.extend(runtime_db_failure_context(error));
-        if let Some(db_error) = error.downcast_ref::<RuntimeDbRetryableError>() {
+        if let Some(db_error) = holon_storage::persistence::retryable_db_error(error) {
             safe_context
                 .entry("operation".into())
                 .or_insert_with(|| db_error.operation().to_string());
@@ -464,11 +464,7 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
         };
     }
 
-    if let Some(db_error) = error.downcast_ref::<RuntimeDbRetryableError>().or_else(|| {
-        error
-            .chain()
-            .find_map(|source| source.downcast_ref::<RuntimeDbRetryableError>())
-    }) {
+    if let Some(db_error) = holon_storage::persistence::retryable_db_error(error) {
         let source_chain = vec![format!(
             "runtime database operation {} is temporarily unavailable",
             db_error.operation()
@@ -828,11 +824,18 @@ fn runtime_db_failure_context(error: &AnyhowError) -> BTreeMap<String, String> {
         if let Some(table) = failure.table() {
             context.insert("table".into(), table.into());
         }
-    } else if !error
-        .chain()
-        .any(|source| source.is::<RuntimeDbRetryableError>())
+    } else if error.chain().any(|source| {
+        source
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(crate::runtime_db::connection::is_sqlite_locked)
+    }) && holon_storage::persistence::retryable_db_error(error).is_none()
     {
         context.insert("missing_evidence".into(), "no_transaction_marker".into());
+    }
+    if holon_storage::persistence::is_original_input_recovery_failure(error) {
+        context
+            .entry("attempt".into())
+            .or_insert_with(|| "recovery".into());
     }
     if let Some(code) = crate::runtime_db::persistence::sqlite_extended_code(error) {
         context.insert("sqlite_code".into(), (code & 0xff).to_string());

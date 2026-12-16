@@ -646,6 +646,14 @@ struct HostShutdownOperation {
 #[derive(Debug, Clone)]
 struct HostShutdownFailure(Arc<anyhow::Error>);
 
+impl HostShutdownFailure {
+    fn new(error: anyhow::Error) -> Self {
+        Self(Arc::new(
+            holon_storage::persistence::preserve_for_foreign_source(error),
+        ))
+    }
+}
+
 impl std::fmt::Display for HostShutdownFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}", self.0)
