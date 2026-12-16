@@ -2472,21 +2472,42 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
             .get("index_status")
             .and_then(Value::as_object)
             .unwrap_or_else(|| panic!("search payload should include index_status: {payload}"));
+        let freshness = index_status
+            .get("freshness")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("index_status.freshness should be a string: {payload}"));
         assert!(
-            index_status.get("freshness").is_some_and(Value::is_string),
-            "{payload}"
+            matches!(freshness, "fresh" | "stale" | "missing"),
+            "index_status.freshness should be fresh, stale, or missing: {payload}"
         );
-        for field in ["cursor", "high_watermark", "lag"] {
-            assert!(
-                index_status.get(field).is_some_and(Value::is_i64),
-                "index_status.{field} should be an integer: {payload}"
-            );
-        }
+        let cursor = index_status
+            .get("cursor")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| panic!("index_status.cursor should be an integer: {payload}"));
+        let high_watermark = index_status
+            .get("high_watermark")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| {
+                panic!("index_status.high_watermark should be an integer: {payload}")
+            });
+        let lag = index_status
+            .get("lag")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| panic!("index_status.lag should be an integer: {payload}"));
+        assert!(
+            cursor >= 0 && high_watermark >= 0 && cursor <= high_watermark,
+            "index_status cursor/high_watermark invariant violated: {payload}"
+        );
+        assert_eq!(
+            lag,
+            high_watermark - cursor,
+            "index_status.lag should equal high_watermark - cursor: {payload}"
+        );
         for field in ["pending_count", "oldest_pending_age_ms"] {
             if let Some(value) = index_status.get(field) {
                 assert!(
-                    value.is_i64(),
-                    "index_status.{field} should be an integer: {payload}"
+                    value.as_i64().is_some_and(|n| n >= 0),
+                    "index_status.{field} should be a non-negative integer: {payload}"
                 );
             }
         }
@@ -2531,10 +2552,48 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
                 "index_status.stale_reasons should be an array of strings: {payload}"
             );
         }
+        match freshness {
+            "fresh" => {
+                assert_eq!(lag, 0, "fresh index_status should have zero lag: {payload}");
+                for field in [
+                    "pending_count",
+                    "indexing_needed",
+                    "results_may_be_incomplete",
+                ] {
+                    assert!(
+                        index_status.get(field).is_none(),
+                        "fresh index_status should omit {field}: {payload}"
+                    );
+                }
+            }
+            "stale" => {
+                assert_eq!(
+                    index_status.get("indexing_needed"),
+                    Some(&Value::Bool(true)),
+                    "stale index_status should report indexing_needed=true: {payload}"
+                );
+                assert_eq!(
+                    index_status.get("results_may_be_incomplete"),
+                    Some(&Value::Bool(true)),
+                    "stale index_status should report results_may_be_incomplete=true: {payload}"
+                );
+                assert!(
+                    index_status
+                        .get("stale_reasons")
+                        .and_then(Value::as_array)
+                        .is_some_and(|reasons| !reasons.is_empty()),
+                    "stale index_status should include non-empty stale_reasons: {payload}"
+                );
+            }
+            _ => {}
+        }
     }
 
-    // The daemon indexes in the background. Wait until the index settles before
-    // sampling so each CLI/HTTP parity pair observes the same index state.
+    // Wait until the background index is built and observed fresh once before
+    // sampling. Dynamic `index_status` fields can still advance between the
+    // HTTP and CLI requests as background outbox events arrive, so parity checks
+    // compare stable fields strictly and validate `index_status` invariants on
+    // each side independently.
     let stable_http_search = |body: Value| -> Value {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -2554,7 +2613,43 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
     let assert_parity = |label: &str, cli: &Value, http: &Value| {
         assert_search_payload_shape(cli);
         assert_search_payload_shape(http);
-        assert_eq!(cli, http, "{label} output should match HTTP");
+        for (side, payload) in [("cli", cli), ("http", http)] {
+            let freshness = payload["index_status"]["freshness"]
+                .as_str()
+                .expect("validated freshness string");
+            assert!(
+                matches!(freshness, "fresh" | "stale"),
+                "{label} {side} index_status.freshness should be fresh or stale after index build: {payload}"
+            );
+        }
+        let cli_keys: std::collections::BTreeSet<&str> = cli
+            .as_object()
+            .expect("validated cli search object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let http_keys: std::collections::BTreeSet<&str> = http
+            .as_object()
+            .expect("validated http search object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            cli_keys, http_keys,
+            "{label} output top-level keys should match HTTP"
+        );
+        assert_eq!(
+            cli["query"], http["query"],
+            "{label} query should match HTTP"
+        );
+        assert_eq!(
+            cli["limit"], http["limit"],
+            "{label} limit should match HTTP"
+        );
+        assert_eq!(
+            cli["results"], http["results"],
+            "{label} results should match HTTP"
+        );
     };
 
     let http_default = stable_http_search(json!({"query": query}));
