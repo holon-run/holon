@@ -99,6 +99,8 @@ pub struct DeleteAgentRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AgentDeletionResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<holon_domain::DeletionResourceCounts>,
     pub ok: bool,
     pub created: bool,
     pub identity: holon_domain::AgentIdentityView,
@@ -111,9 +113,34 @@ pub struct AgentDeletionResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AgentDeletionStatusResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<holon_domain::DeletionResourceCounts>,
     pub identity: holon_domain::AgentIdentityView,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<holon_domain::AgentDeletionJob>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DeletionResource {
+    pub deletion_id: String,
+    pub incarnation: u64,
+    pub execution_root_id: String,
+    pub status: String,
+    pub reason: Option<String>,
+    pub retryable: bool,
+    pub next_step: String,
+    pub version: u64,
+    pub attempt_id: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RetryDeletionResource {
+    pub deletion_id: String,
+    pub incarnation: u64,
+    pub execution_root_id: String,
+    pub expected_version: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

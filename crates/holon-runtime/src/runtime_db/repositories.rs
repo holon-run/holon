@@ -1062,7 +1062,7 @@ impl ExecutionRootEntryRepository<'_> {
         Ok(())
     }
 
-    fn require_retirable_on(
+    pub(super) fn require_retirable_on(
         connection: &Connection,
         expected: &ExecutionRootEntry,
         finishing_key: Option<(&str, &str)>,

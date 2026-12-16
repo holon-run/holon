@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::host::RuntimeHost;
+mod resources;
 use crate::runtime::join_once::JoinOnce;
 use crate::system::WorkspaceProjectionKind;
 use crate::types::deletion_failure::{classify_deletion_failure, deletion_failure_message};
@@ -301,7 +302,11 @@ impl RuntimeHost {
                 _ = sweep.tick() => {
                     if !startup_recovery_complete {
                         match self.runtime_db().agent_deletions().recover_running_jobs(Utc::now()) {
-                            Ok(recovered) => { startup_recovery_complete = true; info!(recovered, "deletion startup recovery complete"); }
+                            Ok(recovered) => {
+                                startup_recovery_complete = true;
+                                self.dispatch_deletion_resources(None);
+                                info!(recovered, "deletion startup recovery complete");
+                            }
                             Err(error) => { warn!(%error, "deletion startup recovery failed"); sweep.reset_after(DELETION_COORDINATOR_ERROR_DELAY); continue; }
                         }
                     }
@@ -2143,6 +2148,7 @@ impl RuntimeHost {
             )
             .await?;
         info!(agent_id = %job.agent_id, "agent identity finalized as Deleted");
+        self.dispatch_deletion_resources(Some(job.deletion_id.clone()));
         Ok(completed_job)
     }
 
@@ -2539,6 +2545,11 @@ mod tests {
             &identity.agent_id,
             identity.incarnation,
             Utc::now(),
+        )
+        .unwrap();
+        crate::runtime_db::agent_deletion_cleanup::handoff::transfer_fixture(
+            host.runtime_db(),
+            &job,
         )
         .unwrap();
         crate::runtime_db::agent_deletion_cleanup::purge_private_history(

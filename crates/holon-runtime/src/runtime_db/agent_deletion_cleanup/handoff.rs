@@ -8,6 +8,12 @@ use holon_domain::{
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+pub(crate) fn assert_unused(tx: &Transaction<'_>, root: &ExecutionRootEntry) -> Result<()> {
+    crate::runtime_db::ExecutionRootEntryRepository::require_retirable_on(tx, root, None)?;
+    ensure!(!task_retained(tx, root)?, "task retains worktree");
+    Ok(())
+}
+
 pub(crate) fn registration_hash(root: &ExecutionRootEntry) -> Result<String> {
     let mut snapshot = root.clone();
     snapshot.removed_at = None;
@@ -92,6 +98,17 @@ fn assert_revoked(tx: &Transaction<'_>, agent: &str) -> Result<()> {
            json_extract(payload_json,'$.active_workspace_entry') IS NOT NULL OR
            json_extract(payload_json,'$.worktree_session') IS NOT NULL))",agent)?,
         "workspace authorization still active");
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn transfer_fixture(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<()> {
+    let mut running = job.clone();
+    running.status = AgentDeletionStatus::Running;
+    running.phase = AgentDeletionPhase::Workspace;
+    db.agent_deletions().update(&running)?;
+    transfer(db, &running)?;
+    db.agent_deletions().update(job)?;
     Ok(())
 }
 

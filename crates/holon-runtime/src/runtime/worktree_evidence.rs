@@ -42,7 +42,17 @@ fn birth(path: &Path) -> Result<DateTime<Utc>> {
         .into())
 }
 
-fn run_git(path: &Path, args: &[&str]) -> Result<std::process::Output> {
+tokio::task_local! {
+    // Scoped to the synchronous spawn_blocking closure. All nested evidence
+    // checks, including old-Git inventory fallback, share the same deadline.
+    static GIT_DEADLINE: std::time::Instant;
+}
+
+pub(crate) fn with_git_budget<T>(budget: std::time::Duration, check: impl FnOnce() -> T) -> T {
+    GIT_DEADLINE.sync_scope(std::time::Instant::now() + budget, check)
+}
+
+pub(crate) fn run_git(path: &Path, args: &[&str]) -> Result<std::process::Output> {
     let mut command = Command::new("git");
     command.current_dir(path).args(args);
     // Repository discovery must be relative to the registered workspace,
@@ -52,10 +62,24 @@ fn run_git(path: &Path, args: &[&str]) -> Result<std::process::Output> {
             command.env_remove(name);
         }
     }
-    Ok(command
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("LC_ALL", "C")
-        .output()?)
+    command.env("GIT_OPTIONAL_LOCKS", "0").env("LC_ALL", "C");
+    let Ok(deadline) = GIT_DEADLINE.try_with(|deadline| *deadline) else {
+        return Ok(command.output()?);
+    };
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+    }
+    tokio::runtime::Handle::current().block_on(async {
+        let mut command = tokio::process::Command::from(command);
+        command
+            .kill_on_drop(true)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null());
+        Ok(tokio::time::timeout(remaining, command.output())
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??)
+    })
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
