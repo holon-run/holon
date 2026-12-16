@@ -1023,18 +1023,8 @@ impl LocalClient {
         &self,
         original: Option<(&str, u64)>,
     ) -> Result<Vec<wire::DeletionResource>> {
-        let mut path = "/control/agent-deletions/resources".to_owned();
-        if let Some((id, incarnation)) = original {
-            anyhow::ensure!(
-                !id.is_empty()
-                    && id
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-                "invalid deletion id"
-            );
-            path.push_str(&format!("?deletion_id={id}&incarnation={incarnation}"));
-        }
-        self.get_control_json(&path).await
+        self.get_control_json(&deletion_resources_path(original)?)
+            .await
     }
 
     pub async fn retry_deletion_resource(
@@ -2268,6 +2258,20 @@ struct ErrorPayload {
     context: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     correlation: Box<RuntimeErrorContext>,
+}
+
+fn deletion_resources_path(original: Option<(&str, u64)>) -> Result<String> {
+    let mut path = "/control/agent-deletions/resources".to_owned();
+    if let Some((id, incarnation)) = original {
+        anyhow::ensure!(!id.is_empty(), "invalid deletion id");
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("deletion_id", id)
+            .append_pair("incarnation", &incarnation.to_string())
+            .finish();
+        path.push('?');
+        path.push_str(&query);
+    }
+    Ok(path)
 }
 
 fn event_stream_path(agent_id: &str, request: &EventStreamRequest) -> Result<String> {
