@@ -750,6 +750,15 @@ async fn deleted_holder_worktree_resolution_resumes_multiple_legacy_stops() {
 }
 
 #[cfg(holon_lib_test_shard = "d")]
+fn use_legacy_deletion_policy(host: &RuntimeHost, deletion_id: &str) {
+    // Historical residue fixtures must predate revocation and its admission fence.
+    host.runtime_db().transaction(|tx| {
+        assert_eq!(tx.execute("DELETE FROM deletion_handoffs WHERE deletion_id=?1", [deletion_id])?, 1);
+        Ok(())
+    }).unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
 async fn deleted_holder_worktree_resolution_releases_then_quarantines_renamed_checkout() {
     let (_home, host) = test_host();
@@ -778,8 +787,10 @@ async fn deleted_holder_worktree_resolution_releases_then_quarantines_renamed_ch
         released_at: None,
     };
     let (_, job, _) = host.begin_public_agent_deletion(&child.agent_id, false, "operator").await.unwrap();
+    use_legacy_deletion_policy(&host, &job.deletion_id);
     host.execute_deletion_job(job.clone()).await.unwrap();
     let (_, peer_job, _) = host.begin_public_agent_deletion(&other.agent_id, false, "operator").await.unwrap();
+    use_legacy_deletion_policy(&host, &peer_job.deletion_id);
     host.execute_deletion_job(peer_job).await.unwrap();
     // Historical residue with a real, completed deletion and no live agent.
     db.execution_root_entries().upsert(&root).unwrap();
@@ -850,6 +861,7 @@ async fn deleted_holder_worktree_resolution_distinguishes_replacement_and_unavai
     git(&["worktree", "add", "-q", "-b", "feature", path]);
     let root = register_deletion_worktree_fixture(&host, &child, &repo, &checkout);
     let (_, job, _) = host.begin_public_agent_deletion(&child.agent_id, false, "operator").await.unwrap();
+    use_legacy_deletion_policy(&host, &job.deletion_id);
     host.execute_deletion_job(job).await.unwrap();
     db.execution_root_entries().upsert(&root).unwrap();
     let resolve = || host.resolve_agent_deletion(&child.agent_id,
@@ -1008,10 +1020,7 @@ async fn both_deletion_policies_preserve_unsafe_worktrees() {
                 continue;
             }
             // Simulate an operator job admitted before the policy migration.
-            host.runtime_db().transaction(|tx| {
-                assert_eq!(tx.execute("DELETE FROM deletion_handoffs WHERE deletion_id=?1", [&job.deletion_id])?, 1);
-                Ok(())
-            }).unwrap();
+            use_legacy_deletion_policy(&host, &job.deletion_id);
             let error = host.execute_deletion_job(job).await.unwrap_err();
             let expected = match case {
                 "dirty" => "dirty_or_unknown_worktree",
