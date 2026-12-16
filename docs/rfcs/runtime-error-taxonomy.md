@@ -49,6 +49,21 @@ Recovery errors report the recovery transaction's certainty; that certainty
 cannot establish absence of the original business receipt or release its
 frozen command descriptor.
 
+Across foreign `std::error::Error::source` boundaries, transaction certainty
+and recovery markers remain readable. A successful outer rollback never
+replaces an inner indeterminate COMMIT or rollback outcome.
+`persistence_certainty=indeterminate` with a known commit/rollback phase is
+positive evidence of uncertainty; a bare lock without transaction certainty
+instead records `missing_evidence=no_transaction_marker` (and at the message
+processing boundary, `call_site=message_processing`) without guessing a
+transaction phase. Recovery diagnostics identify `attempt=recovery` separately
+from `attempt=original`. Only static storage labels, result codes, and outcome
+facts cross into message diagnostics, never underlying SQLite or wrapper text.
+Specialized tool settlement errors keep their own code and replay prohibition.
+
+`retryable` describes the storage operation only. It is not authorization to
+repeat a message, tool, or callback. See the [scheduler contract](runtime-scheduler-contract.md#message-processing-failures).
+
 Storage failure context may include the static operation/table, transaction
 phase, certainty, `sqlite_code` and `sqlite_extended_code`. It contains no SQL
 parameters or payloads. Slow successful writes and failed callbacks report

@@ -17,6 +17,8 @@ use crate::{
 const SOURCE_CHAIN_MAX_ENTRIES: usize = 8;
 
 mod idle_input_recovery;
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod message_busy_tests;
 mod round_limit;
 /// A retryable transient storage-busy failure (`runtime_db_busy`): a
 /// rolled-back definitely-not-committed SQLITE_BUSY/LOCKED condition that a
@@ -157,6 +159,30 @@ impl std::error::Error for RuntimeError {}
 
 pub(crate) const TOOL_RESULT_SETTLEMENT_PENDING: &str = "tool_result_settlement_pending";
 
+pub(crate) fn describe_message_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
+    let mut descriptor = describe_runtime_error(error);
+    if descriptor.domain == RuntimeErrorDomain::Storage
+        && matches!(
+            descriptor.code.as_str(),
+            "runtime_db_busy" | "runtime_db_locked" | "runtime_db_outcome_unknown"
+        )
+    {
+        // Only static storage labels, result codes, and outcome facts cross
+        // into message audit / failure artifacts, never raw SQLite or wrapper text.
+        descriptor.source_chain.clear();
+        if descriptor.safe_context.contains_key("missing_evidence") {
+            descriptor
+                .safe_context
+                .insert("call_site".into(), "message_processing".into());
+        }
+        descriptor.recovery_hint = Some(
+            "Check the original receipt, tool executions and external effects; do not resend without confirmation"
+                .into(),
+        );
+    }
+    descriptor
+}
+
 pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
     if let Some(rejection) = error.downcast_ref::<IdleInputRecoveryRejection>() {
         // Do not copy outer error contexts that may contain rejected evidence.
@@ -256,21 +282,7 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
     }
 
     // Transaction certainty wins over retryable domain errors retained underneath it.
-    let nested_persistence_failure = error
-        .downcast_ref::<PersistenceFailure>()
-        .or_else(|| {
-            error
-                .chain()
-                .find_map(|source| source.downcast_ref::<PersistenceFailure>())
-        })
-        .or_else(|| {
-            error
-                .chain()
-                .find_map(|source| {
-                    source.downcast_ref::<crate::runtime::TaskTransitionRetryExhausted>()
-                })
-                .and_then(|exhausted| exhausted.inner().downcast_ref::<PersistenceFailure>())
-        });
+    let nested_persistence_failure = holon_storage::persistence::persistence_failure(error);
     if let Some(failure) = nested_persistence_failure
         .filter(|failure| failure.certainty() == PersistenceCertainty::Indeterminate)
     {
@@ -793,13 +805,20 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
 
 fn runtime_db_failure_context(error: &AnyhowError) -> BTreeMap<String, String> {
     let mut context = BTreeMap::new();
-    if let Some(failure) = error.downcast_ref::<PersistenceFailure>() {
+    if let Some(failure) = holon_storage::persistence::persistence_failure(error) {
+        let certainty = match failure.certainty() {
+            PersistenceCertainty::DefinitelyNotCommitted => "definitely_not_committed",
+            PersistenceCertainty::Indeterminate => "indeterminate",
+        };
         context.insert("phase".into(), failure.phase().as_str().into());
+        context.insert("certainty".into(), certainty.into());
+        context.insert("persistence_certainty".into(), certainty.into());
         context.insert(
-            "certainty".into(),
-            match failure.certainty() {
-                PersistenceCertainty::DefinitelyNotCommitted => "definitely_not_committed",
-                PersistenceCertainty::Indeterminate => "indeterminate",
+            "attempt".into(),
+            if holon_storage::persistence::is_original_input_recovery_failure(error) {
+                "recovery"
+            } else {
+                "original"
             }
             .into(),
         );
@@ -809,6 +828,11 @@ fn runtime_db_failure_context(error: &AnyhowError) -> BTreeMap<String, String> {
         if let Some(table) = failure.table() {
             context.insert("table".into(), table.into());
         }
+    } else if !error
+        .chain()
+        .any(|source| source.is::<RuntimeDbRetryableError>())
+    {
+        context.insert("missing_evidence".into(), "no_transaction_marker".into());
     }
     if let Some(code) = crate::runtime_db::persistence::sqlite_extended_code(error) {
         context.insert("sqlite_code".into(), (code & 0xff).to_string());

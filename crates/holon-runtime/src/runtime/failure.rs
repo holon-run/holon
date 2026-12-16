@@ -1,6 +1,8 @@
 use super::*;
 use crate::provider::ProviderAttemptTimeline;
-use crate::runtime_error::{describe_runtime_error, RuntimeErrorContext, RuntimeErrorDescriptor};
+use crate::runtime_error::{
+    describe_message_error, RuntimeErrorContext, RuntimeErrorDescriptor, RuntimeErrorDomain,
+};
 use crate::types::{
     BriefRecord, FailureArtifact, FailureArtifactCategory, RuntimeFailureSummary, TranscriptEntry,
     TurnTerminalRecord,
@@ -256,7 +258,7 @@ impl RuntimeHandle {
         error: &anyhow::Error,
         context: RuntimeErrorContext,
     ) -> FailureArtifact {
-        let descriptor = describe_runtime_error(error);
+        let descriptor = describe_message_error(error);
         if let Some(timeline) = provider_attempt_timeline(error)
             .filter(|_| !crate::provider::is_dispatch_guard_rejected(error))
         {
@@ -272,7 +274,8 @@ impl RuntimeHandle {
 
         let mut artifact =
             Self::failure_artifact_for_runtime_error(message, failure_text, &descriptor, context);
-        if error.is::<crate::runtime_error::IdleInputRecoveryRejection>()
+        if descriptor.domain == RuntimeErrorDomain::Storage
+            || error.is::<crate::runtime_error::IdleInputRecoveryRejection>()
             || error.is::<crate::context::ContextPlanningError>()
             || crate::provider::is_dispatch_guard_rejected(error)
         {
@@ -340,7 +343,7 @@ impl RuntimeHandle {
             .as_str()
             .map(ToString::to_string)
             .unwrap_or_else(|| "message".to_string());
-        let descriptor = describe_runtime_error(error);
+        let descriptor = describe_message_error(error);
         let error_summary =
             Self::summarize_runtime_failure_error(&anyhow::anyhow!(descriptor.operator_message));
         format!(
@@ -402,7 +405,7 @@ impl RuntimeHandle {
             causation_id: message.causation_id.clone(),
             ..RuntimeErrorContext::default()
         };
-        let descriptor = describe_runtime_error(error);
+        let descriptor = describe_message_error(error);
         let mut failure_artifact = Self::failure_artifact(message, &failure_text, error, context);
         if descriptor.code == "provider_dispatch_rejected" {
             if descriptor

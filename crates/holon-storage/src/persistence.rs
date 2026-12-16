@@ -79,31 +79,90 @@ impl fmt::Display for PersistenceFailure {
 
 impl std::error::Error for PersistenceFailure {}
 
+// An `anyhow` context layer is visible to `anyhow::Error::downcast_ref` on the
+// owning error, but once a foreign `std::error::Error` takes ownership of that
+// `anyhow::Error` via `#[source]`, `Error::source` only exposes concrete error
+// nodes in the chain. Carry transaction certainty as a concrete chain node too
+// while re-attaching direct storage contexts so existing `downcast_ref` callers
+// see identical behavior.
+#[derive(Debug, thiserror::Error)]
+#[error("{failure}")]
+struct ChainedPersistenceFailure {
+    failure: PersistenceFailure,
+    #[source]
+    source: anyhow::Error,
+}
+
+/// Most specific transaction failure evidence attached to `error`, across both
+/// `anyhow` contexts and `std::error::Error::source` boundaries.
+///
+/// An inner `Indeterminate` failure always takes precedence over an outer
+/// `DefinitelyNotCommitted` rollback.
+pub fn persistence_failure(error: &anyhow::Error) -> Option<&PersistenceFailure> {
+    let direct = error.downcast_ref::<PersistenceFailure>();
+    if direct.is_some_and(|failure| failure.certainty == PersistenceCertainty::Indeterminate) {
+        return direct;
+    }
+    if let Some(indeterminate) = error.chain().find_map(|source| {
+        source
+            .downcast_ref::<ChainedPersistenceFailure>()
+            .map(|chained| &chained.failure)
+            .or_else(|| source.downcast_ref::<PersistenceFailure>())
+            .filter(|failure| failure.certainty == PersistenceCertainty::Indeterminate)
+    }) {
+        return Some(indeterminate);
+    }
+    direct.or_else(|| {
+        error.chain().find_map(|source| {
+            source
+                .downcast_ref::<ChainedPersistenceFailure>()
+                .map(|chained| &chained.failure)
+                .or_else(|| source.downcast_ref::<PersistenceFailure>())
+        })
+    })
+}
+
 /// Untagged errors carry no persistence guarantee.
 ///
 /// This describes one transaction attempt, not external effects in its callback,
 /// enqueue acceptance, or durability across an OS or power failure.
 pub fn persistence_certainty(error: &anyhow::Error) -> Option<PersistenceCertainty> {
-    error
-        .downcast_ref::<PersistenceFailure>()
-        .map(PersistenceFailure::certainty)
+    persistence_failure(error).map(PersistenceFailure::certainty)
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 struct OriginalInputRecoveryFailure {
     message: String,
+    #[source]
+    source: anyhow::Error,
+}
+
+pub fn is_original_input_recovery_failure(error: &anyhow::Error) -> bool {
+    error.is::<OriginalInputRecoveryFailure>()
+        || error
+            .chain()
+            .any(|source| source.is::<OriginalInputRecoveryFailure>())
 }
 
 pub fn mark_original_input_recovery_failure(error: anyhow::Error) -> anyhow::Error {
     let message = error.to_string();
-    error.context(OriginalInputRecoveryFailure { message })
+    let top_failure = persistence_failure(&error).cloned();
+    let direct_contexts = DirectStorageContexts::capture(&error);
+    let wrapped = direct_contexts.apply(anyhow::Error::new(OriginalInputRecoveryFailure {
+        message,
+        source: error,
+    }));
+    match top_failure {
+        Some(failure) => wrapped.context(failure),
+        None => wrapped,
+    }
 }
 
 /// Recovery transaction certainty cannot release the original business capsule.
 /// Its receipt/owner protocol must resolve that original attempt first.
 pub fn original_input_attempt_certainty(error: &anyhow::Error) -> Option<PersistenceCertainty> {
-    if error.is::<OriginalInputRecoveryFailure>() {
+    if is_original_input_recovery_failure(error) {
         None
     } else {
         persistence_certainty(error)
@@ -148,7 +207,7 @@ pub fn mark_persistence_failure(
         table: None,
         sqlite_extended_code: sqlite_extended_code(&error),
     };
-    error.context(failure)
+    wrap_persistence_failure(error, failure)
 }
 
 pub fn sqlite_extended_code(error: &anyhow::Error) -> Option<i32> {
@@ -165,12 +224,83 @@ pub(crate) fn attach_write_context(
     operation: &'static str,
     table: &'static str,
 ) -> anyhow::Error {
-    let Some(mut failure) = error.downcast_ref::<PersistenceFailure>().cloned() else {
+    let Some(mut failure) = persistence_failure(&error).cloned() else {
         return error;
     };
     failure.operation.get_or_insert(operation);
     failure.table.get_or_insert(table);
-    error.context(failure)
+    wrap_persistence_failure(error, failure)
+}
+
+fn should_embed_chained_failure(error: &anyhow::Error, failure: &PersistenceFailure) -> bool {
+    failure.certainty == PersistenceCertainty::Indeterminate
+        || matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(_, _))
+        )
+        || error.is::<crate::RuntimeDbRetryableError>()
+        || error.is::<crate::RuntimeStateTransitionConflict>()
+        || error.chain().any(|source| {
+            source.is::<ChainedPersistenceFailure>() || source.is::<OriginalInputRecoveryFailure>()
+        })
+}
+
+struct DirectStorageContexts {
+    sqlite: Option<rusqlite::Error>,
+    retryable: Option<crate::RuntimeDbRetryableError>,
+    conflict: Option<crate::RuntimeStateTransitionConflict>,
+    reprepare: Option<crate::ReaderReprepareRequested>,
+}
+
+impl DirectStorageContexts {
+    fn capture(original: &anyhow::Error) -> Self {
+        let sqlite = match original.downcast_ref::<rusqlite::Error>() {
+            Some(rusqlite::Error::SqliteFailure(code, message)) => {
+                Some(rusqlite::Error::SqliteFailure(*code, message.clone()))
+            }
+            _ => None,
+        };
+        Self {
+            sqlite,
+            retryable: original
+                .downcast_ref::<crate::RuntimeDbRetryableError>()
+                .cloned(),
+            conflict: original
+                .downcast_ref::<crate::RuntimeStateTransitionConflict>()
+                .cloned(),
+            reprepare: original
+                .downcast_ref::<crate::ReaderReprepareRequested>()
+                .cloned(),
+        }
+    }
+
+    fn apply(self, mut target: anyhow::Error) -> anyhow::Error {
+        if let Some(sqlite) = self.sqlite {
+            target = target.context(sqlite);
+        }
+        if let Some(retryable) = self.retryable {
+            target = target.context(retryable);
+        }
+        if let Some(conflict) = self.conflict {
+            target = target.context(conflict);
+        }
+        if let Some(reprepare) = self.reprepare {
+            target = target.context(reprepare);
+        }
+        target
+    }
+}
+
+fn wrap_persistence_failure(error: anyhow::Error, failure: PersistenceFailure) -> anyhow::Error {
+    if !should_embed_chained_failure(&error, &failure) {
+        return error.context(failure);
+    }
+    let direct_contexts = DirectStorageContexts::capture(&error);
+    let chained = direct_contexts.apply(anyhow::Error::new(ChainedPersistenceFailure {
+        failure: failure.clone(),
+        source: error,
+    }));
+    chained.context(failure)
 }
 
 #[cfg(test)]

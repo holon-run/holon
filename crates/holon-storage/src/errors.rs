@@ -6,7 +6,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RuntimeDbRetryableError {
     operation: &'static str,
     path: PathBuf,
