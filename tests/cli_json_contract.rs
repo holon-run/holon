@@ -2429,17 +2429,38 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
         response.json().expect("decode search response")
     };
 
+    // Index freshness advances while the local daemon indexes in the background,
+    // so parity comparisons ignore that volatile block and assert it separately.
+    let stable_payload = |mut value: Value| -> Value {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("index_status");
+            object.remove("index_status_by_agent");
+        }
+        value
+    };
+
     let http_default = http_search(json!({"query": query}));
     let cli_auto = run_json_with_env(&home, &["memory", "search", query], &envs);
-    assert_eq!(cli_auto, http_default, "auto output should match HTTP");
+    assert_eq!(
+        stable_payload(cli_auto.clone()),
+        stable_payload(http_default.clone()),
+        "auto output should match HTTP"
+    );
     let cli_json = run_json_with_env(
         &home,
         &["memory", "search", query, "--output", "json"],
         &envs,
     );
-    assert_eq!(cli_json, http_default, "json output should match HTTP");
+    assert_eq!(
+        stable_payload(cli_json),
+        stable_payload(http_default),
+        "json output should match HTTP"
+    );
     assert!(cli_auto.get("results").is_some());
-    assert!(cli_auto.get("index_status").is_some());
+    assert!(cli_auto
+        .get("index_status")
+        .and_then(Value::as_object)
+        .is_some());
     assert!(cli_auto.get("index_status_by_agent").is_none());
 
     let http_agent = http_search(json!({"query": query, "agent_ids": ["main"]}));
@@ -2448,7 +2469,11 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
         &["memory", "search", query, "--agent", "main"],
         &envs,
     );
-    assert_eq!(cli_agent, http_agent);
+    assert_eq!(
+        stable_payload(cli_agent),
+        stable_payload(http_agent),
+        "agent filter output should match HTTP"
+    );
 
     let mut command = isolated_holon_command(&home);
     for (key, value) in envs {
@@ -2485,7 +2510,11 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
         ],
         &envs,
     );
-    assert_eq!(cli_filtered, http_filtered);
+    assert_eq!(
+        stable_payload(cli_filtered.clone()),
+        stable_payload(http_filtered),
+        "filtered output should match HTTP"
+    );
     assert_eq!(cli_filtered["limit"], 5);
 
     let mut command = isolated_holon_command(&home);
