@@ -1,8 +1,8 @@
 mod support;
 
-use anyhow::{bail, Context, Result};
+use anyhow::Result;
 use holon::{
-    client::{LocalClient, LocalHttpError},
+    client::{http_dto::SlimAgentDto, LocalClient, LocalHttpError},
     config::ControlAuthMode,
     tail::{observe, TailOptions},
     types::{
@@ -146,22 +146,22 @@ fn records(output: &[u8]) -> Vec<Value> {
         .collect()
 }
 
-const OBSERVER_READ_BUDGET: Duration = Duration::from_secs(3);
 const COMPACT_OBSERVER_PATH: &str = "/api/agents/default?detail=compact";
 
-fn is_target_compact_get(url: &reqwest::Url) -> bool {
-    url.path() == "/api/agents/default" && url.query() == Some("detail=compact")
+#[derive(Clone, Copy)]
+struct ObserverReadRetry {
+    budget: Duration,
+    backoff: Duration,
 }
+
+const OBSERVER_READ_RETRY: ObserverReadRetry = ObserverReadRetry {
+    budget: Duration::from_secs(3),
+    backoff: Duration::from_millis(20),
+};
 
 /// Only HTTP 503 with `retryable=true` and code `runtime_db_busy` on the
 /// target compact GET is a transient observer publication window.
-fn is_retryable_compact_busy_payload(status: reqwest::StatusCode, payload: &Value) -> bool {
-    status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-        && payload.get("code").and_then(Value::as_str) == Some("runtime_db_busy")
-        && payload.get("retryable").and_then(Value::as_bool) == Some(true)
-}
-
-fn is_retryable_compact_busy_error(error: &anyhow::Error) -> bool {
+fn is_retryable_compact_busy(error: &anyhow::Error) -> bool {
     error.downcast_ref::<LocalHttpError>().is_some_and(|http| {
         http.path == COMPACT_OBSERVER_PATH
             && http.status_code == 503
@@ -170,84 +170,81 @@ fn is_retryable_compact_busy_error(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Sleep one retry backoff before another read. Returns false once the shared
+/// deadline is reached or the backoff would cross it, so callers return the
+/// last busy error instead of issuing another request.
+async fn wait_before_retry(deadline: Instant, backoff: Duration) -> bool {
+    if Instant::now() + backoff >= deadline {
+        return false;
+    }
+    sleep(backoff).await;
+    Instant::now() < deadline
+}
+
 /// Bounded readiness read for the compact observer endpoint. Only retryable
 /// `runtime_db_busy` 503 responses on the compact GET are retried; other
 /// endpoints, error codes, statuses, or `retryable=false` fail immediately.
-async fn get_observer_read_ready(
-    http: &reqwest::Client,
-    base: &str,
-    path_and_query: &str,
+async fn get_observer_read_ready_until(
+    client: &LocalClient,
+    deadline: Instant,
+    backoff: Duration,
     phase: &str,
-) -> Result<Value> {
-    let url = reqwest::Url::parse(&format!("{base}{path_and_query}"))
-        .with_context(|| format!("{phase}: parse observer read URL"))?;
-    let target_compact_get = is_target_compact_get(&url);
+) -> Result<SlimAgentDto> {
     let started = Instant::now();
-    let deadline = started + OBSERVER_READ_BUDGET;
     let mut attempts = 0usize;
-    let mut last_busy: Option<(u16, Value)> = None;
+    let mut last_busy: Option<anyhow::Error> = None;
     loop {
         attempts += 1;
-        let request = http.get(url.clone()).bearer_auth("test-token").send();
-        let outcome = tokio::time::timeout_at(deadline, async {
-            let response = request.await?;
-            let status = response.status();
-            let bytes = response.bytes().await?;
-            Ok::<_, reqwest::Error>((status, bytes))
-        })
-        .await;
-        let (status, bytes) = match outcome {
-            Ok(Ok((status, bytes))) => (status, bytes),
-            Ok(Err(error)) => {
-                return Err(error).with_context(|| {
-                    format!("{phase}: observer GET {path_and_query} attempt {attempts} failed")
-                });
+        match tokio::time::timeout_at(deadline, client.get_agent_compact("default")).await {
+            Ok(Ok(compact)) => {
+                eprintln!(
+                    "[{phase}] observer compact read succeeded after {attempts} attempt(s) in {:?}",
+                    started.elapsed()
+                );
+                return Ok(compact);
             }
+            Ok(Err(error)) if is_retryable_compact_busy(&error) => {
+                last_busy = Some(error);
+                if !wait_before_retry(deadline, backoff).await {
+                    return Err(last_busy.take().expect("last busy error recorded"));
+                }
+            }
+            Ok(Err(error)) => return Err(error),
             Err(_) => match last_busy.take() {
-                Some((status, payload)) => bail!(
-                    "{phase} observer GET {path_and_query} failed: HTTP {status} {payload}"
-                ),
-                None => bail!(
-                    "{phase} observer GET {path_and_query} timed out after {attempts} attempt(s) in {:?}",
+                Some(error) => return Err(error),
+                None => anyhow::bail!(
+                    "{phase} compact observer read timed out after {attempts} attempt(s) in {:?}",
                     started.elapsed()
                 ),
             },
-        };
-        let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        if status.is_success() {
-            eprintln!(
-                "[{phase}] observer GET {path_and_query} succeeded after {attempts} attempt(s) in {:?}",
-                started.elapsed()
-            );
-            return Ok(payload);
         }
-        let retryable = target_compact_get && is_retryable_compact_busy_payload(status, &payload);
-        if !retryable || Instant::now() >= deadline {
-            bail!(
-                "{phase} observer GET {path_and_query} failed: HTTP {} {payload}",
-                status.as_u16()
-            );
-        }
-        last_busy = Some((status.as_u16(), payload));
-        sleep(Duration::from_millis(20)).await;
     }
+}
+
+async fn get_observer_read_ready(
+    client: &LocalClient,
+    retry: ObserverReadRetry,
+    phase: &str,
+) -> Result<SlimAgentDto> {
+    get_observer_read_ready_until(client, Instant::now() + retry.budget, retry.backoff, phase).await
 }
 
 /// Bounded compact readiness read before a read-only tail observation, plus
 /// a bounded retry if the observation's own first compact read still lands
 /// inside the same retryable `runtime_db_busy` window. The observation keeps
-/// its own timeout and assertions; only the target compact GET retries.
+/// its own timeout and assertions; only the target compact GET retries. The
+/// deadline is shared across the pre-read and every observation retry, and is
+/// rechecked after each backoff before another observation is started.
 async fn observe_when_observer_ready(
-    http: &reqwest::Client,
-    base: &str,
     client: &LocalClient,
     options: &TailOptions,
     output: &mut Vec<u8>,
+    retry: ObserverReadRetry,
     phase: &str,
-) -> Result<Value> {
+) -> Result<SlimAgentDto> {
     let started = Instant::now();
-    let deadline = started + OBSERVER_READ_BUDGET;
-    let compact = get_observer_read_ready(http, base, COMPACT_OBSERVER_PATH, phase).await?;
+    let deadline = started + retry.budget;
+    let compact = get_observer_read_ready_until(client, deadline, retry.backoff, phase).await?;
     let mut attempts = 0usize;
     loop {
         attempts += 1;
@@ -260,12 +257,14 @@ async fn observe_when_observer_ready(
                 );
                 return Ok(compact);
             }
-            Err(error) if is_retryable_compact_busy_error(&error) && Instant::now() < deadline => {
+            Err(error) if is_retryable_compact_busy(&error) => {
                 eprintln!(
-                    "[{phase}] tail observation attempt {attempts} hit retryable compact observer busy in {:?}; retrying",
+                    "[{phase}] tail observation attempt {attempts} hit retryable compact observer busy in {:?}; backoff",
                     started.elapsed()
                 );
-                sleep(Duration::from_millis(20)).await;
+                if !wait_before_retry(deadline, retry.backoff).await {
+                    return Err(error);
+                }
             }
             Err(error) => return Err(error),
         }
@@ -834,21 +833,19 @@ async fn wait_for_final_brief_updates_tail_runtime_status_last_brief_at_across_r
         .expect("WaitFor(final) brief should be committed");
     assert!(wait_brief.created_at > prior_brief.created_at);
 
-    let observer_http = reqwest::Client::builder().no_proxy().build()?;
     let client = LocalClient::remote(host.config().as_ref().clone(), base.clone(), "test-token")?;
     let mut output = Vec::new();
     let original_compact = observe_when_observer_ready(
-        &observer_http,
-        &base,
         &client,
         &options(),
         &mut output,
+        OBSERVER_READ_RETRY,
         "original-host",
     )
     .await?;
     assert_eq!(
-        original_compact.pointer("/agent/last_brief_at"),
-        Some(&json!(wait_brief.created_at)),
+        serde_json::to_value(original_compact.agent.last_brief_at)?,
+        json!(wait_brief.created_at),
         "original host compact read should carry the committed brief timestamp"
     );
 
@@ -887,17 +884,16 @@ async fn wait_for_final_brief_updates_tail_runtime_status_last_brief_at_across_r
         "test-token",
     )?;
     let reopened_compact = observe_when_observer_ready(
-        &observer_http,
-        &reopened_base,
         &reopened_client,
         &options(),
         &mut output,
+        OBSERVER_READ_RETRY,
         "reopened-host",
     )
     .await?;
     assert_eq!(
-        reopened_compact.pointer("/agent/last_brief_at"),
-        Some(&json!(wait_brief.created_at)),
+        serde_json::to_value(reopened_compact.agent.last_brief_at)?,
+        json!(wait_brief.created_at),
         "reopened host compact read should carry the committed brief timestamp"
     );
     let reopened_lines = records(&output);
@@ -915,8 +911,44 @@ async fn wait_for_final_brief_updates_tail_runtime_status_last_brief_at_across_r
     Ok(())
 }
 
+fn handshake_ok_body() -> Value {
+    json!({
+        "ok": true,
+        "capabilities": ["agents.conversation-read.v1"],
+    })
+}
+
 fn compact_ok_body(last_brief_at: &str) -> Value {
-    json!({"agent": {"last_brief_at": last_brief_at}})
+    json!({
+        "identity": {
+            "agent_id": "default",
+            "status": "active",
+            "is_default_agent": true,
+        },
+        "agent": {
+            "id": "default",
+            "status": "awake_idle",
+            "sleeping_until": null,
+            "current_run_id": null,
+            "pending": 0,
+            "last_wake_reason": null,
+            "last_brief_at": last_brief_at,
+        },
+        "model": {
+            "source": "runtime_default",
+            "runtime_default_model": "example-provider@default/example-model",
+            "effective_model": "example-provider@default/example-model",
+        },
+        "closure": {
+            "outcome": "completed",
+            "runtime_posture": "awake",
+        },
+    })
+}
+
+fn observer_client(observer: &scripted_observer::ScriptedObserver) -> Result<LocalClient> {
+    let config = support::TestConfigBuilder::new().build();
+    LocalClient::remote(config.config().clone(), observer.base.clone(), "test-token")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -929,18 +961,12 @@ async fn compact_observer_readiness_retries_late_transient_busy_within_budget() 
         scripted_observer::ScriptedReply::ok(compact_ok_body("2026-12-15T20:00:00Z")),
     )
     .await?;
-    let http = reqwest::Client::builder().no_proxy().build()?;
+    let client = observer_client(&observer)?;
     let started = Instant::now();
-    let payload = get_observer_read_ready(
-        &http,
-        &observer.base,
-        COMPACT_OBSERVER_PATH,
-        "late-recovery",
-    )
-    .await?;
+    let compact = get_observer_read_ready(&client, OBSERVER_READ_RETRY, "late-recovery").await?;
     let elapsed = started.elapsed();
     assert_eq!(
-        payload["agent"]["last_brief_at"],
+        serde_json::to_value(compact.agent.last_brief_at)?,
         json!("2026-12-15T20:00:00Z")
     );
     assert_eq!(observer.request_count(COMPACT_OBSERVER_PATH), 3);
@@ -949,7 +975,7 @@ async fn compact_observer_readiness_retries_late_transient_busy_within_budget() 
         "late recovery must succeed past the 1990ms observe read deadline: {elapsed:?}"
     );
     assert!(
-        elapsed < OBSERVER_READ_BUDGET,
+        elapsed < OBSERVER_READ_RETRY.budget,
         "late recovery must stay within the 3s budget: {elapsed:?}"
     );
     Ok(())
@@ -959,27 +985,26 @@ async fn compact_observer_readiness_retries_late_transient_busy_within_budget() 
 async fn compact_observer_readiness_exhaustion_preserves_runtime_db_busy() -> Result<()> {
     let observer =
         scripted_observer::spawn(Vec::new(), scripted_observer::ScriptedReply::busy()).await?;
-    let http = reqwest::Client::builder().no_proxy().build()?;
+    let client = observer_client(&observer)?;
     let started = Instant::now();
-    let error = get_observer_read_ready(
-        &http,
-        &observer.base,
-        COMPACT_OBSERVER_PATH,
-        "sustained-busy",
-    )
-    .await
-    .expect_err("sustained busy must fail after the bounded budget");
-    let message = format!("{error:#}");
-    assert!(message.contains("HTTP 503"), "{message}");
-    assert!(message.contains("runtime_db_busy"), "{message}");
+    let error = get_observer_read_ready(&client, OBSERVER_READ_RETRY, "sustained-busy")
+        .await
+        .expect_err("sustained busy must fail after the bounded budget");
+    let http = error
+        .downcast_ref::<LocalHttpError>()
+        .expect("exhaustion must preserve the typed busy error");
+    assert_eq!(http.path, COMPACT_OBSERVER_PATH);
+    assert_eq!(http.status_code, 503);
+    assert_eq!(http.code.as_deref(), Some("runtime_db_busy"));
+    assert_eq!(http.retryable, Some(true));
     assert!(observer.request_count(COMPACT_OBSERVER_PATH) > 1);
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= OBSERVER_READ_BUDGET - Duration::from_millis(200),
+        elapsed >= OBSERVER_READ_RETRY.budget - Duration::from_millis(200),
         "retry must consume the bounded budget: {elapsed:?}"
     );
     assert!(
-        elapsed <= OBSERVER_READ_BUDGET + Duration::from_secs(1),
+        elapsed <= OBSERVER_READ_RETRY.budget + Duration::from_secs(1),
         "retry must stay within the 3s budget: {elapsed:?}"
     );
     Ok(())
@@ -987,7 +1012,6 @@ async fn compact_observer_readiness_exhaustion_preserves_runtime_db_busy() -> Re
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compact_observer_readiness_rejects_non_retryable_and_non_target_gets() -> Result<()> {
-    let http = reqwest::Client::builder().no_proxy().build()?;
     let cases = [
         (
             "503 retryable=false runtime_db_busy",
@@ -1011,15 +1035,16 @@ async fn compact_observer_readiness_rejects_non_retryable_and_non_target_gets() 
     for (label, reply, expected_status, expected_code) in cases {
         let observer =
             scripted_observer::spawn(vec![reply], scripted_observer::ScriptedReply::busy()).await?;
-        let error = get_observer_read_ready(&http, &observer.base, COMPACT_OBSERVER_PATH, label)
+        let client = observer_client(&observer)?;
+        let error = get_observer_read_ready(&client, OBSERVER_READ_RETRY, label)
             .await
             .expect_err(label);
-        let message = format!("{error:#}");
-        assert!(
-            message.contains(&format!("HTTP {expected_status}")),
-            "{label}: {message}"
-        );
-        assert!(message.contains(expected_code), "{label}: {message}");
+        let http = error
+            .downcast_ref::<LocalHttpError>()
+            .unwrap_or_else(|| panic!("{label}: expected typed LocalHttpError"));
+        assert_eq!(http.path, COMPACT_OBSERVER_PATH, "{label}");
+        assert_eq!(http.status_code, expected_status, "{label}");
+        assert_eq!(http.code.as_deref(), Some(expected_code), "{label}");
         assert_eq!(
             observer.request_count(COMPACT_OBSERVER_PATH),
             1,
@@ -1027,14 +1052,38 @@ async fn compact_observer_readiness_rejects_non_retryable_and_non_target_gets() 
         );
     }
 
-    let observer =
-        scripted_observer::spawn(Vec::new(), scripted_observer::ScriptedReply::busy()).await?;
-    let error = get_observer_read_ready(&http, &observer.base, "/api/handshake", "non-target")
-        .await
-        .expect_err("non-target GET must not retry retryable busy responses");
-    let message = format!("{error:#}");
-    assert!(message.contains("HTTP 503"), "{message}");
-    assert!(message.contains("runtime_db_busy"), "{message}");
+    // A non-target GET on the real observation path receives the same
+    // retryable busy response and must fail without retry.
+    let observer = scripted_observer::spawn(
+        vec![
+            scripted_observer::ScriptedReply::ok(compact_ok_body("2026-12-15T20:00:00Z")),
+            scripted_observer::ScriptedReply::busy(),
+        ],
+        scripted_observer::ScriptedReply::busy(),
+    )
+    .await?;
+    let client = observer_client(&observer)?;
+    let mut output = Vec::new();
+    let error = observe_when_observer_ready(
+        &client,
+        &options(),
+        &mut output,
+        OBSERVER_READ_RETRY,
+        "non-target",
+    )
+    .await
+    .expect_err("non-target GET must not retry retryable busy responses");
+    let http = error
+        .downcast_ref::<LocalHttpError>()
+        .expect("non-target failure must preserve the typed error");
+    assert_eq!(http.path, "/api/handshake");
+    assert_eq!(http.status_code, 503);
+    assert_eq!(http.code.as_deref(), Some("runtime_db_busy"));
+    assert_eq!(
+        observer.request_count(COMPACT_OBSERVER_PATH),
+        1,
+        "only the pre-read compact GET is requested"
+    );
     assert_eq!(
         observer.request_count("/api/handshake"),
         1,
@@ -1044,32 +1093,56 @@ async fn compact_observer_readiness_rejects_non_retryable_and_non_target_gets() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compact_observer_readiness_does_not_mask_divergent_timestamp() -> Result<()> {
+async fn observe_when_observer_ready_returns_busy_without_retrying_past_deadline() -> Result<()> {
+    let retry = ObserverReadRetry {
+        budget: Duration::from_millis(1000),
+        backoff: Duration::from_millis(800),
+    };
+    let observer = scripted_observer::spawn(
+        vec![
+            scripted_observer::ScriptedReply::ok(compact_ok_body("2026-12-15T20:00:00Z")),
+            scripted_observer::ScriptedReply::ok(handshake_ok_body()),
+            scripted_observer::ScriptedReply::busy_with(Duration::from_millis(300)),
+        ],
+        scripted_observer::ScriptedReply::busy(),
+    )
+    .await?;
+    let client = observer_client(&observer)?;
+    let mut output = Vec::new();
+    let error =
+        observe_when_observer_ready(&client, &options(), &mut output, retry, "cross-deadline")
+            .await
+            .expect_err("a busy observation whose backoff crosses the deadline must fail");
+    let http = error
+        .downcast_ref::<LocalHttpError>()
+        .expect("deadline expiry must preserve the last typed busy error");
+    assert_eq!(http.path, COMPACT_OBSERVER_PATH);
+    assert_eq!(http.status_code, 503);
+    assert_eq!(http.code.as_deref(), Some("runtime_db_busy"));
+    assert_eq!(http.retryable, Some(true));
+    assert_eq!(
+        observer.request_count(COMPACT_OBSERVER_PATH),
+        2,
+        "no observation retry may start after the backoff crosses the shared deadline"
+    );
+    assert_eq!(observer.request_count("/api/handshake"), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_observer_readiness_preserves_observed_timestamp() -> Result<()> {
     let wrong_timestamp = "2000-01-01T00:00:00Z";
     let observer = scripted_observer::spawn(
         vec![scripted_observer::ScriptedReply::busy()],
         scripted_observer::ScriptedReply::ok(compact_ok_body(wrong_timestamp)),
     )
     .await?;
-    let http = reqwest::Client::builder().no_proxy().build()?;
-    let payload = get_observer_read_ready(
-        &http,
-        &observer.base,
-        COMPACT_OBSERVER_PATH,
-        "wrong-timestamp",
-    )
-    .await?;
+    let client = observer_client(&observer)?;
+    let compact = get_observer_read_ready(&client, OBSERVER_READ_RETRY, "wrong-timestamp").await?;
     assert_eq!(observer.request_count(COMPACT_OBSERVER_PATH), 2);
-    assert_eq!(payload["agent"]["last_brief_at"], json!(wrong_timestamp));
-    let timestamp_assertion = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        assert_eq!(
-            payload["agent"]["last_brief_at"],
-            json!("2026-12-15T20:00:00Z")
-        );
-    }));
-    assert!(
-        timestamp_assertion.is_err(),
-        "a divergent last_brief_at must still fail the timestamp assertion"
+    assert_eq!(
+        serde_json::to_value(compact.agent.last_brief_at)?,
+        json!(wrong_timestamp)
     );
     Ok(())
 }
