@@ -432,6 +432,7 @@ export function QuickSwitcherModal({
   displayNameById,
   briefReadStateByAgentId,
   recentAgentIds,
+  rosterActivityByAgentId,
   currentAgentId,
   onAgentPage,
   onSelectAgent,
@@ -602,6 +603,7 @@ export function QuickSwitcherModal({
         displayNameById,
         briefReadStateByAgentId,
         recentAgentIds,
+        rosterActivityByAgentId,
         currentAgentId,
         commands,
         formatViaLabel: (parentName) => t("app.viaAgent", { name: parentName }),
@@ -615,6 +617,7 @@ export function QuickSwitcherModal({
       foldedByRootId,
       query,
       recentAgentIds,
+      rosterActivityByAgentId,
       t,
     ],
   );
