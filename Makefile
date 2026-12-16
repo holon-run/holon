@@ -1,5 +1,5 @@
 
-.PHONY: help web web-ci api-sdk app-sdk app-sdk-test android-sdk-test android-sdk-integration-test conversation-sdk-ci macos-menu-test macos-menu-package transport-types transport-types-check transport-types-kotlin-check snapshots-check snapshots-refresh build all test test-crates test-shard test-resource-lint test-concurrent test-concurrent-repeat test-live test-live-openai test-live-anthropic test-live-codex test-live-xai test-live-images test-live-runtime validate-agent-templates validate-connectors docker-build docker-smoke docker-e2e docker-e2e-bootstrap docker-e2e-scheduler-required docker-e2e-scheduler-live-canary docker-e2e-validate docker-live-acceptance fmt fmt-check lint check ci run clean
+.PHONY: help web web-ci api-sdk app-sdk app-sdk-test android-sdk-test android-sdk-integration-test conversation-sdk-ci macos-menu-test macos-menu-package transport-types transport-types-check transport-types-kotlin-check snapshots-check snapshots-refresh build all test test-crates test-shard test-resource-lint test-concurrent test-concurrent-repeat test-live test-live-openai test-live-anthropic test-live-codex test-live-xai test-live-images test-live-runtime validate-agent-templates validate-connectors validate-exclusive-event-contract docker-build docker-smoke docker-e2e docker-e2e-bootstrap docker-e2e-scheduler-required docker-e2e-scheduler-live-canary docker-e2e-validate docker-live-acceptance fmt fmt-check lint check ci run clean
 
 PYTHON ?= python3
 
@@ -10,6 +10,10 @@ validate-agent-templates: ## Validate checked-in agent templates without Rust (P
 validate-connectors: ## Validate checked-in connector catalog without Rust (Python 3.11+)
 	$(PYTHON) scripts/validate-connectors-test.py
 	$(PYTHON) scripts/validate-connectors.py
+
+validate-exclusive-event-contract: ## Validate exclusive event source contract v1 vectors offline (Python 3.11+)
+	$(PYTHON) scripts/validate-exclusive-event-contract-test.py
+	$(PYTHON) scripts/validate-exclusive-event-contract.py
 
 ANDROID_DIR := apps/android
 WEB_DIR := web-gui/app

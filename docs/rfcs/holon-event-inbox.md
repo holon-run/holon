@@ -6,6 +6,8 @@ issue:
   - 4612
   - 4772
   - 4913
+  - 5471
+  - 5472
 ---
 
 # RFC: Holon Event Inbox and Coalesced External Ingress
@@ -778,6 +780,137 @@ request body is:
 
 ---
 
+## Exclusive Single-Consumer Streams, Staging, and Fan-Out (#5471 / #5472)
+
+For exclusive single-consumer MCP sources (Telegram Bot API `getUpdates`,
+Feishu/Lark live long connection), `inbox.db` separates **stream-level
+collection durability** from **per-subscription delivery and ACK**, synchronized
+with the wire contract in
+[MCP Event Plugin Contract — Exclusive Single-Consumer Event Sources](./mcp-event-plugin-contract.md#exclusive-single-consumer-event-sources-contract-v1-5471--5472).
+
+Existing replayable sources—Tier 1 Inbox Webhooks, ordinary per-binding
+`events/poll` subscriptions, and GitHub `shared_poll`—continue using their
+existing `ingest_poll_page` / per-binding paths unchanged. `inbox_entries`
+remains strictly single-layer and per-agent; this extension introduces no
+separate daemon, no EventBus, no global historical event log, and no legacy
+cursor migration.
+
+### 1. Logical `inbox.db` Tables for Exclusive Streams
+
+Alongside existing `inbox_bindings`, `inbox_entries`, `inbox_payloads`, and
+`inbox_dedup_tombstones`, exclusive streams add four bounded staging/durability
+tables inside `inbox.db` (implemented in `#5474`):
+
+| Table | Primary Key / Fence | Purpose & Invariant |
+| :--- | :--- | :--- |
+| `inbox_source_streams` | `stream_key` | Holds `exclusive_host_key`, `trusted_provider_id`, `recovery_mode` (`offset` \| `live_only`), `intake_scope_digest`, monotonic `stream_generation`, `committed_cursor` (nullable), `last_committed_seq`, bounded staging counters (`pending_delivery_count`, `pending_payload_bytes`), and sanitized `gap_detected` / `last_gap_*` state. |
+| `inbox_source_dedup` | `(stream_key, source_event_id)` | Source-level deduplication tombstones recording `payload_sha256`, `source_seq`, `conflict_quarantined`, `received_at`, and `expires_at`. Written even when zero subscriptions match a collected event so redelivery never recomputes targets for later subscriptions. |
+| `inbox_source_events` | `(stream_key, source_seq)` | Bounded staging storage for `source_event_id`, `event_type`, `occurred_at`, `payload_blob`, `payload_bytes`, `entity_key`, `operation_key`, and normalized hints—stored **only** when at least one pending delivery target exists, and deleted immediately once all pending deliveries for that `source_seq` settle. |
+| `inbox_source_pending_deliveries` | `(stream_key, source_seq, binding_id, binding_generation)` | Frozen authorized target snapshot per committed source event, holding `owner_agent_id`, `event_name`, projected descriptor hints, and retry/backoff metadata. Drained per binding in ascending `source_seq` order into `inbox_entries`. |
+
+### 2. End-to-End State Machine & Lifecycle Transitions
+
+```mermaid
+flowchart TD
+    R["1. Resolve (events/resolve)\nZero consumption side effects"] -->|"valid v1 + verified identity"| L["2. Exclusive Lease (Source Host)\n1 daemon lease per exclusive_host_key"]
+    R -->|"missing/wrong version/invalid route/identity fail"| F1["Fail Closed\nStop & diagnose; no legacy worker"]
+    L -->|"incompatible recovery or intakeScopeDigest"| F2["Reject: source_conflict\nNo 2nd consumer; no grant merge"]
+    L -->|"lease acquired / compatible attach"| C["3. Collect & Atomic Source Commit (Tx #1)\nFreeze batch cut-point snapshot"]
+    C -->|"stale stream_generation"| F3["Fence & Reject\nDiscard late batch; keep committed_cursor"]
+    C -->|"staging capacity full (offset)"| BP1["Backpressure Pause\nDo NOT advance committed_cursor"]
+    C -->|"staging capacity full (live_only)"| BP2["Preserve Pending + Record Gap\nhost_backpressure_overflow"]
+    C -->|"Tx #1 committed"| D["4. Per-Target Ordered Drain (Tx #2)\nRe-verify agent, gen, grant, receive, quota"]
+    D -->|"target quota full"| Q["Degrade Slow Target Only\nRetain pending order; healthy targets continue"]
+    D -->|"binding deleted / revoked / re-gen / agent stopped"| INV["Invalidate Old-Gen Pending Rows\nNever hand off to new gen; GC payload if settled"]
+    D -->|"Tx #2 committed"| A["5. Independent Read & ACK\nPer-agent wake gate & acked_at"]
+    A -->|"never mutates committed_cursor or peer bindings"| A
+```
+
+State transitions across normal operation and failure/control boundaries:
+
+| Trigger / Transition | Required Runtime & `inbox.db` Behavior |
+| :--- | :--- |
+| **Subscription add (batch cut point)** | After `events/resolve` succeeds and attaches to a compatible `stream_key`, the new `(binding_id, binding_generation)` enters the frozen participant set starting on the **next** collection batch. Previously committed events are never replayed to it. |
+| **Filter / argument edit** | Bumps `inbox_bindings.generation` (`g -> g + 1`) and compiles a new `RoutePredicate`. Pending deliveries tagged with generation `g` are invalidated and never transferred to `g + 1`; generation `g + 1` begins matching from the next batch cut point. |
+| **Pause (`paused`)** | Excluded from future batch cut points; Tx #2 stops draining its pending rows while paused (without deleting committed pending rows or blocking healthy peers). Resuming re-enables ordered draining of retained pending rows and rejoins future batch cut points. |
+| **Revoke / Remove / Agent `Stopped` or `Deleting`** | Immediately fences `binding_generation` and invalidates all pending delivery rows for that `(binding_id, generation)` (never transferring them to another agent or new generation). When the last active binding on a `stream_key` exits, the Source Host stops the collector cleanly. Deleting the first binding that created the lease does **not** stop the host while other active bindings remain. |
+| **Source Host replace / hot reload** | Holon MUST confirm the prior collector has stopped before starting a replacement; if stop cannot be confirmed, it refuses to open a concurrent consumer. The replacement increments `stream_generation` in `inbox_source_streams`; any late result carrying an older `stream_generation` is rejected by Tx #1. |
+| **Crash before Tx #1 commits** | `committed_cursor` is unchanged. For `offset` (Telegram), restart calls `events/collect` with the prior committed cursor and receives the unconfirmed updates without loss. For `live_only` (Feishu), unpersisted live events cannot be replayed; restart starts a new plugin epoch and reports an explicit `process_restart` gap (`replayable: false`). |
+| **Crash after Tx #1 commits, before Tx #2 settles all targets** | `committed_cursor`, `inbox_source_dedup`, `inbox_source_events`, and unsettled `inbox_source_pending_deliveries` survive in `inbox.db`. Restart drains only unsettled targets (e.g., if Agent A delivered and Agent B was full or mid-crash, restart drains only B in `source_seq` order). Redelivery of an already-committed `source_event_id` hits `inbox_source_dedup` and does not rebuild targets. |
+| **Crash after Tx #2 commits, before wake discharge** | Handled by the existing `eligible_wake_position > discharged_position` wake bridge recovery; Agent A's `inbox_entries` row is protected by `(binding_id, binding_generation, external_event_id)` dedup tombstone. |
+
+### 3. Batch Cut Points, Bounds, Capacity Exhaustion, and Gap Semantics
+
+1. **Batch cut point & zero-match commit**:
+   - Each collection batch evaluates events strictly against the active,
+     authorized binding snapshot captured at the batch cut point (applying the
+     full 5-condition authorization intersection defined in
+     [MCP Event Plugin Contract](./mcp-event-plugin-contract.md#5-bounded-generic-routing-predicates--authorization-intersection)).
+   - If a collected event matches **zero** subscriptions, Tx #1 still inserts
+     its `(stream_key, source_event_id)` tombstone into `inbox_source_dedup`
+     and advances `committed_cursor`, while storing **zero** rows in
+     `inbox_source_events` and `inbox_source_pending_deliveries`.
+   - If an already-deduped `source_event_id` arrives again with the same
+     `payload_sha256`, Tx #1 skips fan-out and never recomputes targets for
+     subscriptions added after the original commit. A conflicting
+     `payload_sha256` sets `conflict_quarantined = 1` on `inbox_source_dedup`
+     without overwriting the original receipt.
+2. **Staging payload & tombstone retention bounds**:
+   - **Per-stream staging bounds** (configurable defaults):
+     `max_pending_deliveries_per_stream = 2048` rows,
+     `max_pending_payload_bytes_per_stream = 32 MiB`, and per-event payload
+     capped at `runtime.inbox_max_payload_bytes` (`512 KiB` default).
+   - **No premature eviction**: Holon NEVER evicts unsettled
+     `inbox_source_pending_deliveries` rows or their referenced
+     `inbox_source_events` payload to make room for newer events. A staging
+     payload row is freed as soon as its last pending delivery row is either
+     committed into `inbox_entries` or invalidated by binding removal,
+     revocation, or generation change.
+   - **Source dedup tombstone retention**: bounded by both
+     `source_dedup_retention_window` (default `7 days`, strictly exceeding
+     upstream 24-hour retry/retention windows) and
+     `max_source_dedup_entries_per_stream` (default `50_000` rows). Only
+     tombstones whose `source_seq` has zero remaining pending deliveries are
+     eligible for oldest-first pruning.
+3. **Capacity exhaustion & slow-target isolation**:
+   - **Single target full**: When Agent B hits `unread_count` or `unread_bytes`
+     quota, Tx #2 marks B `degraded` and retains B's pending deliveries in
+     order; healthy Agent A continues draining and receiving wakes without
+     blocking.
+   - **Stream staging full (`offset` sources)**: Tx #1 aborts without advancing
+     `committed_cursor`; the Source Host pauses `events/collect` under visible
+     `source_backpressure` diagnostics until pending rows drain below the resume
+     watermark. Zero recoverable events are skipped.
+   - **Stream staging full (`live_only` sources)**: Committed pending deliveries
+     remain intact; new unbufferable live events cannot be paused upstream and
+     therefore record an explicit `host_backpressure_overflow` gap
+     (`gap_detected = 1`, `replayable: false`).
+4. **Upstream confirmation & non-replayable gap semantics**:
+   - **Telegram (`offset`)**: Upstream updates `<= last_update_id` are
+     confirmed strictly when the **next** `events/collect` sends the committed
+     `cursor` after Tx #1 succeeds. If the committed cursor ages past Telegram's
+     retention horizon, the plugin reports `gap.kind = "upstream_retention_exceeded"`
+     (`replayable: false`), surfaced via `gap_detected = 1` rather than silent
+     emptiness.
+   - **Feishu (`live_only`)**: At-least-once delivery starts at Tx #1 durable
+     commit. Disconnects (`live_disconnect`), in-process buffer overflows
+     (`buffer_overflow`), restarts (`process_restart`), and staging overflow
+     (`host_backpressure_overflow`) all record sanitized, explicit non-replayable
+     gaps without fabricating historical replay or lost-event counts.
+5. **Known exclusive fail-closed & explicit test-environment rebuild**:
+   - Known exclusive sources without a valid v1 consumption declaration, with an
+     unsupported version, or with an identity/intake-scope conflict stop and
+     report an error; Holon never falls back to per-binding `ingest_poll_page`
+     or auto-deletes `inbox.db`.
+   - Pre-release test environments follow the explicit manual rebuild procedure
+     and cross-repo cutover order in
+     [MCP Event Plugin Contract — Cutover & Explicit Rebuild](./mcp-event-plugin-contract.md#7-state-machine-cross-repo-cutover-order-and-explicit-rebuild),
+     verified offline by
+     [tests/fixtures/exclusive-event-sources/](../../tests/fixtures/exclusive-event-sources/README.md)
+     and `make validate-exclusive-event-contract`.
+
+---
+
 ## Retention, Backpressure, and Failure Visibility
 
 - **Hard bounds**: Enforce configurable limits on per-entry payload bytes, page
@@ -797,8 +930,11 @@ request body is:
   where `pos < retained_floor_position`—or when an upstream MCP source reports
   `truncated` / `gap`—returns a structured `gap_detected` status rather than
   pretending no events occurred.
-- **Agent deletion cleanup**: Deleting an agent purges its rows across all 6
-  `inbox.db` tables within the agent deletion lifecycle.
+- **Agent deletion cleanup**: Deleting an agent purges its rows across all
+  per-agent `inbox.db` tables and invalidates any remaining
+  `inbox_source_pending_deliveries` rows targeting that agent (freeing orphaned
+  staging payloads once no other pending targets remain) within the agent
+  deletion lifecycle.
 
 ---
 
@@ -851,3 +987,4 @@ Tracked under `#4772`:
 | **Multiple WorkItems are waiting** | The `WakeHint` context shows each waiting WorkItem and its reason. No WorkItem is automatically claimed or unblocked, and `ContinueActive` does not spin. |
 | **Peer access and independent inboxes** | A and B receive the same `external_event_id`. With equivalent admission, A can read and ACK B's entry by targeting B. Only B's `acked_at` changes. An entry belonging to A cannot be read or ACKed through B's route. Repeat with B declared and no declaration. |
 | **Quota exhaustion, retention floor, or capability rotation** | Quota exhaustion backpressures intake and marks binding `degraded` without evicting unread entries; reading below `retained_floor_position` reports `gap_detected`; trigger rotation/revocation fences new receipts immediately. |
+| **Exclusive single-consumer fan-out, crash recovery, and gaps (#5471/#5472)** | One daemon-local Source Host and Stream collects once for all compatible aliases and cross-descriptor bindings; Tx #1 commits source dedup, frozen authorized targets, bounded staging payload, and `committed_cursor` atomically (rejecting stale `stream_generation`); Telegram confirms upstream only after Tx #1 commits; Feishu surfaces non-replayable gaps explicitly; slow/full target B never blocks healthy target A and resumes in order across restart; pause/revoke/re-gen never leaks old pending targets to another binding or generation; replayable GitHub sources stay on their existing path. |

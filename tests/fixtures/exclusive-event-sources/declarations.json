@@ -1,0 +1,243 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "decl_telegram_valid_v1",
+      "coverage": ["telegram_commit_before_confirm"],
+      "trustedProviderId": "telegram-mcp",
+      "knownExclusiveSource": true,
+      "descriptor": {
+        "name": "telegram.bot.updates",
+        "description": "Single-consumer Telegram bot updates stream.",
+        "inputSchema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "chatId": { "type": "string" }
+          }
+        },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"],
+        "_meta": {
+          "io.holon.consumption": {
+            "schemaVersion": 1,
+            "mode": "exclusive_single_consumer",
+            "recovery": "offset"
+          }
+        }
+      },
+      "expectedOutcome": "accept",
+      "expectedPath": "exclusive_single_consumer",
+      "expectedRecovery": "offset"
+    },
+    {
+      "id": "decl_feishu_chat_valid_v1",
+      "coverage": ["cross_descriptor", "feishu_non_replayable_gap"],
+      "trustedProviderId": "feishu-mcp",
+      "knownExclusiveSource": true,
+      "descriptor": {
+        "name": "feishu.chat.messages",
+        "description": "Live Feishu chat messages over a single app connection.",
+        "inputSchema": { "type": "object" },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"],
+        "_meta": {
+          "io.holon.consumption": {
+            "schemaVersion": 1,
+            "mode": "exclusive_single_consumer",
+            "recovery": "live_only"
+          }
+        }
+      },
+      "expectedOutcome": "accept",
+      "expectedPath": "exclusive_single_consumer",
+      "expectedRecovery": "live_only"
+    },
+    {
+      "id": "decl_feishu_mentions_valid_v1",
+      "coverage": ["cross_descriptor", "feishu_non_replayable_gap"],
+      "trustedProviderId": "feishu-mcp",
+      "knownExclusiveSource": true,
+      "descriptor": {
+        "name": "feishu.mentions",
+        "description": "Live Feishu mentions over the shared app connection.",
+        "inputSchema": { "type": "object" },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"],
+        "_meta": {
+          "io.holon.consumption": {
+            "schemaVersion": 1,
+            "mode": "exclusive_single_consumer",
+            "recovery": "live_only"
+          }
+        }
+      },
+      "expectedOutcome": "accept",
+      "expectedPath": "exclusive_single_consumer",
+      "expectedRecovery": "live_only"
+    },
+    {
+      "id": "decl_github_replayable_omitted_meta",
+      "coverage": ["github_replayable_control"],
+      "trustedProviderId": "github-mcp",
+      "knownExclusiveSource": false,
+      "descriptor": {
+        "name": "github.pr.activity",
+        "description": "Replayable PR activity poll descriptor.",
+        "inputSchema": { "type": "object" },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"]
+      },
+      "expectedOutcome": "accept",
+      "expectedPath": "replayable_existing_path",
+      "expectedRecovery": null
+    },
+    {
+      "id": "decl_github_unknown_meta_not_exclusive",
+      "coverage": ["github_replayable_control"],
+      "trustedProviderId": "github-mcp",
+      "knownExclusiveSource": false,
+      "descriptor": {
+        "name": "github.repo.events",
+        "description": "Replayable repo events with unrelated extension metadata.",
+        "inputSchema": { "type": "object" },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"],
+        "_meta": {
+          "com.example.telemetry": {
+            "exclusive": true,
+            "mode": "exclusive_single_consumer"
+          }
+        }
+      },
+      "expectedOutcome": "accept",
+      "expectedPath": "replayable_existing_path",
+      "expectedRecovery": null
+    },
+    {
+      "id": "decl_known_exclusive_missing_declaration",
+      "coverage": ["invalid_declaration"],
+      "trustedProviderId": "telegram-mcp",
+      "knownExclusiveSource": true,
+      "descriptor": {
+        "name": "telegram.bot.updates",
+        "description": "Legacy Telegram descriptor missing consumption metadata.",
+        "inputSchema": { "type": "object" },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"]
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "missing_consumption_declaration"
+    },
+    {
+      "id": "decl_known_exclusive_wrong_schema_version",
+      "coverage": ["invalid_declaration"],
+      "trustedProviderId": "feishu-mcp",
+      "knownExclusiveSource": true,
+      "descriptor": {
+        "name": "feishu.chat.messages",
+        "description": "Unsupported contract v2 declaration.",
+        "inputSchema": { "type": "object" },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"],
+        "_meta": {
+          "io.holon.consumption": {
+            "schemaVersion": 2,
+            "mode": "exclusive_single_consumer",
+            "recovery": "live_only"
+          }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "unsupported_contract_version"
+    },
+    {
+      "id": "decl_unknown_mode_rejected",
+      "coverage": ["invalid_declaration"],
+      "trustedProviderId": "telegram-mcp",
+      "knownExclusiveSource": true,
+      "descriptor": {
+        "name": "telegram.bot.updates",
+        "description": "Unknown consumption mode.",
+        "inputSchema": { "type": "object" },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"],
+        "_meta": {
+          "io.holon.consumption": {
+            "schemaVersion": 1,
+            "mode": "shared_magic",
+            "recovery": "offset"
+          }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "invalid_consumption_declaration"
+    },
+    {
+      "id": "decl_missing_recovery_for_exclusive",
+      "coverage": ["invalid_declaration"],
+      "trustedProviderId": "telegram-mcp",
+      "knownExclusiveSource": true,
+      "descriptor": {
+        "name": "telegram.bot.updates",
+        "description": "Exclusive mode without recovery field.",
+        "inputSchema": { "type": "object" },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"],
+        "_meta": {
+          "io.holon.consumption": {
+            "schemaVersion": 1,
+            "mode": "exclusive_single_consumer"
+          }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "invalid_consumption_declaration"
+    },
+    {
+      "id": "decl_invalid_recovery_value",
+      "coverage": ["invalid_declaration"],
+      "trustedProviderId": "feishu-mcp",
+      "knownExclusiveSource": true,
+      "descriptor": {
+        "name": "feishu.mentions",
+        "description": "Invalid recovery enum value.",
+        "inputSchema": { "type": "object" },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"],
+        "_meta": {
+          "io.holon.consumption": {
+            "schemaVersion": 1,
+            "mode": "exclusive_single_consumer",
+            "recovery": "replay_forever"
+          }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "invalid_consumption_declaration"
+    },
+    {
+      "id": "decl_extra_unknown_field_in_consumption",
+      "coverage": ["invalid_declaration"],
+      "trustedProviderId": "telegram-mcp",
+      "knownExclusiveSource": true,
+      "descriptor": {
+        "name": "telegram.bot.updates",
+        "description": "Extra undeclared field in closed consumption object.",
+        "inputSchema": { "type": "object" },
+        "payloadSchema": { "type": "object" },
+        "delivery": ["poll"],
+        "_meta": {
+          "io.holon.consumption": {
+            "schemaVersion": 1,
+            "mode": "exclusive_single_consumer",
+            "recovery": "offset",
+            "fallbackPerBinding": true
+          }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "invalid_consumption_declaration"
+    }
+  ]
+}

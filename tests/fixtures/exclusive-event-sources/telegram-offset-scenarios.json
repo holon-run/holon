@@ -1,0 +1,369 @@
+{
+  "schemaVersion": 1,
+  "streamKey": "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:7700112233:updates",
+  "recovery": "offset",
+  "maxPendingDeliveries": 4,
+  "initialStreamGeneration": 1,
+  "initialSubscriptions": [
+    {
+      "bindingId": "sub_tg_a",
+      "bindingGeneration": 1,
+      "ownerAgentId": "agent_a",
+      "eventName": "telegram.bot.updates",
+      "status": "active",
+      "agentAlive": true,
+      "hasGrant": true,
+      "quotaFull": false,
+      "route": {
+        "schemaVersion": 1,
+        "mode": "filtered",
+        "anyOf": [
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["-1001001"] }] }
+        ]
+      }
+    },
+    {
+      "bindingId": "sub_tg_b",
+      "bindingGeneration": 1,
+      "ownerAgentId": "agent_b",
+      "eventName": "telegram.bot.updates",
+      "status": "active",
+      "agentAlive": true,
+      "hasGrant": true,
+      "quotaFull": false,
+      "route": {
+        "schemaVersion": 1,
+        "mode": "filtered",
+        "anyOf": [
+          { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["-1001001"] }] }
+        ]
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "tg_step_1_crash_before_tx1_no_premature_confirm",
+      "coverage": ["telegram_commit_before_confirm"],
+      "action": "collect_batch",
+      "streamGeneration": 1,
+      "simulateCrashBeforeCommit": true,
+      "expectedRequestCursor": null,
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [
+          {
+            "sourceEventId": "telegram:7700112233:9001",
+            "eventType": "message",
+            "eligibleDescriptors": ["telegram.bot.updates"],
+            "timestamp": "2026-12-16T08:30:00Z",
+            "routingKeys": { "chat_id": ["-1001001"], "update_type": ["message"] },
+            "payload": { "updateId": 9001, "chatId": "-1001001" }
+          }
+        ],
+        "cursor": "tg_v1_offset_9001",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": null
+      },
+      "expectedOutcome": "aborted_crash_before_commit",
+      "expectedCommittedCursor": null,
+      "expectedNextRequestCursor": null,
+      "expectedPendingCounts": { "sub_tg_a": 0, "sub_tg_b": 0 },
+      "expectedDedupIds": []
+    },
+    {
+      "id": "tg_step_2_retry_commits_and_enables_next_confirm",
+      "coverage": ["telegram_commit_before_confirm", "same_group_and_split_groups"],
+      "action": "collect_batch",
+      "streamGeneration": 1,
+      "expectedRequestCursor": null,
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [
+          {
+            "sourceEventId": "telegram:7700112233:9001",
+            "eventType": "message",
+            "eligibleDescriptors": ["telegram.bot.updates"],
+            "timestamp": "2026-12-16T08:30:00Z",
+            "routingKeys": { "chat_id": ["-1001001"], "update_type": ["message"] },
+            "payload": { "updateId": 9001, "chatId": "-1001001" }
+          }
+        ],
+        "cursor": "tg_v1_offset_9001",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": null
+      },
+      "expectedOutcome": "committed",
+      "expectedMatchedByEvent": {
+        "telegram:7700112233:9001": ["sub_tg_a", "sub_tg_b"]
+      },
+      "expectedCommittedCursor": "tg_v1_offset_9001",
+      "expectedNextRequestCursor": "tg_v1_offset_9001",
+      "expectedPendingCounts": { "sub_tg_a": 1, "sub_tg_b": 1 },
+      "expectedStoredPayloadCount": 1
+    },
+    {
+      "id": "tg_step_3_target_a_delivers_while_target_b_quota_full_then_restart",
+      "coverage": ["telegram_commit_before_confirm"],
+      "action": "drain_targets",
+      "quotaOverrides": { "sub_tg_b": true },
+      "expectedDelivered": { "sub_tg_a": ["telegram:7700112233:9001"], "sub_tg_b": [] },
+      "expectedPendingCounts": { "sub_tg_a": 0, "sub_tg_b": 1 },
+      "expectedStoredPayloadCount": 1
+    },
+    {
+      "id": "tg_step_4_target_a_ack_does_not_affect_b_then_b_recovers_after_quota_frees",
+      "coverage": ["telegram_commit_before_confirm"],
+      "action": "drain_targets",
+      "quotaOverrides": { "sub_tg_b": false },
+      "expectedDelivered": { "sub_tg_a": [], "sub_tg_b": ["telegram:7700112233:9001"] },
+      "expectedPendingCounts": { "sub_tg_a": 0, "sub_tg_b": 0 },
+      "expectedStoredPayloadCount": 0
+    },
+    {
+      "id": "tg_step_5_no_match_records_dedup_and_advances_cursor_zero_payload",
+      "coverage": ["no_match"],
+      "action": "collect_batch",
+      "streamGeneration": 1,
+      "expectedRequestCursor": "tg_v1_offset_9001",
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [
+          {
+            "sourceEventId": "telegram:7700112233:9002",
+            "eventType": "message",
+            "eligibleDescriptors": ["telegram.bot.updates"],
+            "timestamp": "2026-12-16T08:31:00Z",
+            "routingKeys": { "chat_id": ["-1009999"], "update_type": ["message"] },
+            "payload": { "updateId": 9002, "chatId": "-1009999" }
+          }
+        ],
+        "cursor": "tg_v1_offset_9002",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": null
+      },
+      "expectedOutcome": "committed",
+      "expectedMatchedByEvent": {
+        "telegram:7700112233:9002": []
+      },
+      "expectedCommittedCursor": "tg_v1_offset_9002",
+      "expectedStoredPayloadCount": 0,
+      "expectedDedupContains": ["telegram:7700112233:9001", "telegram:7700112233:9002"]
+    },
+    {
+      "id": "tg_step_6_add_subscription_for_9999_redelivery_does_not_recompute_9002",
+      "coverage": ["no_match"],
+      "action": "add_subscription_and_collect",
+      "newSubscription": {
+        "bindingId": "sub_tg_c_late",
+        "bindingGeneration": 1,
+        "ownerAgentId": "agent_c",
+        "eventName": "telegram.bot.updates",
+        "status": "active",
+        "agentAlive": true,
+        "hasGrant": true,
+        "quotaFull": false,
+        "route": {
+          "schemaVersion": 1,
+          "mode": "filtered",
+          "anyOf": [
+            { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["-1009999"] }] }
+          ]
+        }
+      },
+      "streamGeneration": 1,
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [
+          {
+            "sourceEventId": "telegram:7700112233:9002",
+            "eventType": "message",
+            "eligibleDescriptors": ["telegram.bot.updates"],
+            "timestamp": "2026-12-16T08:31:00Z",
+            "routingKeys": { "chat_id": ["-1009999"], "update_type": ["message"] },
+            "payload": { "updateId": 9002, "chatId": "-1009999" }
+          }
+        ],
+        "cursor": "",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": null
+      },
+      "expectedOutcome": "committed",
+      "expectedMatchedByEvent": {
+        "telegram:7700112233:9002": []
+      },
+      "expectedCommittedCursor": "tg_v1_offset_9002",
+      "expectedPendingCounts": { "sub_tg_c_late": 0 }
+    },
+    {
+      "id": "tg_step_7_invalid_cursor_type_rejected_cursor_preserved",
+      "coverage": ["invalid_declaration"],
+      "action": "collect_batch",
+      "streamGeneration": 1,
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [],
+        "cursor": 9003,
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": null
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "invalid_cursor_type",
+      "expectedCommittedCursor": "tg_v1_offset_9002"
+    },
+    {
+      "id": "tg_step_8_replace_host_and_reject_stale_stream_generation",
+      "coverage": ["stale_generation"],
+      "action": "bump_stream_generation_and_submit_stale",
+      "newStreamGeneration": 2,
+      "staleStreamGeneration": 1,
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [
+          {
+            "sourceEventId": "telegram:7700112233:9003",
+            "eventType": "message",
+            "eligibleDescriptors": ["telegram.bot.updates"],
+            "timestamp": "2026-12-16T08:32:00Z",
+            "routingKeys": { "chat_id": ["-1001001"], "update_type": ["message"] },
+            "payload": { "updateId": 9003, "chatId": "-1001001" }
+          }
+        ],
+        "cursor": "tg_v1_offset_9003",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": null
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "stale_stream_generation",
+      "expectedCommittedCursor": "tg_v1_offset_9002"
+    },
+    {
+      "id": "tg_step_9_binding_generation_bump_invalidates_old_pending",
+      "coverage": ["stale_generation"],
+      "action": "collect_then_bump_binding_generation",
+      "streamGeneration": 2,
+      "targetBindingId": "sub_tg_a",
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [
+          {
+            "sourceEventId": "telegram:7700112233:9004",
+            "eventType": "message",
+            "eligibleDescriptors": ["telegram.bot.updates"],
+            "timestamp": "2026-12-16T08:33:00Z",
+            "routingKeys": { "chat_id": ["-1001001"], "update_type": ["message"] },
+            "payload": { "updateId": 9004, "chatId": "-1001001" }
+          }
+        ],
+        "cursor": "tg_v1_offset_9004",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": null
+      },
+      "expectedDeliveredAfterBump": { "sub_tg_a": [], "sub_tg_b": ["telegram:7700112233:9004"] },
+      "expectedCommittedCursor": "tg_v1_offset_9004",
+      "expectedStoredPayloadCount": 0
+    },
+    {
+      "id": "tg_step_10_409_conflict_preserves_cursor_with_host_scope",
+      "coverage": ["telegram_commit_before_confirm"],
+      "action": "collect_error",
+      "streamGeneration": 2,
+      "rpcError": {
+        "code": -32000,
+        "message": "conflict",
+        "data": {
+          "schemaVersion": 1,
+          "code": "GET_UPDATES_CONFLICT",
+          "scope": "host",
+          "retryable": true,
+          "retryAfterMs": 2000
+        }
+      },
+      "expectedOutcome": "retryable_host_error",
+      "expectedErrorCode": "GET_UPDATES_CONFLICT",
+      "expectedCommittedCursor": "tg_v1_offset_9004"
+    },
+    {
+      "id": "tg_step_11_retention_exceeded_non_replayable_gap",
+      "coverage": ["telegram_non_replayable_gap"],
+      "action": "collect_batch",
+      "streamGeneration": 2,
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [],
+        "cursor": null,
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": {
+          "kind": "upstream_retention_exceeded",
+          "replayable": false,
+          "reason": "checkpoint_older_than_24h_retention",
+          "sinceCursor": "tg_v1_offset_9004",
+          "observedAt": "2026-12-17T09:00:00Z"
+        }
+      },
+      "expectedOutcome": "committed_with_gap",
+      "expectedCommittedCursor": null,
+      "expectedGapDetected": true,
+      "expectedGapKind": "upstream_retention_exceeded",
+      "expectedGapReplayable": false
+    },
+    {
+      "id": "tg_step_12_offset_staging_capacity_full_backpressures_without_skip",
+      "coverage": ["telegram_commit_before_confirm"],
+      "action": "collect_batch",
+      "streamGeneration": 2,
+      "collectResult": {
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [
+          {
+            "sourceEventId": "telegram:7700112233:9010",
+            "eventType": "message",
+            "eligibleDescriptors": ["telegram.bot.updates"],
+            "timestamp": "2026-12-17T09:01:00Z",
+            "routingKeys": { "chat_id": ["-1001001"], "update_type": ["message"] },
+            "payload": { "updateId": 9010 }
+          },
+          {
+            "sourceEventId": "telegram:7700112233:9011",
+            "eventType": "message",
+            "eligibleDescriptors": ["telegram.bot.updates"],
+            "timestamp": "2026-12-17T09:01:01Z",
+            "routingKeys": { "chat_id": ["-1001001"], "update_type": ["message"] },
+            "payload": { "updateId": 9011 }
+          },
+          {
+            "sourceEventId": "telegram:7700112233:9012",
+            "eventType": "message",
+            "eligibleDescriptors": ["telegram.bot.updates"],
+            "timestamp": "2026-12-17T09:01:02Z",
+            "routingKeys": { "chat_id": ["-1001001"], "update_type": ["message"] },
+            "payload": { "updateId": 9012 }
+          }
+        ],
+        "cursor": "tg_v1_offset_9012",
+        "hasMore": false,
+        "nextPollMs": 2000,
+        "gap": null
+      },
+      "expectedOutcome": "backpressure_aborted",
+      "expectedError": "source_backpressure",
+      "expectedCommittedCursor": null
+    }
+  ]
+}

@@ -1,0 +1,390 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "lease_same_telegram_bot_different_aliases",
+      "coverage": ["same_source_different_aliases"],
+      "description": "Two connector aliases pointing to the same verified Telegram bot with compatible intake scope MUST share one Source Host and Stream.",
+      "left": {
+        "trustedProviderId": "telegram-mcp",
+        "connectorAlias": "tg-ops",
+        "resolveRequest": {
+          "schemaVersion": 1,
+          "name": "telegram.bot.updates",
+          "arguments": { "chatId": "-1001001" },
+          "installationScope": { "allowedUpdates": ["edited_message", "message"] }
+        },
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "offset" },
+          "verifiedUpstream": {
+            "environment": "api.telegram.org",
+            "principalKind": "telegram_bot",
+            "principalId": "7700112233"
+          },
+          "stream": {
+            "streamId": "updates",
+            "intakeScopeDigest": "sha256:tg_scope_msg_edit",
+            "intakeArguments": { "allowedUpdates": ["edited_message", "message"] }
+          },
+          "route": {
+            "schemaVersion": 1,
+            "mode": "filtered",
+            "anyOf": [
+              { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["-1001001"] }] }
+            ]
+          }
+        }
+      },
+      "right": {
+        "trustedProviderId": "telegram-mcp",
+        "connectorAlias": "tg-dev",
+        "resolveRequest": {
+          "schemaVersion": 1,
+          "name": "telegram.bot.updates",
+          "arguments": { "chatId": "-1002002" },
+          "installationScope": { "allowedUpdates": ["edited_message", "message"] }
+        },
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "offset" },
+          "verifiedUpstream": {
+            "environment": "api.telegram.org",
+            "principalKind": "telegram_bot",
+            "principalId": "7700112233"
+          },
+          "stream": {
+            "streamId": "updates",
+            "intakeScopeDigest": "sha256:tg_scope_msg_edit",
+            "intakeArguments": { "allowedUpdates": ["edited_message", "message"] }
+          },
+          "route": {
+            "schemaVersion": 1,
+            "mode": "filtered",
+            "anyOf": [
+              { "allOf": [{ "key": "chat_id", "op": "eq", "values": ["-1002002"] }] }
+            ]
+          }
+        }
+      },
+      "expectedOutcome": "accept",
+      "expectedExclusiveKeyRelation": "same_host_same_stream",
+      "expectedExclusiveHostKey": "host:v1:telegram-mcp:api.telegram.org:telegram_bot:7700112233",
+      "expectedStreamKey": "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:7700112233:updates"
+    },
+    {
+      "id": "lease_distinct_telegram_bots",
+      "coverage": ["distinct_sources"],
+      "description": "Two different Telegram bots produce distinct exclusive host keys and independent Source Hosts.",
+      "left": {
+        "trustedProviderId": "telegram-mcp",
+        "connectorAlias": "tg-bot-a",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "offset" },
+          "verifiedUpstream": {
+            "environment": "api.telegram.org",
+            "principalKind": "telegram_bot",
+            "principalId": "7700112233"
+          },
+          "stream": {
+            "streamId": "updates",
+            "intakeScopeDigest": "sha256:tg_scope_msg",
+            "intakeArguments": { "allowedUpdates": ["message"] }
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "right": {
+        "trustedProviderId": "telegram-mcp",
+        "connectorAlias": "tg-bot-b",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "offset" },
+          "verifiedUpstream": {
+            "environment": "api.telegram.org",
+            "principalKind": "telegram_bot",
+            "principalId": "7700998877"
+          },
+          "stream": {
+            "streamId": "updates",
+            "intakeScopeDigest": "sha256:tg_scope_msg",
+            "intakeArguments": { "allowedUpdates": ["message"] }
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "expectedOutcome": "accept",
+      "expectedExclusiveKeyRelation": "distinct_host"
+    },
+    {
+      "id": "lease_distinct_feishu_vs_lark_environment",
+      "coverage": ["distinct_sources"],
+      "description": "Same app ID across open.feishu.cn and open.larksuite.com MUST NOT share a host key.",
+      "left": {
+        "trustedProviderId": "feishu-mcp",
+        "connectorAlias": "feishu-cn",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "live_only" },
+          "verifiedUpstream": {
+            "environment": "open.feishu.cn",
+            "principalKind": "feishu_app",
+            "principalId": "cli_example_app_01"
+          },
+          "stream": {
+            "streamId": "live_events",
+            "intakeScopeDigest": "sha256:feishu_live_default",
+            "intakeArguments": {}
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "right": {
+        "trustedProviderId": "feishu-mcp",
+        "connectorAlias": "lark-global",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "live_only" },
+          "verifiedUpstream": {
+            "environment": "open.larksuite.com",
+            "principalKind": "feishu_app",
+            "principalId": "cli_example_app_01"
+          },
+          "stream": {
+            "streamId": "live_events",
+            "intakeScopeDigest": "sha256:feishu_live_default",
+            "intakeArguments": {}
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "expectedOutcome": "accept",
+      "expectedExclusiveKeyRelation": "distinct_host"
+    },
+    {
+      "id": "lease_distinct_trusted_provider_ids",
+      "coverage": ["distinct_sources"],
+      "description": "Host-supplied trustedProviderId prevents two different providers from colliding on identical plugin-reported principalId.",
+      "left": {
+        "trustedProviderId": "feishu-mcp",
+        "connectorAlias": "app-a",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "live_only" },
+          "verifiedUpstream": {
+            "environment": "open.feishu.cn",
+            "principalKind": "feishu_app",
+            "principalId": "cli_shared_name"
+          },
+          "stream": {
+            "streamId": "live_events",
+            "intakeScopeDigest": "sha256:default",
+            "intakeArguments": {}
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "right": {
+        "trustedProviderId": "custom-feishu-fork-mcp",
+        "connectorAlias": "app-b",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "live_only" },
+          "verifiedUpstream": {
+            "environment": "open.feishu.cn",
+            "principalKind": "feishu_app",
+            "principalId": "cli_shared_name"
+          },
+          "stream": {
+            "streamId": "live_events",
+            "intakeScopeDigest": "sha256:default",
+            "intakeArguments": {}
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "expectedOutcome": "accept",
+      "expectedExclusiveKeyRelation": "distinct_host"
+    },
+    {
+      "id": "lease_cross_descriptor_feishu_shared_stream",
+      "coverage": ["cross_descriptor"],
+      "description": "feishu.chat.messages and feishu.mentions on the same verified app share one Source Host and one live_events Stream.",
+      "left": {
+        "trustedProviderId": "feishu-mcp",
+        "connectorAlias": "feishu-main",
+        "resolveRequest": {
+          "schemaVersion": 1,
+          "name": "feishu.chat.messages",
+          "arguments": { "chatId": "oc_group_alpha" },
+          "installationScope": {}
+        },
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "live_only" },
+          "verifiedUpstream": {
+            "environment": "open.feishu.cn",
+            "principalKind": "feishu_app",
+            "principalId": "cli_example_app_01"
+          },
+          "stream": {
+            "streamId": "live_events",
+            "intakeScopeDigest": "sha256:feishu_live_default",
+            "intakeArguments": {}
+          },
+          "route": {
+            "schemaVersion": 1,
+            "mode": "filtered",
+            "anyOf": [
+              {
+                "allOf": [
+                  { "key": "event_type", "op": "eq", "values": ["im.message.receive_v1"] },
+                  { "key": "chat_id", "op": "eq", "values": ["oc_group_alpha"] }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "right": {
+        "trustedProviderId": "feishu-mcp",
+        "connectorAlias": "feishu-mentions-alias",
+        "resolveRequest": {
+          "schemaVersion": 1,
+          "name": "feishu.mentions",
+          "arguments": { "openId": "ou_bot_example_01" },
+          "installationScope": {}
+        },
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "live_only" },
+          "verifiedUpstream": {
+            "environment": "open.feishu.cn",
+            "principalKind": "feishu_app",
+            "principalId": "cli_example_app_01"
+          },
+          "stream": {
+            "streamId": "live_events",
+            "intakeScopeDigest": "sha256:feishu_live_default",
+            "intakeArguments": {}
+          },
+          "route": {
+            "schemaVersion": 1,
+            "mode": "filtered",
+            "anyOf": [
+              {
+                "allOf": [
+                  { "key": "event_type", "op": "eq", "values": ["im.message.receive_v1"] },
+                  { "key": "mention_open_id", "op": "eq", "values": ["ou_bot_example_01"] }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "expectedOutcome": "accept",
+      "expectedExclusiveKeyRelation": "same_host_same_stream",
+      "expectedExclusiveHostKey": "host:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_example_app_01",
+      "expectedStreamKey": "stream:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_example_app_01:live_events"
+    },
+    {
+      "id": "lease_conflict_incompatible_intake_scope",
+      "coverage": ["same_source_different_aliases", "invalid_declaration"],
+      "description": "Same Telegram bot with incompatible installation allowedUpdates MUST fail with source_conflict rather than spawning a second consumer or merging scopes.",
+      "left": {
+        "trustedProviderId": "telegram-mcp",
+        "connectorAlias": "tg-ops",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "offset" },
+          "verifiedUpstream": {
+            "environment": "api.telegram.org",
+            "principalKind": "telegram_bot",
+            "principalId": "7700112233"
+          },
+          "stream": {
+            "streamId": "updates",
+            "intakeScopeDigest": "sha256:tg_scope_msg_only",
+            "intakeArguments": { "allowedUpdates": ["message"] }
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "right": {
+        "trustedProviderId": "telegram-mcp",
+        "connectorAlias": "tg-callbacks",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "offset" },
+          "verifiedUpstream": {
+            "environment": "api.telegram.org",
+            "principalKind": "telegram_bot",
+            "principalId": "7700112233"
+          },
+          "stream": {
+            "streamId": "updates",
+            "intakeScopeDigest": "sha256:tg_scope_msg_callback",
+            "intakeArguments": { "allowedUpdates": ["callback_query", "message"] }
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedExclusiveKeyRelation": "same_host_conflict",
+      "expectedError": "source_conflict"
+    },
+    {
+      "id": "lease_reject_empty_verified_principal_id",
+      "coverage": ["invalid_declaration"],
+      "description": "Empty verifiedUpstream.principalId fails closed with zero upstream consumption.",
+      "left": {
+        "trustedProviderId": "telegram-mcp",
+        "connectorAlias": "tg-broken",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "offset" },
+          "verifiedUpstream": {
+            "environment": "api.telegram.org",
+            "principalKind": "telegram_bot",
+            "principalId": ""
+          },
+          "stream": {
+            "streamId": "updates",
+            "intakeScopeDigest": "sha256:tg_scope_msg",
+            "intakeArguments": {}
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "invalid_verified_identity"
+    },
+    {
+      "id": "lease_reject_environment_with_userinfo",
+      "coverage": ["invalid_declaration"],
+      "description": "verifiedUpstream.environment containing userinfo '@' MUST be rejected.",
+      "left": {
+        "trustedProviderId": "feishu-mcp",
+        "connectorAlias": "feishu-bad-env",
+        "resolveResponse": {
+          "schemaVersion": 1,
+          "consumption": { "mode": "exclusive_single_consumer", "recovery": "live_only" },
+          "verifiedUpstream": {
+            "environment": "user@open.feishu.cn",
+            "principalKind": "feishu_app",
+            "principalId": "cli_example_app_01"
+          },
+          "stream": {
+            "streamId": "live_events",
+            "intakeScopeDigest": "sha256:default",
+            "intakeArguments": {}
+          },
+          "route": { "schemaVersion": 1, "mode": "match_all" }
+        }
+      },
+      "expectedOutcome": "reject",
+      "expectedError": "invalid_verified_identity"
+    }
+  ]
+}
