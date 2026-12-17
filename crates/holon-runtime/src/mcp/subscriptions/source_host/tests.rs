@@ -2962,3 +2962,177 @@ async fn generation_fenced_detach_preserves_newer_generation_and_detaches_matchi
     assert!(detached.detached && detached.stream_stopped && detached.host_released);
     assert_eq!(plugin.total_active_consumers(), 0);
 }
+
+#[test]
+fn registry_package_and_legacy_stdio_derive_identical_canonical_provider_and_exclusive_keys() {
+    use super::{
+        derive_exclusive_provider_id, derive_trusted_provider_id, is_known_exclusive_provider,
+    };
+    use holon_config::{
+        ConnectorInstanceConfigFile, ConnectorPackageProtocol, ConnectorPackageSource,
+        ConnectorTransportConfigFile,
+    };
+    use std::collections::BTreeMap;
+
+    let make_package = |id: &str| ConnectorInstanceConfigFile {
+        transport: ConnectorTransportConfigFile::Package {
+            source: ConnectorPackageSource::Official,
+            id: id.to_owned(),
+            version: "0.1.0".to_owned(),
+            protocol: Some(ConnectorPackageProtocol::Mcp),
+            config: BTreeMap::new(),
+            allow_launch: true,
+        },
+        enabled: true,
+        description: None,
+        credential_profile: None,
+        env: BTreeMap::new(),
+        min_poll_interval_ms: None,
+        connect_timeout_ms: None,
+        request_timeout_ms: None,
+        close_timeout_ms: None,
+        idle_ttl_secs: None,
+        session_scope: None,
+        poll_scope: None,
+        exclusive_keys: Vec::new(),
+    };
+    let make_stdio = |program: &str| ConnectorInstanceConfigFile {
+        transport: ConnectorTransportConfigFile::Stdio {
+            program: program.to_owned(),
+            args: vec![],
+        },
+        enabled: true,
+        description: None,
+        credential_profile: None,
+        env: BTreeMap::new(),
+        min_poll_interval_ms: None,
+        connect_timeout_ms: None,
+        request_timeout_ms: None,
+        close_timeout_ms: None,
+        idle_ttl_secs: None,
+        session_scope: None,
+        poll_scope: None,
+        exclusive_keys: Vec::new(),
+    };
+
+    // Telegram: Registry Package and legacy stdio binary derive identical canonical identity & keys.
+    let tg_pkg = make_package("agentinbox-telegram-mcp");
+    let tg_stdio = make_stdio("/usr/local/bin/agentinbox-telegram-mcp");
+    let tg_pkg_provider = derive_trusted_provider_id(&tg_pkg);
+    let tg_stdio_provider = derive_trusted_provider_id(&tg_stdio);
+    assert_eq!(tg_pkg_provider.as_deref(), Some("telegram-mcp"));
+    assert_eq!(tg_pkg_provider, tg_stdio_provider);
+    assert_eq!(
+        derive_exclusive_provider_id(&tg_pkg).unwrap(),
+        "telegram-mcp"
+    );
+    assert_eq!(
+        derive_exclusive_provider_id(&tg_stdio).unwrap(),
+        "telegram-mcp"
+    );
+    assert!(is_known_exclusive_provider(tg_pkg_provider.as_deref()));
+
+    let tg_resolved = make_resolve_result(
+        "offset",
+        "api.telegram.org",
+        "telegram_bot",
+        "7700112233",
+        "updates",
+        "sha256:tg_msg",
+        json!({ "allowedUpdates": ["message"] }),
+    );
+    let tg_pkg_src = validate_and_derive_source(
+        tg_pkg_provider.as_deref().unwrap(),
+        Some(EventRecoveryMode::Offset),
+        &tg_resolved,
+    )
+    .unwrap();
+    let tg_stdio_src = validate_and_derive_source(
+        tg_stdio_provider.as_deref().unwrap(),
+        Some(EventRecoveryMode::Offset),
+        &tg_resolved,
+    )
+    .unwrap();
+    assert_eq!(
+        tg_pkg_src.exclusive_host_key,
+        tg_stdio_src.exclusive_host_key
+    );
+    assert_eq!(
+        tg_pkg_src.exclusive_host_key.as_str(),
+        "host:v1:telegram-mcp:api.telegram.org:telegram_bot:7700112233"
+    );
+    assert_eq!(tg_pkg_src.stream_key, tg_stdio_src.stream_key);
+    assert_eq!(
+        tg_pkg_src.stream_key.as_str(),
+        "stream:v1:telegram-mcp:api.telegram.org:telegram_bot:7700112233:updates"
+    );
+
+    // Feishu: Registry Package and legacy stdio binary derive identical canonical identity & keys.
+    let fs_pkg = make_package("agentinbox-feishu-mcp");
+    let fs_stdio = make_stdio("agentinbox-feishu-mcp");
+    let fs_pkg_provider = derive_trusted_provider_id(&fs_pkg);
+    let fs_stdio_provider = derive_trusted_provider_id(&fs_stdio);
+    assert_eq!(fs_pkg_provider.as_deref(), Some("feishu-mcp"));
+    assert_eq!(fs_pkg_provider, fs_stdio_provider);
+    assert!(is_known_exclusive_provider(fs_pkg_provider.as_deref()));
+
+    let fs_resolved = make_resolve_result(
+        "live_only",
+        "open.feishu.cn",
+        "feishu_app",
+        "cli_app_01",
+        "live_events",
+        "sha256:fs_live",
+        json!({}),
+    );
+    let fs_pkg_src = validate_and_derive_source(
+        fs_pkg_provider.as_deref().unwrap(),
+        Some(EventRecoveryMode::LiveOnly),
+        &fs_resolved,
+    )
+    .unwrap();
+    let fs_stdio_src = validate_and_derive_source(
+        fs_stdio_provider.as_deref().unwrap(),
+        Some(EventRecoveryMode::LiveOnly),
+        &fs_resolved,
+    )
+    .unwrap();
+    assert_eq!(
+        fs_pkg_src.exclusive_host_key,
+        fs_stdio_src.exclusive_host_key
+    );
+    assert_eq!(
+        fs_pkg_src.exclusive_host_key.as_str(),
+        "host:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_app_01"
+    );
+    assert_eq!(fs_pkg_src.stream_key, fs_stdio_src.stream_key);
+    assert_eq!(
+        fs_pkg_src.stream_key.as_str(),
+        "stream:v1:feishu-mcp:open.feishu.cn:feishu_app:cli_app_01:live_events"
+    );
+
+    // GitHub: canonicalized consistently and not treated as exclusive.
+    let gh_pkg = make_package("agentinbox-github-mcp");
+    let gh_stdio = make_stdio("agentinbox-github-mcp");
+    assert_eq!(
+        derive_trusted_provider_id(&gh_pkg).as_deref(),
+        Some("github-mcp")
+    );
+    assert_eq!(
+        derive_trusted_provider_id(&gh_pkg),
+        derive_trusted_provider_id(&gh_stdio)
+    );
+    assert!(!is_known_exclusive_provider(
+        derive_trusted_provider_id(&gh_pkg).as_deref()
+    ));
+
+    // Other custom packages keep their package ID unchanged.
+    let custom_pkg = make_package("custom-mcp");
+    assert_eq!(
+        derive_trusted_provider_id(&custom_pkg).as_deref(),
+        Some("custom-mcp")
+    );
+    assert!(!is_known_exclusive_provider(
+        derive_trusted_provider_id(&custom_pkg).as_deref()
+    ));
+}
