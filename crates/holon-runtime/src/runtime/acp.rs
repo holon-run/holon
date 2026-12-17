@@ -1301,6 +1301,7 @@ pub(crate) struct AcpTurnMetadata {
     pub(crate) turn_index: u64,
     pub(crate) work_item_id: Option<String>,
     pub(crate) authority_class: crate::types::AuthorityClass,
+    pub(crate) prior_recovery_summary: Option<String>,
 }
 
 impl AcpTurnMetadata {
@@ -1337,7 +1338,13 @@ impl AcpTurnMetadata {
             turn_index,
             work_item_id,
             authority_class,
+            prior_recovery_summary: None,
         })
+    }
+
+    pub(crate) fn with_prior_recovery_summary(mut self, summary: Option<String>) -> Self {
+        self.prior_recovery_summary = summary;
+        self
     }
 }
 
@@ -2735,10 +2742,16 @@ struct SpawnedHarness {
     stderr_tail: BoundedStderrTail,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AcpSessionRotation {
+    previous_session_id: String,
+    reason: &'static str,
+}
+
 struct AcpSessionAcquire {
     session: AcpResidentSession,
     new_session: bool,
-    rebuilt_session: bool,
+    rotation: Option<AcpSessionRotation>,
     prompt_role: Option<String>,
 }
 
@@ -2773,6 +2786,25 @@ fn binding_matches(
     profile == expected_profile
         && bound_execution_root == expected_execution_root
         && bound_additional_dirs == expected_additional_dirs
+}
+
+/// Persisted sessions may record a raw filesystem execution root path before a
+/// restart synthesizes a canonical `execution_root_id` (e.g.
+/// `canonical_root:agent_home:<agent_id>`) for the exact same physical directory.
+/// Accept that raw-path-to-canonical-id equivalence so restart continuity does
+/// not spuriously drop a resumable ACP session, while still rotating whenever
+/// the physical root, worktree, profile, or attached directories change.
+fn persisted_binding_matches(
+    persisted: &crate::types::AcpSessionState,
+    expected_profile: &str,
+    expected_execution_root: &str,
+    expected_execution_root_path: &str,
+    expected_additional_dirs: &[String],
+) -> bool {
+    persisted.acp_profile == expected_profile
+        && persisted.bound_additional_dirs == expected_additional_dirs
+        && (persisted.bound_execution_root == expected_execution_root
+            || persisted.bound_execution_root == expected_execution_root_path)
 }
 
 fn session_resume_params(
@@ -2829,14 +2861,21 @@ fn session_new_params(
     params
 }
 
-fn bounded_recovery_summary(state: &crate::types::AgentState) -> Option<String> {
+fn bounded_recovery_summary_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(2048).collect())
+    }
+}
+
+pub(crate) fn bounded_recovery_summary(state: &crate::types::AgentState) -> Option<String> {
     state
         .last_turn_terminal
         .as_ref()
         .and_then(|terminal| terminal.last_assistant_message.as_deref())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(|text| text.chars().take(2048).collect())
+        .and_then(bounded_recovery_summary_text)
 }
 
 const ACP_INLINE_IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024;
@@ -2970,8 +3009,19 @@ fn build_acp_prompt_blocks(
     blocks
 }
 
-fn recovery_handoff_prompt(prompt: &str, role: Option<&str>, summary: Option<&str>) -> String {
+fn recovery_handoff_prompt(
+    prompt: &str,
+    role: Option<&str>,
+    rotation: Option<&AcpSessionRotation>,
+    summary: Option<&str>,
+) -> String {
     let mut handoff = String::new();
+    if let Some(rotation) = rotation {
+        handoff.push_str(&format!(
+            "ACP session rotated from `{}` (reason: {}). Prior in-session model context is not loaded; run `holon transcript --limit 20` if you need earlier conversation history.\n\n",
+            rotation.previous_session_id, rotation.reason
+        ));
+    }
     if let Some(summary) = summary.filter(|summary| !summary.is_empty()) {
         handoff.push_str("Bounded handoff from the previous ACP session:\n");
         handoff.push_str(summary);
@@ -3198,7 +3248,7 @@ impl super::RuntimeHandle {
                 return Ok(AcpSessionAcquire {
                     session: *resident,
                     new_session: false,
-                    rebuilt_session: false,
+                    rotation: None,
                     prompt_role: None,
                 });
             }
@@ -3210,20 +3260,35 @@ impl super::RuntimeHandle {
         self.clear_live_acp_model();
         let state = self.agent_state().await?;
         let persisted = state.acp_session_state.clone();
+        let bound_execution_root_path = execution
+            .workspace
+            .execution_root()
+            .to_string_lossy()
+            .into_owned();
         let persisted_matches = persisted.as_ref().is_some_and(|session| {
-            binding_matches(
-                &session.acp_profile,
-                &session.bound_execution_root,
-                &session.bound_additional_dirs,
+            persisted_binding_matches(
+                session,
                 &binding.profile,
                 &bound_execution_root,
+                &bound_execution_root_path,
                 &bound_additional_dirs,
             )
         });
-        let had_persisted_session = persisted.is_some();
-        if had_persisted_session && !persisted_matches {
-            self.clear_acp_session_state().await?;
-        }
+        let mut rotation =
+            if let Some(persisted_session) = persisted.as_ref().filter(|_| !persisted_matches) {
+                self.rotate_acp_session_state(
+                    binding,
+                    &persisted_session.resume_session_id,
+                    "binding_mismatch",
+                )
+                .await?;
+                Some(AcpSessionRotation {
+                    previous_session_id: persisted_session.resume_session_id.clone(),
+                    reason: "binding_mismatch",
+                })
+            } else {
+                None
+            };
 
         let spawned = spawn_harness(self, profile, execution, gate.clone(), control_env).await?;
         let SpawnedHarness {
@@ -3260,7 +3325,6 @@ impl super::RuntimeHandle {
         real_agy_smoke::observe_initialize(self, &handshake);
 
         let mut new_session = !persisted_matches;
-        let mut rebuilt_session = had_persisted_session && !persisted_matches;
         let session = if let Some(persisted) = persisted.filter(|_| persisted_matches) {
             if handshake.supports_resume() {
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -3281,7 +3345,10 @@ impl super::RuntimeHandle {
                     Err(AcpError::SessionNotFound { .. }) => {
                         #[cfg(all(test, holon_lib_test_shard = "a"))]
                         observe_session_path(self, SessionPath::NewAfterResumeNotFound);
-                        rebuilt_session = true;
+                        rotation = Some(AcpSessionRotation {
+                            previous_session_id: persisted.resume_session_id.clone(),
+                            reason: "resume_session_not_found",
+                        });
                         new_session = true;
                         self.rotate_acp_session_state(
                             binding,
@@ -3331,7 +3398,10 @@ impl super::RuntimeHandle {
                             Err(AcpError::SessionNotFound { .. }) => {
                                 #[cfg(all(test, holon_lib_test_shard = "a"))]
                                 observe_session_path(self, SessionPath::NewAfterLoadNotFound);
-                                rebuilt_session = true;
+                                rotation = Some(AcpSessionRotation {
+                                    previous_session_id: persisted.resume_session_id.clone(),
+                                    reason: "load_session_not_found",
+                                });
                                 new_session = true;
                                 self.rotate_acp_session_state(
                                     binding,
@@ -3406,7 +3476,10 @@ impl super::RuntimeHandle {
                     Err(AcpError::SessionNotFound { .. }) => {
                         #[cfg(all(test, holon_lib_test_shard = "a"))]
                         observe_session_path(self, SessionPath::NewAfterLoadNotFound);
-                        rebuilt_session = true;
+                        rotation = Some(AcpSessionRotation {
+                            previous_session_id: persisted.resume_session_id.clone(),
+                            reason: "load_session_not_found",
+                        });
                         new_session = true;
                         self.rotate_acp_session_state(
                             binding,
@@ -3447,7 +3520,10 @@ impl super::RuntimeHandle {
             } else {
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
                 observe_session_path(self, SessionPath::NewNoContinuationCapability);
-                rebuilt_session = true;
+                rotation = Some(AcpSessionRotation {
+                    previous_session_id: persisted.resume_session_id.clone(),
+                    reason: "peer_session_unsupported",
+                });
                 new_session = true;
                 self.rotate_acp_session_state(
                     binding,
@@ -3476,7 +3552,7 @@ impl super::RuntimeHandle {
             #[cfg(all(test, holon_lib_test_shard = "a"))]
             observe_session_path(
                 self,
-                if had_persisted_session {
+                if rotation.is_some() {
                     SessionPath::NewBindingMismatch
                 } else {
                     SessionPath::NewNoPersistedSession
@@ -3571,7 +3647,7 @@ impl super::RuntimeHandle {
                 last_used: tokio::time::Instant::now(),
             },
             new_session,
-            rebuilt_session,
+            rotation,
             prompt_role: if new_session && !supports_system_prompt(&handshake) {
                 profile.role.clone()
             } else {
@@ -3785,6 +3861,29 @@ impl super::RuntimeHandle {
         }
     }
 
+    fn recent_brief_recovery_summary(
+        &self,
+        agent_id: &str,
+        current_turn_id: &str,
+    ) -> Option<String> {
+        match self.runtime_db().evidence().recent_briefs(agent_id, 5) {
+            Ok(briefs) => briefs.into_iter().rev().find_map(|brief| {
+                if brief.turn_id.as_deref() == Some(current_turn_id) {
+                    return None;
+                }
+                bounded_recovery_summary_text(&brief.text)
+            }),
+            Err(error) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    error = %error,
+                    "failed to load recent brief summary for rotated ACP session handoff"
+                );
+                None
+            }
+        }
+    }
+
     /// Run one delegated turn inside an external ACP harness.
     ///
     /// The turn is bounded: the harness answers with a single terminal message
@@ -3848,7 +3947,7 @@ impl super::RuntimeHandle {
         .await?;
         let AcpSessionAcquire {
             mut session,
-            rebuilt_session,
+            rotation,
             prompt_role,
             ..
         } = acquired;
@@ -3866,13 +3965,20 @@ impl super::RuntimeHandle {
             group: session.group.clone(),
         };
 
+        let recovery_summary = if rotation.is_some() {
+            turn.prior_recovery_summary
+                .as_deref()
+                .and_then(bounded_recovery_summary_text)
+                .or_else(|| bounded_recovery_summary(&previous_state))
+                .or_else(|| self.recent_brief_recovery_summary(agent_id, &turn.turn_id))
+        } else {
+            None
+        };
         let handoff = recovery_handoff_prompt(
             prompt,
             prompt_role.as_deref(),
-            rebuilt_session
-                .then(|| bounded_recovery_summary(&previous_state))
-                .flatten()
-                .as_deref(),
+            rotation.as_ref(),
+            recovery_summary.as_deref(),
         );
         #[cfg(all(test, holon_lib_test_shard = "a"))]
         real_agy_smoke::observe_prompt(self, &handoff);
@@ -4465,17 +4571,28 @@ mod acp_driver_tests {
     #[test]
     fn recovery_handoff_only_injects_a_summary_when_one_is_available() {
         assert_eq!(
-            recovery_handoff_prompt("next step", Some("planner"), None),
+            recovery_handoff_prompt("next step", Some("planner"), None, None),
             handoff_prompt("next step", Some("planner"))
         );
         assert_eq!(
-            recovery_handoff_prompt("next step", None, Some("")),
+            recovery_handoff_prompt("next step", None, None, Some("")),
             handoff_prompt("next step", None)
         );
-        let with_summary = recovery_handoff_prompt("next step", None, Some("last words"));
+        let with_summary = recovery_handoff_prompt("next step", None, None, Some("last words"));
         assert!(with_summary
             .starts_with("Bounded handoff from the previous ACP session:\nlast words\n\n"));
         assert!(with_summary.ends_with(&handoff_prompt("next step", None)));
+
+        let rotation = AcpSessionRotation {
+            previous_session_id: "sess-old".into(),
+            reason: "binding_mismatch",
+        };
+        let rotated_without_summary =
+            recovery_handoff_prompt("next step", None, Some(&rotation), None);
+        assert!(rotated_without_summary.contains("sess-old"));
+        assert!(rotated_without_summary.contains("binding_mismatch"));
+        assert!(rotated_without_summary.contains("holon transcript --limit 20"));
+        assert!(rotated_without_summary.ends_with(&handoff_prompt("next step", None)));
     }
 
     #[test]
@@ -4500,6 +4617,7 @@ mod acp_driver_tests {
     use tempfile::tempdir;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    mod continuity_tests;
     mod model_tests;
 
     use crate::context::ContextConfig;
