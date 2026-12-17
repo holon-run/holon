@@ -171,9 +171,13 @@ pub fn derive_exclusive_provider_id(
 }
 
 /// Returns true when the Holon-derived trusted provider identifier belongs to a
-/// known exclusive single-consumer plugin (`telegram-mcp`, `feishu-mcp`).
+/// known exclusive single-consumer plugin (`telegram-mcp`, `feishu-mcp`, or
+/// their official Registry package IDs).
 pub fn is_known_exclusive_provider(trusted_provider_id: Option<&str>) -> bool {
-    matches!(trusted_provider_id, Some("telegram-mcp" | "feishu-mcp"))
+    matches!(
+        trusted_provider_id,
+        Some("telegram-mcp" | "feishu-mcp" | "agentinbox-telegram-mcp" | "agentinbox-feishu-mcp")
+    )
 }
 
 /// Returns true when the trusted provider or descriptor name belongs to a known

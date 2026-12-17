@@ -365,31 +365,41 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.assertEqual(len(billing["versions"]), 3)
         self.assertEqual(len(demo["versions"]), 1)
 
-    def test_builds_checked_in_official_catalog_with_github_and_email(self):
+    def test_builds_checked_in_official_catalog_with_all_four_mcp_presets(self):
         real_repo = SCRIPT.parents[3]
         out = self.root / "checked-in-content"
         out.mkdir()
         catalog = BUILDER.build(real_repo, out, SHA)
         ids = [entry["id"] for entry in catalog["connectors"]]
-        self.assertEqual(ids, ["agentinbox-email-mcp", "agentinbox-github-mcp", "billing"])
-        github = next(e for e in catalog["connectors"] if e["id"] == "agentinbox-github-mcp")
-        email = next(e for e in catalog["connectors"] if e["id"] == "agentinbox-email-mcp")
-        self.assertEqual(github["protocol"], "mcp")
-        self.assertEqual(github["versions"][0]["version"], "0.1.0")
-        self.assertEqual(github["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-github@0.1.0"])
-        self.assertEqual(email["protocol"], "mcp")
-        self.assertEqual(email["versions"][0]["version"], "0.1.0")
-        self.assertEqual(email["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-email@0.1.0"])
         self.assertEqual(
-            [f["name"] for f in email["versions"][0]["config"]],
+            ids,
+            [
+                "agentinbox-email-mcp",
+                "agentinbox-feishu-mcp",
+                "agentinbox-github-mcp",
+                "agentinbox-telegram-mcp",
+                "billing",
+            ],
+        )
+        by_id = {e["id"]: e for e in catalog["connectors"]}
+        self.assertEqual(by_id["agentinbox-github-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-github@0.1.0"])
+        self.assertEqual(by_id["agentinbox-email-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-email@0.1.0"])
+        self.assertEqual(by_id["agentinbox-telegram-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-telegram@0.1.0"])
+        self.assertEqual(by_id["agentinbox-feishu-mcp"]["versions"][0]["args"], ["-y", "@holon-run/agentinbox-plugin-feishu@0.1.0"])
+        self.assertEqual(
+            [f["name"] for f in by_id["agentinbox-email-mcp"]["versions"][0]["config"]],
             ["emailProvider", "imapHost", "imapPort", "mailbox"],
         )
         self.assertEqual(
-            [s["name"] for s in email["versions"][0]["credentials"]],
+            [s["name"] for s in by_id["agentinbox-email-mcp"]["versions"][0]["credentials"]],
             ["emailUsername", "emailPassword"],
         )
+        self.assertEqual(
+            by_id["agentinbox-feishu-mcp"]["versions"][0]["config"][0]["values"],
+            ["https://open.feishu.cn/open-apis", "https://open.larksuite.com/open-apis"],
+        )
         for locale in ("", "zh-CN/"):
-            for cid in ("agentinbox-github-mcp", "agentinbox-email-mcp", "billing"):
+            for cid in ids:
                 detail = (out / locale / "connectors" / cid / "README.md").read_text(encoding="utf-8")
                 self.assertIn('class="connector-detail"', detail)
                 self.assertIn(cid, detail)

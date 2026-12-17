@@ -1217,3 +1217,364 @@ async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_
         .values()
         .any(|val| val.contains("must-not-inject")));
 }
+
+const CHECKED_IN_TELEGRAM_MANIFEST: &str =
+    include_str!("../../../../../connectors/agentinbox-telegram-mcp/0.1.0/connector.yaml");
+const CHECKED_IN_TELEGRAM_README: &str =
+    include_str!("../../../../../connectors/agentinbox-telegram-mcp/0.1.0/README.md");
+const CHECKED_IN_FEISHU_MANIFEST: &str =
+    include_str!("../../../../../connectors/agentinbox-feishu-mcp/0.1.0/connector.yaml");
+const CHECKED_IN_FEISHU_README: &str =
+    include_str!("../../../../../connectors/agentinbox-feishu-mcp/0.1.0/README.md");
+
+#[tokio::test]
+async fn checked_in_telegram_and_feishu_official_presets_enforce_schema_config_and_credential_boundaries(
+) {
+    let files: Vec<(&'static str, Vec<u8>)> = vec![
+        (
+            "billing/1.0.0/connector.yaml",
+            BILLING_V1_MANIFEST.as_bytes().to_vec(),
+        ),
+        (
+            "billing/1.0.0/openapi.yaml",
+            BILLING_V1_SCHEMA.as_bytes().to_vec(),
+        ),
+        (
+            "billing/1.0.0/README.md",
+            BILLING_V1_README.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-telegram-mcp/0.1.0/connector.yaml",
+            CHECKED_IN_TELEGRAM_MANIFEST.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-telegram-mcp/0.1.0/README.md",
+            CHECKED_IN_TELEGRAM_README.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-feishu-mcp/0.1.0/connector.yaml",
+            CHECKED_IN_FEISHU_MANIFEST.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-feishu-mcp/0.1.0/README.md",
+            CHECKED_IN_FEISHU_README.as_bytes().to_vec(),
+        ),
+    ];
+    let index = json!({
+        "schema": 1,
+        "basePath": "/connectors/",
+        "source": {"repo": "holon-run/holon", "ref": "main", "sha": "0".repeat(40)},
+        "connectors": [
+            {
+                "id": "agentinbox-feishu-mcp",
+                "name": "Feishu / Lark MCP",
+                "summary": "Official Feishu / Lark MCP server.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-feishu@0.1.0"],
+                    "config": [
+                        {
+                            "name": "feishuApiBase",
+                            "type": "enum",
+                            "env": "FEISHU_API_BASE",
+                            "required": true,
+                            "values": [
+                                "https://open.feishu.cn/open-apis",
+                                "https://open.larksuite.com/open-apis",
+                            ],
+                            "default": "https://open.feishu.cn/open-apis",
+                        },
+                    ],
+                    "credentials": [
+                        {"name": "app_id", "sensitive": true, "env": "FEISHU_APP_ID", "required": true},
+                        {"name": "app_secret", "sensitive": true, "env": "FEISHU_APP_SECRET", "required": true},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": file_records(&files[5..7]),
+                }],
+            },
+            {
+                "id": "agentinbox-telegram-mcp",
+                "name": "Telegram Bot MCP",
+                "summary": "Official Telegram Bot MCP server.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-telegram@0.1.0"],
+                    "config": [
+                        {
+                            "name": "telegramApiBase",
+                            "type": "string",
+                            "env": "TELEGRAM_API_BASE",
+                            "required": false,
+                            "default": "https://api.telegram.org",
+                        },
+                    ],
+                    "credentials": [
+                        {"name": "botToken", "sensitive": true, "env": "TELEGRAM_BOT_TOKEN", "required": true},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": file_records(&files[3..5]),
+                }],
+            },
+            {
+                "id": "billing",
+                "name": "Billing",
+                "summary": "Example billing service.",
+                "protocol": "openapi3",
+                "versions": [{
+                    "version": "1.0.0",
+                    "baseUrl": "https://api.billing.example.com",
+                    "auth": {"type": "bearer"},
+                    "requires": {"capabilities": ["http", "openapi3"]},
+                    "description": "README.md",
+                    "files": file_records(&files[0..3]),
+                    "operations": [{"method": "GET", "path": "/invoices", "operationId": "listInvoices"}],
+                }],
+            },
+        ],
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let (origin, _) = serve_catalog(index, files).await;
+    let http = catalog_http_client().unwrap();
+    let parsed = fetch_catalog_index(&http, &origin).await.unwrap();
+
+    // Telegram install & validation.
+    let (tg_entry, tg_v, _) = parsed
+        .version("agentinbox-telegram-mcp", Some("0.1.0"))
+        .unwrap();
+    install_version(
+        &http,
+        home.path(),
+        &origin,
+        ConnectorPackageSource::Official,
+        tg_entry,
+        tg_v,
+    )
+    .await
+    .unwrap();
+    let tg_loaded = load_package(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "agentinbox-telegram-mcp",
+        "0.1.0",
+    )
+    .unwrap();
+    let tg_spec = tg_loaded.lock.mcp_spec().unwrap();
+    assert_eq!(tg_spec.command, "npx");
+    assert_eq!(
+        tg_spec.args,
+        vec!["-y", "@holon-run/agentinbox-plugin-telegram@0.1.0"]
+    );
+    assert!(
+        validate_mcp_package_config_and_credentials(tg_spec, &BTreeMap::new(), None, false).is_ok()
+    );
+    let missing_bot =
+        validate_mcp_package_config_and_credentials(tg_spec, &BTreeMap::new(), None, true)
+            .unwrap_err();
+    assert!(
+        missing_bot.to_string().contains("botToken"),
+        "{missing_bot}"
+    );
+
+    let tg_profile = CredentialProfileFile {
+        kind: CredentialKind::BearerToken,
+        material: "123456:fake-tg-token-5461".into(),
+        username: None,
+        password: None,
+        fields: BTreeMap::new(),
+        headers: BTreeMap::new(),
+        http_binding: None,
+        oauth: None,
+    };
+    let tg_launch = resolve_mcp_package_launch(
+        tg_spec,
+        &BTreeMap::from([("telegramApiBase".into(), "http://127.0.0.1:4200".into())]),
+        Some(&tg_profile),
+    )
+    .unwrap();
+    assert_eq!(
+        tg_launch
+            .env_overrides
+            .get("TELEGRAM_BOT_TOKEN")
+            .map(String::as_str),
+        Some("123456:fake-tg-token-5461")
+    );
+    assert_eq!(
+        tg_launch
+            .env_overrides
+            .get("TELEGRAM_API_BASE")
+            .map(String::as_str),
+        Some("http://127.0.0.1:4200")
+    );
+
+    // Feishu install & strict two-region enum validation.
+    let (fs_entry, fs_v, _) = parsed
+        .version("agentinbox-feishu-mcp", Some("0.1.0"))
+        .unwrap();
+    install_version(
+        &http,
+        home.path(),
+        &origin,
+        ConnectorPackageSource::Official,
+        fs_entry,
+        fs_v,
+    )
+    .await
+    .unwrap();
+    let fs_loaded = load_package(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "agentinbox-feishu-mcp",
+        "0.1.0",
+    )
+    .unwrap();
+    let fs_spec = fs_loaded.lock.mcp_spec().unwrap();
+    assert_eq!(fs_spec.command, "npx");
+    assert_eq!(
+        fs_spec.args,
+        vec!["-y", "@holon-run/agentinbox-plugin-feishu@0.1.0"]
+    );
+
+    for bad_base in [
+        "http://127.0.0.1:9999/open-apis",
+        "https://evil.example/open-apis",
+        "https://open.feishu.cn/open-apis/",
+    ] {
+        assert!(
+            validate_mcp_package_config_and_credentials(
+                fs_spec,
+                &BTreeMap::from([("feishuApiBase".into(), bad_base.into())]),
+                None,
+                false,
+            )
+            .is_err(),
+            "expected Feishu enum to reject {bad_base}"
+        );
+    }
+
+    let fs_profile = CredentialProfileFile {
+        kind: CredentialKind::ApiKey,
+        material: String::new(),
+        username: None,
+        password: None,
+        fields: BTreeMap::from([
+            ("app_id".into(), "cli_fake_5461".into()),
+            ("app_secret".into(), "fake-feishu-secret-5461".into()),
+        ]),
+        headers: BTreeMap::new(),
+        http_binding: None,
+        oauth: None,
+    };
+    let fs_default =
+        resolve_mcp_package_launch(fs_spec, &BTreeMap::new(), Some(&fs_profile)).unwrap();
+    assert_eq!(
+        fs_default
+            .env_overrides
+            .get("FEISHU_API_BASE")
+            .map(String::as_str),
+        Some("https://open.feishu.cn/open-apis")
+    );
+    assert_eq!(
+        fs_default
+            .env_overrides
+            .get("FEISHU_APP_ID")
+            .map(String::as_str),
+        Some("cli_fake_5461")
+    );
+    assert_eq!(
+        fs_default
+            .env_overrides
+            .get("FEISHU_APP_SECRET")
+            .map(String::as_str),
+        Some("fake-feishu-secret-5461")
+    );
+    let fs_lark = resolve_mcp_package_launch(
+        fs_spec,
+        &BTreeMap::from([(
+            "feishuApiBase".into(),
+            "https://open.larksuite.com/open-apis".into(),
+        )]),
+        Some(&fs_profile),
+    )
+    .unwrap();
+    assert_eq!(
+        fs_lark
+            .env_overrides
+            .get("FEISHU_API_BASE")
+            .map(String::as_str),
+        Some("https://open.larksuite.com/open-apis")
+    );
+
+    // Confirm Registry MCP stdio packages opt into StdioEnvMode::Clean while manual stdio stays Inherit.
+    use crate::mcp::credentials::build_connect_options;
+    use holon_config::{
+        credential_store_path, write_credential_profile_at, ConnectorInstanceConfigFile,
+        ConnectorPackageProtocol, ConnectorTransportConfigFile,
+    };
+    write_credential_profile_at(&credential_store_path(home.path()), "tg-cred", tg_profile)
+        .unwrap();
+    let lock = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let pkg_instance = ConnectorInstanceConfigFile {
+        transport: ConnectorTransportConfigFile::Package {
+            source: ConnectorPackageSource::Official,
+            id: "agentinbox-telegram-mcp".into(),
+            version: "0.1.0".into(),
+            protocol: Some(ConnectorPackageProtocol::Mcp),
+            config: BTreeMap::new(),
+            allow_launch: true,
+        },
+        enabled: true,
+        description: None,
+        credential_profile: Some("tg-cred".into()),
+        env: BTreeMap::new(),
+        min_poll_interval_ms: None,
+        connect_timeout_ms: None,
+        request_timeout_ms: None,
+        close_timeout_ms: None,
+        idle_ttl_secs: None,
+        session_scope: None,
+        poll_scope: None,
+        exclusive_keys: Vec::new(),
+    };
+    let pkg_opts = build_connect_options(home.path(), "tg-pkg", &pkg_instance, lock.clone())
+        .await
+        .unwrap();
+    assert_eq!(pkg_opts.stdio_env, uxc_mcp::StdioEnvMode::Clean);
+
+    let manual_instance = ConnectorInstanceConfigFile {
+        transport: ConnectorTransportConfigFile::Stdio {
+            program: "npx".into(),
+            args: vec![
+                "-y".into(),
+                "@holon-run/agentinbox-plugin-telegram@0.1.0".into(),
+            ],
+        },
+        enabled: true,
+        description: None,
+        credential_profile: Some("tg-cred".into()),
+        env: BTreeMap::from([("TELEGRAM_BOT_TOKEN".into(), "{{secret}}".into())]),
+        min_poll_interval_ms: None,
+        connect_timeout_ms: None,
+        request_timeout_ms: None,
+        close_timeout_ms: None,
+        idle_ttl_secs: None,
+        session_scope: None,
+        poll_scope: None,
+        exclusive_keys: Vec::new(),
+    };
+    let manual_opts = build_connect_options(home.path(), "tg-manual", &manual_instance, lock)
+        .await
+        .unwrap();
+    assert_eq!(manual_opts.stdio_env, uxc_mcp::StdioEnvMode::Inherit);
+}
