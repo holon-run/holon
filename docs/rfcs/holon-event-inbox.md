@@ -687,11 +687,11 @@ external_event_id)` still controls intake deduplication; business keys never
 discard another subscription's copy, change wakes, or link acknowledgments.
 
 The built-in Holon webhook accepts opaque payloads; a matching field in its
-body or a `group_key` never supplies a business key. The currently pinned MCP
-decoder drops the optional top-level fields on both poll and push, so events
-from those live paths still arrive without business keys. Synthetic plugin
-intake fixtures exercise the ledger and lookup contract independently of
-that decoder.
+body or a `group_key` never supplies a business key. MCP `poll` and `stream`
+(push) subscriptions preserve optional top-level `entityKey` and `operationKey`
+fields through `uxc-mcp` and validate them with `BusinessKeys::from_plugin`
+before writing to the inbox; payload fields and `_meta` never supply business
+keys.
 
 Use `holon inbox lookup --entity-key KEY` or `--operation-key KEY` (HTTP
 `GET /control/agents/{agent_id}/inbox/lookup` with one `entity_key` or
