@@ -16,8 +16,9 @@ use holon_config::{
 };
 use holon_inbox::{
     mcp_subscription_binding_id, BatchProgress, BindingKind, BindingScope, BindingStatus,
-    InboxBinding, InboxError, IncomingEvent, IncomingPayload, McpSubscriptionFailureKind,
-    McpSubscriptionOptions, NotifyPolicy, Receipt, WakeClass, MCP_GROUP_KEY_MAX_CHARS,
+    BusinessKeys, InboxBinding, InboxError, IncomingEvent, IncomingPayload,
+    McpSubscriptionFailureKind, McpSubscriptionOptions, NotifyPolicy, Receipt, WakeClass,
+    MCP_GROUP_KEY_MAX_CHARS,
 };
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, time::Duration};
@@ -2015,7 +2016,10 @@ async fn commit_mcp_items(
                 .iter()
                 .map(|ev| IncomingEvent {
                     external_event_id: ev.external_event_id.as_deref(),
-                    business_keys: Default::default(),
+                    business_keys: BusinessKeys::from_plugin(
+                        ev.entity_key.as_deref(),
+                        ev.operation_key.as_deref(),
+                    ),
                     source: &ev.source,
                     event_name: &ev.event_name,
                     subject: ev.subject.as_deref(),
@@ -2146,6 +2150,8 @@ async fn commit_mcp_items(
 
 struct NormalizedEvent {
     external_event_id: Option<String>,
+    entity_key: Option<String>,
+    operation_key: Option<String>,
     source: String,
     event_name: String,
     subject: Option<String>,
@@ -2227,8 +2233,14 @@ fn normalize_event_item(
         "terminal": terminal,
     });
 
+    // Strict trust boundary: only top-level plugin keys are accepted, never payload or `_meta`.
+    let business_keys =
+        BusinessKeys::from_plugin(item.entity_key.as_deref(), item.operation_key.as_deref());
+
     NormalizedEvent {
         external_event_id: (!item.event_id.trim().is_empty()).then(|| item.event_id.clone()),
+        entity_key: business_keys.entity().map(str::to_owned),
+        operation_key: business_keys.operation().map(str::to_owned),
         source: format!("mcp:{connector_id}"),
         event_name: item.name.clone(),
         subject,
@@ -2735,3 +2747,6 @@ fn summary_from_binding(binding: InboxBinding) -> McpSubscriptionSummary {
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod business_keys_tests;
