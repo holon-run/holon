@@ -140,6 +140,9 @@ fn v145_cleans_retired_redundant_receipts_while_enforcing_all_guards() -> Result
     insert_agent_identity(&connection, "agent-job-done", "active")?;
     insert_agent_identity(&connection, "agent-unfinished-dispatch", "active")?;
     insert_agent_identity(&connection, "agent-corrupt-checkpoint", "active")?;
+    insert_agent_identity(&connection, "agent-retired-handoff", "active")?;
+    insert_agent_identity(&connection, "agent-open-turn", "active")?;
+    insert_agent_identity(&connection, "agent-closed-turn", "active")?;
     insert_deletion_job(&connection, "del-pending", "agent-job-pending", "running")?;
     insert_deletion_job(&connection, "del-done", "agent-job-done", "completed")?;
 
@@ -149,6 +152,10 @@ fn v145_cleans_retired_redundant_receipts_while_enforcing_all_guards() -> Result
     let job_done_scope = r#"[{"agent_id":"agent-job-done","identity_incarnation":1}]"#;
     let unfinished_scope = r#"[{"agent_id":"agent-unfinished-dispatch","identity_incarnation":1}]"#;
     let corrupt_cp_scope = r#"[{"agent_id":"agent-corrupt-checkpoint","identity_incarnation":1}]"#;
+    let retired_handoff_scope =
+        r#"[{"agent_id":"agent-retired-handoff","identity_incarnation":1}]"#;
+    let open_turn_scope = r#"[{"agent_id":"agent-open-turn","identity_incarnation":1}]"#;
+    let closed_turn_scope = r#"[{"agent_id":"agent-closed-turn","identity_incarnation":1}]"#;
     let multi_scope_with_deleting = r#"[{"agent_id":"agent-active","identity_incarnation":1},{"agent_id":"agent-deleting","identity_incarnation":1}]"#;
 
     // Eligible for deletion:
@@ -179,6 +186,16 @@ fn v145_cleans_retired_redundant_receipts_while_enforcing_all_guards() -> Result
         "del-audit-completed-job",
         "audit",
         job_done_scope,
+        &old_ts,
+    )?;
+
+    // Must be preserved: replay-fencing `audit:operator-provider-entry:*` receipts
+    // remain live readers after #5497 even for otherwise idle agents:
+    insert_receipt(
+        &connection,
+        "audit:operator-provider-entry:turn_replay_fence",
+        "audit",
+        active_scope,
         &old_ts,
     )?;
 
@@ -283,9 +300,9 @@ fn v145_cleans_retired_redundant_receipts_while_enforcing_all_guards() -> Result
         &old_ts,
     )?;
 
-    // Must be preserved: unfinished dispatch_memory_checkpoints (original_start,
-    // obligation member nonces, and agent_posture/evidence for unfinished agents),
-    // while unrelated retired audit receipts for that agent can still be cleaned:
+    // Must be preserved: unfinished dispatch_memory_checkpoints, retired handoffs,
+    // and open turns (`terminal_kind IS NULL`) protect ALL families (including audit)
+    // matching `retention.rs`:
     connection.execute(
         "INSERT INTO dispatch_memory_checkpoints (
            agent_id, identity_incarnation, turn_id, source_message_id, turn_index,
@@ -304,6 +321,32 @@ fn v145_cleans_retired_redundant_receipts_while_enforcing_all_guards() -> Result
            state, seed_digest, record_digest, payload_json
          ) VALUES (?1, 1, 'turn-corrupt', 'msg-2', 1, 'started', ?2, ?3, '{bad-json')",
         params!["agent-corrupt-checkpoint", digest('6'), digest('7')],
+    )?;
+    connection.execute(
+        "INSERT INTO dispatch_memory_retired_handoffs (
+           agent_id, identity_incarnation, turn_id, source_message_id, turn_index,
+           seed_digest, checkpoint_digest, control_command_id, control_digest,
+           run_id, runtime_lease_id, record_digest, payload_json
+         ) VALUES (?1, 1, 'turn-retired-handoff', 'msg-3', 1, ?2, ?3, 'cmd-1', ?4, 'run-1', 'lease-1', ?5, '{}')",
+        params![
+            "agent-retired-handoff",
+            digest('8'),
+            digest('9'),
+            digest('a'),
+            digest('b'),
+        ],
+    )?;
+    connection.execute(
+        "INSERT INTO turn_records (
+           turn_id, turn_index, agent_id, terminal_kind, created_at, completed_at, payload_json
+         ) VALUES ('turn-open', 1, 'agent-open-turn', NULL, ?1, NULL, '{}')",
+        params![&old_ts],
+    )?;
+    connection.execute(
+        "INSERT INTO turn_records (
+           turn_id, turn_index, agent_id, terminal_kind, created_at, completed_at, payload_json
+         ) VALUES ('turn-closed', 1, 'agent-closed-turn', 'completed', ?1, ?1, '{}')",
+        params![&old_ts],
     )?;
     insert_receipt(
         &connection,
@@ -328,7 +371,7 @@ fn v145_cleans_retired_redundant_receipts_while_enforcing_all_guards() -> Result
     )?;
     insert_receipt(
         &connection,
-        "del-unfinished-unrelated-audit",
+        "keep-unfinished-unrelated-audit",
         "audit",
         unfinished_scope,
         &old_ts,
@@ -338,6 +381,48 @@ fn v145_cleans_retired_redundant_receipts_while_enforcing_all_guards() -> Result
         "keep-corrupt-checkpoint-audit",
         "audit",
         corrupt_cp_scope,
+        &old_ts,
+    )?;
+    insert_receipt(
+        &connection,
+        "keep-retired-handoff-audit",
+        "audit",
+        retired_handoff_scope,
+        &old_ts,
+    )?;
+    insert_receipt(
+        &connection,
+        "keep-retired-handoff-evidence",
+        "evidence",
+        retired_handoff_scope,
+        &old_ts,
+    )?;
+    insert_receipt(
+        &connection,
+        "keep-open-turn-audit",
+        "audit",
+        open_turn_scope,
+        &old_ts,
+    )?;
+    insert_receipt(
+        &connection,
+        "keep-open-turn-evidence",
+        "evidence",
+        open_turn_scope,
+        &old_ts,
+    )?;
+    insert_receipt(
+        &connection,
+        "keep-open-turn-posture",
+        "agent_posture",
+        open_turn_scope,
+        &old_ts,
+    )?;
+    insert_receipt(
+        &connection,
+        "del-closed-turn-audit",
+        "audit",
+        closed_turn_scope,
         &old_ts,
     )?;
 
@@ -364,6 +449,7 @@ fn v145_cleans_retired_redundant_receipts_while_enforcing_all_guards() -> Result
     );
 
     let expected_remaining: BTreeSet<String> = [
+        "audit:operator-provider-entry:turn_replay_fence",
         "keep-evidence-recent",
         "keep-posture-recent",
         "keep-evidence-bad-ts",
@@ -383,7 +469,13 @@ fn v145_cleans_retired_redundant_receipts_while_enforcing_all_guards() -> Result
         "keep-unfinished-start",
         "keep-unfinished-member",
         "keep-unfinished-evidence",
+        "keep-unfinished-unrelated-audit",
         "keep-corrupt-checkpoint-audit",
+        "keep-retired-handoff-audit",
+        "keep-retired-handoff-evidence",
+        "keep-open-turn-audit",
+        "keep-open-turn-evidence",
+        "keep-open-turn-posture",
         "keep-scope-bad-json",
         "keep-scope-empty",
         "keep-scope-object",

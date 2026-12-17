@@ -5023,9 +5023,12 @@ END;
         name: "cleanup_retired_redundant_receipts",
         // One-time upgrade cleanup of legacy redundant `input_mutation_receipts`
         // dual-writes retired from the hot path by #5497. Keeps all control-flow
-        // families, recent (< 24h) `evidence`/`agent_posture` retry windows,
-        // `task_stop_effects` / `dispatch_memory_auto_commands` nonces, deleting
-        // agents, and fail-closed malformed scopes/timestamps.
+        // families, `audit:operator-provider-entry:*` replay-fencing receipts,
+        // recent (< 24h) `evidence`/`agent_posture` retry windows,
+        // `task_stop_effects` / `dispatch_memory_auto_commands` / unfinished
+        // checkpoint nonces, deleting and unfinished-dispatch/open-turn agents
+        // (matching `retention.rs` across all families), and fail-closed
+        // malformed scopes/timestamps.
         sql: r#"
 WITH protected_nonces AS (
   SELECT command_nonce AS nonce FROM task_stop_effects
@@ -5089,34 +5092,21 @@ protected_agents AS (
   UNION
   SELECT agent_id FROM agent_deletion_jobs WHERE status != 'completed'
   UNION
-  SELECT agent_id FROM dispatch_memory_checkpoints
-  WHERE state != 'done' AND NOT json_valid(payload_json)
-),
-unfinished_dispatch_agents AS (
   SELECT agent_id FROM dispatch_memory_checkpoints WHERE state != 'done'
+  UNION
+  SELECT agent_id FROM dispatch_memory_retired_handoffs
+  UNION
+  SELECT agent_id FROM turn_records WHERE terminal_kind IS NULL
 )
 DELETE FROM input_mutation_receipts
 WHERE (
-    family = 'audit'
+    (
+      family = 'audit'
+      AND command_nonce NOT GLOB 'audit:operator-provider-entry:*'
+    )
     OR (
       family IN ('evidence', 'agent_posture')
       AND julianday(committed_at) < julianday('now', '-1 day')
-      AND NOT EXISTS (
-        SELECT 1
-        FROM json_each(
-          CASE
-            WHEN json_valid(scopes_json) THEN
-              CASE
-                WHEN json_type(scopes_json) = 'array' THEN scopes_json
-                ELSE '[]'
-              END
-            ELSE '[]'
-          END
-        ) AS scope_entry
-        WHERE scope_entry.type = 'object'
-          AND COALESCE(json_type(scope_entry.value, '$.agent_id'), '') = 'text'
-          AND json_extract(scope_entry.value, '$.agent_id') IN (SELECT agent_id FROM unfinished_dispatch_agents)
-      )
     )
   )
   AND command_nonce NOT IN (SELECT nonce FROM protected_nonces)
