@@ -134,7 +134,7 @@ impl RuntimeHost {
                 match result {
                     Ok(report) => {
                         let catchup = if report.has_more_backlog() {
-                            if report.total_deleted_rows() > 0 {
+                            if report.made_progress() {
                                 zero_delete_catchup_passes = 0;
                                 true
                             } else if zero_delete_catchup_passes

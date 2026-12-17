@@ -4929,9 +4929,99 @@ DROP TABLE IF EXISTS working_memory_deltas_unscoped_legacy;
 DROP TABLE IF EXISTS event_history_acks;
 "#,
     },
+    Migration {
+        version: TRANSCRIPT_TOOL_RESULT_REFS_VERSION,
+        name: "transcript_tool_result_refs_index",
+        // Pure O(log N) DDL + trigger installation: existing historical
+        // `transcript_entries` rows are backfilled incrementally in bounded
+        // retention passes before `tool_executions` pruning is unlocked.
+        sql: r#"
+CREATE TABLE IF NOT EXISTS transcript_tool_result_refs (
+  tool_execution_id TEXT NOT NULL,
+  transcript_entry_id TEXT NOT NULL,
+  PRIMARY KEY (tool_execution_id, transcript_entry_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_transcript_tool_result_refs_entry
+  ON transcript_tool_result_refs(transcript_entry_id);
+
+CREATE TABLE IF NOT EXISTS transcript_tool_result_refs_backfill (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  cursor_created_at TEXT NOT NULL,
+  cursor_evidence_id TEXT NOT NULL,
+  upper_created_at TEXT NOT NULL,
+  completed INTEGER NOT NULL CHECK (completed IN (0, 1))
+);
+
+INSERT OR IGNORE INTO transcript_tool_result_refs_backfill (
+  singleton,
+  cursor_created_at,
+  cursor_evidence_id,
+  upper_created_at,
+  completed
+)
+SELECT
+  1,
+  '',
+  '',
+  COALESCE(MAX(created_at), ''),
+  CASE WHEN MAX(created_at) IS NULL THEN 1 ELSE 0 END
+FROM transcript_entries;
+
+CREATE TRIGGER IF NOT EXISTS transcript_tool_result_refs_insert
+AFTER INSERT ON transcript_entries
+WHEN NEW.kind = 'tool_results'
+BEGIN
+  INSERT OR IGNORE INTO transcript_tool_result_refs (tool_execution_id, transcript_entry_id)
+  SELECT json_extract(ref.value, '$.tool_execution_id'), NEW.evidence_id
+  FROM json_each(
+    CASE
+      WHEN json_valid(NEW.payload_json)
+       AND json_type(NEW.payload_json, '$.data.refs') = 'array'
+      THEN NEW.payload_json
+      ELSE '{"data":{"refs":[]}}'
+    END,
+    '$.data.refs'
+  ) AS ref
+  WHERE json_type(ref.value) = 'object'
+    AND json_type(ref.value, '$.tool_execution_id') = 'text';
+END;
+
+CREATE TRIGGER IF NOT EXISTS transcript_tool_result_refs_update
+AFTER UPDATE OF evidence_id, kind, payload_json ON transcript_entries
+WHEN OLD.kind = 'tool_results' OR NEW.kind = 'tool_results'
+BEGIN
+  DELETE FROM transcript_tool_result_refs
+  WHERE transcript_entry_id = OLD.evidence_id;
+  INSERT OR IGNORE INTO transcript_tool_result_refs (tool_execution_id, transcript_entry_id)
+  SELECT json_extract(ref.value, '$.tool_execution_id'), NEW.evidence_id
+  FROM json_each(
+    CASE
+      WHEN NEW.kind = 'tool_results'
+       AND json_valid(NEW.payload_json)
+       AND json_type(NEW.payload_json, '$.data.refs') = 'array'
+      THEN NEW.payload_json
+      ELSE '{"data":{"refs":[]}}'
+    END,
+    '$.data.refs'
+  ) AS ref
+  WHERE json_type(ref.value) = 'object'
+    AND json_type(ref.value, '$.tool_execution_id') = 'text';
+END;
+
+CREATE TRIGGER IF NOT EXISTS transcript_tool_result_refs_delete
+AFTER DELETE ON transcript_entries
+WHEN OLD.kind = 'tool_results'
+BEGIN
+  DELETE FROM transcript_tool_result_refs
+  WHERE transcript_entry_id = OLD.evidence_id;
+END;
+"#,
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
+pub const TRANSCRIPT_TOOL_RESULT_REFS_VERSION: i64 = 144;
 
 pub const RETIRED_DEAD_LEGACY_TABLES: &[&str] = &[
     "input_evidence_ownership_audit",

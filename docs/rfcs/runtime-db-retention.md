@@ -168,6 +168,14 @@ responsibilities without granting those identities new execution or write
 authority. A stalled retirement delays reclamation; once the identity becomes
 Deleted, the normal age, floor, and strong-root checks apply.
 
+Surviving `TranscriptEntryKind::ToolResults` (`RefsWithWrapper`) references to
+`tool_executions` are tracked in an exact relation table
+(`transcript_tool_result_refs`, maintained on `INSERT` / `UPDATE` / `DELETE` of
+`transcript_entries`). Existing pre-`v144` databases install the table and
+triggers without a startup scan and backfill historical rows incrementally in
+bounded retention slices before `tool_executions` pruning unlocks, preserving
+exact reference protection across arbitrary timestamps, turns, and agents.
+
 Deleting a tool execution also writes memory-index delete intents in the same
 transaction for every index source derived from that record. A rollback
 therefore preserves both the evidence and its current index state.

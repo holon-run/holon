@@ -573,3 +573,442 @@ fn large_backlog_batches_early_stop_advance_cursors_and_preserve_indexed_tool_re
     })?;
     Ok(())
 }
+
+#[test]
+fn retention_cursors_do_not_advance_when_inner_or_outer_transaction_rolls_back() -> Result<()> {
+    let (_dir, db) = test_db()?;
+    let now = Utc::now();
+    let old = now - Duration::days(60);
+    let old_ts = timestamp(old);
+    let recent = now - Duration::days(1);
+    let floor = holon_domain::MAX_EVENT_STREAM_WINDOW;
+
+    db.transaction(|tx| {
+        for idx in 0..1250_u32 {
+            let mut entry = TranscriptEntry::new(
+                "agent-a",
+                TranscriptEntryKind::IncomingMessage,
+                None,
+                None,
+                serde_json::json!({"seq": idx}),
+            );
+            entry.id = format!("tr-rb-{idx:04}");
+            entry.created_at = old - Duration::seconds(2000 - idx as i64);
+            super::super::evidence::upsert_transcript_entry_tx(tx, &entry)?;
+        }
+        let mut keep = TranscriptEntry::new(
+            "agent-a",
+            TranscriptEntryKind::IncomingMessage,
+            None,
+            None,
+            serde_json::json!({"keep": true}),
+        );
+        keep.id = "tr-rb-recent".into();
+        keep.created_at = recent;
+        super::super::evidence::upsert_transcript_entry_tx(tx, &keep)?;
+
+        let scopes_a = r#"[{"agent_id":"agent-a","identity_incarnation":1}]"#;
+        let digest = "c".repeat(64);
+        for idx in 0..(floor + 1250) {
+            let nonce = format!("rcpt-rb-{idx:05}");
+            tx.execute(
+                "INSERT INTO input_mutation_receipts(
+                   command_nonce, family, phase_version, command_digest, scope_digest,
+                   scopes_json, prepared_at, prepared_json, outcome_json, committed_at, result_digest
+                 ) VALUES (?1, 'audit', 1, ?2, ?2, ?3, ?4, '{}', '{}', ?4, ?2)",
+                params![nonce, digest, scopes_a, old_ts],
+            )?;
+        }
+        for idx in 0..(floor + 2) {
+            tx.execute(
+                "INSERT INTO queue_entries(
+                   message_id, agent_id, priority, status, created_at, updated_at,
+                   payload_json, identity_incarnation, current_read_revision
+                 ) VALUES (?1, 'agent-a', 'normal', 'processed', ?2, ?2, '{}', 1, ?3)",
+                params![format!("q-rb-{idx:04}"), old_ts, (idx + 1) as i64],
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let policy = aggressive_policy();
+    let scopes = db.retention_input_scopes(policy.clone(), now)?;
+
+    // 1. Force a failure at the tail of `commit_retention_pass_in_scopes` (after
+    // `transcript_cursor` and `receipts_rowid` have already been computed).
+    db.connection()?.execute_batch(
+        "CREATE TRIGGER abort_retention_queue_delete
+         BEFORE DELETE ON queue_entries
+         BEGIN
+           SELECT RAISE(ABORT, 'simulated late transaction failure');
+         END;",
+    )?;
+    assert!(db
+        .commit_retention_pass_in_scopes(policy.clone(), now, &scopes)
+        .is_err());
+    assert_eq!(
+        db.retention_cursors.lock().unwrap().clone(),
+        RetentionScanCursors::default()
+    );
+    db.connection()?
+        .execute_batch("DROP TRIGGER abort_retention_queue_delete;")?;
+
+    // 2. Simulate an outer transaction (like `PreparedExternalInputEvidence::Retention`)
+    // where `commit_retention_pass_in_scopes_tx` succeeds (`Ok(scoped)`), but a later
+    // outer step fails and rolls back the transaction before `tx.commit()`.
+    {
+        let mut conn = db.connection()?;
+        let tx = conn.transaction()?;
+        let scoped = db.commit_retention_pass_in_scopes_tx(&tx, &policy, now, &scopes)?;
+        assert!(scoped.next_cursors.transcript_cursor.is_some());
+        assert!(scoped.next_cursors.receipts_rowid > 0);
+        // Drop `tx` without committing to roll back.
+    }
+    assert_eq!(
+        db.retention_cursors.lock().unwrap().clone(),
+        RetentionScanCursors::default()
+    );
+
+    // 3. The next committed pass must still start from the beginning and delete
+    // the exact first 1,000 rows rather than skipping `tr-rb-0000..0999`.
+    let committed = db
+        .commit_retention_pass_in_scopes(policy, now, &scopes)?
+        .committed;
+    assert_eq!(
+        committed.report.transcript_entries.deleted_rows,
+        RETENTION_DELETE_BATCH_ROWS as u64
+    );
+    assert_eq!(
+        committed.report.input_mutation_receipts.deleted_rows,
+        RETENTION_DELETE_BATCH_ROWS as u64
+    );
+    assert!(db
+        .transcript_entries()
+        .by_id(Some("agent-a"), "tr-rb-0000")?
+        .is_none());
+    assert!(db
+        .transcript_entries()
+        .by_id(Some("agent-a"), "tr-rb-0999")?
+        .is_none());
+    assert!(db
+        .transcript_entries()
+        .by_id(Some("agent-a"), "tr-rb-1000")?
+        .is_some());
+    Ok(())
+}
+
+#[test]
+fn exact_tool_result_ref_index_protects_out_of_window_cross_agent_and_backfilled_refs() -> Result<()>
+{
+    let (_dir, db) = test_db()?;
+    let identity_b = AgentIdentityRecord::new(
+        "agent-b",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    db.transaction(|tx| upsert_agent_identity_tx(tx, &identity_b))?;
+
+    let now = chrono::DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let old = now - Duration::days(60);
+    let recent = now - Duration::days(1);
+    let hour_early = chrono::DateTime::parse_from_rfc3339("2026-03-15T01:02:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let hour_late = chrono::DateTime::parse_from_rfc3339("2026-03-15T01:48:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let hour_late_ref_ts = chrono::DateTime::parse_from_rfc3339("2026-03-16T01:40:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    db.transaction(|tx| {
+        // Seed > 4,000 transcript entries (> RETENTION_TOOL_REF_BACKFILL_BATCH_ROWS
+        // and > old 2,048 threshold).
+        for idx in 0..4200_u32 {
+            let mut entry = TranscriptEntry::new(
+                "agent-a",
+                TranscriptEntryKind::IncomingMessage,
+                None,
+                None,
+                serde_json::json!({"fill": idx}),
+            );
+            entry.id = format!("tr-fill-{idx:04}");
+            entry.created_at = recent - Duration::seconds(idx as i64);
+            super::super::evidence::upsert_transcript_entry_tx(tx, &entry)?;
+        }
+
+        // 1. Out-of-window turnless `tool_results` (59 days newer than tool).
+        let mut tr_oow = TranscriptEntry::new(
+            "agent-a",
+            TranscriptEntryKind::ToolResults,
+            Some(1),
+            None,
+            serde_json::to_value(ToolResultData::RefsWithWrapper {
+                turn_id: None,
+                refs: vec![ToolResultRef {
+                    tool_call_id: "call-oow".into(),
+                    tool_execution_id: Some("tool-out-of-window".into()),
+                    provider_visible_text: Some("ok".into()),
+                    content_truncated: false,
+                    is_error: false,
+                }],
+            })?,
+        );
+        tr_oow.id = "tr-out-of-window".into();
+        tr_oow.created_at = recent;
+        super::super::evidence::upsert_transcript_entry_tx(tx, &tr_oow)?;
+
+        // 2. Cross-agent turnless `tool_results` (`agent-b` referencing `agent-a`'s tool).
+        let mut tr_cross = TranscriptEntry::new(
+            "agent-b",
+            TranscriptEntryKind::ToolResults,
+            Some(1),
+            None,
+            serde_json::to_value(ToolResultData::RefsWithWrapper {
+                turn_id: None,
+                refs: vec![ToolResultRef {
+                    tool_call_id: "call-cross".into(),
+                    tool_execution_id: Some("tool-cross-agent".into()),
+                    provider_visible_text: Some("ok".into()),
+                    content_truncated: false,
+                    is_error: false,
+                }],
+            })?,
+        );
+        tr_cross.id = "tr-cross-agent".into();
+        tr_cross.created_at = recent;
+        super::super::evidence::upsert_transcript_entry_tx(tx, &tr_cross)?;
+
+        // 3. Same-hour different-minute turnless candidate (`01:48:00Z` referenced at `+1d - 8m`,
+        // preceded in the same UTC hour by unreferenced `01:02:00Z`).
+        let mut tr_hour_late = TranscriptEntry::new(
+            "agent-a",
+            TranscriptEntryKind::ToolResults,
+            Some(1),
+            None,
+            serde_json::to_value(ToolResultData::RefsWithWrapper {
+                turn_id: None,
+                refs: vec![ToolResultRef {
+                    tool_call_id: "call-hour-late".into(),
+                    tool_execution_id: Some("tool-hour-late".into()),
+                    provider_visible_text: Some("ok".into()),
+                    content_truncated: false,
+                    is_error: false,
+                }],
+            })?,
+        );
+        tr_hour_late.id = "tr-hour-late".into();
+        tr_hour_late.created_at = hour_late_ref_ts;
+        super::super::evidence::upsert_transcript_entry_tx(tx, &tr_hour_late)?;
+
+        let mk_tool = |id: &str, ts| ToolExecutionRecord {
+            id: id.into(),
+            agent_id: "agent-a".into(),
+            work_item_id: None,
+            turn_index: 1,
+            turn_id: None,
+            tool_name: "test_tool".into(),
+            created_at: ts,
+            completed_at: Some(ts),
+            duration_ms: 1,
+            authority_class: AuthorityClass::RuntimeInstruction,
+            status: ToolExecutionStatus::Success,
+            input: serde_json::json!({}),
+            output: serde_json::json!({"ok": true}),
+            summary: id.into(),
+            call_binding: None,
+            invocation_surface: None,
+        };
+        for (id, ts) in [
+            ("tool-hour-early", hour_early),
+            ("tool-hour-late", hour_late),
+            ("tool-out-of-window", old),
+            ("tool-cross-agent", old + Duration::seconds(1)),
+            ("tool-unreferenced", old + Duration::seconds(2)),
+            ("tool-recent-keep", recent),
+        ] {
+            super::super::evidence::insert_tool_evidence_tx(tx, &mk_tool(id, ts))?;
+        }
+
+        // Simulate a pre-`v144` database upgraded via `v144` O(log N) DDL before any
+        // retention pass has backfilled `transcript_tool_result_refs`.
+        tx.execute("DELETE FROM transcript_tool_result_refs", [])?;
+        tx.execute(
+            "UPDATE transcript_tool_result_refs_backfill
+             SET cursor_created_at = '',
+                 cursor_evidence_id = '',
+                 upper_created_at = COALESCE((SELECT MAX(created_at) FROM transcript_entries), ''),
+                 completed = 0
+             WHERE singleton = 1",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    // Keep all transcript entries inside their retention window (`365d`) while pruning
+    // tool executions older than `30d`.
+    let mut policy = aggressive_policy();
+    policy.transcript_entries_days = 365;
+    policy.tool_executions_days = 30;
+
+    // `dry_run` (`plan_retention`) must be exact even before online backfill runs.
+    let dry = db.plan_retention(policy.clone(), now)?;
+    assert_eq!(dry.tool_executions.protected_rows, 3);
+    assert_eq!(dry.tool_executions.planned_delete_rows, 2);
+
+    // Online Pass 1: > 4,000 unbackfilled rows -> backfills first 4,000 rows and defers
+    // `tool_executions` deletion until exact index is complete.
+    let scopes_1 = db.retention_input_scopes(policy.clone(), now)?;
+    assert!(scopes_1.is_empty());
+    let pass_1 = db
+        .commit_retention_pass_in_scopes(policy.clone(), now, &scopes_1)?
+        .committed
+        .report;
+    assert!(pass_1.tool_ref_backfill_advanced);
+    assert!(pass_1.tool_ref_backfill_remaining);
+    assert!(pass_1.made_progress());
+    assert!(pass_1.has_more_backlog());
+    assert_eq!(pass_1.tool_executions.deleted_rows, 0);
+
+    // Online Pass 2: finishes remaining ~203 rows (`completed = 1`) and prunes the 2
+    // unreferenced expired tools while protecting all 3 referenced tools.
+    let scopes_2 = db.retention_input_scopes(policy.clone(), now)?;
+    let pass_2 = db
+        .commit_retention_pass_in_scopes(policy.clone(), now, &scopes_2)?
+        .committed
+        .report;
+    assert!(pass_2.tool_ref_backfill_advanced);
+    assert!(!pass_2.tool_ref_backfill_remaining);
+    assert!(!pass_2.has_more_backlog());
+    assert_eq!(pass_2.tool_executions.protected_rows, 3);
+    assert_eq!(pass_2.tool_executions.deleted_rows, 2);
+
+    for protected_id in ["tool-out-of-window", "tool-cross-agent", "tool-hour-late"] {
+        assert!(
+            db.evidence()
+                .tool_execution_by_id("agent-a", protected_id)?
+                .is_some(),
+            "{protected_id} must remain protected"
+        );
+    }
+    for deleted_id in ["tool-hour-early", "tool-unreferenced"] {
+        assert!(
+            db.evidence()
+                .tool_execution_by_id("agent-a", deleted_id)?
+                .is_none(),
+            "{deleted_id} must be pruned"
+        );
+    }
+
+    // Deleting `tr-out-of-window` must trigger `transcript_tool_result_refs_delete` so the
+    // next retention pass reclaims `tool-out-of-window`.
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM transcript_entries WHERE evidence_id = 'tr-out-of-window'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let scopes_3 = db.retention_input_scopes(policy.clone(), now)?;
+    let pass_3 = db
+        .commit_retention_pass_in_scopes(policy, now, &scopes_3)?
+        .committed
+        .report;
+    assert_eq!(pass_3.tool_executions.deleted_rows, 1);
+    assert!(db
+        .evidence()
+        .tool_execution_by_id("agent-a", "tool-out-of-window")?
+        .is_none());
+    assert!(db
+        .evidence()
+        .tool_execution_by_id("agent-a", "tool-cross-agent")?
+        .is_some());
+    assert!(db
+        .evidence()
+        .tool_execution_by_id("agent-a", "tool-hour-late")?
+        .is_some());
+    Ok(())
+}
+
+#[test]
+fn rowid_cursors_advance_past_newer_prefix_when_timestamps_diverge_from_rowid_order() -> Result<()>
+{
+    let (_dir, db) = test_db()?;
+    let now = Utc::now();
+    let recent_ts = timestamp(now - Duration::minutes(1));
+    let old_ts = timestamp(now - Duration::days(60));
+
+    db.transaction(|tx| {
+        let scopes_a = r#"[{"agent_id":"agent-a","identity_incarnation":1}]"#;
+        let digest = "d".repeat(64);
+        // 4,005 newer rows at rowid 1..=4005, followed by 2 expired rows at rowid 4006..=4007
+        // (simulating clock rollback, backfill, or out-of-order import).
+        for idx in 0..4005_u32 {
+            tx.execute(
+                "INSERT INTO input_mutation_receipts(
+                   command_nonce, family, phase_version, command_digest, scope_digest,
+                   scopes_json, prepared_at, prepared_json, outcome_json, committed_at, result_digest
+                 ) VALUES (?1, 'audit', 1, ?2, ?2, ?3, ?4, '{}', '{}', ?4, ?2)",
+                params![format!("rcpt-new-{idx:04}"), digest, scopes_a, recent_ts],
+            )?;
+            tx.execute(
+                "INSERT INTO model_requests(
+                   evidence_id, agent_id, turn_id, created_at, kind, content_hash, payload_json
+                 ) VALUES (?1, 'agent-a', NULL, ?2, 'chat', 'hash', '{}')",
+                params![format!("mr-new-{idx:04}"), recent_ts],
+            )?;
+        }
+        for idx in 0..2_u32 {
+            tx.execute(
+                "INSERT INTO input_mutation_receipts(
+                   command_nonce, family, phase_version, command_digest, scope_digest,
+                   scopes_json, prepared_at, prepared_json, outcome_json, committed_at, result_digest
+                 ) VALUES (?1, 'audit', 1, ?2, ?2, ?3, ?4, '{}', '{}', ?4, ?2)",
+                params![format!("rcpt-late-old-{idx}"), digest, scopes_a, old_ts],
+            )?;
+            tx.execute(
+                "INSERT INTO model_requests(
+                   evidence_id, agent_id, turn_id, created_at, kind, content_hash, payload_json
+                 ) VALUES (?1, 'agent-a', NULL, ?2, 'chat', 'hash', '{}')",
+                params![format!("mr-late-old-{idx}"), old_ts],
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let policy = aggressive_policy();
+
+    // Pass 1 scans rowid 1..=4000 (all newer than cutoff) and must advance both rowid
+    // cursors to 4000 rather than resetting early to 0.
+    let pass_1 = db.run_retention_pass(policy.clone(), now)?;
+    assert_eq!(pass_1.input_mutation_receipts.deleted_rows, 0);
+    assert!(pass_1.input_mutation_receipts.scan_truncated);
+    assert_eq!(pass_1.model_requests.deleted_rows, 0);
+    assert!(pass_1.model_requests.scan_truncated);
+    {
+        let cursors = db.retention_cursors.lock().unwrap();
+        assert_eq!(cursors.receipts_rowid, RETENTION_SCAN_BUDGET_ROWS as i64);
+        assert_eq!(
+            cursors.model_requests_rowid,
+            RETENTION_SCAN_BUDGET_ROWS as i64
+        );
+    }
+
+    // Pass 2 resumes from rowid > 4000, reaches rowid 4006..=4007, deletes both expired
+    // rows in each table, and wraps both cursors back to 0 at physical table end.
+    let pass_2 = db.run_retention_pass(policy, now)?;
+    assert_eq!(pass_2.input_mutation_receipts.deleted_rows, 2);
+    assert_eq!(pass_2.model_requests.deleted_rows, 2);
+    {
+        let cursors = db.retention_cursors.lock().unwrap();
+        assert_eq!(cursors.receipts_rowid, 0);
+        assert_eq!(cursors.model_requests_rowid, 0);
+    }
+    Ok(())
+}
