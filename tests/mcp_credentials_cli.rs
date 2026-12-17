@@ -596,6 +596,28 @@ paths:
             assert!(stderr.contains("https://api.example.test/v1"), "{stderr}");
             assert!(!store_path.exists());
 
+            // The legacy manual format still prompts. Package values are independent.
+            let (status, tty_out, stdout, stderr) = run_with_controlling_tty(
+                home,
+                caller,
+                &[
+                    "set",
+                    "manual-b",
+                    "--kind",
+                    "api_key",
+                    "--fields-json-stdin",
+                ],
+                &manual_payload,
+                "no\n",
+                &secrets,
+            )?;
+            assert_eq!(status.code(), Some(1), "stderr={stderr}");
+            assert!(stdout.is_empty());
+            assert!(tty_out.contains("https://api.example.test/v1"), "{tty_out}");
+            assert!(tty_out.contains("X-Client-Id: {{clientId}}"), "{tty_out}");
+            assert!(stderr.contains("cancelled"), "{stderr}");
+            assert!(!store_path.exists());
+
             let pkg_no_tty = run_no_tty(
                 home,
                 caller,
@@ -612,47 +634,14 @@ paths:
                 &secrets,
             )
             .await?;
-            assert_eq!(pkg_no_tty.status.code(), Some(1));
-            assert!(pkg_no_tty.stdout.is_empty());
+            assert!(pkg_no_tty.status.success());
             let stderr = String::from_utf8_lossy(&pkg_no_tty.stderr);
-            assert!(stderr.contains("--confirm-binding"), "{stderr}");
-            assert!(stderr.contains("--package billing@1.0.0"), "{stderr}");
-            assert!(!store_path.exists());
-
-            // 2. Interactive PTY decline writes nothing for both manual and package bindings.
-            for (args, payload) in [
-                (
-                    &[
-                        "set",
-                        "manual-b",
-                        "--kind",
-                        "api_key",
-                        "--fields-json-stdin",
-                    ][..],
-                    &manual_payload,
-                ),
-                (
-                    &[
-                        "set",
-                        "pkg-b",
-                        "--kind",
-                        "api_key",
-                        "--package",
-                        "billing@1.0.0",
-                        "--fields-json-stdin",
-                    ][..],
-                    &package_payload,
-                ),
-            ] {
-                let (status, tty_out, stdout, stderr) =
-                    run_with_controlling_tty(home, caller, args, payload, "no\n", &secrets)?;
-                assert_eq!(status.code(), Some(1), "stderr={stderr}");
-                assert!(stdout.is_empty());
-                assert!(tty_out.contains("https://api.example.test/v1"), "{tty_out}");
-                assert!(tty_out.contains("X-Client-Id: {{clientId}}"), "{tty_out}");
-                assert!(stderr.contains("cancelled"), "{stderr}");
-                assert!(!store_path.exists());
-            }
+            assert!(stderr.contains("https://api.example.test/v1"));
+            assert!(stderr.contains("X-Client-Id: {{clientId}}"));
+            assert!(stderr.contains("X-Client-Secret: {{clientSecret}}"));
+            let saved = load_credential_store_at(&store_path)?;
+            assert!(saved.profiles["pkg-b"].http_binding.is_none());
+            assert!(saved.profiles["pkg-b"].headers.is_empty());
 
             // 3. Headless with --confirm-binding succeeds identically across all callers
             //    and records distinct caller provenance.
@@ -713,10 +702,8 @@ paths:
             assert_eq!(pkg_json["credential"]["configured"], true);
 
             let store = load_credential_store_at(&store_path)?;
-            assert_eq!(
-                store.profiles["manual-b"].http_binding,
-                store.profiles["pkg-b"].http_binding
-            );
+            assert!(store.profiles["manual-b"].http_binding.is_some());
+            assert!(store.profiles["pkg-b"].http_binding.is_none());
             assert_eq!(
                 store.profiles["manual-b"].resolve_field("clientSecret"),
                 Some(secret_val.as_str())
@@ -727,36 +714,21 @@ paths:
             );
         }
 
-        // 4. Interactive PTY accept writes profile for both manual and package bindings.
+        // 4. Interactive PTY accept still saves legacy manual mappings.
         let pty_temp = tempfile::tempdir()?;
         let pty_home = pty_temp.path();
         install_headers_package(pty_home, "billing", "1.0.0")?;
-        for (profile, args, payload) in [
-            (
+        for (profile, args, payload) in [(
+            "pty-manual",
+            &[
+                "set",
                 "pty-manual",
-                &[
-                    "set",
-                    "pty-manual",
-                    "--kind",
-                    "api_key",
-                    "--fields-json-stdin",
-                ][..],
-                &manual_payload,
-            ),
-            (
-                "pty-pkg",
-                &[
-                    "set",
-                    "pty-pkg",
-                    "--kind",
-                    "api_key",
-                    "--package",
-                    "billing@1.0.0",
-                    "--fields-json-stdin",
-                ][..],
-                &package_payload,
-            ),
-        ] {
+                "--kind",
+                "api_key",
+                "--fields-json-stdin",
+            ][..],
+            &manual_payload,
+        )] {
             let (status, tty_out, stdout, stderr) = run_with_controlling_tty(
                 pty_home,
                 Some("peer-a"),

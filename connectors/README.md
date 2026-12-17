@@ -180,18 +180,28 @@ and a separate `X-App-Key` with `template: '{{appKey}}'`. No other prefix,
 literal, OAuth field, file or environment lookup is supported. Never put
 values in the definition or use static request headers for credentials.
 
-### Local binding before package UI support
+### Configuring a local profile
+
+For an installed package, use **Configure instance** to review the actual URL
+and field-to-header mapping. Explicitly select a compatible profile ID, or
+enter the requested values in the masked credential form and save a new ID.
+Alternatively pipe `fields` (or Basic `username` and `password`) into
+`holon config credentials --offline set billing-local --kind api_key --package ID@VERSION --fields-json-stdin`.
+This validates against the installed package and stores only the values.
+Multiple instances may reference that ID across targets. Check the preview
+before switching versions: the verified package mapping takes effect even
+when the credential ID and auth type stay the same.
 
 For a manual OpenAPI instance, use a dedicated local profile. Stop the daemon
 and pipe a JSON object from a trusted secret manager into
 `holon config credentials --offline set billing-local --kind api_key --fields-json-stdin`.
-The object has `http_binding` (a `target` equal to the exact instance URL and
+The legacy object has `http_binding` (an informational `target` URL and
 `auth` equal to the declaration above in JSON) and `fields` (the named values
 from the secret manager). Do not use shell arguments, files in the package or
 an interactive stdin for those values. The separate terminal prompt displays
 the target and mapping, not values. Confirm only if both are correct.
 
 Select `billing-local` as the instance's `credential_profile` and grant tools
-separately. Repeat confirmation to change the URL or mapping. Installation
+separately. The stored URL does not constrain reuse. Installation
 alone never provisions the profile. A package client without full mapping
 support must not be used to bind it.

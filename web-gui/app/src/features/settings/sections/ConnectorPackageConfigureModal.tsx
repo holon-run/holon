@@ -1,4 +1,5 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
+import { PackageHttpMapping } from "./PackageHttpMapping";
 import { KeyRound, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
@@ -13,7 +14,8 @@ import type {
 } from "../../../runtime/types";
 import {
   buildPackageInstanceDefinition,
-  compatibleBearerProfiles,
+  compatibleHttpProfiles,
+  packageCredentialFields,
   defaultPackageInstanceId,
   isMcpPackageProtocol,
   isAnonymousPackageAuth,
@@ -54,14 +56,11 @@ export function ConnectorPackageConfigureModal({
   onClose,
 }: ConnectorPackageConfigureModalProps) {
   const { t } = useTranslation();
-  const bearerProfiles = useMemo(
-    () => compatibleBearerProfiles(credentialStore.profiles),
-    [credentialStore.profiles],
-  );
-
-  // Transition guard: the GUI can only register none/bearer packages; other
-  // auth types are rejected explicitly instead of treated as anonymous.
-  const unsupportedAuth = !isSupportedPackageAuth(pkg.authType);
+  const profiles = compatibleHttpProfiles(credentialStore.profiles, pkg.authType, pkg.httpAuth);
+  const fields = packageCredentialFields(pkg.authType, pkg.httpAuth);
+  const bearer = packageRequiresBearerAuth(pkg.authType);
+  const unsupportedAuth = !isSupportedPackageAuth(pkg.authType) ||
+    (pkg.authType === "headers" && !fields.length);
   // Transition guard: MCP stdio packages need typed config and launch
   // approval this GUI cannot drive yet; their instances stay CLI-managed.
   const mcpPackage = isMcpPackageProtocol(pkg.protocol);
@@ -73,36 +72,40 @@ export function ConnectorPackageConfigureModal({
   const [credentialProfile, setCredentialProfile] = useState("");
   const [formError, setFormError] = useState<string | undefined>();
 
-  const [newProfileId, setNewProfileId] = useState(() => `${pkg.id}-bearer`);
-  const [newSecret, setNewSecret] = useState("");
+  const [newProfileId, setNewProfileId] = useState(() => `${pkg.id}-${pkg.authType}`);
+  const [values, setValues] = useState<Record<string, string>>({});
   const [credentialSaving, setCredentialSaving] = useState(false);
   const [credentialError, setCredentialError] = useState<string | undefined>();
   const [credentialStatus, setCredentialStatus] = useState<string | undefined>();
 
-  const bearerProfileOptions = useMemo(() => {
-    const names = new Set(bearerProfiles.map((profile) => profile.profile));
-    if (credentialProfile) names.add(credentialProfile);
-    return Array.from(names);
-  }, [bearerProfiles, credentialProfile]);
+  const profileOptions = new Set(profiles.map((profile) => profile.profile));
+  if (credentialProfile) profileOptions.add(credentialProfile);
 
   const busy = saving || credentialSaving;
 
   async function handleCreateCredential() {
     const profile = newProfileId.trim();
-    const material = newSecret.trim();
     setCredentialError(undefined);
     setCredentialStatus(undefined);
     if (!profile) {
       setCredentialError(t("settings.connectors.package.profileIdRequired"));
       return;
     }
-    if (!material) {
-      setCredentialError(t("settings.connectors.package.tokenRequired"));
+    if (credentialStore.profiles.some((item) => item.profile === profile)) {
+      setCredentialError(t("settings.connectors.package.profileExists"));
+      return;
+    }
+    if (!fields.length || fields.some((key) => !Object.hasOwn(values, key) || !values[key]?.trim())) {
+      setCredentialError(t(bearer ? "settings.connectors.package.tokenRequired" : "settings.connectors.package.fieldsRequired"));
       return;
     }
     setCredentialSaving(true);
     try {
-      const result = await onCreateCredential(profile, "bearer_token", material);
+      const result = bearer
+        ? await onCreateCredential(profile, "bearer_token", values.token.trim())
+        : await onCreateCredential(profile, "api_key", "", pkg.authType === "basic"
+          ? { username: values.username, password: values.password }
+          : { fields: Object.fromEntries(fields.map((key) => [key, values[key]])) });
       if (!result) {
         // The runtime store records the failure globally and resolves with
         // undefined; the profile must not be reported as saved and selected.
@@ -110,11 +113,11 @@ export function ConnectorPackageConfigureModal({
         return;
       }
       setCredentialProfile(profile);
-      setNewSecret("");
       setCredentialStatus(t("settings.connectors.package.profileSaved", { profile }));
-    } catch (error) {
-      setCredentialError(error instanceof Error ? error.message : String(error));
+    } catch {
+      setCredentialError(t("settings.connectors.package.profileSaveFailed"));
     } finally {
+      setValues({});
       setCredentialSaving(false);
     }
   }
@@ -133,7 +136,7 @@ export function ConnectorPackageConfigureModal({
     const built = buildPackageInstanceDefinition({
       connectorId,
       pkg,
-      credentialProfile: packageRequiresBearerAuth(pkg.authType) ? credentialProfile : "",
+      credentialProfile: isAnonymousPackageAuth(pkg.authType) ? "" : credentialProfile,
       description,
     });
     if (!built.definition) {
@@ -306,13 +309,14 @@ export function ConnectorPackageConfigureModal({
                   <code>{pkg.baseUrl}</code>
                 </p>
               ) : null}
+              <PackageHttpMapping auth={pkg.httpAuth} />
             </div>
 
             {isAnonymousPackageAuth(pkg.authType) ? (
               <p className="settings-muted">{t("settings.connectors.package.noCredentialNote")}</p>
             ) : null}
 
-            {packageRequiresBearerAuth(pkg.authType) ? (
+            {!unsupportedAuth && !isAnonymousPackageAuth(pkg.authType) ? (
               <div className="connector-section-group">
                 <label>
                   <span>{t("settings.connectors.credentialProfileLabel")}</span>
@@ -322,14 +326,14 @@ export function ConnectorPackageConfigureModal({
                     onChange={(event) => setCredentialProfile(event.target.value)}
                   >
                     <option value="">{t("settings.connectors.catalog.selectProfileOption")}</option>
-                    {bearerProfileOptions.map((profile) => (
+                    {Array.from(profileOptions).map((profile) => (
                       <option key={profile} value={profile}>
                         {profile}
                       </option>
                     ))}
                   </select>
                 </label>
-                <p className="settings-muted">{t("settings.connectors.package.bearerProfileRequired")}</p>
+                <p className="settings-muted">{t(bearer ? "settings.connectors.package.bearerProfileRequired" : "settings.connectors.package.apiProfileRequired")}</p>
 
                 <div className="settings-callout settings-section-stack">
                   <strong>{t("settings.connectors.package.createProfileHeading")}</strong>
@@ -344,20 +348,22 @@ export function ConnectorPackageConfigureModal({
                         type="text"
                         value={newProfileId}
                         disabled={busy}
-                        placeholder="billing-bearer"
+                        placeholder={`${pkg.id}-${pkg.authType}`}
                         onChange={(event) => setNewProfileId(event.target.value)}
                       />
                     </label>
-                    <label>
-                      <span>{t("settings.connectors.package.tokenLabel")}</span>
-                      <input
-                        type="password"
-                        autoComplete="off"
-                        value={newSecret}
-                        disabled={busy}
-                        onChange={(event) => setNewSecret(event.target.value)}
-                      />
-                    </label>
+                    {fields.map((key) => (
+                      <label key={key}>
+                        <span>{bearer ? t("settings.connectors.package.tokenLabel") : key}</span>
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          value={Object.hasOwn(values, key) ? values[key] : ""}
+                          disabled={busy}
+                          onChange={(event) => setValues({ ...values, [key]: event.target.value })}
+                        />
+                      </label>
+                    ))}
                   </div>
                   <div className="settings-inline-actions">
                     <Button

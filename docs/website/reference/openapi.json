@@ -9548,6 +9548,44 @@
                           "null"
                         ]
                       },
+                      "http_auth": {
+                        "description": "Public projection of the closed declaration, never the credential store.",
+                        "properties": {
+                          "auth_type": {
+                            "type": "string"
+                          },
+                          "headers": {
+                            "items": {
+                              "properties": {
+                                "name": {
+                                  "type": "string"
+                                },
+                                "template": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "name",
+                                "template"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "target": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "target",
+                          "auth_type",
+                          "headers"
+                        ],
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
                       "operations": {
                         "items": {
                           "properties": {
@@ -10946,6 +10984,44 @@
             "minimum": 0,
             "type": "integer"
           },
+          "http_auth": {
+            "description": "Public projection of the closed declaration, never the credential store.",
+            "properties": {
+              "auth_type": {
+                "type": "string"
+              },
+              "headers": {
+                "items": {
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "template": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "template"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "target",
+              "auth_type",
+              "headers"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "id": {
             "type": "string"
           },
@@ -11158,6 +11234,44 @@
             "minimum": 0,
             "type": "integer"
           },
+          "http_auth": {
+            "description": "Public projection of the closed declaration, never the credential store.",
+            "properties": {
+              "auth_type": {
+                "type": "string"
+              },
+              "headers": {
+                "items": {
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "template": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "template"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "target",
+              "auth_type",
+              "headers"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "id": {
             "type": "string"
           },
@@ -11353,6 +11467,44 @@
                   "format": "uint",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "http_auth": {
+                  "description": "Public projection of the closed declaration, never the credential store.",
+                  "properties": {
+                    "auth_type": {
+                      "type": "string"
+                    },
+                    "headers": {
+                      "items": {
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "template": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "template"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "target": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "target",
+                    "auth_type",
+                    "headers"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
                 },
                 "id": {
                   "type": "string"
@@ -11568,7 +11720,7 @@
             ]
           },
           "confirm_auth": {
-            "description": "Required when the auth type changes; must equal the new auth type.",
+            "description": "Optional assertion of the new auth type for older clients.",
             "type": [
               "string",
               "null"
@@ -11604,14 +11756,14 @@
             "type": "array"
           },
           "confirm_target": {
-            "description": "Required when the target address changes; must equal the new base URL.",
+            "description": "Optional assertion of the new base URL for older clients.",
             "type": [
               "string",
               "null"
             ]
           },
           "credential": {
-            "description": "Credential profile to use when the new package requires bearer auth\n and the instance has no profile yet (or to replace the profile).",
+            "description": "Credential profile to use when the new package requires auth\n and the instance has no profile yet (or to replace the profile).",
             "type": [
               "string",
               "null"
@@ -11637,7 +11789,7 @@
         "description": "Difference between the current and target package of one connector\n instance, including the effect on effective bindings.",
         "properties": {
           "auth_change": {
-            "description": "Auth type change, if any (OpenAPI packages).",
+            "description": "Full declaration change, including same-type changes (OpenAPI).",
             "properties": {
               "from": {
                 "type": "string"
@@ -11852,6 +12004,44 @@
               "null"
             ]
           },
+          "from_http": {
+            "description": "Public projection of the closed declaration, never the credential store.",
+            "properties": {
+              "auth_type": {
+                "type": "string"
+              },
+              "headers": {
+                "items": {
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "template": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "template"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "target",
+              "auth_type",
+              "headers"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "from_version": {
             "type": "string"
           },
@@ -12047,6 +12237,44 @@
             "required": [
               "from",
               "to"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "to_http": {
+            "description": "Public projection of the closed declaration, never the credential store.",
+            "properties": {
+              "auth_type": {
+                "type": "string"
+              },
+              "headers": {
+                "items": {
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "template": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "template"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "target",
+              "auth_type",
+              "headers"
             ],
             "type": [
               "object",

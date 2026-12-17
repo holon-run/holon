@@ -92,7 +92,7 @@ impl HolonMcpCredentialProvider {
                 })?;
             store.profiles.get(&profile_id).cloned()
         };
-        let profile = profile
+        let mut profile = profile
             .filter(CredentialProfileFile::is_configured)
             .ok_or_else(|| {
                 CredentialError::Message(format!(
@@ -100,9 +100,7 @@ impl HolonMcpCredentialProvider {
                 ))
             })?;
         let incompatible = match &self.purpose {
-            ProfilePurpose::Package(package) => {
-                package.lock.validate_credential(Some(&profile)).is_err()
-            }
+            ProfilePurpose::Package(package) => package.lock.prepare_profile(&mut profile).is_err(),
             ProfilePurpose::Mcp => profile.http_binding.is_some(),
             ProfilePurpose::InspectHttp => false,
             ProfilePurpose::LegacyHttp => {
@@ -253,7 +251,7 @@ impl HolonMcpCredentialProvider {
 
 pub(super) fn unsupported_connector_credential_headers(id: &str) -> McpHostError {
     McpHostError::UnsupportedCapability(format!(
-        "connector `{id}`: invalid HTTP credentials; confirm target and mapping"
+        "connector `{id}`: invalid HTTP credentials or header mapping"
     ))
 }
 

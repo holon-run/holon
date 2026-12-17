@@ -2,6 +2,7 @@ import type {
   ConnectorCatalogEntry,
   ConnectorCatalogVersion,
   ConnectorDefinitionConfig,
+  ConnectorHttpAuth,
   ConnectorPackageSource,
   ConnectorSwitchConfirmations,
   ConnectorSwitchDiff,
@@ -20,7 +21,7 @@ export function isAnonymousPackageAuth(authType: string): boolean {
  * Any other auth type must be rejected explicitly instead of silently
  * behaving like an anonymous package.
  */
-export const SUPPORTED_PACKAGE_AUTH_TYPES: readonly string[] = ["none", "bearer"];
+export const SUPPORTED_PACKAGE_AUTH_TYPES: readonly string[] = ["none", "bearer", "basic", "headers"];
 
 export function isSupportedPackageAuth(authType: string): boolean {
   return SUPPORTED_PACKAGE_AUTH_TYPES.includes(authType);
@@ -188,6 +189,29 @@ export function packageRequiresBearerAuth(authType: string): boolean {
   return authType === "bearer";
 }
 
+export function packageCredentialFields(authType: string, auth?: ConnectorHttpAuth): string[] {
+  if (authType === "basic") return ["username", "password"];
+  if (authType === "bearer") return ["token"];
+  if (authType !== "headers" || auth?.authType !== "headers") return [];
+  const fields = auth.headers.map(({ template }) => /^(?:Bearer )?\{\{([^{}]+)\}\}$/.exec(template)?.[1]);
+  return fields.every((field): field is string => !!field) ? fields : [];
+}
+
+export function compatibleHttpProfiles(
+  profiles: readonly CredentialProfileStatus[],
+  authType: string,
+  auth?: ConnectorHttpAuth,
+): CredentialProfileStatus[] {
+  if (authType === "bearer") return compatibleBearerProfiles(profiles);
+  const fields = packageCredentialFields(authType, auth);
+  return profiles.filter((profile) => {
+    if (!profile.configured || profile.kind !== "api_key" || profile.hasOauth || profile.hasMaterial) return false;
+    if (authType === "basic") return profile.hasUsername && profile.hasPassword && !profile.fieldKeys?.length;
+    return !profile.hasUsername && !profile.hasPassword && fields.length > 0 &&
+      profile.fieldKeys?.length === fields.length && fields.every((key) => profile.fieldKeys?.includes(key));
+  });
+}
+
 /** Configured bearer_token profiles a package instance may reference. */
 export function compatibleBearerProfiles(
   profiles: readonly CredentialProfileStatus[],
@@ -231,7 +255,7 @@ export interface PackageInstanceBuildResult {
  */
 export function buildPackageInstanceDefinition(input: {
   connectorId: string;
-  pkg: Pick<InstalledConnectorPackage, "source" | "id" | "version" | "authType">;
+  pkg: Pick<InstalledConnectorPackage, "source" | "id" | "version" | "authType" | "httpAuth">;
   credentialProfile?: string;
   enabled?: boolean;
   description?: string;
@@ -240,14 +264,17 @@ export function buildPackageInstanceDefinition(input: {
   const idError = validateConnectorId(connectorId);
   if (idError) return { connectorId, error: idError };
   // Unsupported auth must never fall through as an anonymous registration.
-  if (!isSupportedPackageAuth(input.pkg.authType)) {
+  if (!isSupportedPackageAuth(input.pkg.authType) ||
+      (input.pkg.authType === "headers" && !packageCredentialFields("headers", input.pkg.httpAuth).length)) {
     return { connectorId, error: UNSUPPORTED_PACKAGE_AUTH_ERROR };
   }
   const profile = (input.credentialProfile ?? "").trim();
-  if (packageRequiresBearerAuth(input.pkg.authType) && !profile) {
+  if (!isAnonymousPackageAuth(input.pkg.authType) && !profile) {
     return {
       connectorId,
-      error: "A bearer token credential profile is required for bearer packages.",
+      error: input.pkg.authType === "bearer"
+        ? "A bearer token credential profile is required for bearer packages."
+        : `A credential profile is required for ${input.pkg.authType} packages.`,
     };
   }
   if (isAnonymousPackageAuth(input.pkg.authType) && profile) {
@@ -422,7 +449,7 @@ export function buildSwitchRequest(input: {
   if (required.auth) {
     request.confirmAuth = input.diff?.authChange?.to ?? null;
   }
-  if (required.credential) {
+  if (required.credential || (input.targetAuthType && input.targetAuthType !== "none" && input.draft.credentialProfile.trim())) {
     request.credential = input.draft.credentialProfile.trim();
   }
   return request;

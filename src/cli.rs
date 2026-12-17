@@ -1347,10 +1347,10 @@ pub enum ConfigConnectorCommands {
         /// Commit the switch (without it, the request only stages, verifies, and shows the diff).
         #[arg(long)]
         confirm: bool,
-        /// Required when the target address changes; must equal the new base URL.
+        /// Optional assertion of the destination base URL.
         #[arg(long, value_name = "BASE_URL")]
         confirm_target: Option<String>,
-        /// Required when the auth type changes; must equal the new auth type.
+        /// Optional assertion of the destination auth type.
         #[arg(long, value_name = "AUTH_TYPE")]
         confirm_auth: Option<String>,
         /// Credential profile to attach (required when the target needs bearer auth and none is set).
@@ -1392,10 +1392,10 @@ pub enum ConfigConnectorCommands {
         /// Commit the switch (without it, the request only verifies and shows the diff).
         #[arg(long)]
         confirm: bool,
-        /// Required when the target address changes; must equal the target base URL.
+        /// Optional assertion of the destination base URL.
         #[arg(long, value_name = "BASE_URL")]
         confirm_target: Option<String>,
-        /// Required when the auth type changes; must equal the target auth type.
+        /// Optional assertion of the destination auth type.
         #[arg(long, value_name = "AUTH_TYPE")]
         confirm_auth: Option<String>,
         /// Credential profile to attach (required when the target needs bearer auth and none is set).
@@ -1458,10 +1458,10 @@ pub enum ConfigCredentialCommands {
         fields: Vec<String>,
         #[arg(long, conflicts_with_all = ["stdin", "material", "username", "password", "fields", "headers"])]
         fields_json_stdin: bool,
-        /// Bind Basic or named headers from an installed official package (requires --offline and piped --fields-json-stdin; pass --confirm-binding when non-interactive).
+        /// Validate Basic or named fields against an installed official package; store values only (requires --offline and piped --fields-json-stdin).
         #[arg(long, value_name = "ID@VERSION", requires = "fields_json_stdin")]
         package: Option<String>,
-        /// Confirm an HTTP or --package credential binding without a controlling terminal prompt (replaces the interactive prompt only; not an authorization or identity grant).
+        /// Confirm a legacy manual HTTP mapping without a controlling terminal prompt (replaces the interactive prompt only; not an authorization or identity grant).
         #[arg(long, requires = "fields_json_stdin")]
         confirm_binding: bool,
         #[arg(long = "header", value_name = "NAME=TEMPLATE")]

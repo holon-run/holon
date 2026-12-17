@@ -1,3 +1,4 @@
+import { PackageHttpMapping } from "./PackageHttpMapping";
 import { useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -18,7 +19,8 @@ import type {
 import {
   buildSwitchRequest,
   canCommitSwitch,
-  compatibleBearerProfiles,
+  compatibleHttpProfiles,
+  packageCredentialFields,
   emptySwitchConfirmationDraft,
   isSwitchPlanStale,
   packageDefinitionOf,
@@ -339,7 +341,6 @@ export function ConnectorVersionSwitchModal({
   const rollbackOptions: SwitchTargetOption[] = rollbackTargets(detailPkg, packages).map(
     toTargetOption,
   );
-  const bearerProfiles = compatibleBearerProfiles(credentialStore.profiles);
 
   // Transition guard derived from the reviewed versions themselves, not from
   // the diff: a same-type switch without an authChange is still rejected, and
@@ -353,12 +354,17 @@ export function ConnectorVersionSwitchModal({
       ) ?? null)
     : null;
   const currentAuthType =
-    currentInstalledPkg?.authType ?? plan?.diff.authChange?.from ?? null;
-  const targetAuthType =
+    plan?.diff.fromHttp?.authType ?? currentInstalledPkg?.authType ?? plan?.diff.authChange?.from ?? null;
+  const targetAuthType = plan?.diff.toHttp?.authType ??
     (mode === "upgrade" ? upgradeOptions : rollbackOptions).find(
       (entry) => entry.version === selectedTarget,
     )?.authType ?? null;
-  const unsupportedAuth = unsupportedSwitchAuthType(currentAuthType, targetAuthType);
+  const missingMapping = plan && (
+    (currentAuthType === "headers" && !packageCredentialFields("headers", plan.diff.fromHttp).length) ||
+    (targetAuthType === "headers" && !packageCredentialFields("headers", plan.diff.toHttp).length)
+  );
+  const unsupportedAuth = missingMapping ? "headers" : unsupportedSwitchAuthType(currentAuthType, targetAuthType);
+  const profiles = compatibleHttpProfiles(credentialStore.profiles, targetAuthType ?? "", plan?.diff.toHttp);
   // Transition guard: MCP stdio packages need command/args, permission,
   // credential, and binding confirmations this GUI cannot collect yet.
   // Previews stay read-only; commits are never sent for MCP packages.
@@ -464,7 +470,7 @@ export function ConnectorVersionSwitchModal({
         setCommitError(t("settings.connectors.version.mcpRejection"));
         return;
       }
-      if (!request) {
+      if (!request || unsupportedAuth) {
         // Defense in depth: the confirm action is already disabled; a
         // confirming request is never sent for auth the GUI cannot confirm.
         setCommitError(
@@ -698,7 +704,18 @@ export function ConnectorVersionSwitchModal({
                         })}
                       </p>
                     ) : null}
-                    {plan.diff.authChange ? (
+                    {plan.diff.fromHttp && plan.diff.toHttp ? (
+                      <div className="connector-op-diff-grid">
+                        {[plan.diff.fromHttp, plan.diff.toHttp].map((auth, index) => (
+                          <div key={index} className="settings-callout settings-section-stack">
+                            <strong>v{index ? plan.diff.toVersion : plan.diff.fromVersion} · {auth.authType}</strong>
+                            <code>{auth.target}</code>
+                            <PackageHttpMapping auth={auth} />
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                    {plan.diff.authChange && plan.diff.authChange.from !== plan.diff.authChange.to ? (
                       <p>
                         {t("settings.connectors.version.authChange", {
                           from: plan.diff.authChange.from,
@@ -905,7 +922,7 @@ export function ConnectorVersionSwitchModal({
                       </label>
                     ) : null}
 
-                    {required.credential ? (
+                    {required.credential || (plan.diff.toHttp && targetAuthType !== "none") ? (
                       <label>
                         <span>{t("settings.connectors.version.credentialRequiredLabel")}</span>
                         <select
@@ -915,8 +932,10 @@ export function ConnectorVersionSwitchModal({
                             updateDraft({ credentialProfile: event.target.value })
                           }
                         >
-                          <option value="">{t("settings.connectors.catalog.selectProfileOption")}</option>
-                          {bearerProfiles.map((profile) => (
+                          <option value="">{required.credential
+                            ? t("settings.connectors.catalog.selectProfileOption")
+                            : t("settings.connectors.version.keepProfile", { profile: detail.definition.credential_profile })}</option>
+                          {profiles.map((profile) => (
                             <option key={profile.profile} value={profile.profile}>
                               {profile.profile}
                             </option>
@@ -924,9 +943,9 @@ export function ConnectorVersionSwitchModal({
                         </select>
                       </label>
                     ) : null}
-                    {required.credential && bearerProfiles.length === 0 ? (
+                    {required.credential && profiles.length === 0 ? (
                       <p className="settings-muted">
-                        {t("settings.connectors.version.noBearerProfiles")}
+                        {t("settings.connectors.version.noCompatibleProfiles")}
                       </p>
                     ) : null}
 

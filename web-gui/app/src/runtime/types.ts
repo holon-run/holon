@@ -892,7 +892,14 @@ export interface ConnectorCatalogOperation {
   operationId: string;
 }
 
+export interface ConnectorHttpAuth {
+  target: string;
+  authType: string;
+  headers: { name: string; template: string }[];
+}
+
 export interface ConnectorCatalogVersion {
+  httpAuth?: ConnectorHttpAuth;
   version: string;
   protocol: string;
   baseUrl: string;
@@ -927,6 +934,7 @@ export interface ConnectorCatalog {
 }
 
 export interface InstalledConnectorPackage {
+  httpAuth?: ConnectorHttpAuth;
   source: ConnectorPackageSource;
   id: string;
   version: string;
@@ -1026,6 +1034,8 @@ export interface ConnectorSwitchCommandChange {
 }
 
 export interface ConnectorSwitchDiff {
+  fromHttp?: ConnectorHttpAuth;
+  toHttp?: ConnectorHttpAuth;
   connectorId: string;
   fromVersion: string;
   toVersion: string;

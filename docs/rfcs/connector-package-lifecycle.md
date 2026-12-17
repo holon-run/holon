@@ -134,9 +134,9 @@ custom` to register an instance from an imported package.
    A `bearer` package requires a `bearer_token` profile with only a token,
    not Basic, OAuth, extra fields, custom headers, or a target binding.
    A `none` package must not reference a profile.
-   For `basic` and `headers`, use a target-bound `api_key` profile. The host
-   checks the complete declaration against the pinned `connector.yaml` and
-   the local confirmation, not just the type. Type-only v1 locks remain
+   For `basic` and `headers`, use an `api_key` profile containing the requested
+   values. The host checks the complete declaration against the pinned
+   `connector.yaml`, not just the type. Type-only v1 locks remain
    valid for `none` and `bearer` only.
 3. **Register the instance** with the `package` transport
    (`source`, `id`, exact `version`), referencing the profile by name only.
@@ -181,10 +181,10 @@ never falls back to the catalog origin and never re-downloads implicitly.
 - A commit request that misses a required confirmation is rejected before the
   target package is installed, so a refused upgrade leaves the package store
   unchanged and no half-installed target version behind.
-- A target address change must be confirmed with the new base URL, an auth
-  declaration change with the new auth type (including `headers` to
-  `headers`). Select an explicit matching profile when changing a bound
-  target or mapping, or when moving to authenticated access, and
+- HTTP previews display both targets and auth mappings. Changes alone do not
+  require extra confirmation or replacing the instance's profile ID. The ID
+  must be explicitly supplied if absent and required, and the values must
+  satisfy the new declaration. Anonymous targets drop the reference. As before,
   every new operation an existing binding would cover — including operations
   covered by a wildcard grant — must be confirmed item by item.
 - A rejected confirmation, a failed verification, or a concurrent change
@@ -287,16 +287,11 @@ secret-source | holon config credentials --offline set billing-v2 \
 `secret-source` stands for an external command that emits a JSON
 object with `fields` keyed by the declared field names, or `username` and
 `password` for Basic. The host reads the installed official package, not a
-mapping from the pipe. Review the actual target and header templates on the
-controlling terminal and type `yes` to save, or pass `--confirm-binding` for
-non-interactive runs after verifying the profile, target, field mapping, and
-`ID@VERSION` (for example after conversational confirmation with the user).
-`--confirm-binding` skips only the terminal prompt and does not bypass target,
-mapping, or package validation; omitting it without a controlling terminal
-fails fast (exit `1`) without writing and prints a redacted retry command.
-Start the daemon and explicitly select the profile when adding or switching the
-instance. Use a separate profile for a changed mapping to keep rollback
-possible. Saving a profile does not create an instance or authorize an agent.
+mapping from the pipe. It displays the target and mapping but stores only the
+values. Start the daemon and explicitly select the profile when adding the
+instance. Different instances may reuse that ID. A rotation affects every
+reference; incompatible values fail before sending. Saving a profile does not
+create an instance or authorize an agent.
 
 - Control-plane routes:
   `GET /control/connector-packages/catalog`,
