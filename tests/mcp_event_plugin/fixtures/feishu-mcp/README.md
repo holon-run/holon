@@ -1,50 +1,46 @@
-# Pinned `@holon-run/agentinbox-plugin-feishu` Integration Spec (`#5478`)
+# Pinned Feishu MCP Plugin Package (`#5478`)
 
-`tests/mcp_event_plugin/feishu_exclusive.rs` runs against the real installed
-`@holon-run/agentinbox-plugin-feishu` npm package (`agentinbox-feishu-mcp` bin
-and real `@larksuiteoapi/node-sdk`) talking only to a local loopback mock Feishu
-HTTP/WebSocket server. This directory intentionally contains **no copied plugin
-JavaScript or SDK shim**.
+This directory pins the standalone npm package consumed by
+`tests/mcp_event_plugin/feishu_exclusive.rs`:
 
-## CI & Standard Registry Installation
+- `package.json`: exact version pin for `@holon-run/agentinbox-plugin-feishu`
+- `package-lock.json`: full npm lockfile (`lockfileVersion: 3`) with official
+  registry URLs and `sha512` integrity hashes for the plugin and all transitive
+  runtime dependencies (including `@larksuiteoapi/node-sdk`)
+- `plugin-pin.json`: pinned package metadata and expected `sha512` integrity
+  verified by `feishu_pinned_npm_manifest_and_lockfile_are_valid` (`package-lock.json`
+  `sha512` integrity is the trust anchor; `sourceTag`/`sourceCommit` are
+  informational provenance metadata)
 
-CI (`misc` shard in `.github/workflows/ci.yml`) installs the exact locked npm
-version and integrity into a standalone directory outside the checkout:
+No copied plugin JavaScript or offline SDK shim is stored in this repository.
+Missing Node.js (must satisfy the package's `engines.node`), missing installed
+binaries, or mismatched lockfile/integrity metadata fail closed and are never
+skipped silently.
 
-```sh
-node scripts/install_feishu_mcp_plugin.mjs \
-  --install-dir target/feishu-mcp-plugin
-HOLON_TEST_FEISHU_MCP_BIN="$PWD/target/feishu-mcp-plugin/node_modules/.bin/agentinbox-feishu-mcp" \
+## Local and CI Installation
+
+CI (`misc` shard in `.github/workflows/ci.yml`) and local developers install the
+exact locked npm package into a standalone directory outside this fixture tree:
+
+```bash
+install_dir="$PWD/target/feishu-mcp-plugin"
+rm -rf "$install_dir" && mkdir -p "$install_dir"
+cp tests/mcp_event_plugin/fixtures/feishu-mcp/package.json \
+  tests/mcp_event_plugin/fixtures/feishu-mcp/package-lock.json \
+  "$install_dir/"
+(
+  cd "$install_dir"
+  npm ci --engine-strict --omit=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+)
+HOLON_TEST_FEISHU_MCP_BIN="$install_dir/node_modules/.bin/agentinbox-feishu-mcp" \
   cargo test --target-dir target --test mcp_event_plugin feishu_ -- --nocapture
 ```
 
-Both `scripts/install_feishu_mcp_plugin.mjs` and the Rust integration tests
-**fail closed** if `node` (<22), `package-lock.json`, locked `integrity`, the
-npm package, or the installed `agentinbox-feishu-mcp` binary is missing.
+## Bumping the Pinned Version
 
-## Updating the Lockfile After npm Publish
-
-Once `@holon-run/agentinbox-plugin-feishu@0.1.0` is published on npm:
-
-```sh
-node scripts/install_feishu_mcp_plugin.mjs --refresh-lockfile
-node scripts/install_feishu_mcp_plugin.mjs --install-dir target/feishu-mcp-plugin
-HOLON_TEST_FEISHU_MCP_BIN="$PWD/target/feishu-mcp-plugin/node_modules/.bin/agentinbox-feishu-mcp" \
-  cargo test --target-dir target --test mcp_event_plugin feishu_ -- --nocapture
-```
-
-## Local Pre-Verification Before Initial npm Publish
-
-Before the first npm release exists on `registry.npmjs.org`, local
-pre-verification can install a tarball packed from `holon-run/agentinbox`
-commit `fdc95ce5d2723848e29c34edf08100806c1d509e` (disallowed when `CI=true`;
-does **not** substitute for final npm registry CI verification):
-
-```sh
-node scripts/install_feishu_mcp_plugin.mjs \
-  --preverify-tarball /path/to/holon-run-agentinbox-plugin-feishu-0.1.0.tgz \
-  --expected-integrity sha512-... \
-  --install-dir target/feishu-mcp-plugin
-HOLON_TEST_FEISHU_MCP_BIN="$PWD/target/feishu-mcp-plugin/node_modules/.bin/agentinbox-feishu-mcp" \
-  cargo test --target-dir target --test mcp_event_plugin feishu_real_plugin_ -- --nocapture
-```
+1. Update the exact version in `package.json` and `plugin-pin.json`.
+2. Regenerate `package-lock.json` from `https://registry.npmjs.org` in a clean
+   scratch directory using `npm install --package-lock-only --omit=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org`.
+3. Update `tarballUrl`, `integrity`, and informational `sourceTag`/`sourceCommit`
+   in `plugin-pin.json` to match `package-lock.json`.
+4. Re-run `npm ci` and `cargo test --target-dir target --test mcp_event_plugin feishu_`.

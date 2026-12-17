@@ -1323,9 +1323,20 @@ jobs:
       - name: Install pinned Feishu MCP plugin from npm
         if: matrix.shard == 'misc'
         run: |
-          node scripts/install_feishu_mcp_plugin.mjs \
-            --install-dir "${{ runner.temp }}/feishu-mcp-plugin" \
-            --write-github-env
+          set -euo pipefail
+          install_dir="${RUNNER_TEMP}/feishu-mcp-plugin"
+          rm -rf "${install_dir}"
+          mkdir -p "${install_dir}"
+          cp tests/mcp_event_plugin/fixtures/feishu-mcp/package.json \
+            tests/mcp_event_plugin/fixtures/feishu-mcp/package-lock.json \
+            "${install_dir}/"
+          (
+            cd "${install_dir}"
+            npm ci --engine-strict --omit=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+          )
+          bin_path="${install_dir}/node_modules/.bin/agentinbox-feishu-mcp"
+          test -x "${bin_path}"
+          echo "HOLON_TEST_FEISHU_MCP_BIN=${bin_path}" >> "${GITHUB_ENV}"
 
       - name: Run test shard
         env:

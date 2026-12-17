@@ -5,11 +5,12 @@
 //! (`#5478`).
 //!
 //! No copied plugin JavaScript or SDK shim is checked into this repository.
-//! Install the locked npm package first (CI runs
-//! `node scripts/install_feishu_mcp_plugin.mjs --install-dir ... --write-github-env`)
-//! and pass `HOLON_TEST_FEISHU_MCP_BIN` (or install into
-//! `target/feishu-mcp-plugin`). Missing Node.js (<22), missing package/bin, or
-//! unlocked npm integrity fails closed and never skips silently.
+//! Install the locked npm package first via `npm ci --engine-strict --omit=dev
+//! --ignore-scripts` from `tests/mcp_event_plugin/fixtures/feishu-mcp/` (see
+//! `README.md` and `.github/workflows/ci.yml`) and pass
+//! `HOLON_TEST_FEISHU_MCP_BIN` (or install into `target/feishu-mcp-plugin`).
+//! Unsupported Node.js versions, missing package/bin, or unlocked npm
+//! integrity fail closed and never skip silently.
 
 use super::*;
 use anyhow::{ensure, Context, Result};
@@ -43,7 +44,7 @@ const FS_BAD_APP_SECRET: &str = "wrong-feishu-app-secret-5478-do-not-leak";
 const FS_TENANT_TOKEN: &str = "fake-feishu-tenant-token-5478-do-not-leak";
 const FS_BOT_OPEN_ID: &str = "ou_bot_feishu_5478";
 const FS_UPSTREAM_SECRET: &str = "mock-feishu-private-detail-5478";
-const MIN_NODE_MAJOR: u32 = 22;
+const FEISHU_PLUGIN_ENGINES_NODE: &str = "^22.23.4 || ^24.22.1 || >=26.12.1";
 
 #[derive(Debug)]
 enum WsControl {
@@ -579,30 +580,65 @@ async fn spawn_mock_feishu_server(
     ))
 }
 
+fn node_version_satisfies_feishu_engine(version: &str) -> Result<bool> {
+    let mut parts = version.trim().trim_start_matches('v').split('.');
+    let major: u32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .with_context(|| format!("unparseable Node.js major version: {version:?}"))?;
+    let minor: u32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .with_context(|| format!("unparseable Node.js minor version: {version:?}"))?;
+    let patch: u32 = parts
+        .next()
+        .and_then(|s| s.split('-').next())
+        .and_then(|s| s.parse().ok())
+        .with_context(|| format!("unparseable Node.js patch version: {version:?}"))?;
+    Ok(match major {
+        22 => (minor, patch) >= (23, 4),
+        24 => (minor, patch) >= (22, 1),
+        26 => (minor, patch) >= (12, 1),
+        m if m > 26 => true,
+        _ => false,
+    })
+}
+
 /// Resolve the real npm-installed `agentinbox-feishu-mcp` executable and verify
-/// Node.js >= 22. Fails closed whenever Node.js or the installed package bin is
-/// absent — never silently skips and never falls back to copied files.
+/// Node.js satisfies `@holon-run/agentinbox-plugin-feishu`'s `engines.node`
+/// (`^22.23.4 || ^24.22.1 || >=26.12.1`). Fails closed whenever Node.js or the
+/// installed package bin is absent or invalid — never silently skips and never
+/// falls back to copied files.
 async fn resolve_installed_feishu_plugin_bin(scratch: &Path) -> Result<PathBuf> {
     let node_out = tokio::process::Command::new("node")
         .args(["-p", "process.versions.node"])
         .output()
         .await
-        .context("Node.js >= 22 is required for Feishu real-plugin integration tests")?;
+        .with_context(|| {
+            format!("Node.js ({FEISHU_PLUGIN_ENGINES_NODE}) is required for Feishu real-plugin integration tests")
+        })?;
     ensure!(
         node_out.status.success(),
         "Node.js version check failed (exit {:?})",
         node_out.status.code()
     );
     let version = String::from_utf8(node_out.stdout)?.trim().to_owned();
-    let major: u32 = version
-        .split('.')
-        .next()
-        .and_then(|s| s.parse().ok())
-        .with_context(|| format!("unparseable Node.js version: {version:?}"))?;
     ensure!(
-        major >= MIN_NODE_MAJOR,
-        "Node.js >= {MIN_NODE_MAJOR} is required for Feishu real-plugin tests, found {version}"
+        node_version_satisfies_feishu_engine(&version)?,
+        "Node.js must satisfy {FEISHU_PLUGIN_ENGINES_NODE} for Feishu real-plugin tests, found {version}"
     );
+
+    let fixture_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_event_plugin/fixtures/feishu-mcp");
+    let pin: Value = serde_json::from_str(&std::fs::read_to_string(
+        fixture_dir.join("plugin-pin.json"),
+    )?)?;
+    let expected_name = pin["packageName"]
+        .as_str()
+        .context("plugin-pin.json packageName missing")?;
+    let expected_version = pin["packageVersion"]
+        .as_str()
+        .context("plugin-pin.json packageVersion missing")?;
 
     let installed_bin = match std::env::var_os("HOLON_TEST_FEISHU_MCP_BIN") {
         Some(path) => PathBuf::from(path),
@@ -611,16 +647,65 @@ async fn resolve_installed_feishu_plugin_bin(scratch: &Path) -> Result<PathBuf> 
     };
     ensure!(
         installed_bin.is_file(),
-        "Installed @holon-run/agentinbox-plugin-feishu binary missing at {}. \
-         Install the pinned npm package first via `node scripts/install_feishu_mcp_plugin.mjs` \
+        "Installed {expected_name}@{expected_version} binary missing at {}. \
+         Install the pinned npm package from tests/mcp_event_plugin/fixtures/feishu-mcp/ \
+         via `npm ci --engine-strict --omit=dev --ignore-scripts` \
          (missing package must fail closed; never skipped).",
         installed_bin.display()
+    );
+
+    use std::os::unix::fs::PermissionsExt;
+    let bin_mode = std::fs::metadata(&installed_bin)?.permissions().mode();
+    ensure!(
+        bin_mode & 0o111 != 0,
+        "Installed Feishu plugin binary is not executable: {}",
+        installed_bin.display()
+    );
+
+    // Verify installed package manifest and ensure the resolved binary stays
+    // strictly inside `node_modules/@holon-run/agentinbox-plugin-feishu`.
+    let node_modules_dir = installed_bin
+        .parent()
+        .and_then(Path::parent)
+        .with_context(|| {
+            format!(
+                "expected installed binary under node_modules/.bin/, got {}",
+                installed_bin.display()
+            )
+        })?;
+    let pkg_dir = expected_name
+        .split('/')
+        .fold(node_modules_dir.to_path_buf(), |acc, seg| acc.join(seg));
+    let installed_pkg: Value = serde_json::from_str(
+        &std::fs::read_to_string(pkg_dir.join("package.json")).with_context(|| {
+            format!(
+                "installed package manifest missing under {}",
+                pkg_dir.display()
+            )
+        })?,
+    )?;
+    ensure!(
+        installed_pkg["name"].as_str() == Some(expected_name),
+        "installed package name mismatch: expected {expected_name}, got {:?}",
+        installed_pkg["name"]
+    );
+    ensure!(
+        installed_pkg["version"].as_str() == Some(expected_version),
+        "installed package version mismatch: expected {expected_version}, got {:?}",
+        installed_pkg["version"]
+    );
+    let canonical_pkg_dir = std::fs::canonicalize(&pkg_dir)?;
+    let canonical_bin = std::fs::canonicalize(&installed_bin)?;
+    ensure!(
+        canonical_bin != canonical_pkg_dir && canonical_bin.starts_with(&canonical_pkg_dir),
+        "installed binary {} resolves outside package directory ({})",
+        installed_bin.display(),
+        canonical_bin.display()
     );
 
     // Launcher filename `agentinbox-feishu-mcp` ensures Holon's
     // `derive_trusted_provider_id` resolves trusted_provider_id = "feishu-mcp"
     // while keeping loopback proxy bypass scoped to this test child.
-    use std::os::unix::fs::PermissionsExt;
     let launcher = scratch.join("agentinbox-feishu-mcp");
     let escaped_bin = installed_bin.to_string_lossy().replace('\'', "'\\''");
     let script = format!(
@@ -835,16 +920,12 @@ fn feishu_pinned_npm_manifest_and_lockfile_are_valid() -> Result<()> {
     );
     assert_eq!(pin["registry"], "https://registry.npmjs.org");
     assert_eq!(pin["lockfile"], "package-lock.json");
-    assert_eq!(
-        pin["installScript"],
-        "scripts/install_feishu_mcp_plugin.mjs"
-    );
     assert_eq!(pin["binEnv"], "HOLON_TEST_FEISHU_MCP_BIN");
     assert!(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("scripts/install_feishu_mcp_plugin.mjs")
-            .is_file(),
-        "installScript must exist"
+        pin["sourceTag"]
+            .as_str()
+            .is_some_and(|tag| tag.starts_with("feishu-mcp-v")),
+        "sourceTag must record release tag metadata"
     );
 
     let pkg: Value =
@@ -855,12 +936,12 @@ fn feishu_pinned_npm_manifest_and_lockfile_are_valid() -> Result<()> {
         "package.json must pin exact version matching plugin-pin.json"
     );
 
-    // Fail closed until `@holon-run/agentinbox-plugin-feishu` is published to npm
-    // and locked with a verified registry `sha512-...` integrity in package-lock.json.
+    // Fail closed unless `@holon-run/agentinbox-plugin-feishu` is locked with a
+    // verified registry `sha512-...` integrity hash in package-lock.json.
     assert_eq!(
         pin["integrityStatus"].as_str(),
         Some("locked"),
-        "plugin-pin.json integrityStatus must be 'locked' (currently {:?}); publish @holon-run/agentinbox-plugin-feishu@{version} to npm and run `node scripts/install_feishu_mcp_plugin.mjs --refresh-lockfile`",
+        "plugin-pin.json integrityStatus must be 'locked' (currently {:?})",
         pin["integrityStatus"]
     );
     let integrity = pin["integrity"]
@@ -882,7 +963,7 @@ fn feishu_pinned_npm_manifest_and_lockfile_are_valid() -> Result<()> {
     let lock_path = fixture_dir.join("package-lock.json");
     ensure!(
         lock_path.is_file(),
-        "package-lock.json missing at {}; run `node scripts/install_feishu_mcp_plugin.mjs --refresh-lockfile` after npm publish",
+        "package-lock.json missing at {}",
         lock_path.display()
     );
     let lock: Value = serde_json::from_str(&std::fs::read_to_string(&lock_path)?)?;
@@ -890,10 +971,58 @@ fn feishu_pinned_npm_manifest_and_lockfile_are_valid() -> Result<()> {
         lock["lockfileVersion"].as_u64().unwrap_or(0) >= 3,
         "package-lock.json must use lockfileVersion >= 3"
     );
-    let locked_entry = &lock["packages"]["node_modules/@holon-run/agentinbox-plugin-feishu"];
+    let packages = lock["packages"]
+        .as_object()
+        .context("package-lock.json packages map missing")?;
+    assert_eq!(
+        packages
+            .get("")
+            .and_then(|root| root["dependencies"]["@holon-run/agentinbox-plugin-feishu"].as_str()),
+        Some(version),
+        "package-lock.json root dependency must match exact pinned version"
+    );
+    let locked_entry = packages
+        .get("node_modules/@holon-run/agentinbox-plugin-feishu")
+        .context("package-lock.json missing node_modules/@holon-run/agentinbox-plugin-feishu")?;
     assert_eq!(locked_entry["version"].as_str(), Some(version));
     assert_eq!(locked_entry["resolved"].as_str(), Some(tarball_url));
     assert_eq!(locked_entry["integrity"].as_str(), Some(integrity));
+    assert_eq!(
+        locked_entry["bin"]["agentinbox-feishu-mcp"].as_str(),
+        Some("dist/src/server.js")
+    );
+    assert_eq!(
+        locked_entry["engines"]["node"].as_str(),
+        Some(FEISHU_PLUGIN_ENGINES_NODE)
+    );
+
+    // Every transitive runtime package in package-lock.json must come from the
+    // official npm registry and carry a locked sha512 integrity hash.
+    let mut transitive_count = 0usize;
+    for (pkg_key, entry) in packages {
+        if pkg_key.is_empty() {
+            continue;
+        }
+        transitive_count += 1;
+        let resolved = entry["resolved"]
+            .as_str()
+            .with_context(|| format!("package-lock.json entry {pkg_key} missing resolved URL"))?;
+        assert!(
+            resolved.starts_with("https://registry.npmjs.org/"),
+            "package-lock.json entry {pkg_key} must resolve from https://registry.npmjs.org/, got {resolved:?}"
+        );
+        let entry_integrity = entry["integrity"]
+            .as_str()
+            .with_context(|| format!("package-lock.json entry {pkg_key} missing integrity"))?;
+        assert!(
+            entry_integrity.starts_with("sha512-") && entry_integrity.len() > 20,
+            "package-lock.json entry {pkg_key} must have a sha512 SRI integrity hash, got {entry_integrity:?}"
+        );
+    }
+    assert!(
+        transitive_count >= 2,
+        "expected @holon-run/agentinbox-plugin-feishu plus runtime dependencies in package-lock.json"
+    );
     Ok(())
 }
 
