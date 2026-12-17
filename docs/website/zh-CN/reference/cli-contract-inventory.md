@@ -204,6 +204,11 @@ Provider 写入针对应答 daemon 的配置文件，不要求该路径与 CLI �
 
 | 命令 | 参数 | 选项 | 输出 | 初始稳定性 | 备注 |
 |---|---|---|---|---:|---|
+| `holon workspace status` | 无 | `--agent <AGENT>`；`--output auto\|json\|text` | JSON `WorkspaceStateResult` 或人类文本 | `experimental` | 复刻 `GetWorkspaceState`，走 `GET /api/control/agents/{agent_id}/workspace/state`。 |
+| `holon workspace switch` | 无 | `--agent <AGENT>`；`--workspace-id <ID>` / `--execution-root-id <ID>` / `--path <DIR>` 恰好选一；`--cwd <DIR>`；`--output auto\|json\|text` | JSON `SwitchWorkspaceResult` 或人类文本 | `experimental` | 复刻 `SwitchWorkspace`，走 `POST /api/control/agents/{agent_id}/workspace/switch`。 |
+| `holon workspace worktree list` | 无 | `--agent <AGENT>`；`--output auto\|json\|text` | JSON `{agent_id, summary}` 或摘要文本 | `experimental` | 读取 `GET /api/agents/{agent_id}/worktree-summary`。 |
+| `holon workspace worktree create` | 无 | `--agent <AGENT>`；`--workspace-id <ID>`；`--branch <NAME>`；`--base-ref <REF>`；`--label <LABEL>`；`--path <DIR>`；`--no-activate`；`--on-existing reuse\|error`；`--output auto\|json\|text` | JSON `CreateWorktreeResult` 或人类文本 | `experimental` | 复刻 `CreateWorktree`，走 `POST /api/control/agents/{agent_id}/worktrees`；默认激活。 |
+| `holon workspace worktree remove` | 无 | `--agent <AGENT>`；`--execution-root-id <ID>` / `--path <DIR>` 恰好选一；`--return-to <ID\|PATH>`；`--branch-policy keep\|delete-if-merged`；`--merged-into <REF>`；`--output auto\|json\|text` | JSON `RemoveWorktreeResult` 或人类文本 | `experimental` | 复刻 `RemoveWorktree`，走 `POST /api/control/agents/{agent_id}/worktrees/remove`；保护语义不变。 |
 | `holon workspace attach` | `<PATH>` | `--agent <AGENT>` | JSON attach 响应 | `stable` 候选 | Workspace 身份/投影契约是运行时稳定性的核心。 |
 | `holon workspace list` | 无 | `--agent <AGENT>` 或 `--all` | JSON 工作区清单 | `stable` 候选 | 默认列出当前调用方 Agent 的绑定；operator 模式下须显式选择视图。 |
 | `holon workspace repair` | `<PATH>` | 无 | JSON `WorkspaceRepairResponse` | `experimental` | 修复一条现有登记；相对路径以 CLI 的工作目录为准。不绑定或切换工作区。`blocked` 会输出诊断并以退出码 1 结束。 |

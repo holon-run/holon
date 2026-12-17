@@ -301,6 +301,10 @@ SSE 连接，而不是跨越隐藏的间隙继续；客户端从每个 agent 最
 | `POST` | `/api/control/workspaces/repair` | `{ path }`（绝对路径） | `WorkspaceRepairResponse` | 实验性 | 要求控制面授权。返回 `repaired`、`unchanged` 或 `blocked`；只有 `repaired` 会修改一条登记。不绑定工作区，也不切换任何 agent 的工作区。 |
 | `POST` | `/api/control/agents/:agent_id/workspace/exit` | `{ authority_class? }` | `{ ok, agent_id }` | 候选稳定 | 让 agent 回到默认工作区行为。 |
 | `POST` | `/api/control/agents/:agent_id/workspace/detach` | `{ workspace_id, authority_class? }` | `{ ok, agent_id, workspace_id }` | 候选稳定 | 使用前会去除 `workspace_id` 两端空白。 |
+| `GET` | `/api/control/agents/:agent_id/workspace/state` | 无 | `WorkspaceStateResult` | 实验性 | 要求控制面授权；只读的绑定、活动投影、执行根与占用情况；与 `GetWorkspaceState` 工具一致。 |
+| `POST` | `/api/control/agents/:agent_id/workspace/switch` | `{ workspace_id?, execution_root_id?, path?, cwd? }` | `SwitchWorkspaceResult` | 实验性 | 恰好一个选择器；未知选择器与状态不匹配返回类型化的 4xx。 |
+| `POST` | `/api/control/agents/:agent_id/worktrees` | `{ workspace_id, branch, base_ref, label?, path?, activate?, on_existing? }` | `CreateWorktreeResult` | 实验性 | 复刻 `CreateWorktree` 工具；`path` 必须是绝对路径。 |
+| `POST` | `/api/control/agents/:agent_id/worktrees/remove` | `{ execution_root_id?, path?, return_to?, branch_policy?, merged_into? }` | `RemoveWorktreeResult` | 实验性 | `execution_root_id` 与 `path` 二选一；占用与未合并分支保护不变。 |
 | `POST` | `/api/control/agents/:agent_id/model` | `{ model, reasoning_effort?, authority_class? }` | `{ ok, agent_id, model }` | 实验性 | `reasoning_effort` 会对照所选模型的目录元数据校验。Codex 模型可能暴露 `max`；在 Holon 实现其编排语义之前，`ultra` 不可用。 |
 | `POST` | `/api/control/agents/:agent_id/model/clear` | `{ authority_class? }` | `{ ok, agent_id, model }` | 实验性 | 清除 agent 级模型覆盖。 |
 

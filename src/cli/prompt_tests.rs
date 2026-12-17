@@ -112,17 +112,30 @@ fn test_embedded_docs_referenced_commands_match_public_cli() {
             if !snippet.starts_with("holon ") || snippet.contains('|') {
                 continue;
             }
-            let normalized = snippet
-                .split_whitespace()
-                .filter(|token| !(token.starts_with('[') && token.ends_with(']')))
-                .map(|token| {
-                    if token.starts_with('<') && token.ends_with('>') {
-                        "placeholder"
-                    } else {
-                        token
+            // Optional argument groups may span several whitespace tokens, for
+            // example `holon workspace status [--agent <id>]`; drop the whole
+            // bracketed group so clap validates the underlying command shape.
+            let tokens = snippet.split_whitespace().collect::<Vec<_>>();
+            let mut normalized = Vec::with_capacity(tokens.len());
+            let mut index = 0;
+            while index < tokens.len() {
+                let token = tokens[index];
+                if token.starts_with('[') {
+                    if let Some(offset) = tokens[index..]
+                        .iter()
+                        .position(|candidate| candidate.ends_with(']'))
+                    {
+                        index += offset + 1;
+                        continue;
                     }
-                })
-                .collect::<Vec<_>>();
+                }
+                normalized.push(if token.starts_with('<') && token.ends_with('>') {
+                    "placeholder"
+                } else {
+                    token
+                });
+                index += 1;
+            }
             match crate::cli::Cli::try_parse_from(&normalized) {
                 Ok(_) => {}
                 Err(err)

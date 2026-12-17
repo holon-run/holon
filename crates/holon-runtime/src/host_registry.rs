@@ -451,7 +451,16 @@ impl RuntimeRegistry {
         &self,
         workspace_anchor: PathBuf,
     ) -> Result<WorkspaceEntry> {
-        let workspace_anchor = crate::system::workspace::normalize_path(&workspace_anchor)?;
+        let workspace_anchor = crate::system::workspace::normalize_path(&workspace_anchor)
+            .map_err(|error| {
+                crate::runtime_error::RuntimeError::validation(
+                    "workspace_path_invalid",
+                    format!(
+                        "workspace path `{}` cannot be normalized: {error}",
+                        workspace_anchor.display()
+                    ),
+                )
+            })?;
         let agent_home = self.agent_home_workspace_entry_for_anchor(&workspace_anchor)?;
         let det_id = agent_home
             .as_ref()

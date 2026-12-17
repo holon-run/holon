@@ -1564,6 +1564,147 @@ pub enum WorkspaceCommands {
         #[arg(long)]
         apply: bool,
     },
+    /// Show the target agent's workspace state (bindings, active projection, worktrees, occupancy)
+    Status {
+        /// Target agent (agent mode: defaults to the caller itself)
+        #[arg(long, value_name = "ID")]
+        agent: Option<String>,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = WorkspaceOutputFormat::Auto)]
+        output: WorkspaceOutputFormat,
+    },
+    /// Switch the target agent's active workspace projection
+    Switch {
+        /// Target agent (agent mode: defaults to the caller itself)
+        #[arg(long, value_name = "ID")]
+        agent: Option<String>,
+        /// Switch by workspace id (use `agent_home` for the agent home workspace)
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with_all = &["execution_root_id", "path"]
+        )]
+        workspace_id: Option<String>,
+        /// Switch by registered execution root id
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with_all = &["workspace_id", "path"]
+        )]
+        execution_root_id: Option<String>,
+        /// Switch by absolute path inside an attached workspace or registered worktree
+        #[arg(
+            long,
+            value_name = "DIR",
+            conflicts_with_all = &["workspace_id", "execution_root_id"]
+        )]
+        path: Option<PathBuf>,
+        /// Optional working directory inside the selected execution root
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = WorkspaceOutputFormat::Auto)]
+        output: WorkspaceOutputFormat,
+    },
+    /// Managed worktree operations for the target agent
+    Worktree {
+        #[command(subcommand)]
+        command: WorktreeCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorktreeCommands {
+    /// Show the worktree task summary for the target agent
+    List {
+        /// Target agent (agent mode: defaults to the caller itself)
+        #[arg(long, value_name = "ID")]
+        agent: Option<String>,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = WorkspaceOutputFormat::Auto)]
+        output: WorkspaceOutputFormat,
+    },
+    /// Create or safely reuse a managed worktree
+    Create {
+        /// Target agent (agent mode: defaults to the caller itself)
+        #[arg(long, value_name = "ID")]
+        agent: Option<String>,
+        /// Attached workspace that owns the worktree
+        #[arg(long, value_name = "ID")]
+        workspace_id: String,
+        /// Branch to check out in the new worktree
+        #[arg(long, value_name = "NAME")]
+        branch: String,
+        /// Starting ref for the new worktree
+        #[arg(long, value_name = "REF")]
+        base_ref: String,
+        /// Descriptive label for the worktree registration
+        #[arg(long, value_name = "LABEL")]
+        label: Option<String>,
+        /// Explicit absolute worktree path
+        #[arg(long, value_name = "DIR")]
+        path: Option<PathBuf>,
+        /// Do not activate the new worktree after creation
+        #[arg(long)]
+        no_activate: bool,
+        /// Policy when the branch already has a live worktree
+        #[arg(long, value_enum)]
+        on_existing: Option<CreateWorktreeOnExistingArg>,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = WorkspaceOutputFormat::Auto)]
+        output: WorkspaceOutputFormat,
+    },
+    /// Remove a registered worktree for the target agent
+    Remove {
+        /// Target agent (agent mode: defaults to the caller itself)
+        #[arg(long, value_name = "ID")]
+        agent: Option<String>,
+        /// Remove by registered execution root id
+        #[arg(long, value_name = "ID", conflicts_with = "path")]
+        execution_root_id: Option<String>,
+        /// Remove by registered worktree path; relative paths resolve from the CLI working directory
+        #[arg(long, value_name = "DIR", conflicts_with = "execution_root_id")]
+        path: Option<PathBuf>,
+        /// Return target when removing the active root (id, `canonical`, `agent_home`, or path)
+        #[arg(long, value_name = "ID|PATH")]
+        return_to: Option<String>,
+        /// Branch policy after removal
+        #[arg(long, value_enum)]
+        branch_policy: Option<RemoveWorktreeBranchPolicyArg>,
+        /// Comparison ref for `delete-if-merged`
+        #[arg(long, value_name = "REF")]
+        merged_into: Option<String>,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = WorkspaceOutputFormat::Auto)]
+        output: WorkspaceOutputFormat,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum WorkspaceOutputFormat {
+    /// Compact JSON for non-TTY or agent-mode invocations; human text otherwise
+    Auto,
+    /// JSON matching the HTTP control-plane payloads
+    Json,
+    /// Human-readable summary
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CreateWorktreeOnExistingArg {
+    /// Reuse the one unambiguous live worktree without resetting it
+    Reuse,
+    /// Reject creation when a live worktree already exists
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RemoveWorktreeBranchPolicyArg {
+    /// Keep the branch after worktree removal
+    Keep,
+    /// Delete the branch only when its commits are merged
+    DeleteIfMerged,
 }
 
 #[derive(Debug, Subcommand)]

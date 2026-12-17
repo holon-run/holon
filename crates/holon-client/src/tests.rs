@@ -12,6 +12,52 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 #[test]
+fn workspace_control_wire_defaults_match_tool_args() {
+    use crate::wire::{
+        CreateWorktreeExistingPolicy, CreateWorktreeRequest, RemoveWorktreeBranchPolicy,
+        RemoveWorktreeRequest, SwitchWorkspaceRequest,
+    };
+
+    // Switch body accepts the full SwitchWorkspaceArgs selector set.
+    let switch: SwitchWorkspaceRequest = serde_json::from_str(
+        r#"{"workspace_id":"ws_1","execution_root_id":null,"path":null,"cwd":"/tmp"}"#,
+    )
+    .unwrap();
+    assert_eq!(switch.workspace_id.as_deref(), Some("ws_1"));
+    assert_eq!(switch.cwd.as_deref(), Some("/tmp"));
+    assert!(serde_json::from_str::<SwitchWorkspaceRequest>(r#"{"unknown":true}"#).is_err());
+
+    // CreateWorktreeArgs parity: activate defaults to true and on_existing
+    // defaults to reuse; policies use snake_case.
+    let create: CreateWorktreeRequest =
+        serde_json::from_str(r#"{"workspace_id":"ws_1","branch":"fix","base_ref":"HEAD"}"#)
+            .unwrap();
+    assert!(create.activate);
+    assert_eq!(create.on_existing, None);
+    let create: CreateWorktreeRequest = serde_json::from_str(
+        r#"{"workspace_id":"ws_1","branch":"fix","base_ref":"HEAD","activate":false,"on_existing":"error"}"#,
+    )
+    .unwrap();
+    assert!(!create.activate);
+    assert_eq!(
+        create.on_existing,
+        Some(CreateWorktreeExistingPolicy::Error)
+    );
+
+    // RemoveWorktreeArgs parity: branch_policy defaults to keep.
+    let remove: RemoveWorktreeRequest = serde_json::from_str(r#"{"path":"/tmp/wt"}"#).unwrap();
+    assert_eq!(remove.path.as_deref(), Some("/tmp/wt"));
+    assert_eq!(remove.branch_policy, None);
+    let remove: RemoveWorktreeRequest =
+        serde_json::from_str(r#"{"execution_root_id":"er_1","branch_policy":"delete_if_merged"}"#)
+            .unwrap();
+    assert_eq!(
+        remove.branch_policy,
+        Some(RemoveWorktreeBranchPolicy::DeleteIfMerged)
+    );
+}
+
+#[test]
 fn deletion_resource_history_preserves_opaque_ids() {
     let path = "/control/agent-deletions/resources";
     assert_eq!(super::deletion_resources_path(None).unwrap(), path);

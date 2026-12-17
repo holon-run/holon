@@ -51,6 +51,45 @@ The options select a view, not a caller identity. Control-plane read permissions
 still apply; an unauthorized or unknown target never falls back to the global
 view. Listing neither grants workspace access nor depends on the memory index.
 
+### Status
+
+`holon workspace status [--agent <id>] [--output auto|json|text]` reads the
+target agent's workspace state through
+`GET /api/control/agents/{agent_id}/workspace/state`. It returns the same
+`WorkspaceStateResult` payload as the `GetWorkspaceState` built-in tool: the
+active workspace projection, execution root and cwd, attached workspaces,
+registered worktrees, and occupancy. The built-in tool is not removed.
+
+### Switch
+
+`holon workspace switch [--agent <id>] (--workspace-id <id> |
+--execution-root-id <id> | --path <dir>) [--cwd <dir>]` activates an attached
+workspace, a registered execution root, or a path inside an attached
+workspace through `POST /api/control/agents/{agent_id}/workspace/switch`.
+Exactly one selector is required, and the runtime validation of the
+`SwitchWorkspace` tool applies unchanged: the target must already be attached
+or registered; switch never attaches a repository. Use
+`--workspace-id agent_home` to return focus to the agent home workspace.
+
+### Worktree list, create, and remove
+
+`holon workspace worktree list [--agent <id>]` reads the read-only summary
+route `GET /api/agents/{agent_id}/worktree-summary`.
+
+`holon workspace worktree create [--agent <id>] --workspace-id <id> --branch
+<name> --base-ref <ref> [--label <label>] [--path <dir>] [--no-activate]
+[--on-existing reuse|error]` mirrors the `CreateWorktree` tool over
+`POST /api/control/agents/{agent_id}/worktrees`. Creation activates the
+worktree by default; `--on-existing reuse` (the default) reuses one
+unambiguous live worktree for the branch without resetting it.
+
+`holon workspace worktree remove [--agent <id>] (--execution-root-id <id> |
+--path <dir>) [--return-to <id|path>] [--branch-policy keep|delete-if-merged]
+[--merged-into <ref>]` mirrors the `RemoveWorktree` tool over
+`POST /api/control/agents/{agent_id}/worktrees/remove`. The
+registered-worktree validation, occupancy checks, and unmerged-branch
+protection of the shared removal path apply unchanged.
+
 ### Attach
 
 `holon workspace attach [--agent <id>] <path>`

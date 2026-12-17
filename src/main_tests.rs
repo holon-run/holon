@@ -142,3 +142,23 @@ fn memory_search_agent_scope_resolution_preserves_caller_defaults() {
         Some(vec!["target".to_string()])
     );
 }
+
+#[test]
+fn workspace_selector_requires_exactly_one() {
+    assert!(ensure_exactly_one_selector("workspace switch", &[true, false, false]).is_ok());
+    assert!(ensure_exactly_one_selector("workspace switch", &[false, true, false]).is_ok());
+    assert!(ensure_exactly_one_selector("workspace switch", &[false, false, true]).is_ok());
+}
+
+#[test]
+fn workspace_selector_rejects_zero_and_multiple() {
+    let none = ensure_exactly_one_selector("workspace switch", &[false, false, false])
+        .unwrap_err()
+        .to_string();
+    assert!(none.contains("exactly one selector"), "{none}");
+    let multiple =
+        ensure_exactly_one_selector("worktree remove", &[true, true, false, false, false])
+            .unwrap_err()
+            .to_string();
+    assert!(multiple.contains("exactly one selector"), "{multiple}");
+}

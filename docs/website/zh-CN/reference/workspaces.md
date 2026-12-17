@@ -45,6 +45,41 @@ order: 30
 选项只选择视图，不改变调用方身份。控制面读取权限仍然适用；越权或指定了未知
 Agent 时不会退回全局视图。列表查询既不授予工作区访问权限，也不依赖记忆索引。
 
+### 状态（status）
+
+`holon workspace status [--agent <id>] [--output auto|json|text]` 通过
+`GET /api/control/agents/{agent_id}/workspace/state` 读取目标 Agent 的工作区
+状态，返回与内置工具 `GetWorkspaceState` 相同的 `WorkspaceStateResult`
+载荷：活动工作区投影、执行根目录与 cwd、已附加工作区、已登记 Worktree
+及占用情况。该内置工具不会被移除。
+
+### 切换（switch）
+
+`holon workspace switch [--agent <id>] (--workspace-id <id> |
+--execution-root-id <id> | --path <dir>) [--cwd <dir>]` 通过
+`POST /api/control/agents/{agent_id}/workspace/switch` 激活已附加的
+Workspace、已登记的执行根，或已附加 Workspace 内的路径。要求恰好一个
+选择器，并完整复用 `SwitchWorkspace` 工具的运行时校验：目标必须已附加或
+已登记；切换本身从不附加新仓库。使用 `--workspace-id agent_home` 返回
+Agent Home 工作区。
+
+### Worktree 列表、创建与移除
+
+`holon workspace worktree list [--agent <id>]` 读取只读摘要路由
+`GET /api/agents/{agent_id}/worktree-summary`。
+
+`holon workspace worktree create [--agent <id>] --workspace-id <id> --branch
+<name> --base-ref <ref> [--label <label>] [--path <dir>] [--no-activate]
+[--on-existing reuse|error]` 通过 `POST /api/control/agents/{agent_id}/worktrees`
+复刻 `CreateWorktree` 工具语义。默认创建后立即激活；`--on-existing reuse`
+（默认）安全复用该分支唯一且明确的活动 Worktree，且不执行 reset。
+
+`holon workspace worktree remove [--agent <id>] (--execution-root-id <id> |
+--path <dir>) [--return-to <id|path>] [--branch-policy keep|delete-if-merged]
+[--merged-into <ref>]` 通过 `POST /api/control/agents/{agent_id}/worktrees/remove`
+复刻 `RemoveWorktree` 工具语义。共享移除路径中的登记校验、占用检查与
+未合并分支保护保持不变。
+
 ### 附加（attach）
 
 `holon workspace attach [--agent <id>] <path>`

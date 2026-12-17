@@ -18009,6 +18009,327 @@
         "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
         "type": "object"
       },
+      "CreateWorktreeRequest": {
+        "additionalProperties": false,
+        "description": "Worktree creation request aligned with the `CreateWorktreeArgs` contract.",
+        "properties": {
+          "activate": {
+            "default": true,
+            "type": "boolean"
+          },
+          "base_ref": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on_existing": {
+            "description": "Existing-worktree policy aligned with `CreateWorktreeArgs.on_existing`.",
+            "enum": [
+              "reuse",
+              "error",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "branch",
+          "base_ref"
+        ],
+        "title": "CreateWorktreeRequest",
+        "type": "object"
+      },
+      "CreateWorktreeResult": {
+        "properties": {
+          "activated": {
+            "type": "boolean"
+          },
+          "activation_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_ref_applied": {
+            "type": "boolean"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "branch_ref": {
+            "type": "string"
+          },
+          "branch_tip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "candidates": {
+            "items": {
+              "description": "Durable registry entry mapping an `execution_root_id` to its filesystem\n path. Independent of any agent's `active_workspace_entry`, so links\n remain resolvable after the agent switches roots.",
+              "properties": {
+                "created_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "execution_root_id": {
+                  "type": "string"
+                },
+                "filesystem_path": {
+                  "type": "string"
+                },
+                "removed_at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "root_kind": {
+                  "enum": [
+                    "canonical_root",
+                    "git_worktree_root"
+                  ],
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                },
+                "worktree": {
+                  "properties": {
+                    "authorized_agent_ids": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "branch": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "branch_ref": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "detached": {
+                      "default": false,
+                      "type": "boolean"
+                    },
+                    "generation": {
+                      "description": "Identity collected when registering both the checkout and its Git\n administrative state. A Git path or branch can be reused by a new checkout.",
+                      "properties": {
+                        "checkout_birth": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "repository_birth": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "token": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "token",
+                        "checkout_birth",
+                        "repository_birth"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "git_common_dir": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "git_dir": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "head_commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "last_cleanup": {
+                      "properties": {
+                        "changed_files": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "error": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "inspected_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "inspected_at"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "provenance": {
+                      "enum": [
+                        "runtime_created",
+                        "discovered"
+                      ],
+                      "type": "string"
+                    },
+                    "registered_by_agent_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "registered_by_incarnation": {
+                      "description": "Creating agent's identity generation captured at registration. Reclaim\n retains it with the registration provenance while validating the current\n Git identity and authorized owner before removal.",
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "removal_intent": {
+                      "description": "A generation token for historical cleanup, or a non-replayable\n `explicit:` operation ID (never proof of the original checkout).",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "requested_base_ref": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "resolved_base_commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "provenance"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "execution_root_id",
+                "workspace_id",
+                "filesystem_path",
+                "root_kind",
+                "created_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "conflict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "disposition": {
+            "type": "string"
+          },
+          "execution_root_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_base_ref": {
+            "type": "string"
+          },
+          "resolved_base_commit": {
+            "type": "string"
+          },
+          "reused": {
+            "type": "boolean"
+          },
+          "summary_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "disposition",
+          "created",
+          "reused",
+          "activated",
+          "base_ref_applied",
+          "requested_base_ref",
+          "resolved_base_commit",
+          "branch",
+          "branch_ref"
+        ],
+        "title": "CreateWorktreeResult",
+        "type": "object"
+      },
       "CurrentUserResponse": {
         "properties": {
           "auth_method": {
@@ -25439,6 +25760,114 @@
         "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
         "type": "object"
       },
+      "RemoveWorktreeRequest": {
+        "additionalProperties": false,
+        "description": "Registered-worktree removal request aligned with the `RemoveWorktreeArgs`\n contract: exactly one of `execution_root_id` or `path`.",
+        "properties": {
+          "branch_policy": {
+            "description": "Branch policy aligned with `RemoveWorktreeArgs.branch_policy`.",
+            "enum": [
+              "keep",
+              "delete_if_merged",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "execution_root_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "merged_into": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "return_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "RemoveWorktreeRequest",
+        "type": "object"
+      },
+      "RemoveWorktreeResult": {
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "branch_deleted": {
+            "type": "boolean"
+          },
+          "branch_retained_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "branch_tip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changed_files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "disposition": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "execution_root_id": {
+            "type": "string"
+          },
+          "removed": {
+            "type": "boolean"
+          },
+          "summary_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "switched": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "execution_root_id",
+          "disposition",
+          "switched",
+          "removed",
+          "branch_deleted"
+        ],
+        "title": "RemoveWorktreeResult",
+        "type": "object"
+      },
       "RenameAgentRequest": {
         "additionalProperties": false,
         "properties": {
@@ -28950,6 +29379,92 @@
           "limit",
           "next_cursor"
         ],
+        "type": "object"
+      },
+      "SwitchWorkspaceRequest": {
+        "additionalProperties": false,
+        "description": "Workspace switch request aligned with the `SwitchWorkspaceArgs` contract:\n exactly one of `workspace_id`, `execution_root_id`, or `path`.",
+        "properties": {
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "execution_root_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "SwitchWorkspaceRequest",
+        "type": "object"
+      },
+      "SwitchWorkspaceResult": {
+        "properties": {
+          "access_mode": {
+            "enum": [
+              "shared_read",
+              "exclusive_write"
+            ],
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "disposition": {
+            "type": "string"
+          },
+          "execution_root": {
+            "type": "string"
+          },
+          "execution_root_id": {
+            "type": "string"
+          },
+          "projection_kind": {
+            "enum": [
+              "canonical_root",
+              "git_worktree_root"
+            ],
+            "type": "string"
+          },
+          "summary_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_anchor": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "disposition",
+          "workspace_id",
+          "workspace_anchor",
+          "execution_root_id",
+          "execution_root",
+          "cwd",
+          "projection_kind",
+          "access_mode"
+        ],
+        "title": "SwitchWorkspaceResult",
         "type": "object"
       },
       "SyncTemplateRemoteSourcesRequest": {
@@ -33431,6 +33946,421 @@
           "expected_workspace_id"
         ],
         "title": "WorkspaceRepairResponse",
+        "type": "object"
+      },
+      "WorkspaceStateResult": {
+        "properties": {
+          "active": {
+            "properties": {
+              "access_mode": {
+                "enum": [
+                  "shared_read",
+                  "exclusive_write"
+                ],
+                "type": "string"
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "execution_root": {
+                "type": "string"
+              },
+              "execution_root_id": {
+                "type": "string"
+              },
+              "occupancy_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "projection_kind": {
+                "enum": [
+                  "canonical_root",
+                  "git_worktree_root"
+                ],
+                "type": "string"
+              },
+              "projection_metadata": {
+                "anyOf": [
+                  {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "original_branch": {
+                            "type": "string"
+                          },
+                          "original_cwd": {
+                            "type": "string"
+                          },
+                          "worktree_branch": {
+                            "type": "string"
+                          },
+                          "worktree_path": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "original_cwd",
+                          "original_branch",
+                          "worktree_path",
+                          "worktree_branch"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "properties": {
+                          "worktree_root": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "worktree_root"
+                        ],
+                        "type": "object"
+                      }
+                    ],
+                    "description": "Typed metadata for workspace projections, replacing untyped `serde_json::Value`.\n Uses `untagged` serde for backward compatibility with previously serialized JSON."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workspace_anchor": {
+                "type": "string"
+              },
+              "workspace_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspace_id",
+              "workspace_anchor",
+              "execution_root_id",
+              "execution_root",
+              "projection_kind",
+              "access_mode",
+              "cwd"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "attached_workspace_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "execution_roots": {
+            "items": {
+              "description": "Durable registry entry mapping an `execution_root_id` to its filesystem\n path. Independent of any agent's `active_workspace_entry`, so links\n remain resolvable after the agent switches roots.",
+              "properties": {
+                "created_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "execution_root_id": {
+                  "type": "string"
+                },
+                "filesystem_path": {
+                  "type": "string"
+                },
+                "removed_at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "root_kind": {
+                  "enum": [
+                    "canonical_root",
+                    "git_worktree_root"
+                  ],
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                },
+                "worktree": {
+                  "properties": {
+                    "authorized_agent_ids": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "branch": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "branch_ref": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "detached": {
+                      "default": false,
+                      "type": "boolean"
+                    },
+                    "generation": {
+                      "description": "Identity collected when registering both the checkout and its Git\n administrative state. A Git path or branch can be reused by a new checkout.",
+                      "properties": {
+                        "checkout_birth": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "repository_birth": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "token": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "token",
+                        "checkout_birth",
+                        "repository_birth"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "git_common_dir": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "git_dir": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "head_commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "last_cleanup": {
+                      "properties": {
+                        "changed_files": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "error": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "inspected_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "inspected_at"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "provenance": {
+                      "enum": [
+                        "runtime_created",
+                        "discovered"
+                      ],
+                      "type": "string"
+                    },
+                    "registered_by_agent_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "registered_by_incarnation": {
+                      "description": "Creating agent's identity generation captured at registration. Reclaim\n retains it with the registration provenance while validating the current\n Git identity and authorized owner before removal.",
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "removal_intent": {
+                      "description": "A generation token for historical cleanup, or a non-replayable\n `explicit:` operation ID (never proof of the original checkout).",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "requested_base_ref": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "resolved_base_commit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "provenance"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "execution_root_id",
+                "workspace_id",
+                "filesystem_path",
+                "root_kind",
+                "created_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "occupancies": {
+            "items": {
+              "properties": {
+                "access_mode": {
+                  "enum": [
+                    "shared_read",
+                    "exclusive_write"
+                  ],
+                  "type": "string"
+                },
+                "acquired_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "execution_root_id": {
+                  "type": "string"
+                },
+                "holder_agent_id": {
+                  "type": "string"
+                },
+                "occupancy_id": {
+                  "type": "string"
+                },
+                "released_at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "occupancy_id",
+                "execution_root_id",
+                "workspace_id",
+                "holder_agent_id",
+                "access_mode",
+                "acquired_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "summary_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspaces": {
+            "items": {
+              "properties": {
+                "created_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "owner_agent_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "repo_name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "updated_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "workspace_alias": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "workspace_anchor": {
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                },
+                "workspace_kind": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "workspace_id",
+                "workspace_anchor",
+                "created_at",
+                "updated_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "agent_id",
+          "attached_workspace_ids",
+          "workspaces",
+          "execution_roots",
+          "occupancies"
+        ],
+        "title": "WorkspaceStateResult",
         "type": "object"
       }
     },
@@ -42741,6 +43671,268 @@
           }
         ],
         "summary": "Exit workspace",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/workspace/state": {
+      "get": {
+        "description": "Read the target agent's active workspace, execution root, cwd, attached workspaces, registered worktrees, and occupancy. Contract parity with the GetWorkspaceState built-in tool; the tool is not removed. Declared caller headers are traces, not authorization.",
+        "operationId": "workspaceState",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceStateResult"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Workspace state",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/workspace/switch": {
+      "post": {
+        "description": "Switch the target agent's active workspace projection. Body aligned with SwitchWorkspaceArgs: exactly one of workspace_id, execution_root_id, or path, with optional cwd. Reuses the SwitchWorkspace runtime validation and switch logic; the built-in tool is not removed.",
+        "operationId": "switchWorkspace",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SwitchWorkspaceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwitchWorkspaceResult"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Switch workspace",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/worktrees": {
+      "post": {
+        "description": "Create or safely reuse a managed worktree from an attached workspace. Body aligned with CreateWorktreeArgs; registered-worktree and unmerged-branch protections of the shared runtime path apply unchanged.",
+        "operationId": "createWorktree",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateWorktreeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateWorktreeResult"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Create worktree",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/worktrees/remove": {
+      "post": {
+        "description": "Remove a registered worktree. Body aligned with RemoveWorktreeArgs: exactly one of execution_root_id or path. Removal refuses dirty, locked, unregistered, canonical, or occupied roots and keeps unmerged branches; the built-in tool is not removed.",
+        "operationId": "removeWorktree",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveWorktreeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoveWorktreeResult"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Remove worktree",
         "tags": [
           "control"
         ]

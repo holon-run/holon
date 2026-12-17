@@ -107,6 +107,7 @@ mod templates;
 mod types;
 mod unread;
 mod web;
+mod workspace_control;
 mod workspace_files;
 mod workspace_reconciliation;
 pub use crate::runtime_db::InboxNotificationList;
@@ -882,6 +883,22 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/control/agents/{agent_id}/workspace/detach",
             post(control::detach_workspace),
+        )
+        .route(
+            "/control/agents/{agent_id}/workspace/state",
+            get(workspace_control::workspace_state),
+        )
+        .route(
+            "/control/agents/{agent_id}/workspace/switch",
+            post(workspace_control::workspace_switch),
+        )
+        .route(
+            "/control/agents/{agent_id}/worktrees",
+            post(workspace_control::worktree_create),
+        )
+        .route(
+            "/control/agents/{agent_id}/worktrees/remove",
+            post(workspace_control::worktree_remove),
         )
         .route(
             "/control/workspaces/{workspace_id}/reconcile",

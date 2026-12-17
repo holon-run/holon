@@ -692,6 +692,59 @@ bearer 模式下，所有 `/api/control/*` 路由都要求 control token。
 { "workspace_id": "ws-abc123", "authority_class": "operator_instruction" }
 ```
 
+**`GET /api/control/agents/:id/workspace/state`** — workspace 状态
+
+读取目标 Agent 的活动 Workspace、执行根、cwd、已附加 Workspace、已登记
+Worktree 与占用情况。返回与内置工具 `GetWorkspaceState` 一致的
+`WorkspaceStateResult` 载荷；该工具不会被移除。
+
+**`POST /api/control/agents/:id/workspace/switch`** — 切换 workspace
+
+以 `SwitchWorkspace` 工具的运行时校验激活已附加 Workspace、已登记执行根或
+其内部路径。要求恰好一个选择器：
+
+```json
+{ "workspace_id": "ws-abc123" }
+```
+
+选择器也可换为 `execution_root_id` 或 `path`；可选 `cwd` 收窄工作目录。
+
+**`POST /api/control/agents/:id/worktrees`** — 创建 worktree
+
+复刻 `CreateWorktree` 内置工具：
+
+```json
+{
+  "workspace_id": "ws-abc123",
+  "branch": "fix-issue",
+  "base_ref": "origin/main",
+  "label": "可选标签",
+  "path": "/绝对/可选/路径",
+  "activate": true,
+  "on_existing": "reuse"
+}
+```
+
+`activate` 默认为 `true`；`on_existing` 为 `reuse`（默认）或 `error`。
+
+**`POST /api/control/agents/:id/worktrees/remove`** — 移除 worktree
+
+复刻 `RemoveWorktree` 内置工具。`execution_root_id` 与 `path` 恰好提供
+一个：
+
+```json
+{ "execution_root_id": "git_worktree_root:ws-abc123:/repo/path" }
+```
+
+可选 `return_to`（移除活动根时必填）、`branch_policy`（默认 `keep`，或
+`delete_if_merged`）与 `merged_into`。登记校验、占用检查与未合并分支保护
+保持不变。
+
+工作区控制面的客户端错误按域分类：未知的 workspace 或执行根选择器返回 404
+（`workspace_not_found`、`execution_root_not_found`）；未附加 workspace 等状态
+不匹配返回 409（`workspace_not_attached`）；无法解析的 `base_ref` 等非法参数
+返回 400。仅非预期内部错误才返回 500 `runtime_error`。
+
 **`POST /api/control/agents/:id/model`** — 设置 agent 模型
 
 ```json

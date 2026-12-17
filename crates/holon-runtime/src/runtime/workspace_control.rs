@@ -5,6 +5,7 @@ use std::collections::hash_map::Entry;
 use std::ffi::OsString;
 
 use crate::diagnostics::attribution;
+use crate::runtime_error::RuntimeError;
 use crate::system::{
     CaptureSpec, ProcessEnvPolicy, ProcessHost, ProcessPurpose, ProcessRequest, ProgramInvocation,
     StdioSpec, WorkspaceView,
@@ -22,20 +23,20 @@ tokio::task_local! {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum WorkspaceSwitchTarget {
+pub enum WorkspaceSwitchTarget {
     WorkspaceId(String),
     ExecutionRootId(String),
     Path(PathBuf),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExistingWorktreePolicy {
+pub enum ExistingWorktreePolicy {
     Reuse,
     Error,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WorktreeBranchPolicy {
+pub enum WorktreeBranchPolicy {
     Keep,
     DeleteIfMerged,
 }
@@ -84,6 +85,52 @@ impl WorkspaceGitInventory {
 }
 
 impl RuntimeHandle {
+    /// Control-plane workspace state read, aligned with the `GetWorkspaceState`
+    /// built-in tool. Exposed for the HTTP control surface and CLI.
+    pub async fn workspace_state(&self) -> Result<WorkspaceStateResult> {
+        self.workspace_state_result().await
+    }
+
+    /// Control-plane workspace switch, aligned with the `SwitchWorkspace`
+    /// built-in tool. `operator_instruction` reflects the authenticated
+    /// control-plane principal, never a declared caller agent, so peer
+    /// callers observe the same admission and business effects.
+    pub async fn switch_workspace(
+        &self,
+        target: WorkspaceSwitchTarget,
+        requested_cwd: Option<PathBuf>,
+        operator_instruction: bool,
+    ) -> Result<SwitchWorkspaceResult> {
+        self.switch_workspace_target_with_project_recovery(
+            target,
+            requested_cwd,
+            operator_instruction,
+        )
+        .await
+    }
+
+    /// Control-plane registered-worktree removal, aligned with the
+    /// `RemoveWorktree` built-in tool. Exactly one selector must be set; the
+    /// registered-worktree validation and unmerged-branch protection of the
+    /// shared removal path apply unchanged.
+    pub async fn remove_worktree(
+        &self,
+        execution_root_id: Option<&str>,
+        path: Option<&Path>,
+        return_to: Option<&str>,
+        branch_policy: WorktreeBranchPolicy,
+        merged_into: Option<&str>,
+    ) -> Result<RemoveWorktreeResult> {
+        self.remove_registered_worktree_selector(
+            execution_root_id,
+            path,
+            return_to,
+            branch_policy,
+            merged_into,
+        )
+        .await
+    }
+
     pub(crate) async fn workspace_state_result(&self) -> Result<WorkspaceStateResult> {
         let _total = attribution::WORKSPACE_STATE_TOTAL.start();
         let state = {
@@ -323,7 +370,11 @@ impl RuntimeHandle {
         let state = self.agent_state().await?;
         let canonical_agent_home_id = crate::types::agent_home_workspace_id(&state.id);
         if workspace_id == AGENT_HOME_WORKSPACE_ID || workspace_id == canonical_agent_home_id {
-            return Err(anyhow!("AgentHome cannot be detached"));
+            return Err(RuntimeError::validation(
+                "agent_home_not_detachable",
+                "AgentHome cannot be detached",
+            )
+            .into());
         }
         let switched_to_agent_home = state
             .active_workspace_entry
@@ -374,10 +425,13 @@ impl RuntimeHandle {
                         .any(|attached| attached == &entry.workspace_id)
             })
             .ok_or_else(|| {
-                anyhow!(
-                    "workspace for `{}` is not attached; attach canonical root `{}` first",
-                    path.display(),
-                    discovery.workspace_anchor.display()
+                RuntimeError::conflict(
+                    "workspace_not_attached",
+                    format!(
+                        "workspace for `{}` is not attached; attach canonical root `{}` first",
+                        path.display(),
+                        discovery.workspace_anchor.display()
+                    ),
                 )
             })?;
         Ok((workspace, discovery))
@@ -402,14 +456,22 @@ impl RuntimeHandle {
             .collect::<Vec<_>>();
         match candidates.as_slice() {
             [entry] => Ok(entry.clone()),
-            [] => Err(anyhow!(
-                "path `{}` does not identify a registered execution root",
-                path.display()
-            )),
-            _ => Err(anyhow!(
-                "path `{}` identifies multiple registered execution roots",
-                path.display()
-            )),
+            [] => Err(RuntimeError::not_found(
+                "execution_root_not_found",
+                format!(
+                    "path `{}` does not identify a registered execution root",
+                    path.display()
+                ),
+            )
+            .into()),
+            _ => Err(RuntimeError::conflict(
+                "execution_root_path_ambiguous",
+                format!(
+                    "path `{}` identifies multiple registered execution roots",
+                    path.display()
+                ),
+            )
+            .into()),
         }
     }
 
@@ -431,11 +493,15 @@ impl RuntimeHandle {
         let _admission = self.execution_admission_lease()?;
         let state = self.agent_state().await?;
         if state.projection_recovery_pause.is_some() {
-            anyhow::ensure!(
-                operator_instruction
-                    && super::workspace_recovery::confirmed_agent_home(&state).is_some(),
+            let operator_recovery_confirmed = operator_instruction
+                && super::workspace_recovery::confirmed_agent_home(&state).is_some();
+            if !operator_recovery_confirmed {
+                return Err(RuntimeError::policy(
+                    "workspace_recovery_pause",
                 "select a valid project root with SwitchWorkspace in an operator turn after confirming AgentHome recovery"
-            );
+                )
+                .into());
+            }
         }
         let (workspace, execution_root, projection_kind, default_cwd, selected_root_id) =
             match target {
@@ -453,13 +519,22 @@ impl RuntimeHandle {
                     let workspace = self
                         .workspace_entry_for_use(&workspace_id)
                         .await?
-                        .ok_or_else(|| anyhow!("workspace `{workspace_id}` was not found"))?;
+                        .ok_or_else(|| {
+                            RuntimeError::not_found(
+                                "workspace_not_found",
+                                format!("workspace `{workspace_id}` was not found"),
+                            )
+                        })?;
                     if !state
                         .attached_workspaces
                         .iter()
                         .any(|attached| attached == &workspace.workspace_id)
                     {
-                        return Err(anyhow!("workspace `{workspace_id}` is not attached"));
+                        return Err(RuntimeError::conflict(
+                            "workspace_not_attached",
+                            format!("workspace `{workspace_id}` is not attached"),
+                        )
+                        .into());
                     }
                     (
                         workspace.clone(),
@@ -476,26 +551,40 @@ impl RuntimeHandle {
                         .execution_root_entries()
                         .get(&execution_root_id)?
                         .ok_or_else(|| {
-                            anyhow!("execution root `{execution_root_id}` was not found")
+                            RuntimeError::not_found(
+                                "execution_root_not_found",
+                                format!("execution root `{execution_root_id}` was not found"),
+                            )
                         })?;
                     if entry.removed_at.is_some() {
-                        return Err(anyhow!("execution root `{execution_root_id}` was removed"));
+                        return Err(RuntimeError::not_found(
+                            "execution_root_removed",
+                            format!("execution root `{execution_root_id}` was removed"),
+                        )
+                        .into());
                     }
                     if !state
                         .attached_workspaces
                         .iter()
                         .any(|attached| attached == &entry.workspace_id)
                     {
-                        return Err(anyhow!(
-                            "workspace `{}` is not attached; attach it before switching",
-                            entry.workspace_id
-                        ));
+                        return Err(RuntimeError::conflict(
+                            "workspace_not_attached",
+                            format!(
+                                "workspace `{}` is not attached; attach it before switching",
+                                entry.workspace_id
+                            ),
+                        )
+                        .into());
                     }
                     let workspace = self
                         .workspace_entry_for_use(&entry.workspace_id)
                         .await?
                         .ok_or_else(|| {
-                            anyhow!("workspace `{}` was not found", entry.workspace_id)
+                            RuntimeError::not_found(
+                                "workspace_not_found",
+                                format!("workspace `{}` was not found", entry.workspace_id),
+                            )
                         })?;
                     (
                         workspace,
@@ -607,7 +696,7 @@ impl RuntimeHandle {
         })
     }
 
-    pub(crate) async fn create_worktree_for_workspace(
+    pub async fn create_worktree_for_workspace(
         &self,
         workspace_id: &str,
         branch: &str,
@@ -621,14 +710,18 @@ impl RuntimeHandle {
             None => None,
             Some(value) => {
                 if value.starts_with('~') {
-                    return Err(anyhow!(
-                        "worktree `path` must be absolute; `~` and environment variables are not expanded"
-                    ));
+                    return Err(RuntimeError::validation(
+                        "worktree_path_invalid",
+                        "worktree `path` must be absolute; `~` and environment variables are not expanded",
+                    )
+                    .into());
                 }
                 if !std::path::Path::new(value).is_absolute() {
-                    return Err(anyhow!(
-                        "worktree `path` must be an absolute filesystem path: `{value}`"
-                    ));
+                    return Err(RuntimeError::validation(
+                        "worktree_path_invalid",
+                        format!("worktree `path` must be an absolute filesystem path: `{value}`"),
+                    )
+                    .into());
                 }
                 Some(normalize_absolute_path(std::path::Path::new(value)))
             }
@@ -636,27 +729,46 @@ impl RuntimeHandle {
         let _admission = self.execution_admission_lease()?;
         let state = self.agent_state().await?;
         if !state.execution_profile.supports_managed_worktrees {
-            return Err(anyhow!(
-                "managed worktrees are disabled by the execution profile"
-            ));
-        }
-        if !state
-            .attached_workspaces
-            .iter()
-            .any(|attached| attached == workspace_id)
-        {
-            return Err(anyhow!("workspace `{workspace_id}` is not attached"));
+            return Err(RuntimeError::policy(
+                "managed_worktrees_disabled",
+                "managed worktrees are disabled by the execution profile",
+            )
+            .into());
         }
         let workspace = self
             .workspace_entry_for_use(workspace_id)
             .await?
-            .ok_or_else(|| anyhow!("workspace `{workspace_id}` was not found"))?;
+            .ok_or_else(|| {
+                RuntimeError::not_found(
+                    "workspace_not_found",
+                    format!("workspace `{workspace_id}` was not found"),
+                )
+            })?;
+        if !state
+            .attached_workspaces
+            .iter()
+            .any(|attached| attached == &workspace.workspace_id)
+        {
+            return Err(RuntimeError::conflict(
+                "workspace_not_attached",
+                format!("workspace `{workspace_id}` is not attached"),
+            )
+            .into());
+        }
         let base_commit = self
             .git_stdout(
                 &workspace,
                 &["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")],
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                RuntimeError::validation(
+                    "worktree_base_ref_invalid",
+                    format!(
+                        "base_ref `{base_ref}` does not resolve to a commit in workspace `{workspace_id}`: {error}"
+                    ),
+                )
+            })?;
         let branch_ref = format!("refs/heads/{branch}");
         let records = self.git_worktree_records(&workspace).await?;
         let matching = records
@@ -1094,14 +1206,18 @@ impl RuntimeHandle {
                     .execution_root_id
             }
             (Some(_), Some(_)) => {
-                return Err(anyhow!(
-                    "exactly one of `execution_root_id` or `path` must be provided"
-                ));
+                return Err(RuntimeError::validation(
+                    "worktree_remove_selector_conflict",
+                    "exactly one of `execution_root_id` or `path` must be provided",
+                )
+                .into());
             }
             (None, None) => {
-                return Err(anyhow!(
-                    "one of `execution_root_id` or `path` must be provided"
-                ));
+                return Err(RuntimeError::validation(
+                    "worktree_remove_selector_required",
+                    "one of `execution_root_id` or `path` must be provided",
+                )
+                .into());
             }
         };
 
@@ -1111,19 +1227,29 @@ impl RuntimeHandle {
             .execution_root_entries()
             .get(&resolved_execution_root_id)?
             .ok_or_else(|| {
-                anyhow!(
+                RuntimeError::not_found(
+                    "execution_root_not_found",
+                    format!(
                     "execution root `{resolved_execution_root_id}` was not found; verify                      read-only via workspace registration and `git worktree list`; legacy roots                      without registration are not removed automatically (#4770 rule 5)"
+                )
                 )
             })?;
         if entry.root_kind != WorkspaceProjectionKind::GitWorktreeRoot {
-            return Err(anyhow!("canonical workspace roots cannot be removed"));
+            return Err(RuntimeError::validation(
+                "canonical_root_not_removable",
+                "canonical workspace roots cannot be removed",
+            )
+            .into());
         }
         if !state.attached_workspaces.contains(&entry.workspace_id) {
-            return Err(anyhow!(
-                "workspace `{}` is not attached to agent `{}`",
-                entry.workspace_id,
-                state.id
-            ));
+            return Err(RuntimeError::conflict(
+                "workspace_not_attached",
+                format!(
+                    "workspace `{}` is not attached to agent `{}`",
+                    entry.workspace_id, state.id
+                ),
+            )
+            .into());
         }
         if entry.removed_at.is_some() {
             return Ok(RemoveWorktreeResult {
@@ -1149,18 +1275,29 @@ impl RuntimeHandle {
         let workspace = self
             .workspace_entry_for_use(&entry.workspace_id)
             .await?
-            .ok_or_else(|| anyhow!("workspace `{}` was not found", entry.workspace_id))?;
+            .ok_or_else(|| {
+                RuntimeError::not_found(
+                    "workspace_not_found",
+                    format!("workspace `{}` was not found", entry.workspace_id),
+                )
+            })?;
         if super::worktree_evidence::path_is_absent(&entry)
             .map_err(|_| LifecycleRejection::CheckoutIdentityMismatch.into_error())?
         {
-            anyhow::ensure!(
-                execution_root_id.is_some(),
-                "missing worktrees may only be retired by execution_root_id"
-            );
-            anyhow::ensure!(
-                branch_policy == WorktreeBranchPolicy::Keep,
-                "registry-only retirement cannot delete a branch"
-            );
+            if execution_root_id.is_none() {
+                return Err(RuntimeError::validation(
+                    "worktree_retire_requires_execution_root_id",
+                    "missing worktrees may only be retired by execution_root_id",
+                )
+                .into());
+            }
+            if branch_policy != WorktreeBranchPolicy::Keep {
+                return Err(RuntimeError::validation(
+                    "worktree_retire_requires_branch_keep",
+                    "registry-only retirement cannot delete a branch",
+                )
+                .into());
+            }
             let _lease = match self.inner.host_bridge.as_ref() {
                 Some(bridge) => Some(
                     bridge
@@ -1194,7 +1331,11 @@ impl RuntimeHandle {
             let return_to =
                 return_to.ok_or_else(|| LifecycleRejection::ReturnToRequired.into_error())?;
             if return_to == resolved_execution_root_id {
-                return Err(anyhow!("return_to must select a different execution root"));
+                return Err(RuntimeError::validation(
+                    "worktree_return_to_same_root",
+                    "return_to must select a different execution root",
+                )
+                .into());
             }
             let target = match return_to {
                 "canonical" => WorkspaceSwitchTarget::WorkspaceId(entry.workspace_id.clone()),
@@ -1224,9 +1365,11 @@ impl RuntimeHandle {
                                     )
                                     .await?;
                                 if return_entry.execution_root_id == resolved_execution_root_id {
-                                    return Err(anyhow!(
-                                        "return_to must select a different execution root"
-                                    ));
+                                    return Err(RuntimeError::validation(
+                                        "worktree_return_to_same_root",
+                                        "return_to must select a different execution root",
+                                    )
+                                    .into());
                                 }
                                 WorkspaceSwitchTarget::ExecutionRootId(
                                     return_entry.execution_root_id,
@@ -1303,9 +1446,11 @@ impl RuntimeHandle {
         let tip = record.head.clone();
         let mut branch_retained_reason = None;
         if record.detached && merged_into.is_none() {
-            return Err(anyhow!(
-                "detached HEAD removal requires `merged_into` reachability proof"
-            ));
+            return Err(RuntimeError::validation(
+                "worktree_detached_head_requires_merged_into",
+                "detached HEAD removal requires `merged_into` reachability proof",
+            )
+            .into());
         }
         if branch_policy == WorktreeBranchPolicy::DeleteIfMerged || record.detached {
             let merged_into =
@@ -1321,9 +1466,13 @@ impl RuntimeHandle {
                 .await?
             {
                 if record.detached {
-                    return Err(anyhow!(
-                        "worktree HEAD is not merged into `{merged_into}`; artifact retained"
-                    ));
+                    return Err(RuntimeError::conflict(
+                        "worktree_not_merged_into_ref",
+                        format!(
+                            "worktree HEAD is not merged into `{merged_into}`; artifact retained"
+                        ),
+                    )
+                    .into());
                 }
                 branch_retained_reason = Some("not_ancestor_of_merged_into".to_string());
             }

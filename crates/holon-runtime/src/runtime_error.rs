@@ -124,6 +124,10 @@ impl RuntimeError {
         Self::new(RuntimeErrorDomain::Policy, code, message)
     }
 
+    pub fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(RuntimeErrorDomain::Conflict, code, message)
+    }
+
     pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.descriptor.retryable = retryable;
         self
