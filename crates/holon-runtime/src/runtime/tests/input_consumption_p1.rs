@@ -78,9 +78,9 @@ async fn gemini_refusal_fixture(
     let mut config =
         AppConfig::load_with_home_for_config_inspection(Some(home.path().to_path_buf())).unwrap();
     config.user_home_dir = None;
-    config.default_model = ModelRouteRef::parse("gemini@default/gemini-2.5-flash").unwrap();
+    config.default_model = ModelRouteRef::parse("gemini@default/gemini-3.5-flash").unwrap();
     config.fallback_models = if fallback {
-        vec![ModelRouteRef::parse("gemini@default/gemini-2.5-pro").unwrap()]
+        vec![ModelRouteRef::parse("gemini@default/gemini-3.1-pro-preview").unwrap()]
     } else {
         Vec::new()
     };
