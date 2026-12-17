@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the same entry points with local fixtures, without keys or network."""
 
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import errno
 import hashlib
 from io import StringIO
@@ -182,29 +182,49 @@ def prepare_failures(directory):
 
         # Charge a simulated pause between steps against the original deadline.
         with patch.object(nightly.time, "monotonic", return_value=deadline - 42), \
-                patch.object(nightly, "check") as check:
+                patch.object(nightly, "check") as check, \
+                patch.object(nightly, "cache_key", return_value="acp-nightly-rust-deps-v1-test") as cache_key:
             assert nightly.prepare(SHA, "toolchain", work) == 0
             assert check.call_args.kwargs["timeout"] == 42
+            cache_key.assert_called_once_with(deadline)
+        assert output.read_text() == "cache_key=acp-nightly-rust-deps-v1-test\n"
+        output.unlink()
         with patch.object(nightly.time, "monotonic", return_value=deadline + 1), \
-                patch.object(nightly, "check") as check:
+                patch.object(nightly, "check") as check, patch.object(nightly, "cache_key") as cache_key:
             assert failed_prepare("toolchain", work)["failure"] == {"kind": "prepare_timeout"}
             check.assert_not_called()
+            cache_key.assert_not_called()
         assert float((work / "deadline").read_text()) == deadline
 
         expected = f"{nightly.TEST}: test\n".encode()
-        with patch.object(nightly, "compiled_test", return_value=binary) as build:
+        # No restore step output: the build stays cold and never saves.
+        with patch.object(nightly, "compiled_test", return_value=binary) as build, \
+                patch.object(nightly, "cache_restore", return_value=None) as restore, \
+                patch.object(nightly, "cache_prepare_save", return_value=(binary, None)) as save, \
+                redirect_stderr(StringIO()) as stderr:
             for listing in (b"0 tests, 0 benchmarks\n", expected + expected, expected + b"other: test\n"):
                 with patch.object(nightly, "check", return_value=SimpleNamespace(stdout=listing)) as check:
                     bad = failed_prepare("build", work)
                     assert bad["stage"] == "test_discovery" and bad["failure"] == {"kind": "test_count_mismatch"}
                     assert bad["agy_actual"] == nightly.PIN
                     assert check.call_args.args[0][-3:] == ["--list", "--exact", nightly.TEST]
+                save.assert_not_called()
             with patch.object(nightly, "check", side_effect=nightly.CheckFailure({"kind": "command_exit"})):
                 assert failed_prepare("build", work)["stage"] == "test_discovery"
+            save.assert_not_called()
             with patch.object(nightly, "check", return_value=SimpleNamespace(stdout=expected)):
                 assert nightly.prepare(SHA, "build", work) == 0
             build.assert_called_with(deadline)
+            assert restore.call_args.args[1] is None and save.call_args.args[1] is binary
         assert output.read_text() == "ready=true\n" and (work / "test").read_text() == str(binary)
+        assert secret not in stderr.getvalue()
+        cache_lines = [line.removeprefix("acp-nightly cache restore ") for line in stderr.getvalue().splitlines()]
+        # Failed prepares keep their own stderr; the one success shows a cold restore.
+        assert len(cache_lines) == 1 and all(line.startswith("{") for line in cache_lines)
+        restored = json.loads(cache_lines[-1])
+        assert type(restored.pop("elapsed_ms")) is int and restored == {
+            "key": None, "hit": False, "files": None, "bytes": None,
+        }
 
     def failed_check(command, **kwargs):
         try:
@@ -353,6 +373,207 @@ def build_contract(directory):
     run(expected_failure="command_timeout", budget=0.25)
 
 
+def cache_contract(directory):
+    home, root, scratch = directory / "home", directory / "root", directory / "scratch"
+    for path in (home, root, scratch):
+        path.mkdir(parents=True)
+    lock = root / "Cargo.lock"
+    lock.write_bytes(b"fixture lock")
+    toolchain = b"rustc 1.91.0 (fde5832f5 2025-11-26)\nbinary: rustc\ncommit-hash: fde5832f5e9a1a4d1a5f3c8a2b6d4e0f1a2b3c4d\ncommit-date: 2025-11-26\nhost: x86_64-unknown-linux-gnu\nrelease: 1.91.0\nLLVM version: 20.1.8\n"
+    sha = hashlib.sha256(b"fixture lock").hexdigest()[:16]
+    with patch.object(nightly, "ROOT", root), \
+            patch.object(nightly, "check", return_value=SimpleNamespace(stdout=toolchain)), \
+            patch.dict(os.environ, {"CARGO_PROFILE_TEST_DEBUG": "0", "CARGO_INCREMENTAL": "0"}, clear=True):
+        key = nightly.cache_key(time.monotonic() + 60)
+        assert key == (f"acp-nightly-rust-deps-v1-x86_64-unknown-linux-gnu-rustc1.91.0-fde5832f5e9a-lock{sha}"
+                       "-testdebug0-incremental0-config"
+                       + hashlib.sha256(nightly.render(sorted([
+                           ("CARGO_PROFILE_TEST_DEBUG", "0")])).encode()).hexdigest()[:16])
+        assert re.fullmatch(r"[\w.-]+", key) and len(key) < 512
+        for name, value in (("CARGO_PROFILE_TEST_DEBUG", "2"), ("RUSTFLAGS", "-C target-cpu=native")):
+            with patch.dict(os.environ, {name: value}):
+                assert nightly.cache_key(time.monotonic() + 60) != key
+        with patch.dict(os.environ, {"CARGO_INCREMENTAL": "yes; rm -rf /"}):
+            with raises(ValueError):
+                nightly.cache_key(time.monotonic() + 60)
+        with patch.object(nightly, "check", return_value=SimpleNamespace(stdout=b"rustc 1.91.0\n")):
+            with raises(ValueError):
+                nightly.cache_key(time.monotonic() + 60)
+        with patch.object(nightly, "check", side_effect=nightly.CheckFailure({"kind": "command_exit"})):
+            with raises(nightly.CheckFailure):
+                nightly.cache_key(time.monotonic() + 60)
+    with patch.object(nightly, "ROOT", directory / "no-lock"), \
+            patch.object(nightly, "check", return_value=SimpleNamespace(stdout=toolchain)):
+        with raises(OSError):  # no lock file
+            nightly.cache_key(time.monotonic() + 60)
+    assert nightly.public_argv(["cargo", "metadata", "--locked", "--offline", "secret"]) == [
+        "cargo", "metadata", "--locked", "--offline", "[redacted]"]
+    assert nightly.public_argv(["cargo", "metadata", "--format-version", "1", "--manifest-path",
+                                str(nightly.CRATE / "Cargo.toml")])[-2:] == ["--manifest-path", "crates/holon-runtime/Cargo.toml"]
+    assert nightly.public_argv(["rustc", "-vV", str(ROOT / "Cargo.lock")]) == ["rustc", "-vV", "Cargo.lock"]
+
+    saved_manifest = []
+
+    def layout():
+        debug = root / "target/debug"
+        for name in ("deps", "build/holon-runtime-0123456789abcdef", "build/serde-0123456789abcdef",
+                     ".fingerprint/holon-runtime-0123456789abcdef", ".fingerprint/serde-0123456789abcdef",
+                     "incremental"):
+            (debug / name).mkdir(parents=True, exist_ok=True)
+        files = {
+            debug / "deps/libserde-0123456789abcdef.rlib": b"third-party dependency",
+            debug / "deps/libholon_runtime-0123456789abcdef.rlib": b"workspace library",
+            debug / "deps/holon_runtime-0123456789abcdef": b"#!discovered test executable",
+            debug / "deps/holon_runtime-0123456789abcdef.d": b"/workspace/crates/holon-runtime/src/lib.rs",
+            debug / "build/holon-runtime-0123456789abcdef/out/output": b"workspace build script",
+            debug / "build/serde-0123456789abcdef/out/output": b"dependency build script",
+            debug / ".fingerprint/holon-runtime-0123456789abcdef/dep-lib-holon_runtime": b"{}",
+            debug / ".fingerprint/serde-0123456789abcdef/dep-lib-serde": b"{}",
+            debug / "incremental/scratch": b"never cached",
+            home / ".cargo/registry/cache/index.crates.io-6f17d22bba15001f/serde-1.0.0.crate": b"crate",
+            home / ".cargo/git/checkouts/repo-0123456789abcdef/0123456/src/lib.rs": b"git dependency",
+        }
+        for path, content in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        test = debug / "deps/holon_runtime-0123456789abcdef"
+        test.chmod(0o700)
+        if saved_manifest:
+            (root / nightly.CACHE_MANIFEST).write_text(saved_manifest[0])
+        return files, test
+
+    files, test = layout()
+    with patch.object(nightly, "local_packages", return_value=["holon-runtime"]) as members:
+        test_path, saved = nightly.cache_prepare_save(key, test, scratch, root, home)
+    members.assert_called_once_with(root)
+    assert test_path == scratch / test.name
+    assert test_path.read_bytes() == b"#!discovered test executable" and test_path.stat().st_mode & 0o700
+    assert (saved["pruned"], saved["method"]) == (5, "link") and saved["elapsed_ms"] >= 0
+    manifest = json.loads((root / nightly.CACHE_MANIFEST).read_text())
+    cached = {(prefix, relative) for prefix, relative, _ in manifest["files"]}
+    assert sorted(cached) == sorted([
+        ("root", "target/debug/deps/libserde-0123456789abcdef.rlib"),
+        ("root", "target/debug/build/serde-0123456789abcdef/out/output"),
+        ("root", "target/debug/.fingerprint/serde-0123456789abcdef/dep-lib-serde"),
+        ("home", ".cargo/registry/cache/index.crates.io-6f17d22bba15001f/serde-1.0.0.crate"),
+        ("home", ".cargo/git/checkouts/repo-0123456789abcdef/0123456/src/lib.rs"),
+    ])
+    assert not test.exists()
+    assert manifest["key"] == key and manifest["bytes"] == sum(
+        len(content) for content in (b"third-party dependency", b"dependency build script", b"{}", b"crate", b"git dependency"))
+    assert set(manifest) == {"key", "files", "bytes"}
+    saved_manifest.append((root / nightly.CACHE_MANIFEST).read_text())
+    evidence = json.loads(nightly.render(saved))
+    assert set(evidence) == {"method", "pruned", "files", "bytes", "elapsed_ms"} and evidence["files"] == 5
+    for _, relative, size in manifest["files"]:
+        assert ".." not in Path(relative).parts and type(size) is int and size > 0
+
+    # Exact and complete restore is the only hit.
+    for hit, restore_key in (("true", key), ("false", key), ("", key), ("true", "other")):
+        files, test = layout()
+        restored = nightly.cache_restore(restore_key, hit, root, home)
+        if (hit, restore_key) == ("true", key):
+            assert restored == (5, manifest["bytes"]) and test.exists()
+        else:
+            assert restored is None
+    files, test = layout()
+    (root / "target/debug/deps/libserde-0123456789abcdef.rlib").write_bytes(b"truncated")
+    with redirect_stderr(StringIO()):
+        assert nightly.cache_restore(key, "true", root, home) is None
+    assert not (root / "target/debug").exists() and not test.exists()
+    assert not (root / nightly.CACHE_MANIFEST).exists()
+    files, test = layout()
+    (home / ".cargo/registry/cache/index.crates.io-6f17d22bba15001f/serde-1.0.0.crate").unlink()
+    assert nightly.cache_restore(key, "true", root, home) is None and not (root / "target/debug").exists()
+    files, test = layout()
+    (root / nightly.CACHE_MANIFEST).write_text("[]")
+    assert nightly.cache_restore(key, "true", root, home) is None
+
+    # A miss never touches a checkout: nothing was restored, so nothing is partial.
+    files, test = layout()
+    assert nightly.cache_restore("", "", root, home) is None and test.exists()
+
+    # Cache problems keep the discovered test and never produce a verdict.
+    for failure in (nightly.CheckFailure({"kind": "command_exit", "returncode": 101}),
+                    OSError(errno.ENOSPC, secret_marker := "CACHE_FIXTURE_SECRET", str(root))):
+        files, test = layout()
+        with patch.object(nightly, "local_packages", side_effect=failure), redirect_stderr(StringIO()) as stderr:
+            test_path, saved = nightly.cache_prepare_save(key, test, scratch, root, home)
+        assert saved is None and test_path == scratch / test.name and test_path.exists()
+        assert secret_marker not in stderr.getvalue()
+        assert stderr.getvalue().startswith("acp-nightly cache prepare-failed ")
+    assert nightly.cache_prepare_save("", test, scratch, root, home) == (test, None)
+
+
+    # A verified exact hit keeps the cold-build path off and saves nothing new
+    # in the workflow; the smoke always runs the held copy, hit or miss.
+    work = directory / "work"
+    work.mkdir()
+    (work / "deadline").write_text(str(time.monotonic() + 600))
+    (work / "version").write_text(nightly.PIN)
+    output = directory / "cache-output"
+    held = scratch / "held"
+    held.write_bytes(b"#!discovered test executable")
+    with patch.dict(os.environ, {
+        "PATH": str(directory), "HOME": str(directory), "GITHUB_STEP_SUMMARY": str(directory / "summary"),
+        "GITHUB_OUTPUT": str(output), "ACP_NIGHTLY_CACHE_KEY": key,
+    }, clear=True):
+        # (restore output, cache state, save outcome, expects a save step)
+        for hit, restored, outcome, expected in (
+            ("true", (5, 100), {"method": "link"}, True), ("true", None, {"method": "link"}, True),
+            ("", None, None, False),
+        ):
+            output.write_text("")
+            with patch.dict(os.environ, {"ACP_NIGHTLY_CACHE_HIT": hit}), \
+                    patch.object(nightly, "compiled_test", return_value=held) as build, \
+                    patch.object(nightly, "cache_restore", return_value=restored) as restore, \
+                    patch.object(nightly, "cache_prepare_save", return_value=(held, outcome)) as save, \
+                    patch.object(nightly, "check", return_value=SimpleNamespace(stdout=f"{nightly.TEST}: test\n".encode())), \
+                    redirect_stderr(StringIO()) as stderr:
+                assert nightly.prepare(SHA, "build", work) == 0
+            build.assert_called_once()
+            assert restore.call_args.args == (key, hit)
+            assert save.call_args.args == (key, held, work)
+            assert output.read_text() == ("cacheable=true\n" if expected else "") + "ready=true\n"
+            assert (work / "test").read_text() == str(held)
+            events = [line.split(" ", 3)[2:] for line in stderr.getvalue().splitlines()]
+            assert [event for event, _ in events] == (["restore", "prepared"] if expected else ["restore"])
+            assert json.loads(events[0][1]) == {
+                "key": key, "hit": restored is not None, "files": 5 if restored else None,
+                "bytes": 100 if restored else None, "elapsed_ms": json.loads(events[0][1])["elapsed_ms"],
+            }
+    assert not (directory / "summary").exists()
+
+    # A cross-device scratch directory falls back to a copy, never a save.
+    files, test = layout()
+    cargo = directory / "bin/cargo"
+    cargo.parent.mkdir()
+    cargo.write_text(f"#!{sys.executable}\nimport json\nprint(json.dumps({{'packages': [{{'name': 'holon-runtime', 'source': None}}, {{'name': 'serde', 'source': 'registry'}}]}}))\n")
+    cargo.chmod(0o700)
+    with patch.dict(os.environ, {"PATH": str(cargo.parent)}):
+        assert nightly.local_packages(root) == ["holon-runtime"]
+        cargo.write_text(f"#!{sys.executable}\nimport json\nprint(json.dumps({{'packages': [{{'name': '../escape', 'source': None}}]}}))\n")
+        with raises(ValueError):
+            nightly.local_packages(root)
+    cargo.write_text(f"#!{sys.executable}\nimport json\nprint(json.dumps({{'packages': [{{'name': 'holon-runtime', 'source': None}}, {{'name': 'serde', 'source': 'registry'}}]}}))\n")
+    with patch.object(nightly.os, "link", side_effect=OSError(errno.EXDEV, "cross-device", str(test))), \
+            patch.dict(os.environ, {"PATH": str(cargo.parent)}):
+        test_path, saved = nightly.cache_prepare_save(key, test, scratch, root, home)
+    assert saved["method"] == "copy" and test_path.read_bytes() == b"#!discovered test executable"
+    cargo.unlink()  # no usable cargo: reported as a command failure, never a save
+    with patch.dict(os.environ, {"PATH": str(cargo.parent)}), raises(nightly.CheckFailure):
+        nightly.local_packages(root)
+
+
+@contextmanager
+def raises(exception):
+    try:
+        yield
+    except exception:
+        return
+    raise AssertionError(f"expected {exception.__name__}")
+
+
 def workflow_contract(directory):
     workflow = (ROOT / ".github/workflows/acp-nightly.yml").read_text()
     gate, probe = re.split(r"^  (?:gate|probe):\n", workflow, flags=re.MULTILINE)[1:]
@@ -366,18 +587,42 @@ def workflow_contract(directory):
     _, checkout, credential, *steps, smoke = probe.split("      - ")
     assert "persist-credentials: false" in checkout
     assert "id: credential" in credential and "acp_nightly.py credential" in credential
-    assert len(steps) == 4
-    for step, name, command in zip(steps, nightly.PREPARE_STEPS, ("download", "install", "toolchain", "build")):
+    names = [step.split("\n", 1)[0] for step in steps]
+    assert names == [
+        *(f"name: {name}" for name in nightly.PREPARE_STEPS[:3]),
+        f"name: {nightly.CACHE_RESTORE_STEP}", f"name: {nightly.PREPARE_STEPS[3]}", f"name: {nightly.CACHE_SAVE_STEP}",
+    ]
+    download, install, toolchain, restore, build, save = steps
+    for step, name, command in zip(
+        (download, install, toolchain, build), nightly.PREPARE_STEPS, ("download", "install", "toolchain", "build"),
+    ):
         assert step.startswith(f"name: {name}\n") and f"run: python3 scripts/acp_nightly.py {command}\n" in step
         assert "continue-on-error" not in step and "always()" not in step
         assert "timeout-minutes" not in step and "secret" not in step
-    assert "id: download" in steps[0] and "if: steps.credential.outputs.present == 'true'" in steps[0]
-    for step, step_id, condition in zip(steps[1:], ("install", "toolchain", "build"), (
+    assert "id: download" in download and "if: steps.credential.outputs.present == 'true'" in download
+    for step, step_id, condition in zip((install, toolchain, build), ("install", "toolchain", "build"), (
         "steps.download.outputs.directory != ''", "steps.install.outcome == 'success'",
         "steps.toolchain.outcome == 'success'",
     )):
         assert f"id: {step_id}\n" in step and f"if: {condition}\n" in step
         assert "ACP_NIGHTLY_PREPARE_DIR: ${{ steps.download.outputs.directory }}" in step
+    action = f"actions/cache/{{}}@{nightly.CACHE_ACTION_SHA} # v4.3.0"
+    paths = "".join(f"            {path}\n" for path in nightly.CACHE_PATHS)
+    key = "          key: ${{ steps.toolchain.outputs.cache_key }}\n"
+    assert ("if: steps.toolchain.outcome == 'success' && steps.toolchain.outputs.cache_key != ''\n"
+            "        id: cache\n        continue-on-error: true\n"
+            f"        uses: {action.format('restore')}\n        with:\n          path: |\n"
+            + paths + key) in restore
+    assert "restore-keys" not in workflow and "secret" not in restore + save
+    assert ("if: steps.build.outputs.ready == 'true' && steps.build.outputs.cacheable == 'true' "
+            "&& steps.cache.outputs.cache-hit != 'true'\n        continue-on-error: true\n"
+            f"        uses: {action.format('save')}\n        with:\n          path: |\n"
+            + paths + key) in save
+    assert "id: build\n" in build
+    assert "\n          ACP_NIGHTLY_CACHE_KEY: ${{ steps.toolchain.outputs.cache_key }}\n" \
+        "          ACP_NIGHTLY_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}\n" in build
+    assert "RUNNER_TEMP" not in restore + save and "/usr/lib" not in restore + save
+    assert workflow.count(nightly.CACHE_ACTION_SHA) == 2 and len(re.findall(r"[0-9a-f]{40}", workflow)) == 4
     assert "if: success() && steps.build.outputs.ready == 'true'" in smoke
     assert "timeout-minutes: 7" in smoke and "acp_nightly.py probe" in smoke
     assert "ACP_NIGHTLY_PREPARE_DIR: ${{ steps.download.outputs.directory }}" in smoke
@@ -467,6 +712,8 @@ def exercise(directory):
     print("prepare: checksum rejection, four install timeouts, shared budget and exact discovery: OK")
     build_contract(directory)
     print("build: safe silent/noisy heartbeats, single libtest selection and both deadlines: OK")
+    cache_contract(directory / "cache")
+    print("cache: keyed by toolchain, config and lock file; exact complete hit, cold fallback and no verdict: OK")
     workflow_contract(directory)
     print("workflow guards, credential boundary and Jobs API stage evidence without logs: OK")
 

@@ -57,6 +57,23 @@ The build logs start, end, and at most one heartbeat every 60 seconds,
 even when Cargo is silent. An unchanged artifact count is not evidence of
 forward progress. Only successful exact discovery permits the smoke step.
 
+## Dependency cache
+
+Between the toolchain and the build, the job restores one exact-key cache of
+third-party Rust dependencies (`acp-nightly-rust-deps-v1-<host>-rustc<version>
+-lock<hash>-...`), keyed by host, rustc version, `Cargo.lock`, and the Cargo
+profile environment. There are no fallback keys. The build step verifies the
+restored file list against a saved manifest; a miss, an unavailable cache
+service, or an incomplete restore is discarded and the build runs cold. The
+locked build and exact discovery always run, hit or miss.
+
+The cache is saved only after both succeed and before the credential is
+injected, so an authentication failure still prewarms the next run. Local
+crates and the discovered test binary are removed first; the smoke runs a
+copy kept in the prepare directory. A restore or save failure is reported on
+its own step and never becomes a verdict. `acp-nightly cache ...` log lines
+record the key, hit, file count, bytes, and timing.
+
 If logs or artifacts are unavailable, inspect the Jobs API for the **specific
 attempt** (use the run ID and attempt number from Actions):
 
