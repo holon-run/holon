@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "issue": "holon-run/holon#5478",
+  "packageName": "@holon-run/agentinbox-plugin-feishu",
+  "packageVersion": "0.1.0",
+  "binName": "agentinbox-feishu-mcp",
+  "contractVersion": 1,
+  "consumptionMode": "exclusive_single_consumer",
+  "recoveryMode": "live_only",
+  "sourceRepository": "https://github.com/holon-run/agentinbox",
+  "sourceDirectory": "plugins/feishu-mcp",
+  "sourceBranch": "feat/feishu-exclusive-5478",
+  "sourceCommit": "a91368d2dfb992be9e3a8945a944ac85acf757c4",
+  "buildCommand": "npm ci --ignore-scripts && npm run build --workspace @holon-run/agentinbox-plugin-feishu",
+  "testCommand": "npm run test --workspace @holon-run/agentinbox-plugin-feishu",
+  "holonOverrideEnv": "HOLON_TEST_FEISHU_MCP_JS",
+  "presetCoordinationNote": "Aligned with #5461 official npm package name @holon-run/agentinbox-plugin-feishu; Registry protocol and published npm version pin remain owned by #5461.",
+  "files": {
+    "common.js": "sha256:0e150442a538af6749a406cb610ea6edcb9f60fbc2ec37fea24703af5f4432ce",
+    "errors.js": "sha256:c960c8679c65f52040e656993e1587f1027f61693b2d5be1d6fde2f8190e53d6",
+    "events.js": "sha256:0808ade4d7293386711cf9ac51d71391ee8ff8c7627f67d4c700d30168c71c16",
+    "feishu.js": "sha256:5559b41038e1f77303972278a3833c49547361305fd0f9df0544bcc5423c8a0d",
+    "queries.js": "sha256:da7c908a5a3b2c11d91e4178900d9e8711575c1e719c0aafbd9b1555acb08f5b",
+    "server.js": "sha256:ecc50e6033660684b5a49791d34e7558af91ffe732017f11888302c0bf7688b8",
+    "tools.js": "sha256:bf578f804149d57a52fb7cd9ed81ab5a183cf8e95b5a9116e9ae63385d7bee56"
+  }
+}
