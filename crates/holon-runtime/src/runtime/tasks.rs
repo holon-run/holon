@@ -3434,7 +3434,7 @@ impl RuntimeHandle {
                 );
                 detail.insert("interrupted_at".into(), to_json_value(&Utc::now()));
             }
-            let interrupted_task = TaskRecord {
+            let mut interrupted_task = TaskRecord {
                 id: task.id.clone(),
                 agent_id: task.agent_id.clone(),
                 kind: task.kind.clone(),
@@ -3447,6 +3447,7 @@ impl RuntimeHandle {
                 detail: Some(detail),
                 recovery: task.recovery.clone(),
             };
+            self.preserve_new_subagent_binding_on_interruption(&mut interrupted_task);
             let result_message =
                 interrupted_task_result_message(&interrupted_task, "runtime_restarted");
             let interrupted_task =
@@ -3464,6 +3465,62 @@ impl RuntimeHandle {
             );
         }
         Ok(interrupted)
+    }
+
+    /// Preserve already-created child identity binding and initial-input
+    /// delivery evidence when a new-subagent invocation is interrupted by
+    /// restart or lifecycle stop before monitor registration (#5526).
+    fn preserve_new_subagent_binding_on_interruption(&self, task: &mut TaskRecord) {
+        use crate::runtime_db::initial_input_delivery::{
+            evaluate_initial_input_delivery, is_new_subagent_invocation_task,
+            InitialInputJudgmentContext,
+        };
+        if !is_new_subagent_invocation_task(task) {
+            return;
+        }
+        let judgment = evaluate_initial_input_delivery(
+            self.runtime_db(),
+            task,
+            &InitialInputJudgmentContext::for_task_status(task),
+        );
+        // Respect the storage source-binding immutability invariant: once a
+        // ChildAgent target AND `source_message_id` are already persisted on
+        // the task row, `child_agent_id` and `target` must not be modified.
+        let source_binding_frozen = task
+            .target()
+            .is_some_and(|target| target.kind == crate::types::TaskTargetKind::ChildAgent)
+            && task
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("source_message_id"))
+                .is_some();
+        if let Some(map) = task
+            .detail
+            .get_or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+        {
+            if !source_binding_frozen {
+                if let (Some(ref cid), Some(inc)) =
+                    (&judgment.child_agent_id, judgment.child_incarnation)
+                {
+                    map.entry("child_agent_id".to_string())
+                        .or_insert_with(|| serde_json::json!(cid));
+                    map.entry("target".to_string()).or_insert_with(|| {
+                        serde_json::json!({
+                            "kind": "child_agent",
+                            "agent_id": cid,
+                            "incarnation": inc,
+                        })
+                    });
+                    map.entry("target_identity_incarnation".to_string())
+                        .or_insert_with(|| serde_json::json!(inc));
+                }
+            }
+            if let Ok(value) = serde_json::to_value(&judgment) {
+                map.entry("initial_input_delivery".to_string())
+                    .or_insert(value);
+            }
+        }
     }
 
     pub(super) async fn interrupt_active_tasks_for_lifecycle_stop(
@@ -3517,7 +3574,7 @@ impl RuntimeHandle {
                 }
             }
 
-            let interrupted_task = TaskRecord {
+            let mut interrupted_task = TaskRecord {
                 id: task.id.clone(),
                 agent_id: task.agent_id.clone(),
                 kind: task.kind,
@@ -3530,6 +3587,7 @@ impl RuntimeHandle {
                 detail: Some(detail),
                 recovery: task.recovery.clone(),
             };
+            self.preserve_new_subagent_binding_on_interruption(&mut interrupted_task);
             let result_message =
                 interrupted_task_result_message(&interrupted_task, "agent_stopped");
             let interrupted_task =

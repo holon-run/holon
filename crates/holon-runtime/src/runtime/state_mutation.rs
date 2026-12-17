@@ -96,6 +96,10 @@ pub(super) struct OwnedMutationTasks {
 }
 
 impl OwnedMutationTasks {
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     pub(super) fn resource_refresh_finished(&self) -> bool {
         self.resource_refresh.iter().all(|task| task.is_finished())
     }

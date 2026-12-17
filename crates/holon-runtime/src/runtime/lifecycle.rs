@@ -427,6 +427,64 @@ impl RuntimeHandle {
         self.admit_idle_cleanup_reserved(admit).await
     }
 
+    /// Pure read-only in-memory idle check matching [`Self::admit_idle_cleanup_reserved`].
+    /// Never quiesces refresh, closes admission, mutates shutdown state, or wakes the runtime.
+    pub(crate) async fn peek_idle_cleanup_blocker(&self) -> Option<&'static str> {
+        if self
+            .inner
+            .shutdown_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Some("runtime_exiting");
+        }
+        if self.resource_refresh_busy_for_cleanup() {
+            return Some("resource_refresh_exit_pending");
+        }
+        let guard = self.inner.agent.lock().await;
+        let tasks = self.inner.task_handles.lock().await;
+        if !(matches!(
+            guard.state.status,
+            AgentStatus::AwakeIdle | AgentStatus::Asleep | AgentStatus::Stopped
+        ) && guard.state.current_run_id.is_none()
+            && guard.queue.is_empty()
+            && tasks.is_empty())
+        {
+            return Some("live_execution");
+        }
+        drop(tasks);
+        drop(guard);
+        if !self.inner.model_discovery_refreshes.lock().await.is_empty() {
+            return Some("model_discovery");
+        }
+        if !self
+            .inner
+            .owned_task_handles
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|task| task.is_finished())
+        {
+            return Some("owned_task_exit_pending");
+        }
+        {
+            let mutation_tasks = self
+                .inner
+                .mutation_tasks
+                .lock()
+                .expect("mutation tasks poisoned");
+            if mutation_tasks.is_closed() {
+                return Some("runtime_exiting");
+            }
+            if !mutation_tasks.all_finished() {
+                return Some("mutation_exit_pending");
+            }
+        }
+        if self.inner.execution_admission.has_in_flight_or_closed() {
+            return Some("in_flight_admission");
+        }
+        None
+    }
+
     /// The Host coordinator must retain this agent's owner reservation.
     pub(crate) async fn admit_idle_cleanup_reserved<T>(
         &self,

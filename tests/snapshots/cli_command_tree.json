@@ -109,6 +109,16 @@
         "required": false
       },
       {
+        "long": "dry-run",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
         "long": "execution-root-id",
         "short": null,
         "default_value": null,

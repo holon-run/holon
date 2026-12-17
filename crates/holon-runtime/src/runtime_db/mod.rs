@@ -68,6 +68,7 @@ pub(crate) mod rejected_source_fault_fixture;
 pub mod repositories;
 pub mod retention;
 pub mod retired_scheduler_cleanup;
+pub(crate) mod safe_cleanup;
 pub(crate) mod startup_ended_memory;
 mod storage_diagnostics;
 pub(crate) mod subagents;

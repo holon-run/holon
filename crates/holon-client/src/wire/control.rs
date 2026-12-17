@@ -86,15 +86,20 @@ pub struct DeleteAgentRequest {
     pub cascade_supervised_children: bool,
     #[serde(default)]
     pub archive: bool,
-    /// Present selects the shared safe cleanup admission (#4770 rule 1):
-    /// the same admission, persistent job, and idempotency as the `DeleteAgent`
-    /// tool entry, authorized by control-plane authentication. Absent keeps
-    /// the existing operator delete path. Only the tool checks supervision:
-    /// a former supervisor replaying its proven prior deletion receives a
-    /// stale error without current identity details; other non-supervisors
-    /// receive a generic denial.
+    /// Present selects the shared safe cleanup admission (#4770, #5526):
+    /// the same runtime target validation, independent evidence cross-check,
+    /// persistent job, and idempotency as the `DeleteAgent` tool entry,
+    /// authorized by control-plane authentication without requiring a
+    /// supervision relationship. Absent keeps the existing operator delete
+    /// path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_incarnation: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentCleanupPreflightResponse {
+    pub ok: bool,
+    pub preflight: holon_domain::AgentCleanupPreflight,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

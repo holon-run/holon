@@ -149,7 +149,8 @@ const ROUTES: &[RouteSpec] = &[
     route_with_response("post", "/control/agents/{agent_id}/repair", "repairAgent", "control", "Repair agent bootstrap", "Retry incomplete post-create bootstrap steps without recreating the agent.", None, "AgentDetail", AuthKind::Control),
     route("post", "/control/agents/{agent_id}/quarantine/retry", "retryConstructorQuarantine", "control", "Retry one agent constructor", "Retry the normal constructor and bootstrap gate for an agent isolated by provider recovery evidence. Requires trusted local or authenticated operator control. Does not repair or bypass evidence.", None, AuthKind::Control),
     route_with_response("patch", "/control/agents/{agent_id}/name", "renameAgent", "control", "Rename agent", "Update the display name of an active Agent, including a subagent, without changing its ID or incarnation. Display names need not be unique. A declared caller is an audit trace, not an authorization grant.", Some("RenameAgentRequest"), "AgentDetail", AuthKind::Control),
-    route_with_response("delete", "/control/agents/{agent_id}", "deleteAgent", "control", "Delete agent", "Fence a public self-owned agent and create or return its durable deletion job.", Some("DeleteAgentRequest"), "AgentDeletionResponse", AuthKind::Control),
+    route_with_response("delete", "/control/agents/{agent_id}", "deleteAgent", "control", "Delete agent", "Fence an agent and create or return its durable deletion job. Supplying expected_incarnation selects the shared safe cleanup admission for ephemeral supervision-attached children without requiring a supervision relationship.", Some("DeleteAgentRequest"), "AgentDeletionResponse", AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/cleanup-preflight", "preflightAgentCleanup", "control", "Preflight safe agent cleanup", "Run a read-only safe cleanup preflight for an explicit agent_id and expected_incarnation without writing, fencing, or waking the target runtime.", None, "AgentCleanupPreflightResponse", AuthKind::Control),
     route_with_response("get", "/control/agent-deletions", "listAgentDeletions", "control", "List agent deletions needing attention", "List deletion jobs parked in needs_attention with full diagnostics (deletion_id, agent_id, phase, attempts, failure_kind, last_error) for operator triage. The status filter currently accepts only needs_attention; resolving a job stays on the per-agent resolve endpoint.", None, "AgentDeletionListResponse", AuthKind::Control),
     route_with_response("get", "/control/agent-deletions/resources", "listDeletionResources", "control", "List deletion resources", "Authenticated operator only. Lists unresolved resources after identity completion. Supply both original deletion_id and incarnation for history, including settled roots.", None, "DeletionResources", AuthKind::Control),
     route("post", "/control/agent-deletions/resources", "retryDeletionResource", "control", "Retry one retained root", "Authenticated operator only. Accept one versioned retry for a retryable retained root. Never forces removal or reopens identity deletion.", Some("RetryDeletionResource"), AuthKind::Control),
@@ -872,6 +873,15 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             "in": "query",
             "description": "Use diagnosis for read-only health evidence and recovery guidance without subscription arguments, checkpoint tokens, or worker error messages. Omit for the original subscription representation.",
             "schema": {"type": "string", "enum": ["diagnosis"]}
+        }));
+    }
+    if spec.operation_id == "preflightAgentCleanup" {
+        parameters.push(json!({
+            "name": "expected_incarnation",
+            "in": "query",
+            "required": true,
+            "description": "Exact target identity incarnation to check against durable runtime state.",
+            "schema": {"type": "integer", "format": "uint64", "minimum": 0}
         }));
     }
     if spec.operation_id == "listDeletionResources" {

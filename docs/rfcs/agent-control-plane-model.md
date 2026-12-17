@@ -119,8 +119,7 @@ safety. It does not turn external input into operator instructions.
 Shared connector writes, quarantine retry, queue dispositions, dead-letter
 acknowledgement and AgentHome recovery confirmation use ordinary control
 admission. Retry and ACK still check incarnation and resource state. Ordinary
-workspace exit does not confirm recovery; explicit confirmation restores
-control in verified AgentHome without resuming pending project work. Offline database repair and local credential-file maintenance are not peer HTTP
+workspace exit does not confirm recovery; explicit confirmation restores control in verified AgentHome without resuming pending project work. Explicit safe cleanup (`DeleteAgent` and CLI/HTTP safe cleanup / `cleanup-preflight`) is likewise decoupled from supervision (#5526): `DeleteAgent` checks real `AgentCreation` capability and CLI/HTTP checks control-plane admission, both sharing one runtime target judgment and independent evidence cross-check without gating on parent/creator/supervisor identity or declared caller context. Offline database repair and local credential-file maintenance are not peer HTTP
 operations, but their CLI entry points (`config credentials oauth`, offline
 manual HTTP mappings, package credential setup, and `debug scheduler-recovery --rearm-task-result`)
 likewise do not reject declared callers (#5470): they enforce real execution

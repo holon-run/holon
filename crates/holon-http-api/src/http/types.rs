@@ -1,7 +1,7 @@
 pub use holon_client::wire::{
-    AbortCurrentRunRequest, AgentDeletionListResponse, AgentDeletionResolveResponse,
-    AgentDeletionResponse, AgentDeletionStatusResponse, AttachWorkspaceRequest,
-    BatchGetBriefsRequest, BatchGetBriefsResponse, BatchGetMessagesRequest,
+    AbortCurrentRunRequest, AgentCleanupPreflightResponse, AgentDeletionListResponse,
+    AgentDeletionResolveResponse, AgentDeletionResponse, AgentDeletionStatusResponse,
+    AttachWorkspaceRequest, BatchGetBriefsRequest, BatchGetBriefsResponse, BatchGetMessagesRequest,
     BatchGetMessagesResponse, BatchGetTranscriptEntriesRequest, BatchGetTranscriptEntriesResponse,
     CancelTimerRequest, ClearAgentModelRequest, ClearAgentTimezoneRequest, ControlPromptAttachment,
     ControlPromptFileAttachment, ControlPromptImageAttachment, ControlPromptRequest,

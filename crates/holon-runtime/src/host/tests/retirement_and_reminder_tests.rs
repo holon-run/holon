@@ -1220,16 +1220,22 @@ async fn parent_cleanup_follows_transferred_supervision_not_lineage() {
         .agent_canonical_relations()
         .upsert_supervision(&edge)
         .unwrap();
-    let error = host
+    // Explicit safe cleanup is decoupled from supervision (#5526): both the
+    // historical lineage parent (with AgentCreation) and the transferred
+    // supervisor share the same target validation and idempotent deletion job,
+    // while historical lineage stays unchanged.
+    let job_from_lineage_parent = host
         .begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("parent_not_authorized"));
-    let (_, job, _) = host
+        .unwrap();
+    assert_eq!(job_from_lineage_parent.mode, AgentDeletionMode::ParentCleanup);
+    let (_, job, created) = host
         .runtime_db()
         .agent_deletions()
         .begin_parent_cleanup(&child.agent_id, &peer.agent_id, child.incarnation, 1)
         .unwrap();
+    assert!(!created);
+    assert_eq!(job.deletion_id, job_from_lineage_parent.deletion_id);
     assert_eq!(job.mode, AgentDeletionMode::ParentCleanup);
     assert_eq!(
         host.runtime_db()

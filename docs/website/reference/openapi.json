@@ -323,6 +323,439 @@
         ],
         "type": "object"
       },
+      "AgentCleanupPreflightResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "preflight": {
+            "description": "Structured read-only preflight outcome shared by `DeleteAgent(dry_run=true)`\n and the control-plane safe cleanup preflight endpoint (#5526).",
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "blocker": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "existing_job": {
+                "properties": {
+                  "abandon_cleanup": {
+                    "description": "Cleanup scope recorded when an operator abandoned the job.",
+                    "properties": {
+                      "completed_phases": {
+                        "description": "Phases that had already completed when the job stopped.",
+                        "items": {
+                          "enum": [
+                            "fence",
+                            "quiesce",
+                            "ingress",
+                            "scheduler",
+                            "workspace",
+                            "archive",
+                            "index",
+                            "home",
+                            "finalize"
+                          ],
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "private_history_cleared": {
+                        "description": "True when the private-history purge proof is current and no residue\n was found at abandonment time.",
+                        "type": "boolean"
+                      },
+                      "residual_artifacts": {
+                        "description": "True when deletion phases or private-history/lineage artifacts remain.",
+                        "type": "boolean"
+                      },
+                      "retained_lineage_children": {
+                        "description": "Number of canonical lineage child records still attached at\n abandonment time.",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "completed_phases",
+                      "private_history_cleared",
+                      "retained_lineage_children",
+                      "residual_artifacts"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "archive_path": {
+                    "description": "Explicit user-retained export, outside the deleted AgentHome.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "attempts": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "cascade_supervised_children": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "completed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "created_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "deletion_id": {
+                    "type": "string"
+                  },
+                  "expected_identity_revision": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "failure_kind": {
+                    "anyOf": [
+                      {
+                        "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                        "oneOf": [
+                          {
+                            "const": "terminal_invariant",
+                            "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_budget_exhausted",
+                            "description": "The retry budget was exhausted while the failure stayed retryable.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "last_error": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "mode": {
+                    "default": "delete",
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "delete",
+                          "cleanup_repair"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "parent_cleanup",
+                        "description": "Supervision-authorized deletion that must preserve accepted work.",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "next_attempt_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "phase": {
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize"
+                    ],
+                    "type": "string"
+                  },
+                  "requested_by": {
+                    "type": "string"
+                  },
+                  "required_input": {
+                    "anyOf": [
+                      {
+                        "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                        "oneOf": [
+                          {
+                            "const": "ownership_resolution",
+                            "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandon_decision",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "unclassified",
+                            "description": "The job stopped without a classifiable required input.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Explicit operator input required to continue a stopped job."
+                  },
+                  "residue_verified_at": {
+                    "description": "When the residue scanner last verified the private-history purge for\n a Completed job (or the pipeline itself completed it under the current\n deletion flow). Completed jobs carrying this marker are skipped by the\n legacy residue scan; marker-less historical Completed jobs converge by\n getting the marker after one verification pass.",
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "status": {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "pending",
+                          "running",
+                          "retryable_failed",
+                          "completed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "needs_attention",
+                        "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "abandoned",
+                        "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "updated_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "workspace_resume": {
+                    "description": "Durable receipt, not authority to skip a root on any other job or stop.",
+                    "properties": {
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "execution_root_id",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "deletion_id",
+                  "agent_id",
+                  "status",
+                  "phase",
+                  "requested_by",
+                  "expected_identity_revision",
+                  "attempts",
+                  "created_at",
+                  "updated_at"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "expected_incarnation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "message": {
+                "type": "string"
+              },
+              "missing_evidence": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "reason_code": {
+                "type": "string"
+              },
+              "recovery_hint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "resources": {
+                "description": "Content-free summary for an already authorized deletion receipt.",
+                "properties": {
+                  "checking": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "operator_required": {
+                    "type": "boolean"
+                  },
+                  "pending": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "removed": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "resolved_elsewhere": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "retained": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "pending",
+                  "checking",
+                  "removed",
+                  "retained",
+                  "resolved_elsewhere",
+                  "operator_required"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "safe_to_submit": {
+                "type": "boolean"
+              },
+              "unmet_conditions": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "verdict": {
+                "description": "Read-only preflight classification for explicit safe cleanup of an ephemeral\n supervision-attached child identity (#5526).",
+                "oneOf": [
+                  {
+                    "const": "eligible",
+                    "description": "Eligible for safe cleanup; no deletion job exists yet.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "existing_job",
+                    "description": "A durable deletion job already exists for this target and incarnation.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "not_applicable",
+                    "description": "Target is not an eligible private ephemeral supervision-attached child\n (or does not exist / is forbidden such as self or the default agent).",
+                    "type": "string"
+                  },
+                  {
+                    "const": "insufficient_evidence",
+                    "description": "Independent cross-table evidence is missing or conflicting; retain target.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "blocked",
+                    "description": "Active execution, work, descendant, artifact, or user-deliverable blocker.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "stale_incarnation",
+                    "description": "Requested incarnation does not match current incarnation (or was already deleted).",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "agent_id",
+              "expected_incarnation",
+              "verdict",
+              "safe_to_submit",
+              "reason_code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "ok",
+          "preflight"
+        ],
+        "title": "AgentCleanupPreflightResponse",
+        "type": "object"
+      },
       "AgentDeletionListResponse": {
         "properties": {
           "deletions": {
@@ -18866,7 +19299,7 @@
             "type": "boolean"
           },
           "expected_incarnation": {
-            "description": "Present selects the shared safe cleanup admission (#4770 rule 1):\n the same admission, persistent job, and idempotency as the `DeleteAgent`\n tool entry, authorized by control-plane authentication. Absent keeps\n the existing operator delete path. Only the tool checks supervision:\n a former supervisor replaying its proven prior deletion receives a\n stale error without current identity details; other non-supervisors\n receive a generic denial.",
+            "description": "Present selects the shared safe cleanup admission (#4770, #5526):\n the same runtime target validation, independent evidence cross-check,\n persistent job, and idempotency as the `DeleteAgent` tool entry,\n authorized by control-plane authentication without requiring a\n supervision relationship. Absent keeps the existing operator delete\n path.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -38718,7 +39151,7 @@
     },
     "/api/control/agents/{agent_id}": {
       "delete": {
-        "description": "Fence a public self-owned agent and create or return its durable deletion job.",
+        "description": "Fence an agent and create or return its durable deletion job. Supplying expected_incarnation selects the shared safe cleanup admission for ephemeral supervision-attached children without requiring a supervision relationship.",
         "operationId": "deleteAgent",
         "parameters": [
           {
@@ -39021,6 +39454,75 @@
           }
         ],
         "summary": "Refresh ACP model choices",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/cleanup-preflight": {
+      "get": {
+        "description": "Run a read-only safe cleanup preflight for an explicit agent_id and expected_incarnation without writing, fencing, or waking the target runtime.",
+        "operationId": "preflightAgentCleanup",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exact target identity incarnation to check against durable runtime state.",
+            "in": "query",
+            "name": "expected_incarnation",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCleanupPreflightResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preflight safe agent cleanup",
         "tags": [
           "control"
         ]

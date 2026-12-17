@@ -467,3 +467,71 @@ If local lifecycle state looks stale:
 1. run `holon daemon stop`
 2. run `holon daemon start`
 3. if needed, run foreground `holon serve`
+
+## Explicit Safe Cleanup & Case-by-Case Disposal Guide (#5526)
+
+Explicit safe cleanup is decoupled from supervision: both the supervising parent
+and an independent cleanup agent (or authenticated operator CLI/HTTP caller)
+apply the exact same runtime target judgment without transferring supervision,
+impersonating the parent, editing SQLite, or falling back to destructive delete.
+
+> **Production Safety Boundary**: Never run cleanup against production
+> historical identities (such as the nine retained historical `incarnation=1`
+> subagent identities documented in #5526) without explicit operator
+> authorization, and never hand-edit SQLite.
+
+### Per-Target `(agent_id, incarnation)` Verification & Disposal Workflow
+
+For each handed-off `(agent_id, incarnation)` pair, process one target at a time:
+
+1. **Verify current identity & incarnation (read-only, does not wake the target)**:
+   - Agent tool: `GetAgent(agent_id="<AGENT_ID>")` (check `identity.incarnation`, `identity.status`, `agent.status`, `active_task_count`, `agent.pending`).
+   - CLI / HTTP: `holon agent status <AGENT_ID> --json` (or `GET /api/control/agents/<AGENT_ID>/detail`).
+   - Confirm the observed `identity.incarnation` equals the handed-off `incarnation`. If they differ, stop and report stale incarnation—do not guess or substitute another incarnation.
+2. **Run read-only safe cleanup preflight (no writes, no fence, no wake)**:
+   - Agent tool: `DeleteAgent(agent_id="<AGENT_ID>", incarnation=<N>, dry_run=true)`
+   - CLI: `holon agent delete <AGENT_ID> --expected-incarnation <N> --dry-run --json`
+   - HTTP: `GET /api/control/agents/<AGENT_ID>/cleanup-preflight?expected_incarnation=<N>`
+3. **Act strictly according to `preflight.verdict`**:
+   - **`eligible` (`safe_to_submit=true`)**:
+     Submit explicit safe cleanup using the exact `(agent_id, incarnation)`:
+     - Agent tool: `DeleteAgent(agent_id="<AGENT_ID>", incarnation=<N>)`
+     - CLI: `holon agent delete <AGENT_ID> --expected-incarnation <N> --yes --json`
+     - HTTP: `DELETE /api/control/agents/<AGENT_ID>` with `{"expected_incarnation": <N>}`
+     Record the returned `deletion_id` (replaying the same request is idempotent and returns the same job).
+   - **`existing_job` (`safe_to_submit=true`)**:
+     Do not create a new job or escalate to destructive deletion. Follow the
+     existing job (`preflight.existing_job.deletion_id`, `status`, `phase`) via
+     `holon agent status <AGENT_ID> --json` or
+     `GET /api/control/agents/<AGENT_ID>/delete-status`. If `status=needs_attention`,
+     triage via `holon agent deletions --status needs_attention --json` and the
+     explicit `--resolve` workflow; never confuse unrelated `needs_attention`
+     jobs with rejected cleanup admissions.
+   - **`blocked` (`safe_to_submit=false`)**:
+     Retain the target. Inspect `preflight.blocker` (e.g. `runtime_execution_or_wake`,
+     `active_task`, `inbound_invocation`, `queued_or_claimed_input`,
+     `accepted_delivery`, `wait`, `pending_result_settlement`, `open_execution`,
+     `descendant_responsibility`, `protected_artifact`, `unknown_runtime_state`,
+     `unregistered_home_artifact`, `protected_home_deliverables`). Wait for live
+     work to settle or preserve user deliverables before re-running preflight;
+     never force-stop valid work or delete user files blindly.
+   - **`insufficient_evidence` (`safe_to_submit=false`)**:
+     Retain the target and record `preflight.missing_evidence` (e.g.
+     `delegated_task_missing`, `conflicting_child_task_binding`,
+     `ambiguous_delegated_task_attribution`, `delegated_task_interrupted_unsettled`,
+     `initial_input_evidence_unconfirmed:*`, `initial_input_not_proven_uncommitted`).
+     Inspect the parent's `TaskStatus` and `initial_input_delivery` evidence.
+     Never treat `unknown` as `not_committed`, never infer disposability from
+     zero turns / idle / ended task / `blocker=null`, never fabricate relations,
+     and never fall back to destructive deletion.
+   - **`not_applicable` (`safe_to_submit=false`)**:
+     Retain the target (public, independent, persistent, default, self, or
+     missing identity). Do not retry safe cleanup or substitute destructive
+     deletion without explicit operator approval.
+   - **`stale_incarnation` (`safe_to_submit=false`)**:
+     Stop for this `(agent_id, incarnation)` entry. Do not retry the stale
+     incarnation; re-verify the current manifest before taking any action.
+4. **Post-submission verification (for `eligible` / `existing_job` targets)**:
+   - Re-check `holon agent status <AGENT_ID> --json` or `GET /api/control/agents/<AGENT_ID>/delete-status` until `job.status == "completed"` and `identity.status == "deleted"`.
+   - Confirm `holon agent deletions --status needs_attention --json` and `holon daemon status --json` (`needs_attention_deletion_count`) did not gain unexpected unrelated failures.
+   - Confirm no unrelated agents or deletion jobs were modified.

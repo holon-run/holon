@@ -33,8 +33,8 @@
       "title": "Holon Local Apps & SDK Boundary"
     },
     {
-      "chars": 4038,
-      "estimated_tokens": 1010,
+      "chars": 4564,
+      "estimated_tokens": 1141,
       "slug": "agents",
       "title": "Multi-Agent Delegation, Observation, and Cleanup"
     },
@@ -1172,8 +1172,8 @@
         }
       ],
       "tool_count": 40,
-      "tool_description_chars": 25675,
-      "tool_description_estimated_tokens": 6433,
+      "tool_description_chars": 26953,
+      "tool_description_estimated_tokens": 6753,
       "tool_names": [
         "AdvisoryDecision",
         "WaitFor",

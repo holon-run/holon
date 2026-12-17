@@ -64,6 +64,10 @@ impl ExecutionAdmission {
             .count_and_flags
             .fetch_or(CLOSED | FORCED, Ordering::AcqRel);
     }
+    /// Pure read-only check matching [`Self::try_close`] without modifying state.
+    pub(super) fn has_in_flight_or_closed(&self) -> bool {
+        self.0.count_and_flags.load(Ordering::Acquire) != 0
+    }
     pub(super) fn try_close(&self) -> Result<ClosedAdmission> {
         self.0
             .count_and_flags

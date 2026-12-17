@@ -2329,17 +2329,23 @@ pub enum AgentCommands {
     Stop {
         agent_id: Option<String>,
     },
-    /// Permanently delete an agent and its associated data
+    /// Permanently delete an agent, or run a read-only safe cleanup preflight (--dry-run)
     #[command(name = "delete")]
     Delete {
         agent_id: String,
-        /// Skip interactive confirmation (required in non-interactive mode)
+        /// Skip interactive confirmation (required in non-interactive mode; unnecessary with --dry-run)
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Target incarnation for the shared safe cleanup admission; stale
-        /// incarnations are rejected instead of deleting a recreated target.
-        /// Defaults to the target's current incarnation for private
-        /// parent-supervised child agents (#4845).
+        /// Run a read-only safe cleanup preflight without writing, fencing, or waking the target
+        #[arg(
+            long,
+            conflicts_with_all = ["resolve", "cascade_supervised_children", "archive", "wait", "timeout"]
+        )]
+        dry_run: bool,
+        /// Target incarnation for the shared safe cleanup admission (independent of
+        /// supervision); stale incarnations are rejected instead of deleting a
+        /// recreated target. Defaults to the target's current incarnation for
+        /// private parent-supervised child agents (#4845, #5526).
         #[arg(long, value_name = "N", required_if_eq("resolve", "resume-workspace"))]
         expected_incarnation: Option<u64>,
         /// Also delete actively supervised, supervision-attached direct children

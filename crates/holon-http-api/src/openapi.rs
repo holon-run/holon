@@ -15,22 +15,22 @@ use crate::http::inbox::{
     InboxEntryDetail, InboxReadPage,
 };
 use crate::http::{
-    AgentDeletionListResponse, AgentDeletionResolveResponse, AgentDeletionResponse,
-    AgentDeletionStatusResponse, BatchGetBriefsRequest, BatchGetMessagesRequest,
-    BatchGetTranscriptEntriesRequest, CancelTimerRequest, CompleteWorkItemRequest,
-    ControlPromptRequest, ConversationActivityResponse, ConversationLocateRequest,
-    ConversationLocateResponse, ConversationReadQuery, ConversationShadowQuery,
-    ConversationStreamMessage, ConversationSummaryResponse, CreateContentReportRequest,
-    CreateContentReportResponse, CreateTimerRequest, CurrentUserResponse, DeleteAgentRequest,
-    DesktopCapabilities, EnqueueResponse, ExternalTriggerEnsureResponse,
-    ExternalTriggerListResponse, ExternalTriggerRevokeRequest, ExternalTriggerRevokeResponse,
-    HandshakeResponse, MarkBriefReadRequest, MemoryGetRequest, ModelConfigMigrationRequest,
-    NativeSessionResponse, PairingIssueResponse, PairingRedeemRequest, PickWorkItemRequest,
-    PickWorkItemResponse, ResolveAgentDeletionRequest, ResolveFileReferencesRequest,
-    ResolveFileReferencesResponse, RevealFileRequest, RuntimeConfigReadResponse,
-    RuntimeConfigUpdateRequest, RuntimeConfigUpdateResponse, RuntimeDecisionTestRequest,
-    RuntimeDecisionTestResponse, SearchRequest, SearchResponse, SessionExchangeRequest,
-    SessionResponse, TailscaleServeStatus, UpdateWorkItemRequest,
+    AgentCleanupPreflightResponse, AgentDeletionListResponse, AgentDeletionResolveResponse,
+    AgentDeletionResponse, AgentDeletionStatusResponse, BatchGetBriefsRequest,
+    BatchGetMessagesRequest, BatchGetTranscriptEntriesRequest, CancelTimerRequest,
+    CompleteWorkItemRequest, ControlPromptRequest, ConversationActivityResponse,
+    ConversationLocateRequest, ConversationLocateResponse, ConversationReadQuery,
+    ConversationShadowQuery, ConversationStreamMessage, ConversationSummaryResponse,
+    CreateContentReportRequest, CreateContentReportResponse, CreateTimerRequest,
+    CurrentUserResponse, DeleteAgentRequest, DesktopCapabilities, EnqueueResponse,
+    ExternalTriggerEnsureResponse, ExternalTriggerListResponse, ExternalTriggerRevokeRequest,
+    ExternalTriggerRevokeResponse, HandshakeResponse, MarkBriefReadRequest, MemoryGetRequest,
+    ModelConfigMigrationRequest, NativeSessionResponse, PairingIssueResponse, PairingRedeemRequest,
+    PickWorkItemRequest, PickWorkItemResponse, ResolveAgentDeletionRequest,
+    ResolveFileReferencesRequest, ResolveFileReferencesResponse, RevealFileRequest,
+    RuntimeConfigReadResponse, RuntimeConfigUpdateRequest, RuntimeConfigUpdateResponse,
+    RuntimeDecisionTestRequest, RuntimeDecisionTestResponse, SearchRequest, SearchResponse,
+    SessionExchangeRequest, SessionResponse, TailscaleServeStatus, UpdateWorkItemRequest,
     CONVERSATION_SHADOW_DEFAULT_LIMIT,
 };
 use holon_client::wire::{
@@ -558,6 +558,10 @@ fn component_schemas() -> Map<String, Value> {
     schemas.insert(
         "DeleteAgentRequest".into(),
         component_schema::<DeleteAgentRequest>(),
+    );
+    schemas.insert(
+        "AgentCleanupPreflightResponse".into(),
+        component_schema::<AgentCleanupPreflightResponse>(),
     );
     schemas.insert(
         "AgentDeletionResponse".into(),

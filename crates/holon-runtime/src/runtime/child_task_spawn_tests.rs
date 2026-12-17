@@ -2085,7 +2085,30 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
     let parent_state = parent.agent_state().await?;
     let model = default_test_model_resolution(&parent, &parent_state);
 
-    // Create a second independent agent (`peer`) to verify unauthorized caller non-leakage.
+    // Create two independent agents:
+    // - `cleaner` (C): has AgentCreation capability, does NOT supervise A's children.
+    // - `peer`: lacks AgentCreation capability, verifies non-leaking denials.
+    let cleaner_identity = AgentIdentityRecord::new(
+        "cleaner-authorized-5526",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    let cleaner_relations = crate::runtime_db::agent_relations::independent_creation_records(
+        &cleaner_identity,
+        None,
+        AgentCanonicalDurability::Persistent,
+    );
+    parent
+        .runtime_db()
+        .agent_identities()
+        .create_with_relations(&cleaner_identity, &cleaner_relations)?;
+    host.cache_agent_identity(&cleaner_identity)?;
+    let cleaner = host.get_or_create_agent(&cleaner_identity.agent_id).await?;
+
     let peer_identity = AgentIdentityRecord::new(
         "peer-unauthorized-5350",
         AgentKind::Named,
@@ -2095,11 +2118,20 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         None,
         None,
     );
-    let peer_relations = crate::runtime_db::agent_relations::independent_creation_records(
+    let mut peer_relations = crate::runtime_db::agent_relations::independent_creation_records(
         &peer_identity,
         None,
         AgentCanonicalDurability::Persistent,
     );
+    peer_relations.capability_policy = Some(AgentCapabilityPolicyRecord {
+        agent_id: peer_identity.agent_id.clone(),
+        revision: 1,
+        rules: vec![AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::AgentCreation,
+            effect: AgentPolicyEffect::Deny,
+        }],
+        created_at: chrono::Utc::now(),
+    });
     parent
         .runtime_db()
         .agent_identities()
@@ -2148,15 +2180,43 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         }
     };
 
-    // Case 1 (isolated host): Reproducing pre-fix historical broken task link where
-    // fail_agent_invocation_task persisted Failed without binding child_agent_id, while
-    // create_child_identity already wrote agent_identities + agent_supervisions.
-    // ListSubagents shows empty invocation_task status & blocker=None while TaskStatus is Failed,
-    // yet DeleteAgent rejects because canonical relations are unresolved (Contradictory).
+    // Case 1 (isolated host, #5526 split):
+    // (1a) Historical broken task link where fail_agent_invocation_task persisted
+    // Failed without binding child_agent_id, while create_child_identity wrote
+    // agent_identities + agent_supervisions. Independent evidence proves the
+    // initial input was never committed and no other obligations exist, so
+    // independent cleanup agent C (not supervising B, and ListSubagents on C
+    // does not list B) verifies B via GetAgent, preflights eligible via
+    // DeleteAgent(dry_run=true), cleans up B to completion, and replays the
+    // same job idempotently.
+    // (1b) Missing delegated task row (insufficient evidence) still rejects.
     {
         let (_drift_home, drift_host, drift_parent) =
             crate::runtime::tests::support::host_backed_test_runtime().await;
         let drift_parent_state = drift_parent.agent_state().await?;
+        let drift_cleaner_id = AgentIdentityRecord::new(
+            "drift-cleaner-c",
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        let drift_cleaner_rel = crate::runtime_db::agent_relations::independent_creation_records(
+            &drift_cleaner_id,
+            None,
+            AgentCanonicalDurability::Persistent,
+        );
+        drift_parent
+            .runtime_db()
+            .agent_identities()
+            .create_with_relations(&drift_cleaner_id, &drift_cleaner_rel)?;
+        drift_host.cache_agent_identity(&drift_cleaner_id)?;
+        let drift_cleaner = drift_host
+            .get_or_create_agent(&drift_cleaner_id.agent_id)
+            .await?;
+
         let drift_at = drift_parent.now();
         let drift_task_id = crate::ids::task_id();
         let drift_task = TaskRecord {
@@ -2210,54 +2270,44 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
             .create_with_relations(&drift_child_identity, &drift_relations)?;
         drift_host.cache_agent_identity(&drift_child_identity)?;
         let _drift_child_runtime = drift_host.get_or_create_agent(&drift_child_id).await?;
+        drift_host.unload_runtime(&drift_child_id).await;
 
-        let drift_status = drift_parent
-            .task_status_read(&drift_task_id)
-            .await?
-            .snapshot;
-        assert_eq!(drift_status.status, TaskStatus::Failed);
-        let page = drift_parent.list_subagents(Some(50), None, true).await?;
-        let drift_entry = page
-            .subagents
-            .iter()
-            .find(|e| e.agent_id == drift_child_id)
-            .expect("drift child still visible in ListSubagents");
-        assert_eq!(
-            drift_entry.invocation_task.as_ref().map(|t| &t.task_id),
-            Some(&drift_task_id)
+        // C's ListSubagents does NOT list A's child B, yet C can verify B's
+        // current incarnation via GetAgent without waking B.
+        let cleaner_subs = drift_cleaner.list_subagents(Some(50), None, true).await?;
+        assert!(cleaner_subs.subagents.is_empty());
+        let observed = drift_cleaner
+            .agent_status_projection_for(Some(&drift_child_id))
+            .await?;
+        assert_eq!(observed.identity.incarnation, 1);
+        assert!(
+            drift_host
+                .try_get_loaded_runtime(&drift_child_id)
+                .await
+                .is_none(),
+            "GetAgent read must keep unloaded target unloaded"
         );
-        assert_eq!(
-            drift_entry
-                .invocation_task
-                .as_ref()
-                .and_then(|t| t.status.clone()),
-            None,
-            "broken task row produces empty invocation_task.status in ListSubagents"
-        );
-        assert_eq!(
-            drift_entry
-                .cleanup
-                .as_ref()
-                .and_then(|c| c.blocker.as_deref()),
-            None,
-            "ListSubagents reports no execution blocker even though DeleteAgent must reject"
-        );
-        let drift_delete_err = delete_agent::execute(
-            &drift_parent,
-            &serde_json::json!({ "agent_id": drift_child_id, "incarnation": 1 }),
+
+        // Read-only preflight from C returns eligible without writing or waking.
+        let preflight_res = delete_agent::execute(
+            &drift_cleaner,
+            &serde_json::json!({
+                "agent_id": drift_child_id,
+                "incarnation": 1,
+                "dry_run": true
+            }),
         )
-        .await
-        .expect_err("canonical relation drift must reject DeleteAgent");
-        let drift_tool_err = tool_error_from_anyhow(&drift_delete_err);
-        assert_eq!(drift_tool_err.kind, "agent_cleanup_parent_not_authorized");
-        let drift_details = drift_tool_err.details.as_ref().unwrap();
-        assert_eq!(drift_details["category"], "authorization_denied");
-        assert!(drift_details["unmet_conditions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "canonical_relations_unresolved"));
-        assert!(drift_tool_err.recovery_hint.is_some());
+        .await?;
+        let preflight = &preflight_res.envelope.result.as_ref().unwrap()["preflight"];
+        assert_eq!(preflight["verdict"], "eligible");
+        assert_eq!(preflight["safe_to_submit"], true);
+        assert!(
+            drift_host
+                .try_get_loaded_runtime(&drift_child_id)
+                .await
+                .is_none(),
+            "preflight must not wake unloaded target"
+        );
         assert_eq!(
             drift_host
                 .agent_identity_record(&drift_child_id)?
@@ -2265,83 +2315,189 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
                 .status,
             AgentRegistryStatus::Active
         );
+
+        // C submits safe cleanup -> completes to Deleted; replay returns same job.
+        let cleaned = delete_agent::execute(
+            &drift_cleaner,
+            &serde_json::json!({ "agent_id": drift_child_id, "incarnation": 1 }),
+        )
+        .await?;
+        let drift_job: AgentDeletionJob =
+            serde_json::from_value(cleaned.envelope.result.as_ref().unwrap()["deletion"].clone())?;
+        let replay = delete_agent::execute(
+            &drift_parent,
+            &serde_json::json!({ "agent_id": drift_child_id, "incarnation": 1 }),
+        )
+        .await?;
+        let replay_job: AgentDeletionJob =
+            serde_json::from_value(replay.envelope.result.as_ref().unwrap()["deletion"].clone())?;
+        assert_eq!(replay_job.deletion_id, drift_job.deletion_id);
+
+        let preflight_existing = delete_agent::execute(
+            &drift_cleaner,
+            &serde_json::json!({
+                "agent_id": drift_child_id,
+                "incarnation": 1,
+                "dry_run": true
+            }),
+        )
+        .await?;
+        assert_eq!(
+            preflight_existing.envelope.result.as_ref().unwrap()["preflight"]["verdict"],
+            "existing_job"
+        );
+        drift_host.execute_deletion_job(drift_job).await?;
+        assert_eq!(
+            drift_host
+                .agent_identity_record(&drift_child_id)?
+                .unwrap()
+                .status,
+            AgentRegistryStatus::Deleted
+        );
+
+        // (1b) Supervision anomaly with missing delegated task row (缺行) still rejects.
+        let missing_task_child_id = crate::ids::runtime_id("subagent");
+        let mut missing_child = AgentIdentityRecord::new(
+            missing_task_child_id.clone(),
+            AgentKind::Child,
+            AgentVisibility::Private,
+            AgentOwnership::ParentSupervised,
+            AgentProfilePreset::PrivateChild,
+            Some(drift_parent_state.id.clone()),
+            Some("task-missing-row-5526".into()),
+        )
+        .with_lineage_parent_agent_id(Some(drift_parent_state.id.clone()));
+        missing_child.durability = Some(AgentDurability::Ephemeral);
+        let missing_rel = crate::runtime_db::agent_relations::supervised_creation_records(
+            &missing_child,
+            &drift_parent_state.id,
+            "task-missing-row-5526",
+            None,
+        );
+        drift_parent
+            .runtime_db()
+            .agent_identities()
+            .create_with_relations(&missing_child, &missing_rel)?;
+        drift_host.cache_agent_identity(&missing_child)?;
+        let _missing_rt = drift_host
+            .get_or_create_agent(&missing_task_child_id)
+            .await?;
+        drift_parent.runtime_db().transaction(|tx| {
+            tx.execute(
+                "DELETE FROM agent_supervisions WHERE child_agent_id = ?1",
+                [&missing_task_child_id],
+            )?;
+            Ok(())
+        })?;
+        let missing_preflight = delete_agent::execute(
+            &drift_cleaner,
+            &serde_json::json!({
+                "agent_id": missing_task_child_id,
+                "incarnation": 1,
+                "dry_run": true
+            }),
+        )
+        .await?;
+        assert_eq!(
+            missing_preflight.envelope.result.as_ref().unwrap()["preflight"]["verdict"],
+            "insufficient_evidence"
+        );
+        let missing_err = delete_agent::execute(
+            &drift_cleaner,
+            &serde_json::json!({ "agent_id": missing_task_child_id, "incarnation": 1 }),
+        )
+        .await
+        .expect_err("missing delegated task row must reject safe cleanup");
+        let missing_tool_err = tool_error_from_anyhow(&missing_err);
+        assert_eq!(missing_tool_err.kind, "agent_cleanup_insufficient_evidence");
+        assert_eq!(
+            drift_host
+                .agent_identity_record(&missing_task_child_id)?
+                .unwrap()
+                .status,
+            AgentRegistryStatus::Active
+        );
+
         drift_parent.join_owned_mutations().await?;
         drift_host.shutdown().await?;
     }
 
-    // Case 2: Unauthorized peer caller receives identical generic denial for:
+    // Case 2: Caller lacking AgentCreation capability (`peer`) receives
+    // identical generic denial for:
     //   (a) real child with right incarnation, (b) real child with wrong incarnation,
-    //   (c) nonexistent target, (d) public named agent — zero leakage!
+    //   (c) nonexistent target, (d) public named agent, (e) default agent —
+    //   for BOTH dry_run=true and dry_run=false — zero leakage!
     let (_ok_task_id, child_id) =
         spawn_idle_child(&host, &parent, &model, ChildAgentWorkspaceMode::Inherit).await?;
+    let public_other = AgentIdentityRecord::new(
+        "public-other-5350",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    let rel = crate::runtime_db::agent_relations::independent_creation_records(
+        &public_other,
+        None,
+        AgentCanonicalDurability::Persistent,
+    );
+    parent
+        .runtime_db()
+        .agent_identities()
+        .create_with_relations(&public_other, &rel)?;
+    host.cache_agent_identity(&public_other)?;
+
     let mut peer_denials = Vec::new();
-    for (target, inc) in [
-        (child_id.as_str(), 1u64),
-        (child_id.as_str(), 999u64),
-        ("nonexistent-agent-5350", 1u64),
-        (parent_state.id.as_str(), 1u64),
-    ] {
-        // default agent hits target_forbidden; test another public named agent too.
-        let target_id = if target == parent_state.id {
-            let public_other = AgentIdentityRecord::new(
-                "public-other-5350",
-                AgentKind::Named,
-                AgentVisibility::Public,
-                AgentOwnership::SelfOwned,
-                AgentProfilePreset::PublicNamed,
-                None,
-                None,
+    for dry_run in [false, true] {
+        for (target_id, inc) in [
+            (child_id.as_str(), 1u64),
+            (child_id.as_str(), 999u64),
+            ("nonexistent-agent-5350", 1u64),
+            (public_other.agent_id.as_str(), 1u64),
+            (parent_state.id.as_str(), 1u64),
+        ] {
+            let err = delete_agent::execute(
+                &peer,
+                &serde_json::json!({
+                    "agent_id": target_id,
+                    "incarnation": inc,
+                    "dry_run": dry_run
+                }),
+            )
+            .await
+            .expect_err("caller lacking AgentCreation must be denied");
+            let tool_err = tool_error_from_anyhow(&err);
+            assert_eq!(tool_err.kind, "agent_cleanup_capability_denied");
+            assert_eq!(
+                tool_err.details,
+                Some(serde_json::json!({
+                    "category": "authorization_denied",
+                    "unmet_conditions": ["missing_agent_creation_capability"]
+                }))
             );
-            let rel = crate::runtime_db::agent_relations::independent_creation_records(
-                &public_other,
-                None,
-                AgentCanonicalDurability::Persistent,
-            );
-            parent
-                .runtime_db()
-                .agent_identities()
-                .create_with_relations(&public_other, &rel)?;
-            host.cache_agent_identity(&public_other)?;
-            public_other.agent_id
-        } else {
-            target.to_string()
-        };
-        let err = delete_agent::execute(
-            &peer,
-            &serde_json::json!({ "agent_id": target_id, "incarnation": inc }),
-        )
-        .await
-        .expect_err("unauthorized peer must be denied");
-        let tool_err = tool_error_from_anyhow(&err);
-        assert_eq!(tool_err.kind, "agent_cleanup_parent_not_authorized");
-        assert_eq!(
-            tool_err.details,
-            Some(serde_json::json!({ "category": "authorization_denied" }))
-        );
-        assert!(!tool_err.message.contains(&target_id));
-        assert!(!tool_err.message.contains("incarnation"));
-        assert!(!tool_err.message.contains(&parent_state.id));
-        assert!(tool_err
-            .recovery_hint
-            .as_deref()
-            .is_some_and(|h| h.contains("authorized")));
-        peer_denials.push((
-            tool_err.kind,
-            tool_err.message,
-            tool_err.details,
-            tool_err.recovery_hint,
-        ));
+            assert!(!tool_err.message.contains(target_id));
+            assert!(!tool_err.message.contains("incarnation"));
+            assert!(!tool_err.message.contains(&parent_state.id));
+            peer_denials.push((
+                tool_err.kind,
+                tool_err.message,
+                tool_err.details,
+                tool_err.recovery_hint,
+            ));
+        }
     }
     for denial in &peer_denials[1..] {
         assert_eq!(
             denial, &peer_denials[0],
-            "unauthorized denials must be indistinguishable across targets"
+            "capability denials must be indistinguishable across targets and dry_run"
         );
     }
 
-    // Case 3: Authorized supervisor with stale incarnation -> explicit stale_target_incarnation.
+    // Case 3: Authorized caller with stale incarnation -> explicit stale_target_incarnation.
     let stale_err = delete_agent::execute(
-        &parent,
+        &cleaner,
         &serde_json::json!({ "agent_id": child_id, "incarnation": 9 }),
     )
     .await
@@ -2350,7 +2506,7 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
     assert_eq!(stale_tool_err.kind, "agent_cleanup_stale_incarnation");
     assert_eq!(
         stale_tool_err.details.as_ref().unwrap()["category"],
-        "authorization_denied"
+        "stale_incarnation"
     );
     assert!(stale_tool_err.details.as_ref().unwrap()["unmet_conditions"]
         .as_array()
@@ -2358,7 +2514,7 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         .iter()
         .any(|v| v == "stale_target_incarnation"));
 
-    // Case 4: Durability/attachment mismatch -> rejected with explicit unmet_conditions.
+    // Case 4: Durability/attachment mismatch -> rejected with explicit not_applicable.
     let (_dur_task, dur_child) =
         spawn_idle_child(&host, &parent, &model, ChildAgentWorkspaceMode::Inherit).await?;
     parent
@@ -2380,13 +2536,13 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
             created_at: chrono::Utc::now(),
         })?;
     let dur_err = delete_agent::execute(
-        &parent,
+        &cleaner,
         &serde_json::json!({ "agent_id": dur_child, "incarnation": 1 }),
     )
     .await
     .expect_err("persistent/independent child must not be deleted");
     let dur_tool_err = tool_error_from_anyhow(&dur_err);
-    assert_eq!(dur_tool_err.kind, "agent_cleanup_parent_not_authorized");
+    assert_eq!(dur_tool_err.kind, "agent_cleanup_not_applicable");
     let unmet = dur_tool_err.details.as_ref().unwrap()["unmet_conditions"]
         .as_array()
         .unwrap();
@@ -2399,7 +2555,9 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         AgentRegistryStatus::Active
     );
 
-    // Case 5: Historical parent after supervision closed -> generic denial, never re-grants authority.
+    // Case 5 (split, #5526): Closed supervision alone neither blocks nor grants
+    // authority. With an intact bound failed/uncommitted task (independent
+    // evidence sufficient), safe cleanup succeeds; without task evidence it rejects.
     let (_closed_task, closed_child) =
         spawn_idle_child(&host, &parent, &model, ChildAgentWorkspaceMode::Inherit).await?;
     parent.runtime_db().transaction(|tx| {
@@ -2411,40 +2569,45 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
             chrono::Utc::now(),
         )
     })?;
-    let closed_err = delete_agent::execute(
-        &parent,
+    let closed_preflight = delete_agent::execute(
+        &cleaner,
+        &serde_json::json!({
+            "agent_id": closed_child,
+            "incarnation": 1,
+            "dry_run": true
+        }),
+    )
+    .await?;
+    assert_eq!(
+        closed_preflight.envelope.result.as_ref().unwrap()["preflight"]["verdict"],
+        "eligible"
+    );
+    let closed_ok = delete_agent::execute(
+        &cleaner,
         &serde_json::json!({ "agent_id": closed_child, "incarnation": 1 }),
     )
-    .await
-    .expect_err("historical parent after closed supervision must be denied");
-    let closed_tool_err = tool_error_from_anyhow(&closed_err);
-    assert_eq!(closed_tool_err.kind, "agent_cleanup_parent_not_authorized");
+    .await?;
     assert_eq!(
-        closed_tool_err.details,
-        Some(serde_json::json!({ "category": "authorization_denied" }))
+        closed_ok.envelope.result.as_ref().unwrap()["deletion"]["agent_id"],
+        closed_child
     );
-    let historical = host.agent_identity_record(&closed_child)?.unwrap();
-    assert_eq!(historical.status, AgentRegistryStatus::Active);
-    assert_eq!(historical.parent_agent_id.as_ref(), Some(&parent_state.id));
-    assert!(host
-        .runtime_db()
-        .agent_deletions()
-        .latest_for_agent(&closed_child)?
-        .is_none());
-    let closed_stale = delete_agent::execute(
-        &parent,
-        &serde_json::json!({ "agent_id": closed_child, "incarnation": 9 }),
-    )
-    .await
-    .expect_err("history and a denied request are not deletion evidence");
-    let closed_stale = tool_error_from_anyhow(&closed_stale);
-    assert_eq!(closed_stale.kind, closed_tool_err.kind);
-    assert_eq!(closed_stale.message, closed_tool_err.message);
-    assert_eq!(closed_stale.details, closed_tool_err.details);
-
-    // Case 6: Active queued input -> active_blocker, not deleted.
+    // Case 6: Preflight eligible, then new active queued input arrives -> commit
+    // atomically rejects with active_blocker and does not delete.
     let (_queued_task, queued_child) =
         spawn_idle_child(&host, &parent, &model, ChildAgentWorkspaceMode::Inherit).await?;
+    let preflight_before_queue = delete_agent::execute(
+        &cleaner,
+        &serde_json::json!({
+            "agent_id": queued_child,
+            "incarnation": 1,
+            "dry_run": true
+        }),
+    )
+    .await?;
+    assert_eq!(
+        preflight_before_queue.envelope.result.as_ref().unwrap()["preflight"]["verdict"],
+        "eligible"
+    );
     parent.runtime_db().transaction(|tx| {
         let msg = MessageEnvelope::new(
             queued_child.clone(),
@@ -2473,11 +2636,11 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         Ok(())
     })?;
     let queued_err = delete_agent::execute(
-        &parent,
+        &cleaner,
         &serde_json::json!({ "agent_id": queued_child, "incarnation": 1 }),
     )
     .await
-    .expect_err("active queued input must block deletion");
+    .expect_err("active queued input arriving after preflight must block deletion");
     let queued_tool_err = tool_error_from_anyhow(&queued_err);
     assert_eq!(queued_tool_err.kind, "agent_cleanup_blocked");
     assert_eq!(
@@ -2487,6 +2650,10 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
     assert_eq!(
         queued_tool_err.details.as_ref().unwrap()["blocker"],
         "queued_or_claimed_input"
+    );
+    assert_eq!(
+        host.agent_identity_record(&queued_child)?.unwrap().status,
+        AgentRegistryStatus::Active
     );
 
     // Case 7: A shared, dirty managed worktree is not a deletion blocker.
@@ -2538,22 +2705,32 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         AgentRegistryStatus::Deleting
     );
 
-    // Case 8: Legitimate supervising parent meeting all conditions -> DeleteAgent succeeds!
-    let ok_res = delete_idle(child_id.clone()).await??;
-    assert_eq!(
-        ok_res.envelope.result.as_ref().unwrap()["deletion"]["agent_id"],
-        child_id
+    // Case 8: Concurrent safe cleanup from A and C -> single durable job;
+    // complete deletion + recreate same agent_id as an independent incarnation 2:
+    // Replaying inc 1 gets stale_incarnation without current identity details;
+    // requesting inc 2 on recreated public agent gets not_applicable;
+    // unprivileged peer gets generic capability denial.
+    let delete_args = serde_json::json!({ "agent_id": child_id, "incarnation": 1 });
+    let (res_a, res_c) = tokio::join!(
+        delete_agent::execute(&parent, &delete_args),
+        delete_agent::execute(&cleaner, &delete_args),
     );
-    // Complete deletion + recreate same agent_id as an independent incarnation 2:
-    // The prior requester gets a stale diagnostic only for its completed deletion.
-    // Neither that diagnostic nor any other denial may describe the new identity.
+    let ok_a = res_a?;
+    let ok_c = res_c?;
     let job: AgentDeletionJob =
-        serde_json::from_value(ok_res.envelope.result.as_ref().unwrap()["deletion"].clone())?;
+        serde_json::from_value(ok_a.envelope.result.as_ref().unwrap()["deletion"].clone())?;
+    let job_c: AgentDeletionJob =
+        serde_json::from_value(ok_c.envelope.result.as_ref().unwrap()["deletion"].clone())?;
+    assert_eq!(job.agent_id, child_id);
+    assert_eq!(
+        job_c.deletion_id, job.deletion_id,
+        "concurrent safe cleanup must create at most one durable job"
+    );
     host.execute_deletion_job(job).await?;
     host.create_public_named_agent(&child_id, None, None, None)
         .await?;
     let stale_after_recreate_err = delete_agent::execute(
-        &parent,
+        &cleaner,
         &serde_json::json!({ "agent_id": child_id, "incarnation": 1 }),
     )
     .await
@@ -2566,7 +2743,7 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
     assert_eq!(
         stale_after_recreate_tool_err.details,
         Some(serde_json::json!({
-            "category": "authorization_denied",
+            "category": "stale_incarnation",
             "unmet_conditions": ["stale_target_incarnation"],
             "expected_incarnation": 1,
         }))
@@ -2580,43 +2757,27 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
         Some("do not retry deletion of this incarnation")
     );
     let new_inc_err = delete_agent::execute(
-        &parent,
+        &cleaner,
         &serde_json::json!({ "agent_id": child_id, "incarnation": 2 }),
     )
     .await
-    .expect_err("prior parent has no authority over recreated independent identity");
+    .expect_err("recreated public named agent is not eligible for safe cleanup");
     let new_inc_tool_err = tool_error_from_anyhow(&new_inc_err);
-    assert_eq!(new_inc_tool_err.kind, "agent_cleanup_parent_not_authorized");
+    assert_eq!(new_inc_tool_err.kind, "agent_cleanup_not_supervised_child");
     assert_eq!(
-        new_inc_tool_err.details,
-        Some(serde_json::json!({ "category": "authorization_denied" }))
+        new_inc_tool_err.details.as_ref().unwrap()["category"],
+        "not_applicable"
     );
-    let peer_stale_err = delete_agent::execute(
-        &peer,
-        &serde_json::json!({ "agent_id": child_id, "incarnation": 1 }),
-    )
-    .await
-    .expect_err("unrelated peer must still get generic denial on recreated agent");
-    let peer_stale_tool_err = tool_error_from_anyhow(&peer_stale_err);
-    assert_eq!(
-        peer_stale_tool_err.kind,
-        "agent_cleanup_parent_not_authorized"
-    );
-    assert_eq!(
-        peer_stale_tool_err.details,
-        Some(serde_json::json!({ "category": "authorization_denied" }))
-    );
-    for (caller, incarnation) in [(&parent, 3), (&peer, 2)] {
+    // Unprivileged peer still gets identical generic capability denial on recreated agent.
+    for incarnation in [1u64, 2, 3] {
         let err = delete_agent::execute(
-            caller,
+            &peer,
             &serde_json::json!({ "agent_id": child_id, "incarnation": incarnation }),
         )
         .await
-        .expect_err("only the prior requester and exact incarnation qualify");
+        .expect_err("caller lacking capability must still get generic denial");
         let denial = tool_error_from_anyhow(&err);
-        assert_eq!(denial.kind, new_inc_tool_err.kind);
-        assert_eq!(denial.message, new_inc_tool_err.message);
-        assert_eq!(denial.details, new_inc_tool_err.details);
+        assert_eq!(denial.kind, "agent_cleanup_capability_denied");
     }
 
     // Case 9: Missing AgentCreation capability on supervising parent -> capability denied.
@@ -2673,6 +2834,274 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
     assert_eq!(
         busy_tool_err.details.as_ref().unwrap()["category"],
         "transient_unavailable"
+    );
+
+    parent.join_owned_mutations().await?;
+    host.shutdown().await?;
+    Ok(())
+}
+
+/// Regression (#5526 acceptance item 3):
+/// Restart interruption after child identity creation (before initial-input
+/// enqueue) preserves the known child binding and initial-input evidence on
+/// the `Interrupted` task record so canonical relations stay `Resolved`.
+#[tokio::test]
+async fn restart_interruption_preserves_unbound_new_subagent_binding_and_initial_input_evidence(
+) -> Result<()> {
+    let (_home, host, parent) = crate::runtime::tests::support::host_backed_test_runtime().await;
+    let parent_state = parent.agent_state().await?;
+
+    let interrupted_task = parent
+        .create_agent_invocation_task(
+            "restart after child identity".into(),
+            "prompt".into(),
+            AuthorityClass::OperatorInstruction,
+            None,
+            true,
+            ChildAgentWorkspaceMode::Inherit,
+        )
+        .await?;
+    let child_id = crate::ids::runtime_id("subagent");
+    let mut child_identity = AgentIdentityRecord::new(
+        child_id.clone(),
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(parent_state.id.clone()),
+        Some(interrupted_task.id.clone()),
+    )
+    .with_lineage_parent_agent_id(Some(parent_state.id.clone()));
+    child_identity.durability = Some(AgentDurability::Ephemeral);
+    let child_relations = crate::runtime_db::agent_relations::supervised_creation_records(
+        &child_identity,
+        &parent_state.id,
+        &interrupted_task.id,
+        None,
+    );
+    parent
+        .runtime_db()
+        .agent_identities()
+        .create_child_with_active_task_relations(
+            &child_identity,
+            &child_relations,
+            &parent_state.id,
+            &interrupted_task.id,
+        )?;
+    host.cache_agent_identity(&child_identity)?;
+    let _child_rt = host.get_or_create_agent(&child_id).await?;
+
+    // Unload and reload parent: real bootstrap recovery interrupts the in-flight
+    // task and preserves child_agent_id, target, and initial_input_delivery.
+    parent.join_owned_mutations().await?;
+    host.unload_runtime(&parent_state.id).await;
+    let reloaded = host.default_runtime().await?;
+    reloaded.wait_for_bootstrap().await?;
+
+    let persisted = reloaded
+        .runtime_db()
+        .tasks()
+        .latest(&interrupted_task.id)?
+        .expect("interrupted task survives restart");
+    assert_eq!(persisted.status, TaskStatus::Interrupted);
+    assert_eq!(
+        persisted
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("child_agent_id"))
+            .and_then(serde_json::Value::as_str),
+        Some(child_id.as_str()),
+        "restart interruption must preserve known child_agent_id binding"
+    );
+    assert_eq!(
+        persisted.target().map(|t| (t.agent_id, t.incarnation)),
+        Some((child_id.clone(), Some(1))),
+        "restart interruption must preserve typed target binding"
+    );
+    let relations = reloaded
+        .runtime_db()
+        .agent_canonical_relations()
+        .latest(&child_id)?
+        .expect("canonical relations present after restart");
+    assert_eq!(
+        relations.resolution,
+        AgentCanonicalResolution::Resolved,
+        "restart interruption must not create Supervision:Contradictory drift: {:?}",
+        relations.issues
+    );
+    let status_snapshot = reloaded
+        .task_status_read(&interrupted_task.id)
+        .await?
+        .snapshot;
+    let delivery = status_snapshot
+        .initial_input_delivery
+        .expect("initial_input_delivery present after restart");
+    assert_eq!(delivery.child_agent_id.as_deref(), Some(child_id.as_str()));
+    assert_eq!(delivery.child_incarnation, Some(1));
+
+    reloaded.join_owned_mutations().await?;
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn loaded_runtime_peek_idle_cleanup_blocker_matches_refresh_and_admission_guards(
+) -> Result<()> {
+    let (_home, host, parent) = crate::runtime::tests::support::host_backed_test_runtime().await;
+    parent.wait_for_bootstrap().await?;
+    // Wait briefly for initial idle settlement before inspecting peek_idle_cleanup_blocker.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if parent.peek_idle_cleanup_blocker().await.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent runtime settles to idle");
+
+    {
+        let _refresh_guard = parent.hold_resource_refresh_for_test().await?;
+        assert_eq!(
+            parent.peek_idle_cleanup_blocker().await,
+            Some("resource_refresh_exit_pending")
+        );
+    }
+    assert_eq!(parent.peek_idle_cleanup_blocker().await, None);
+
+    {
+        let _lease = parent.inner.execution_admission.lease()?;
+        assert_eq!(
+            parent.peek_idle_cleanup_blocker().await,
+            Some("in_flight_admission")
+        );
+    }
+    assert_eq!(parent.peek_idle_cleanup_blocker().await, None);
+
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lifecycle_stop_interruption_preserves_binding_and_respects_frozen_source_binding(
+) -> Result<()> {
+    let (_home, host, parent) = crate::runtime::tests::support::host_backed_test_runtime().await;
+    let parent_state = parent.agent_state().await?;
+
+    // Case 1: Unbound new-subagent task interrupted via lifecycle stop preserves
+    // child_agent_id, target, and initial_input_delivery.
+    let task_unbound = parent
+        .create_agent_invocation_task(
+            "stop after child identity".into(),
+            "prompt".into(),
+            AuthorityClass::OperatorInstruction,
+            None,
+            true,
+            ChildAgentWorkspaceMode::Inherit,
+        )
+        .await?;
+    let child_id = crate::ids::runtime_id("subagent");
+    let mut child_identity = AgentIdentityRecord::new(
+        child_id.clone(),
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(parent_state.id.clone()),
+        Some(task_unbound.id.clone()),
+    )
+    .with_lineage_parent_agent_id(Some(parent_state.id.clone()));
+    child_identity.durability = Some(AgentDurability::Ephemeral);
+    let child_relations = crate::runtime_db::agent_relations::supervised_creation_records(
+        &child_identity,
+        &parent_state.id,
+        &task_unbound.id,
+        None,
+    );
+    parent
+        .runtime_db()
+        .agent_identities()
+        .create_child_with_active_task_relations(
+            &child_identity,
+            &child_relations,
+            &parent_state.id,
+            &task_unbound.id,
+        )?;
+
+    // Case 2: Historical task that already has `target(ChildAgent)` + `source_message_id`
+    // while `child_agent_id` is absent must NOT fail storage immutability check on interruption.
+    let now = parent.now();
+    let task_frozen = TaskRecord {
+        id: "task-frozen-source-binding-5526".into(),
+        agent_id: parent_state.id.clone(),
+        kind: TaskKind::ActorInvocation,
+        status: TaskStatus::Running,
+        created_at: now,
+        updated_at: now,
+        parent_message_id: None,
+        work_item_id: None,
+        summary: Some("frozen source binding".into()),
+        detail: Some(serde_json::json!({
+            "created_new_subagent": true,
+            "source_message_id": "msg-frozen-source-5526",
+            "target": { "kind": "child_agent", "agent_id": "child-frozen-5526", "incarnation": 1 }
+        })),
+        recovery: Some(TaskRecoverySpec::AgentInvocation {
+            summary: "frozen source binding".into(),
+            prompt: "prompt".into(),
+            authority_class: AuthorityClass::OperatorInstruction,
+            target_agent_id: None,
+            created_new_subagent: true,
+            workspace_mode: ChildAgentWorkspaceMode::Inherit,
+            lifecycle_disposition: AgentLifecycleDisposition::Retain,
+        }),
+    };
+    crate::runtime::tests::support::persist_task_transition(
+        &parent,
+        &task_frozen,
+        "frozen_source_binding_fixture",
+    )
+    .await?;
+
+    let interrupted = parent
+        .interrupt_active_tasks_for_lifecycle_stop(vec![task_unbound.clone(), task_frozen.clone()])
+        .await?;
+    assert_eq!(interrupted.len(), 2);
+
+    let persisted_unbound = parent
+        .runtime_db()
+        .tasks()
+        .latest(&task_unbound.id)?
+        .expect("unbound task persisted");
+    assert_eq!(persisted_unbound.status, TaskStatus::Interrupted);
+    assert_eq!(
+        persisted_unbound
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("child_agent_id"))
+            .and_then(serde_json::Value::as_str),
+        Some(child_id.as_str())
+    );
+    assert!(persisted_unbound
+        .detail
+        .as_ref()
+        .and_then(|d| d.get("initial_input_delivery"))
+        .is_some());
+
+    let persisted_frozen = parent
+        .runtime_db()
+        .tasks()
+        .latest(&task_frozen.id)?
+        .expect("frozen task persisted without source_binding_conflict");
+    assert_eq!(persisted_frozen.status, TaskStatus::Interrupted);
+    assert!(
+        persisted_frozen
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("child_agent_id"))
+            .is_none(),
+        "frozen source binding must leave child_agent_id untouched"
     );
 
     parent.join_owned_mutations().await?;

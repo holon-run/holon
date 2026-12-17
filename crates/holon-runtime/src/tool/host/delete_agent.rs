@@ -13,6 +13,20 @@ pub(crate) async fn execute(
     input: &Value,
 ) -> Result<crate::tool::ToolResult> {
     let args: DeleteAgentArgs = parse_tool_args(NAME, input)?;
+    if args.dry_run {
+        let preflight = runtime
+            .preflight_agent_cleanup(&args.agent_id, args.incarnation)
+            .await
+            .map_err(map_delete_agent_error)?;
+        return serialize_success(
+            NAME,
+            &DeleteAgentResult {
+                deletion: None,
+                resources: None,
+                preflight: Some(preflight),
+            },
+        );
+    }
     let job = runtime
         .delete_supervised_child(&args.agent_id, args.incarnation)
         .await
@@ -23,8 +37,9 @@ pub(crate) async fn execute(
     serialize_success(
         NAME,
         &DeleteAgentResult {
-            deletion: job,
+            deletion: Some(job),
             resources,
+            preflight: None,
         },
     )
 }
@@ -88,11 +103,11 @@ fn map_delete_agent_error(error: anyhow::Error) -> anyhow::Error {
             )
             .with_domain(RuntimeErrorDomain::Policy)
             .with_details(json!({
-                "category": "authorization_denied",
+                "category": "not_applicable",
                 "unmet_conditions": ["target_forbidden"],
             }))
             .with_recovery_hint(
-                "DeleteAgent applies only to directly supervised ephemeral child agents",
+                "explicit safe cleanup applies only to private ephemeral supervision-attached child agents (never self or the default agent)",
             ),
         );
     }

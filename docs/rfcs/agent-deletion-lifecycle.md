@@ -64,9 +64,15 @@ idempotent; revision validation fences only job creation or replacement.
 After the fence commits, runtime bootstrap, ingress, wake, prompt, enqueue, and
 control paths must not return or create a runnable runtime for that identity.
 Destructive deletion unloads an already loaded runtime at admission. Safe cleanup
-closes execution admission and cooperatively joins the retiring instance before
-resource removal. A cross-entry replay follows the already admitted job's policy;
-an operator replay of safe cleanup must not force-abort that instance.
+(`DeleteAgent` and CLI/HTTP safe cleanup with `expected_incarnation`) is decoupled
+from supervision (#5526): it verifies caller capability or control-plane auth
+independently of supervision, shares one runtime target judgment and read-only
+preflight (`dry_run` / `cleanup-preflight`), closes execution admission, and
+cooperatively joins the retiring instance before resource removal. A cross-entry
+replay follows the already admitted job's policy; an operator replay of safe
+cleanup must not force-abort that instance. Automatic terminal disposition,
+legacy residue scanning, and cascade deletion remain unchanged and still require
+resolved canonical supervision.
 
 ## Supervised Child Terminal Disposition
 
@@ -465,16 +471,21 @@ the deletion admission boundary.
 
 ## Parent-requested cleanup
 
-A supervising parent may directly request deletion of its ephemeral,
-supervision-attached private child. Authorization follows current supervision
-and capability policy, and the request identifies the child's incarnation.
-The `parent_cleanup` deletion mode fences new execution and references only
-after protected work and resources pass admission. It cooperatively joins owned
-runtime work and never cancels legitimate work to make deletion possible.
-Protected artifacts and descendants still block this mode. External worktree
-conditions no longer block admission for new jobs.
-Retries preserve the durable job and parent result. Missing parent/task evidence
-at startup is not authorization to archive a child or remove its home.
+Any authorized caller—a supervising parent, an independent cleanup agent with
+`AgentCreation` capability, or an authorized control-plane CLI/HTTP caller—may
+request explicit safe cleanup (`parent_cleanup`) of an ephemeral,
+supervision-attached private child by explicit `(agent_id, incarnation)`.
+Authorization follows caller capability (liveness, caller incarnation, and
+`AgentCreation`) or control-plane authentication rather than current
+supervision; missing, closed, or contradictory supervision records neither
+auto-reject nor auto-allow cleanup and instead require independent cross-table
+evidence. The `parent_cleanup` deletion mode fences new execution and
+references only after protected work and resources pass admission. It
+cooperatively joins owned runtime work and never cancels legitimate work to
+make deletion possible. Protected artifacts and descendants still block this
+mode. External worktree conditions no longer block admission for new jobs.
+Retries preserve the durable job and parent result. Missing parent/task
+evidence at startup is not authorization to archive a child or remove its home.
 
 ### Shared deletion core and explicit policies
 
@@ -550,8 +561,10 @@ removing another identity's home or trash.
 
 An idempotent request from either entry point returns the already admitted job
 and its policy; it does not silently upgrade safe cleanup to destructive deletion
-or restart phases. Parent replays still require current supervision/incarnation
-authorization. Protected resources must be resolved before retrying that job.
+or restart phases. Agent replays still require caller liveness, caller
+incarnation, and `AgentCreation` capability authorization (plus matching target
+incarnation), without requiring current supervision. Protected resources must be
+resolved before retrying that job.
 There is no policy-upgrade API for an admitted job: even an operator `delete`
 retry after a safe job fails in Home preserves `PreserveProtectedResources`.
 The operator must first move protected files out of that agent's home or trash,

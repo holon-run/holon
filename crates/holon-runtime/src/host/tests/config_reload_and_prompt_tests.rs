@@ -522,6 +522,7 @@ async fn assert_runtime_prompt_uses_configured_user_home(
 
     let parent_state = recovered.agent_state().await.unwrap();
     let task = test_child_supervision_task(&parent_state.id, "configured-home-task");
+    host.runtime_db().tasks().upsert(&task).unwrap();
     let child_identity = host
         .create_child_identity(
             &parent_state.id,
