@@ -990,6 +990,10 @@ pub(super) fn capture_legacy_dispatches_at_upgrade_tx(tx: &Transaction<'_>) -> R
 /// state, a unique original source message and a pre-v99 Turn. Existing
 /// responsibility records are never overwritten or mixed: those addresses keep
 /// their ordinary validation errors.
+///
+/// The address is read from the State first, one row per agent, and each
+/// candidate is then located by its Turn and source message keys. History is
+/// never enumerated, and a database without a supported address reads none.
 pub(super) fn backfill_legacy_dispatch_seals_tx(tx: &Transaction<'_>) -> Result<usize> {
     for table in [
         "agent_states",
@@ -1020,55 +1024,86 @@ pub(super) fn backfill_legacy_dispatch_seals_tx(tx: &Transaction<'_>) -> Result<
     let Some(applied_at) = applied_at else {
         return Ok(0);
     };
-    let inserted = tx.execute(
-        "WITH readable_states AS MATERIALIZED (
-             SELECT agent_id,payload_json,current_run_id,turn_index
-             FROM agent_states WHERE json_valid(payload_json)
-         ),
-         readable_identities AS MATERIALIZED (
-             SELECT agent_id,status,payload_json
-             FROM agent_identities WHERE json_valid(payload_json)
-         ),
-         readable_turns AS MATERIALIZED (
-             SELECT DISTINCT t.agent_id,t.turn_id,t.turn_index,t.terminal_kind,t.created_at,t.payload_json
-             FROM readable_states s
-             JOIN turn_records t
-               ON t.turn_id = CASE WHEN json_type(s.payload_json,'$.current_turn_id')='text'
-                                   THEN json_extract(s.payload_json,'$.current_turn_id') END
-              AND t.agent_id = s.agent_id
-             WHERE json_valid(t.payload_json)
-         )
-         INSERT INTO dispatch_memory_legacy_dispatches(agent_id,identity_incarnation,turn_id,source_message_id,turn_index)
-         SELECT s.agent_id,json_extract(i.payload_json,'$.incarnation'),t.turn_id,json_extract(s.payload_json,'$.current_execution_binding.source_message_id'),t.turn_index
-         FROM readable_states s
-         JOIN readable_identities i ON i.agent_id=s.agent_id
-         JOIN readable_turns t ON t.agent_id=s.agent_id AND t.turn_id=json_extract(s.payload_json,'$.current_turn_id')
-         JOIN messages m ON m.agent_id=s.agent_id AND m.evidence_id=json_extract(s.payload_json,'$.current_execution_binding.source_message_id')
-         WHERE i.status IN ('active','deleting')
-         AND json_extract(i.payload_json,'$.agent_id')=i.agent_id
-         AND json_extract(i.payload_json,'$.status')=i.status
-         AND json_extract(i.payload_json,'$.incarnation')>0
-         AND json_type(s.payload_json,'$.current_execution_binding')='object'
-         AND json_type(s.payload_json,'$.current_execution_binding.turn_id')='text'
-         AND json_type(s.payload_json,'$.current_execution_binding.source_message_id')='text'
-         AND json_type(s.payload_json,'$.current_turn_id')='text'
-         AND json_extract(s.payload_json,'$.current_execution_binding.turn_id')=t.turn_id
-         AND json_extract(s.payload_json,'$.current_turn_id')=t.turn_id
-         AND t.turn_index=s.turn_index
-         AND json_extract(s.payload_json,'$.turn_index')=s.turn_index
-         AND s.current_run_id IS NULL
-         AND json_extract(s.payload_json,'$.current_run_id') IS NULL
-         AND t.terminal_kind IS NOT NULL
-         AND json_type(t.payload_json,'$.terminal')='object'
-         AND (m.turn_id IS NULL OR m.turn_id=t.turn_id)
-         AND (EXISTS(SELECT 1 FROM json_each(json_extract(t.payload_json,'$.input_message_ids')) WHERE value=m.evidence_id)
-              OR json_extract(t.payload_json,'$.trigger.message_id')=m.evidence_id)
-         AND t.created_at < ?1
-         AND NOT EXISTS (SELECT 1 FROM dispatch_memory_checkpoints c WHERE c.agent_id=s.agent_id AND c.identity_incarnation=json_extract(i.payload_json,'$.incarnation') AND c.turn_id=t.turn_id)
-         AND NOT EXISTS (SELECT 1 FROM dispatch_memory_legacy_dispatches d WHERE d.agent_id=s.agent_id AND d.identity_incarnation=json_extract(i.payload_json,'$.incarnation') AND d.turn_id=t.turn_id)
-         AND NOT EXISTS (SELECT 1 FROM dispatch_memory_retired_handoffs r WHERE r.agent_id=s.agent_id AND r.identity_incarnation=json_extract(i.payload_json,'$.incarnation') AND r.turn_id=t.turn_id)",
-        params![applied_at],
+    // One row per agent addresses the dispatch; without one there is nothing
+    // to prove and no history has to be read.
+    let mut candidates = tx.prepare(
+        "SELECT agent_id,
+                json_extract(payload_json,'$.current_turn_id'),
+                json_extract(payload_json,'$.current_execution_binding.source_message_id')
+         FROM agent_states
+         WHERE current_run_id IS NULL
+         -- CASE keeps json_valid ahead of the readers: SQLite does not promise
+         -- WHERE-term order, and one corrupt payload must not fail the open.
+         AND CASE WHEN json_valid(payload_json) THEN
+             json_type(payload_json,'$.current_execution_binding')='object'
+             AND json_type(payload_json,'$.current_execution_binding.turn_id')='text'
+             AND json_type(payload_json,'$.current_execution_binding.source_message_id')='text'
+             AND json_type(payload_json,'$.current_turn_id')='text'
+             AND json_extract(payload_json,'$.current_execution_binding.turn_id')=json_extract(payload_json,'$.current_turn_id')
+             AND json_extract(payload_json,'$.current_run_id') IS NULL
+             ELSE 0 END",
     )?;
+    let candidates = candidates
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let mut inserted = 0;
+    for (agent_id, turn_id, source_message_id) in candidates {
+        inserted += tx.execute(
+            "WITH readable_states AS MATERIALIZED (
+                 SELECT agent_id,payload_json,current_run_id,turn_index
+                 FROM agent_states WHERE agent_id=?1 AND json_valid(payload_json)
+             ),
+             readable_identities AS MATERIALIZED (
+                 SELECT agent_id,status,payload_json
+                 FROM agent_identities WHERE agent_id=?1 AND json_valid(payload_json)
+             ),
+             readable_turns AS MATERIALIZED (
+                 SELECT agent_id,turn_id,turn_index,terminal_kind,created_at,payload_json
+                 FROM turn_records WHERE agent_id=?1 AND turn_id=?2 AND json_valid(payload_json)
+             )
+            INSERT INTO dispatch_memory_legacy_dispatches(agent_id,identity_incarnation,turn_id,source_message_id,turn_index)
+            SELECT s.agent_id,json_extract(i.payload_json,'$.incarnation'),t.turn_id,json_extract(s.payload_json,'$.current_execution_binding.source_message_id'),t.turn_index
+            FROM readable_states s
+            JOIN readable_identities i ON i.agent_id=s.agent_id
+            JOIN readable_turns t ON t.agent_id=s.agent_id AND t.turn_id=?2
+            JOIN messages m ON m.agent_id=s.agent_id AND m.evidence_id=?3
+            WHERE s.agent_id=?1
+            AND i.status IN ('active','deleting')
+            AND json_extract(i.payload_json,'$.agent_id')=i.agent_id
+            AND json_extract(i.payload_json,'$.status')=i.status
+            AND json_extract(i.payload_json,'$.incarnation')>0
+            AND json_type(s.payload_json,'$.current_execution_binding')='object'
+            AND json_type(s.payload_json,'$.current_execution_binding.turn_id')='text'
+            AND json_type(s.payload_json,'$.current_execution_binding.source_message_id')='text'
+            AND json_type(s.payload_json,'$.current_turn_id')='text'
+            AND json_extract(s.payload_json,'$.current_execution_binding.turn_id')=t.turn_id
+            AND json_extract(s.payload_json,'$.current_turn_id')=t.turn_id
+            AND t.turn_index=s.turn_index
+            AND json_extract(s.payload_json,'$.turn_index')=s.turn_index
+            AND s.current_run_id IS NULL
+            AND json_extract(s.payload_json,'$.current_run_id') IS NULL
+            AND t.terminal_kind IS NOT NULL
+            AND json_valid(t.payload_json)
+            AND json_type(t.payload_json,'$.terminal')='object'
+            AND (m.turn_id IS NULL OR m.turn_id=t.turn_id)
+            AND (EXISTS(SELECT 1 FROM json_each(json_extract(t.payload_json,'$.input_message_ids')) WHERE value=m.evidence_id)
+                 OR json_extract(t.payload_json,'$.trigger.message_id')=m.evidence_id)
+            AND t.created_at < ?4
+            AND NOT EXISTS (SELECT 1 FROM dispatch_memory_checkpoints c WHERE c.agent_id=s.agent_id AND c.identity_incarnation=json_extract(i.payload_json,'$.incarnation') AND c.turn_id=t.turn_id)
+            AND NOT EXISTS (SELECT 1 FROM dispatch_memory_legacy_dispatches d WHERE d.agent_id=s.agent_id AND d.identity_incarnation=json_extract(i.payload_json,'$.incarnation') AND d.turn_id=t.turn_id)
+            AND NOT EXISTS (SELECT 1 FROM dispatch_memory_retired_handoffs r WHERE r.agent_id=s.agent_id AND r.identity_incarnation=json_extract(i.payload_json,'$.incarnation') AND r.turn_id=t.turn_id)",
+        params![agent_id, turn_id, source_message_id, applied_at],
+    )?;
+    }
     Ok(inserted)
 }
 
