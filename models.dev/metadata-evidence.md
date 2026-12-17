@@ -5,6 +5,34 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Capacity review: 2026-12-18
+
+Pinned models.dev SHA-256
+`bb87de6a905d39cd702d0894dd64ddf65b738c309460891e5109c811c3c1ac3a`.
+Review the [endpoint decisions](endpoint-review.md#2026-12-18-endpoint-review)
+separately from the isolated refresh proposals. Coverage: 605 → 606 routes
+(one addition). The supplement ledger stays at 61 models and 17 routes.
+
+- `dashscope@default/deepseek-v4.1-flash-1214`: the official general-API page
+  publishes 1,000,000 context and 393,216 maximum output, and the updated
+  Anthropic-compatible Messages page lists the model. The route uses its own
+  393,216 ceiling and description while context, reasoning and image input
+  come from the shared entry that matches both endpoints. Default output and
+  effort controls stay unset, and coding plans stay unregistered.
+- `xai@default/grok-imagine-image-quality` stays as a reviewed compatibility
+  alias: xAI release notes still redirect the retired slug to
+  `grok-imagine-image-2.0` with `quality: "low"`, with unchanged request and
+  response shapes. The missing upstream record is not removal evidence.
+- `openai@default/gpt-image-2` stays until its February 10, 2027 shutdown
+  (deprecated November 10, 2026). Moonshot's three deprecated legacy routes
+  (`kimi-k2.6`, `kimi-k2.7-code`, `kimi-k2.7-code-highspeed`) stay pending an
+  exact late-December date. OpenCode Go's `deepseek-v4.1-flash-fast` and
+  `muse-ember-1.1` are deferred because a reviewed opt-in adds both default
+  and messages shells.
+- The `openai/gpt-realtime-2.1` MissingUpstream draft, the 13 drafted
+  supplement entries and retained-entry drift are declined without new
+  endpoint evidence; the previous review decisions are preserved.
+
 ## Capacity review: 2026-12-17
 
 Pinned models.dev SHA-256

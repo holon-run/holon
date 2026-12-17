@@ -1949,6 +1949,7 @@ fn dashscope_plan_providers_share_canonical_models_with_exact_routes() {
         "dashscope@token-plan/glm-5.2",
         "dashscope@token-plan/glm-5.3",
         "dashscope@token-plan/MiniMax-M2.5",
+        "dashscope@default/deepseek-v4.1-flash-1214",
         "dashscope@coding-plan/qwen3-coder-plus",
         "dashscope@coding-plan/glm-5",
         "dashscope@coding-plan/kimi-k2.5",
@@ -2020,12 +2021,33 @@ fn dashscope_plan_providers_share_canonical_models_with_exact_routes() {
     assert_eq!(december.max_output_tokens_upper_limit, Some(384_000));
     assert!(december.reasoning_effort_options.is_empty());
 
-    for endpoint in ["default", "coding-plan", "coding-plan-intl"] {
+    for endpoint in ["coding-plan", "coding-plan-intl"] {
         assert_no_plan_fallback(
             &catalog,
             &format!("dashscope@{endpoint}/deepseek-v4.1-flash-1214"),
         );
     }
+
+    let general = catalog.resolve_route_policy(
+        &ModelRouteRef::parse("dashscope@default/deepseek-v4.1-flash-1214").unwrap(),
+        &HashMap::new(),
+        &HashMap::new(),
+        None,
+        &base_context(),
+        8_192,
+    );
+    assert_eq!(general.context_window_tokens, Some(1_000_000));
+    assert_eq!(general.max_output_tokens_upper_limit, Some(393_216));
+    assert!(general.capabilities.image_input);
+    assert!(general.capabilities.supports_reasoning);
+    assert!(general.capabilities.agent_turn);
+    assert!(general.reasoning_effort_options.is_empty());
+    assert!(
+        general.description.starts_with("DashScope Beijing general"),
+        "{}",
+        general.description
+    );
+    assert_eq!(general.source, ModelMetadataSource::ConservativeBuiltin);
 }
 
 fn assert_no_plan_fallback(catalog: &BuiltInModelCatalog, unsupported: &str) {
