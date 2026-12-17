@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "issue": "holon-run/holon#5478",
+  "packageName": "@holon-run/agentinbox-plugin-feishu",
+  "packageVersion": "0.1.0",
+  "binName": "agentinbox-feishu-mcp",
+  "contractVersion": 1,
+  "consumptionMode": "exclusive_single_consumer",
+  "recoveryMode": "live_only",
+  "sourceRepository": "https://github.com/holon-run/agentinbox",
+  "sourceDirectory": "plugins/feishu-mcp",
+  "sourceBranch": "main",
+  "sourceTag": "feishu-mcp-v0.1.0",
+  "sourceCommit": "fdc95ce5d2723848e29c34edf08100806c1d509e",
+  "registry": "https://registry.npmjs.org",
+  "tarballUrl": "https://registry.npmjs.org/@holon-run/agentinbox-plugin-feishu/-/agentinbox-plugin-feishu-0.1.0.tgz",
+  "integrity": "sha512-e92eWsB/vGuV/rayiuctDE7NdugSqQxrO4S4jKjW0dmeYZzgcDS8JC/+iub+4VpG2Fn3fK0tX325YCQgIaZu1Q==",
+  "integrityStatus": "locked",
+  "lockfile": "package-lock.json",
+  "binEnv": "HOLON_TEST_FEISHU_MCP_BIN",
+  "trustAnchorNote": "package-lock.json sha512 integrity hashes are the trust anchor; sourceTag/sourceCommit are informational provenance metadata.",
+  "presetCoordinationNote": "Aligned with #5461 official npm package name @holon-run/agentinbox-plugin-feishu; Registry protocol and runtime preset pin remain owned by #5461."
+}

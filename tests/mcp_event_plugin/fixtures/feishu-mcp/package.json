@@ -1,0 +1,8 @@
+{
+  "name": "holon-feishu-plugin-integration-env",
+  "private": true,
+  "description": "Standalone exact-version npm install manifest for Holon Feishu MCP plugin integration tests (#5478).",
+  "dependencies": {
+    "@holon-run/agentinbox-plugin-feishu": "0.1.0"
+  }
+}
