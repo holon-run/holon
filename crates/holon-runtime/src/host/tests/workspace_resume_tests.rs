@@ -173,6 +173,9 @@ impl Stop {
             .begin_public_agent_deletion(&child.agent_id, false, "operator")
             .await
             .unwrap();
+        // Workspace resume belongs to legacy (pre-v142) jobs. Versioned jobs
+        // hand off workspace authority atomically and complete without parking.
+        super::use_legacy_deletion_policy(&host, &initial.deletion_id);
         host.execute_deletion_job(initial.clone())
             .await
             .unwrap_err();

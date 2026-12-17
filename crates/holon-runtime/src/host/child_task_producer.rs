@@ -1327,8 +1327,13 @@ mod tests {
             "parent-first probe: {parent_first:#}"
         );
         assert_eq!(read_child_terminal_receipt(db, &f.nonce)?, f.receipt);
+        let job = db
+            .agent_deletions()
+            .latest_for_agent(&f.child.agent_id)?
+            .context("child deletion job absent")?;
         // The approved child owns the complete receipt purge.
         settle_execution(db, &f.child.agent_id, f.child.incarnation, Utc::now())?;
+        crate::runtime_db::agent_deletion_cleanup::handoff::transfer_fixture(db, &job)?;
         purge_private_history(db, &f.child.agent_id, f.child.incarnation, Utc::now())?;
         let remaining: u64 = db.connection()?.query_row(
             "SELECT COUNT(*) FROM input_mutation_receipts WHERE command_nonce=?1",
@@ -1348,10 +1353,6 @@ mod tests {
                 .incarnation,
             parent_identity.incarnation
         );
-        let job = db
-            .agent_deletions()
-            .latest_for_agent(&f.child.agent_id)?
-            .context("child deletion job absent")?;
         let (_, completed) = db.agent_deletions().finalize(&job)?;
         assert_eq!(completed.status, AgentDeletionStatus::Completed);
         // After the child purge the shared gate no longer pins the parent side.

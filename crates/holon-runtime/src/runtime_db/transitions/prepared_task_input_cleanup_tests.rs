@@ -128,7 +128,7 @@ fn setup_terminal(f: &Fixture, id: &str, deleting: bool) -> Result<TaskTransitio
 fn operator_delete(f: &Fixture, at: chrono::DateTime<Utc>) -> Result<()> {
     let identity = f.db.agent_identities().latest(&f.scope.agent_id)?.unwrap();
     f.db.transaction(|tx| {
-        repositories::ensure_agent_deletion_at_tx(
+        let (_, job, _) = repositories::ensure_agent_deletion_at_tx(
             tx,
             &repositories::AgentDeletionRequest {
                 agent_id: f.scope.agent_id.clone(),
@@ -143,9 +143,12 @@ fn operator_delete(f: &Fixture, at: chrono::DateTime<Utc>) -> Result<()> {
         )?;
         // Seed a pre-handoff operator deletion job so late TaskResult settlement
         // stays distinguishable from `parent_cleanup` admission fencing (#5464).
+        // These fixtures pin the pre-v142 legacy operator-deletion policy,
+        // which preserved an original admitted Task's terminal producer.
+        // Versioned jobs fence work admission through deletion_handoffs.
         tx.execute(
-            "DELETE FROM deletion_handoffs WHERE agent_id=?1",
-            [&f.scope.agent_id],
+            "DELETE FROM deletion_handoffs WHERE deletion_id=?1",
+            [job.deletion_id.as_str()],
         )?;
         Ok(())
     })

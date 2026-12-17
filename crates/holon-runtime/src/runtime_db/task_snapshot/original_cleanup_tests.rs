@@ -135,6 +135,12 @@ fn deleting_admitted_task_first_result_and_sparse_ack_share_original_transaction
         assert!(created);
         assert_eq!(identity.status, AgentRegistryStatus::Deleting);
         assert_eq!(job.mode, crate::types::AgentDeletionMode::Delete);
+        // Legacy operator deletion keeps the original terminal-producer rule;
+        // versioned jobs fence work admission through deletion_handoffs.
+        tx.execute(
+            "DELETE FROM deletion_handoffs WHERE deletion_id=?1",
+            [&job.deletion_id],
+        )?;
         tx.execute(
             "DELETE FROM agent_states WHERE agent_id=?1",
             [&scope().agent_id],
