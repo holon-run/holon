@@ -6,6 +6,7 @@ import type { RuntimeCitation, WorkspaceFileLocation, ResolvedFileLocation } fro
 import { collectMarkdownReferences, remarkFileReferences } from "./file-references/markdown";
 import { useFileIdentity, useReferences } from "./file-references/use-references";
 import { filePreviewUrl, parseCodeLineFragment, type FileTarget } from "./file-references/references";
+import { normalizeTexDelimiters, rehypeHolonKatex, remarkHolonMath } from "./markdown-math";
 import { remarkHolonGfm } from "./remark-holon-gfm";
 
 interface MarkdownContentProps {
@@ -195,7 +196,7 @@ const markdownComponents: Components = {
 function MarkdownContentView({ text, citations, compact = false, baseFile, fragment, onFragmentChange, onOpenFile }: MarkdownContentProps) {
   const baseKey = JSON.stringify(baseFile);
   const base = useMemo(() => baseFile, [baseKey]);
-  const visibleText = useMemo(() => stripOpenAiCitationSentinels(text), [text]);
+  const visibleText = useMemo(() => normalizeTexDelimiters(stripOpenAiCitationSentinels(text)), [text]);
   const references = useMemo(() => collectMarkdownReferences(visibleText, base), [visibleText, base]);
   const { results } = useReferences(references);
   const prefix = `${useId()}-`;
@@ -252,7 +253,8 @@ function MarkdownContentView({ text, citations, compact = false, baseFile, fragm
       {fragmentError ? <p role="status" className="inspector-muted">{fragmentError}</p> : null}
       <MarkdownReferenceContext.Provider value={renderReference}>
         <ReactMarkdown
-          remarkPlugins={[remarkHolonGfm, [remarkFileReferences, { base, prefix }]]}
+          remarkPlugins={[remarkHolonGfm, [remarkFileReferences, { base, prefix }], remarkHolonMath]}
+          rehypePlugins={[rehypeHolonKatex]}
           components={markdownComponents}
         >
           {visibleText}
