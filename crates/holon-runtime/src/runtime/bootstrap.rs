@@ -1098,6 +1098,8 @@ impl RuntimeHandle {
                 #[cfg(test)]
                 claim_snapshot_before_commit: StdMutex::new(None),
                 #[cfg(test)]
+                bootstrap_inactive_queue_before_commit: StdMutex::new(None),
+                #[cfg(test)]
                 terminal_tool_interjection_checkpoint:
                     super::TerminalToolInterjectionCheckpoint::default(),
                 #[cfg(test)]

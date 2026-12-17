@@ -495,6 +495,8 @@ impl RuntimeHost {
                 #[cfg(test)]
                 clock_recovery_dispatch_gates: Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
+                bootstrap_inactive_queue_before_commit_hooks: Mutex::new(BTreeMap::new()),
+                #[cfg(test)]
                 startup_recovery_agent_timeout_override: Mutex::new(None),
                 #[cfg(any(
                     all(test, any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b")),

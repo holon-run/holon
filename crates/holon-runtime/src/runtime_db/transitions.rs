@@ -47,10 +47,12 @@ impl OriginalChildTaskWriteProof<'_, '_, '_, '_> {
 }
 pub use prepared_input::WorkCommandLane;
 pub(crate) use prepared_input::{
-    ExternalTriggerMutationOutcome, InputMutationExecution, OriginalChildStatusSelection,
-    OriginalTaskCleanupView, PreparedExternalTriggerTransition, PreparedInputTransition,
-    PreparedQueueTransition, PreparedSupervisedInvocationAdmission, PreparedTaskBaselines,
-    PreparedTaskTransition, PreparedTimerTransition, TerminalSettlementFence, TimerMutationOutcome,
+    ExternalTriggerMutationOutcome, InactiveQueueExecutionBinding, InputMutationExecution,
+    OriginalChildStatusSelection, OriginalTaskCleanupView, PreparedExternalTriggerTransition,
+    PreparedInputTransition, PreparedQueueTransition, PreparedSupervisedInvocationAdmission,
+    PreparedTaskBaselines, PreparedTaskTransition, PreparedTimerTransition,
+    TerminalSettlementFence, TimerMutationOutcome,
+    BOOTSTRAP_INACTIVE_QUEUE_EXECUTION_BINDING_CONFLICT_RECORD_TYPE,
 };
 pub(crate) use prepared_task_result::{PreparedTaskResultTransition, TaskResultOperation};
 

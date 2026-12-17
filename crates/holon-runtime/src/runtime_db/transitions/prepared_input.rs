@@ -745,6 +745,22 @@ impl WorkCommandLane {
 const RECEIPTLESS_COMMAND_DIGEST: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
+pub(crate) const BOOTSTRAP_INACTIVE_QUEUE_EXECUTION_BINDING_CONFLICT_RECORD_TYPE: &str =
+    "bootstrap_inactive_queue_execution_binding";
+
+/// Expected original execution binding captured from the interrupted state
+/// during preparation for the bootstrap inactive-queue memory branch.
+/// Transient in-memory commit guard only: never persisted and never alters the
+/// canonical command digest or receipt protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InactiveQueueExecutionBinding {
+    pub(crate) scope: InputEvidenceScope,
+    pub(crate) turn_index: u64,
+    pub(crate) turn_id: String,
+    pub(crate) source_message_id: String,
+    pub(crate) activation_id: String,
+}
+
 /// Deliberately not Clone: the owned command is not copied into its receipt or
 /// witness. The witness retains only descriptor + original-attempt completion.
 #[derive(Debug)]
@@ -759,11 +775,25 @@ pub(crate) struct PreparedInputTransition {
     auto_base_descriptor: Option<PreparedInputMutation>,
     task_bases: Vec<PreparedTaskBaseline>,
     work_command_lane: Option<WorkCommandLane>,
+    inactive_queue_execution_binding: Option<InactiveQueueExecutionBinding>,
 }
 impl PreparedInputTransition {
     pub(crate) fn with_work_command_lane(mut self, lane: Option<WorkCommandLane>) -> Self {
         self.work_command_lane = lane;
         self
+    }
+
+    pub(crate) fn with_inactive_queue_execution_binding(
+        mut self,
+        expected: InactiveQueueExecutionBinding,
+    ) -> Self {
+        self.inactive_queue_execution_binding = Some(expected);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_inactive_queue_execution_binding(&self) -> bool {
+        self.inactive_queue_execution_binding.is_some()
     }
     /// Only the original typed Queue ACK can carry this read-only observation.
     pub(crate) fn stopped_provider_pause_ack(&self) -> Option<StoppedProviderPauseAck<'_>> {
@@ -1233,6 +1263,7 @@ impl PreparedInputTransition {
             auto_base_descriptor: None,
             task_bases: Vec::new(),
             work_command_lane: None,
+            inactive_queue_execution_binding: None,
         })
     }
     pub(crate) fn with_original_dispatch_claim(
@@ -1376,6 +1407,27 @@ impl PreparedInputTransition {
                 .map(|turn| turn.turn_id.as_str()),
             _ => None,
         }
+    }
+
+    /// Bootstrap cleared the physical run, not the original dispatch address.
+    /// Only its exact retained Dequeued claim may finish that historical seed.
+    pub(crate) fn inactive_queue_memory_binding(
+        &self,
+        state: &AgentState,
+    ) -> Option<InactiveQueueExecutionBinding> {
+        if state.id != self.primary_scope.agent_id {
+            return None;
+        }
+        let turn_id = self.inactive_queue_memory_turn_id(state)?;
+        let binding = state.current_execution_binding.as_ref()?;
+        let activation_id = binding.activation_id.as_deref()?;
+        Some(InactiveQueueExecutionBinding {
+            scope: self.primary_scope.clone(),
+            turn_index: state.turn_index,
+            turn_id: turn_id.to_owned(),
+            source_message_id: binding.source_message_id.clone(),
+            activation_id: activation_id.to_owned(),
+        })
     }
 
     /// Bootstrap cleared the physical run, not the original dispatch address.
@@ -1661,6 +1713,182 @@ impl PreparedInputTransition {
             anyhow::ensure!(
                 terminal_kind.as_deref() != Some("interrupted"),
                 "administratively interrupted dispatch requires original ended capability"
+            );
+        }
+        Ok(())
+    }
+
+    /// Validate that the canonical execution binding in `agent_states` still
+    /// matches the original interrupted attempt captured during preparation.
+    /// Runs only on an unseen first commit (after receipt replay check) inside
+    /// the commit transaction before any queue or memory write.
+    fn validate_inactive_queue_execution_binding_tx(
+        &self,
+        tx: &Transaction<'_>,
+        scope: &InputEvidenceScope,
+    ) -> Result<()> {
+        let Some(expected) = self.inactive_queue_execution_binding.as_ref() else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            expected.scope == *scope
+                && expected.scope == self.primary_scope
+                && expected.turn_index > 0
+                && expected.turn_index <= i64::MAX as u64
+                && !expected.turn_id.trim().is_empty()
+                && !expected.source_message_id.trim().is_empty()
+                && !expected.activation_id.trim().is_empty(),
+            "bootstrap inactive-queue memory expected execution binding is invalid"
+        );
+        let InputTransitionCommand::Queue(queue) = self.command.as_ref() else {
+            anyhow::bail!("bootstrap inactive-queue memory binding requires a Queue command");
+        };
+        let QueueMutation::CompareAndSet {
+            expected: expected_queue,
+            record: record_queue,
+        } = &queue.command.mutation
+        else {
+            anyhow::bail!("bootstrap inactive-queue memory binding requires Queue CAS");
+        };
+        let interrupts_original = queue.execution_protocol.commands.iter().any(|command| {
+            use crate::domain::execution_protocol::ExecutionProtocolCommand as Command;
+            match command {
+                Command::Interrupt(command) => command.attempt_id == expected.activation_id,
+                Command::Settle(command) => command.outcome.attempt_id == expected.activation_id,
+                _ => false,
+            }
+        });
+        anyhow::ensure!(
+            queue.command.operation == QueueOperation::Settle
+                && interrupts_original
+                && queue.command.agent_id == scope.agent_id
+                && expected_queue.agent_id == scope.agent_id
+                && record_queue.agent_id == scope.agent_id
+                && expected_queue.status == QueueEntryStatus::Dequeued
+                && expected_queue.message_id == expected.source_message_id
+                && record_queue.message_id == expected.source_message_id
+                && matches!(
+                    record_queue.status,
+                    QueueEntryStatus::Processed
+                        | QueueEntryStatus::Interrupted
+                        | QueueEntryStatus::Aborted
+                        | QueueEntryStatus::Quarantined
+                )
+                && queue.command.agent_state.is_none()
+                && queue.wait_transition.is_none()
+                && queue.wait_registration.is_none()
+                && queue.completion.is_none()
+                && queue.extra_wait_conditions.is_empty(),
+            "bootstrap inactive-queue memory command differs from expected execution binding"
+        );
+        if let Some(memory) = &self.memory {
+            let crate::runtime_db::dispatch_memory::DispatchMemoryIntent::Finish {
+                binding, ..
+            } = memory
+            else {
+                anyhow::bail!("bootstrap inactive-queue memory binding requires Finish intent");
+            };
+            anyhow::ensure!(
+                binding.scope() == expected.scope
+                    && binding.key().actual_dispatch_turn_id == expected.turn_id
+                    && binding.invocation().message_id == expected.source_message_id
+                    && binding.invocation().turn_index == expected.turn_index,
+                "bootstrap inactive-queue memory Finish differs from expected execution binding"
+            );
+        }
+        let identity_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT status, payload_json FROM agent_identities WHERE agent_id = ?1",
+                [&scope.agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (identity_status, identity_payload) =
+            identity_row.context("bootstrap inactive-queue memory identity missing")?;
+        let identity: crate::types::AgentIdentityRecord =
+            serde_json::from_str(&identity_payload)
+                .context("bootstrap inactive-queue memory identity corrupt")?;
+        anyhow::ensure!(
+            identity.agent_id == scope.agent_id
+                && identity.incarnation == scope.identity_incarnation
+                && serde_json::to_value(identity.status.clone())?.as_str()
+                    == Some(identity_status.as_str())
+                && matches!(
+                    identity.status,
+                    crate::types::AgentRegistryStatus::Active
+                        | crate::types::AgentRegistryStatus::Deleting
+                ),
+            "bootstrap inactive-queue memory original identity retired or replaced"
+        );
+        let state_row: Option<(String, i64, Option<String>, String)> = tx
+            .query_row(
+                "SELECT status, turn_index, current_run_id, payload_json FROM agent_states WHERE agent_id = ?1",
+                [&scope.agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let (col_status, col_turn_index, col_current_run_id, payload_json) =
+            state_row.context("bootstrap inactive-queue memory canonical State missing")?;
+        let col_turn_index = u64::try_from(col_turn_index)
+            .context("bootstrap inactive-queue memory canonical turn_index negative")?;
+        let actual: AgentState = serde_json::from_str(&payload_json)
+            .context("bootstrap inactive-queue memory canonical State corrupt")?;
+        anyhow::ensure!(
+            actual.id == scope.agent_id
+                && actual.turn_index == col_turn_index
+                && actual.current_run_id == col_current_run_id
+                && serde_json::to_value(&actual.status)?.as_str() == Some(col_status.as_str()),
+            "bootstrap inactive-queue memory canonical State columns and payload disagree"
+        );
+        anyhow::ensure!(
+            actual.turn_index >= expected.turn_index
+                && actual.turn_index <= i64::MAX as u64
+                && !actual
+                    .current_run_id
+                    .as_deref()
+                    .is_some_and(|id| id.trim().is_empty())
+                && !actual
+                    .current_turn_id
+                    .as_deref()
+                    .is_some_and(|id| id.trim().is_empty())
+                && (actual.turn_index > 0
+                    || (actual.current_turn_id.is_none()
+                        && actual.current_execution_binding.is_none())),
+            "bootstrap inactive-queue memory canonical execution state is invalid"
+        );
+        if let Some(binding) = actual.current_execution_binding.as_ref() {
+            anyhow::ensure!(
+                !binding.turn_id.trim().is_empty()
+                    && !binding.source_message_id.trim().is_empty()
+                    && !binding
+                        .activation_id
+                        .as_deref()
+                        .is_some_and(|id| id.trim().is_empty())
+                    && actual.current_turn_id.as_deref() == Some(binding.turn_id.as_str())
+                    && !(actual.current_run_id.is_none()
+                        && actual.turn_index == expected.turn_index
+                        && binding.activation_id.is_none()),
+                "bootstrap inactive-queue memory canonical execution binding is invalid"
+            );
+        }
+        let matches_original = actual.current_run_id.is_none()
+            && actual.turn_index == expected.turn_index
+            && actual.current_turn_id.as_deref() == Some(expected.turn_id.as_str())
+            && actual
+                .current_execution_binding
+                .as_ref()
+                .is_some_and(|binding| {
+                    binding.turn_id == expected.turn_id
+                        && binding.source_message_id == expected.source_message_id
+                        && binding.activation_id.as_deref() == Some(expected.activation_id.as_str())
+                });
+        if !matches_original {
+            return Err(
+                crate::runtime_db::RuntimeStateTransitionConflict::concurrent_mutation(
+                    BOOTSTRAP_INACTIVE_QUEUE_EXECUTION_BINDING_CONFLICT_RECORD_TYPE,
+                    &expected.turn_id,
+                )
+                .into(),
             );
         }
         Ok(())
@@ -3019,6 +3247,7 @@ impl RuntimeTransitionRepository<'_> {
                 });
             }
         }
+        prepared.validate_inactive_queue_execution_binding_tx(tx, scope)?;
         if let InputTransitionCommand::Queue(queue) = prepared.command.as_ref() {
             if let Some(fence) = queue.terminal_settlement_fence.as_deref() {
                 fence.validate_tx(tx, &queue.command)?;

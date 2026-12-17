@@ -828,11 +828,13 @@ pub(crate) fn lightweight_agent_list_waiting_reason(agent: &AgentState) -> Optio
 }
 
 /// Cloneable bootstrap outcome. The message stays the original displayed
-/// failure; only a certified local claim survives to `wait_for_bootstrap`.
+/// failure; certified local quarantine claims and typed inactive-queue
+/// execution-binding conflicts survive to `wait_for_bootstrap`.
 #[derive(Clone, Debug)]
 struct BootstrapFailure {
     message: String,
     quarantine: Option<AgentStartupQuarantine>,
+    conflict: Option<crate::runtime_db::RuntimeStateTransitionConflict>,
 }
 
 #[derive(Clone)]
@@ -944,6 +946,9 @@ struct RuntimeInner {
     #[cfg(test)]
     claim_snapshot_before_commit: StdMutex<Option<ClaimSnapshotHook>>,
     #[cfg(test)]
+    bootstrap_inactive_queue_before_commit:
+        StdMutex<Option<BootstrapInactiveQueueBeforeCommitHook>>,
+    #[cfg(test)]
     terminal_tool_interjection_checkpoint: TerminalToolInterjectionCheckpoint,
     #[cfg(test)]
     queued_message_projection_checkpoint: StdMutex<Option<Arc<TransitionTestCheckpoint>>>,
@@ -955,6 +960,11 @@ struct RuntimeInner {
     transition_notifications_checkpoint: StdMutex<Option<Arc<TransitionTestCheckpoint>>>,
     transition_warnings: StdMutex<Vec<PostCommitWarning>>,
 }
+
+#[cfg(test)]
+pub(crate) type BootstrapInactiveQueueBeforeCommitHook = Arc<
+    dyn Fn(&RuntimeDb, &resident_input_evidence::InputEvidenceScope) -> Result<()> + Send + Sync,
+>;
 
 #[cfg(test)]
 type ClaimSnapshotHook = Box<
@@ -9245,13 +9255,103 @@ impl RuntimeHandle {
     fn complete_bootstrap(&self, result: &Result<()>, quarantine: Option<AgentStartupQuarantine>) {
         let result = match result {
             Ok(()) => Ok(()),
-            Err(error) => Err(BootstrapFailure {
-                message: error.to_string(),
-                quarantine,
-            }),
+            Err(error) => {
+                let conflict = if quarantine.is_none()
+                    && crate::runtime_db::persistence_certainty(error)
+                        != Some(crate::runtime_db::PersistenceCertainty::Indeterminate)
+                {
+                    error
+                        .chain()
+                        .find_map(|source| {
+                            source.downcast_ref::<crate::runtime_db::RuntimeStateTransitionConflict>()
+                        })
+                        .filter(|conflict| {
+                            conflict.retryable()
+                                && conflict.domain()
+                                    == crate::runtime_db::transitions::BOOTSTRAP_INACTIVE_QUEUE_EXECUTION_BINDING_CONFLICT_RECORD_TYPE
+                        })
+                        .cloned()
+                } else {
+                    None
+                };
+                Err(BootstrapFailure {
+                    message: error.to_string(),
+                    quarantine,
+                    conflict,
+                })
+            }
         };
         *self.inner.bootstrap_result.lock().unwrap() = Some(result);
         self.inner.bootstrap_notify.notify_waiters();
+    }
+
+    pub(crate) fn bootstrap_failed(&self) -> bool {
+        matches!(
+            self.inner.bootstrap_result.lock().unwrap().as_ref(),
+            Some(Err(_))
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) async fn seed_started_dispatch_turn_for_test(
+        &self,
+        message: MessageEnvelope,
+    ) -> Result<(MessageEnvelope, String)> {
+        let message = self.enqueue(message).await?;
+        let scheduler_executor::RunLoopPoll::Message(scheduled) =
+            scheduler_executor::SchedulerDecisionExecutor::new(self)
+                .poll()
+                .await?
+        else {
+            anyhow::bail!("seeded fixture message was not claimed");
+        };
+        self.begin_dispatch_turn(
+            &scheduled.message,
+            None,
+            None,
+            scheduled
+                .dispatch_plan
+                .execution_admission_provenance
+                .clone(),
+            &scheduled.dispatch_plan.prior_closure,
+        )
+        .await?;
+        let turn_id = self
+            .agent_state()
+            .await?
+            .current_turn_id
+            .context("seeded started turn id missing")?;
+        Ok((message, turn_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bootstrap_inactive_queue_before_commit_hook_for_test(
+        &self,
+        hook: Option<BootstrapInactiveQueueBeforeCommitHook>,
+    ) {
+        *self
+            .inner
+            .bootstrap_inactive_queue_before_commit
+            .lock()
+            .unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_bootstrap_inactive_queue_before_commit_hook_for_test(
+        &self,
+        scope: &resident_input_evidence::InputEvidenceScope,
+    ) -> Result<()> {
+        let hook = self
+            .inner
+            .bootstrap_inactive_queue_before_commit
+            .lock()
+            .unwrap()
+            .clone();
+        if let Some(hook) = hook {
+            hook(&self.inner.runtime_db, scope)?;
+        }
+        Ok(())
     }
 
     pub async fn wait_for_bootstrap(&self) -> Result<()> {
@@ -9260,9 +9360,15 @@ impl RuntimeHandle {
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Some(result) = self.inner.bootstrap_result.lock().unwrap().clone() {
-                return result.map_err(|failure| match failure.quarantine {
-                    Some(claim) => anyhow::Error::new(claim),
-                    None => anyhow!("runtime bootstrap failed: {}", failure.message),
+                return result.map_err(|failure| {
+                    if let Some(claim) = failure.quarantine {
+                        anyhow::Error::new(claim)
+                    } else if let Some(conflict) = failure.conflict {
+                        anyhow::Error::new(conflict)
+                            .context(format!("runtime bootstrap failed: {}", failure.message))
+                    } else {
+                        anyhow!("runtime bootstrap failed: {}", failure.message)
+                    }
                 });
             }
             notified.await;
