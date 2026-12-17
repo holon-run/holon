@@ -132,7 +132,9 @@ custom` to register an instance from an imported package.
    profile, and no agent binding.
 2. **Configure credentials if required** in the host credential store.
    A `bearer` package requires a `bearer_token` profile with only a token,
-   not Basic, OAuth, extra fields, custom headers, or a target binding.
+   not Basic, OAuth, extra fields, or custom headers. A legacy target binding
+   may remain on the profile; only the verified package determines the request
+   target and mapping. Retries never write package templates to the store.
    A `none` package must not reference a profile.
    For `basic` and `headers`, use an `api_key` profile containing the requested
    values. The host checks the complete declaration against the pinned
@@ -183,8 +185,9 @@ never falls back to the catalog origin and never re-downloads implicitly.
   unchanged and no half-installed target version behind.
 - HTTP previews display both targets and auth mappings. Changes alone do not
   require extra confirmation or replacing the instance's profile ID. The ID
-  must be explicitly supplied if absent and required, and the values must
-  satisfy the new declaration. Anonymous targets drop the reference. As before,
+  must be explicitly supplied if required and the current profile is missing
+  or incompatible. Preview flags this as `confirmations_required.credential`;
+  commit rechecks the values under lock. Anonymous targets drop the reference. As before,
   every new operation an existing binding would cover — including operations
   covered by a wildcard grant — must be confirmed item by item.
 - A rejected confirmation, a failed verification, or a concurrent change

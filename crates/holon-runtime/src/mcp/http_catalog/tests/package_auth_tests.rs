@@ -190,6 +190,57 @@ async fn package_auth_uses_the_verified_mapping_across_targets_or_sends_nothing(
 }
 
 #[tokio::test]
+async fn package_header_refresh_preserves_shared_profile_after_rotation() -> anyhow::Result<()> {
+    let (home, host) = crate::runtime::http_test_support::test_host();
+    let home = home.path();
+    let binding = |name| {
+        json!({"type":"headers","fields":[{"name":"key","sensitive":true}],
+        "headers":[{"name":name,"template":"{{key}}"}]})
+    };
+    install_auth(
+        home,
+        "https://billing.example.test",
+        binding("X-Package"),
+        json!([]),
+    )?;
+    let instance = serde_json::from_value(json!({
+        "transport":"package","source":"official","id":"billing","version":"1.0.0",
+        "credential_profile":PROFILE_ID
+    }))?;
+    let path = holon_config::credential_store_path(home);
+    for legacy in [false, true] {
+        let mut profile = json!({"kind":"api_key","fields":{"key":"before"}});
+        if legacy {
+            profile["headers"] = json!({"x-legacy":"{{key}}"});
+            profile["http_binding"] = json!({"target":"https://old.example.test",
+                "auth":binding("X-Legacy")});
+        }
+        write_profile(home, serde_json::from_value(profile.clone())?)?;
+        let lock = host.inner.mcp_host.credential_lock.clone();
+        let (ClientAuth::Managed(credentials), _) =
+            schema_http_auth(home, "demo", &instance, lock).await?
+        else {
+            anyhow::bail!("missing managed package credentials");
+        };
+        let provider = credentials.provider().expect("lazy package credentials");
+        let first = provider.credentials().await?;
+        profile["fields"]["key"] = json!("after");
+        write_profile(home, serde_json::from_value(profile)?)?;
+        let stored = fs::read(&path)?;
+        let retry = provider.credentials().await?;
+        assert_ne!(first.headers, retry.headers);
+        assert_eq!(
+            retry.headers,
+            [("x-package".to_owned(), "after".to_owned())]
+        );
+        provider.on_refresh(&retry).await?;
+        assert!(fs::read(&path)? == stored);
+        assert_eq!(provider.credentials().await?.headers, retry.headers);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn package_credentials_reject_mismatches_before_requests_and_follow_rotation(
 ) -> anyhow::Result<()> {
     let (home, host) = crate::runtime::http_test_support::test_host();
@@ -268,8 +319,10 @@ async fn package_credentials_reject_mismatches_before_requests_and_follow_rotati
         anyhow::bail!("missing managed package credentials");
     };
     let provider = credentials.provider().expect("lazy package credentials");
+    let stale = provider.credentials().await?;
     profile.material = "rotated".into();
     write_profile(home, profile.clone())?;
+    provider.on_refresh(&stale).await?;
     assert_eq!(
         provider.credentials().await?.token.as_deref(),
         Some("rotated")

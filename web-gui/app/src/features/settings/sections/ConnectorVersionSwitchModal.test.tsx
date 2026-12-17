@@ -925,6 +925,25 @@ describe("ConnectorVersionSwitchModal", () => {
     expect(modal.button("Confirm and switch").disabled).toBe(false);
   });
 
+  it("blocks retaining an incompatible ID even when cached metadata still looks compatible", async () => {
+    const modal = await mountModal({
+      connector: () => connectorDetail({ credentialProfile: "billing-bearer" }),
+      onSwitch: () => ({
+        body: {
+          committed: false,
+          ...switchDiffBody({ auth_change: null, newly_covered_operations: [] }),
+          confirmations_required: { target: false, auth: false, credential: true, allow_operations: [] },
+        },
+      }),
+    });
+    await modal.click("Preview changes");
+    expect(modal.container.textContent).not.toContain("Keep current profile");
+    expect(modal.container.querySelector('option[value="billing-bearer"]')).toBeNull();
+    expect(modal.button("Confirm and switch").disabled).toBe(true);
+    await modal.selectOption("billing-bearer-v2");
+    expect(modal.button("Confirm and switch").disabled).toBe(false);
+  });
+
   it("rejects a same-type switch between unsupported auth versions even without an auth change", async () => {
     const modal = await mountModal({
       connector: () => connectorDetail({ credentialProfile: null }),

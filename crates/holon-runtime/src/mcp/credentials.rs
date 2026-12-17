@@ -92,7 +92,7 @@ impl HolonMcpCredentialProvider {
                 })?;
             store.profiles.get(&profile_id).cloned()
         };
-        let mut profile = profile
+        let profile = profile
             .filter(CredentialProfileFile::is_configured)
             .ok_or_else(|| {
                 CredentialError::Message(format!(
@@ -100,7 +100,9 @@ impl HolonMcpCredentialProvider {
                 ))
             })?;
         let incompatible = match &self.purpose {
-            ProfilePurpose::Package(package) => package.lock.prepare_profile(&mut profile).is_err(),
+            ProfilePurpose::Package(package) => {
+                package.lock.validate_credential(Some(&profile)).is_err()
+            }
             ProfilePurpose::Mcp => profile.http_binding.is_some(),
             ProfilePurpose::InspectHttp => false,
             ProfilePurpose::LegacyHttp => {
@@ -379,7 +381,15 @@ fn managed_from_profile(
 #[async_trait]
 impl CredentialProvider for HolonMcpCredentialProvider {
     async fn credentials(&self) -> Result<ManagedCredentials, CredentialError> {
-        let profile = self.load_and_refresh_profile().await?;
+        let mut profile = self.load_and_refresh_profile().await?;
+        // Package mappings belong to this request, never to the shared profile.
+        if let ProfilePurpose::Package(package) = &self.purpose {
+            if !package.lock.is_mcp() {
+                profile.headers = package.lock.http_header_templates().map_err(|_| {
+                    CredentialError::Message("invalid package header mapping".into())
+                })?;
+            }
+        }
         managed_from_profile(&profile)
     }
 
@@ -389,6 +399,11 @@ impl CredentialProvider for HolonMcpCredentialProvider {
         let mut profile = self.load_profile(&pending).await?;
         if pending.contains_key(&self.profile_id) {
             return Err(CredentialError::Message("credential reload pending".into()));
+        }
+        // HTTP packages use static material. A retry observed a store rotation,
+        // not an OAuth refresh; never write the observed snapshot back.
+        if matches!(&self.purpose, ProfilePurpose::Package(package) if !package.lock.is_mcp()) {
+            return Ok(());
         }
         if let Some(token) = credentials
             .token

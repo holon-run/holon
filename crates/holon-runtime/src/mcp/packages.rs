@@ -1638,13 +1638,8 @@ impl PackageLock {
         }
     }
 
-    /// Apply HTTP templates to this read only; MCP uses its own slot mapping.
-    pub(super) fn prepare_profile(&self, profile: &mut CredentialProfileFile) -> Result<()> {
-        self.validate_credential(Some(profile))?;
-        if !self.is_mcp() {
-            profile.headers = http_auth_templates(self.declaration()?)?;
-        }
-        Ok(())
+    pub(super) fn http_header_templates(&self) -> Result<BTreeMap<String, String>> {
+        http_auth_templates(self.declaration()?)
     }
 
     /// Version-local relative path of a catalog file entry.

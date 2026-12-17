@@ -448,6 +448,15 @@ async fn package_credentials_are_checked_on_save_and_switch() {
     let (status, _) = save.await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(fs::read(config_path).unwrap(), before);
+    let (status, plan) = request_json(
+        &app,
+        "POST",
+        &format!("{url}/upgrade"),
+        Some(r#"{"to":"2.0.0"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["confirmations_required"]["credential"], true);
     let upgrade =
         r#"{"to":"2.0.0","confirm":true,"confirm_target":"https://api.billing-v2.example.com"}"#;
     let (status, _) = request_json(&app, "POST", &format!("{url}/upgrade"), Some(upgrade)).await;
@@ -468,10 +477,10 @@ async fn package_credentials_are_checked_on_save_and_switch() {
     assert_eq!(persisted_version(home.path()), "2.0.0");
 }
 
-#[tokio::test]
-async fn package_header_switch_reuses_explicit_id_and_displays_both_mappings() {
-    let _lock = lock_origin().await;
-    let home = tempdir().unwrap();
+fn header_catalog(
+    home: &std::path::Path,
+    next_field: &str,
+) -> (Value, Vec<(&'static str, Vec<u8>)>) {
     let mut files = billing_files();
     let mut index = billing_index();
     for (i, (version, name, profile, target)) in [
@@ -486,8 +495,10 @@ async fn package_header_switch_reuses_explicit_id_and_displays_both_mappings() {
     .into_iter()
     .enumerate()
     {
-        let auth = json!({"type":"headers","fields":[{"name":"key","sensitive":true}],
-            "headers":[{"name":name,"template":"{{key}}"}]});
+        let field = if i == 0 { "key" } else { next_field };
+        let template = format!("{{{{{field}}}}}");
+        let auth = json!({"type":"headers","fields":[{"name":field,"sensitive":true}],
+            "headers":[{"name":name,"template":template}]});
         let range = &mut files[i * 3..i * 3 + 3];
         range[0].1 = json!({"formatVersion":1,"id":"billing","version":version,"baseUrl":target,
             "protocol":"openapi3","apiSchema":"openapi.yaml","auth":auth})
@@ -497,15 +508,51 @@ async fn package_header_switch_reuses_explicit_id_and_displays_both_mappings() {
         entry["auth"] = auth.clone();
         index["connectors"][0]["versions"][i] = entry;
         crate::config::write_credential_profile_at(
-            &crate::config::credential_store_path(home.path()),
+            &crate::config::credential_store_path(home),
             profile,
-            serde_json::from_value(json!({"kind":"api_key","fields":{"key":"fixture-private"},
-                "headers":{(name.to_ascii_lowercase()):"{{key}}"},
-                "http_binding":{"target":target,"auth":auth}}))
+            serde_json::from_value(
+                json!({"kind":"api_key","fields":{(field):"fixture-private"},
+                "headers":{(name.to_ascii_lowercase()):template},
+                "http_binding":{"target":target,"auth":auth}}),
+            )
             .unwrap(),
         )
         .unwrap();
     }
+    (index, files)
+}
+
+#[tokio::test]
+async fn package_switch_requires_replacement_when_header_fields_change() {
+    let _lock = lock_origin().await;
+    let home = tempdir().unwrap();
+    let (index, files) = header_catalog(home.path(), "other");
+    let (origin, _, _server) = serve_catalog(index, files).await;
+    let _env = OriginGuard::new(&origin);
+    let app = router(test_state(home.path()));
+    install_billing(&app, "1.0.0").await;
+    put_package_definition(&app, "billing", "1.0.0", Some("old")).await;
+    let url = "/api/control/connectors/billing/upgrade";
+    let mut request = json!({"to":"2.0.0"});
+    let (status, plan) = request_json(&app, "POST", url, Some(&request.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["confirmations_required"]["credential"], true);
+    assert!(!plan.to_string().contains("fixture-private"));
+    request["confirm"] = json!(true);
+    let (status, body) = request_json(&app, "POST", url, Some(&request.to_string())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(persisted_version(home.path()), "1.0.0");
+    request["credential"] = json!("new");
+    let (status, body) = request_json(&app, "POST", url, Some(&request.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(persisted_version(home.path()), "2.0.0");
+}
+
+#[tokio::test]
+async fn package_header_switch_reuses_explicit_id_and_displays_both_mappings() {
+    let _lock = lock_origin().await;
+    let home = tempdir().unwrap();
+    let (index, files) = header_catalog(home.path(), "key");
     let (origin, _, _server) = serve_catalog(index, files).await;
     let _env = OriginGuard::new(&origin);
     let app = router(test_state(home.path()));

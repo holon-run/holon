@@ -1210,6 +1210,28 @@ async fn switch_package(
         )));
     }
 
+    // Preview only a local snapshot. Commit still validates the selected ID
+    // under the store lock, even if the snapshot was compatible.
+    let mut needs_replacement = false;
+    if !target.0.is_mcp()
+        && target.0.auth_type != "none"
+        && (!request.confirm || request.credential.is_none())
+    {
+        if let Some(id) = current.instance.credential_profile.clone() {
+            let path = crate::config::credential_store_path(&home);
+            let lock = target.0.clone();
+            needs_replacement = super::connectors::spawn_config_task(move || {
+                let store = crate::config::load_credential_store_at(&path).map_err(|_| {
+                    bad_request(
+                        "cannot validate connector credentials; check the Holon credential store",
+                    )
+                })?;
+                Ok(lock.validate_credential(store.profiles.get(&id)).is_err())
+            })
+            .await?;
+        }
+    }
+
     if !request.confirm {
         // Plan: show the diff and what a confirmed request must carry.
         // Nothing is installed, switched, or granted.
@@ -1221,12 +1243,17 @@ async fn switch_package(
             &target.1,
             &current.bindings,
         );
-        let confirmations = required_confirmations(&diff, &current.instance, &target.0);
+        let mut confirmations = required_confirmations(&diff, &current.instance, &target.0);
+        confirmations.credential |= needs_replacement;
         return Ok(Json(PackageSwitchResponse {
             committed: false,
             diff,
             confirmations_required: Some(confirmations),
         }));
+    }
+
+    if needs_replacement {
+        return Err(bad_request("pass credential with a compatible profile id"));
     }
 
     // Confirmed path: the reviewed diff must still carry every required

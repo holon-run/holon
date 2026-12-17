@@ -364,7 +364,10 @@ export function ConnectorVersionSwitchModal({
     (targetAuthType === "headers" && !packageCredentialFields("headers", plan.diff.toHttp).length)
   );
   const unsupportedAuth = missingMapping ? "headers" : unsupportedSwitchAuthType(currentAuthType, targetAuthType);
-  const profiles = compatibleHttpProfiles(credentialStore.profiles, targetAuthType ?? "", plan?.diff.toHttp);
+  const required = requiredSwitchConfirmations(plan?.confirmationsRequired);
+  // The host checked the actual values; cached profile metadata can be stale.
+  const profiles = compatibleHttpProfiles(credentialStore.profiles, targetAuthType ?? "", plan?.diff.toHttp)
+    .filter((profile) => !required.credential || profile.profile !== detail?.definition.credential_profile);
   // Transition guard: MCP stdio packages need command/args, permission,
   // credential, and binding confirmations this GUI cannot collect yet.
   // Previews stay read-only; commits are never sent for MCP packages.
@@ -514,7 +517,6 @@ export function ConnectorVersionSwitchModal({
     }
   }
 
-  const required = requiredSwitchConfirmations(plan?.confirmationsRequired);
   const busy = planLoading || commitLoading;
   const canConfirm = Boolean(
     plan &&
