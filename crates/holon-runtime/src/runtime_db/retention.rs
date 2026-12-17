@@ -28,8 +28,7 @@ use crate::{
     tool::helpers::{command_output_source_ref, command_receipt_source_ref},
     types::{
         AgentIdentityRecord, AgentRegistryStatus, BriefRecord, ContextEpisodeRecord, TaskRecord,
-        ToolExecutionRecord, ToolResultData, TranscriptEntry, TurnRecord, WaitConditionRecord,
-        WorkItemRecord, WorkItemRefStatus,
+        ToolExecutionRecord, WaitConditionRecord, WorkItemRecord, WorkItemRefStatus,
     },
 };
 
@@ -45,8 +44,30 @@ pub use holon_storage::retention_config::{
 };
 
 pub const RETENTION_DELETE_BATCH_ROWS: usize = 1000;
+/// Maximum candidate rows inspected per table in a single online retention pass
+/// so protected prefixes cannot stall the single-writer queue.
+pub const RETENTION_SCAN_BUDGET_ROWS: usize = 4000;
 
 const RECENT_COMPLETED_TURNS_PER_AGENT: usize = 64;
+/// Maximum pre-`v144` `transcript_entries` rows backfilled into
+/// `transcript_tool_result_refs` in a single bounded retention transaction.
+pub const RETENTION_TOOL_REF_BACKFILL_BATCH_ROWS: usize = 4000;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RetentionScanCursors {
+    pub transcript_cursor: Option<(String, String)>,
+    pub tool_cursor: Option<(String, String)>,
+    pub audit_scope_after: Option<Option<String>>,
+    pub receipts_rowid: i64,
+    pub model_requests_rowid: i64,
+    pub source_revisions_rowid: i64,
+    pub queue_entries_rowid: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct RuntimeDbRetentionTableReport {
     pub observed_rows: u64,
@@ -55,8 +76,17 @@ pub struct RuntimeDbRetentionTableReport {
     pub planned_delete_rows: u64,
     pub deleted_rows: u64,
     pub skipped_below_minimum_rows: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scan_truncated: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub protection_reasons: BTreeMap<String, u64>,
+}
+
+impl RuntimeDbRetentionTableReport {
+    fn has_more_backlog(&self) -> bool {
+        self.deleted_rows >= RETENTION_DELETE_BATCH_ROWS as u64
+            || (self.scan_truncated && (self.deleted_rows > 0 || self.candidate_rows > 0))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,6 +118,47 @@ pub struct RuntimeDbRetentionReport {
     pub estimated_reclaimable_bytes_before: u64,
     pub incremental_vacuum_pages_requested: u32,
     pub incremental_vacuum_ran: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tool_ref_backfill_advanced: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tool_ref_backfill_remaining: bool,
+}
+
+impl RuntimeDbRetentionReport {
+    pub fn total_deleted_rows(&self) -> u64 {
+        self.audit_events
+            .deleted_rows
+            .saturating_add(self.transcript_entries.deleted_rows)
+            .saturating_add(self.tool_executions.deleted_rows)
+            .saturating_add(self.usage_attempts.deleted_rows)
+            .saturating_add(self.input_mutation_receipts.deleted_rows)
+            .saturating_add(self.conversation_source_revisions.deleted_rows)
+            .saturating_add(self.model_requests.deleted_rows)
+            .saturating_add(self.queue_entries.deleted_rows)
+    }
+
+    pub fn made_progress(&self) -> bool {
+        self.total_deleted_rows() > 0 || self.tool_ref_backfill_advanced
+    }
+
+    pub fn has_more_backlog(&self) -> bool {
+        if !self.enabled || self.dry_run {
+            return false;
+        }
+        self.tool_ref_backfill_remaining
+            || [
+                &self.audit_events,
+                &self.transcript_entries,
+                &self.tool_executions,
+                &self.usage_attempts,
+                &self.input_mutation_receipts,
+                &self.conversation_source_revisions,
+                &self.model_requests,
+                &self.queue_entries,
+            ]
+            .into_iter()
+            .any(RuntimeDbRetentionTableReport::has_more_backlog)
+    }
 }
 
 /// Exact canonical removals returned before vacuum/report publication.
@@ -125,6 +196,7 @@ pub(crate) struct ScopedRuntimeDbRetentionCommit {
         InputEvidenceScope,
         crate::runtime::resident_task::CommittedTaskDelta,
     )>,
+    pub next_cursors: RetentionScanCursors,
 }
 
 #[derive(Default)]
@@ -144,8 +216,33 @@ struct EvidenceCandidate {
     message_id: Option<String>,
     task_id: Option<String>,
     work_item_id: Option<String>,
-    payload_json: Option<String>,
+    created_at: String,
     pending_command: bool,
+}
+
+struct PlannedEvidenceTable {
+    report: RuntimeDbRetentionTableReport,
+    deletions: Vec<EvidenceCandidate>,
+    next_cursor: Option<(String, String)>,
+}
+
+enum ToolRefIndexMode {
+    /// `transcript_tool_result_refs` is complete (plus optional in-memory refs
+    /// from an unbackfilled suffix during read-only planning).
+    Ready {
+        unbackfilled_refs: Option<BTreeSet<String>>,
+    },
+    /// Legacy pre-`v144` rows still exceed one bounded backfill slice; defer
+    /// `tool_executions` deletion until the exact relation index is complete.
+    BackfillInProgress,
+}
+
+/// Exact lookup for `TranscriptEntryKind::ToolResults` (`RefsWithWrapper`)
+/// tool references backed by `transcript_tool_result_refs`.
+struct TranscriptToolRefIndex {
+    mode: ToolRefIndexMode,
+    backfill_advanced: bool,
+    cache: BTreeMap<String, bool>,
 }
 
 impl RuntimeDb {
@@ -169,6 +266,10 @@ impl RuntimeDb {
         self.complete_retention_maintenance(committed.report)
     }
 
+    pub(crate) fn install_committed_retention_cursors(&self, cursors: RetentionScanCursors) {
+        *self.retention_cursors.lock().unwrap() = cursors;
+    }
+
     /// Commit only canonical deletions and index intents. The caller must install
     /// returned removals before allowing fresh resident captures for affected scopes.
     pub fn commit_retention_pass(
@@ -182,10 +283,23 @@ impl RuntimeDb {
             let connection = self.connection()?;
             return build_retention_commit(&connection, &policy, now, true, None, None);
         }
-        self.transaction_with_context(
+        let cursors = self.retention_cursors.lock().unwrap().clone();
+        let (committed, next_cursors) = self.transaction_with_context(
             RuntimeDbWriteContext::sync("runtime_db.retention", "retained_evidence"),
-            |tx| build_retention_commit(tx, &policy, now, false, Some(tx), None),
-        )
+            |tx| {
+                build_retention_commit_with_cursors(
+                    tx,
+                    &policy,
+                    now,
+                    false,
+                    Some(tx),
+                    &cursors,
+                    None,
+                )
+            },
+        )?;
+        self.install_committed_retention_cursors(next_cursors);
+        Ok(committed)
     }
 
     /// Reservation inventory only. The deleting transaction rechecks the complete
@@ -199,9 +313,10 @@ impl RuntimeDb {
         if !policy.enabled {
             return Ok(Vec::new());
         }
+        let cursors = self.retention_cursors.lock().unwrap().clone();
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-        let scopes = retention_affected_input_scopes_tx(&tx, &policy, now)?;
+        let scopes = retention_affected_input_scopes_tx(&tx, &policy, now, &cursors)?;
         tx.commit()?;
         Ok(scopes)
     }
@@ -220,12 +335,15 @@ impl RuntimeDb {
                 input_deltas: Vec::new(),
                 work_deltas: Vec::new(),
                 task_deltas: Vec::new(),
+                next_cursors: self.retention_cursors.lock().unwrap().clone(),
             });
         }
-        self.transaction_with_context(
+        let scoped = self.transaction_with_context(
             RuntimeDbWriteContext::sync("runtime_db.retention.scoped", "retained_evidence"),
             |tx| self.commit_retention_pass_in_scopes_tx(tx, &policy, now, scopes),
-        )
+        )?;
+        self.install_committed_retention_cursors(scoped.next_cursors.clone());
+        Ok(scoped)
     }
 
     pub(super) fn commit_retention_pass_in_scopes_tx(
@@ -243,7 +361,51 @@ impl RuntimeDb {
             supplied.len() == scopes.len(),
             "duplicate retention input scope"
         );
-        let current = retention_affected_input_scopes_tx(tx, &policy, now)?;
+        let cursors = self.retention_cursors.lock().unwrap().clone();
+        let started = Instant::now();
+        let roots = collect_strong_roots(tx)?;
+        let mut tool_ref_index = TranscriptToolRefIndex::prepare(tx, Some(tx), true)?;
+        let backfill_state = (
+            tool_ref_index.backfill_advanced,
+            tool_ref_index.is_backfill_in_progress(),
+        );
+        let planned_transcript = select_evidence_deletions(
+            tx,
+            "transcript_entries",
+            now - retention_days(policy.transcript_entries_days)?,
+            policy.transcript_entries_min_rows,
+            &roots,
+            false,
+            true,
+            cursors.transcript_cursor.as_ref(),
+            &mut tool_ref_index,
+        )?;
+        let planned_tools = select_evidence_deletions(
+            tx,
+            "tool_executions",
+            now - retention_days(policy.tool_executions_days)?,
+            policy.tool_executions_min_rows,
+            &roots,
+            true,
+            true,
+            cursors.tool_cursor.as_ref(),
+            &mut tool_ref_index,
+        )?;
+        let mut affected_agents = BTreeSet::new();
+        affected_agents.extend(
+            planned_transcript
+                .deletions
+                .iter()
+                .map(|row| row.agent_id.clone()),
+        );
+        affected_agents.extend(
+            planned_tools
+                .deletions
+                .iter()
+                .map(|row| row.agent_id.clone()),
+        );
+        let current =
+            super::input_evidence_writes::current_input_evidence_scopes_tx(tx, &affected_agents)?;
         let actual = current
             .iter()
             .map(|s| (s.agent_id.clone(), s.identity_incarnation))
@@ -260,8 +422,20 @@ impl RuntimeDb {
             )?;
         }
         let mut removals = Vec::new();
-        let committed =
-            build_retention_commit(tx, &policy, now, false, Some(tx), Some(&mut removals))?;
+        let (committed, next_cursors) = finish_retention_commit_with_planned_evidence(
+            tx,
+            policy,
+            now,
+            started,
+            &roots,
+            planned_transcript,
+            planned_tools,
+            backfill_state,
+            false,
+            Some(tx),
+            &cursors,
+            Some(&mut removals),
+        )?;
         let mut input_deltas = Vec::new();
         for scope in scopes {
             let scoped: Vec<_> = removals
@@ -320,6 +494,7 @@ impl RuntimeDb {
             input_deltas,
             work_deltas: Vec::new(),
             task_deltas: Vec::new(),
+            next_cursors,
         })
     }
 
@@ -368,39 +543,73 @@ impl RuntimeDb {
     }
 }
 
+fn bounded_table_count(
+    connection: &Connection,
+    table: &'static str,
+    bounded: bool,
+    limit: usize,
+) -> Result<u64> {
+    if !bounded {
+        connection
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .map_err(Into::into)
+    } else {
+        let cap = i64::try_from(limit).unwrap_or(i64::MAX);
+        connection
+            .query_row(
+                &format!("SELECT COUNT(*) FROM (SELECT 1 FROM {table} LIMIT ?1)"),
+                [cap],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+}
+
 fn retention_affected_input_scopes_tx(
     tx: &Transaction<'_>,
     policy: &RuntimeDbRetentionPolicy,
     now: DateTime<Utc>,
+    cursors: &RetentionScanCursors,
 ) -> Result<Vec<InputEvidenceScope>> {
     let roots = collect_strong_roots(tx)?;
-    let mut agents = BTreeSet::new();
-    plan_evidence_table(
+    let mut tool_ref_index = TranscriptToolRefIndex::prepare(tx, None, true)?;
+    let planned_transcript = select_evidence_deletions(
         tx,
-        None,
         "transcript_entries",
         now - retention_days(policy.transcript_entries_days)?,
         policy.transcript_entries_min_rows,
         &roots,
-        true,
         false,
-        &mut Vec::new(),
-        Some(&mut agents),
-        None,
+        true,
+        cursors.transcript_cursor.as_ref(),
+        &mut tool_ref_index,
     )?;
-    plan_evidence_table(
+    let planned_tools = select_evidence_deletions(
         tx,
-        None,
         "tool_executions",
         now - retention_days(policy.tool_executions_days)?,
         policy.tool_executions_min_rows,
         &roots,
         true,
         true,
-        &mut Vec::new(),
-        Some(&mut agents),
-        None,
+        cursors.tool_cursor.as_ref(),
+        &mut tool_ref_index,
     )?;
+    let mut agents = BTreeSet::new();
+    agents.extend(
+        planned_transcript
+            .deletions
+            .iter()
+            .map(|row| row.agent_id.clone()),
+    );
+    agents.extend(
+        planned_tools
+            .deletions
+            .iter()
+            .map(|row| row.agent_id.clone()),
+    );
     super::input_evidence_writes::current_input_evidence_scopes_tx(tx, &agents)
 }
 
@@ -431,46 +640,139 @@ fn build_retention_commit(
     now: DateTime<Utc>,
     dry_run: bool,
     delete_tx: Option<&Transaction<'_>>,
-    mut input_removals: Option<&mut Vec<CommittedEvidenceRemoval>>,
+    input_removals: Option<&mut Vec<CommittedEvidenceRemoval>>,
 ) -> Result<RuntimeDbRetentionCommit> {
-    let started = Instant::now();
-    let stats = database_page_stats(connection)?;
-    let roots = collect_strong_roots(connection)?;
-    let mut audit_watermarks = Vec::new();
-    let mut removed_transcript_entries = Vec::new();
-    let mut removed_tool_executions = Vec::new();
-    let (audit_events, audit_scopes_observed, audit_scopes_skipped) = plan_audit_events(
+    let default_cursors = RetentionScanCursors::default();
+    Ok(build_retention_commit_with_cursors(
         connection,
-        delete_tx,
-        now - retention_days(policy.audit_events_days)?,
-        policy.audit_events_min_rows_per_scope,
+        policy,
+        now,
         dry_run,
-        &mut audit_watermarks,
-    )?;
-    let transcript_entries = plan_evidence_table(
-        connection,
         delete_tx,
+        &default_cursors,
+        input_removals,
+    )?
+    .0)
+}
+
+fn build_retention_commit_with_cursors(
+    connection: &Connection,
+    policy: &RuntimeDbRetentionPolicy,
+    now: DateTime<Utc>,
+    dry_run: bool,
+    delete_tx: Option<&Transaction<'_>>,
+    cursors: &RetentionScanCursors,
+    input_removals: Option<&mut Vec<CommittedEvidenceRemoval>>,
+) -> Result<(RuntimeDbRetentionCommit, RetentionScanCursors)> {
+    let started = Instant::now();
+    let roots = collect_strong_roots(connection)?;
+    let bounded = !dry_run;
+    let mut tool_ref_index = TranscriptToolRefIndex::prepare(
+        connection,
+        if bounded { delete_tx } else { None },
+        bounded,
+    )?;
+    let backfill_state = (
+        tool_ref_index.backfill_advanced,
+        tool_ref_index.is_backfill_in_progress(),
+    );
+    let planned_transcript = select_evidence_deletions(
+        connection,
         "transcript_entries",
         now - retention_days(policy.transcript_entries_days)?,
         policy.transcript_entries_min_rows,
         &roots,
-        dry_run,
         false,
-        &mut removed_transcript_entries,
-        None,
-        input_removals.as_deref_mut(),
+        bounded,
+        if bounded {
+            cursors.transcript_cursor.as_ref()
+        } else {
+            None
+        },
+        &mut tool_ref_index,
     )?;
-    let tool_executions = plan_evidence_table(
+    let planned_tools = select_evidence_deletions(
         connection,
-        delete_tx,
         "tool_executions",
         now - retention_days(policy.tool_executions_days)?,
         policy.tool_executions_min_rows,
         &roots,
+        true,
+        bounded,
+        if bounded {
+            cursors.tool_cursor.as_ref()
+        } else {
+            None
+        },
+        &mut tool_ref_index,
+    )?;
+    finish_retention_commit_with_planned_evidence(
+        connection,
+        policy,
+        now,
+        started,
+        &roots,
+        planned_transcript,
+        planned_tools,
+        backfill_state,
+        dry_run,
+        delete_tx,
+        cursors,
+        input_removals,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_retention_commit_with_planned_evidence(
+    connection: &Connection,
+    policy: &RuntimeDbRetentionPolicy,
+    now: DateTime<Utc>,
+    started: Instant,
+    roots: &StrongRoots,
+    mut planned_transcript: PlannedEvidenceTable,
+    mut planned_tools: PlannedEvidenceTable,
+    (tool_ref_backfill_advanced, tool_ref_backfill_remaining): (bool, bool),
+    dry_run: bool,
+    delete_tx: Option<&Transaction<'_>>,
+    cursors: &RetentionScanCursors,
+    mut input_removals: Option<&mut Vec<CommittedEvidenceRemoval>>,
+) -> Result<(RuntimeDbRetentionCommit, RetentionScanCursors)> {
+    let stats = database_page_stats(connection)?;
+    let mut next_cursors = cursors.clone();
+    next_cursors.transcript_cursor = planned_transcript.next_cursor.take();
+    next_cursors.tool_cursor = planned_tools.next_cursor.take();
+
+    let mut audit_watermarks = Vec::new();
+    let mut removed_transcript_entries = Vec::new();
+    let mut removed_tool_executions = Vec::new();
+    let (audit_events, audit_scopes_observed, audit_scopes_skipped, next_audit_cursor) =
+        plan_audit_events(
+            connection,
+            delete_tx,
+            now - retention_days(policy.audit_events_days)?,
+            policy.audit_events_min_rows_per_scope,
+            dry_run,
+            cursors.audit_scope_after.as_ref(),
+            &mut audit_watermarks,
+        )?;
+    next_cursors.audit_scope_after = next_audit_cursor;
+
+    let transcript_entries = execute_evidence_deletions(
+        delete_tx,
+        "transcript_entries",
+        planned_transcript,
+        dry_run,
+        false,
+        &mut removed_transcript_entries,
+        input_removals.as_deref_mut(),
+    )?;
+    let tool_executions = execute_evidence_deletions(
+        delete_tx,
+        "tool_executions",
+        planned_tools,
         dry_run,
         true,
         &mut removed_tool_executions,
-        None,
         input_removals,
     )?;
     let usage_attempts = plan_usage_attempts(
@@ -480,37 +782,54 @@ fn build_retention_commit(
         policy.usage_attempts_min_rows,
         dry_run,
     )?;
-    let input_mutation_receipts = plan_input_mutation_receipts(
+    let (input_mutation_receipts, next_receipts_rowid) = plan_input_mutation_receipts(
         connection,
         delete_tx,
         now - retention_days(policy.audit_events_days)?,
         policy.audit_events_min_rows_per_scope,
         dry_run,
+        cursors.receipts_rowid,
     )?;
-    let model_requests = plan_model_requests(
-        connection,
-        delete_tx,
-        now - retention_days(policy.tool_executions_days)?,
-        policy.tool_executions_min_rows,
-        &roots,
-        dry_run,
-    )?;
-    let conversation_source_revisions = plan_conversation_source_revisions(
-        connection,
-        delete_tx,
-        now - retention_days(policy.transcript_entries_days)?,
-        policy.transcript_entries_min_rows,
-        &roots,
-        dry_run,
-    )?;
-    let queue_entries = plan_queue_entries(
+    next_cursors.receipts_rowid = next_receipts_rowid;
+
+    let (model_requests, deleted_model_request_ids, next_model_requests_rowid) =
+        plan_model_requests(
+            connection,
+            delete_tx,
+            now - retention_days(policy.tool_executions_days)?,
+            policy.tool_executions_min_rows,
+            roots,
+            dry_run,
+            cursors.model_requests_rowid,
+        )?;
+    next_cursors.model_requests_rowid = next_model_requests_rowid;
+
+    let (conversation_source_revisions, next_source_revisions_rowid) =
+        plan_conversation_source_revisions(
+            connection,
+            delete_tx,
+            now - retention_days(policy.transcript_entries_days)?,
+            policy.transcript_entries_min_rows,
+            roots,
+            dry_run,
+            cursors.source_revisions_rowid,
+            &removed_transcript_entries,
+            &removed_tool_executions,
+            &deleted_model_request_ids,
+        )?;
+    next_cursors.source_revisions_rowid = next_source_revisions_rowid;
+
+    let (queue_entries, next_queue_entries_rowid) = plan_queue_entries(
         connection,
         delete_tx,
         now - retention_days(policy.audit_events_days)?,
         policy.audit_events_min_rows_per_scope,
-        &roots,
+        roots,
         dry_run,
+        cursors.queue_entries_rowid,
     )?;
+    next_cursors.queue_entries_rowid = next_queue_entries_rowid;
+
     let report = RuntimeDbRetentionReport {
         dry_run,
         enabled: policy.enabled,
@@ -535,13 +854,78 @@ fn build_retention_commit(
         estimated_reclaimable_bytes_before: stats.page_size.saturating_mul(stats.freelist_pages),
         incremental_vacuum_pages_requested: policy.incremental_vacuum_pages,
         incremental_vacuum_ran: false,
+        tool_ref_backfill_advanced,
+        tool_ref_backfill_remaining,
     };
-    Ok(RuntimeDbRetentionCommit {
-        report,
-        removed_transcript_entries,
-        removed_tool_executions,
-        audit_watermarks,
-    })
+    Ok((
+        RuntimeDbRetentionCommit {
+            report,
+            removed_transcript_entries,
+            removed_tool_executions,
+            audit_watermarks,
+        },
+        next_cursors,
+    ))
+}
+
+fn discover_audit_scopes_fast(connection: &Connection) -> Result<Vec<Option<String>>> {
+    let mut scopes = Vec::new();
+    let has_null_scope: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM audit_events WHERE agent_id IS NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_null_scope {
+        scopes.push(None);
+    }
+    let mut stmt = connection.prepare(
+        "WITH RECURSIVE non_null_scopes(agent_id) AS (
+           SELECT MIN(agent_id) FROM audit_events WHERE agent_id IS NOT NULL
+           UNION ALL
+           SELECT (
+             SELECT MIN(a.agent_id)
+             FROM audit_events a
+             WHERE a.agent_id > non_null_scopes.agent_id
+           )
+           FROM non_null_scopes
+           WHERE agent_id IS NOT NULL
+         )
+         SELECT agent_id FROM non_null_scopes WHERE agent_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        scopes.push(Some(row?));
+    }
+    Ok(scopes)
+}
+
+/// Returns `(floor_seq, has_excess_above_minimum_rows)` in one index seek.
+fn audit_floor_and_excess(
+    connection: &Connection,
+    agent_id: Option<&str>,
+    floor_offset: i64,
+) -> Result<(Option<i64>, bool)> {
+    let mut seqs = Vec::with_capacity(2);
+    if let Some(agent_id) = agent_id {
+        let mut stmt = connection.prepare(
+            "SELECT event_seq FROM audit_events
+             WHERE agent_id = ?1 ORDER BY event_seq DESC LIMIT 2 OFFSET ?2",
+        )?;
+        let rows = stmt.query_map(params![agent_id, floor_offset], |row| row.get::<_, i64>(0))?;
+        for row in rows {
+            seqs.push(row?);
+        }
+    } else {
+        let mut stmt = connection.prepare(
+            "SELECT event_seq FROM audit_events
+             WHERE agent_id IS NULL ORDER BY event_seq DESC LIMIT 2 OFFSET ?1",
+        )?;
+        let rows = stmt.query_map([floor_offset], |row| row.get::<_, i64>(0))?;
+        for row in rows {
+            seqs.push(row?);
+        }
+    }
+    Ok((seqs.first().copied(), seqs.len() >= 2))
 }
 
 fn plan_audit_events(
@@ -550,37 +934,107 @@ fn plan_audit_events(
     cutoff: DateTime<Utc>,
     minimum_rows: usize,
     dry_run: bool,
+    scope_after: Option<&Option<String>>,
     watermarks: &mut Vec<CommittedAuditRetentionWatermark>,
-) -> Result<(RuntimeDbRetentionTableReport, u64, u64)> {
+) -> Result<(
+    RuntimeDbRetentionTableReport,
+    u64,
+    u64,
+    Option<Option<String>>,
+)> {
     let mut report = RuntimeDbRetentionTableReport::default();
-    let mut statement = connection.prepare(
-        "SELECT agent_id, COUNT(*) FROM audit_events GROUP BY agent_id ORDER BY agent_id",
-    )?;
-    let scopes = statement.query_map([], |row| {
-        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, u64>(1)?))
-    })?;
+    if dry_run {
+        let mut statement = connection.prepare(
+            "SELECT agent_id, COUNT(*) FROM audit_events GROUP BY agent_id ORDER BY agent_id",
+        )?;
+        let scopes = statement.query_map([], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, u64>(1)?))
+        })?;
+        let mut observed_scopes = 0_u64;
+        let mut skipped_scopes = 0_u64;
+        for scope in scopes {
+            let (agent_id, observed_rows) = scope?;
+            observed_scopes += 1;
+            report.observed_rows = report.observed_rows.saturating_add(observed_rows);
+            if observed_rows <= minimum_rows as u64 {
+                skipped_scopes += 1;
+                continue;
+            }
+            let floor_offset = i64::try_from(minimum_rows - 1).unwrap_or(i64::MAX);
+            let floor_seq = audit_floor_sequence(connection, agent_id.as_deref(), floor_offset)?;
+            let age_seq = audit_age_sequence(connection, agent_id.as_deref(), cutoff)?;
+            let Some(first_retained_seq) = earliest_sequence(floor_seq, age_seq) else {
+                continue;
+            };
+            let candidates =
+                audit_candidate_count(connection, agent_id.as_deref(), first_retained_seq, None)?;
+            report.candidate_rows = report.candidate_rows.saturating_add(candidates);
+            let planned = candidates.min(RETENTION_DELETE_BATCH_ROWS as u64);
+            report.planned_delete_rows = report.planned_delete_rows.saturating_add(planned);
+        }
+        report.skipped_below_minimum_rows =
+            observed_scopes > 0 && observed_scopes == skipped_scopes;
+        return Ok((report, observed_scopes, skipped_scopes, None));
+    }
+
+    let scopes = discover_audit_scopes_fast(connection)?;
+    let total_scopes = scopes.len();
+    if total_scopes == 0 {
+        return Ok((report, 0, 0, None));
+    }
+    let start_idx = scope_after
+        .and_then(|cursor| scopes.iter().position(|scope| scope > cursor))
+        .unwrap_or(0);
+    let ordered_indices = (start_idx..total_scopes).chain(0..start_idx);
+
     let mut observed_scopes = 0_u64;
     let mut skipped_scopes = 0_u64;
-    for scope in scopes {
-        let (agent_id, observed_rows) = scope?;
+    let mut next_scope_after = None;
+    let floor_offset = i64::try_from(minimum_rows - 1).unwrap_or(i64::MAX);
+    let candidate_cap = (RETENTION_DELETE_BATCH_ROWS as u64).saturating_add(1);
+
+    for (visited, idx) in ordered_indices.enumerate() {
+        let agent_id = &scopes[idx];
         observed_scopes += 1;
-        report.observed_rows = report.observed_rows.saturating_add(observed_rows);
-        if observed_rows <= minimum_rows as u64 {
+        let (floor_seq, has_excess) =
+            audit_floor_and_excess(connection, agent_id.as_deref(), floor_offset)?;
+        if !has_excess {
             skipped_scopes += 1;
+            report.observed_rows = report.observed_rows.saturating_add(if floor_seq.is_some() {
+                minimum_rows as u64
+            } else {
+                1
+            });
             continue;
         }
-        let floor_offset = i64::try_from(minimum_rows - 1).unwrap_or(i64::MAX);
-        let floor_seq = audit_floor_sequence(connection, agent_id.as_deref(), floor_offset)?;
         let age_seq = audit_age_sequence(connection, agent_id.as_deref(), cutoff)?;
         let Some(first_retained_seq) = earliest_sequence(floor_seq, age_seq) else {
+            report.observed_rows = report
+                .observed_rows
+                .saturating_add((minimum_rows as u64).saturating_add(1));
             continue;
         };
-        let candidates =
-            audit_candidate_count(connection, agent_id.as_deref(), first_retained_seq)?;
+        let candidates = audit_candidate_count(
+            connection,
+            agent_id.as_deref(),
+            first_retained_seq,
+            Some(candidate_cap),
+        )?;
+        report.observed_rows = report
+            .observed_rows
+            .saturating_add((minimum_rows as u64).saturating_add(candidates.max(1)));
+        if candidates == 0 {
+            continue;
+        }
+        if candidates >= candidate_cap {
+            report.scan_truncated = true;
+        }
         report.candidate_rows = report.candidate_rows.saturating_add(candidates);
-        let planned = candidates.min(RETENTION_DELETE_BATCH_ROWS as u64);
+        let remaining_budget =
+            (RETENTION_DELETE_BATCH_ROWS as u64).saturating_sub(report.deleted_rows);
+        let planned = candidates.min(remaining_budget);
         report.planned_delete_rows = report.planned_delete_rows.saturating_add(planned);
-        if !dry_run && planned > 0 {
+        if planned > 0 {
             let tx =
                 delete_tx.ok_or_else(|| anyhow!("audit retention delete requires transaction"))?;
             let deleted =
@@ -590,7 +1044,8 @@ fn plan_audit_events(
                 let scope_key = audit_event_sequence_scope(agent_id.as_deref());
                 let oldest_retained_seq: i64 = tx.query_row(
                     "SELECT oldest_retained_seq FROM audit_event_retention_watermarks WHERE scope_key = ?1",
-                    [&scope_key], |row| row.get(0),
+                    [&scope_key],
+                    |row| row.get(0),
                 )?;
                 watermarks.push(CommittedAuditRetentionWatermark {
                     scope_key,
@@ -598,9 +1053,16 @@ fn plan_audit_events(
                 });
             }
         }
+        if report.deleted_rows >= RETENTION_DELETE_BATCH_ROWS as u64 {
+            if visited + 1 < total_scopes || candidates > planned {
+                report.scan_truncated = true;
+            }
+            next_scope_after = Some(agent_id.clone());
+            break;
+        }
     }
     report.skipped_below_minimum_rows = observed_scopes > 0 && observed_scopes == skipped_scopes;
-    Ok((report, observed_scopes, skipped_scopes))
+    Ok((report, observed_scopes, skipped_scopes, next_scope_after))
 }
 
 fn audit_floor_sequence(
@@ -662,25 +1124,51 @@ fn audit_candidate_count(
     connection: &Connection,
     agent_id: Option<&str>,
     first_retained_seq: i64,
+    cap: Option<u64>,
 ) -> Result<u64> {
-    if let Some(agent_id) = agent_id {
-        connection
+    match (agent_id, cap) {
+        (Some(agent_id), None) => connection
             .query_row(
                 "SELECT COUNT(*) FROM audit_events
                  WHERE agent_id = ?1 AND event_seq < ?2",
                 params![agent_id, first_retained_seq],
                 |row| row.get(0),
             )
-            .map_err(Into::into)
-    } else {
-        connection
+            .map_err(Into::into),
+        (None, None) => connection
             .query_row(
                 "SELECT COUNT(*) FROM audit_events
                  WHERE agent_id IS NULL AND event_seq < ?1",
                 [first_retained_seq],
                 |row| row.get(0),
             )
-            .map_err(Into::into)
+            .map_err(Into::into),
+        (Some(agent_id), Some(limit)) => connection
+            .query_row(
+                "SELECT COUNT(*) FROM (
+                   SELECT 1 FROM audit_events
+                   WHERE agent_id = ?1 AND event_seq < ?2
+                   LIMIT ?3
+                 )",
+                params![
+                    agent_id,
+                    first_retained_seq,
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                |row| row.get(0),
+            )
+            .map_err(Into::into),
+        (None, Some(limit)) => connection
+            .query_row(
+                "SELECT COUNT(*) FROM (
+                   SELECT 1 FROM audit_events
+                   WHERE agent_id IS NULL AND event_seq < ?1
+                   LIMIT ?2
+                 )",
+                params![first_retained_seq, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| row.get(0),
+            )
+            .map_err(Into::into),
     }
 }
 
@@ -761,18 +1249,40 @@ fn plan_usage_attempts(
     dry_run: bool,
 ) -> Result<RuntimeDbRetentionTableReport> {
     let mut report = RuntimeDbRetentionTableReport::default();
-    report.observed_rows =
-        connection.query_row("SELECT COUNT(*) FROM usage_attempts", [], |row| row.get(0))?;
+    report.observed_rows = bounded_table_count(
+        connection,
+        "usage_attempts",
+        !dry_run,
+        minimum_rows.saturating_add(RETENTION_DELETE_BATCH_ROWS),
+    )?;
     if report.observed_rows <= minimum_rows as u64 {
         report.skipped_below_minimum_rows = true;
         return Ok(report);
     }
+    let cutoff_day = cutoff.format("%Y-%m-%d").to_string();
     let cutoff_ts = timestamp(cutoff);
-    report.candidate_rows = connection.query_row(
-        "SELECT COUNT(*) FROM usage_attempts WHERE started_at < ?1",
-        params![&cutoff_ts],
-        |row| row.get(0),
-    )?;
+    report.candidate_rows = if dry_run {
+        connection.query_row(
+            "SELECT COUNT(*) FROM usage_attempts WHERE day <= ?1 AND started_at < ?2",
+            params![&cutoff_day, &cutoff_ts],
+            |row| row.get(0),
+        )?
+    } else {
+        let cap = (RETENTION_DELETE_BATCH_ROWS as i64).saturating_add(1);
+        let counted: u64 = connection.query_row(
+            "SELECT COUNT(*) FROM (
+               SELECT 1 FROM usage_attempts
+               WHERE day <= ?1 AND started_at < ?2
+               LIMIT ?3
+             )",
+            params![&cutoff_day, &cutoff_ts, cap],
+            |row| row.get(0),
+        )?;
+        if counted > RETENTION_DELETE_BATCH_ROWS as u64 {
+            report.scan_truncated = true;
+        }
+        counted
+    };
     let removable_capacity = report.observed_rows.saturating_sub(minimum_rows as u64);
     let fetch_limit = (RETENTION_DELETE_BATCH_ROWS as u64)
         .min(removable_capacity)
@@ -782,13 +1292,17 @@ fn plan_usage_attempts(
     }
     let mut statement = connection.prepare(
         "SELECT attempt_id FROM usage_attempts
-          WHERE started_at < ?1
-          ORDER BY started_at ASC, attempt_id ASC
-          LIMIT ?2",
+          WHERE day <= ?1 AND started_at < ?2
+          ORDER BY day ASC, started_at ASC, attempt_id ASC
+          LIMIT ?3",
     )?;
     let deletions = statement
         .query_map(
-            params![&cutoff_ts, i64::try_from(fetch_limit).unwrap_or(i64::MAX)],
+            params![
+                &cutoff_day,
+                &cutoff_ts,
+                i64::try_from(fetch_limit).unwrap_or(i64::MAX)
+            ],
             |row| row.get::<_, String>(0),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -862,103 +1376,212 @@ fn collect_protected_receipt_nonces(connection: &Connection) -> Result<BTreeSet<
     Ok(nonces)
 }
 
+fn evaluate_receipt_protection<'a>(
+    connection: &Connection,
+    command_nonce: &str,
+    scopes_json: &str,
+    protected_nonces: &BTreeSet<String>,
+    unfinished_agents: &BTreeSet<String>,
+    active_deletion_agents: &BTreeSet<String>,
+    deleting_identities: &mut BTreeMap<String, bool>,
+) -> Result<Option<&'a str>> {
+    let parsed_scopes: Option<Vec<String>> = serde_json::from_str::<Vec<Value>>(scopes_json)
+        .ok()
+        .and_then(|items| {
+            items
+                .into_iter()
+                .map(|item| {
+                    item.get("agent_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        });
+    let Some(scope_agents) = parsed_scopes.filter(|agents| !agents.is_empty()) else {
+        return Ok(Some("malformed_scopes"));
+    };
+    for agent_id in &scope_agents {
+        if cached_identity_is_deleting(
+            connection,
+            agent_id,
+            Some(active_deletion_agents),
+            deleting_identities,
+        )? {
+            return Ok(Some("identity_deleting"));
+        }
+    }
+    if protected_nonces.contains(command_nonce) {
+        Ok(Some("task_stop_effect"))
+    } else if scope_agents
+        .iter()
+        .any(|agent_id| unfinished_agents.contains(agent_id))
+    {
+        Ok(Some("unfinished_dispatch"))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Records one candidate row against `report` and `deletions`, returning `true`
+/// when bounded online execution has filled `RETENTION_DELETE_BATCH_ROWS`.
+fn record_retention_candidate<T>(
+    report: &mut RuntimeDbRetentionTableReport,
+    deletions: &mut Vec<T>,
+    max_deletions: usize,
+    bounded: bool,
+    protection: Option<&str>,
+    deletion: T,
+) -> bool {
+    report.candidate_rows = report.candidate_rows.saturating_add(1);
+    if let Some(reason) = protection {
+        report.protected_rows = report.protected_rows.saturating_add(1);
+        *report.protection_reasons.entry(reason.into()).or_default() += 1;
+        false
+    } else {
+        if deletions.len() < max_deletions {
+            deletions.push(deletion);
+        }
+        bounded && deletions.len() >= RETENTION_DELETE_BATCH_ROWS
+    }
+}
+
+fn cached_identity_is_deleting(
+    connection: &Connection,
+    agent_id: &str,
+    active_deletion_agents: Option<&BTreeSet<String>>,
+    cache: &mut BTreeMap<String, bool>,
+) -> Result<bool> {
+    if active_deletion_agents.is_some_and(|active| active.contains(agent_id)) {
+        return Ok(true);
+    }
+    if let Some(cached) = cache.get(agent_id) {
+        return Ok(*cached);
+    }
+    let deleting = retention_identity_is_deleting(connection, agent_id)?;
+    cache.insert(agent_id.to_owned(), deleting);
+    Ok(deleting)
+}
+
 fn plan_input_mutation_receipts(
     connection: &Connection,
     delete_tx: Option<&Transaction<'_>>,
     cutoff: DateTime<Utc>,
     minimum_rows: usize,
     dry_run: bool,
-) -> Result<RuntimeDbRetentionTableReport> {
+    cursor_rowid: i64,
+) -> Result<(RuntimeDbRetentionTableReport, i64)> {
     let mut report = RuntimeDbRetentionTableReport::default();
-    report.observed_rows =
-        connection.query_row("SELECT COUNT(*) FROM input_mutation_receipts", [], |row| {
-            row.get(0)
-        })?;
+    report.observed_rows = bounded_table_count(
+        connection,
+        "input_mutation_receipts",
+        !dry_run,
+        minimum_rows.saturating_add(RETENTION_DELETE_BATCH_ROWS),
+    )?;
     if report.observed_rows <= minimum_rows as u64 {
         report.skipped_below_minimum_rows = true;
-        return Ok(report);
+        return Ok((report, 0));
     }
     let removable_capacity = report.observed_rows.saturating_sub(minimum_rows as u64);
+    let max_deletions = RETENTION_DELETE_BATCH_ROWS.min(removable_capacity as usize);
     let protected_nonces = collect_protected_receipt_nonces(connection)?;
     let unfinished_agents = collect_unfinished_dispatch_agents(connection)?;
     let active_deletion_agents = collect_active_deletion_job_agents(connection)?;
     let mut deleting_identities = BTreeMap::new();
-
-    let mut stmt = connection.prepare(
-        "SELECT command_nonce, scopes_json
-         FROM input_mutation_receipts
-         WHERE committed_at < ?1
-         ORDER BY committed_at ASC, command_nonce ASC",
-    )?;
-    let rows = stmt.query_map(params![timestamp(cutoff)], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
     let mut deletions = Vec::new();
-    for row in rows {
-        let (command_nonce, scopes_json) = row?;
-        report.candidate_rows = report.candidate_rows.saturating_add(1);
-        let parsed_scopes: Option<Vec<String>> = serde_json::from_str::<Vec<Value>>(&scopes_json)
-            .ok()
-            .and_then(|items| {
-                items
-                    .into_iter()
-                    .map(|item| {
-                        item.get("agent_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-                    .collect()
-            });
-        let Some(scope_agents) = parsed_scopes.filter(|agents| !agents.is_empty()) else {
-            report.protected_rows = report.protected_rows.saturating_add(1);
-            *report
-                .protection_reasons
-                .entry("malformed_scopes".into())
-                .or_default() += 1;
-            continue;
-        };
-        let mut any_deleting = false;
-        for agent_id in &scope_agents {
-            if active_deletion_agents.contains(agent_id) {
-                any_deleting = true;
-                break;
+    let mut next_rowid = 0_i64;
+
+    if dry_run {
+        let mut stmt = connection.prepare(
+            "SELECT command_nonce, scopes_json
+             FROM input_mutation_receipts
+             WHERE committed_at < ?1
+             ORDER BY committed_at ASC, command_nonce ASC",
+        )?;
+        let rows = stmt.query_map(params![timestamp(cutoff)], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (command_nonce, scopes_json) = row?;
+            let protection = evaluate_receipt_protection(
+                connection,
+                &command_nonce,
+                &scopes_json,
+                &protected_nonces,
+                &unfinished_agents,
+                &active_deletion_agents,
+                &mut deleting_identities,
+            )?;
+            record_retention_candidate(
+                &mut report,
+                &mut deletions,
+                max_deletions,
+                false,
+                protection,
+                command_nonce,
+            );
+        }
+    } else {
+        let cutoff_ts = timestamp(cutoff);
+        let mut stmt = connection.prepare(
+            "SELECT rowid, command_nonce, scopes_json, committed_at
+             FROM input_mutation_receipts
+             WHERE rowid > ?1
+             ORDER BY rowid ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![cursor_rowid, RETENTION_SCAN_BUDGET_ROWS as i64],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        let mut fetched = 0_usize;
+        let mut last_rowid = cursor_rowid;
+        let mut stopped_at_batch_cap = false;
+        for row in rows {
+            let (rowid, command_nonce, scopes_json, committed_at) = row?;
+            fetched += 1;
+            last_rowid = rowid;
+            if committed_at >= cutoff_ts {
+                continue;
             }
-            let is_deleting = if let Some(cached) = deleting_identities.get(agent_id) {
-                *cached
-            } else {
-                let deleting = retention_identity_is_deleting(connection, agent_id)?;
-                deleting_identities.insert(agent_id.clone(), deleting);
-                deleting
-            };
-            if is_deleting {
-                any_deleting = true;
+            let protection = evaluate_receipt_protection(
+                connection,
+                &command_nonce,
+                &scopes_json,
+                &protected_nonces,
+                &unfinished_agents,
+                &active_deletion_agents,
+                &mut deleting_identities,
+            )?;
+            if record_retention_candidate(
+                &mut report,
+                &mut deletions,
+                max_deletions,
+                true,
+                protection,
+                command_nonce,
+            ) {
+                stopped_at_batch_cap = true;
                 break;
             }
         }
-        let protection = if any_deleting {
-            Some("identity_deleting")
-        } else if protected_nonces.contains(&command_nonce) {
-            Some("task_stop_effect")
-        } else if scope_agents
-            .iter()
-            .any(|agent_id| unfinished_agents.contains(agent_id))
-        {
-            Some("unfinished_dispatch")
+        if stopped_at_batch_cap || fetched >= RETENTION_SCAN_BUDGET_ROWS {
+            report.scan_truncated = true;
+            next_rowid = last_rowid;
         } else {
-            None
-        };
-        if let Some(reason) = protection {
-            report.protected_rows = report.protected_rows.saturating_add(1);
-            *report.protection_reasons.entry(reason.into()).or_default() += 1;
-        } else if deletions.len() < RETENTION_DELETE_BATCH_ROWS
-            && deletions.len() < removable_capacity as usize
-        {
-            deletions.push(command_nonce);
+            next_rowid = 0;
         }
     }
+
     report.planned_delete_rows = deletions.len() as u64;
     if dry_run || deletions.is_empty() {
-        return Ok(report);
+        return Ok((report, next_rowid));
     }
     let tx = delete_tx
         .ok_or_else(|| anyhow!("input_mutation_receipts retention delete requires transaction"))?;
@@ -971,7 +1594,20 @@ fn plan_input_mutation_receipts(
         let deleted = delete_receipt.execute(params![nonce])?;
         report.deleted_rows = report.deleted_rows.saturating_add(deleted as u64);
     }
-    Ok(report)
+    Ok((report, next_rowid))
+}
+
+fn evaluate_model_request_protection(
+    connection: &Connection,
+    candidate: &EvidenceCandidate,
+    roots: &StrongRoots,
+    deleting_identities: &mut BTreeMap<String, bool>,
+) -> Result<Option<&'static str>> {
+    if cached_identity_is_deleting(connection, &candidate.agent_id, None, deleting_identities)? {
+        Ok(Some("identity_deleting"))
+    } else {
+        Ok(candidate_protection_reason(candidate, roots))
+    }
 }
 
 fn plan_model_requests(
@@ -981,77 +1617,233 @@ fn plan_model_requests(
     minimum_rows: usize,
     roots: &StrongRoots,
     dry_run: bool,
-) -> Result<RuntimeDbRetentionTableReport> {
+    cursor_rowid: i64,
+) -> Result<(RuntimeDbRetentionTableReport, Vec<String>, i64)> {
     let mut report = RuntimeDbRetentionTableReport::default();
-    report.observed_rows =
-        connection.query_row("SELECT COUNT(*) FROM model_requests", [], |row| row.get(0))?;
+    report.observed_rows = bounded_table_count(
+        connection,
+        "model_requests",
+        !dry_run,
+        minimum_rows.saturating_add(RETENTION_DELETE_BATCH_ROWS),
+    )?;
     if report.observed_rows <= minimum_rows as u64 {
         report.skipped_below_minimum_rows = true;
-        return Ok(report);
+        return Ok((report, Vec::new(), 0));
     }
     let removable_capacity = report.observed_rows.saturating_sub(minimum_rows as u64);
-    let mut stmt = connection.prepare(
-        "SELECT evidence_id, turn_id, message_id, task_id, work_item_id, agent_id
-         FROM model_requests
-         WHERE created_at < ?1
-         ORDER BY created_at ASC, evidence_id ASC",
-    )?;
-    let rows = stmt.query_map(params![timestamp(cutoff)], |row| {
-        Ok(EvidenceCandidate {
-            id: row.get(0)?,
-            turn_id: row.get(1)?,
-            message_id: row.get(2)?,
-            task_id: row.get(3)?,
-            work_item_id: row.get(4)?,
-            agent_id: row.get(5)?,
-            payload_json: None,
-            pending_command: false,
-        })
-    })?;
+    let max_deletions = RETENTION_DELETE_BATCH_ROWS.min(removable_capacity as usize);
     let mut deletions = Vec::new();
     let mut deleting_identities = BTreeMap::new();
-    for row in rows {
-        let candidate = row?;
-        report.candidate_rows = report.candidate_rows.saturating_add(1);
-        let identity_deleting = if let Some(cached) = deleting_identities.get(&candidate.agent_id) {
-            *cached
+    let mut next_rowid = 0_i64;
+
+    if dry_run {
+        let mut stmt = connection.prepare(
+            "SELECT evidence_id, turn_id, message_id, task_id, work_item_id, agent_id, created_at
+             FROM model_requests
+             WHERE created_at < ?1
+             ORDER BY created_at ASC, evidence_id ASC",
+        )?;
+        let rows = stmt.query_map(params![timestamp(cutoff)], |row| {
+            Ok(EvidenceCandidate {
+                id: row.get(0)?,
+                turn_id: row.get(1)?,
+                message_id: row.get(2)?,
+                task_id: row.get(3)?,
+                work_item_id: row.get(4)?,
+                agent_id: row.get(5)?,
+                created_at: row.get(6)?,
+                pending_command: false,
+            })
+        })?;
+        for row in rows {
+            let candidate = row?;
+            let protection = evaluate_model_request_protection(
+                connection,
+                &candidate,
+                roots,
+                &mut deleting_identities,
+            )?;
+            record_retention_candidate(
+                &mut report,
+                &mut deletions,
+                max_deletions,
+                false,
+                protection,
+                (candidate.agent_id, candidate.id),
+            );
+        }
+    } else {
+        let cutoff_ts = timestamp(cutoff);
+        let mut stmt = connection.prepare(
+            "SELECT rowid, evidence_id, turn_id, message_id, task_id, work_item_id, agent_id, created_at
+             FROM model_requests
+             WHERE rowid > ?1
+             ORDER BY rowid ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![cursor_rowid, RETENTION_SCAN_BUDGET_ROWS as i64],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    EvidenceCandidate {
+                        id: row.get(1)?,
+                        turn_id: row.get(2)?,
+                        message_id: row.get(3)?,
+                        task_id: row.get(4)?,
+                        work_item_id: row.get(5)?,
+                        agent_id: row.get(6)?,
+                        created_at: row.get(7)?,
+                        pending_command: false,
+                    },
+                ))
+            },
+        )?;
+        let mut fetched = 0_usize;
+        let mut last_rowid = cursor_rowid;
+        let mut stopped_at_batch_cap = false;
+        for row in rows {
+            let (rowid, candidate) = row?;
+            fetched += 1;
+            last_rowid = rowid;
+            if candidate.created_at >= cutoff_ts {
+                continue;
+            }
+            let protection = evaluate_model_request_protection(
+                connection,
+                &candidate,
+                roots,
+                &mut deleting_identities,
+            )?;
+            if record_retention_candidate(
+                &mut report,
+                &mut deletions,
+                max_deletions,
+                true,
+                protection,
+                (candidate.agent_id, candidate.id),
+            ) {
+                stopped_at_batch_cap = true;
+                break;
+            }
+        }
+        if stopped_at_batch_cap || fetched >= RETENTION_SCAN_BUDGET_ROWS {
+            report.scan_truncated = true;
+            next_rowid = last_rowid;
         } else {
-            let deleting = retention_identity_is_deleting(connection, &candidate.agent_id)?;
-            deleting_identities.insert(candidate.agent_id.clone(), deleting);
-            deleting
-        };
-        let protection = if identity_deleting {
-            Some("identity_deleting")
-        } else {
-            candidate_protection_reason(&candidate, roots)
-        };
-        if let Some(reason) = protection {
-            report.protected_rows = report.protected_rows.saturating_add(1);
-            *report.protection_reasons.entry(reason.into()).or_default() += 1;
-        } else if deletions.len() < RETENTION_DELETE_BATCH_ROWS
-            && deletions.len() < removable_capacity as usize
-        {
-            deletions.push((candidate.agent_id, candidate.id));
+            next_rowid = 0;
         }
     }
+
     report.planned_delete_rows = deletions.len() as u64;
     if dry_run || deletions.is_empty() {
-        return Ok(report);
+        return Ok((report, Vec::new(), next_rowid));
     }
     let tx =
         delete_tx.ok_or_else(|| anyhow!("model_requests retention delete requires transaction"))?;
     let mut delete =
         tx.prepare("DELETE FROM model_requests WHERE agent_id = ?1 AND evidence_id = ?2")?;
+    let mut deleted_ids = Vec::with_capacity(deletions.len());
     for (agent_id, evidence_id) in &deletions {
         let deleted = delete.execute(params![agent_id, evidence_id])?;
+        if deleted > 0 {
+            deleted_ids.push(evidence_id.clone());
+        }
         report.deleted_rows = report.deleted_rows.saturating_add(deleted as u64);
     }
-    Ok(report)
+    Ok((report, deleted_ids, next_rowid))
+}
+
+fn backing_source_exists(
+    connection: &Connection,
+    source_kind: &str,
+    source_id: &str,
+) -> Result<Option<bool>> {
+    let sql = match source_kind {
+        "operator" => "SELECT EXISTS(SELECT 1 FROM messages WHERE evidence_id = ?1)",
+        "assistant" | "error" => {
+            "SELECT EXISTS(SELECT 1 FROM transcript_entries WHERE evidence_id = ?1)"
+        }
+        "tool" => "SELECT EXISTS(SELECT 1 FROM tool_executions WHERE evidence_id = ?1)",
+        "wait" => "SELECT EXISTS(SELECT 1 FROM wait_conditions WHERE wait_condition_id = ?1)",
+        "model_request" | "model_switch" => {
+            "SELECT EXISTS(SELECT 1 FROM model_requests WHERE evidence_id = ?1)"
+        }
+        _ => return Ok(None),
+    };
+    connection
+        .query_row(sql, [source_id], |row| row.get::<_, bool>(0))
+        .map(Some)
+        .map_err(Into::into)
+}
+
+fn turn_retention_gap_witness<'a>(
+    connection: &Connection,
+    agent_id: &str,
+    turn_id: &str,
+    cache: &'a mut BTreeMap<(String, String), Option<(String, String)>>,
+) -> Result<&'a Option<(String, String)>> {
+    let key = (agent_id.to_owned(), turn_id.to_owned());
+    if !cache.contains_key(&key) {
+        let turn_exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turn_records WHERE agent_id = ?1 AND turn_id = ?2)",
+            params![agent_id, turn_id],
+            |row| row.get(0),
+        )?;
+        let witness = if !turn_exists {
+            None
+        } else {
+            let mut stmt = connection.prepare(
+                "SELECT source_kind, source_id
+                 FROM conversation_source_revisions
+                 WHERE agent_id = ?1 AND turn_id = ?2
+                   AND source_kind IN ('operator', 'assistant', 'tool', 'wait', 'error', 'model_request', 'model_switch')
+                 ORDER BY COALESCE(activity_seq, -1) DESC,
+                          updated_at DESC,
+                          source_kind DESC,
+                          source_id DESC",
+            )?;
+            let rows = stmt.query_map(params![agent_id, turn_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut first_missing = None;
+            for row in rows {
+                let (sk, sid) = row?;
+                if backing_source_exists(connection, &sk, &sid)? == Some(false) {
+                    first_missing = Some((sk, sid));
+                    break;
+                }
+            }
+            first_missing
+        };
+        cache.insert(key.clone(), witness);
+    }
+    Ok(cache.get(&key).expect("just inserted witness"))
+}
+
+fn evaluate_missing_source_revision_protection(
+    connection: &Connection,
+    agent_id: &str,
+    turn_id: Option<&str>,
+    roots: &StrongRoots,
+    deleting_identities: &mut BTreeMap<String, bool>,
+    is_gap_witness: impl FnOnce() -> Result<bool>,
+) -> Result<Option<&'static str>> {
+    if cached_identity_is_deleting(connection, agent_id, None, deleting_identities)? {
+        Ok(Some("identity_deleting"))
+    } else if turn_id.is_some_and(|turn| roots.turn_ids.contains(turn)) {
+        Ok(Some("turn"))
+    } else if is_gap_witness()? {
+        Ok(Some("retention_gap_witness"))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Prune redundant orphaned `conversation_source_revisions` rows whose backing
 /// canonical evidence row has already been deleted, while keeping one witness
 /// row per surviving turn so `DetailCoverageReason::RetentionGap` remains observable.
+#[allow(clippy::too_many_arguments)]
 fn plan_conversation_source_revisions(
     connection: &Connection,
     delete_tx: Option<&Transaction<'_>>,
@@ -1059,110 +1851,251 @@ fn plan_conversation_source_revisions(
     minimum_rows: usize,
     roots: &StrongRoots,
     dry_run: bool,
-) -> Result<RuntimeDbRetentionTableReport> {
+    cursor_rowid: i64,
+    removed_transcript_entries: &[RetainedEvidenceRemoval],
+    removed_tool_executions: &[RetainedEvidenceRemoval],
+    deleted_model_request_ids: &[String],
+) -> Result<(RuntimeDbRetentionTableReport, i64)> {
     let mut report = RuntimeDbRetentionTableReport::default();
-    report.observed_rows = connection.query_row(
-        "SELECT COUNT(*) FROM conversation_source_revisions",
-        [],
-        |row| row.get(0),
+    report.observed_rows = bounded_table_count(
+        connection,
+        "conversation_source_revisions",
+        !dry_run,
+        minimum_rows.saturating_add(RETENTION_DELETE_BATCH_ROWS),
     )?;
     if report.observed_rows <= minimum_rows as u64 {
         report.skipped_below_minimum_rows = true;
-        return Ok(report);
+        return Ok((report, 0));
     }
     let removable_capacity = report.observed_rows.saturating_sub(minimum_rows as u64);
-    let mut stmt = connection.prepare(
-        "WITH missing_sources AS (
-           SELECT
-             s.source_kind,
-             s.source_id,
-             s.agent_id,
-             s.turn_id,
-             s.updated_at,
-             EXISTS(
-               SELECT 1 FROM turn_records t
-               WHERE s.turn_id IS NOT NULL
-                 AND t.agent_id = s.agent_id
-                 AND t.turn_id = s.turn_id
-             ) AS turn_exists,
-             ROW_NUMBER() OVER (
-               PARTITION BY s.agent_id, s.turn_id
-               ORDER BY COALESCE(s.activity_seq, -1) DESC,
-                        s.updated_at DESC,
-                        s.source_kind DESC,
-                        s.source_id DESC
-             ) AS turn_missing_rank
-           FROM conversation_source_revisions AS s
-           LEFT JOIN messages AS m
-             ON s.source_kind = 'operator' AND m.evidence_id = s.source_id
-           LEFT JOIN transcript_entries AS tr
-             ON s.source_kind IN ('assistant', 'error') AND tr.evidence_id = s.source_id
-           LEFT JOIN tool_executions AS te
-             ON s.source_kind = 'tool' AND te.evidence_id = s.source_id
-           LEFT JOIN wait_conditions AS wc
-             ON s.source_kind = 'wait' AND wc.wait_condition_id = s.source_id
-           LEFT JOIN model_requests AS mr
-             ON s.source_kind IN ('model_request', 'model_switch') AND mr.evidence_id = s.source_id
-           WHERE s.source_kind IN ('operator', 'assistant', 'tool', 'wait', 'error', 'model_request', 'model_switch')
-             AND CASE
-               WHEN s.source_kind = 'operator' THEN m.evidence_id
-               WHEN s.source_kind IN ('assistant', 'error') THEN tr.evidence_id
-               WHEN s.source_kind = 'tool' THEN te.evidence_id
-               WHEN s.source_kind = 'wait' THEN wc.wait_condition_id
-               WHEN s.source_kind IN ('model_request', 'model_switch') THEN mr.evidence_id
-             END IS NULL
-         )
-         SELECT source_kind, source_id, agent_id, turn_id, turn_exists, turn_missing_rank
-         FROM missing_sources
-         WHERE updated_at < ?1
-         ORDER BY updated_at ASC, source_kind ASC, source_id ASC",
-    )?;
-    let rows = stmt.query_map(params![timestamp(cutoff)], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, bool>(4)?,
-            row.get::<_, i64>(5)?,
-        ))
-    })?;
+    let max_deletions = RETENTION_DELETE_BATCH_ROWS.min(removable_capacity as usize);
     let mut deletions = Vec::new();
     let mut deleting_identities = BTreeMap::new();
-    for row in rows {
-        let (source_kind, source_id, agent_id, turn_id, turn_exists, turn_missing_rank) = row?;
-        report.candidate_rows = report.candidate_rows.saturating_add(1);
-        let identity_deleting = if let Some(cached) = deleting_identities.get(&agent_id) {
-            *cached
-        } else {
-            let deleting = retention_identity_is_deleting(connection, &agent_id)?;
-            deleting_identities.insert(agent_id.clone(), deleting);
-            deleting
+    let mut next_rowid = 0_i64;
+
+    if dry_run {
+        let mut stmt = connection.prepare(
+            "WITH missing_sources AS (
+               SELECT
+                 s.source_kind,
+                 s.source_id,
+                 s.agent_id,
+                 s.turn_id,
+                 s.updated_at,
+                 EXISTS(
+                   SELECT 1 FROM turn_records t
+                   WHERE s.turn_id IS NOT NULL
+                     AND t.agent_id = s.agent_id
+                     AND t.turn_id = s.turn_id
+                 ) AS turn_exists,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY s.agent_id, s.turn_id
+                   ORDER BY COALESCE(s.activity_seq, -1) DESC,
+                            s.updated_at DESC,
+                            s.source_kind DESC,
+                            s.source_id DESC
+                 ) AS turn_missing_rank
+               FROM conversation_source_revisions AS s
+               LEFT JOIN messages AS m
+                 ON s.source_kind = 'operator' AND m.evidence_id = s.source_id
+               LEFT JOIN transcript_entries AS tr
+                 ON s.source_kind IN ('assistant', 'error') AND tr.evidence_id = s.source_id
+               LEFT JOIN tool_executions AS te
+                 ON s.source_kind = 'tool' AND te.evidence_id = s.source_id
+               LEFT JOIN wait_conditions AS wc
+                 ON s.source_kind = 'wait' AND wc.wait_condition_id = s.source_id
+               LEFT JOIN model_requests AS mr
+                 ON s.source_kind IN ('model_request', 'model_switch') AND mr.evidence_id = s.source_id
+               WHERE s.source_kind IN ('operator', 'assistant', 'tool', 'wait', 'error', 'model_request', 'model_switch')
+                 AND CASE
+                   WHEN s.source_kind = 'operator' THEN m.evidence_id
+                   WHEN s.source_kind IN ('assistant', 'error') THEN tr.evidence_id
+                   WHEN s.source_kind = 'tool' THEN te.evidence_id
+                   WHEN s.source_kind = 'wait' THEN wc.wait_condition_id
+                   WHEN s.source_kind IN ('model_request', 'model_switch') THEN mr.evidence_id
+                 END IS NULL
+             )
+             SELECT source_kind, source_id, agent_id, turn_id, turn_exists, turn_missing_rank
+             FROM missing_sources
+             WHERE updated_at < ?1
+             ORDER BY updated_at ASC, source_kind ASC, source_id ASC",
+        )?;
+        let rows = stmt.query_map(params![timestamp(cutoff)], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (source_kind, source_id, agent_id, turn_id, turn_exists, turn_missing_rank) = row?;
+            let protection = evaluate_missing_source_revision_protection(
+                connection,
+                &agent_id,
+                turn_id.as_deref(),
+                roots,
+                &mut deleting_identities,
+                || Ok(turn_exists && turn_missing_rank == 1),
+            )?;
+            record_retention_candidate(
+                &mut report,
+                &mut deletions,
+                max_deletions,
+                false,
+                protection,
+                (agent_id, source_kind, source_id),
+            );
+        }
+    } else {
+        let cutoff_ts = timestamp(cutoff);
+        let mut seen_rowids = BTreeSet::new();
+        let mut witness_cache = BTreeMap::new();
+        let mut evaluate_missing_row = |source_kind: String,
+                                        source_id: String,
+                                        agent_id: String,
+                                        turn_id: Option<String>|
+         -> Result<bool> {
+            let protection = evaluate_missing_source_revision_protection(
+                connection,
+                &agent_id,
+                turn_id.as_deref(),
+                roots,
+                &mut deleting_identities,
+                || {
+                    let Some(turn) = turn_id.as_deref() else {
+                        return Ok(false);
+                    };
+                    let witness = turn_retention_gap_witness(
+                        connection,
+                        &agent_id,
+                        turn,
+                        &mut witness_cache,
+                    )?;
+                    Ok(witness
+                        .as_ref()
+                        .is_some_and(|(w_kind, w_id)| w_kind == &source_kind && w_id == &source_id))
+                },
+            )?;
+            Ok(record_retention_candidate(
+                &mut report,
+                &mut deletions,
+                max_deletions,
+                true,
+                protection,
+                (agent_id, source_kind, source_id),
+            ))
         };
-        let protection = if identity_deleting {
-            Some("identity_deleting")
-        } else if turn_id
-            .as_ref()
-            .is_some_and(|turn| roots.turn_ids.contains(turn))
-        {
-            Some("turn")
-        } else if turn_exists && turn_missing_rank == 1 {
-            Some("retention_gap_witness")
+
+        // 1. Direct primary-key check for canonical evidence deleted in this pass.
+        let mut by_pk = connection.prepare(
+            "SELECT rowid, agent_id, turn_id, updated_at
+             FROM conversation_source_revisions
+             WHERE source_kind = ?1 AND source_id = ?2",
+        )?;
+        let transcript_kinds = source_kinds_for_evidence_table("transcript_entries");
+        let tool_kinds = source_kinds_for_evidence_table("tool_executions");
+        let model_kinds = source_kinds_for_evidence_table("model_requests");
+        let mut direct_keys = Vec::new();
+        for removed in removed_transcript_entries {
+            for kind in &transcript_kinds {
+                direct_keys.push((*kind, removed.evidence_id.as_str()));
+            }
+        }
+        for removed in removed_tool_executions {
+            for kind in &tool_kinds {
+                direct_keys.push((*kind, removed.evidence_id.as_str()));
+            }
+        }
+        for model_id in deleted_model_request_ids {
+            for kind in &model_kinds {
+                direct_keys.push((*kind, model_id.as_str()));
+            }
+        }
+        let mut stopped_at_batch_cap = false;
+        for (kind, source_id) in direct_keys {
+            let found = by_pk
+                .query_row(params![kind, source_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .optional()?;
+            let Some((rowid, agent_id, turn_id, updated_at)) = found else {
+                continue;
+            };
+            if !seen_rowids.insert(rowid) || updated_at >= cutoff_ts {
+                continue;
+            }
+            if backing_source_exists(connection, kind, source_id)? == Some(false)
+                && evaluate_missing_row(kind.to_owned(), source_id.to_owned(), agent_id, turn_id)?
+            {
+                stopped_at_batch_cap = true;
+                break;
+            }
+        }
+
+        // 2. Bounded rotating rowid sweep for pre-existing orphaned source revisions.
+        if !stopped_at_batch_cap {
+            let mut sweep = connection.prepare(
+                "SELECT rowid, source_kind, source_id, agent_id, turn_id, updated_at
+                 FROM conversation_source_revisions
+                 WHERE rowid > ?1
+                 ORDER BY rowid ASC
+                 LIMIT ?2",
+            )?;
+            let rows = sweep.query_map(
+                params![cursor_rowid, RETENTION_SCAN_BUDGET_ROWS as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )?;
+            let mut fetched = 0_usize;
+            let mut last_rowid = cursor_rowid;
+            for row in rows {
+                let (rowid, source_kind, source_id, agent_id, turn_id, updated_at) = row?;
+                fetched += 1;
+                last_rowid = rowid;
+                if seen_rowids.contains(&rowid) || updated_at >= cutoff_ts {
+                    continue;
+                }
+                if backing_source_exists(connection, &source_kind, &source_id)? == Some(false)
+                    && evaluate_missing_row(source_kind, source_id, agent_id, turn_id)?
+                {
+                    stopped_at_batch_cap = true;
+                    break;
+                }
+            }
+            if stopped_at_batch_cap {
+                report.scan_truncated = true;
+                next_rowid = last_rowid;
+            } else if fetched < RETENTION_SCAN_BUDGET_ROWS {
+                next_rowid = 0;
+            } else {
+                report.scan_truncated = true;
+                next_rowid = last_rowid;
+            }
         } else {
-            None
-        };
-        if let Some(reason) = protection {
-            report.protected_rows = report.protected_rows.saturating_add(1);
-            *report.protection_reasons.entry(reason.into()).or_default() += 1;
-        } else if deletions.len() < RETENTION_DELETE_BATCH_ROWS
-            && deletions.len() < removable_capacity as usize
-        {
-            deletions.push((agent_id, source_kind, source_id));
+            report.scan_truncated = true;
+            next_rowid = cursor_rowid;
         }
     }
+
     report.planned_delete_rows = deletions.len() as u64;
     if dry_run || deletions.is_empty() {
-        return Ok(report);
+        return Ok((report, next_rowid));
     }
     let tx = delete_tx.ok_or_else(|| {
         anyhow!("conversation_source_revisions retention delete requires transaction")
@@ -1175,7 +2108,7 @@ fn plan_conversation_source_revisions(
         let deleted = delete.execute(params![agent_id, source_kind, source_id])?;
         report.deleted_rows = report.deleted_rows.saturating_add(deleted as u64);
     }
-    Ok(report)
+    Ok((report, next_rowid))
 }
 
 fn collect_unsettled_settlement_protections(
@@ -1218,6 +2151,47 @@ fn collect_unsettled_settlement_protections(
     Ok((agents, messages))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn evaluate_queue_entry_protection(
+    connection: &Connection,
+    agent_id: &str,
+    message_id: &str,
+    roots: &StrongRoots,
+    unfinished_agents: &BTreeSet<String>,
+    active_deletion_agents: &BTreeSet<String>,
+    unsettled_agents: &BTreeSet<String>,
+    unsettled_messages: &BTreeSet<String>,
+    deleting_identities: &mut BTreeMap<String, bool>,
+    resolve_turn_and_attempt: impl FnOnce() -> Result<(Option<String>, bool)>,
+) -> Result<Option<&'static str>> {
+    if cached_identity_is_deleting(
+        connection,
+        agent_id,
+        Some(active_deletion_agents),
+        deleting_identities,
+    )? {
+        Ok(Some("identity_deleting"))
+    } else if roots.message_ids.contains(message_id) {
+        Ok(Some("message"))
+    } else if unfinished_agents.contains(agent_id) {
+        Ok(Some("unfinished_dispatch"))
+    } else if unsettled_agents.contains(agent_id) || unsettled_messages.contains(message_id) {
+        Ok(Some("unsettled_task_result"))
+    } else {
+        let (assigned_turn_id, referenced_by_attempt) = resolve_turn_and_attempt()?;
+        if assigned_turn_id
+            .as_ref()
+            .is_some_and(|turn_id| roots.turn_ids.contains(turn_id))
+        {
+            Ok(Some("turn"))
+        } else if referenced_by_attempt {
+            Ok(Some("execution_attempt"))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 fn plan_queue_entries(
     connection: &Connection,
     delete_tx: Option<&Transaction<'_>>,
@@ -1225,93 +2199,179 @@ fn plan_queue_entries(
     minimum_rows: usize,
     roots: &StrongRoots,
     dry_run: bool,
-) -> Result<RuntimeDbRetentionTableReport> {
+    cursor_rowid: i64,
+) -> Result<(RuntimeDbRetentionTableReport, i64)> {
     let mut report = RuntimeDbRetentionTableReport::default();
-    report.observed_rows =
-        connection.query_row("SELECT COUNT(*) FROM queue_entries", [], |row| row.get(0))?;
+    report.observed_rows = bounded_table_count(
+        connection,
+        "queue_entries",
+        !dry_run,
+        minimum_rows.saturating_add(RETENTION_DELETE_BATCH_ROWS),
+    )?;
     if report.observed_rows <= minimum_rows as u64 {
         report.skipped_below_minimum_rows = true;
-        return Ok(report);
+        return Ok((report, 0));
     }
     let removable_capacity = report.observed_rows.saturating_sub(minimum_rows as u64);
+    let max_deletions = RETENTION_DELETE_BATCH_ROWS.min(removable_capacity as usize);
     let unfinished_agents = collect_unfinished_dispatch_agents(connection)?;
     let active_deletion_agents = collect_active_deletion_job_agents(connection)?;
     let (unsettled_agents, unsettled_messages) =
         collect_unsettled_settlement_protections(connection)?;
     let mut deleting_identities = BTreeMap::new();
-
-    let mut stmt = connection.prepare(
-        "SELECT
-           q.message_id,
-           q.agent_id,
-           q.identity_incarnation,
-           (SELECT a.turn_id FROM conversation_input_assignments a
-            WHERE a.agent_id = q.agent_id AND a.message_id = q.message_id
-            LIMIT 1),
-           EXISTS(
-             SELECT 1 FROM execution_protocol_attempts ep
-             WHERE ep.agent_id = q.agent_id
-               AND ((json_valid(ep.payload_json)
-                     AND json_extract(ep.payload_json, '$.source_message_id') = q.message_id)
-                    OR instr(ep.source_identity_json, q.message_id) > 0)
-           )
-         FROM queue_entries q
-         WHERE q.status IN ('processed', 'aborted', 'dropped')
-           AND q.updated_at < ?1
-         ORDER BY q.updated_at ASC, q.message_id ASC",
-    )?;
-    let rows = stmt.query_map(params![timestamp(cutoff)], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<u64>>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, bool>(4)?,
-        ))
-    })?;
     let mut deletions = Vec::new();
-    for row in rows {
-        let (message_id, agent_id, incarnation, assigned_turn_id, referenced_by_attempt) = row?;
-        report.candidate_rows = report.candidate_rows.saturating_add(1);
-        let identity_deleting = if active_deletion_agents.contains(&agent_id) {
-            true
-        } else if let Some(cached) = deleting_identities.get(&agent_id) {
-            *cached
+    let mut next_rowid = 0_i64;
+
+    if dry_run {
+        let mut stmt = connection.prepare(
+            "SELECT
+               q.message_id,
+               q.agent_id,
+               q.identity_incarnation,
+               (SELECT a.turn_id FROM conversation_input_assignments a
+                WHERE a.agent_id = q.agent_id AND a.message_id = q.message_id
+                LIMIT 1),
+               EXISTS(
+                 SELECT 1 FROM execution_protocol_attempts ep
+                 WHERE ep.agent_id = q.agent_id
+                   AND ((json_valid(ep.payload_json)
+                         AND json_extract(ep.payload_json, '$.source_message_id') = q.message_id)
+                        OR instr(ep.source_identity_json, q.message_id) > 0)
+               )
+             FROM queue_entries q
+             WHERE q.status IN ('processed', 'aborted', 'dropped')
+               AND q.updated_at < ?1
+             ORDER BY q.updated_at ASC, q.message_id ASC",
+        )?;
+        let rows = stmt.query_map(params![timestamp(cutoff)], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<u64>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, bool>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (message_id, agent_id, incarnation, assigned_turn_id, referenced_by_attempt) = row?;
+            let protection = evaluate_queue_entry_protection(
+                connection,
+                &agent_id,
+                &message_id,
+                roots,
+                &unfinished_agents,
+                &active_deletion_agents,
+                &unsettled_agents,
+                &unsettled_messages,
+                &mut deleting_identities,
+                || Ok((assigned_turn_id, referenced_by_attempt)),
+            )?;
+            record_retention_candidate(
+                &mut report,
+                &mut deletions,
+                max_deletions,
+                false,
+                protection,
+                (agent_id, incarnation, message_id),
+            );
+        }
+    } else {
+        let cutoff_ts = timestamp(cutoff);
+        let mut stmt = connection.prepare(
+            "SELECT q.rowid, q.message_id, q.agent_id, q.identity_incarnation, q.status, q.updated_at
+             FROM queue_entries q
+             WHERE q.rowid > ?1
+             ORDER BY q.rowid ASC
+             LIMIT ?2",
+        )?;
+        let mut lookup_assigned_turn = connection.prepare(
+            "SELECT a.turn_id FROM conversation_input_assignments a
+             WHERE a.agent_id = ?1 AND a.message_id = ?2
+             LIMIT 1",
+        )?;
+        let mut lookup_attempt_ref = connection.prepare(
+            "SELECT EXISTS(
+               SELECT 1 FROM execution_protocol_attempts ep
+               WHERE ep.agent_id = ?1
+                 AND ((json_valid(ep.payload_json)
+                       AND json_extract(ep.payload_json, '$.source_message_id') = ?2)
+                      OR instr(ep.source_identity_json, ?2) > 0)
+             )",
+        )?;
+        let rows = stmt.query_map(
+            params![cursor_rowid, RETENTION_SCAN_BUDGET_ROWS as i64],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<u64>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )?;
+        let mut fetched = 0_usize;
+        let mut last_rowid = cursor_rowid;
+        let mut stopped_at_batch_cap = false;
+        for row in rows {
+            let (rowid, message_id, agent_id, incarnation, status, updated_at) = row?;
+            fetched += 1;
+            last_rowid = rowid;
+            if !matches!(status.as_str(), "processed" | "aborted" | "dropped")
+                || updated_at >= cutoff_ts
+            {
+                continue;
+            }
+            let protection = evaluate_queue_entry_protection(
+                connection,
+                &agent_id,
+                &message_id,
+                roots,
+                &unfinished_agents,
+                &active_deletion_agents,
+                &unsettled_agents,
+                &unsettled_messages,
+                &mut deleting_identities,
+                || {
+                    let assigned_turn_id: Option<String> = lookup_assigned_turn
+                        .query_row(params![&agent_id, &message_id], |r| r.get(0))
+                        .optional()?
+                        .flatten();
+                    if assigned_turn_id
+                        .as_ref()
+                        .is_some_and(|turn_id| roots.turn_ids.contains(turn_id))
+                    {
+                        return Ok((assigned_turn_id, false));
+                    }
+                    let referenced_by_attempt: bool = lookup_attempt_ref
+                        .query_row(params![&agent_id, &message_id], |r| r.get(0))?;
+                    Ok((assigned_turn_id, referenced_by_attempt))
+                },
+            )?;
+            if record_retention_candidate(
+                &mut report,
+                &mut deletions,
+                max_deletions,
+                true,
+                protection,
+                (agent_id, incarnation, message_id),
+            ) {
+                stopped_at_batch_cap = true;
+                break;
+            }
+        }
+        if stopped_at_batch_cap || fetched >= RETENTION_SCAN_BUDGET_ROWS {
+            report.scan_truncated = true;
+            next_rowid = last_rowid;
         } else {
-            let deleting = retention_identity_is_deleting(connection, &agent_id)?;
-            deleting_identities.insert(agent_id.clone(), deleting);
-            deleting
-        };
-        let protection = if identity_deleting {
-            Some("identity_deleting")
-        } else if roots.message_ids.contains(&message_id) {
-            Some("message")
-        } else if assigned_turn_id
-            .as_ref()
-            .is_some_and(|turn_id| roots.turn_ids.contains(turn_id))
-        {
-            Some("turn")
-        } else if unfinished_agents.contains(&agent_id) {
-            Some("unfinished_dispatch")
-        } else if unsettled_agents.contains(&agent_id) || unsettled_messages.contains(&message_id) {
-            Some("unsettled_task_result")
-        } else if referenced_by_attempt {
-            Some("execution_attempt")
-        } else {
-            None
-        };
-        if let Some(reason) = protection {
-            report.protected_rows = report.protected_rows.saturating_add(1);
-            *report.protection_reasons.entry(reason.into()).or_default() += 1;
-        } else if deletions.len() < RETENTION_DELETE_BATCH_ROWS
-            && deletions.len() < removable_capacity as usize
-        {
-            deletions.push((agent_id, incarnation, message_id));
+            next_rowid = 0;
         }
     }
+
     report.planned_delete_rows = deletions.len() as u64;
     if dry_run || deletions.is_empty() {
-        return Ok(report);
+        return Ok((report, next_rowid));
     }
     let tx =
         delete_tx.ok_or_else(|| anyhow!("queue_entries retention delete requires transaction"))?;
@@ -1333,87 +2393,208 @@ fn plan_queue_entries(
         let deleted = delete.execute(params![agent_id, message_id])?;
         report.deleted_rows = report.deleted_rows.saturating_add(deleted as u64);
     }
-    Ok(report)
+    Ok((report, next_rowid))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_evidence_table(
+fn select_evidence_deletions(
     connection: &Connection,
-    delete_tx: Option<&Transaction<'_>>,
     table: &'static str,
     cutoff: DateTime<Utc>,
     minimum_rows: usize,
     roots: &StrongRoots,
-    dry_run: bool,
     delete_index_sources: bool,
-    removed: &mut Vec<RetainedEvidenceRemoval>,
-    scope_inventory: Option<&mut BTreeSet<String>>,
-    mut input_removals: Option<&mut Vec<CommittedEvidenceRemoval>>,
-) -> Result<RuntimeDbRetentionTableReport> {
+    bounded: bool,
+    cursor: Option<&(String, String)>,
+    tool_ref_index: &mut TranscriptToolRefIndex,
+) -> Result<PlannedEvidenceTable> {
     let mut report = RuntimeDbRetentionTableReport::default();
-    report.observed_rows =
-        connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-            row.get(0)
-        })?;
+    report.observed_rows = bounded_table_count(
+        connection,
+        table,
+        bounded,
+        minimum_rows.saturating_add(RETENTION_DELETE_BATCH_ROWS),
+    )?;
     if report.observed_rows <= minimum_rows as u64 {
         report.skipped_below_minimum_rows = true;
-        return Ok(report);
+        return Ok(PlannedEvidenceTable {
+            report,
+            deletions: Vec::new(),
+            next_cursor: None,
+        });
+    }
+    if delete_index_sources && tool_ref_index.is_backfill_in_progress() {
+        report.scan_truncated = true;
+        return Ok(PlannedEvidenceTable {
+            report,
+            deletions: Vec::new(),
+            next_cursor: cursor.cloned(),
+        });
     }
     let removable_capacity = report.observed_rows.saturating_sub(minimum_rows as u64);
-    let sql = format!(
-        "SELECT evidence_id, turn_id, message_id, task_id, work_item_id,
-                CASE WHEN ?2 THEN payload_json ELSE NULL END, agent_id,
-                CASE WHEN ?2 THEN COALESCE(json_extract(payload_json,'$.status')='pending',0) ELSE 0 END
-         FROM {table}
-         WHERE created_at < ?1
-         ORDER BY created_at ASC, evidence_id ASC"
-    );
-    let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map(params![timestamp(cutoff), delete_index_sources], |row| {
-        Ok(EvidenceCandidate {
-            id: row.get(0)?,
-            agent_id: row.get(6)?,
-            turn_id: row.get(1)?,
-            message_id: row.get(2)?,
-            task_id: row.get(3)?,
-            work_item_id: row.get(4)?,
-            payload_json: row.get(5)?,
-            pending_command: row.get(7)?,
-        })
-    })?;
+    let max_deletions = RETENTION_DELETE_BATCH_ROWS.min(removable_capacity as usize);
+    let cutoff_ts = timestamp(cutoff);
+    // `evidence_id` is `TEXT PRIMARY KEY` on both `transcript_entries` and
+    // `tool_executions` (globally unique across all `agent_id`s), so
+    // `(created_at, evidence_id)` forms a strict tie-free total order matching
+    // `idx_transcript_entries_created` and `idx_tool_executions_created`.
+    let candidates: Vec<EvidenceCandidate> = match (bounded, cursor) {
+        (false, _) => {
+            let sql = format!(
+                "SELECT evidence_id, turn_id, message_id, task_id, work_item_id,
+                        agent_id, created_at,
+                        CASE WHEN ?2 THEN COALESCE(json_extract(payload_json,'$.status')='pending',0) ELSE 0 END
+                 FROM {table}
+                 WHERE created_at < ?1
+                 ORDER BY created_at ASC, evidence_id ASC"
+            );
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(params![&cutoff_ts, delete_index_sources], |row| {
+                Ok(EvidenceCandidate {
+                    id: row.get(0)?,
+                    turn_id: row.get(1)?,
+                    message_id: row.get(2)?,
+                    task_id: row.get(3)?,
+                    work_item_id: row.get(4)?,
+                    agent_id: row.get(5)?,
+                    created_at: row.get(6)?,
+                    pending_command: row.get(7)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        (true, None) => {
+            let sql = format!(
+                "SELECT evidence_id, turn_id, message_id, task_id, work_item_id,
+                        agent_id, created_at,
+                        CASE WHEN ?2 THEN COALESCE(json_extract(payload_json,'$.status')='pending',0) ELSE 0 END
+                 FROM {table}
+                 WHERE created_at < ?1
+                 ORDER BY created_at ASC, evidence_id ASC
+                 LIMIT ?3"
+            );
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(
+                params![
+                    &cutoff_ts,
+                    delete_index_sources,
+                    RETENTION_SCAN_BUDGET_ROWS as i64
+                ],
+                |row| {
+                    Ok(EvidenceCandidate {
+                        id: row.get(0)?,
+                        turn_id: row.get(1)?,
+                        message_id: row.get(2)?,
+                        task_id: row.get(3)?,
+                        work_item_id: row.get(4)?,
+                        agent_id: row.get(5)?,
+                        created_at: row.get(6)?,
+                        pending_command: row.get(7)?,
+                    })
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        (true, Some((cursor_ts, cursor_id))) => {
+            let sql = format!(
+                "SELECT evidence_id, turn_id, message_id, task_id, work_item_id,
+                        agent_id, created_at,
+                        CASE WHEN ?2 THEN COALESCE(json_extract(payload_json,'$.status')='pending',0) ELSE 0 END
+                 FROM {table}
+                 WHERE (created_at, evidence_id) > (?3, ?4)
+                   AND created_at < ?1
+                 ORDER BY created_at ASC, evidence_id ASC
+                 LIMIT ?5"
+            );
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(
+                params![
+                    &cutoff_ts,
+                    delete_index_sources,
+                    cursor_ts,
+                    cursor_id,
+                    RETENTION_SCAN_BUDGET_ROWS as i64
+                ],
+                |row| {
+                    Ok(EvidenceCandidate {
+                        id: row.get(0)?,
+                        turn_id: row.get(1)?,
+                        message_id: row.get(2)?,
+                        task_id: row.get(3)?,
+                        work_item_id: row.get(4)?,
+                        agent_id: row.get(5)?,
+                        created_at: row.get(6)?,
+                        pending_command: row.get(7)?,
+                    })
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        }
+    };
+
+    let fetched = candidates.len();
     let mut deletions = Vec::new();
     let mut deleting_identities = BTreeMap::new();
-    for candidate in rows {
-        let candidate = candidate?;
-        report.candidate_rows = report.candidate_rows.saturating_add(1);
-        let identity_deleting = if let Some(deleting) = deleting_identities.get(&candidate.agent_id)
-        {
-            *deleting
-        } else {
-            let deleting = retention_identity_is_deleting(connection, &candidate.agent_id)?;
-            deleting_identities.insert(candidate.agent_id.clone(), deleting);
-            deleting
-        };
-        let protection = if identity_deleting {
+    let mut last_seen = None;
+    let mut stopped_at_batch_cap = false;
+
+    for candidate in candidates {
+        last_seen = Some((candidate.created_at.clone(), candidate.id.clone()));
+        let protection = if cached_identity_is_deleting(
+            connection,
+            &candidate.agent_id,
+            None,
+            &mut deleting_identities,
+        )? {
             Some("identity_deleting")
         } else if candidate.pending_command {
             Some("pending_command")
+        } else if let Some(reason) = candidate_protection_reason(&candidate, roots) {
+            Some(reason)
+        } else if delete_index_sources && tool_ref_index.is_referenced(connection, &candidate.id)? {
+            Some("source_ref")
         } else {
-            candidate_protection_reason(&candidate, roots)
+            None
         };
-        if let Some(reason) = protection {
-            report.protected_rows = report.protected_rows.saturating_add(1);
-            *report.protection_reasons.entry(reason.into()).or_default() += 1;
-        } else if deletions.len() < RETENTION_DELETE_BATCH_ROWS
-            && deletions.len() < removable_capacity as usize
-        {
-            deletions.push(candidate);
+        if record_retention_candidate(
+            &mut report,
+            &mut deletions,
+            max_deletions,
+            bounded,
+            protection,
+            candidate,
+        ) {
+            stopped_at_batch_cap = true;
+            break;
         }
     }
     report.planned_delete_rows = deletions.len() as u64;
-    if let Some(agents) = scope_inventory {
-        agents.extend(deletions.iter().map(|row| row.agent_id.clone()));
-    }
+    let next_cursor = if !bounded {
+        None
+    } else if stopped_at_batch_cap || fetched >= RETENTION_SCAN_BUDGET_ROWS {
+        report.scan_truncated = true;
+        last_seen
+    } else {
+        None
+    };
+    Ok(PlannedEvidenceTable {
+        report,
+        deletions,
+        next_cursor,
+    })
+}
+
+fn execute_evidence_deletions(
+    delete_tx: Option<&Transaction<'_>>,
+    table: &'static str,
+    planned: PlannedEvidenceTable,
+    dry_run: bool,
+    delete_index_sources: bool,
+    removed: &mut Vec<RetainedEvidenceRemoval>,
+    mut input_removals: Option<&mut Vec<CommittedEvidenceRemoval>>,
+) -> Result<RuntimeDbRetentionTableReport> {
+    let mut report = planned.report;
+    let deletions = planned.deletions;
     if dry_run || deletions.is_empty() {
         return Ok(report);
     }
@@ -1426,7 +2607,7 @@ fn plan_evidence_table(
     let mut delete = tx.prepare(&format!(
         "DELETE FROM {table} WHERE agent_id=?1 AND evidence_id=?2
          RETURNING identity_incarnation,input_evidence_revision,
-                   CASE WHEN ?3 AND identity_incarnation IS NOT NULL THEN payload_json END,
+                   CASE WHEN ?5 OR (?3 AND identity_incarnation IS NOT NULL) THEN payload_json END,
                    CASE WHEN ?4 THEN turn_id END"
     ))?;
     for candidate in &deletions {
@@ -1436,7 +2617,8 @@ fn plan_evidence_table(
                     candidate.agent_id,
                     candidate.id,
                     input_removals.is_some(),
-                    family == InputEvidenceFamily::Transcript
+                    family == InputEvidenceFamily::Transcript,
+                    delete_index_sources
                 ],
                 |row| {
                     Ok((
@@ -1482,7 +2664,9 @@ fn plan_evidence_table(
                 ],
             )?;
             if let Some(removals) = input_removals.as_deref_mut() {
-                let payload = payload.context("retained InputEvidence is missing its body")?;
+                let body = payload
+                    .as_deref()
+                    .context("retained InputEvidence is missing its body")?;
                 removals.push(CommittedEvidenceRemoval {
                     scope: InputEvidenceScope {
                         agent_id: candidate.agent_id.clone(),
@@ -1490,16 +2674,13 @@ fn plan_evidence_table(
                     },
                     key: InputEvidenceKey::new(family, &candidate.id),
                     revision: prune_revision,
-                    previous_content_digest: Some(format!(
-                        "{:x}",
-                        Sha256::digest(payload.as_bytes())
-                    )),
+                    previous_content_digest: Some(format!("{:x}", Sha256::digest(body.as_bytes()))),
                 });
             }
         }
         if delete_index_sources {
             let record: ToolExecutionRecord =
-                serde_json::from_str(candidate.payload_json.as_deref().ok_or_else(|| {
+                serde_json::from_str(payload.as_deref().ok_or_else(|| {
                     anyhow!("tool execution payload missing for {}", candidate.id)
                 })?)?;
             insert_runtime_index_changes_tx(tx, &tool_index_delete_changes(&record))?;
@@ -1606,7 +2787,6 @@ fn collect_strong_roots(connection: &Connection) -> Result<StrongRoots> {
     collect_queue_roots(connection, &mut roots)?;
     collect_episode_roots(connection, &mut roots)?;
     collect_brief_roots(connection, &mut roots)?;
-    collect_transcript_tool_roots(connection, &mut roots)?;
     collect_outbox_roots(connection, &mut roots)?;
     for key in super::dispatch_memory::dispatch_memory_retention_roots_in(connection)? {
         use crate::runtime::resident_input_evidence::InputEvidenceFamily as Family;
@@ -1636,25 +2816,30 @@ fn collect_strong_roots(connection: &Connection) -> Result<StrongRoots> {
 
 fn collect_turn_roots(connection: &Connection, roots: &mut StrongRoots) -> Result<()> {
     let mut statement = connection.prepare(
-        "SELECT payload_json FROM turn_records
+        "SELECT turn_id, agent_id, (terminal_kind IS NOT NULL)
+         FROM turn_records
          ORDER BY agent_id ASC, turn_index DESC, created_at DESC",
     )?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
+    })?;
     let mut completed_per_agent = BTreeMap::<String, usize>::new();
     for row in rows {
-        let record: TurnRecord = serde_json::from_str(&row?)?;
-        let protect = if record.terminal.is_none() {
+        let (turn_id, agent_id, is_terminal) = row?;
+        let protect = if !is_terminal {
             true
         } else {
-            let count = completed_per_agent
-                .entry(record.agent_id.clone())
-                .or_default();
+            let count = completed_per_agent.entry(agent_id).or_default();
             let protect = *count < RECENT_COMPLETED_TURNS_PER_AGENT;
             *count += 1;
             protect
         };
         if protect {
-            roots.turn_ids.insert(record.turn_id);
+            roots.turn_ids.insert(turn_id);
         }
     }
     Ok(())
@@ -1722,7 +2907,8 @@ fn collect_wait_roots(connection: &Connection, roots: &mut StrongRoots) -> Resul
 fn collect_queue_roots(connection: &Connection, roots: &mut StrongRoots) -> Result<()> {
     let mut statement = connection.prepare(
         "SELECT DISTINCT message_id FROM queue_entries
-         WHERE status IN ('queued', 'interrupted', 'dequeued', 'interjected')",
+         WHERE status NOT IN ('processed', 'aborted', 'dropped', 'quarantined')
+           AND status IN ('queued', 'interrupted', 'dequeued', 'interjected')",
     )?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     for row in rows {
@@ -1759,25 +2945,267 @@ fn collect_brief_roots(connection: &Connection, roots: &mut StrongRoots) -> Resu
     Ok(())
 }
 
-fn collect_transcript_tool_roots(connection: &Connection, roots: &mut StrongRoots) -> Result<()> {
-    let mut statement = connection
-        .prepare("SELECT payload_json FROM transcript_entries WHERE kind = 'tool_results'")?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-    for row in rows {
-        let record: TranscriptEntry = serde_json::from_str(&row?)?;
-        let Ok(ToolResultData::RefsWithWrapper { refs, .. }) =
-            serde_json::from_value::<ToolResultData>(record.data)
-        else {
-            continue;
-        };
-        for tool_execution_id in refs
-            .into_iter()
-            .filter_map(|reference| reference.tool_execution_id)
-        {
-            roots.tool_execution_ids.insert(tool_execution_id);
+fn collect_unbackfilled_tool_refs_sql(
+    connection: &Connection,
+    cursor_created_at: &str,
+    cursor_evidence_id: &str,
+    end_created_at: &str,
+    end_evidence_id: Option<&str>,
+) -> Result<BTreeSet<String>> {
+    let mut refs = BTreeSet::new();
+    if let Some(end_id) = end_evidence_id {
+        let mut stmt = connection.prepare(
+            "SELECT DISTINCT json_extract(ref.value, '$.tool_execution_id')
+             FROM transcript_entries AS t,
+                  json_each(
+                    CASE
+                      WHEN json_valid(t.payload_json)
+                       AND json_type(t.payload_json, '$.data.refs') = 'array'
+                      THEN t.payload_json
+                      ELSE '{\"data\":{\"refs\":[]}}'
+                    END,
+                    '$.data.refs'
+                  ) AS ref
+             WHERE (t.created_at, t.evidence_id) > (?1, ?2)
+               AND (t.created_at, t.evidence_id) <= (?3, ?4)
+               AND t.kind = 'tool_results'
+               AND json_type(ref.value) = 'object'
+               AND json_type(ref.value, '$.tool_execution_id') = 'text'",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                cursor_created_at,
+                cursor_evidence_id,
+                end_created_at,
+                end_id
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        for row in rows {
+            refs.insert(row?);
+        }
+    } else {
+        let mut stmt = connection.prepare(
+            "SELECT DISTINCT json_extract(ref.value, '$.tool_execution_id')
+             FROM transcript_entries AS t,
+                  json_each(
+                    CASE
+                      WHEN json_valid(t.payload_json)
+                       AND json_type(t.payload_json, '$.data.refs') = 'array'
+                      THEN t.payload_json
+                      ELSE '{\"data\":{\"refs\":[]}}'
+                    END,
+                    '$.data.refs'
+                  ) AS ref
+             WHERE (t.created_at, t.evidence_id) > (?1, ?2)
+               AND t.created_at <= ?3
+               AND t.kind = 'tool_results'
+               AND json_type(ref.value) = 'object'
+               AND json_type(ref.value, '$.tool_execution_id') = 'text'",
+        )?;
+        let rows = stmt.query_map(
+            params![cursor_created_at, cursor_evidence_id, end_created_at],
+            |row| row.get::<_, String>(0),
+        )?;
+        for row in rows {
+            refs.insert(row?);
         }
     }
+    Ok(refs)
+}
+
+fn backfill_tool_refs_slice_tx(
+    tx: &Transaction<'_>,
+    cursor_created_at: &str,
+    cursor_evidence_id: &str,
+    end_created_at: &str,
+    end_evidence_id: &str,
+    completed: bool,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO transcript_tool_result_refs (tool_execution_id, transcript_entry_id)
+         SELECT json_extract(ref.value, '$.tool_execution_id'), t.evidence_id
+         FROM transcript_entries AS t,
+              json_each(
+                CASE
+                  WHEN json_valid(t.payload_json)
+                   AND json_type(t.payload_json, '$.data.refs') = 'array'
+                  THEN t.payload_json
+                  ELSE '{\"data\":{\"refs\":[]}}'
+                END,
+                '$.data.refs'
+              ) AS ref
+         WHERE (t.created_at, t.evidence_id) > (?1, ?2)
+           AND (t.created_at, t.evidence_id) <= (?3, ?4)
+           AND t.kind = 'tool_results'
+           AND json_type(ref.value) = 'object'
+           AND json_type(ref.value, '$.tool_execution_id') = 'text'",
+        params![
+            cursor_created_at,
+            cursor_evidence_id,
+            end_created_at,
+            end_evidence_id
+        ],
+    )?;
+    tx.execute(
+        "UPDATE transcript_tool_result_refs_backfill
+         SET cursor_created_at = ?1,
+             cursor_evidence_id = ?2,
+             completed = ?3
+         WHERE singleton = 1",
+        params![end_created_at, end_evidence_id, i64::from(completed)],
+    )?;
     Ok(())
+}
+
+impl TranscriptToolRefIndex {
+    fn prepare(
+        connection: &Connection,
+        delete_tx: Option<&Transaction<'_>>,
+        bounded: bool,
+    ) -> Result<Self> {
+        let backfill_row: Option<(String, String, String, bool)> = connection
+            .query_row(
+                "SELECT cursor_created_at, cursor_evidence_id, upper_created_at, (completed != 0)
+                 FROM transcript_tool_result_refs_backfill
+                 WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((cursor_ts, cursor_id, upper_ts, completed)) = backfill_row else {
+            return Ok(Self {
+                mode: ToolRefIndexMode::Ready {
+                    unbackfilled_refs: None,
+                },
+                backfill_advanced: false,
+                cache: BTreeMap::new(),
+            });
+        };
+        if completed {
+            return Ok(Self {
+                mode: ToolRefIndexMode::Ready {
+                    unbackfilled_refs: None,
+                },
+                backfill_advanced: false,
+                cache: BTreeMap::new(),
+            });
+        }
+        if !bounded {
+            let refs = collect_unbackfilled_tool_refs_sql(
+                connection, &cursor_ts, &cursor_id, &upper_ts, None,
+            )?;
+            return Ok(Self {
+                mode: ToolRefIndexMode::Ready {
+                    unbackfilled_refs: Some(refs),
+                },
+                backfill_advanced: false,
+                cache: BTreeMap::new(),
+            });
+        }
+
+        let probe_limit = (RETENTION_TOOL_REF_BACKFILL_BATCH_ROWS as i64).saturating_add(1);
+        let mut stmt = connection.prepare(
+            "SELECT created_at, evidence_id
+             FROM transcript_entries
+             WHERE (created_at, evidence_id) > (?1, ?2)
+               AND created_at <= ?3
+             ORDER BY created_at ASC, evidence_id ASC
+             LIMIT ?4",
+        )?;
+        let keys: Vec<(String, String)> = stmt
+            .query_map(
+                params![&cursor_ts, &cursor_id, &upper_ts, probe_limit],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if keys.len() <= RETENTION_TOOL_REF_BACKFILL_BATCH_ROWS {
+            if let Some(tx) = delete_tx {
+                if let Some((end_ts, end_id)) = keys.last() {
+                    backfill_tool_refs_slice_tx(tx, &cursor_ts, &cursor_id, end_ts, end_id, true)?;
+                } else {
+                    tx.execute(
+                        "UPDATE transcript_tool_result_refs_backfill
+                         SET completed = 1
+                         WHERE singleton = 1",
+                        [],
+                    )?;
+                }
+                Ok(Self {
+                    mode: ToolRefIndexMode::Ready {
+                        unbackfilled_refs: None,
+                    },
+                    backfill_advanced: true,
+                    cache: BTreeMap::new(),
+                })
+            } else {
+                let refs = if let Some((end_ts, end_id)) = keys.last() {
+                    Some(collect_unbackfilled_tool_refs_sql(
+                        connection,
+                        &cursor_ts,
+                        &cursor_id,
+                        end_ts,
+                        Some(end_id),
+                    )?)
+                } else {
+                    None
+                };
+                Ok(Self {
+                    mode: ToolRefIndexMode::Ready {
+                        unbackfilled_refs: refs,
+                    },
+                    backfill_advanced: false,
+                    cache: BTreeMap::new(),
+                })
+            }
+        } else {
+            let (end_ts, end_id) = &keys[RETENTION_TOOL_REF_BACKFILL_BATCH_ROWS - 1];
+            if let Some(tx) = delete_tx {
+                backfill_tool_refs_slice_tx(tx, &cursor_ts, &cursor_id, end_ts, end_id, false)?;
+                Ok(Self {
+                    mode: ToolRefIndexMode::BackfillInProgress,
+                    backfill_advanced: true,
+                    cache: BTreeMap::new(),
+                })
+            } else {
+                Ok(Self {
+                    mode: ToolRefIndexMode::BackfillInProgress,
+                    backfill_advanced: false,
+                    cache: BTreeMap::new(),
+                })
+            }
+        }
+    }
+
+    fn is_backfill_in_progress(&self) -> bool {
+        matches!(self.mode, ToolRefIndexMode::BackfillInProgress)
+    }
+
+    fn is_referenced(&mut self, connection: &Connection, tool_execution_id: &str) -> Result<bool> {
+        let ToolRefIndexMode::Ready { unbackfilled_refs } = &self.mode else {
+            return Ok(true);
+        };
+        if unbackfilled_refs
+            .as_ref()
+            .is_some_and(|refs| refs.contains(tool_execution_id))
+        {
+            return Ok(true);
+        }
+        if let Some(cached) = self.cache.get(tool_execution_id) {
+            return Ok(*cached);
+        }
+        let referenced: bool = connection.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM transcript_tool_result_refs
+               WHERE tool_execution_id = ?1
+             )",
+            [tool_execution_id],
+            |row| row.get(0),
+        )?;
+        self.cache.insert(tool_execution_id.to_owned(), referenced);
+        Ok(referenced)
+    }
 }
 
 fn collect_outbox_roots(connection: &Connection, roots: &mut StrongRoots) -> Result<()> {
@@ -1901,7 +3329,9 @@ mod expanded_retention_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AuthorityClass, ToolExecutionStatus, TranscriptEntryKind};
+    use crate::types::{
+        AuthorityClass, ToolExecutionStatus, TranscriptEntry, TranscriptEntryKind, TurnRecord,
+    };
     use tempfile::TempDir;
 
     fn runtime_db() -> Result<(TempDir, RuntimeDb)> {

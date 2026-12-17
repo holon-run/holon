@@ -41,7 +41,7 @@ pub struct RuntimeDbRetentionPolicy {
 impl Default for RuntimeDbRetentionPolicy {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             audit_events_days: DEFAULT_AUDIT_EVENTS_DAYS,
             transcript_entries_days: DEFAULT_TRANSCRIPT_ENTRIES_DAYS,
             tool_executions_days: DEFAULT_TOOL_EXECUTIONS_DAYS,

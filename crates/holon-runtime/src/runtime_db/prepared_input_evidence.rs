@@ -1517,103 +1517,118 @@ impl RuntimeDb {
                     }
                 },
             ),
-            PreparedExternalInputEvidence::Retention(prepared) => self.transaction_with_context(
-                RuntimeDbWriteContext::sync("runtime_db.retention.scoped", "retained_evidence"),
-                |tx| {
-                    for scope in prepared.descriptor.scopes() {
-                        validate_input_evidence_scope_tx(tx, scope, &scope.agent_id)?;
-                    }
-                    if let Some(receipt) =
-                        lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)?
-                    {
-                        return Ok(InputMutationExecution::Replayed { receipt });
-                    }
-                    // Recheck actual reservation inventory only for a new command;
-                    // previously pruned rows cannot invalidate exact original replay.
-                    let completion = prepared
-                        .descriptor
-                        .scopes()
-                        .iter()
-                        .map(|scope| {
-                            super::work_snapshot::prepare_work_completion_write_tx(
-                                tx,
-                                scope,
-                                None,
-                                work_request,
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let mut value = self.commit_retention_pass_in_scopes_tx(
-                        tx,
-                        &prepared.policy,
-                        prepared.now,
-                        prepared.descriptor.scopes(),
-                    )?;
-                    for (scope, completion) in prepared.descriptor.scopes().iter().zip(completion) {
-                        if let Some(delta) = super::work_snapshot::finish_work_completion_write_tx(
-                            tx,
-                            completion,
-                            &Default::default(),
-                            work_request,
-                        )? {
-                            value.work_deltas.push((scope.clone(), delta));
+            PreparedExternalInputEvidence::Retention(prepared) => {
+                let execution = self.transaction_with_context(
+                    RuntimeDbWriteContext::sync("runtime_db.retention.scoped", "retained_evidence"),
+                    |tx| {
+                        for scope in prepared.descriptor.scopes() {
+                            validate_input_evidence_scope_tx(tx, scope, &scope.agent_id)?;
                         }
-                    }
-                    if let Some((task_request, ledger)) = task_budget {
-                        for (scope, input) in &value.input_deltas {
-                            if let Some(delta) =
-                                super::task_snapshot::register_task_source_metadata_tx(
+                        if let Some(receipt) =
+                            lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)?
+                        {
+                            return Ok(InputMutationExecution::Replayed { receipt });
+                        }
+                        // Recheck actual reservation inventory only for a new command;
+                        // previously pruned rows cannot invalidate exact original replay.
+                        let completion = prepared
+                            .descriptor
+                            .scopes()
+                            .iter()
+                            .map(|scope| {
+                                super::work_snapshot::prepare_work_completion_write_tx(
                                     tx,
                                     scope,
-                                    input,
-                                    task_request,
-                                    ledger,
                                     None,
+                                    work_request,
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let mut value = self.commit_retention_pass_in_scopes_tx(
+                            tx,
+                            &prepared.policy,
+                            prepared.now,
+                            prepared.descriptor.scopes(),
+                        )?;
+                        for (scope, completion) in
+                            prepared.descriptor.scopes().iter().zip(completion)
+                        {
+                            if let Some(delta) =
+                                super::work_snapshot::finish_work_completion_write_tx(
+                                    tx,
+                                    completion,
+                                    &Default::default(),
+                                    work_request,
                                 )?
                             {
-                                value.task_deltas.push((scope.clone(), delta));
+                                value.work_deltas.push((scope.clone(), delta));
                             }
                         }
-                    }
-                    let scopes = prepared
-                        .descriptor
-                        .scopes()
-                        .iter()
-                        .map(|scope| {
-                            let affected = value.input_deltas.iter().any(|(s, _)| s == scope);
-                            InputMutationScopeOutcome {
-                                install_keys: Default::default(),
-                                scope: scope.clone(),
-                                audit_events: Vec::new(),
-                                notify_memory_index: affected,
-                                notify_scheduler: affected,
+                        if let Some((task_request, ledger)) = task_budget {
+                            for (scope, input) in &value.input_deltas {
+                                if let Some(delta) =
+                                    super::task_snapshot::register_task_source_metadata_tx(
+                                        tx,
+                                        scope,
+                                        input,
+                                        task_request,
+                                        ledger,
+                                        None,
+                                    )?
+                                {
+                                    value.task_deltas.push((scope.clone(), delta));
+                                }
                             }
+                        }
+                        let scopes = prepared
+                            .descriptor
+                            .scopes()
+                            .iter()
+                            .map(|scope| {
+                                let affected = value.input_deltas.iter().any(|(s, _)| s == scope);
+                                InputMutationScopeOutcome {
+                                    install_keys: Default::default(),
+                                    scope: scope.clone(),
+                                    audit_events: Vec::new(),
+                                    notify_memory_index: affected,
+                                    notify_scheduler: affected,
+                                }
+                            })
+                            .collect();
+                        let report = &value.committed.report;
+                        let applied = report.audit_events.deleted_rows > 0
+                            || report.transcript_entries.deleted_rows > 0
+                            || report.tool_executions.deleted_rows > 0
+                            || report.tool_ref_backfill_advanced;
+                        let outcome = InputMutationOutcome {
+                            result: InputMutationResult::Retention {
+                                report: Box::new(report.clone()),
+                            },
+                            applied,
+                            delivery_receipt: None,
+                            scopes,
+                        };
+                        let receipt = insert_input_mutation_receipt_tx(
+                            tx,
+                            &prepared.descriptor,
+                            &outcome,
+                            Utc::now(),
+                        )?;
+                        Ok(InputMutationExecution::Committed {
+                            value: PreparedExternalInputValue::Retention(value),
+                            receipt,
                         })
-                        .collect();
-                    let report = &value.committed.report;
-                    let applied = report.audit_events.deleted_rows > 0
-                        || report.transcript_entries.deleted_rows > 0
-                        || report.tool_executions.deleted_rows > 0;
-                    let outcome = InputMutationOutcome {
-                        result: InputMutationResult::Retention {
-                            report: Box::new(report.clone()),
-                        },
-                        applied,
-                        delivery_receipt: None,
-                        scopes,
-                    };
-                    let receipt = insert_input_mutation_receipt_tx(
-                        tx,
-                        &prepared.descriptor,
-                        &outcome,
-                        Utc::now(),
-                    )?;
-                    Ok(InputMutationExecution::Committed {
-                        value: PreparedExternalInputValue::Retention(value),
-                        receipt,
-                    })
-                },
-            ),
+                    },
+                )?;
+                if let InputMutationExecution::Committed {
+                    value: PreparedExternalInputValue::Retention(ref scoped),
+                    ..
+                } = execution
+                {
+                    self.install_committed_retention_cursors(scoped.next_cursors.clone());
+                }
+                Ok(execution)
+            }
         }
     }
 }
