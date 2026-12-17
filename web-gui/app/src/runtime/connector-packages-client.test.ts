@@ -511,4 +511,53 @@ describe("connector package client methods", () => {
       }),
     ).rejects.toThrow(/external reference at .* is rejected/);
   });
+
+  it("approves and revokes MCP package launch and forwards MCP switch confirmations", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/launch-approval")) {
+        return jsonResponse({
+          connector_id: "tg-official",
+          enabled: true,
+          transport: "package",
+          credential_profile: "tg-cred",
+          binding_count: 0,
+          allow_launch: true,
+        });
+      }
+      return jsonResponse({
+        ...planResponse,
+        committed: true,
+        confirmations_required: null,
+      });
+    });
+    const client = createRuntimeClient({ baseUrl: "https://runtime.example", fetchImpl: fetchMock });
+
+    const approved = await client.setConnectorLaunchApproval("tg-official", true);
+    expect(requestOf(fetchMock, 0)).toEqual({
+      url: `${control}/connectors/tg-official/launch-approval`,
+      method: "PUT",
+      body: { allow_launch: true },
+    });
+    expect(approved.allowLaunch).toBe(true);
+
+    await client.upgradeConnectorPackage("tg-official", {
+      to: "0.2.0",
+      confirm: true,
+      confirmCommand: "npx",
+      confirmArgs: ["-y", "@holon-run/agentinbox-plugin-telegram@0.2.0"],
+      confirmPermissions: ["tools"],
+      confirmCredentials: true,
+      confirmBindings: ["default"],
+    });
+    expect(requestOf(fetchMock, 1).body).toMatchObject({
+      to: "0.2.0",
+      confirm: true,
+      confirm_command: "npx",
+      confirm_args: ["-y", "@holon-run/agentinbox-plugin-telegram@0.2.0"],
+      confirm_permissions: ["tools"],
+      confirm_credentials: true,
+      confirm_bindings: ["default"],
+    });
+  });
 });

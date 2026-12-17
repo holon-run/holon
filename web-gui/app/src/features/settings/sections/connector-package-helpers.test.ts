@@ -8,6 +8,7 @@ import type {
   InstalledConnectorPackage,
 } from "../../../runtime/types";
 import {
+  buildMcpPackageInstanceDefinition,
   buildPackageInstanceDefinition,
   buildCustomImportRequest,
   validateImportHttpUrl,
@@ -16,8 +17,10 @@ import {
   buildSwitchRequest,
   canCommitSwitch,
   compatibleBearerProfiles,
+  compatibleMcpProfiles,
   defaultPackageInstanceId,
   emptySwitchConfirmationDraft,
+  initialMcpConfigValues,
   isMcpPackageProtocol,
   isSupportedPackageAuth,
   isSwitchPlanStale,
@@ -600,10 +603,193 @@ describe("custom import helpers", () => {
     }
   });
 
-  it("flags MCP stdio packages for the transition guards", () => {
+  it("identifies MCP stdio packages and matches compatible credentials without reading legacy basic profiles", () => {
     expect(isMcpPackageProtocol("mcp")).toBe(true);
     expect(isMcpPackageProtocol("openapi3")).toBe(false);
     expect(isMcpPackageProtocol(null)).toBe(false);
     expect(isMcpPackageProtocol(undefined)).toBe(false);
+
+    const profiles: CredentialProfileStatus[] = [
+      { profile: "gh-bearer", kind: "bearer_token", configured: true, hasMaterial: true },
+      {
+        profile: "email-basic-legacy",
+        kind: "api_key",
+        configured: true,
+        hasUsername: true,
+        hasPassword: true,
+      },
+      {
+        profile: "email-fields",
+        kind: "api_key",
+        configured: true,
+        fieldKeys: ["emailUsername", "emailPassword"],
+      },
+      {
+        profile: "oauth-prof",
+        kind: "oauth2",
+        configured: true,
+        hasOauth: true,
+        hasMaterial: true,
+      },
+      {
+        profile: "http-header-prof",
+        kind: "api_key",
+        configured: true,
+        hasMaterial: true,
+        headerKeys: ["X-Api-Key"],
+      },
+    ];
+
+    expect(
+      compatibleMcpProfiles(profiles, {
+        credentials: [{ name: "botToken", sensitive: true, env: "TELEGRAM_BOT_TOKEN", required: true }],
+      }).map((p) => p.profile),
+    ).toEqual(["gh-bearer"]);
+
+    expect(
+      compatibleMcpProfiles(profiles, {
+        credentials: [
+          { name: "emailUsername", sensitive: true, env: "EMAIL_USERNAME", required: true },
+          { name: "emailPassword", sensitive: true, env: "EMAIL_PASSWORD", required: true },
+        ],
+      }).map((p) => p.profile),
+    ).toEqual(["email-fields"]);
+  });
+
+  it("validates typed MCP config fields and always saves with allow_launch=false", () => {
+    const emailPkg = {
+      source: "official" as const,
+      id: "agentinbox-email-mcp",
+      version: "0.1.0",
+      mcp: {
+        transport: "stdio",
+        command: "npx",
+        args: ["-y", "@holon-run/agentinbox-plugin-email@0.1.0"],
+        config: [
+          {
+            name: "emailProvider",
+            type: "enum" as const,
+            env: "EMAIL_PROVIDER",
+            required: true,
+            values: ["imap"],
+            default: "imap",
+          },
+          { name: "imapHost", type: "string" as const, env: "EMAIL_IMAP_HOST", required: true },
+          {
+            name: "imapPort",
+            type: "integer" as const,
+            env: "EMAIL_IMAP_PORT",
+            required: false,
+            default: "993",
+          },
+        ],
+        credentials: [
+          { name: "emailUsername", sensitive: true, env: "EMAIL_USERNAME", required: true },
+          { name: "emailPassword", sensitive: true, env: "EMAIL_PASSWORD", required: true },
+        ],
+        permissions: ["tools" as const],
+      },
+    };
+
+    expect(initialMcpConfigValues(emailPkg.mcp)).toEqual({
+      emailProvider: "imap",
+      imapHost: "",
+      imapPort: "993",
+    });
+
+    expect(
+      buildMcpPackageInstanceDefinition({
+        connectorId: "email-official",
+        pkg: emailPkg,
+        configValues: { emailProvider: "jmap", imapHost: "imap.example.test", imapPort: "993" },
+      }).error,
+    ).toContain("emailProvider");
+    expect(
+      buildMcpPackageInstanceDefinition({
+        connectorId: "email-official",
+        pkg: emailPkg,
+        configValues: { emailProvider: "imap", imapHost: "imap.example.test", imapPort: "abc" },
+      }).error,
+    ).toContain("imapPort");
+
+    const built = buildMcpPackageInstanceDefinition({
+      connectorId: "email-official",
+      pkg: emailPkg,
+      configValues: { emailProvider: "imap", imapHost: "imap.example.test", imapPort: "993" },
+      credentialProfile: "email-fields",
+    });
+    expect(built.error).toBeUndefined();
+    expect(built.definition).toEqual({
+      transport: "package",
+      source: "official",
+      id: "agentinbox-email-mcp",
+      version: "0.1.0",
+      protocol: "mcp",
+      config: { emailProvider: "imap", imapHost: "imap.example.test", imapPort: "993" },
+      allow_launch: false,
+      enabled: true,
+      credential_profile: "email-fields",
+    });
+  });
+
+  it("gates and builds MCP version switch confirmations accurately", () => {
+    const confirmations: ConnectorSwitchConfirmations = {
+      target: false,
+      auth: false,
+      credential: false,
+      allowOperations: [],
+      command: true,
+      permissions: ["tools", "resources"],
+      credentials: true,
+      bindings: ["default"],
+    };
+    const empty = emptySwitchConfirmationDraft();
+    expect(canCommitSwitch(confirmations, empty)).toBe(false);
+    const confirmed = {
+      ...empty,
+      confirmCommand: true,
+      confirmPermissions: true,
+      confirmCredentials: true,
+      confirmBindings: true,
+    };
+    expect(canCommitSwitch(confirmations, confirmed)).toBe(true);
+    const req = buildSwitchRequest({
+      targetVersion: "0.2.0",
+      confirm: true,
+      isMcp: true,
+      confirmations,
+      draft: confirmed,
+      diff: {
+        connectorId: "gh",
+        fromVersion: "0.1.0",
+        toVersion: "0.2.0",
+        targetChange: null,
+        authChange: null,
+        commandChange: {
+          fromCommand: "npx",
+          fromArgs: ["-y", "@holon-run/agentinbox-plugin-github@0.1.0"],
+          toCommand: "npx",
+          toArgs: ["-y", "@holon-run/agentinbox-plugin-github@0.2.0"],
+        },
+        permissionsChange: null,
+        credentialSlotsChange: null,
+        configChange: null,
+        operationsAdded: [],
+        operationsRemoved: [],
+        operationsChanged: [],
+        newlyCoveredOperations: [],
+        grantsBecomingInert: [],
+        bindings: [],
+      },
+    });
+    expect(req).toMatchObject({
+      to: "0.2.0",
+      confirm: true,
+      confirmCommand: "npx",
+      confirmArgs: ["-y", "@holon-run/agentinbox-plugin-github@0.2.0"],
+      confirmPermissions: ["tools", "resources"],
+      confirmCredentials: true,
+      confirmBindings: ["default"],
+    });
   });
 });

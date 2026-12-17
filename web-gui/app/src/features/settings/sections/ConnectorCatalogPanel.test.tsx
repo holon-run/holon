@@ -866,17 +866,49 @@ describe("ConnectorCatalogPanel", () => {
 
     await panel.clickInRow("filesystem-tools", "Configure instance");
     const dialog = panel.container.querySelector('[role="dialog"]')!;
-    expect(dialog.textContent).toContain(
-      "MCP stdio packages need typed config and launch approval this GUI cannot drive yet",
-    );
     expect(dialog.textContent).toContain("@acme/mcp-filesystem@1.2.0");
     expect(dialog.textContent).toContain("MCP_FS_ROOT");
     expect(dialog.textContent).toContain("MCP_FS_API_KEY");
     expect(dialog.textContent).toContain("without a shell");
+    expect(dialog.textContent).toContain("launch approval off");
+
+    const rootInput = dialog.querySelector<HTMLInputElement>('input[aria-label="root"]')!;
+    expect(rootInput).toBeTruthy();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(rootInput, "/srv/docs");
+      rootInput.dispatchEvent(new Event("input", { bubbles: true }));
+      rootInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const profileSelect = dialog.querySelector<HTMLSelectElement>("select")!;
+    await act(async () => {
+      profileSelect.value = "billing-bearer";
+      profileSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
     const submitButton = Array.from(dialog.querySelectorAll("button")).find(
       (button) => button.textContent?.trim() === "Register instance",
-    );
-    expect(submitButton!.disabled).toBe(true);
-    expect(panel.requests.filter((request) => request.method === "PUT")).toHaveLength(0);
+    )!;
+    expect(submitButton.disabled).toBe(false);
+    await act(async () => {
+      submitButton.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const putRequests = panel.requests.filter((request) => request.method === "PUT");
+    expect(putRequests).toHaveLength(1);
+    expect(putRequests[0].url).toContain("/connectors/filesystem-tools");
+    expect(putRequests[0].body).toMatchObject({
+      transport: "package",
+      source: "official",
+      id: "filesystem-tools",
+      version: "1.0.0",
+      protocol: "mcp",
+      config: { root: "/srv/docs" },
+      credential_profile: "billing-bearer",
+      allow_launch: false,
+      enabled: true,
+    });
   });
 });

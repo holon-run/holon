@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Plug, Search, Wrench, X } from "lucide-react";
+import { Library, Search, Wrench, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "../../../components/ui/Badge";
@@ -15,6 +15,7 @@ interface ConnectorPresetPickerModalProps {
   open: boolean;
   existingConnectorIds: readonly string[];
   onSelect: (draft: ConnectorFormDraft, credentialDraft?: CredentialFormDraft, preset?: ConnectorPreset) => void;
+  onOpenCatalog?: () => void;
   onClose: () => void;
 }
 
@@ -22,23 +23,15 @@ export function ConnectorPresetPickerModal({
   open,
   existingConnectorIds,
   onSelect,
+  onOpenCatalog,
   onClose,
 }: ConnectorPresetPickerModalProps) {
   const { t } = useTranslation();
   const [query, setQuery] = useState("");
 
-  const filtered = useMemo(
+  const genericPresets = useMemo(
     () => filterConnectorPresets(CONNECTOR_PRESETS, query, (key) => t(key)),
     [query, t],
-  );
-
-  const officialPresets = useMemo(
-    () => filtered.filter((preset) => preset.category === "official_plugins"),
-    [filtered],
-  );
-  const genericPresets = useMemo(
-    () => filtered.filter((preset) => preset.category === "generic"),
-    [filtered],
   );
 
   if (!open) return null;
@@ -87,6 +80,29 @@ export function ConnectorPresetPickerModal({
         </div>
 
         <div className="modal-body">
+          {onOpenCatalog ? (
+            <div
+              className="settings-callout"
+              style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}
+            >
+              <div>
+                <strong>{t("settings.connectors.presets.registryRedirectTitle")}</strong>
+                <p className="settings-muted">{t("settings.connectors.presets.registryRedirectDesc")}</p>
+              </div>
+              <Button
+                type="button"
+                variant="accent"
+                onClick={() => {
+                  setQuery("");
+                  onOpenCatalog();
+                }}
+              >
+                <Library size={14} aria-hidden="true" />
+                {t("settings.connectors.catalog.toggle")}
+              </Button>
+            </div>
+          ) : null}
+
           <div className="connector-preset-search">
             <Search size={14} aria-hidden="true" />
             <input
@@ -97,37 +113,6 @@ export function ConnectorPresetPickerModal({
               aria-label={t("settings.connectors.presets.searchPlaceholder")}
             />
           </div>
-
-          {officialPresets.length > 0 ? (
-            <div className="connector-section-group">
-              <div className="connector-preset-group-head">
-                <h4>{t("settings.connectors.presets.officialGroupTitle")}</h4>
-                <p className="settings-muted">{t("settings.connectors.presets.officialGroupDesc")}</p>
-              </div>
-              <div className="connector-preset-grid">
-                {officialPresets.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className="connector-preset-card"
-                    onClick={() => choosePreset(preset)}
-                  >
-                    <div className="connector-preset-card-head">
-                      <span className="connector-preset-card-title">
-                        <Plug size={14} aria-hidden="true" />
-                        <strong>{t(preset.titleKey)}</strong>
-                      </span>
-                      <Badge tone="accent">{t(`settings.connectors.transport.${preset.transport}`)}</Badge>
-                    </div>
-                    {preset.packageName ? (
-                      <code className="connector-preset-package">{preset.packageName}</code>
-                    ) : null}
-                    <p className="settings-muted">{t(preset.summaryKey)}</p>
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : null}
 
           {genericPresets.length > 0 ? (
             <div className="connector-section-group">
@@ -155,11 +140,9 @@ export function ConnectorPresetPickerModal({
                 ))}
               </div>
             </div>
-          ) : null}
-
-          {officialPresets.length === 0 && genericPresets.length === 0 ? (
+          ) : (
             <p className="settings-muted">{t("settings.connectors.presets.noMatches")}</p>
-          ) : null}
+          )}
         </div>
 
         <div className="connector-modal-footer">

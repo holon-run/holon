@@ -13,20 +13,31 @@ import type {
   SetCredentialOptions,
 } from "../../../runtime/types";
 import {
+  buildMcpPackageInstanceDefinition,
   buildPackageInstanceDefinition,
   compatibleHttpProfiles,
-  packageCredentialFields,
+  compatibleMcpProfiles,
   defaultPackageInstanceId,
-  isMcpPackageProtocol,
+  initialMcpConfigValues,
   isAnonymousPackageAuth,
+  isMcpPackageProtocol,
   isSupportedPackageAuth,
+  packageCredentialFields,
   packageRequiresBearerAuth,
   UNSUPPORTED_PACKAGE_AUTH_ERROR,
 } from "./connector-package-helpers";
 
+interface ExistingPackageInstance {
+  connectorId: string;
+  description?: string | null;
+  credentialProfile?: string | null;
+  config?: Record<string, string>;
+}
+
 interface ConnectorPackageConfigureModalProps {
   pkg: InstalledConnectorPackage;
   existingConnectorIds: string[];
+  existingInstance?: ExistingPackageInstance;
   credentialStore: CredentialStoreState;
   saving: boolean;
   onSave: (connectorId: string, definition: ConnectorDefinitionConfig) => Promise<void>;
@@ -41,13 +52,15 @@ interface ConnectorPackageConfigureModalProps {
 }
 
 /**
- * Register a connector instance for an installed catalog package. This is a
- * separate, explicit step after install and before any agent binding; it
- * never grants tool permissions by itself.
+ * Register or update a connector instance for an installed catalog package
+ * (OpenAPI or MCP stdio). This is a separate, explicit step after install and
+ * before launch approval / agent binding; it never grants tool permissions or
+ * enables MCP launch by itself.
  */
 export function ConnectorPackageConfigureModal({
   pkg,
   existingConnectorIds,
+  existingInstance,
   credentialStore,
   saving,
   onSave,
@@ -56,23 +69,41 @@ export function ConnectorPackageConfigureModal({
   onClose,
 }: ConnectorPackageConfigureModalProps) {
   const { t } = useTranslation();
-  const profiles = compatibleHttpProfiles(credentialStore.profiles, pkg.authType, pkg.httpAuth);
-  const fields = packageCredentialFields(pkg.authType, pkg.httpAuth);
-  const bearer = packageRequiresBearerAuth(pkg.authType);
-  const unsupportedAuth = !isSupportedPackageAuth(pkg.authType) ||
-    (pkg.authType === "headers" && !fields.length);
-  // Transition guard: MCP stdio packages need typed config and launch
-  // approval this GUI cannot drive yet; their instances stay CLI-managed.
   const mcpPackage = isMcpPackageProtocol(pkg.protocol);
+  const mcpSpec = mcpPackage ? (pkg.mcp ?? null) : null;
+  const mcpSlots = mcpSpec?.credentials ?? [];
+  const mcpHasCredentials = mcpSlots.length > 0;
+  const mcpRequiresCredential = mcpSlots.some((slot) => slot.required);
+  const mcpSingleSlot = mcpSlots.length === 1;
+
+  const profiles = mcpPackage
+    ? compatibleMcpProfiles(credentialStore.profiles, mcpSpec)
+    : compatibleHttpProfiles(credentialStore.profiles, pkg.authType, pkg.httpAuth);
+  const fields = mcpPackage
+    ? mcpSlots.map((slot) => slot.name)
+    : packageCredentialFields(pkg.authType, pkg.httpAuth);
+  const bearer = mcpPackage ? mcpSingleSlot : packageRequiresBearerAuth(pkg.authType);
+  const unsupportedAuth = mcpPackage
+    ? !mcpSpec
+    : !isSupportedPackageAuth(pkg.authType) ||
+      (pkg.authType === "headers" && !fields.length);
+  const isAnonymous = mcpPackage ? !mcpHasCredentials : isAnonymousPackageAuth(pkg.authType);
 
   const [connectorId, setConnectorId] = useState(() =>
-    defaultPackageInstanceId(pkg.id, existingConnectorIds),
+    existingInstance?.connectorId ?? defaultPackageInstanceId(pkg.id, existingConnectorIds),
   );
-  const [description, setDescription] = useState("");
-  const [credentialProfile, setCredentialProfile] = useState("");
+  const [description, setDescription] = useState(() => existingInstance?.description ?? "");
+  const [credentialProfile, setCredentialProfile] = useState(
+    () => existingInstance?.credentialProfile ?? "",
+  );
+  const [mcpConfigValues, setMcpConfigValues] = useState<Record<string, string>>(() =>
+    mcpPackage ? initialMcpConfigValues(mcpSpec, existingInstance?.config) : {},
+  );
   const [formError, setFormError] = useState<string | undefined>();
 
-  const [newProfileId, setNewProfileId] = useState(() => `${pkg.id}-${pkg.authType}`);
+  const [newProfileId, setNewProfileId] = useState(() =>
+    mcpPackage ? `${pkg.id}-cred` : `${pkg.id}-${pkg.authType}`,
+  );
   const [values, setValues] = useState<Record<string, string>>({});
   const [credentialSaving, setCredentialSaving] = useState(false);
   const [credentialError, setCredentialError] = useState<string | undefined>();
@@ -95,17 +126,51 @@ export function ConnectorPackageConfigureModal({
       setCredentialError(t("settings.connectors.package.profileExists"));
       return;
     }
-    if (!fields.length || fields.some((key) => !Object.hasOwn(values, key) || !values[key]?.trim())) {
-      setCredentialError(t(bearer ? "settings.connectors.package.tokenRequired" : "settings.connectors.package.fieldsRequired"));
+    const requiredKeys = mcpPackage
+      ? (mcpSlots.filter((slot) => slot.required).map((slot) => slot.name).length > 0
+          ? mcpSlots.filter((slot) => slot.required).map((slot) => slot.name)
+          : fields)
+      : fields;
+    if (
+      !requiredKeys.length ||
+      requiredKeys.some((key) => !Object.hasOwn(values, key) || !values[key]?.trim())
+    ) {
+      setCredentialError(
+        t(
+          bearer
+            ? "settings.connectors.package.tokenRequired"
+            : "settings.connectors.package.fieldsRequired",
+        ),
+      );
       return;
     }
     setCredentialSaving(true);
     try {
-      const result = bearer
-        ? await onCreateCredential(profile, "bearer_token", values.token.trim())
-        : await onCreateCredential(profile, "api_key", "", pkg.authType === "basic"
-          ? { username: values.username, password: values.password }
-          : { fields: Object.fromEntries(fields.map((key) => [key, values[key]])) });
+      let result: CredentialMutationResult | undefined;
+      if (mcpPackage) {
+        if (mcpSingleSlot) {
+          const slotName = mcpSlots[0].name;
+          result = await onCreateCredential(profile, "bearer_token", values[slotName].trim());
+        } else {
+          const filledFields = Object.fromEntries(
+            mcpSlots
+              .map((slot) => [slot.name, (values[slot.name] ?? "").trim()] as const)
+              .filter(([, val]) => val.length > 0),
+          );
+          result = await onCreateCredential(profile, "api_key", "", { fields: filledFields });
+        }
+      } else {
+        result = bearer
+          ? await onCreateCredential(profile, "bearer_token", values.token.trim())
+          : await onCreateCredential(
+              profile,
+              "api_key",
+              "",
+              pkg.authType === "basic"
+                ? { username: values.username, password: values.password }
+                : { fields: Object.fromEntries(fields.map((key) => [key, values[key]])) },
+            );
+      }
       if (!result) {
         // The runtime store records the failure globally and resolves with
         // undefined; the profile must not be reported as saved and selected.
@@ -125,20 +190,20 @@ export function ConnectorPackageConfigureModal({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError(undefined);
-    // Defense in depth: the disabled submit is already guarded; an MCP
-    // package never registers through this form.
-    if (mcpPackage) {
-      setFormError(t("settings.connectors.package.mcpRejection"));
-      return;
-    }
-    // Unsupported auth is rejected here even if the disabled submit button is
-    // bypassed; it must never register as an anonymous instance.
-    const built = buildPackageInstanceDefinition({
-      connectorId,
-      pkg,
-      credentialProfile: isAnonymousPackageAuth(pkg.authType) ? "" : credentialProfile,
-      description,
-    });
+    const built = mcpPackage
+      ? buildMcpPackageInstanceDefinition({
+          connectorId,
+          pkg,
+          configValues: mcpConfigValues,
+          credentialProfile: mcpHasCredentials ? credentialProfile : "",
+          description,
+        })
+      : buildPackageInstanceDefinition({
+          connectorId,
+          pkg,
+          credentialProfile: isAnonymousPackageAuth(pkg.authType) ? "" : credentialProfile,
+          description,
+        });
     if (!built.definition) {
       setFormError(
         built.error === UNSUPPORTED_PACKAGE_AUTH_ERROR
@@ -197,9 +262,9 @@ export function ConnectorPackageConfigureModal({
                 })}
               </div>
             ) : null}
-            {mcpPackage ? (
+            {mcpPackage && !mcpSpec ? (
               <div className="settings-error-banner">
-                {t("settings.connectors.package.mcpRejection")}
+                {t("settings.connectors.package.mcpMetadataMissing")}
               </div>
             ) : null}
 
@@ -217,18 +282,24 @@ export function ConnectorPackageConfigureModal({
               ) : null}
               {mcpPackage ? <Badge tone="muted">MCP</Badge> : null}
             </div>
-            <p className="settings-muted">{t("settings.connectors.package.separationHint")}</p>
-            {mcpPackage && pkg.mcp ? (
+            <p className="settings-muted">
+              {t(
+                mcpPackage
+                  ? "settings.connectors.package.mcpSeparationHint"
+                  : "settings.connectors.package.separationHint",
+              )}
+            </p>
+            {mcpPackage && mcpSpec ? (
               <div className="settings-callout settings-section-stack">
                 <p className="settings-muted">
                   {t("settings.connectors.package.mcpCommandLabel")}:{" "}
-                  <code>{pkg.mcp.command}</code>
+                  <code>{mcpSpec.command}</code>
                 </p>
                 <div className="settings-muted">
                   <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
-                  {pkg.mcp.args.length > 0 ? (
+                  {mcpSpec.args.length > 0 ? (
                     <ul>
-                      {pkg.mcp.args.map((arg, index) => (
+                      {mcpSpec.args.map((arg, index) => (
                         <li key={`configure-mcp-arg-${index}`}>
                           <code>{arg}</code>
                         </li>
@@ -238,10 +309,10 @@ export function ConnectorPackageConfigureModal({
                     <span>{t("settings.connectors.package.mcpArgsNone")}</span>
                   )}
                 </div>
-                {pkg.mcp.config.length > 0 ? (
+                {mcpSpec.config.length > 0 ? (
                   <p className="settings-muted">
                     {t("settings.connectors.package.mcpConfigLabel")}:{" "}
-                    {pkg.mcp.config
+                    {mcpSpec.config
                       .map(
                         (field) =>
                           `${field.name} (${field.type}, ${
@@ -253,10 +324,10 @@ export function ConnectorPackageConfigureModal({
                       .join(" · ")}
                   </p>
                 ) : null}
-                {pkg.mcp.credentials.length > 0 ? (
+                {mcpSpec.credentials.length > 0 ? (
                   <p className="settings-muted">
                     {t("settings.connectors.package.mcpCredentialsLabel")}:{" "}
-                    {pkg.mcp.credentials
+                    {mcpSpec.credentials
                       .map(
                         (slot) =>
                           `${slot.name} (${
@@ -268,10 +339,10 @@ export function ConnectorPackageConfigureModal({
                       .join(" · ")}
                   </p>
                 ) : null}
-                {pkg.mcp.permissions.length > 0 ? (
+                {mcpSpec.permissions.length > 0 ? (
                   <p className="settings-muted">
                     {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
-                    {pkg.mcp.permissions.join(", ")}
+                    {mcpSpec.permissions.join(", ")}
                   </p>
                 ) : null}
                 <p className="settings-muted">
@@ -287,7 +358,7 @@ export function ConnectorPackageConfigureModal({
                   <input
                     type="text"
                     value={connectorId}
-                    disabled={busy}
+                    disabled={busy || Boolean(existingInstance)}
                     placeholder={pkg.id}
                     onChange={(event) => setConnectorId(event.target.value)}
                   />
@@ -312,11 +383,85 @@ export function ConnectorPackageConfigureModal({
               <PackageHttpMapping auth={pkg.httpAuth} />
             </div>
 
-            {isAnonymousPackageAuth(pkg.authType) ? (
+            {mcpPackage && mcpSpec && mcpSpec.config.length > 0 ? (
+              <div className="connector-section-group">
+                <strong>{t("settings.connectors.package.mcpConfigHeading")}</strong>
+                <div className="connector-form-grid">
+                  {mcpSpec.config.map((field) => {
+                    const value = mcpConfigValues[field.name] ?? "";
+                    const labelText = `${field.name} (${
+                      field.required
+                        ? t("settings.connectors.package.mcpRequiredTag")
+                        : t("settings.connectors.package.mcpOptionalTag")
+                    }) → ${field.env}`;
+                    return (
+                      <label key={field.name}>
+                        <span>{labelText}</span>
+                        {field.type === "enum" && field.values?.length ? (
+                          <select
+                            aria-label={field.name}
+                            value={value}
+                            disabled={busy}
+                            onChange={(event) =>
+                              setMcpConfigValues({
+                                ...mcpConfigValues,
+                                [field.name]: event.target.value,
+                              })
+                            }
+                          >
+                            {!field.required ? (
+                              <option value="">{t("settings.connectors.package.mcpUnsetValue")}</option>
+                            ) : null}
+                            {field.values.map((option) => (
+                              <option key={option} value={option}>
+                                {option}
+                              </option>
+                            ))}
+                          </select>
+                        ) : field.type === "boolean" ? (
+                          <select
+                            aria-label={field.name}
+                            value={value}
+                            disabled={busy}
+                            onChange={(event) =>
+                              setMcpConfigValues({
+                                ...mcpConfigValues,
+                                [field.name]: event.target.value,
+                              })
+                            }
+                          >
+                            <option value="">{t("settings.connectors.package.mcpUnsetValue")}</option>
+                            <option value="true">true</option>
+                            <option value="false">false</option>
+                          </select>
+                        ) : (
+                          <input
+                            type="text"
+                            aria-label={field.name}
+                            inputMode={field.type === "integer" ? "numeric" : undefined}
+                            value={value}
+                            disabled={busy}
+                            placeholder={field.default ?? ""}
+                            onChange={(event) =>
+                              setMcpConfigValues({
+                                ...mcpConfigValues,
+                                [field.name]: event.target.value,
+                              })
+                            }
+                          />
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {isAnonymous ? (
               <p className="settings-muted">{t("settings.connectors.package.noCredentialNote")}</p>
             ) : null}
 
-            {!unsupportedAuth && !isAnonymousPackageAuth(pkg.authType) ? (
+            {!unsupportedAuth && !isAnonymous ? (
               <div className="connector-section-group">
                 <label>
                   <span>{t("settings.connectors.credentialProfileLabel")}</span>
@@ -325,7 +470,11 @@ export function ConnectorPackageConfigureModal({
                     disabled={busy}
                     onChange={(event) => setCredentialProfile(event.target.value)}
                   >
-                    <option value="">{t("settings.connectors.catalog.selectProfileOption")}</option>
+                    <option value="">
+                      {mcpPackage && !mcpRequiresCredential
+                        ? t("settings.connectors.package.optionalProfileOption")
+                        : t("settings.connectors.catalog.selectProfileOption")}
+                    </option>
                     {Array.from(profileOptions).map((profile) => (
                       <option key={profile} value={profile}>
                         {profile}
@@ -333,7 +482,17 @@ export function ConnectorPackageConfigureModal({
                     ))}
                   </select>
                 </label>
-                <p className="settings-muted">{t(bearer ? "settings.connectors.package.bearerProfileRequired" : "settings.connectors.package.apiProfileRequired")}</p>
+                <p className="settings-muted">
+                  {t(
+                    mcpPackage
+                      ? mcpRequiresCredential
+                        ? "settings.connectors.package.mcpProfileRequiredHint"
+                        : "settings.connectors.package.mcpProfileOptionalHint"
+                      : bearer
+                        ? "settings.connectors.package.bearerProfileRequired"
+                        : "settings.connectors.package.apiProfileRequired",
+                  )}
+                </p>
 
                 <div className="settings-callout settings-section-stack">
                   <strong>{t("settings.connectors.package.createProfileHeading")}</strong>
@@ -348,22 +507,30 @@ export function ConnectorPackageConfigureModal({
                         type="text"
                         value={newProfileId}
                         disabled={busy}
-                        placeholder={`${pkg.id}-${pkg.authType}`}
+                        placeholder={mcpPackage ? `${pkg.id}-cred` : `${pkg.id}-${pkg.authType}`}
                         onChange={(event) => setNewProfileId(event.target.value)}
                       />
                     </label>
-                    {fields.map((key) => (
-                      <label key={key}>
-                        <span>{bearer ? t("settings.connectors.package.tokenLabel") : key}</span>
-                        <input
-                          type="password"
-                          autoComplete="off"
-                          value={Object.hasOwn(values, key) ? values[key] : ""}
-                          disabled={busy}
-                          onChange={(event) => setValues({ ...values, [key]: event.target.value })}
-                        />
-                      </label>
-                    ))}
+                    {fields.map((key) => {
+                      const slot = mcpSlots.find((item) => item.name === key);
+                      const fieldLabel = mcpPackage && slot
+                        ? `${slot.name} → ${slot.env}`
+                        : bearer
+                          ? t("settings.connectors.package.tokenLabel")
+                          : key;
+                      return (
+                        <label key={key}>
+                          <span>{fieldLabel}</span>
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={Object.hasOwn(values, key) ? values[key] : ""}
+                            disabled={busy}
+                            onChange={(event) => setValues({ ...values, [key]: event.target.value })}
+                          />
+                        </label>
+                      );
+                    })}
                   </div>
                   <div className="settings-inline-actions">
                     <Button
@@ -390,7 +557,7 @@ export function ConnectorPackageConfigureModal({
             <Button type="button" variant="secondary" disabled={busy} onClick={onClose}>
               {t("common.cancel")}
             </Button>
-            <Button type="submit" variant="accent" disabled={busy || unsupportedAuth || mcpPackage}>
+            <Button type="submit" variant="accent" disabled={busy || unsupportedAuth}>
               {saving ? t("settings.connectors.package.saving") : t("settings.connectors.package.saveAction")}
             </Button>
           </div>

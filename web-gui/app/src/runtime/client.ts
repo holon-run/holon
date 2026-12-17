@@ -858,14 +858,12 @@ function connectorSwitchRequestDto(request: ConnectorSwitchRequest): ConnectorPa
     confirm_auth: request.confirmAuth ?? null,
     credential: request.credential ?? null,
     allow_operations: request.allowOperations ?? [],
-    // MCP stdio confirmations: the GUI cannot collect them yet and guards
-    // MCP packages from confirming switches, so they stay at defaults.
-    config: null,
-    confirm_command: null,
-    confirm_args: null,
-    confirm_permissions: [],
-    confirm_credentials: false,
-    confirm_bindings: [],
+    config: request.config ?? null,
+    confirm_command: request.confirmCommand ?? null,
+    confirm_args: request.confirmArgs ?? null,
+    confirm_permissions: request.confirmPermissions ?? [],
+    confirm_credentials: request.confirmCredentials ?? false,
+    confirm_bindings: request.confirmBindings ?? [],
   };
 }
 
@@ -948,6 +946,14 @@ function mapConnectorPackageSwitch(dto: ConnectorPackageSwitchDto): ConnectorSwi
           auth: dto.confirmations_required.auth,
           credential: dto.confirmations_required.credential,
           allowOperations: dto.confirmations_required.allow_operations ?? [],
+          ...(dto.confirmations_required.command ? { command: true } : {}),
+          ...(dto.confirmations_required.permissions?.length
+            ? { permissions: dto.confirmations_required.permissions }
+            : {}),
+          ...(dto.confirmations_required.credentials ? { credentials: true } : {}),
+          ...(dto.confirmations_required.bindings?.length
+            ? { bindings: dto.confirmations_required.bindings }
+            : {}),
         }
       : null,
   };
@@ -2139,6 +2145,23 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         baseUrl,
         `/control/connectors/${encodeURIComponent(connectorId)}/enabled`,
         { enabled },
+        requestHeaders,
+        { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
+      );
+      return mapConnectorSummary(response);
+    },
+    async setConnectorLaunchApproval(
+      connectorId: string,
+      allowLaunch: boolean,
+    ): Promise<ConnectorSummary> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const response = await putJson<ConnectorDefinitionWriteDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connectors/${encodeURIComponent(connectorId)}/launch-approval`,
+        { allow_launch: allowLaunch },
         requestHeaders,
         { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
       );

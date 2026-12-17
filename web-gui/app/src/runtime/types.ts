@@ -734,8 +734,8 @@ export type ConnectorDefinitionConfig = (
     }
   | {
       /**
-       * OpenAPI connector driven by an installed catalog package. The
-       * instance pins the exact locked version; upgrades and rollbacks switch
+       * Connector driven by an installed catalog package (OpenAPI or MCP stdio).
+       * The instance pins the exact locked version; upgrades and rollbacks switch
        * it only through an explicit, confirmed configuration transaction.
        */
       transport: "package";
@@ -743,6 +743,12 @@ export type ConnectorDefinitionConfig = (
       /** Connector package id from the catalog. */
       id: string;
       version: string;
+      /** Declared package protocol (`openapi3` or `mcp`). */
+      protocol?: "openapi3" | "mcp" | null;
+      /** Non-secret typed config values mapped to declared env vars (MCP stdio packages). */
+      config?: Record<string, string>;
+      /** Explicit launch approval state (MCP stdio packages only; defaults to false on configure). */
+      allow_launch?: boolean;
     }
 ) & {
   enabled: boolean;
@@ -992,6 +998,18 @@ export interface ConnectorSwitchRequest {
   confirmAuth?: string | null;
   credential?: string | null;
   allowOperations?: string[];
+  /** Updated non-secret typed MCP config values (MCP stdio packages). */
+  config?: Record<string, string> | null;
+  /** Exact target command confirmation (MCP stdio packages). */
+  confirmCommand?: string | null;
+  /** Exact target args array confirmation (MCP stdio packages). */
+  confirmArgs?: string[] | null;
+  /** Target permissions set confirmation (MCP stdio packages). */
+  confirmPermissions?: string[];
+  /** Confirm credential slot / env mapping changes (MCP stdio packages). */
+  confirmCredentials?: boolean;
+  /** Affected agent IDs confirmation (MCP stdio packages). */
+  confirmBindings?: string[];
 }
 
 export interface ConnectorSwitchEndpointChange {
@@ -1024,6 +1042,14 @@ export interface ConnectorSwitchConfirmations {
   auth: boolean;
   credential: boolean;
   allowOperations: string[];
+  /** Require confirming new command/args (MCP stdio packages). */
+  command?: boolean;
+  /** Require confirming target permissions set (MCP stdio packages). */
+  permissions?: string[];
+  /** Require confirming credential slot / env mapping changes (MCP stdio packages). */
+  credentials?: boolean;
+  /** Require confirming affected bound agent IDs (MCP stdio packages). */
+  bindings?: string[];
 }
 
 export interface ConnectorSwitchCommandChange {

@@ -20,6 +20,7 @@ import {
   buildSwitchRequest,
   canCommitSwitch,
   compatibleHttpProfiles,
+  compatibleMcpProfiles,
   packageCredentialFields,
   emptySwitchConfirmationDraft,
   isSwitchPlanStale,
@@ -359,18 +360,6 @@ export function ConnectorVersionSwitchModal({
     (mode === "upgrade" ? upgradeOptions : rollbackOptions).find(
       (entry) => entry.version === selectedTarget,
     )?.authType ?? null;
-  const missingMapping = plan && (
-    (currentAuthType === "headers" && !packageCredentialFields("headers", plan.diff.fromHttp).length) ||
-    (targetAuthType === "headers" && !packageCredentialFields("headers", plan.diff.toHttp).length)
-  );
-  const unsupportedAuth = missingMapping ? "headers" : unsupportedSwitchAuthType(currentAuthType, targetAuthType);
-  const required = requiredSwitchConfirmations(plan?.confirmationsRequired);
-  // The host checked the actual values; cached profile metadata can be stale.
-  const profiles = compatibleHttpProfiles(credentialStore.profiles, targetAuthType ?? "", plan?.diff.toHttp)
-    .filter((profile) => !required.credential || profile.profile !== detail?.definition.credential_profile);
-  // Transition guard: MCP stdio packages need command/args, permission,
-  // credential, and binding confirmations this GUI cannot collect yet.
-  // Previews stay read-only; commits are never sent for MCP packages.
   const currentProtocol = currentInstalledPkg?.protocol ?? null;
   const targetProtocol =
     (mode === "upgrade" ? upgradeOptions : rollbackOptions).find(
@@ -378,6 +367,38 @@ export function ConnectorVersionSwitchModal({
     )?.protocol ?? null;
   const mcpInvolved =
     isMcpPackageProtocol(currentProtocol) || isMcpPackageProtocol(targetProtocol);
+  const targetMcpSpec = useMemo(() => {
+    if (!detailPkg || !selectedTarget) return null;
+    const installedTarget = packages.find(
+      (item) =>
+        item.source === detailPkg.source &&
+        item.id === detailPkg.id &&
+        item.version === selectedTarget,
+    );
+    if (installedTarget?.mcp) return installedTarget.mcp;
+    const catalogTarget = catalogEntry?.versions.find((item) => item.version === selectedTarget);
+    if (catalogTarget && isMcpPackageProtocol(catalogTarget.protocol)) {
+      return { credentials: catalogTarget.credentials ?? [] };
+    }
+    return null;
+  }, [catalogEntry, detailPkg, packages, selectedTarget]);
+  const missingMapping =
+    !mcpInvolved &&
+    plan &&
+    ((currentAuthType === "headers" && !packageCredentialFields("headers", plan.diff.fromHttp).length) ||
+      (targetAuthType === "headers" && !packageCredentialFields("headers", plan.diff.toHttp).length));
+  const unsupportedAuth = mcpInvolved
+    ? null
+    : missingMapping
+      ? "headers"
+      : unsupportedSwitchAuthType(currentAuthType, targetAuthType);
+  const required = requiredSwitchConfirmations(plan?.confirmationsRequired);
+  // The host checked the actual values; cached profile metadata can be stale.
+  const profiles = (
+    mcpInvolved
+      ? compatibleMcpProfiles(credentialStore.profiles, targetMcpSpec)
+      : compatibleHttpProfiles(credentialStore.profiles, targetAuthType ?? "", plan?.diff.toHttp)
+  ).filter((profile) => !required.credential || profile.profile !== detail?.definition.credential_profile);
 
   function resetPlan() {
     setPlan(null);
@@ -461,18 +482,13 @@ export function ConnectorVersionSwitchModal({
       const request = buildSwitchRequest({
         targetVersion: selectedTarget,
         confirm: true,
+        isMcp: mcpInvolved,
         diff: plan.diff,
         confirmations: plan.confirmationsRequired,
         draft: reviewedDraft,
         currentAuthType,
         targetAuthType,
       });
-      if (mcpInvolved) {
-        // Defense in depth: the confirm action is already disabled; a
-        // confirming request is never sent for MCP packages.
-        setCommitError(t("settings.connectors.version.mcpRejection"));
-        return;
-      }
       if (!request || unsupportedAuth) {
         // Defense in depth: the confirm action is already disabled; a
         // confirming request is never sent for auth the GUI cannot confirm.
@@ -522,7 +538,6 @@ export function ConnectorVersionSwitchModal({
     plan &&
       !plan.committed &&
       !unsupportedAuth &&
-      !mcpInvolved &&
       canCommitSwitch(plan.confirmationsRequired, draft),
   );
   const targetOptions =
@@ -616,9 +631,9 @@ export function ConnectorVersionSwitchModal({
                   </div>
                 ) : null}
                 {mcpInvolved ? (
-                  <div className="settings-error-banner">
-                    {t("settings.connectors.version.mcpRejection")}
-                  </div>
+                  <p className="settings-muted">
+                    {t("settings.connectors.version.mcpReapprovalHint")}
+                  </p>
                 ) : null}
 
                 <div className="settings-inline-actions">
@@ -919,6 +934,71 @@ export function ConnectorVersionSwitchModal({
                         <span>
                           {t("settings.connectors.version.confirmAuthLabel", {
                             to: plan.diff.authChange?.to ?? "",
+                          })}
+                        </span>
+                      </label>
+                    ) : null}
+
+                    {required.command && plan.diff.commandChange ? (
+                      <label className="connector-inline-check">
+                        <input
+                          type="checkbox"
+                          checked={draft.confirmCommand}
+                          disabled={busy}
+                          onChange={(event) => updateDraft({ confirmCommand: event.target.checked })}
+                        />
+                        <span>
+                          {t("settings.connectors.version.confirmCommandLabel", {
+                            command: plan.diff.commandChange.toCommand,
+                            args: plan.diff.commandChange.toArgs.join(" "),
+                          })}
+                        </span>
+                      </label>
+                    ) : null}
+
+                    {required.permissions.length > 0 ? (
+                      <label className="connector-inline-check">
+                        <input
+                          type="checkbox"
+                          checked={draft.confirmPermissions}
+                          disabled={busy}
+                          onChange={(event) =>
+                            updateDraft({ confirmPermissions: event.target.checked })
+                          }
+                        />
+                        <span>
+                          {t("settings.connectors.version.confirmPermissionsLabel", {
+                            permissions: required.permissions.join(", "),
+                          })}
+                        </span>
+                      </label>
+                    ) : null}
+
+                    {required.credentials ? (
+                      <label className="connector-inline-check">
+                        <input
+                          type="checkbox"
+                          checked={draft.confirmCredentials}
+                          disabled={busy}
+                          onChange={(event) =>
+                            updateDraft({ confirmCredentials: event.target.checked })
+                          }
+                        />
+                        <span>{t("settings.connectors.version.confirmCredentialsLabel")}</span>
+                      </label>
+                    ) : null}
+
+                    {required.bindings.length > 0 ? (
+                      <label className="connector-inline-check">
+                        <input
+                          type="checkbox"
+                          checked={draft.confirmBindings}
+                          disabled={busy}
+                          onChange={(event) => updateDraft({ confirmBindings: event.target.checked })}
+                        />
+                        <span>
+                          {t("settings.connectors.version.confirmBindingsLabel", {
+                            agents: required.bindings.join(", "),
                           })}
                         </span>
                       </label>
