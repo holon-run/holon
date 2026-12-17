@@ -8443,6 +8443,7 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
         Some(AgentCommands::Delete {
             agent_id,
             yes,
+            dry_run,
             expected_incarnation,
             cascade_supervised_children,
             archive,
@@ -8457,6 +8458,7 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                 config,
                 &agent_id,
                 yes,
+                dry_run,
                 expected_incarnation,
                 cascade_supervised_children,
                 archive,
@@ -9023,6 +9025,7 @@ async fn handle_agent_delete(
     config: &AppConfig,
     agent_id: &str,
     yes: bool,
+    dry_run: bool,
     expected_incarnation: Option<u64>,
     cascade_supervised_children: bool,
     archive: bool,
@@ -9054,6 +9057,53 @@ async fn handle_agent_delete(
             .as_ref()
             .map(|context| context.caller_agent_id.clone()),
     )?;
+
+    if dry_run {
+        let incarnation = match expected_incarnation {
+            Some(incarnation) => incarnation,
+            None => match client.agent_detail(agent_id).await {
+                Ok(detail) => detail.identity.incarnation,
+                Err(_) => 1,
+            },
+        };
+        let response = client
+            .preflight_agent_cleanup(agent_id, incarnation)
+            .await?;
+        if json {
+            return print_json(&serde_json::to_value(&response)?);
+        }
+        let preflight = &response.preflight;
+        eprintln!(
+            "Safe cleanup preflight for \"{}\" (incarnation {}): {:?} (safe_to_submit={})",
+            preflight.agent_id,
+            preflight.expected_incarnation,
+            preflight.verdict,
+            preflight.safe_to_submit
+        );
+        eprintln!(
+            "  reason: {} — {}",
+            preflight.reason_code, preflight.message
+        );
+        if let Some(blocker) = &preflight.blocker {
+            eprintln!("  blocker: {blocker}");
+        }
+        if !preflight.missing_evidence.is_empty() {
+            eprintln!(
+                "  missing_evidence: {}",
+                preflight.missing_evidence.join(", ")
+            );
+        }
+        if let Some(job) = &preflight.existing_job {
+            eprintln!(
+                "  existing_job: {} (status={:?}, phase={:?})",
+                job.deletion_id, job.status, job.phase
+            );
+        }
+        if let Some(hint) = &preflight.recovery_hint {
+            eprintln!("  hint: {hint}");
+        }
+        return Ok(());
+    }
 
     if expected_incarnation.is_some() && (cascade_supervised_children || archive) {
         anyhow::bail!(
@@ -9149,15 +9199,26 @@ async fn handle_agent_delete(
 }
 
 /// Read the current incarnation for a private parent-supervised child target
-/// so the CLI can use the shared safe cleanup admission (#4845). Returns
-/// `None` for anything else; read failures are deferred to the deletion
-/// request itself so its error surfaces unchanged.
+/// so the CLI can use the shared safe cleanup admission (#4845, #5526).
+/// Handles missing supervision records by also checking lifecycle attachment
+/// and delegated task provenance, so an anomalous child never silently falls
+/// through to destructive operator deletion. Returns `None` for non-child
+/// targets; read failures are deferred to the deletion request itself.
 async fn supervised_child_incarnation(client: &LocalClient, agent_id: &str) -> Result<Option<u64>> {
     match client.agent_detail(agent_id).await {
         Ok(detail) => {
-            if detail.identity.parent_agent_id.is_some()
-                && detail.canonical_relations.supervision.is_some()
-            {
+            let is_supervised_child = detail.identity.parent_agent_id.is_some()
+                && (detail.canonical_relations.supervision.is_some()
+                    || detail
+                        .canonical_relations
+                        .lifecycle_attachment
+                        .as_ref()
+                        .is_some_and(|attachment| {
+                            attachment.attachment
+                                == holon::types::AgentLifecycleAttachment::SupervisionAttached
+                        })
+                    || detail.identity.delegated_from_task_id.is_some());
+            if is_supervised_child {
                 Ok(Some(detail.identity.incarnation))
             } else {
                 Ok(None)

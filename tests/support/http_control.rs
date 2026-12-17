@@ -7352,12 +7352,38 @@ pub async fn control_agent_delete_cli_shared_admission_matches_tool_entry() -> R
     let child_id = invoke_completed_subagent(&host).await?;
     let (base, server) = spawn_server_for_host(host.clone()).await?;
 
-    // Matching declared caller (the default agent supervises the child): the
-    // shared admission accepts and stays silent about the caller.
+    // Explicit target B with no declaration, declared A (default), declared B,
+    // and declared C (unrelated-agent) all observe the exact same read-only
+    // preflight verdict without mutating or waking B (#5526).
     let client = local_client_for(&base, Some("default"))?;
     let detail = client.agent_detail(&child_id).await?;
     let incarnation = detail.identity.incarnation;
     assert!(detail.identity.parent_agent_id.is_some());
+    host.unload_runtime(&child_id).await;
+    for declared in [
+        None,
+        Some("default"),
+        Some(child_id.as_str()),
+        Some("unrelated-agent"),
+    ] {
+        let pre = local_client_for(&base, declared)?
+            .preflight_agent_cleanup(&child_id, incarnation)
+            .await?;
+        assert!(pre.ok);
+        assert_eq!(
+            pre.preflight.verdict,
+            holon::types::AgentCleanupPreflightVerdict::Eligible,
+            "declared={declared:?}"
+        );
+        assert!(pre.preflight.safe_to_submit);
+        assert!(
+            host.try_get_loaded_runtime(&child_id).await.is_none(),
+            "preflight must keep unloaded target unloaded (declared={declared:?})"
+        );
+    }
+
+    // Matching declared caller (the default agent supervises the child): the
+    // shared admission accepts and stays silent about the caller.
     let first = client
         .delete_agent_supervised(&child_id, incarnation)
         .await?;
@@ -7365,9 +7391,8 @@ pub async fn control_agent_delete_cli_shared_admission_matches_tool_entry() -> R
     assert_eq!(first.job.agent_id, child_id);
     assert!(first.caller_supervision_warning.is_none());
 
-    // Idempotent repeat with a mismatched declared caller: the same
-    // persistent job (same deletion_id, created=false) plus a visible
-    // advisory warning that never changes the outcome.
+    // Idempotent repeat with declared C (unrelated-agent), declared B (target
+    // itself), and no declaration all return the exact same persistent job.
     let mismatched = local_client_for(&base, Some("unrelated-agent"))?;
     let second = mismatched
         .delete_agent_supervised(&child_id, incarnation)
@@ -7383,6 +7408,12 @@ pub async fn control_agent_delete_cli_shared_admission_matches_tool_entry() -> R
         second.caller_supervision_warning
     );
 
+    let self_declared = local_client_for(&base, Some(&child_id))?
+        .delete_agent_supervised(&child_id, incarnation)
+        .await?;
+    assert_eq!(self_declared.created, false);
+    assert_eq!(self_declared.job.deletion_id, first.job.deletion_id);
+
     // No declaration at all behaves identically apart from the warning.
     let undeclared = local_client_for(&base, None)?;
     let third = undeclared
@@ -7391,9 +7422,38 @@ pub async fn control_agent_delete_cli_shared_admission_matches_tool_entry() -> R
     assert_eq!(third.job.deletion_id, first.job.deletion_id);
     assert!(third.caller_supervision_warning.is_none());
 
+    // Preflight after admission reports existing_job with the same deletion_id.
+    let pre_existing = undeclared
+        .preflight_agent_cleanup(&child_id, incarnation)
+        .await?;
+    assert_eq!(
+        pre_existing.preflight.verdict,
+        holon::types::AgentCleanupPreflightVerdict::ExistingJob
+    );
+    assert_eq!(
+        pre_existing
+            .preflight
+            .existing_job
+            .as_ref()
+            .map(|j| j.deletion_id.as_str()),
+        Some(first.job.deletion_id.as_str())
+    );
+
     // An explicitly malformed declaration (repeated header) fails closed at
-    // the control plane instead of silently dropping the declaration.
+    // the control plane for both preflight and delete.
     let raw = Client::new();
+    let malformed_preflight = raw
+        .get(format!(
+            "{base}/api/control/agents/{child_id}/cleanup-preflight?expected_incarnation={incarnation}"
+        ))
+        .header("x-holon-caller-agent-id", "default")
+        .header("x-holon-caller-agent-id", "default")
+        .send()
+        .await?;
+    assert_eq!(
+        malformed_preflight.status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
     let malformed = raw
         .delete(format!("{base}/api/control/agents/{child_id}"))
         .header("x-holon-caller-agent-id", "default")

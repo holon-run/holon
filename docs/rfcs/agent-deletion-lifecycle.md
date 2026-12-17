@@ -64,9 +64,15 @@ idempotent; revision validation fences only job creation or replacement.
 After the fence commits, runtime bootstrap, ingress, wake, prompt, enqueue, and
 control paths must not return or create a runnable runtime for that identity.
 Destructive deletion unloads an already loaded runtime at admission. Safe cleanup
-closes execution admission and cooperatively joins the retiring instance before
-resource removal. A cross-entry replay follows the already admitted job's policy;
-an operator replay of safe cleanup must not force-abort that instance.
+(`DeleteAgent` and CLI/HTTP safe cleanup with `expected_incarnation`) is decoupled
+from supervision (#5526): it verifies caller capability or control-plane auth
+independently of supervision, shares one runtime target judgment and read-only
+preflight (`dry_run` / `cleanup-preflight`), closes execution admission, and
+cooperatively joins the retiring instance before resource removal. A cross-entry
+replay follows the already admitted job's policy; an operator replay of safe
+cleanup must not force-abort that instance. Automatic terminal disposition,
+legacy residue scanning, and cascade deletion remain unchanged and still require
+resolved canonical supervision.
 
 ## Supervised Child Terminal Disposition
 

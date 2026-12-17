@@ -1034,7 +1034,7 @@
       "stability": "stable"
     },
     {
-      "description": "Request safe durable deletion of a retained ephemeral child you currently supervise, supplying current `agent_id` and `incarnation` from `GetAgent` or `ListSubagents` once the child is no longer needed (public, independent, peer, or recreated agents are excluded).\n\nAcceptance returns an idempotent job, not proof of completion. Active execution, live waits/settlements, descendants, unsafe Home cleanup, or nonempty user deliverables (`work/`, `notes/`, `media/`, `apps/`) block safe deletion. Admitted timers are cancelled; runtime `tool-artifacts/`, `task-output/`, and `work-items/` are not deliverables.\n\nNew jobs hand off external worktrees before identity completion. Git cleanup runs separately afterwards. Repeat the same authorized request to see counts; `operator_required` means a retained resource needs operator attention. Do not stop valid live work or remove files to force cleanup. Older jobs retain their original safety checks.\n\nDeleteAgent independently rechecks current canonical supervision, incarnation, ephemerality, lifecycle attachment, capability, and safety blockers. For the current supervising parent, rejections distinguish `transient_unavailable` (`runtime_db_busy`), `authorization_denied` (with unmet conditions and next step), and `active_blocker`. After same-ID recreation, a former supervisor replaying its proven completed deletion of the previous incarnation receives `agent_cleanup_stale_incarnation` without current identity details. Other unauthorized calls receive a generic denial.\n",
+      "description": "Request explicit safe durable deletion (or read-only preflight with `dry_run=true`) of a private ephemeral supervision-attached child identity, supplying explicit `agent_id` and current `incarnation` from `GetAgent`, `ListSubagents`, or a handoff manifest (self, default, public, independent, persistent, or recreated agents are excluded).\n\nExplicit safe cleanup is decoupled from supervision: any agent with `AgentCreation` capability applies the same runtime target rules as the supervising parent and control-plane safe cleanup, without taking over supervision or calling destructive delete. Supervision still governs task management and automatic lifecycle, not explicit cleanup permission.\n\nSet `dry_run=true` for a read-only preflight that never writes, fences, or wakes the target and distinguishes `eligible`, `existing_job`, `not_applicable`, `insufficient_evidence`, `blocked`, and `stale_incarnation`. Submitting (`dry_run=false`) atomically rechecks all rules and returns an idempotent deletion job, not proof of completion. Active execution, live waits/settlements, descendants, unsafe Home cleanup, or nonempty user deliverables (`work/`, `notes/`, `media/`, `apps/`) block safe deletion. Admitted timers are cancelled; runtime `tool-artifacts/`, `task-output/`, and `work-items/` are not deliverables.\n\nWhen supervision records are missing, closed, or contradictory, the runtime neither auto-denies nor auto-allows: it cross-checks durable tasks, initial-input delivery, queues, execution, and settlement evidence by `(agent_id, incarnation)` and retains the target with missing-evidence diagnostics if attribution is ambiguous or evidence is insufficient. Unknown initial input is never treated as not committed, and zero turns, idle state, ended tasks, or `blocker=null` never by themselves prove disposability.\n\nNew jobs hand off external worktrees before identity completion. Git cleanup runs separately afterwards. Repeat the same authorized request to see counts; `operator_required` means a retained resource needs operator attention. Do not fabricate relations, stop valid live work, delete user files, or fall back to destructive deletion.\n\nCallers lacking `AgentCreation` capability (or inactive/stale callers) receive a non-leaking authorization denial before any target inspection, disclosing neither target existence nor alternative incarnations. After same-ID recreation, replaying a proven completed safe cleanup of the previous incarnation returns `agent_cleanup_stale_incarnation` without current identity details.\n",
       "family": "agent_creation",
       "freeform_grammar": null,
       "input_schema": {
@@ -1043,8 +1043,13 @@
           "agent_id": {
             "type": "string"
           },
+          "dry_run": {
+            "default": false,
+            "description": "Run a read-only preflight check without writing, fencing, or waking the target.",
+            "type": "boolean"
+          },
           "incarnation": {
-            "description": "Use identity.incarnation from GetAgent; prevents deleting a recreated agent.",
+            "description": "Use identity.incarnation from GetAgent or a handoff manifest; prevents deleting a recreated agent.",
             "format": "uint64",
             "minimum": 0.0,
             "type": "integer"
@@ -1345,7 +1350,433 @@
                 "created_at",
                 "updated_at"
               ],
-              "type": "object"
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "preflight": {
+              "description": "Structured read-only preflight outcome shared by `DeleteAgent(dry_run=true)`\n and the control-plane safe cleanup preflight endpoint (#5526).",
+              "properties": {
+                "agent_id": {
+                  "type": "string"
+                },
+                "blocker": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "existing_job": {
+                  "properties": {
+                    "abandon_cleanup": {
+                      "description": "Cleanup scope recorded when an operator abandoned the job.",
+                      "properties": {
+                        "completed_phases": {
+                          "description": "Phases that had already completed when the job stopped.",
+                          "items": {
+                            "enum": [
+                              "fence",
+                              "quiesce",
+                              "ingress",
+                              "scheduler",
+                              "workspace",
+                              "archive",
+                              "index",
+                              "home",
+                              "finalize"
+                            ],
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "private_history_cleared": {
+                          "description": "True when the private-history purge proof is current and no residue\n was found at abandonment time.",
+                          "type": "boolean"
+                        },
+                        "residual_artifacts": {
+                          "description": "True when deletion phases or private-history/lineage artifacts remain.",
+                          "type": "boolean"
+                        },
+                        "retained_lineage_children": {
+                          "description": "Number of canonical lineage child records still attached at\n abandonment time.",
+                          "format": "uint64",
+                          "minimum": 0.0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "completed_phases",
+                        "private_history_cleared",
+                        "retained_lineage_children",
+                        "residual_artifacts"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "agent_id": {
+                      "type": "string"
+                    },
+                    "archive_path": {
+                      "description": "Explicit user-retained export, outside the deleted AgentHome.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "attempts": {
+                      "format": "uint32",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    "cascade_supervised_children": {
+                      "default": false,
+                      "type": "boolean"
+                    },
+                    "completed_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "created_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "deletion_id": {
+                      "type": "string"
+                    },
+                    "expected_identity_revision": {
+                      "format": "uint64",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    "failure_kind": {
+                      "anyOf": [
+                        {
+                          "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                          "oneOf": [
+                            {
+                              "const": "terminal_invariant",
+                              "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "retry_budget_exhausted",
+                              "description": "The retry budget was exhausted while the failure stayed retryable.",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "last_error": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "mode": {
+                      "default": "delete",
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "delete",
+                            "cleanup_repair"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "const": "parent_cleanup",
+                          "description": "Supervision-authorized deletion that must preserve accepted work.",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "next_attempt_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "phase": {
+                      "enum": [
+                        "fence",
+                        "quiesce",
+                        "ingress",
+                        "scheduler",
+                        "workspace",
+                        "archive",
+                        "index",
+                        "home",
+                        "finalize"
+                      ],
+                      "type": "string"
+                    },
+                    "requested_by": {
+                      "type": "string"
+                    },
+                    "required_input": {
+                      "anyOf": [
+                        {
+                          "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                          "oneOf": [
+                            {
+                              "const": "ownership_resolution",
+                              "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "abandon_decision",
+                              "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                              "type": "string"
+                            },
+                            {
+                              "const": "unclassified",
+                              "description": "The job stopped without a classifiable required input.",
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Explicit operator input required to continue a stopped job."
+                    },
+                    "residue_verified_at": {
+                      "description": "When the residue scanner last verified the private-history purge for\n a Completed job (or the pipeline itself completed it under the current\n deletion flow). Completed jobs carrying this marker are skipped by the\n legacy residue scan; marker-less historical Completed jobs converge by\n getting the marker after one verification pass.",
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "status": {
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "pending",
+                            "running",
+                            "retryable_failed",
+                            "completed"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "const": "needs_attention",
+                          "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "abandoned",
+                          "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "updated_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "workspace_resume": {
+                      "description": "Durable receipt, not authority to skip a root on any other job or stop.",
+                      "properties": {
+                        "consumed_at": {
+                          "format": "date-time",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "decided_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "evidence_sha256": {
+                          "type": "string"
+                        },
+                        "execution_root_id": {
+                          "type": "string"
+                        },
+                        "incarnation": {
+                          "format": "uint64",
+                          "minimum": 0.0,
+                          "type": "integer"
+                        },
+                        "invalidated_at": {
+                          "format": "date-time",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "stopped_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "incarnation",
+                        "execution_root_id",
+                        "stopped_at",
+                        "decided_at",
+                        "evidence_sha256"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "deletion_id",
+                    "agent_id",
+                    "status",
+                    "phase",
+                    "requested_by",
+                    "expected_identity_revision",
+                    "attempts",
+                    "created_at",
+                    "updated_at"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "expected_incarnation": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "missing_evidence": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "reason_code": {
+                  "type": "string"
+                },
+                "recovery_hint": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "resources": {
+                  "description": "Content-free summary for an already authorized deletion receipt.",
+                  "properties": {
+                    "checking": {
+                      "format": "uint64",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    "operator_required": {
+                      "type": "boolean"
+                    },
+                    "pending": {
+                      "format": "uint64",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    "removed": {
+                      "format": "uint64",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    "resolved_elsewhere": {
+                      "format": "uint64",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    "retained": {
+                      "format": "uint64",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "pending",
+                    "checking",
+                    "removed",
+                    "retained",
+                    "resolved_elsewhere",
+                    "operator_required"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "safe_to_submit": {
+                  "type": "boolean"
+                },
+                "unmet_conditions": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "verdict": {
+                  "description": "Read-only preflight classification for explicit safe cleanup of an ephemeral\n supervision-attached child identity (#5526).",
+                  "oneOf": [
+                    {
+                      "const": "eligible",
+                      "description": "Eligible for safe cleanup; no deletion job exists yet.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "existing_job",
+                      "description": "A durable deletion job already exists for this target and incarnation.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "not_applicable",
+                      "description": "Target is not an eligible private ephemeral supervision-attached child\n (or does not exist / is forbidden such as self or the default agent).",
+                      "type": "string"
+                    },
+                    {
+                      "const": "insufficient_evidence",
+                      "description": "Independent cross-table evidence is missing or conflicting; retain target.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "blocked",
+                      "description": "Active execution, work, descendant, artifact, or user-deliverable blocker.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "stale_incarnation",
+                      "description": "Requested incarnation does not match current incarnation (or was already deleted).",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "agent_id",
+                "expected_incarnation",
+                "verdict",
+                "safe_to_submit",
+                "reason_code",
+                "message"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
             },
             "resources": {
               "description": "Content-free summary for an already authorized deletion receipt.",
@@ -1393,16 +1824,14 @@
               ]
             }
           },
-          "required": [
-            "deletion"
-          ],
+          "required": [],
           "type": "object"
         }
       },
       "stability": "stable"
     },
     {
-      "description": "List the calling agent's directly supervised children, including running,\nretained and stopped children. Runtime-bound caller identity and current\ncanonical supervision determine visibility; creation, lineage and historical\ninvocations alone do not. This is not a global or recursive agent browser.\n\nUse limit=1..100 (default 20) and the opaque cursor returned as next_cursor.\nEntries are ordered by agent_id; next_cursor=null ends the list. Each page\nrechecks current visibility, not a historical snapshot. Malformed, foreign or\nstale cursors fail explicitly; restart without a cursor if its anchor was\nremoved or its supervision changed. Cursors are continuations, not authority.\n\nEach entry has identity/incarnation, supervision state, committed lightweight\nruntime status (null if unavailable), and an invocation task reference if known.\nGetAgent provides individual details; TaskStatus provides task progress. This\nquery neither loads/wakes a child nor consumes a result or proves completion.\n\ninclude_cleanup defaults to false. When true, add the first current database\nblocker and observed_since when available, without changing list membership.\nList visibility, an empty invocation task status, and a null blocker are\nincomplete diagnostics—never deletion permission. DeleteAgent independently\nrechecks current canonical supervision, incarnation, ephemerality, lifecycle\nattachment, capability, execution, and protected files. For new jobs, external\nworktree retention is not a deletion blocker. Do not stop valid work merely\nto make cleanup eligible.\n",
+      "description": "List the calling agent's directly supervised children, including running,\nretained and stopped children. Runtime-bound caller identity and current\ncanonical supervision determine visibility; creation, lineage and historical\ninvocations alone do not. This is not a global or recursive agent browser.\n\nUse limit=1..100 (default 20) and the opaque cursor returned as next_cursor.\nEntries are ordered by agent_id; next_cursor=null ends the list. Each page\nrechecks current visibility, not a historical snapshot. Malformed, foreign or\nstale cursors fail explicitly; restart without a cursor if its anchor was\nremoved or its supervision changed. Cursors are continuations, not authority.\n\nEach entry has identity/incarnation, supervision state, committed lightweight\nruntime status (null if unavailable), and an invocation task reference if known.\nGetAgent provides individual details; TaskStatus provides task progress. This\nquery neither loads/wakes a child nor consumes a result or proves completion.\n\ninclude_cleanup defaults to false. When true, add the first current database\nblocker and observed_since when available, without changing list membership.\nList visibility, an empty invocation task status, and a null blocker are\nincomplete diagnostics—never deletion permission. DeleteAgent independently\nrechecks caller capability, exact incarnation, private/ephemeral/supervision-attached\neligibility, independent delegation and initial-input evidence when supervision is\nanomalous, execution blockers, and protected files (use `dry_run=true` for a\nread-only preflight). For new jobs, external worktree retention is not a deletion\nblocker. Do not stop valid work merely to make cleanup eligible.\n",
       "family": "agent_creation",
       "freeform_grammar": null,
       "input_schema": {
@@ -2360,7 +2789,7 @@
       "stability": "stable"
     },
     {
-      "description": "Invoke an agent asynchronously and return its `agent_id`, whether this request\ncreated it, and a `TaskHandle`. `target` is a strict discriminated union: use\n`kind=existing_agent` with `agent_id` and optional `reply_timeout_ms`, or `kind=new_subagent` with optional\n`template`, `name`, `workspace_mode`, and `model`. `initial_message` is\nrequired.\n\nFor `new_subagent`, optional `target.execution_driver` replaces the template's\n`[execution]` (default: native). Use `{\"kind\":\"native\"}` or `{\"kind\":\"acp\"}`\nwith optional ACP-only `harness_profile`, `role`, and `model` strings. For ACP,\nincluding via a template, omit the provider `target.model`; use\n`target.execution_driver.model` or `/acp-model`.\n\nFor `existing_agent`, the handle waits for the first later durable message from\nthat agent, or a runtime-derived final brief strictly bound to this request.\nExplicit messages remain preferred; concurrent waits may observe the same\nexplicit message. Neither channel proves business completion. The target is\nnever reconfigured or reparented. `target.reply_timeout_ms` defaults to 1800000\n(30 minutes); 0 means unlimited. The deadline survives restart. Expiry fails\nonly the wait with `reply_timeout`, without stopping the agent or resending work.\n\nFor `new_subagent`, the handle remains a result-bearing supervised child task.\nCaller provenance and authority are bound by the current runtime context and\ncannot be supplied in the request.\n`target.name` is an optional display label. Use a short, descriptive name\nfor a child that will be reused, such as `PR #5160 · wait-fence`. After\ntrimming, the name must contain 1–64 characters and no control characters.\nOmitting it keeps the generated `agent_id` as the display fallback.\n\nA newly invoked reusable subagent is retained after its invocation completes.\nThe current supervising parent owns cleanup: reuse it while needed, then call\n`DeleteAgent` with the current identity incarnation. Creation requires no TTL.\n\nIf `new_subagent` fails, do not assume the initial input was not committed.\nBoth the failure receipt (`details.initial_input_delivery`) and `TaskStatus`\n(`initial_input_delivery`) report the same structured judgment (`not_committed`,\n`committed`, or `unknown`) and whether the child identity is `not_created`,\n`created`, or `unconfirmed`. Redispatch only when `state=not_committed` (original\npath terminated); inspect original execution when `state=committed` (commit does\nnot imply execution success); hold redispatch and cleanup when `state=unknown`\nand recheck `TaskStatus` once readable. Cleanup always requires separate\n`DeleteAgent` authorization.\n",
+      "description": "Invoke an agent asynchronously and return its `agent_id`, whether this request\ncreated it, and a `TaskHandle`. `target` is a strict discriminated union: use\n`kind=existing_agent` with `agent_id` and optional `reply_timeout_ms`, or `kind=new_subagent` with optional\n`template`, `name`, `workspace_mode`, and `model`. `initial_message` is\nrequired.\n\nFor `new_subagent`, optional `target.execution_driver` replaces the template's\n`[execution]` (default: native). Use `{\"kind\":\"native\"}` or `{\"kind\":\"acp\"}`\nwith optional ACP-only `harness_profile`, `role`, and `model` strings. For ACP,\nincluding via a template, omit the provider `target.model`; use\n`target.execution_driver.model` or `/acp-model`.\n\nFor `existing_agent`, the handle waits for the first later durable message from\nthat agent, or a runtime-derived final brief strictly bound to this request.\nExplicit messages remain preferred; concurrent waits may observe the same\nexplicit message. Neither channel proves business completion. The target is\nnever reconfigured or reparented. `target.reply_timeout_ms` defaults to 1800000\n(30 minutes); 0 means unlimited. The deadline survives restart. Expiry fails\nonly the wait with `reply_timeout`, without stopping the agent or resending work.\n\nFor `new_subagent`, the handle remains a result-bearing supervised child task.\nCaller provenance and authority are bound by the current runtime context and\ncannot be supplied in the request.\n`target.name` is an optional display label. Use a short, descriptive name\nfor a child that will be reused, such as `PR #5160 · wait-fence`. After\ntrimming, the name must contain 1–64 characters and no control characters.\nOmitting it keeps the generated `agent_id` as the display fallback.\n\nA newly invoked reusable subagent is retained after its invocation completes.\nReuse it while needed, then request explicit safe cleanup via `DeleteAgent`\n(with `dry_run=true` for read-only preflight) using the exact `(agent_id, incarnation)`,\nor hand off the explicit `(agent_id, incarnation)` list to an authorized cleanup agent.\nCreation requires no TTL.\n\nIf `new_subagent` fails, do not assume the initial input was not committed.\nBoth the failure receipt (`details.initial_input_delivery`) and `TaskStatus`\n(`initial_input_delivery`) report the same structured judgment (`not_committed`,\n`committed`, or `unknown`) and whether the child identity is `not_created`,\n`created`, or `unconfirmed`. Redispatch only when `state=not_committed` (original\npath terminated); inspect original execution when `state=committed` (commit does\nnot imply execution success); hold redispatch and cleanup when `state=unknown`\nand recheck `TaskStatus` once readable. Cleanup always requires separate\n`DeleteAgent` authorization.\n",
       "family": "agent_creation",
       "freeform_grammar": null,
       "input_schema": {

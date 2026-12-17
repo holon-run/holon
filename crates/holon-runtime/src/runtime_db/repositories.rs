@@ -1368,6 +1368,42 @@ impl AgentIdentityRepository<'_> {
         })
     }
 
+    /// Create a supervised child identity only while its originating parent task
+    /// has not already reached a terminal state (#5526). Prevents an orphan child
+    /// and broken task link when concurrent cancellation or interruption finishes
+    /// the parent task before child identity creation commits.
+    pub(crate) fn create_child_with_active_task_relations(
+        &self,
+        identity: &AgentIdentityRecord,
+        relations: &AgentCanonicalRecordSet,
+        parent_agent_id: &str,
+        delegated_task_id: &str,
+    ) -> Result<()> {
+        self.db.transaction(|tx| {
+            if let Some(task_payload) = tx
+                .query_row(
+                    "SELECT payload_json FROM tasks WHERE task_id = ?1",
+                    [delegated_task_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                let current = decode_task_payload(&task_payload)?;
+                anyhow::ensure!(
+                    current.agent_id == parent_agent_id,
+                    "supervised_invocation_task_owner_mismatch"
+                );
+                anyhow::ensure!(
+                    is_active_task_status(&current.status),
+                    "supervised_invocation_parent_task_not_active_child"
+                );
+            }
+            require_new_agent_scope_on(tx, &identity.agent_id)?;
+            upsert_agent_identity_tx(tx, identity)?;
+            upsert_canonical_record_set_tx(tx, relations)
+        })
+    }
+
     /// Fixture for historical binding read-side tests, not a runtime creation path.
     #[cfg(test)]
     pub(crate) fn create_legacy_materialized_with_relations(
@@ -1882,334 +1918,39 @@ impl AgentBootstrapRepository<'_> {
 }
 
 /// Used before filesystem inspection and again in the fenced admission transaction.
+///
+/// Explicit safe cleanup is decoupled from supervision (#5526): validates the
+/// runtime-bound caller's liveness, incarnation, and `AgentCreation` capability
+/// first (disclosing nothing about the target on failure), then applies the
+/// shared runtime target judgment.
 pub(crate) fn validate_parent_cleanup_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
-    parent_agent_id: &str,
+    caller_agent_id: &str,
     expected_incarnation: u64,
-    parent_incarnation: u64,
+    caller_incarnation: u64,
 ) -> Result<()> {
-    let generic_unauthorized = || {
-        anyhow::Error::from(
-            crate::tool::ToolError::new(
-                "agent_cleanup_parent_not_authorized",
-                "agent_cleanup_parent_not_authorized: caller is not authorized to clean up this agent",
-            )
-            .with_domain(crate::runtime_error::RuntimeErrorDomain::Policy)
-            .with_details(serde_json::json!({
-                "category": "authorization_denied",
-            }))
-            .with_recovery_hint(
-                "contact an authorized supervisor or operator to inspect or clean up this agent",
-            ),
-        )
-    };
-
-    let Some(payload) = tx
-        .query_row(
-            "SELECT payload_json FROM agent_identities WHERE agent_id=?1",
-            [agent_id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-    else {
-        return Err(generic_unauthorized());
-    };
-    let identity = decode_agent_identity_payload(&payload)?;
-    let Some(relations) = canonical_relations_from_connection(tx, agent_id)? else {
-        return Err(generic_unauthorized());
-    };
-
-    // Only the current canonical supervisor may observe target-specific preconditions
-    // or blockers. Historical parent fields never grant viewer or cleanup authority.
-    let is_current_supervisor = relations.supervision.as_ref().is_some_and(|s| {
-        s.supervisor_agent_id == parent_agent_id
-            && (matches!(
-                s.state,
-                AgentSupervisionState::Active | AgentSupervisionState::CleanupRequired
-            ) || identity.status == AgentRegistryStatus::Deleted)
-    });
-    if !is_current_supervisor {
-        // Reincarnation requires a completed job and increments the tombstone's
-        // incarnation by one. The next accepted deletion replaces that unique
-        // job and fences the identity in the same transaction. While active,
-        // only the immediately preceding incarnation can therefore be proven.
-        if identity.status == AgentRegistryStatus::Active
-            && expected_incarnation > 0
-            && expected_incarnation.checked_add(1) == Some(identity.incarnation)
-        {
-            let previous_job = tx
-                .query_row(
-                    "SELECT j.payload_json FROM agent_deletion_jobs j
-                     JOIN agent_identities p ON p.agent_id = ?2
-                     WHERE j.agent_id = ?1 AND p.status = 'active'
-                       AND COALESCE(json_extract(p.payload_json, '$.incarnation'), 1) = ?3",
-                    params![agent_id, parent_agent_id, parent_incarnation],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-                .and_then(|payload| serde_json::from_str::<AgentDeletionJob>(&payload).ok());
-            if previous_job.is_some_and(|job| {
-                job.agent_id == agent_id
-                    && job.status == AgentDeletionStatus::Completed
-                    && job.mode == AgentDeletionMode::ParentCleanup
-                    && job.requested_by == format!("agent:{parent_agent_id}")
-            }) {
-                return Err(crate::tool::ToolError::new(
-                    "agent_cleanup_stale_incarnation",
-                    "agent_cleanup_stale_incarnation: the requested incarnation was already deleted",
-                )
-                .with_domain(crate::runtime_error::RuntimeErrorDomain::Conflict)
-                .with_details(serde_json::json!({
-                    "category": "authorization_denied",
-                    "unmet_conditions": ["stale_target_incarnation"],
-                    "expected_incarnation": expected_incarnation,
-                }))
-                .with_recovery_hint("do not retry deletion of this incarnation")
-                .into());
-            }
-        }
-        return Err(generic_unauthorized());
-    }
-
-    let parent_active: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE agent_id = ?1 AND status = 'active')",
-        [parent_agent_id],
-        |row| row.get(0),
-    )?;
-    if !parent_active {
-        return Err(crate::tool::ToolError::new(
-            "agent_cleanup_parent_unavailable",
-            "agent_cleanup_parent_unavailable: caller identity is not active",
-        )
-        .with_domain(crate::runtime_error::RuntimeErrorDomain::Policy)
-        .with_details(serde_json::json!({
-            "category": "authorization_denied",
-            "unmet_conditions": ["caller_identity_unavailable"],
-        }))
-        .with_recovery_hint("verify the calling agent is active before retrying DeleteAgent")
-        .into());
-    }
-    let current_parent_incarnation: u64 = tx.query_row(
-        "SELECT COALESCE(json_extract(payload_json, '$.incarnation'),1) FROM agent_identities WHERE agent_id=?1",
-        [parent_agent_id],
-        |row| row.get(0),
-    )?;
-    if current_parent_incarnation != parent_incarnation {
-        return Err(crate::tool::ToolError::new(
-            "agent_cleanup_stale_parent_incarnation",
-            "agent_cleanup_stale_parent_incarnation: caller runtime incarnation does not match current identity",
-        )
-        .with_domain(crate::runtime_error::RuntimeErrorDomain::Conflict)
-        .with_details(serde_json::json!({
-            "category": "authorization_denied",
-            "unmet_conditions": ["stale_parent_incarnation"],
-        }))
-        .with_recovery_hint("reload the calling agent runtime before retrying DeleteAgent")
-        .into());
-    }
-
-    if identity.incarnation != expected_incarnation {
-        return Err(crate::tool::ToolError::new(
-            "agent_cleanup_stale_incarnation",
-            format!(
-                "agent_cleanup_stale_incarnation: expected incarnation {}, current incarnation is {}",
-                expected_incarnation, identity.incarnation
-            ),
-        )
-        .with_domain(crate::runtime_error::RuntimeErrorDomain::Conflict)
-        .with_details(serde_json::json!({
-            "category": "authorization_denied",
-            "unmet_conditions": ["stale_target_incarnation"],
-            "expected_incarnation": expected_incarnation,
-            "current_incarnation": identity.incarnation,
-        }))
-        .with_recovery_hint(
-            "re-read current agent identity and incarnation via ListSubagents or GetAgent, then retry DeleteAgent with the current incarnation",
-        )
-        .into());
-    }
-
-    if !(identity.kind == AgentKind::Child
-        && identity.ownership() == AgentOwnership::ParentSupervised)
-    {
-        return Err(crate::tool::ToolError::new(
-            "agent_cleanup_not_supervised_child",
-            "agent_cleanup_not_supervised_child: target is not a parent-supervised child identity",
-        )
-        .with_domain(crate::runtime_error::RuntimeErrorDomain::Policy)
-        .with_details(serde_json::json!({
-            "category": "authorization_denied",
-            "unmet_conditions": ["not_supervised_child"],
-        }))
-        .with_recovery_hint(
-            "only parent-supervised ephemeral child agents can be removed via DeleteAgent; escalate to an authorized operator if removal is required",
-        )
-        .into());
-    }
-
-    let mut unmet_conditions = Vec::<&'static str>::new();
-    let mut relation_issues = Vec::<String>::new();
-    if relations.resolution != AgentCanonicalResolution::Resolved {
-        unmet_conditions.push("canonical_relations_unresolved");
-        for issue in &relations.issues {
-            relation_issues.push(format!("{:?}:{:?}", issue.axis, issue.resolution));
-        }
-    }
-    if !relations
-        .durability
-        .as_ref()
-        .is_some_and(|d| d.durability == AgentCanonicalDurability::Ephemeral)
-    {
-        unmet_conditions.push("durability_not_ephemeral");
-    }
-    if !relations
-        .lifecycle_attachment
-        .as_ref()
-        .is_some_and(|a| a.attachment == AgentLifecycleAttachment::SupervisionAttached)
-    {
-        unmet_conditions.push("lifecycle_not_supervision_attached");
-    }
-    if !unmet_conditions.is_empty() {
-        let joined = unmet_conditions.join(", ");
-        let hint = if unmet_conditions.contains(&"canonical_relations_unresolved") {
-            "verify the original invocation TaskStatus and canonical supervision relations; do not force deletion; escalate to an authorized operator if canonical relations remain unresolved"
-        } else {
-            "retained non-ephemeral or detached agents cannot be removed via parent DeleteAgent; keep the agent or escalate to an authorized operator"
-        };
-        let mut details = serde_json::json!({
-            "category": "authorization_denied",
-            "unmet_conditions": unmet_conditions,
-            "relation_resolution": relations.resolution,
-        });
-        if !relation_issues.is_empty() {
-            details["relation_issues"] = serde_json::json!(relation_issues);
-        }
-        return Err(crate::tool::ToolError::new(
-            "agent_cleanup_parent_not_authorized",
-            format!("agent_cleanup_parent_not_authorized: cleanup preconditions not satisfied ({joined})"),
-        )
-        .with_domain(crate::runtime_error::RuntimeErrorDomain::Policy)
-        .with_details(details)
-        .with_recovery_hint(hint)
-        .into());
-    }
-
-    let parent_relations = canonical_relations_from_connection(tx, parent_agent_id)?.ok_or_else(|| {
-        anyhow::Error::from(
-            crate::tool::ToolError::new(
-                "agent_cleanup_parent_missing_relations",
-                "agent_cleanup_parent_missing_relations: caller canonical relations are unavailable",
-            )
-            .with_domain(crate::runtime_error::RuntimeErrorDomain::Policy)
-            .with_details(serde_json::json!({
-                "category": "authorization_denied",
-                "unmet_conditions": ["caller_relations_missing"],
-            }))
-            .with_recovery_hint(
-                "escalate to an authorized operator to inspect caller canonical relations",
-            ),
-        )
-    })?;
-    if !(parent_relations.resolution == AgentCanonicalResolution::Resolved
-        && parent_relations
-            .capability_policy
-            .as_ref()
-            .is_some_and(|policy| policy.allows(AgentCapabilityFamily::AgentCreation)))
-    {
-        return Err(crate::tool::ToolError::new(
-            "agent_cleanup_capability_denied",
-            "agent_cleanup_capability_denied: caller lacks agent_creation capability or resolved caller relations",
-        )
-        .with_domain(crate::runtime_error::RuntimeErrorDomain::Policy)
-        .with_details(serde_json::json!({
-            "category": "authorization_denied",
-            "unmet_conditions": ["missing_agent_creation_capability"],
-        }))
-        .with_recovery_hint(
-            "caller lacks the agent_creation capability required for supervised child cleanup; escalate to an authorized operator",
-        )
-        .into());
-    }
-
-    if identity.status == AgentRegistryStatus::Active {
-        if !relations.supervision.as_ref().is_some_and(|s| {
-            matches!(
-                s.state,
-                AgentSupervisionState::Active | AgentSupervisionState::CleanupRequired
-            )
-        }) {
-            return Err(crate::tool::ToolError::new(
-                "agent_cleanup_supervision_closed",
-                "agent_cleanup_supervision_closed: canonical supervision for this child is closed",
-            )
-            .with_domain(crate::runtime_error::RuntimeErrorDomain::Policy)
-            .with_details(serde_json::json!({
-                "category": "authorization_denied",
-                "unmet_conditions": ["supervision_closed"],
-            }))
-            .with_recovery_hint(
-                "supervision is closed; contact an authorized operator if cleanup is still required",
-            )
-            .into());
-        }
-        if let Some(blocker) =
-            super::reclamation::parent_cleanup_admission_blocker_tx(tx, agent_id)?
-        {
-            return Err(blocker.into_admission_error());
-        }
-    }
-    Ok(())
+    super::safe_cleanup::validate_agent_cleanup_caller_tx(tx, caller_agent_id, caller_incarnation)?;
+    super::safe_cleanup::evaluate_safe_cleanup_tx(
+        tx,
+        agent_id,
+        expected_incarnation,
+        None,
+        Some(caller_agent_id),
+    )?
+    .into_admission_result(expected_incarnation)
 }
 
-/// Control-plane safe cleanup admission (#4770 rule 1): shared target shape
-/// and idle-safety blockers with the supervising-parent path, without a
-/// runtime-bound caller. Authorization is control-plane authentication.
+/// Control-plane safe cleanup admission (#4770, #5526): shares the exact same
+/// runtime target judgment and independent evidence cross-check as `DeleteAgent`,
+/// authorized by control-plane authentication.
 pub(crate) fn validate_control_plane_cleanup_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     expected_incarnation: u64,
 ) -> Result<()> {
-    let payload: String = tx.query_row(
-        "SELECT payload_json FROM agent_identities WHERE agent_id=?1",
-        [agent_id],
-        |r| r.get(0),
-    )?;
-    let identity = decode_agent_identity_payload(&payload)?;
-    anyhow::ensure!(
-        identity.incarnation == expected_incarnation,
-        "agent_cleanup_stale_incarnation"
-    );
-    anyhow::ensure!(
-        identity.kind == AgentKind::Child
-            && identity.ownership() == AgentOwnership::ParentSupervised,
-        "agent_cleanup_not_supervised_child"
-    );
-    let relations = canonical_relations_from_connection(tx, agent_id)?
-        .ok_or_else(|| anyhow!("agent_cleanup_missing_relations"))?;
-    anyhow::ensure!(
-        relations.resolution == AgentCanonicalResolution::Resolved
-            && relations
-                .durability
-                .as_ref()
-                .is_some_and(|d| d.durability == AgentCanonicalDurability::Ephemeral)
-            && relations
-                .lifecycle_attachment
-                .as_ref()
-                .is_some_and(|a| a.attachment == AgentLifecycleAttachment::SupervisionAttached),
-        "agent_cleanup_not_supervised_child"
-    );
-    anyhow::ensure!(
-        relations.supervision.as_ref().is_some_and(|s| matches!(
-            s.state,
-            AgentSupervisionState::Active | AgentSupervisionState::CleanupRequired
-        )),
-        "agent_cleanup_supervision_closed"
-    );
-    if let Some(blocker) = super::reclamation::parent_cleanup_admission_blocker_tx(tx, agent_id)? {
-        return Err(blocker.into_admission_error());
-    }
-    Ok(())
+    super::safe_cleanup::evaluate_safe_cleanup_tx(tx, agent_id, expected_incarnation, None, None)?
+        .into_admission_result(expected_incarnation)
 }
 
 /// Count lineage children still attached to a parent identity at abandonment
@@ -2264,6 +2005,29 @@ fn ensure_agent_deletion_inner_tx(
     creation: Option<(&str, DateTime<Utc>)>,
 ) -> Result<(AgentIdentityRecord, AgentDeletionJob, bool)> {
     let agent_id = &request.agent_id;
+    // Validate runtime-bound caller capability before inspecting target existence
+    // so unauthorized callers never learn whether a target identity exists (#5526).
+    if let AgentDeletionAdmission::SupervisingParent {
+        parent_agent_id,
+        expected_incarnation,
+        parent_incarnation,
+    } = &request.admission
+    {
+        validate_parent_cleanup_tx(
+            tx,
+            agent_id,
+            parent_agent_id,
+            *expected_incarnation,
+            *parent_incarnation,
+        )?;
+    }
+    if let AgentDeletionAdmission::ControlPlaneCleanup {
+        expected_incarnation,
+    } = &request.admission
+    {
+        validate_control_plane_cleanup_tx(tx, agent_id, *expected_incarnation)?;
+    }
+
     let payload = tx
         .query_row(
             "SELECT payload_json FROM agent_identities WHERE agent_id = ?1",
@@ -2301,40 +2065,27 @@ fn ensure_agent_deletion_inner_tx(
         })
         .transpose()?;
 
-    // Authorization precedes idempotent replay, including deleting/deleted targets.
-    if let AgentDeletionAdmission::SupervisingParent {
-        parent_agent_id,
-        expected_incarnation,
-        parent_incarnation,
-    } = &request.admission
-    {
-        validate_parent_cleanup_tx(
-            tx,
-            agent_id,
-            parent_agent_id,
-            *expected_incarnation,
-            *parent_incarnation,
-        )?;
-    }
-    if let AgentDeletionAdmission::ControlPlaneCleanup {
-        expected_incarnation,
-    } = &request.admission
-    {
-        validate_control_plane_cleanup_tx(tx, agent_id, *expected_incarnation)?;
-    }
-
     if identity.status != AgentRegistryStatus::Active {
-        transition_supervision_state_tx(
-            tx,
-            agent_id,
-            match identity.status {
-                AgentRegistryStatus::Active => unreachable!(),
-                AgentRegistryStatus::Deleting => AgentSupervisionState::CleanupRequired,
-                AgentRegistryStatus::Deleted => AgentSupervisionState::Closed,
-            },
-            identity.revision,
-            identity.updated_at,
-        )?;
+        let should_transition = if identity.status == AgentRegistryStatus::Deleting {
+            !super::agent_relations::canonical_relations_from_connection(tx, agent_id)?
+                .and_then(|r| r.supervision)
+                .is_some_and(|s| s.state == AgentSupervisionState::Closed)
+        } else {
+            true
+        };
+        if should_transition {
+            transition_supervision_state_tx(
+                tx,
+                agent_id,
+                match identity.status {
+                    AgentRegistryStatus::Active => unreachable!(),
+                    AgentRegistryStatus::Deleting => AgentSupervisionState::CleanupRequired,
+                    AgentRegistryStatus::Deleted => AgentSupervisionState::Closed,
+                },
+                identity.revision,
+                identity.updated_at,
+            )?;
+        }
         if let Some(job) = existing_job.as_ref() {
             if matches!(
                 request.admission,
@@ -2528,17 +2279,23 @@ fn ensure_agent_deletion_inner_tx(
         identity.updated_at = now;
         upsert_agent_identity_tx(tx, &identity)?;
     }
-    transition_supervision_state_tx(
-        tx,
-        agent_id,
-        if identity.status == AgentRegistryStatus::Deleted {
-            AgentSupervisionState::Closed
-        } else {
-            AgentSupervisionState::CleanupRequired
-        },
-        identity.revision,
-        identity.updated_at,
-    )?;
+    let keep_closed_supervision = identity.status == AgentRegistryStatus::Deleting
+        && super::agent_relations::canonical_relations_from_connection(tx, agent_id)?
+            .and_then(|r| r.supervision)
+            .is_some_and(|s| s.state == AgentSupervisionState::Closed);
+    if !keep_closed_supervision {
+        transition_supervision_state_tx(
+            tx,
+            agent_id,
+            if identity.status == AgentRegistryStatus::Deleted {
+                AgentSupervisionState::Closed
+            } else {
+                AgentSupervisionState::CleanupRequired
+            },
+            identity.revision,
+            identity.updated_at,
+        )?;
+    }
     insert_agent_deletion_job_tx(tx, &job)?;
     if job.mode != AgentDeletionMode::CleanupRepair {
         tx.execute(

@@ -254,9 +254,14 @@ impl RuntimeHost {
             &task.id,
             task.effective_work_item_id(),
         );
-        self.runtime_db()
+        if let Err(error) = self
+            .runtime_db()
             .agent_identities()
-            .create_with_relations(&record, &relations)?;
+            .create_child_with_active_task_relations(&record, &relations, parent_agent_id, &task.id)
+        {
+            let _ = tokio::fs::remove_dir_all(self.agent_data_dir(&record.agent_id)).await;
+            return Err(error);
+        }
         self.inner.registry.cache_agent_identity(&record)?;
         Ok(record)
     }

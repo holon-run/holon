@@ -1,4 +1,5 @@
 use super::*;
+use crate::types::{AgentCleanupPreflight, AgentCleanupPreflightVerdict};
 
 #[cfg(any(test, feature = "http-test-support"))]
 #[derive(Default)]
@@ -146,7 +147,136 @@ impl RuntimeHost {
         }
     }
 
-    /// Parent cleanup uses current supervision and never cancels accepted work.
+    /// Read-only preflight for explicit safe cleanup from the `DeleteAgent` tool
+    /// (#5526). Validates caller liveness, incarnation, and `AgentCreation`
+    /// capability before inspecting the target, and never writes, fences, or
+    /// wakes the target runtime.
+    pub(crate) async fn preflight_agent_cleanup_for_agent(
+        &self,
+        caller: &RuntimeHandle,
+        agent_id: &str,
+        expected_incarnation: u64,
+    ) -> Result<AgentCleanupPreflight> {
+        let caller_agent_id = caller.agent_state().await?.id;
+        let caller_incarnation = caller.instance_incarnation();
+        self.runtime_db().with_read(|connection| {
+            let tx = connection.unchecked_transaction()?;
+            crate::runtime_db::safe_cleanup::validate_agent_cleanup_caller_tx(
+                &tx,
+                &caller_agent_id,
+                caller_incarnation,
+            )
+        })?;
+        self.validate_agent_id(agent_id)?;
+        self.preflight_safe_cleanup_target(agent_id, expected_incarnation, Some(&caller_agent_id))
+            .await
+    }
+
+    /// Read-only preflight for explicit safe cleanup from the control plane
+    /// (CLI/HTTP) (#5526). Shares the exact runtime target judgment with
+    /// `DeleteAgent(dry_run=true)` and never writes, fences, or wakes.
+    pub async fn preflight_control_plane_agent_cleanup(
+        &self,
+        agent_id: &str,
+        expected_incarnation: u64,
+    ) -> std::result::Result<AgentCleanupPreflight, PublicAgentError> {
+        self.validate_agent_id(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        self.preflight_safe_cleanup_target(agent_id, expected_incarnation, None)
+            .await
+            .map_err(PublicAgentError::Runtime)
+    }
+
+    async fn preflight_safe_cleanup_target(
+        &self,
+        agent_id: &str,
+        expected_incarnation: u64,
+        caller_self_agent_id: Option<&str>,
+    ) -> Result<AgentCleanupPreflight> {
+        let default_agent_id = self.config().default_agent_id.clone();
+        let evaluation = self.runtime_db().with_read(|connection| {
+            let tx = connection.unchecked_transaction()?;
+            crate::runtime_db::safe_cleanup::evaluate_safe_cleanup_tx(
+                &tx,
+                agent_id,
+                expected_incarnation,
+                Some(&default_agent_id),
+                caller_self_agent_id,
+            )
+        })?;
+        match evaluation {
+            crate::runtime_db::safe_cleanup::SafeCleanupEvaluation::ExistingJob(job) => {
+                let resources = self
+                    .runtime_db()
+                    .deletion_resource_counts(&job.deletion_id)?;
+                Ok(
+                    crate::runtime_db::safe_cleanup::SafeCleanupEvaluation::ExistingJob(job)
+                        .into_preflight(agent_id, expected_incarnation, resources),
+                )
+            }
+            crate::runtime_db::safe_cleanup::SafeCleanupEvaluation::Eligible => {
+                if let Some(runtime) = self.try_get_loaded_runtime(agent_id).await {
+                    if let Some(blocker) = runtime.peek_idle_cleanup_blocker().await {
+                        return Ok(AgentCleanupPreflight {
+                            agent_id: agent_id.to_owned(),
+                            expected_incarnation,
+                            verdict: AgentCleanupPreflightVerdict::Blocked,
+                            safe_to_submit: false,
+                            reason_code: "agent_cleanup_blocked".into(),
+                            message: format!("agent_cleanup_blocked: {blocker}"),
+                            unmet_conditions: vec![blocker.to_owned()],
+                            missing_evidence: Vec::new(),
+                            blocker: Some(blocker.to_owned()),
+                            recovery_hint: Some(
+                                "wait for live execution or runtime exit to settle, then re-run preflight before requesting safe cleanup"
+                                    .into(),
+                            ),
+                            existing_job: None,
+                            resources: None,
+                        });
+                    }
+                }
+                let policy = crate::deletion::AgentDeletionPolicy::PreserveProtectedResources;
+                if let Err(error) = crate::deletion::ensure_agent_home_deletion_safe(
+                    &self.agent_data_dir(agent_id),
+                    &self.config().data_dir.join("agents"),
+                    policy,
+                ) {
+                    let blocker = if error.is::<crate::deletion::UnregisteredHomeArtifact>() {
+                        "unregistered_home_artifact"
+                    } else {
+                        "protected_home_deliverables"
+                    };
+                    return Ok(AgentCleanupPreflight {
+                        agent_id: agent_id.to_owned(),
+                        expected_incarnation,
+                        verdict: AgentCleanupPreflightVerdict::Blocked,
+                        safe_to_submit: false,
+                        reason_code: "agent_cleanup_blocked".into(),
+                        message: format!("agent_cleanup_blocked: {error:#}"),
+                        unmet_conditions: vec![blocker.to_owned()],
+                        missing_evidence: Vec::new(),
+                        blocker: Some(blocker.to_owned()),
+                        recovery_hint: Some(
+                            "preserve or move protected user deliverables before retrying safe cleanup; do not delete user files blindly"
+                                .into(),
+                        ),
+                        existing_job: None,
+                        resources: None,
+                    });
+                }
+                Ok(
+                    crate::runtime_db::safe_cleanup::SafeCleanupEvaluation::Eligible
+                        .into_preflight(agent_id, expected_incarnation, None),
+                )
+            }
+            other => Ok(other.into_preflight(agent_id, expected_incarnation, None)),
+        }
+    }
+
+    /// Explicit safe cleanup via `DeleteAgent` (#5526): decoupled from
+    /// supervision, enforces caller `AgentCreation` capability before target
+    /// inspection, and never cancels accepted work.
     pub(crate) async fn begin_parent_agent_deletion(
         &self,
         caller: &RuntimeHandle,
@@ -169,8 +299,20 @@ impl RuntimeHost {
         agent_id: &str,
         expected_incarnation: u64,
     ) -> Result<AgentDeletionJob> {
-        self.validate_agent_id(agent_id)?;
         let parent_agent_id = caller.agent_state().await?.id;
+        let caller_incarnation = caller.instance_incarnation();
+        // Validate caller capability BEFORE checking target existence or
+        // target-specific restrictions so unauthorized callers learn nothing
+        // about any target (#5526).
+        self.runtime_db().with_read(|connection| {
+            let tx = connection.unchecked_transaction()?;
+            crate::runtime_db::safe_cleanup::validate_agent_cleanup_caller_tx(
+                &tx,
+                &parent_agent_id,
+                caller_incarnation,
+            )
+        })?;
+        self.validate_agent_id(agent_id)?;
         anyhow::ensure!(
             parent_agent_id != agent_id && agent_id != self.config().default_agent_id,
             "agent_cleanup_target_forbidden"
@@ -181,7 +323,7 @@ impl RuntimeHost {
         let _bootstrap_guard = bootstrap_lock.lock().await;
         let mut reservations = self
             .reserve_mutation_scopes(&[
-                (parent_agent_id.clone(), caller.instance_incarnation()),
+                (parent_agent_id.clone(), caller_incarnation),
                 (agent_id.to_string(), expected_incarnation),
             ])
             .await?;
@@ -191,7 +333,7 @@ impl RuntimeHost {
                 agent_id,
                 &parent_agent_id,
                 expected_incarnation,
-                caller.instance_incarnation(),
+                caller_incarnation,
             )
         })?;
         let identity_active = self
@@ -348,13 +490,6 @@ impl RuntimeHost {
             .ok_or_else(|| PublicAgentError::NotFound {
                 agent_id: agent_id.to_string(),
             })?;
-        if !(identity.kind == AgentKind::Child
-            && identity.ownership() == AgentOwnership::ParentSupervised)
-        {
-            return Err(forbidden(
-                "safe cleanup only applies to parent-supervised child agents".into(),
-            ));
-        }
         // Advisory caller-context check (#4770 rule 1): declarations never
         // authorize or reject, so the warning is computed before admission.
         let supervision_warning = declared_caller_agent_id
@@ -362,6 +497,7 @@ impl RuntimeHost {
             .transpose()
             .map_err(PublicAgentError::Runtime)?
             .flatten();
+        let _ = identity;
         let bootstrap_lock = self.agent_bootstrap_lock(agent_id);
         let _bootstrap_guard = bootstrap_lock.lock().await;
         let mut reservations = self
@@ -426,13 +562,26 @@ impl RuntimeHost {
         } else {
             None
         };
+        let map_admit_error = |error: anyhow::Error| {
+            let is_admission_rejection = error.downcast_ref::<crate::tool::ToolError>().is_some()
+                || error
+                    .chain()
+                    .any(|cause| cause.is::<crate::tool::ToolError>())
+                || error.is::<crate::deletion::UnregisteredHomeArtifact>()
+                || format!("{error:#}").contains("agent_cleanup_");
+            if is_admission_rejection {
+                forbidden(format!("{error:#}"))
+            } else {
+                PublicAgentError::Runtime(error)
+            }
+        };
         let admitted = if let Some(runtime) = loaded {
             runtime
                 .admit_idle_cleanup_reserved(admit)
                 .await
-                .map_err(PublicAgentError::Runtime)?
+                .map_err(map_admit_error)?
         } else {
-            admit().map_err(PublicAgentError::Runtime)?
+            admit().map_err(map_admit_error)?
         };
         drop(_home_guard);
         self.reconcile_external_mutations(&mut reservations)

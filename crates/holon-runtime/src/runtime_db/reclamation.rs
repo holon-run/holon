@@ -11,7 +11,7 @@ pub(crate) enum CleanupBlocker {
 }
 
 impl CleanupBlocker {
-    fn reason(self) -> &'static str {
+    pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::RuntimeExecutionOrWake => "runtime_execution_or_wake",
             Self::Other(reason) => reason,

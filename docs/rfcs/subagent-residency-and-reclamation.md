@@ -40,13 +40,28 @@ action, structured review response, or monitoring agent.
   Later invocation loads an instance for new work; read-only inspection does
   not. Retirement is permitted only when owned execution and wake obligations
   can be preserved safely and the retiring instance has actually exited.
-- A parent may request deletion during normal work without receiving a reminder
-  first. Authorization follows current lifecycle supervision, not lineage,
-  visibility, name, or permission to inspect/message the child.
-- Parent cleanup must preserve executing, queued, waiting, and settling work,
+- A supervising parent or an independent cleanup agent with `AgentCreation`
+  capability (or authenticated control-plane access) may request explicit safe
+  deletion during normal work without receiving a reminder first (#5526).
+  **Change from prior supervisor-exclusive contract**: explicit safe cleanup is
+  decoupled from supervision; supervision still governs task ownership and
+  automatic lifecycle, not explicit cleanup permission. Real capability
+  (`AgentCreation`) and control-plane admission remain strictly enforced, and
+  declared caller context is used only for defaults and tracing.
+- Explicit safe cleanup applies only to private, ephemeral, supervision-attached
+  child identities matching an exact `(agent_id, incarnation)`. Missing, closed,
+  or contradictory supervision records neither auto-deny nor auto-allow: the
+  runtime independently cross-checks durable tasks, initial-input delivery,
+  queues, execution, and settlement evidence by `(agent_id, incarnation)`.
+  Ambiguous attribution, conflicting bindings, or missing key evidence retain
+  the target with explicit missing-evidence diagnostics; `unknown` is never
+  treated as `not_committed`, and zero turns, idle state, ended tasks, or
+  `blocker=null` never imply disposability.
+- Safe cleanup must preserve executing, queued, waiting, and settling work,
   other current uses, descendant responsibilities, and protected resources. Open
-  WorkItems and retention timers are the parent's reuse decision, not blockers. Cleanup
-  cannot cancel legitimate work merely to make the child eligible for deletion.
+  WorkItems and retention timers are the reuse decision, not blockers. Cleanup
+  cannot fabricate relations, cancel legitimate work, or fall back to
+  destructive deletion merely to make the child eligible.
   A historical `last_runtime_failure` is a diagnostic, not an execution obligation.
   It does not by itself block idle retirement, cleanup reminders, or safe deletion, and cleanup must not clear it to create eligibility.
 - Admission must serialize with new work and resource-reference changes. Stale
@@ -67,19 +82,33 @@ action, structured review response, or monitoring agent.
   confirmed resource exit, identity deletion, and evidence retention are distinct
   facts; identity deletion does not imply history purge.
 
-### Explicit deletion and managed worktrees
+### Explicit deletion, read-only preflight, and managed worktrees
 
-The CLI and `DeleteAgent` use the same parent deletion operation. The runtime
-checks the authenticated caller's current direct supervision and the target
-incarnation. CLI confirmation is not authorization; operator deletion is a
+The CLI (`holon agent delete --expected-incarnation` / `--dry-run`), HTTP
+(`DELETE /control/agents/{agent_id}` with `expected_incarnation` and
+`GET /control/agents/{agent_id}/cleanup-preflight`), and `DeleteAgent`
+(`dry_run=true|false`) share the same runtime target judgment (#5526).
+Authorization comes from real caller capability (`AgentCreation` for
+`DeleteAgent`) or control-plane authentication (for CLI/HTTP)—never from
+supervision, parentage, creator identity, or a special agent name. CLI
+confirmation is not authorization; destructive operator deletion remains a
 separate path.
 
-After same-ID recreation, a former supervisor may only learn that its own
-completed parent cleanup targeted a stale incarnation. The retained deletion
-job must prove the requester and the immediately preceding incarnation.
-This denial discloses no current identity or relationship details and grants
-no authority. Historical parent fields and rejected attempts alone yield the
-same generic denial as an unrelated caller.
+Read-only preflight never writes, fences, or wakes the target runtime. Within
+authorized visibility it distinguishes `eligible`, `existing_job`,
+`not_applicable`, `insufficient_evidence`, `blocked`, and `stale_incarnation`.
+Callers lacking capability or authentication receive a generic denial before
+any target inspection, disclosing neither target existence nor alternative
+incarnations. Submitting safe cleanup atomically rechecks all rules under the
+target write fence and returns the durable idempotent deletion job.
+
+After same-ID recreation, replaying a proven completed safe cleanup of the
+immediately preceding incarnation returns `agent_cleanup_stale_incarnation`
+without current identity or alternative incarnation details. `ListSubagents`
+remains scoped to the caller's own directly supervised children; independent
+cleanup workflows pass explicit `(agent_id, incarnation)` target lists and
+verify incarnations via `GetAgent` or `holon agent status` without exposing
+global private directories or conversation history.
 
 An idle child's passive projection on its own verified exclusive worktree is a
 resource to reclaim, not a reason to block deletion. Preflight does not release

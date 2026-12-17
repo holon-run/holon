@@ -57,6 +57,22 @@ impl RuntimeHandle {
         )
     }
 
+    pub(crate) async fn preflight_agent_cleanup(
+        &self,
+        agent_id: &str,
+        incarnation: u64,
+    ) -> Result<crate::types::AgentCleanupPreflight> {
+        let _admission = self.execution_admission_lease()?;
+        let bridge = self
+            .inner
+            .host_bridge
+            .as_ref()
+            .ok_or_else(|| anyhow!("agent cleanup preflight requires a host bridge"))?;
+        bridge
+            .preflight_agent_cleanup(self, agent_id, incarnation)
+            .await
+    }
+
     pub(crate) async fn delete_supervised_child(
         &self,
         agent_id: &str,

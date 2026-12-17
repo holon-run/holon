@@ -27,8 +27,10 @@ trimming, the name must contain 1–64 characters and no control characters.
 Omitting it keeps the generated `agent_id` as the display fallback.
 
 A newly invoked reusable subagent is retained after its invocation completes.
-The current supervising parent owns cleanup: reuse it while needed, then call
-`DeleteAgent` with the current identity incarnation. Creation requires no TTL.
+Reuse it while needed, then request explicit safe cleanup via `DeleteAgent`
+(with `dry_run=true` for read-only preflight) using the exact `(agent_id, incarnation)`,
+or hand off the explicit `(agent_id, incarnation)` list to an authorized cleanup agent.
+Creation requires no TTL.
 
 If `new_subagent` fails, do not assume the initial input was not committed.
 Both the failure receipt (`details.initial_input_delivery`) and `TaskStatus`

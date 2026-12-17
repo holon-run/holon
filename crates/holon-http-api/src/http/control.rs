@@ -1918,6 +1918,31 @@ pub async fn rename_agent(
     Ok(Json(detail))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupPreflightQuery {
+    expected_incarnation: u64,
+}
+
+pub async fn preflight_agent_cleanup(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<CleanupPreflightQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let _declared_caller = declared_control_caller(&headers)?;
+    let preflight = state
+        .host
+        .preflight_control_plane_agent_cleanup(&agent_id, query.expected_incarnation)
+        .await
+        .map_err(agent_access_error)?;
+    Ok(Json(AgentCleanupPreflightResponse {
+        ok: true,
+        preflight,
+    }))
+}
+
 pub async fn delete_agent(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,

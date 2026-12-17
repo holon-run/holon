@@ -1261,6 +1261,28 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agents/{agent_id}/cleanup-preflight",
+    "handler": "preflight_agent_cleanup",
+    "operation_id": "preflightAgentCleanup",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/{agent_id}/connectors",
     "handler": "installations_list",
     "operation_id": "listAgentConnectors",

@@ -1053,6 +1053,50 @@ impl AgentDeletionJob {
     }
 }
 
+/// Read-only preflight classification for explicit safe cleanup of an ephemeral
+/// supervision-attached child identity (#5526).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentCleanupPreflightVerdict {
+    /// Eligible for safe cleanup; no deletion job exists yet.
+    Eligible,
+    /// A durable deletion job already exists for this target and incarnation.
+    ExistingJob,
+    /// Target is not an eligible private ephemeral supervision-attached child
+    /// (or does not exist / is forbidden such as self or the default agent).
+    NotApplicable,
+    /// Independent cross-table evidence is missing or conflicting; retain target.
+    InsufficientEvidence,
+    /// Active execution, work, descendant, artifact, or user-deliverable blocker.
+    Blocked,
+    /// Requested incarnation does not match current incarnation (or was already deleted).
+    StaleIncarnation,
+}
+
+/// Structured read-only preflight outcome shared by `DeleteAgent(dry_run=true)`
+/// and the control-plane safe cleanup preflight endpoint (#5526).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentCleanupPreflight {
+    pub agent_id: String,
+    pub expected_incarnation: u64,
+    pub verdict: AgentCleanupPreflightVerdict,
+    pub safe_to_submit: bool,
+    pub reason_code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmet_conditions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_job: Option<AgentDeletionJob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<DeletionResourceCounts>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AgentIdentityView {
     pub agent_id: String,

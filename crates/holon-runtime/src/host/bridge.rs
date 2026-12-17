@@ -217,6 +217,17 @@ impl RuntimeHostBridge {
         spawn_blocking(move || host.agent_identity_record(&agent_id)).await?
     }
 
+    pub(crate) async fn preflight_agent_cleanup(
+        &self,
+        caller: &RuntimeHandle,
+        agent_id: &str,
+        incarnation: u64,
+    ) -> Result<crate::types::AgentCleanupPreflight> {
+        self.host()?
+            .preflight_agent_cleanup_for_agent(caller, agent_id, incarnation)
+            .await
+    }
+
     pub(crate) async fn delete_supervised_child(
         &self,
         caller: &RuntimeHandle,

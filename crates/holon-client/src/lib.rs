@@ -1012,9 +1012,10 @@ impl LocalClient {
         .await
     }
 
-    /// Shared safe cleanup admission (#4770 rule 1): the same admission,
-    /// persistent job, and idempotency as the `DeleteAgent` tool entry,
-    /// authorized by control-plane authentication.
+    /// Shared safe cleanup admission (#4770, #5526): the same runtime target
+    /// validation, independent evidence cross-check, persistent job, and
+    /// idempotency as the `DeleteAgent` tool entry, authorized by control-plane
+    /// authentication without requiring a supervision relationship.
     pub async fn delete_agent_supervised(
         &self,
         agent_id: &str,
@@ -1028,6 +1029,19 @@ impl LocalClient {
                 expected_incarnation: Some(expected_incarnation),
             },
         )
+        .await
+    }
+
+    /// Read-only safe cleanup preflight for an explicit target and incarnation
+    /// (#5526). Never writes, fences, or wakes the target runtime.
+    pub async fn preflight_agent_cleanup(
+        &self,
+        agent_id: &str,
+        expected_incarnation: u64,
+    ) -> Result<wire::AgentCleanupPreflightResponse> {
+        self.get_control_json(&format!(
+            "/control/agents/{agent_id}/cleanup-preflight?expected_incarnation={expected_incarnation}"
+        ))
         .await
     }
 

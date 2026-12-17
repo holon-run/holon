@@ -1985,6 +1985,25 @@ fn agent_delete_expected_incarnation_rejects_public_target_without_fallback() {
         "expected the shared admission rejection in stderr: {stderr}"
     );
 
+    // `--dry-run` runs read-only safe cleanup preflight without requiring `--yes`
+    // and classifies the public target as `not_applicable` without mutation (#5526).
+    let preflight = run_json_with_env(
+        &home,
+        &[
+            "agent",
+            "delete",
+            "shared-cli-public",
+            "--expected-incarnation",
+            "1",
+            "--dry-run",
+            "--json",
+        ],
+        &envs,
+    );
+    assert_eq!(preflight["ok"], json!(true));
+    assert_eq!(preflight["preflight"]["verdict"], json!("not_applicable"));
+    assert_eq!(preflight["preflight"]["safe_to_submit"], json!(false));
+
     // The agent must still exist: no operator-path fallback happened.
     let status =
         run_json_with_env_retrying_busy(&home, &["agent", "get", "shared-cli-public"], &envs);

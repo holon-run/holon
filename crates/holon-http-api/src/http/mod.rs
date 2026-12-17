@@ -697,6 +697,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/control/agents/{agent_id}", delete(control::delete_agent))
         .route(
+            "/control/agents/{agent_id}/cleanup-preflight",
+            get(control::preflight_agent_cleanup).layer(map_response(prevent_agent_read_caching)),
+        )
+        .route(
             "/control/agent-deletions",
             get(control::list_agent_deletions),
         )

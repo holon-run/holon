@@ -4,12 +4,27 @@ async fn parent_cleanup_requires_current_supervision_and_incarnation() {
     let (_home, host) = test_host();
     let parent = host.default_runtime().await.unwrap();
     let child = retained_cleanup_fixture(&host, "parent-cleanup-auth");
+    // Missing/inactive caller is denied before any target inspection (#5526).
     let denied = host
         .runtime_db()
         .agent_deletions()
-        .begin_parent_cleanup(&child.agent_id, "peer", child.incarnation, 1)
+        .begin_parent_cleanup(&child.agent_id, "missing-peer", child.incarnation, 1)
         .unwrap_err();
-    assert!(denied.to_string().contains("parent_not_authorized"));
+    assert!(denied.to_string().contains("parent_unavailable"));
+    // Active independent cleanup agent C with AgentCreation capability can
+    // preflight and clean up B without supervising B (#5526).
+    host.create_named_agent("independent-cleaner", None)
+        .await
+        .unwrap();
+    let cleaner = host.get_or_create_agent("independent-cleaner").await.unwrap();
+    let preflight = host
+        .preflight_agent_cleanup_for_agent(&cleaner, &child.agent_id, child.incarnation)
+        .await
+        .unwrap();
+    assert_eq!(
+        preflight.verdict,
+        crate::types::AgentCleanupPreflightVerdict::Eligible
+    );
     let stale_parent = host
         .runtime_db()
         .agent_deletions()
@@ -42,20 +57,88 @@ async fn parent_cleanup_requires_current_supervision_and_incarnation() {
         .unwrap()
         .is_none());
     let job = host
-        .begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
+        .begin_parent_agent_deletion(&cleaner, &child.agent_id, child.incarnation)
         .await
         .unwrap();
     assert_eq!(job.mode, AgentDeletionMode::ParentCleanup);
+    // Replay from parent A returns the exact same durable job.
     let repeated = host
         .begin_parent_agent_deletion(&parent, &child.agent_id, child.incarnation)
         .await
         .unwrap();
     assert_eq!(repeated.deletion_id, job.deletion_id);
+    // Missing/inactive caller is still denied even when a job exists.
     assert!(host
         .runtime_db()
         .agent_deletions()
-        .begin_parent_cleanup(&child.agent_id, "peer", child.incarnation, 1)
+        .begin_parent_cleanup(&child.agent_id, "missing-peer", child.incarnation, 1)
         .is_err());
+    host.shutdown().await.unwrap();
+}
+
+/// Regression (#5526 acceptance item 3):
+/// Concurrent cancellation before `create_child_identity` commits refuses to
+/// create an orphan child identity or broken supervision link.
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn new_spawn_cancellation_race_refuses_orphan_child_identity() {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let parent_state = parent.agent_state().await.unwrap();
+    let now = parent.now();
+    let cancelled_task = TaskRecord {
+        id: "task-cancel-before-child-5526".into(),
+        agent_id: parent_state.id.clone(),
+        kind: TaskKind::ActorInvocation,
+        status: TaskStatus::Cancelled,
+        created_at: now,
+        updated_at: now,
+        parent_message_id: None,
+        work_item_id: None,
+        summary: Some("task-cancel-before-child-5526".into()),
+        detail: Some(serde_json::json!({
+            "created_new_subagent": true,
+        })),
+        recovery: Some(TaskRecoverySpec::AgentInvocation {
+            summary: "task-cancel-before-child-5526".into(),
+            prompt: "prompt".into(),
+            authority_class: AuthorityClass::OperatorInstruction,
+            target_agent_id: None,
+            created_new_subagent: true,
+            workspace_mode: ChildAgentWorkspaceMode::Inherit,
+            lifecycle_disposition: AgentLifecycleDisposition::Retain,
+        }),
+    };
+    parent.runtime_db().tasks().upsert(&cancelled_task).unwrap();
+    let err = host
+        .create_child_identity(
+            &parent_state.id,
+            &cancelled_task,
+            None,
+            None,
+            &host.agent_data_dir(&parent_state.id),
+        )
+        .await
+        .expect_err("create_child_identity must refuse an already-cancelled task");
+    assert!(
+        err.to_string()
+            .contains("supervised_invocation_parent_task_not_active_child"),
+        "unexpected error: {err:#}"
+    );
+    let orphan_count: usize = parent
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM agent_identities WHERE delegated_from_task_id = ?1",
+            [&cancelled_task.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        orphan_count, 0,
+        "cancelled task must not leave an orphan child"
+    );
     host.shutdown().await.unwrap();
 }
 
@@ -2669,7 +2752,7 @@ async fn parent_cleanup_safety_and_identity_change_recovery_boundaries() {
     assert_eq!(
         denial.details,
         Some(serde_json::json!({
-            "category": "authorization_denied",
+            "category": "stale_incarnation",
             "unmet_conditions": ["stale_target_incarnation"],
             "expected_incarnation": child.incarnation,
         }))

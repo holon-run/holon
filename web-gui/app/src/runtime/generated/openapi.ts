@@ -1177,7 +1177,7 @@ export interface paths {
         post?: never;
         /**
          * Delete agent
-         * @description Fence a public self-owned agent and create or return its durable deletion job.
+         * @description Fence an agent and create or return its durable deletion job. Supplying expected_incarnation selects the shared safe cleanup admission for ephemeral supervision-attached children without requiring a supervision relationship.
          */
         delete: operations["deleteAgent"];
         options?: never;
@@ -1259,6 +1259,26 @@ export interface paths {
          * @description Probe the agent's configured ACP harness profile in an isolated, read-only process to refresh cached selectable model choices without activating the agent or mutating its session state.
          */
         post: operations["refreshAgentAcpModels"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/cleanup-preflight": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Preflight safe agent cleanup
+         * @description Run a read-only safe cleanup preflight for an explicit agent_id and expected_incarnation without writing, fencing, or waking the target runtime.
+         */
+        get: operations["preflightAgentCleanup"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4241,6 +4261,117 @@ export interface components {
             /** @description Records deleted at or before the snapshot boundary; they terminate pending hydration without fetching a record that no longer exists. */
             hydration_tombstones: components["schemas"]["AgentHydrationKey"][];
             latest_brief: components["schemas"]["AgentLatestBrief"] | null;
+        };
+        /** AgentCleanupPreflightResponse */
+        AgentCleanupPreflightResponse: {
+            ok: boolean;
+            /**
+             * @description Structured read-only preflight outcome shared by `DeleteAgent(dry_run=true)`
+             *      and the control-plane safe cleanup preflight endpoint (#5526).
+             */
+            preflight: {
+                agent_id: string;
+                blocker?: string | null;
+                existing_job?: {
+                    /** @description Cleanup scope recorded when an operator abandoned the job. */
+                    abandon_cleanup?: {
+                        /** @description Phases that had already completed when the job stopped. */
+                        completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                        /**
+                         * @description True when the private-history purge proof is current and no residue
+                         *      was found at abandonment time.
+                         */
+                        private_history_cleared: boolean;
+                        /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                        residual_artifacts: boolean;
+                        /**
+                         * Format: uint64
+                         * @description Number of canonical lineage child records still attached at
+                         *      abandonment time.
+                         */
+                        retained_lineage_children: number;
+                    } | null;
+                    agent_id: string;
+                    /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                    archive_path?: string | null;
+                    /** Format: uint32 */
+                    attempts: number;
+                    /** @default false */
+                    cascade_supervised_children: boolean;
+                    /** Format: date-time */
+                    completed_at?: string | null;
+                    /** Format: date-time */
+                    created_at: string;
+                    deletion_id: string;
+                    /** Format: uint64 */
+                    expected_identity_revision: number;
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    last_error?: string | null;
+                    /** @default delete */
+                    mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                    /** Format: date-time */
+                    next_attempt_at?: string | null;
+                    /** @enum {string} */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    requested_by: string;
+                    /** @description Explicit operator input required to continue a stopped job. */
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    /**
+                     * Format: date-time
+                     * @description When the residue scanner last verified the private-history purge for
+                     *      a Completed job (or the pipeline itself completed it under the current
+                     *      deletion flow). Completed jobs carrying this marker are skipped by the
+                     *      legacy residue scan; marker-less historical Completed jobs converge by
+                     *      getting the marker after one verification pass.
+                     */
+                    residue_verified_at?: string | null;
+                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                    /** Format: date-time */
+                    updated_at: string;
+                    /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                    workspace_resume?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                } | null;
+                /** Format: uint64 */
+                expected_incarnation: number;
+                message: string;
+                missing_evidence?: string[];
+                reason_code: string;
+                recovery_hint?: string | null;
+                /** @description Content-free summary for an already authorized deletion receipt. */
+                resources?: {
+                    /** Format: uint64 */
+                    checking: number;
+                    operator_required: boolean;
+                    /** Format: uint64 */
+                    pending: number;
+                    /** Format: uint64 */
+                    removed: number;
+                    /** Format: uint64 */
+                    resolved_elsewhere: number;
+                    /** Format: uint64 */
+                    retained: number;
+                } | null;
+                safe_to_submit: boolean;
+                unmet_conditions?: string[];
+                /**
+                 * @description Read-only preflight classification for explicit safe cleanup of an ephemeral
+                 *      supervision-attached child identity (#5526).
+                 */
+                verdict: "eligible" | "existing_job" | "not_applicable" | "insufficient_evidence" | "blocked" | "stale_incarnation";
+            };
         };
         /** AgentDeletionListResponse */
         AgentDeletionListResponse: {
@@ -9381,13 +9512,12 @@ export interface components {
             cascade_supervised_children: boolean;
             /**
              * Format: uint64
-             * @description Present selects the shared safe cleanup admission (#4770 rule 1):
-             *      the same admission, persistent job, and idempotency as the `DeleteAgent`
-             *      tool entry, authorized by control-plane authentication. Absent keeps
-             *      the existing operator delete path. Only the tool checks supervision:
-             *      a former supervisor replaying its proven prior deletion receives a
-             *      stale error without current identity details; other non-supervisors
-             *      receive a generic denial.
+             * @description Present selects the shared safe cleanup admission (#4770, #5526):
+             *      the same runtime target validation, independent evidence cross-check,
+             *      persistent job, and idempotency as the `DeleteAgent` tool entry,
+             *      authorized by control-plane authentication without requiring a
+             *      supervision relationship. Absent keeps the existing operator delete
+             *      path.
              */
             expected_incarnation?: number | null;
         };
@@ -16755,6 +16885,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    preflightAgentCleanup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentCleanupPreflightResponse"];
                 };
             };
             /** @description Client error JSON response. */
