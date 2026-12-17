@@ -26,11 +26,11 @@ pub mod uxc_adapter;
 mod tests;
 
 pub use keys::{
-    classify_consumption_declaration, derive_trusted_provider_id, encode_key_segment,
-    installation_compatibility_digest, is_known_exclusive_provider, is_known_exclusive_source,
-    validate_and_derive_source, validate_identity_segment, validate_intake_arguments,
-    validate_resolve_params, ConsumptionPath, ExclusiveHostKey, StreamKey,
-    ValidatedExclusiveSource,
+    classify_consumption_declaration, derive_exclusive_provider_id, derive_trusted_provider_id,
+    encode_key_segment, installation_compatibility_digest, is_known_exclusive_provider,
+    is_known_exclusive_source, validate_and_derive_source, validate_identity_segment,
+    validate_intake_arguments, validate_resolve_params, ConsumptionPath, ExclusiveHostKey,
+    StreamKey, ValidatedExclusiveSource,
 };
 
 use super::PollConflictBackoff;
@@ -411,6 +411,10 @@ pub enum StreamCommitOutcome {
     /// Offset stream hit staging capacity backpressure; `committed_cursor` did
     /// NOT advance and the loop should pause before retrying the same cursor.
     BackpressurePause { retry_after: Option<Duration> },
+    /// All frozen batch participants changed generation or left while the batch
+    /// was in flight; `committed_cursor` did NOT advance and the loop should
+    /// re-snapshot active subscribers without halting or marking a fault.
+    RetryParticipantsChanged { retry_after: Option<Duration> },
 }
 
 /// Errors returned by [`StreamProgressStore`].
@@ -685,6 +689,21 @@ pub struct ExclusiveSourceHostManager {
     jitter_seed: AtomicU64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenerationFence {
+    Exact(u64),
+    AtMost(u64),
+}
+
+impl GenerationFence {
+    fn matches(self, generation: u64) -> bool {
+        match self {
+            Self::Exact(expected) => generation == expected,
+            Self::AtMost(max_generation) => generation <= max_generation,
+        }
+    }
+}
+
 impl ExclusiveSourceHostManager {
     pub fn new(
         connector: Arc<dyn ExclusiveSourceConnector>,
@@ -846,7 +865,9 @@ impl ExclusiveSourceHostManager {
                     self.reconcile_unconfirmed_stop(&mut target_slot).await;
                     validate_target_slot_compatibility(&target_slot, request, validated)?;
                 }
-                let detach = self.detach_subscription_locked(&request.binding_id).await;
+                let detach = self
+                    .detach_subscription_locked(&request.binding_id, None)
+                    .await;
                 if detach.stop_unconfirmed {
                     return Err(SourceHostError::StopConfirmationFailed);
                 }
@@ -935,19 +956,26 @@ impl ExclusiveSourceHostManager {
                                 && existing.grant_digest == new_sub.grant_digest
                             {
                                 let stream = host.streams.get(&existing_stream_key).unwrap();
-                                let count = stream.subscribers.lock().unwrap().len();
-                                return Ok(AttachOutcome {
-                                    exclusive_host_key: validated.exclusive_host_key.clone(),
-                                    stream_key: validated.stream_key.clone(),
-                                    stream_generation: stream.stream_generation,
-                                    reused_host: true,
-                                    reused_stream: true,
-                                    active_stream_subscribers: count,
+                                let is_live = !stream.loop_handle.is_finished()
+                                    && !stream.diagnostics.lock().unwrap().halted;
+                                if is_live {
+                                    let count = stream.subscribers.lock().unwrap().len();
+                                    return Ok(AttachOutcome {
+                                        exclusive_host_key: validated.exclusive_host_key.clone(),
+                                        stream_key: validated.stream_key.clone(),
+                                        stream_generation: stream.stream_generation,
+                                        reused_host: true,
+                                        reused_stream: true,
+                                        active_stream_subscribers: count,
+                                    });
+                                }
+                                // Stream loop already exited/halted: fall through to
+                                // dead-stream replacement below instead of reusing it.
+                            } else {
+                                return Err(SourceHostError::SourceConflict {
+                                    reason: "binding conflict at same generation",
                                 });
                             }
-                            return Err(SourceHostError::SourceConflict {
-                                reason: "binding conflict at same generation",
-                            });
                         }
                         // Higher generation: remove old subscription entry before attaching.
                         if existing_stream_key != validated.stream_key {
@@ -1006,7 +1034,15 @@ impl ExclusiveSourceHostManager {
                     }
                 }
 
-                if let Some(stream) = host.streams.get_mut(&validated.stream_key) {
+                let existing_stream_live =
+                    host.streams.get(&validated.stream_key).is_some_and(|s| {
+                        !s.loop_handle.is_finished() && !s.diagnostics.lock().unwrap().halted
+                    });
+                if existing_stream_live {
+                    let stream = host
+                        .streams
+                        .get_mut(&validated.stream_key)
+                        .expect("stream checked live above");
                     let count = {
                         let mut subs = stream.subscribers.lock().unwrap();
                         subs.insert(new_sub.binding_id.clone(), new_sub.clone());
@@ -1022,17 +1058,48 @@ impl ExclusiveSourceHostManager {
                         active_stream_subscribers: count,
                     })
                 } else {
-                    // New independent stream sharing the existing active Source Host connection.
-                    let active_stream = self
-                        .start_stream_on_connection(
+                    // Replace a finished/halted stream (carrying over any existing
+                    // subscribers) or start a new independent stream on the active
+                    // Source Host connection. Keep the dead stream entry intact on
+                    // restart failure so carried-over subscribers remain visible as
+                    // halted rather than silently orphaned.
+                    let mut carry_over_subs: BTreeMap<String, ActiveSubscription> = BTreeMap::new();
+                    if let Some(dead_stream) = host.streams.get(&validated.stream_key) {
+                        carry_over_subs = dead_stream.subscribers.lock().unwrap().clone();
+                        dead_stream.loop_cancel.cancel();
+                        let _ = self
+                            .progress_store
+                            .fence_stream(&dead_stream.stream_key, dead_stream.stream_generation)
+                            .await;
+                    }
+                    carry_over_subs.insert(new_sub.binding_id.clone(), new_sub.clone());
+                    let count = carry_over_subs.len();
+                    let active_stream = match self
+                        .start_stream_with_subscribers(
                             host.connection.clone(),
                             validated,
-                            new_sub.clone(),
+                            carry_over_subs.into_values().collect(),
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(stream) => stream,
+                        Err(err) => {
+                            if let Some(dead_stream) = host.streams.get(&validated.stream_key) {
+                                let mut diag = dead_stream.diagnostics.lock().unwrap();
+                                diag.halted = true;
+                                diag.backoff_active = false;
+                                diag.last_error_code = Some(err.diagnostic_code());
+                            }
+                            return Err(err);
+                        }
+                    };
                     let stream_generation = active_stream.stream_generation;
-                    host.streams
-                        .insert(validated.stream_key.clone(), active_stream);
+                    if let Some(old_dead) = host
+                        .streams
+                        .insert(validated.stream_key.clone(), active_stream)
+                    {
+                        let _ = self.stop_stream_loop(old_dead).await;
+                    }
                     self.record_binding_location(validated, &new_sub);
                     Ok(AttachOutcome {
                         exclusive_host_key: validated.exclusive_host_key.clone(),
@@ -1040,7 +1107,7 @@ impl ExclusiveSourceHostManager {
                         stream_generation,
                         reused_host: true,
                         reused_stream: false,
-                        active_stream_subscribers: 1,
+                        active_stream_subscribers: count,
                     })
                 }
             }
@@ -1139,26 +1206,61 @@ impl ExclusiveSourceHostManager {
     /// Pause one active subscription. If pausing leaves zero active subscribers
     /// on the stream/host, stops the collector and releases the exclusive lease.
     pub async fn pause_subscription(&self, binding_id: &str) -> DetachOutcome {
-        self.detach_subscription(binding_id).await
+        self.detach_subscription(binding_id, None).await
     }
 
     /// Remove/revoke one active subscription. Deleting the first creator does
     /// NOT stop the host while other active subscriptions remain; releasing the
     /// last active subscription stops the collector and releases the lease.
     pub async fn remove_subscription(&self, binding_id: &str) -> DetachOutcome {
-        self.detach_subscription(binding_id).await
+        self.detach_subscription(binding_id, None).await
     }
 
-    async fn detach_subscription(&self, binding_id: &str) -> DetachOutcome {
+    /// Detach `binding_id` only if its currently attached generation matches
+    /// `expected_generation`. Prevents a stale in-flight batch from detaching
+    /// an already-upgraded binding generation.
+    pub async fn remove_subscription_if_generation(
+        &self,
+        binding_id: &str,
+        expected_generation: u64,
+    ) -> DetachOutcome {
+        self.detach_subscription(
+            binding_id,
+            Some(GenerationFence::Exact(expected_generation)),
+        )
+        .await
+    }
+
+    /// Detach `binding_id` only if its currently attached generation is less
+    /// than or equal to `max_generation`. Prevents an in-flight pause, revoke,
+    /// or route switch from detaching a concurrent newer binding generation.
+    pub async fn remove_subscription_if_generation_at_most(
+        &self,
+        binding_id: &str,
+        max_generation: u64,
+    ) -> DetachOutcome {
+        self.detach_subscription(binding_id, Some(GenerationFence::AtMost(max_generation)))
+            .await
+    }
+
+    async fn detach_subscription(
+        &self,
+        binding_id: &str,
+        fence: Option<GenerationFence>,
+    ) -> DetachOutcome {
         let binding_arc = self.get_or_create_binding_lock(binding_id);
         let _binding_guard = binding_arc.lock().await;
-        let outcome = self.detach_subscription_locked(binding_id).await;
+        let outcome = self.detach_subscription_locked(binding_id, fence).await;
         drop(_binding_guard);
         self.prune_binding_lock_if_unused(binding_id, &binding_arc);
         outcome
     }
 
-    async fn detach_subscription_locked(&self, binding_id: &str) -> DetachOutcome {
+    async fn detach_subscription_locked(
+        &self,
+        binding_id: &str,
+        fence: Option<GenerationFence>,
+    ) -> DetachOutcome {
         loop {
             let Some(loc) = self.binding_index.lock().unwrap().get(binding_id).cloned() else {
                 return DetachOutcome {
@@ -1170,19 +1272,32 @@ impl ExclusiveSourceHostManager {
                     stop_unconfirmed: false,
                 };
             };
+            if fence.is_some_and(|f| !f.matches(loc.binding_generation)) {
+                return DetachOutcome {
+                    detached: false,
+                    exclusive_host_key: None,
+                    stream_key: None,
+                    stream_stopped: false,
+                    host_released: false,
+                    stop_unconfirmed: false,
+                };
+            }
             let Some(host_arc) = self.get_host_slot(&loc.host_key) else {
                 self.remove_binding_location_if_host(binding_id, &loc.host_key);
                 continue;
             };
             let mut slot = host_arc.lock().await;
-            // Verify the binding has not migrated to a different host while we waited.
-            let still_here = self
+            // Verify the binding has not migrated to a different host or newer generation while we waited.
+            let still_matches = self
                 .binding_index
                 .lock()
                 .unwrap()
                 .get(binding_id)
-                .is_some_and(|cur| cur.host_key == loc.host_key);
-            if !still_here {
+                .is_some_and(|cur| {
+                    cur.host_key == loc.host_key
+                        && fence.is_none_or(|f| f.matches(cur.binding_generation))
+                });
+            if !still_matches {
                 drop(slot);
                 continue;
             }
@@ -1396,22 +1511,268 @@ impl ExclusiveSourceHostManager {
         report
     }
 
-    /// Daemon startup recovery: re-resolves and attaches persisted active
-    /// subscriptions, bumping stream generations and resuming from each stream's
-    /// last durably committed cursor in [`StreamProgressStore`].
+    /// Daemon startup recovery: resolves all persisted active subscriptions
+    /// first, then registers every compatible subscription sharing a stream
+    /// BEFORE starting that stream's intake loop so the first post-restart
+    /// batch never races ahead with a partial subscriber set.
     pub async fn recover_persisted_subscriptions(
         &self,
         requests: Vec<AttachSubscriptionRequest>,
     ) -> RecoveryReport {
         let mut report = RecoveryReport::default();
+        if self.shutdown_token.is_cancelled() {
+            for req in requests {
+                report
+                    .failed
+                    .push((req.binding_id, SourceHostError::ShuttingDown));
+            }
+            return report;
+        }
+
+        struct ResolvedRecoveryItem {
+            request: AttachSubscriptionRequest,
+            validated: ValidatedExclusiveSource,
+            route: RoutePredicate,
+            grant_digest: String,
+        }
+
+        let mut grouped: BTreeMap<ExclusiveHostKey, Vec<ResolvedRecoveryItem>> = BTreeMap::new();
         for req in requests {
             let binding_id = req.binding_id.clone();
-            match self
-                .attach_subscription(req, self.shutdown_token.child_token())
-                .await
-            {
-                Ok(outcome) => report.attached.push((binding_id, outcome)),
-                Err(err) => report.failed.push((binding_id, err)),
+            let grant_digest = match self.check_subscription_authorization(&req).await {
+                Ok(grant) => grant,
+                Err(err) => {
+                    self.record_binding_error(&binding_id, err.diagnostic_code());
+                    report.failed.push((binding_id, err));
+                    continue;
+                }
+            };
+            let mut resolve_params = ResolveEventParams::new(req.event_name.clone());
+            resolve_params.arguments = req.arguments.clone();
+            if !req.installation_scope.is_empty() {
+                resolve_params.installation_scope = Some(req.installation_scope.clone());
+            }
+            if let Err(err) = validate_resolve_params(&resolve_params) {
+                self.record_binding_error(&binding_id, err.diagnostic_code());
+                report.failed.push((binding_id, err));
+                continue;
+            }
+            let resolve_req = ResolveSubscriptionRequest {
+                connector_id: req.connector_id.clone(),
+                trusted_provider_id: req.trusted_provider_id.clone(),
+                event_name: req.event_name.clone(),
+                arguments: req.arguments.clone(),
+                installation_scope: req.installation_scope.clone(),
+                known_exclusive_source: req.known_exclusive_source,
+            };
+            let resolved_sub = match self.connector.resolve(&resolve_req).await {
+                Ok(res) => res,
+                Err(err) => {
+                    self.record_binding_error(&binding_id, err.diagnostic_code());
+                    report.failed.push((binding_id, err));
+                    continue;
+                }
+            };
+            let validated = match validate_and_derive_source(
+                &req.trusted_provider_id,
+                resolved_sub.declared_recovery,
+                &resolved_sub.resolved,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.record_binding_error(&binding_id, err.diagnostic_code());
+                    report.failed.push((binding_id, err));
+                    continue;
+                }
+            };
+            grouped
+                .entry(validated.exclusive_host_key.clone())
+                .or_default()
+                .push(ResolvedRecoveryItem {
+                    request: req,
+                    validated,
+                    route: resolved_sub.resolved.route,
+                    grant_digest,
+                });
+        }
+
+        for (host_key, items) in grouped {
+            let host_arc = self.get_or_create_host_slot(&host_key);
+            let mut slot = host_arc.lock().await;
+            self.reconcile_unconfirmed_stop(&mut slot).await;
+            if matches!(*slot, HostSlot::Empty) {
+                let Some(first) = items.first() else {
+                    drop(slot);
+                    self.prune_if_unused(&host_key, &host_arc);
+                    continue;
+                };
+                let conn_spec = SourceHostConnectionSpec {
+                    exclusive_host_key: host_key.clone(),
+                    trusted_provider_id: first.validated.trusted_provider_id.clone(),
+                    connector_id: first.request.connector_id.clone(),
+                    installation_compatibility: first.request.installation_compatibility.clone(),
+                };
+                let connection = match self.connector.open_connection(&conn_spec).await {
+                    Ok(conn) => conn,
+                    Err(err) => {
+                        for item in items {
+                            self.record_binding_error(
+                                &item.request.binding_id,
+                                err.diagnostic_code(),
+                            );
+                            report.failed.push((item.request.binding_id, err.clone()));
+                        }
+                        drop(slot);
+                        self.prune_if_unused(&host_key, &host_arc);
+                        continue;
+                    }
+                };
+
+                let host_compat = first.request.installation_compatibility.clone();
+                let host_provider = first.validated.trusted_provider_id.clone();
+                let host_connector = first.request.connector_id.clone();
+
+                let mut by_stream: BTreeMap<StreamKey, Vec<ResolvedRecoveryItem>> = BTreeMap::new();
+                for item in items {
+                    if item.request.installation_compatibility != host_compat {
+                        let err = SourceHostError::SourceConflict {
+                            reason: "installation configuration conflicts with active source host",
+                        };
+                        self.record_binding_error(&item.request.binding_id, err.diagnostic_code());
+                        report.failed.push((item.request.binding_id, err));
+                        continue;
+                    }
+                    by_stream
+                        .entry(item.validated.stream_key.clone())
+                        .or_default()
+                        .push(item);
+                }
+
+                let mut streams = HashMap::new();
+                let mut host_reused_for_first = false;
+                for (stream_key, stream_items) in by_stream {
+                    let first_validated = stream_items[0].validated.clone();
+                    let mut compatible_subs = Vec::new();
+                    let mut compatible_items = Vec::new();
+                    for item in stream_items {
+                        if item.validated.recovery_mode != first_validated.recovery_mode
+                            || item.validated.intake_scope_digest
+                                != first_validated.intake_scope_digest
+                            || item.validated.canonical_intake_arguments
+                                != first_validated.canonical_intake_arguments
+                        {
+                            let err = SourceHostError::SourceConflict {
+                                reason: "stream metadata conflicts with active stream",
+                            };
+                            self.record_binding_error(
+                                &item.request.binding_id,
+                                err.diagnostic_code(),
+                            );
+                            report.failed.push((item.request.binding_id, err));
+                            continue;
+                        }
+                        compatible_subs.push(ActiveSubscription {
+                            binding_id: item.request.binding_id.clone(),
+                            binding_generation: item.request.binding_generation,
+                            owner_agent_id: item.request.owner_agent_id.clone(),
+                            connector_id: item.request.connector_id.clone(),
+                            event_name: item.request.event_name.clone(),
+                            delivery_mode: item.request.delivery_mode.clone(),
+                            grant_digest: item.grant_digest.clone(),
+                            route: item.route.clone(),
+                            installation_compatibility: item
+                                .request
+                                .installation_compatibility
+                                .clone(),
+                            min_poll_interval_ms: item.request.min_poll_interval_ms.max(10),
+                        });
+                        compatible_items.push(item);
+                    }
+                    if compatible_subs.is_empty() {
+                        continue;
+                    }
+                    match self
+                        .start_stream_with_subscribers(
+                            connection.clone(),
+                            &first_validated,
+                            compatible_subs.clone(),
+                        )
+                        .await
+                    {
+                        Ok(active_stream) => {
+                            let stream_gen = active_stream.stream_generation;
+                            let total = compatible_subs.len();
+                            for (idx, (item, sub)) in compatible_items
+                                .into_iter()
+                                .zip(compatible_subs.into_iter())
+                                .enumerate()
+                            {
+                                self.record_binding_location(&item.validated, &sub);
+                                report.attached.push((
+                                    item.request.binding_id,
+                                    AttachOutcome {
+                                        exclusive_host_key: host_key.clone(),
+                                        stream_key: stream_key.clone(),
+                                        stream_generation: stream_gen,
+                                        reused_host: host_reused_for_first || idx > 0,
+                                        reused_stream: idx > 0,
+                                        active_stream_subscribers: total,
+                                    },
+                                ));
+                            }
+                            host_reused_for_first = true;
+                            streams.insert(stream_key, active_stream);
+                        }
+                        Err(err) => {
+                            for item in compatible_items {
+                                self.record_binding_error(
+                                    &item.request.binding_id,
+                                    err.diagnostic_code(),
+                                );
+                                report.failed.push((item.request.binding_id, err.clone()));
+                            }
+                        }
+                    }
+                }
+
+                if streams.is_empty() {
+                    if let Some(unconfirmed) = self
+                        .stop_connection_confirmed(
+                            connection,
+                            host_key.clone(),
+                            host_provider,
+                            host_connector,
+                            false,
+                        )
+                        .await
+                    {
+                        *slot = HostSlot::StopUnconfirmed(unconfirmed);
+                    } else {
+                        drop(slot);
+                        self.prune_if_unused(&host_key, &host_arc);
+                    }
+                } else {
+                    *slot = HostSlot::Active(ActiveSourceHost {
+                        exclusive_host_key: host_key,
+                        trusted_provider_id: host_provider,
+                        connection_connector_id: host_connector,
+                        installation_compatibility: host_compat,
+                        connection,
+                        streams,
+                    });
+                }
+            } else {
+                drop(slot);
+                for item in items {
+                    let binding_id = item.request.binding_id.clone();
+                    match self
+                        .attach_subscription(item.request, self.shutdown_token.child_token())
+                        .await
+                    {
+                        Ok(outcome) => report.attached.push((binding_id, outcome)),
+                        Err(err) => report.failed.push((binding_id, err)),
+                    }
+                }
             }
         }
         report
@@ -1483,6 +1844,65 @@ impl ExclusiveSourceHostManager {
         }
     }
 
+    /// Pre-check compatibility against any currently active host slot for
+    /// `validated` without opening a connection or modifying leases.
+    pub async fn check_host_compatibility(
+        &self,
+        validated: &ValidatedExclusiveSource,
+        installation_compatibility: &str,
+    ) -> Result<(), SourceHostError> {
+        let Some(host_arc) = self.get_host_slot(&validated.exclusive_host_key) else {
+            return Ok(());
+        };
+        let mut slot = host_arc.lock().await;
+        self.reconcile_unconfirmed_stop(&mut slot).await;
+        match &*slot {
+            HostSlot::Empty => Ok(()),
+            HostSlot::StopUnconfirmed(_) => Err(SourceHostError::StopConfirmationFailed),
+            HostSlot::Active(host) => {
+                if host.installation_compatibility != installation_compatibility {
+                    return Err(SourceHostError::SourceConflict {
+                        reason: "installation configuration conflicts with active source host",
+                    });
+                }
+                if let Some(stream) = host.streams.get(&validated.stream_key) {
+                    if stream.recovery_mode != validated.recovery_mode {
+                        return Err(SourceHostError::SourceConflict {
+                            reason: "stream recovery mode conflicts with active stream",
+                        });
+                    }
+                    if stream.intake_scope_digest != validated.intake_scope_digest {
+                        return Err(SourceHostError::SourceConflict {
+                            reason: "stream intakeScopeDigest conflicts with active stream",
+                        });
+                    }
+                    if stream.canonical_intake_arguments != validated.canonical_intake_arguments {
+                        return Err(SourceHostError::SourceConflict {
+                            reason: "stream intakeArguments conflict with active stream",
+                        });
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Return the active `StreamKey` for `binding_id` when attached.
+    pub async fn binding_stream_key(&self, binding_id: &str) -> Option<StreamKey> {
+        let host_key = self
+            .binding_index
+            .lock()
+            .unwrap()
+            .get(binding_id)
+            .map(|loc| loc.host_key.clone())?;
+        let host_arc = self.get_host_slot(&host_key)?;
+        let slot = host_arc.lock().await;
+        match &*slot {
+            HostSlot::Active(host) => host.find_binding_stream(binding_id),
+            _ => None,
+        }
+    }
+
     /// Return a secret-free diagnostics snapshot of all hosts, streams, and
     /// recent binding errors.
     pub async fn diagnostics_snapshot(&self) -> SourceHostDiagnosticsSnapshot {
@@ -1518,7 +1938,7 @@ impl ExclusiveSourceHostManager {
                                 discarded_late_batches: diag.discarded_late_batches,
                                 fenced_batches: diag.fenced_batches,
                                 backoff_active: diag.backoff_active,
-                                halted: diag.halted,
+                                halted: diag.halted || s.loop_handle.is_finished(),
                                 last_error_code: diag.last_error_code,
                             }
                         })
@@ -1581,6 +2001,16 @@ impl ExclusiveSourceHostManager {
         validated: &ValidatedExclusiveSource,
         initial_subscriber: ActiveSubscription,
     ) -> Result<ActiveStream, SourceHostError> {
+        self.start_stream_with_subscribers(connection, validated, vec![initial_subscriber])
+            .await
+    }
+
+    async fn start_stream_with_subscribers(
+        &self,
+        connection: Arc<dyn ExclusiveSourceConnection>,
+        validated: &ValidatedExclusiveSource,
+        initial_subscribers: Vec<ActiveSubscription>,
+    ) -> Result<ActiveStream, SourceHostError> {
         let lease_spec = StreamLeaseSpec {
             stream_key: validated.stream_key.clone(),
             exclusive_host_key: validated.exclusive_host_key.clone(),
@@ -1593,13 +2023,18 @@ impl ExclusiveSourceHostManager {
             .acquire_stream_lease(&lease_spec)
             .await?;
 
-        let subscribers = Arc::new(StdMutex::new(BTreeMap::from([(
-            initial_subscriber.binding_id.clone(),
-            initial_subscriber.clone(),
-        )])));
+        let min_poll_interval_ms = initial_subscribers
+            .iter()
+            .map(|s| s.min_poll_interval_ms)
+            .min()
+            .unwrap_or(1_000);
+        let sub_map: BTreeMap<String, ActiveSubscription> = initial_subscribers
+            .into_iter()
+            .map(|s| (s.binding_id.clone(), s))
+            .collect();
+        let subscribers = Arc::new(StdMutex::new(sub_map));
         let diagnostics = Arc::new(StdMutex::new(StreamDiagnostics::default()));
         let loop_cancel = self.shutdown_token.child_token();
-        let min_poll_interval_ms = initial_subscriber.min_poll_interval_ms;
 
         let loop_handle = self.spawn_stream_loop(StreamLoopParams {
             stream_key: validated.stream_key.clone(),
@@ -2280,6 +2715,8 @@ async fn run_stream_loop(
     let mut conflict_backoff = PollConflictBackoff::default();
     let mut retry_delay = config.initial_retry_backoff;
     let mut burst_pages = 0usize;
+    let mut participant_retry_attempts = 0u32;
+    const MAX_CONSECUTIVE_PARTICIPANT_RETRIES: u32 = 8;
 
     loop {
         if params.cancel.is_cancelled() {
@@ -2393,6 +2830,7 @@ async fn run_stream_loop(
                 committed_cursor = next_cursor;
                 conflict_backoff = PollConflictBackoff::default();
                 retry_delay = config.initial_retry_backoff;
+                participant_retry_attempts = 0;
                 {
                     let mut diag = params.diagnostics.lock().unwrap();
                     diag.committed_batches += 1;
@@ -2414,6 +2852,7 @@ async fn run_stream_loop(
             Ok(StreamCommitOutcome::BackpressurePause { retry_after }) => {
                 // Backpressure: committed_cursor MUST NOT advance.
                 burst_pages = 0;
+                participant_retry_attempts = 0;
                 {
                     let mut diag = params.diagnostics.lock().unwrap();
                     diag.backpressure_pauses += 1;
@@ -2421,6 +2860,28 @@ async fn run_stream_loop(
                     diag.last_error_code = Some("SOURCE_BACKPRESSURE");
                 }
                 let delay = retry_after.unwrap_or(config.backpressure_backoff);
+                if sleep_or_cancel(delay, &params.cancel).await {
+                    break;
+                }
+            }
+            Ok(StreamCommitOutcome::RetryParticipantsChanged { retry_after }) => {
+                // Frozen batch participants changed generation or were detached
+                // while in flight: keep committed_cursor unchanged, apply bounded
+                // exponential backoff, and halt with a diagnostic code if the
+                // mismatch persists instead of hot-polling indefinitely.
+                burst_pages = 0;
+                participant_retry_attempts = participant_retry_attempts.saturating_add(1);
+                if participant_retry_attempts >= MAX_CONSECUTIVE_PARTICIPANT_RETRIES {
+                    let mut diag = params.diagnostics.lock().unwrap();
+                    diag.halted = true;
+                    diag.backoff_active = false;
+                    diag.last_error_code = Some("PARTICIPANT_SYNC_FAILED");
+                    break;
+                }
+                let base_ms = retry_after.unwrap_or(Duration::from_millis(25)).as_millis() as u64;
+                let exp_ms =
+                    base_ms.saturating_mul(1u64 << (participant_retry_attempts - 1).min(6));
+                let delay = Duration::from_millis(exp_ms).min(config.max_retry_backoff);
                 if sleep_or_cancel(delay, &params.cancel).await {
                     break;
                 }

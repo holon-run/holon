@@ -354,6 +354,7 @@ impl RuntimeServiceHandle {
             startup_queue_failure: self.startup_queue_failure(),
             startup: Some(self.inner.startup.snapshot()),
             disk_monitor: self.disk_monitor_status(),
+            exclusive_event_sources: None,
         }
     }
 
@@ -400,6 +401,7 @@ impl RuntimeServiceHandle {
             startup_queue_failure: self.startup_queue_failure(),
             startup: Some(self.inner.startup.snapshot()),
             disk_monitor: self.disk_monitor_status(),
+            exclusive_event_sources: None,
         }
     }
 

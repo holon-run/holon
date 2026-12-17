@@ -85,21 +85,62 @@ impl InboxStore {
                 }
                 match existing.spec.status {
                     BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded => {
-                        tx.execute(
-                            "UPDATE inbox_bindings
-                             SET notify_policy=?2,quiet_window_ms=?3,max_hold_ms=?4,
-                                 config_json=?5,updated_at=?6
-                             WHERE binding_id=?1",
-                            params![
+                        let existing_filters = BindingFilters::from_config(&existing.spec.config)?;
+                        let next_filters = BindingFilters::from_config(&options.config)?;
+                        let existing_exclusive = existing.spec.config.get("exclusive");
+                        let next_exclusive = options.config.get("exclusive");
+                        if existing_filters != next_filters || existing_exclusive != next_exclusive
+                        {
+                            if existing.generation == i64::MAX as u64 {
+                                return Err(InboxError::Invalid("binding generation exhausted"));
+                            }
+                            tx.execute(
+                                "UPDATE inbox_bindings
+                                 SET generation=generation+1,notify_policy=?2,quiet_window_ms=?3,
+                                     max_hold_ms=?4,status='opening',config_json=?5,
+                                     remote_checkpoint=NULL,gap_detected=0,last_error=NULL,
+                                     mcp_failure_kind=NULL,updated_at=?6
+                                 WHERE binding_id=?1",
+                                params![
+                                    binding_id,
+                                    options.notify_policy.sql(),
+                                    options.quiet_window_ms,
+                                    options.max_hold_ms,
+                                    options.config.to_string(),
+                                    stamped
+                                ],
+                            )?;
+                            tx.execute(
+                                "UPDATE inbox_wait_claims
+                                 SET admission_status='cancelled',updated_at=?4
+                                 WHERE owner_agent_id=?1 AND binding_id=?2 AND binding_generation=?3
+                                   AND admission_status IN ('armed','matched_pending')",
+                                params![owner, binding_id, existing.generation, stamped],
+                            )?;
+                            crate::source_streams::invalidate_binding_generation_pending_tx(
+                                &tx,
                                 binding_id,
-                                options.notify_policy.sql(),
-                                options.quiet_window_ms,
-                                options.max_hold_ms,
-                                options.config.to_string(),
-                                stamped
-                            ],
-                        )?;
-                        false
+                                existing.generation,
+                                Some(&stamped),
+                            )?;
+                            true
+                        } else {
+                            tx.execute(
+                                "UPDATE inbox_bindings
+                                 SET notify_policy=?2,quiet_window_ms=?3,max_hold_ms=?4,
+                                     config_json=?5,updated_at=?6
+                                 WHERE binding_id=?1",
+                                params![
+                                    binding_id,
+                                    options.notify_policy.sql(),
+                                    options.quiet_window_ms,
+                                    options.max_hold_ms,
+                                    options.config.to_string(),
+                                    stamped
+                                ],
+                            )?;
+                            false
+                        }
                     }
                     BindingStatus::Revoked | BindingStatus::Paused => {
                         if existing.generation == i64::MAX as u64 {
@@ -206,14 +247,56 @@ impl InboxStore {
         if binding.spec.status == BindingStatus::Revoked {
             return Err(InboxError::BindingInactive(BindingStatus::Revoked));
         }
+        let stamped = stamp(now);
         tx.execute(
             "UPDATE inbox_bindings SET status='paused',last_error=?2,mcp_failure_kind=NULL,updated_at=?3
              WHERE binding_id=?1",
-            params![scope.binding_id, reason, stamp(now)],
+            params![scope.binding_id, reason, stamped],
+        )?;
+        crate::source_streams::invalidate_binding_generation_pending_tx(
+            &tx,
+            scope.binding_id,
+            scope.generation,
+            Some(&stamped),
         )?;
         let updated = crate::bindings::binding_by_id(&tx, scope.binding_id)?
             .ok_or(InboxError::BindingNotFound)?;
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// Delete a freshly created MCP subscription binding when initial attachment
+    /// fails before any inbox entry or pending delivery was committed for it.
+    pub fn rollback_created_mcp_subscription_binding(
+        &mut self,
+        scope: BindingScope<'_>,
+    ) -> Result<bool> {
+        let tx = self.write()?;
+        let binding = match crate::bindings::scoped_binding(&tx, scope) {
+            Ok(binding) => binding,
+            Err(InboxError::BindingNotFound | InboxError::StaleGeneration { .. }) => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        if binding.spec.kind != BindingKind::McpSubscription || binding.generation != 1 {
+            return Ok(false);
+        }
+        let has_rows: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox_entries WHERE binding_id=?1)
+                 OR EXISTS(SELECT 1 FROM inbox_source_pending_deliveries WHERE binding_id=?1)
+                 OR EXISTS(SELECT 1 FROM inbox_wait_claims WHERE binding_id=?1)",
+            [scope.binding_id],
+            |row| row.get(0),
+        )?;
+        if has_rows {
+            return Ok(false);
+        }
+        let deleted = tx.execute(
+            "DELETE FROM inbox_bindings WHERE binding_id=?1 AND owner_agent_id=?2 AND generation=?3",
+            params![scope.binding_id, scope.owner_agent_id, scope.generation],
+        )?;
+        tx.commit()?;
+        Ok(deleted > 0)
     }
 }

@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use holon_client::wire::RuntimeStartupQueueFailure;
+use holon_client::wire::{ExclusiveEventSourcesStatus, RuntimeStartupQueueFailure};
 use holon_domain::{RuntimeFailurePhase, RuntimeFailureSummary};
 use serde::{Deserialize, Serialize};
 
@@ -174,6 +174,8 @@ pub struct DaemonStatusView {
     pub startup: Option<RuntimeStartupProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_queue_failure: Option<RuntimeStartupQueueFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_event_sources: Option<ExclusiveEventSourcesStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

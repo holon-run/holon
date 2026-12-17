@@ -121,6 +121,55 @@ pub fn derive_trusted_provider_id(installation: &ConnectorInstanceConfigFile) ->
     }
 }
 
+/// Derive a deterministic, alias-free, secret-free provider identifier for an
+/// installation that uses the exclusive single-consumer event contract.
+///
+/// Known/audited installations use [`derive_trusted_provider_id`]; custom
+/// `stdio` or `streamable_http` MCP installations hash only their trusted
+/// transport identity (binary path or normalized endpoint origin+path, never
+/// `connector_id`, `credential_profile`, or query/userinfo strings) so
+/// compatible aliases pointing to the same server share one Source Host lease.
+pub fn derive_exclusive_provider_id(
+    installation: &ConnectorInstanceConfigFile,
+) -> Result<String, SourceHostError> {
+    if let Some(trusted) = derive_trusted_provider_id(installation) {
+        return Ok(trusted);
+    }
+    let (prefix, canonical) = match &installation.transport {
+        ConnectorTransportConfigFile::Stdio { program, .. } => {
+            let trimmed = program.trim();
+            if trimmed.is_empty() {
+                return Err(SourceHostError::InvalidVerifiedIdentity {
+                    field: "trustedProviderId",
+                });
+            }
+            ("stdio-sha256", trimmed.to_owned())
+        }
+        ConnectorTransportConfigFile::StreamableHttp { url } => {
+            let parsed =
+                url::Url::parse(url).map_err(|_| SourceHostError::InvalidVerifiedIdentity {
+                    field: "trustedProviderId",
+                })?;
+            let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+            let port = parsed
+                .port_or_known_default()
+                .map(|p| format!(":{p}"))
+                .unwrap_or_default();
+            (
+                "http-sha256",
+                format!("{}://{}{}{}", parsed.scheme(), host, port, parsed.path()),
+            )
+        }
+        _ => {
+            return Err(SourceHostError::UnsupportedCapability(
+                "connector transport does not support exclusive MCP event sources",
+            ));
+        }
+    };
+    let digest = Sha256::digest(canonical.as_bytes());
+    Ok(format!("{prefix}-{}", &hex_lower(&digest)[..32]))
+}
+
 /// Returns true when the Holon-derived trusted provider identifier belongs to a
 /// known exclusive single-consumer plugin (`telegram-mcp`, `feishu-mcp`).
 pub fn is_known_exclusive_provider(trusted_provider_id: Option<&str>) -> bool {

@@ -32,7 +32,7 @@ pub struct EventMatch {
 }
 
 impl BindingFilters {
-    pub(crate) fn from_config(config: &Value) -> Result<Self> {
+    pub fn from_config(config: &Value) -> Result<Self> {
         match config.get("filters") {
             None | Some(Value::Null) => Ok(Self::default()),
             Some(filters) => Self::deserialize(filters)
@@ -40,11 +40,11 @@ impl BindingFilters {
         }
     }
 
-    pub(crate) fn receives(&self, event: IncomingEvent<'_>) -> bool {
+    pub fn receives(&self, event: IncomingEvent<'_>) -> bool {
         self.receive.as_ref().is_none_or(|rule| rule.allows(event))
     }
 
-    pub(crate) fn wakes(&self, event: IncomingEvent<'_>) -> bool {
+    pub fn wakes(&self, event: IncomingEvent<'_>) -> bool {
         self.wake.as_ref().is_none_or(|rule| rule.allows(event))
     }
 }

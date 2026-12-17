@@ -43,6 +43,10 @@ fn mcp_error(error: McpHostError) -> (StatusCode, Json<Value>) {
             .extension("event_name", event_name)
             .extension("candidates", candidates),
         ),
+        McpHostError::SourceConflict(message) => http_error(
+            StatusCode::CONFLICT,
+            HttpErrorEnvelope::new("source_conflict", message),
+        ),
         McpHostError::GrantDenied(message) => http_error(
             StatusCode::FORBIDDEN,
             HttpErrorEnvelope::new("mcp_grant_denied", message),

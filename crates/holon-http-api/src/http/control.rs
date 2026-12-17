@@ -899,10 +899,15 @@ pub async fn runtime_status(
         .max_by(|left, right| left.occurred_at.cmp(&right.occurred_at));
     let (startup_surface, runtime_surface) = runtime_surfaces(&state);
     let protection = state.host.runtime_db().protection_status();
-    let response = apply_runtime_db_protection(
+    let mut response = apply_runtime_db_protection(
         runtime_service.status_response(activity, last_failure, startup_surface, runtime_surface),
         protection,
     );
+    if let Ok(exclusive) = state.host.mcp_exclusive_source_diagnostics().await {
+        if !exclusive.is_empty() {
+            response.exclusive_event_sources = Some(exclusive);
+        }
+    }
     Ok(Json(response))
 }
 
