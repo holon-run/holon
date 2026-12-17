@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn package_values_use_only_the_installed_mapping_and_require_confirmation() -> Result<()> {
+fn package_values_validate_against_the_installed_mapping_without_storing_it() -> Result<()> {
     let lock = serde_json::from_value(json!({
         "schema":1,"id":"example","version":"1.0.0","source":"official",
         "origin":"https://catalog.example.test","name":"Example","summary":"Example",
@@ -21,19 +21,8 @@ fn package_values_use_only_the_installed_mapping_and_require_confirmation() -> R
     };
     let values = json!({"fields":{"clientId":"fixture-id","clientSecret":"fixture-private"}});
     let entry = build(values.clone())?;
-    let binding = entry.http_binding.as_ref().unwrap();
-    let mut output = vec![];
-    assert!(prompt_binding("test", binding, &b"no\n"[..], &mut output).is_err());
-    prompt_binding("test", binding, &b"yes\n"[..], &mut output)?;
-    let output = String::from_utf8(output)?;
-    for expected in [
-        "https://api.example.test/v1",
-        "X-Client-Id",
-        "X-Client-Secret",
-    ] {
-        assert!(output.contains(expected));
-    }
-    assert!(!output.contains("fixture-"));
+    assert!(entry.http_binding.is_none() && entry.headers.is_empty());
+    let binding = lock.credential_binding()?;
     let mut override_mapping = values;
     override_mapping["http_binding"] = serde_json::to_value(binding)?;
     for invalid in [
@@ -148,7 +137,7 @@ fn binding_validation_is_enforced_without_terminal_prompt() -> Result<()> {
     let url = url::Url::parse("https://api.example.test/v1")?;
     let manual_hint = format!(
         "{:#}",
-        no_tty_binding_error("billing-local", &url, CredentialKind::ApiKey, None)
+        no_tty_binding_error("billing-local", &url, CredentialKind::ApiKey)
     );
     assert!(manual_hint.contains("--confirm-binding"), "{manual_hint}");
     assert!(manual_hint.contains("billing-local"), "{manual_hint}");
@@ -158,16 +147,5 @@ fn binding_validation_is_enforced_without_terminal_prompt() -> Result<()> {
     );
     assert!(!manual_hint.contains("--package"), "{manual_hint}");
 
-    let pkg_hint = format!(
-        "{:#}",
-        no_tty_binding_error(
-            "billing-pkg",
-            &url,
-            CredentialKind::ApiKey,
-            Some("billing@1.0.0"),
-        )
-    );
-    assert!(pkg_hint.contains("--confirm-binding"), "{pkg_hint}");
-    assert!(pkg_hint.contains("--package billing@1.0.0"), "{pkg_hint}");
     Ok(())
 }

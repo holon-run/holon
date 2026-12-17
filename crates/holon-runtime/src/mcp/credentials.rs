@@ -253,7 +253,7 @@ impl HolonMcpCredentialProvider {
 
 pub(super) fn unsupported_connector_credential_headers(id: &str) -> McpHostError {
     McpHostError::UnsupportedCapability(format!(
-        "connector `{id}`: invalid HTTP credentials; confirm target and mapping"
+        "connector `{id}`: invalid HTTP credentials or header mapping"
     ))
 }
 
@@ -381,7 +381,15 @@ fn managed_from_profile(
 #[async_trait]
 impl CredentialProvider for HolonMcpCredentialProvider {
     async fn credentials(&self) -> Result<ManagedCredentials, CredentialError> {
-        let profile = self.load_and_refresh_profile().await?;
+        let mut profile = self.load_and_refresh_profile().await?;
+        // Package mappings belong to this request, never to the shared profile.
+        if let ProfilePurpose::Package(package) = &self.purpose {
+            if !package.lock.is_mcp() {
+                profile.headers = package.lock.http_header_templates().map_err(|_| {
+                    CredentialError::Message("invalid package header mapping".into())
+                })?;
+            }
+        }
         managed_from_profile(&profile)
     }
 
@@ -391,6 +399,11 @@ impl CredentialProvider for HolonMcpCredentialProvider {
         let mut profile = self.load_profile(&pending).await?;
         if pending.contains_key(&self.profile_id) {
             return Err(CredentialError::Message("credential reload pending".into()));
+        }
+        // HTTP packages use static material. A retry observed a store rotation,
+        // not an OAuth refresh; never write the observed snapshot back.
+        if matches!(&self.purpose, ProfilePurpose::Package(package) if !package.lock.is_mcp()) {
+            return Ok(());
         }
         if let Some(token) = credentials
             .token

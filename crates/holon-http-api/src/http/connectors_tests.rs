@@ -535,7 +535,7 @@ async fn credential_header_templates_are_rejected_without_echoing_secrets() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let message = body["error"].as_str().unwrap_or_default().to_owned();
     assert!(
-        message.contains("select a Bearer or Basic profile without headers"),
+        message.contains("manual HTTP headers require a restricted HTTP mapping"),
         "unexpected error: {message}"
     );
     for secret in ["test-secret", "test-template", "x-test-header"] {

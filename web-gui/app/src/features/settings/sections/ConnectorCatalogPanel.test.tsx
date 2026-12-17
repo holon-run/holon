@@ -397,6 +397,51 @@ describe("ConnectorCatalogPanel", () => {
     expect(panel.requests.some((request) => request.url.includes("/binding"))).toBe(false);
   });
 
+  it.each(["basic", "headers"])("collects %s values separately and registers only the chosen ID", async (authType) => {
+    const basic = authType === "basic";
+    const headers = basic
+      ? [{ name: "Authorization", template: "Basic base64({{username}}:{{password}})" }]
+      : [{ name: "Authorization", template: "Bearer {{token}}" }, { name: "X-App-Key", template: "{{appKey}}" }];
+    const panel = await mountPanel({
+      packages: [packageDto({
+        auth_type: authType,
+        http_auth: { target: "https://billing.example", auth_type: authType, headers },
+      })],
+      credentialStore: { profiles: [{
+        profile: "shared", kind: "api_key", configured: true,
+        ...(basic ? { hasUsername: true, hasPassword: true } : { fieldKeys: ["token", "appKey"] }),
+      }] },
+    });
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    const select = dialog.querySelector("select")!;
+    expect(select.value).toBe("");
+    expect(select.textContent).toContain("shared");
+    expect(dialog.textContent).toContain("https://billing.example");
+    for (const header of headers) expect(dialog.textContent).toContain(`${header.name}: ${header.template}`);
+    await panel.click("Register instance", dialog);
+    expect(panel.requests.some((request) => request.method === "PUT")).toBe(false);
+    const inputs = dialog.querySelectorAll<HTMLInputElement>('input[type="password"]');
+    expect(inputs).toHaveLength(2);
+    for (const [index, input] of Array.from(inputs).entries()) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, `fixture-${index}`);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+    await panel.click("Save credential profile", dialog);
+    expect(panel.onSetCredential).toHaveBeenCalledWith(
+      `billing-${authType}`, "api_key", "",
+      basic ? { username: "fixture-0", password: "fixture-1" } : { fields: { token: "fixture-0", appKey: "fixture-1" } },
+    );
+    expect(dialog.textContent).not.toContain("fixture-");
+    for (const input of Array.from(inputs)) expect(input.value).toBe("");
+    await panel.select("shared", dialog);
+    await panel.click("Register instance", dialog);
+    expect(panel.requests.find((r) => r.method === "PUT")?.body).toMatchObject({ credential_profile: "shared" });
+    expect(JSON.stringify(panel.requests)).not.toContain("fixture-");
+  });
+
   it("requires a bearer credential profile in a separate step before registration", async () => {
     const panel = await mountPanel({
       packages: [packageDto()],
@@ -474,6 +519,7 @@ describe("ConnectorCatalogPanel", () => {
   it("clears the Manage bindings action when import or uninstall replaces the status message", async () => {
     const panel = await mountPanel({
       packages: [packageDto()],
+      credentialStore: { profiles: [] },
     });
 
     function bindNowButtons(): HTMLButtonElement[] {
@@ -554,9 +600,7 @@ describe("ConnectorCatalogPanel", () => {
     expect(dialog.textContent).toContain(
       "This GUI cannot configure auth type oauth during the transition",
     );
-    expect(dialog.textContent).toContain(
-      "Only none and bearer packages can register instances"
-    );
+    expect(dialog.querySelector("select")).toBeNull();
 
     const register = Array.from(dialog.querySelectorAll("button")).find(
       (button) => button.textContent?.trim() === "Register instance",

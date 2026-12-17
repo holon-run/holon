@@ -453,6 +453,15 @@ async fn package_credentials_are_checked_on_save_and_switch() {
     let (status, _) = save.await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(fs::read(config_path).unwrap(), before);
+    let (status, plan) = request_json(
+        &app,
+        "POST",
+        &format!("{url}/upgrade"),
+        Some(r#"{"to":"2.0.0"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["confirmations_required"]["credential"], true);
     let upgrade =
         r#"{"to":"2.0.0","confirm":true,"confirm_target":"https://api.billing-v2.example.com"}"#;
     let (status, _) = request_json(&app, "POST", &format!("{url}/upgrade"), Some(upgrade)).await;
@@ -473,10 +482,10 @@ async fn package_credentials_are_checked_on_save_and_switch() {
     assert_eq!(persisted_version(home.path()), "2.0.0");
 }
 
-#[tokio::test]
-async fn package_header_mapping_switch_requires_matching_profile_and_confirmation() {
-    let _lock = lock_origin().await;
-    let home = tempdir().unwrap();
+fn header_catalog(
+    home: &std::path::Path,
+    next_field: &str,
+) -> (Value, Vec<(&'static str, Vec<u8>)>) {
     let mut files = billing_files();
     let mut index = billing_index();
     for (i, (version, name, profile, target)) in [
@@ -491,8 +500,10 @@ async fn package_header_mapping_switch_requires_matching_profile_and_confirmatio
     .into_iter()
     .enumerate()
     {
-        let auth = json!({"type":"headers","fields":[{"name":"key","sensitive":true}],
-            "headers":[{"name":name,"template":"{{key}}"}]});
+        let field = if i == 0 { "key" } else { next_field };
+        let template = format!("{{{{{field}}}}}");
+        let auth = json!({"type":"headers","fields":[{"name":field,"sensitive":true}],
+            "headers":[{"name":name,"template":template}]});
         let range = &mut files[i * 3..i * 3 + 3];
         range[0].1 = json!({"formatVersion":1,"id":"billing","version":version,"baseUrl":target,
             "protocol":"openapi3","apiSchema":"openapi.yaml","auth":auth})
@@ -502,58 +513,100 @@ async fn package_header_mapping_switch_requires_matching_profile_and_confirmatio
         entry["auth"] = auth.clone();
         index["connectors"][0]["versions"][i] = entry;
         crate::config::write_credential_profile_at(
-            &crate::config::credential_store_path(home.path()),
+            &crate::config::credential_store_path(home),
             profile,
-            serde_json::from_value(json!({"kind":"api_key","fields":{"key":"fixture-private"},
-                "headers":{(name.to_ascii_lowercase()):"{{key}}"},
-                "http_binding":{"target":target,"auth":auth}}))
+            serde_json::from_value(
+                json!({"kind":"api_key","fields":{(field):"fixture-private"},
+                "headers":{(name.to_ascii_lowercase()):template},
+                "http_binding":{"target":target,"auth":auth}}),
+            )
             .unwrap(),
         )
         .unwrap();
     }
+    (index, files)
+}
+
+#[tokio::test]
+async fn package_switch_requires_replacement_when_header_fields_change() {
+    let _lock = lock_origin().await;
+    let home = tempdir().unwrap();
+    let (index, files) = header_catalog(home.path(), "other");
+    let (origin, _, _server) = serve_catalog(index, files).await;
+    let _env = OriginGuard::new(&origin);
+    let app = router(test_state(home.path()));
+    install_billing(&app, "1.0.0").await;
+    put_package_definition(&app, "billing", "1.0.0", Some("old")).await;
+    let url = "/api/control/connectors/billing/upgrade";
+    let mut request = json!({"to":"2.0.0"});
+    let (status, plan) = request_json(&app, "POST", url, Some(&request.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["confirmations_required"]["credential"], true);
+    assert!(!plan.to_string().contains("fixture-private"));
+    request["confirm"] = json!(true);
+    let (status, body) = request_json(&app, "POST", url, Some(&request.to_string())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(persisted_version(home.path()), "1.0.0");
+    request["credential"] = json!("new");
+    let (status, body) = request_json(&app, "POST", url, Some(&request.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(persisted_version(home.path()), "2.0.0");
+}
+
+#[tokio::test]
+async fn package_header_switch_reuses_explicit_id_and_displays_both_mappings() {
+    let _lock = lock_origin().await;
+    let home = tempdir().unwrap();
+    let (index, files) = header_catalog(home.path(), "key");
     let (origin, _, _server) = serve_catalog(index, files).await;
     let _env = OriginGuard::new(&origin);
     let app = router(test_state(home.path()));
     install_billing(&app, "1.0.0").await;
     let url = "/api/control/connectors/billing";
-    let (status, response) = request_json(&app,"PUT",url,Some(r#"{"transport":"package","source":"official","id":"billing","version":"1.0.0","credential_profile":"new"}"#)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(!response.to_string().contains("fixture-private"));
-    put_package_definition(&app, "billing", "1.0.0", Some("old")).await;
+    put_package_definition(&app, "billing", "1.0.0", Some("new")).await;
     for (action, version, target, old, new) in [
         (
             "upgrade",
             "2.0.0",
             "https://api.billing-v2.example.com",
-            "old",
-            "new",
+            "X-Key",
+            "X-Changed",
         ),
         (
             "rollback",
             "1.0.0",
             "https://api.billing.example.com",
-            "new",
-            "old",
+            "X-Changed",
+            "X-Key",
         ),
     ] {
         let url = format!("{url}/{action}");
-        let mut request =
-            json!({"to":version,"confirm":true,"confirm_target":target,"credential":new});
-        for attempt in 0..3 {
-            let (status, body) = request_json(&app, "POST", &url, Some(&request.to_string())).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-            assert!(!body.to_string().contains("fixture-private"));
-            assert_ne!(persisted_version(home.path()), version);
-            request["confirm_auth"] = json!("headers");
-            if attempt == 0 {
-                request.as_object_mut().unwrap().remove("credential");
-            } else {
-                request["credential"] = json!(old);
-            }
+        let mut request = json!({"to":version});
+        let (status, plan) = request_json(&app, "POST", &url, Some(&request.to_string())).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!(plan["from_http"]["headers"][0]["name"], old);
+        assert_eq!(
+            plan["to_http"]["headers"][0],
+            json!({"name":new,"template":"{{key}}"})
+        );
+        assert_eq!(plan["to_http"]["target"], target);
+        assert_eq!(
+            plan["auth_change"],
+            json!({"from":"headers","to":"headers"})
+        );
+        for field in ["target", "auth", "credential"] {
+            assert_eq!(plan["confirmations_required"][field], false);
         }
-        request["credential"] = json!(new);
+        assert!(!plan.to_string().contains("fixture-private"));
+        request["confirm"] = json!(true);
+        request["credential"] = json!("missing");
+        let (status, body) = request_json(&app, "POST", &url, Some(&request.to_string())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_ne!(persisted_version(home.path()), version);
+        request.as_object_mut().unwrap().remove("credential");
         let (status, body) = request_json(&app, "POST", &url, Some(&request.to_string())).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.to_string().contains("fixture-private"));
         assert_eq!(persisted_version(home.path()), version);
     }
 }
@@ -660,7 +713,7 @@ async fn upgrade_requires_confirmations_rejects_tampered_download_and_rolls_back
     assert_eq!(plan["operations_added"][0]["path"], "/invoices");
     assert_eq!(plan["newly_covered_operations"], json!(["createInvoice"]));
     assert_eq!(plan["bindings"][0]["wildcard"], true);
-    assert_eq!(plan["confirmations_required"]["target"], true);
+    assert_eq!(plan["confirmations_required"]["target"], false);
     assert_eq!(plan["confirmations_required"]["auth"], false);
     assert_eq!(plan["confirmations_required"]["credential"], false);
     assert_eq!(
@@ -678,7 +731,7 @@ async fn upgrade_requires_confirmations_rejects_tampered_download_and_rolls_back
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["error"].as_str().unwrap().contains("confirm_target"));
+    assert!(body["error"].as_str().unwrap().contains("allow_operations"));
     let (status, body) = request_json(
         &app,
         "POST",
@@ -790,7 +843,7 @@ async fn upgrade_requires_confirmations_rejects_tampered_download_and_rolls_back
         plan["target_change"]["to"],
         "https://api.billing.example.com"
     );
-    assert_eq!(plan["confirmations_required"]["target"], true);
+    assert_eq!(plan["confirmations_required"]["target"], false);
     assert_eq!(
         plan["confirmations_required"]["allow_operations"],
         json!([])
@@ -800,15 +853,6 @@ async fn upgrade_requires_confirmations_rejects_tampered_download_and_rolls_back
         "POST",
         "/api/control/connectors/billing/rollback",
         Some(r#"{"to":"1.0.0","confirm":true}"#),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["error"].as_str().unwrap().contains("confirm_target"));
-    let (status, body) = request_json(
-        &app,
-        "POST",
-        "/api/control/connectors/billing/rollback",
-        Some(r#"{"to":"1.0.0","confirm":true,"confirm_target":"https://api.billing.example.com"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");

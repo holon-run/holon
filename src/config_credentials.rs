@@ -82,7 +82,7 @@ pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> 
         } => {
             let profile = normalize_credential_profile_id(&profile)?;
             let kind = CredentialKind::parse(&kind)?;
-            let package_spec = package.clone();
+
             let package = if let Some(spec) = package {
                 if !offline || !fields_json_stdin || std::io::stdin().is_terminal() {
                     bail!("package binding requires local --offline mode and piped --fields-json-stdin");
@@ -142,12 +142,11 @@ pub(super) async fn handle(offline: bool, command: ConfigCredentialCommands) -> 
                         ?caller,
                         %profile,
                         target = %url,
-                        package = package_spec.as_deref(),
                         confirm_binding = true,
                         "HTTP credential binding confirmed non-interactively"
                     );
                 } else {
-                    confirm_binding_interactive(&profile, binding, kind, package_spec.as_deref())?;
+                    confirm_binding_interactive(&profile, binding, kind)?;
                 }
             }
             (profile, Some(entry))
@@ -290,7 +289,7 @@ fn key_value_pairs(values: Vec<String>, flag: &str) -> Result<BTreeMap<String, S
 
 fn build_package_profile(
     kind: CredentialKind,
-    mut input: ProfileInput,
+    input: ProfileInput,
     lock: &holon::mcp::packages::PackageLock,
 ) -> Result<CredentialProfileFile> {
     if input.http_binding.is_some() || !input.headers.is_empty() || input.material.is_some() {
@@ -303,9 +302,14 @@ fn build_package_profile(
     ) {
         bail!("--package requires a basic or headers declaration");
     }
-    input.http_binding = Some(binding);
+    validate_binding(&binding)?;
     let profile = build_profile(kind, input)?;
     lock.validate_credential(Some(&profile))?;
+    let display = lock.http_auth().context("missing HTTP declaration")?;
+    eprintln!("{} ({})", display.target, display.auth_type);
+    for header in display.headers {
+        eprintln!("{}: {}", header.name, header.template);
+    }
     Ok(profile)
 }
 
@@ -362,19 +366,11 @@ fn validate_binding(binding: &HttpCredentialBinding) -> Result<url::Url> {
     Ok(url)
 }
 
-fn no_tty_binding_error(
-    profile: &str,
-    url: &url::Url,
-    kind: CredentialKind,
-    package: Option<&str>,
-) -> anyhow::Error {
-    let package_flag = package
-        .map(|spec| format!(" --package {spec}"))
-        .unwrap_or_default();
+fn no_tty_binding_error(profile: &str, url: &url::Url, kind: CredentialKind) -> anyhow::Error {
     anyhow!(
         "HTTP binding requires a controlling terminal to confirm profile {profile:?} for {url}; \
          verify the profile, target, and field mapping, then retry non-interactively with: \
-         holon config credentials --offline set {profile} --kind {}{package_flag} --fields-json-stdin --confirm-binding",
+         holon config credentials --offline set {profile} --kind {} --fields-json-stdin --confirm-binding",
         kind.as_str()
     )
 }
@@ -384,19 +380,17 @@ fn confirm_binding_interactive(
     profile: &str,
     binding: &HttpCredentialBinding,
     kind: CredentialKind,
-    package: Option<&str>,
 ) -> Result<()> {
     let url = validate_binding(binding)?;
     let tty = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
     let output_path = if cfg!(windows) { "CONOUT$" } else { tty };
-    let input =
-        std::fs::File::open(tty).map_err(|_| no_tty_binding_error(profile, &url, kind, package))?;
+    let input = std::fs::File::open(tty).map_err(|_| no_tty_binding_error(profile, &url, kind))?;
     let terminal = std::fs::OpenOptions::new()
         .write(true)
         .open(output_path)
-        .map_err(|_| no_tty_binding_error(profile, &url, kind, package))?;
+        .map_err(|_| no_tty_binding_error(profile, &url, kind))?;
     if !input.is_terminal() || !terminal.is_terminal() {
-        return Err(no_tty_binding_error(profile, &url, kind, package));
+        return Err(no_tty_binding_error(profile, &url, kind));
     }
     prompt_binding(profile, binding, std::io::BufReader::new(input), terminal)
 }

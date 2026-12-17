@@ -791,6 +791,10 @@ function mapConnectorSyncRows(dto: ConnectorSyncResponseDto): ConnectorSyncRow[]
   }));
 }
 
+function mapHttpAuth(auth: NonNullable<ConnectorPackageSwitchDto["from_http"]>) {
+  return { target: auth.target, authType: auth.auth_type, headers: auth.headers };
+}
+
 function mapInstalledConnectorPackage(
   dto: ConnectorPackageListDto["packages"][number],
 ): InstalledConnectorPackage {
@@ -803,6 +807,7 @@ function mapInstalledConnectorPackage(
     protocol: dto.protocol,
     baseUrl: dto.base_url,
     authType: dto.auth_type,
+    ...(dto.http_auth ? { httpAuth: mapHttpAuth(dto.http_auth) } : {}),
     capabilities: dto.capabilities ?? [],
     ...(dto.mcp ? { mcp: mapMcpPackageSpec(dto.mcp) } : {}),
     files: dto.files,
@@ -824,6 +829,7 @@ function mapConnectorCatalog(dto: ConnectorCatalogListDto): ConnectorCatalog {
         protocol: version.protocol,
         baseUrl: version.base_url,
         authType: version.auth_type,
+        ...(version.http_auth ? { httpAuth: mapHttpAuth(version.http_auth) } : {}),
         capabilities: version.capabilities ?? [],
         ...(version.transport ? { transport: version.transport } : {}),
         ...(version.command ? { command: version.command } : {}),
@@ -886,6 +892,8 @@ function mapConnectorPackageSwitch(dto: ConnectorPackageSwitchDto): ConnectorSwi
       toVersion: dto.to_version,
       targetChange: dto.target_change ?? null,
       authChange: dto.auth_change ?? null,
+      ...(dto.from_http ? { fromHttp: mapHttpAuth(dto.from_http) } : {}),
+      ...(dto.to_http ? { toHttp: mapHttpAuth(dto.to_http) } : {}),
       commandChange: dto.command_change
         ? {
             fromCommand: dto.command_change.from_command,

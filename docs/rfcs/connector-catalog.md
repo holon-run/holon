@@ -137,25 +137,20 @@ keeps a single protocol-branched list with no compatibility fallback
 The [catalog declaration](../../connectors/README.md#http-credential-declarations)
 is a request, not authorization. `headers` is a closed mapping of sensitive
 field names to request headers. It cannot supply values or select an existing
-profile. The host stores `http_binding` (exact target URL and auth declaration)
-in the existing credential profile alongside its fields and canonical templates.
-This binding is exclusive: other consumers, including model and web providers
-and OAuth reload or refresh, must reject the profile even if its kind matches.
-Neither package installation nor an agent grant creates this confirmation.
-Offline CLI setup confirms the binding either interactively on a controlling
-terminal (`yes`) or non-interactively via `--confirm-binding` (which replaces
-only the terminal prompt and is neither an identity check nor an authorization
-boundary); both paths run the same target URL, auth-type, mapping, and package
-validations, and non-interactive runs without `--confirm-binding` fail fast
-without writing.
-Package clients must retain and compare the entire declaration, not just
-`auth.type`, across install, upgrade and rollback. Changes require new consent.
+profile. The instance explicitly references a host profile ID. The operator or
+agent decides whether to reuse that ID across targets. There is no per-target
+consent record. Clients display the actual target and full declaration,
+including same-type mapping changes on upgrade and rollback. Installed packages
+render only the verified package declaration, never stored templates. Legacy
+`http_binding` metadata still supplies the mapping for manual HTTP connectors
+but its target does not restrict HTTP reuse. It remains incompatible with
+non-HTTP consumers such as model providers, OAuth refresh and MCP.
 
 Before discovery and invocation the runtime checks the whole group, including
 static header conflicts. OpenAPI input parameters cannot shadow the mapping.
 OpenAPI and OpenRPC discovery fetch anonymously; operation requests use one
 credential snapshot and the adapter's no-redirect origin guard. GraphQL
-introspection currently uses the authenticated client, so target-bound groups
+introspection currently uses the authenticated client, so HTTP header groups
 are rejected there rather than sent for discovery. MCP cannot consume a bound
 HTTP profile. Legacy unbound MCP templates and HTTP Basic/Bearer stay separate.
 

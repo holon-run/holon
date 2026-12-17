@@ -21,7 +21,7 @@ use super::McpHostError;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use holon_config::{
-    http_auth_templates, validate_bound_profile, ConnectorBindingConfigFile,
+    http_auth_templates, validate_http_material, ConnectorBindingConfigFile,
     ConnectorPackageSource, CredentialKind, CredentialProfileFile, HttpConnectorAuth,
     HttpCredentialBinding,
 };
@@ -1580,7 +1580,7 @@ impl PackageLock {
         })
     }
 
-    /// Validate the actual profile against the verified target. None means
+    /// Validate the actual profile against the verified declaration. None means
     /// no reference, not a missing entry in the credential store.
     pub fn validate_credential(&self, profile: Option<&CredentialProfileFile>) -> Result<()> {
         if self.is_mcp() {
@@ -1600,7 +1600,7 @@ impl PackageLock {
             }
             return Ok(());
         }
-        self.declaration()?;
+        let auth = self.declaration()?;
         match (self.auth_type.as_str(), profile) {
             ("none", None) => Ok(()),
             ("none", Some(_)) => bail!("anonymous package cannot have a credential profile"),
@@ -1612,7 +1612,6 @@ impl PackageLock {
                     && profile.password.is_none()
                     && profile.fields.is_empty()
                     && profile.headers.is_empty()
-                    && profile.http_binding.is_none()
                     && profile.oauth.is_none() =>
             {
                 Ok(())
@@ -1621,14 +1620,26 @@ impl PackageLock {
                 "package requires a bearer token profile without other credentials or mappings"
             ),
             ("basic" | "headers", Some(profile)) if profile.kind == CredentialKind::ApiKey => {
-                let expected = self.credential_binding()?;
-                if profile.http_binding.as_ref() != Some(&expected) {
-                    bail!("confirm the package target and credential mapping again");
+                // Legacy profiles also store canonical templates. Reject arbitrary
+                // extra headers, but never send the stored mapping to a package.
+                if !profile.headers.is_empty() {
+                    let binding = profile
+                        .http_binding
+                        .as_ref()
+                        .context("unexpected extra headers")?;
+                    ensure!(
+                        profile.headers == http_auth_templates(&binding.auth)?,
+                        "conflicting stored HTTP headers"
+                    );
                 }
-                validate_bound_profile(profile, &expected)
+                validate_http_material(profile, auth)
             }
-            _ => bail!("package requires a confirmed HTTP api_key profile"),
+            _ => bail!("package requires a compatible HTTP api_key profile"),
         }
+    }
+
+    pub(super) fn http_header_templates(&self) -> Result<BTreeMap<String, String>> {
+        http_auth_templates(self.declaration()?)
     }
 
     /// Version-local relative path of a catalog file entry.
@@ -1691,6 +1702,56 @@ impl VerifiedPackage {
     }
 }
 
+/// Public projection of the closed declaration, never the credential store.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, PartialEq)]
+pub struct PackageHttpAuth {
+    pub target: String,
+    pub auth_type: String,
+    pub headers: Vec<PackageHttpHeader>,
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, PartialEq)]
+pub struct PackageHttpHeader {
+    pub name: String,
+    pub template: String,
+}
+
+impl PackageHttpAuth {
+    pub fn from_declaration(target: &str, auth: &HttpConnectorAuth) -> Option<Self> {
+        http_auth_templates(auth).ok()?;
+        let headers = match auth {
+            HttpConnectorAuth::None {} => vec![],
+            HttpConnectorAuth::Basic {} | HttpConnectorAuth::Bearer {} => vec![PackageHttpHeader {
+                name: "Authorization".into(),
+                template: if matches!(auth, HttpConnectorAuth::Basic {}) {
+                    "Basic base64({{username}}:{{password}})"
+                } else {
+                    "Bearer {{token}}"
+                }
+                .into(),
+            }],
+            HttpConnectorAuth::Headers { headers, .. } => headers
+                .iter()
+                .map(|h| PackageHttpHeader {
+                    name: h.name.clone(),
+                    template: h.template.clone(),
+                })
+                .collect(),
+        };
+        Some(Self {
+            target: target.to_owned(),
+            auth_type: auth_type(auth).to_owned(),
+            headers,
+        })
+    }
+}
+
+impl PackageLock {
+    pub fn http_auth(&self) -> Option<PackageHttpAuth> {
+        PackageHttpAuth::from_declaration(&self.base_url, self.declaration().ok()?)
+    }
+}
+
 /// Summary row for `list installed` responses.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, PartialEq)]
 pub struct InstalledPackageSummary {
@@ -1702,6 +1763,8 @@ pub struct InstalledPackageSummary {
     pub protocol: String,
     pub base_url: String,
     pub auth_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_auth: Option<PackageHttpAuth>,
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpPackageSpec>,
@@ -2098,6 +2161,7 @@ pub fn list_installed(home: &Path) -> Result<Vec<InstalledPackageSummary>> {
                         protocol: lock.protocol.clone(),
                         base_url: lock.base_url.clone(),
                         auth_type: lock.auth_type.clone(),
+                        http_auth: lock.http_auth(),
                         capabilities: lock.capabilities.clone(),
                         mcp: lock.mcp.clone(),
                         files: lock.files.len(),
@@ -2113,6 +2177,7 @@ pub fn list_installed(home: &Path) -> Result<Vec<InstalledPackageSummary>> {
                         protocol: String::new(),
                         base_url: String::new(),
                         auth_type: String::new(),
+                        http_auth: None,
                         capabilities: Vec::new(),
                         mcp: None,
                         files: 0,
@@ -2504,10 +2569,14 @@ pub struct PackageSwitchDiff {
     pub connector_id: String,
     pub from_version: String,
     pub to_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_http: Option<PackageHttpAuth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_http: Option<PackageHttpAuth>,
     /// Target address change, if any (OpenAPI packages).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_change: Option<TargetChange>,
-    /// Auth type change, if any (OpenAPI packages).
+    /// Full declaration change, including same-type changes (OpenAPI).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_change: Option<AuthChange>,
     /// Declared stdio command or args change, if any (MCP stdio packages).
@@ -2755,6 +2824,8 @@ pub fn compute_switch_diff(
             connector_id: connector_id.to_owned(),
             from_version: current_lock.version.clone(),
             to_version: target_lock.version.clone(),
+            from_http: None,
+            to_http: None,
             target_change: None,
             auth_change: None,
             command_change,
@@ -2834,6 +2905,8 @@ pub fn compute_switch_diff(
         connector_id: connector_id.to_owned(),
         from_version: current_lock.version.clone(),
         to_version: target_lock.version.clone(),
+        from_http: current_lock.http_auth(),
+        to_http: target_lock.http_auth(),
         target_change: (current_lock.base_url != target_lock.base_url).then(|| TargetChange {
             from: current_lock.base_url.clone(),
             to: target_lock.base_url.clone(),

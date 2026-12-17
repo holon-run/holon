@@ -1,3 +1,4 @@
+import { PackageHttpMapping } from "./PackageHttpMapping";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Package, RefreshCw, Settings2, Trash2, Upload, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -288,6 +289,7 @@ export function ConnectorCatalogPanel({
                             ) : null}
                             {version.baseUrl ? <code>{version.baseUrl}</code> : null}
                           </div>
+                          <PackageHttpMapping auth={version.httpAuth} />
                           {isMcp && version.command ? (
                             <div className="settings-section-stack">
                               <p className="settings-muted">
@@ -464,6 +466,7 @@ export function ConnectorCatalogPanel({
                       ) : null}
                       {t("settings.connectors.catalog.files", { count: pkg.files })}
                     </p>
+                    <PackageHttpMapping auth={pkg.httpAuth} />
                     {pkg.mcp ? (
                       <div className="settings-section-stack">
                         <p className="settings-muted">

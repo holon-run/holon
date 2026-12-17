@@ -1,4 +1,4 @@
-//! Validate the host's HTTP consent separately from an untrusted package.
+//! Validate HTTP declarations separately from the referenced values.
 use super::*;
 use anyhow::{bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,12 +94,14 @@ pub fn validate_http_connector_credential_profile(
     transport: &ConnectorTransportConfigFile,
 ) -> Result<()> {
     let Some(binding) = &profile.http_binding else {
-        ensure!(profile.headers.is_empty() || transport.is_mcp(),
-            "confirm target and HTTP credential mapping or select a Bearer or Basic profile without headers");
+        ensure!(
+            profile.headers.is_empty() || transport.is_mcp(),
+            "manual HTTP headers require a restricted HTTP mapping"
+        );
         return Ok(());
     };
-    let url = match transport {
-        ConnectorTransportConfigFile::Openapi { url, headers, .. } => {
+    match transport {
+        ConnectorTransportConfigFile::Openapi { headers, .. } => {
             let mut names = BTreeSet::new();
             for name in headers.keys() {
                 let key = name.to_ascii_lowercase();
@@ -108,16 +110,11 @@ pub fn validate_http_connector_credential_profile(
                     "conflicting static HTTP header"
                 );
             }
-            url
         }
-        ConnectorTransportConfigFile::Jsonrpc { url, .. } => url,
+        ConnectorTransportConfigFile::Jsonrpc { .. } => {}
         // GraphQL introspection currently runs through the authenticated adapter.
-        _ => bail!("transport does not support target-bound HTTP credentials"),
-    };
-    ensure!(
-        *url == binding.target,
-        "HTTP credential target changed; confirm again"
-    );
+        _ => bail!("transport does not support HTTP credential mappings"),
+    }
     validate_bound_profile(profile, binding)
 }
 
@@ -126,11 +123,21 @@ pub fn validate_bound_profile(
     binding: &HttpCredentialBinding,
 ) -> Result<()> {
     ensure!(
-        profile.oauth.is_none() && profile.headers == http_auth_templates(&binding.auth)?,
-        "HTTP credential mapping changed; confirm again"
+        profile.headers == http_auth_templates(&binding.auth)?,
+        "invalid stored HTTP credential mapping"
     );
+    validate_http_material(profile, &binding.auth)
+}
+
+/// Render against the caller's validated declaration, not stale profile headers.
+pub fn validate_http_material(
+    profile: &CredentialProfileFile,
+    auth: &HttpConnectorAuth,
+) -> Result<()> {
+    ensure!(profile.oauth.is_none(), "unexpected OAuth profile");
+    let templates = http_auth_templates(auth)?;
     let basic = profile.username.is_some() || profile.password.is_some();
-    let valid = match &binding.auth {
+    let valid = match auth {
         HttpConnectorAuth::None {} => false,
         HttpConnectorAuth::Bearer {} => {
             !basic && profile.fields.is_empty() && valid_value(&profile.material)
@@ -154,7 +161,7 @@ pub fn validate_bound_profile(
                         .get(&field.name)
                         .is_some_and(|v| valid_value(v))
                 })
-                && profile.headers.values().all(|template| {
+                && templates.values().all(|template| {
                     render_credential_template(template, Some(profile))
                         .is_ok_and(|value| valid_value(&value))
                 })

@@ -897,6 +897,53 @@ describe("ConnectorVersionSwitchModal", () => {
     expect(modal.switchRequests().filter((request) => request.body?.confirm)).toHaveLength(0);
   });
 
+  it("shows both HTTP mappings and retains the explicit ID without new confirmations", async () => {
+    const mapping = (target: string, name: string) => ({
+      target, auth_type: "headers", headers: [{ name, template: "{{key}}" }],
+    });
+    const modal = await mountModal({
+      connector: () => connectorDetail({ credentialProfile: "shared" }),
+      packages: [packageDto("1.0.0", "https://billing.example", "headers")],
+      catalog: () => catalogWith([
+        { version: "1.0.0", baseUrl: "https://billing.example", authType: "headers" },
+        { version: "2.0.0", baseUrl: "https://billing-v2.example", authType: "headers" },
+      ]),
+      onSwitch: () => ({
+        body: {
+          committed: false,
+          ...switchDiffBody({ auth_change: { from: "headers", to: "headers" }, newly_covered_operations: [] }),
+          from_http: mapping("https://billing.example", "X-Original"),
+          to_http: mapping("https://billing-v2.example", "X-Changed"),
+          confirmations_required: { target: false, auth: false, credential: false, allow_operations: [] },
+        },
+      }),
+    });
+    await modal.click("Preview changes");
+    for (const text of ["X-Original: {{key}}", "X-Changed: {{key}}", "Keep current profile: shared"]) {
+      expect(modal.container.textContent).toContain(text);
+    }
+    expect(modal.button("Confirm and switch").disabled).toBe(false);
+  });
+
+  it("blocks retaining an incompatible ID even when cached metadata still looks compatible", async () => {
+    const modal = await mountModal({
+      connector: () => connectorDetail({ credentialProfile: "billing-bearer" }),
+      onSwitch: () => ({
+        body: {
+          committed: false,
+          ...switchDiffBody({ auth_change: null, newly_covered_operations: [] }),
+          confirmations_required: { target: false, auth: false, credential: true, allow_operations: [] },
+        },
+      }),
+    });
+    await modal.click("Preview changes");
+    expect(modal.container.textContent).not.toContain("Keep current profile");
+    expect(modal.container.querySelector('option[value="billing-bearer"]')).toBeNull();
+    expect(modal.button("Confirm and switch").disabled).toBe(true);
+    await modal.selectOption("billing-bearer-v2");
+    expect(modal.button("Confirm and switch").disabled).toBe(false);
+  });
+
   it("rejects a same-type switch between unsupported auth versions even without an auth change", async () => {
     const modal = await mountModal({
       connector: () => connectorDetail({ credentialProfile: null }),
@@ -1319,7 +1366,7 @@ describe("ConnectorVersionSwitchModal", () => {
     await modal.click("Preview changes");
     expect(modal.container.textContent).toContain("Auth type: none → bearer");
     expect(modal.container.textContent).toContain(
-      "No configured bearer_token profile exists yet. Create one in Credentials first.",
+      "Create a matching profile in Credentials first.",
     );
 
     const confirmButton = modal.button("Confirm and switch");

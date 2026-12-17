@@ -6810,6 +6810,15 @@ export interface components {
                         required: boolean;
                         sensitive: boolean;
                     }[] | null;
+                    /** @description Public projection of the closed declaration, never the credential store. */
+                    http_auth?: {
+                        auth_type: string;
+                        headers: {
+                            name: string;
+                            template: string;
+                        }[];
+                        target: string;
+                    } | null;
                     operations: {
                         method: string;
                         operation_id: string;
@@ -7304,6 +7313,15 @@ export interface components {
             capabilities: string[];
             /** Format: uint */
             files: number;
+            /** @description Public projection of the closed declaration, never the credential store. */
+            http_auth?: {
+                auth_type: string;
+                headers: {
+                    name: string;
+                    template: string;
+                }[];
+                target: string;
+            } | null;
             id: string;
             /** Format: date-time */
             installed_at?: string | null;
@@ -7372,6 +7390,15 @@ export interface components {
             capabilities: string[];
             /** Format: uint */
             files: number;
+            /** @description Public projection of the closed declaration, never the credential store. */
+            http_auth?: {
+                auth_type: string;
+                headers: {
+                    name: string;
+                    template: string;
+                }[];
+                target: string;
+            } | null;
             id: string;
             /** Format: date-time */
             installed_at?: string | null;
@@ -7432,6 +7459,15 @@ export interface components {
                 capabilities: string[];
                 /** Format: uint */
                 files: number;
+                /** @description Public projection of the closed declaration, never the credential store. */
+                http_auth?: {
+                    auth_type: string;
+                    headers: {
+                        name: string;
+                        template: string;
+                    }[];
+                    target: string;
+                } | null;
                 id: string;
                 /** Format: date-time */
                 installed_at?: string | null;
@@ -7511,7 +7547,7 @@ export interface components {
              * @default null
              */
             confirm_args: string[] | null;
-            /** @description Required when the auth type changes; must equal the new auth type. */
+            /** @description Optional assertion of the new auth type for older clients. */
             confirm_auth?: string | null;
             /**
              * @description Required for MCP packages when command/args, credential mapping, or
@@ -7538,10 +7574,10 @@ export interface components {
              * @default []
              */
             confirm_permissions: string[];
-            /** @description Required when the target address changes; must equal the new base URL. */
+            /** @description Optional assertion of the new base URL for older clients. */
             confirm_target?: string | null;
             /**
-             * @description Credential profile to use when the new package requires bearer auth
+             * @description Credential profile to use when the new package requires auth
              *      and the instance has no profile yet (or to replace the profile).
              */
             credential?: string | null;
@@ -7562,7 +7598,7 @@ export interface components {
          *      instance, including the effect on effective bindings.
          */
         ConnectorPackageSwitchResponse: {
-            /** @description Auth type change, if any (OpenAPI packages). */
+            /** @description Full declaration change, including same-type changes (OpenAPI). */
             auth_change?: {
                 from: string;
                 to: string;
@@ -7618,6 +7654,15 @@ export interface components {
                 mapping_changed: boolean;
                 removed: string[];
                 to: string[];
+            } | null;
+            /** @description Public projection of the closed declaration, never the credential store. */
+            from_http?: {
+                auth_type: string;
+                headers: {
+                    name: string;
+                    template: string;
+                }[];
+                target: string;
             } | null;
             from_version: string;
             /** @description Currently granted operation ids that no longer exist in the target. */
@@ -7681,6 +7726,15 @@ export interface components {
             target_change?: {
                 from: string;
                 to: string;
+            } | null;
+            /** @description Public projection of the closed declaration, never the credential store. */
+            to_http?: {
+                auth_type: string;
+                headers: {
+                    name: string;
+                    template: string;
+                }[];
+                target: string;
             } | null;
             to_version: string;
         };

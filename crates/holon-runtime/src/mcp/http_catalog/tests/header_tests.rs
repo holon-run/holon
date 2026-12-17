@@ -105,7 +105,7 @@ async fn confirmed_headers_only_reach_the_checked_operation() -> anyhow::Result<
         &["X-Client-Id", "X-Client-Secret"],
         &["Authorization", "X-App-Key"],
     ] {
-        write_profile(home.path(), bound(&endpoint, names))?;
+        write_profile(home.path(), bound(&format!("{endpoint}/old"), names))?;
         assert_eq!(call("get:/read").await?["data"]["ok"], true);
         let received = rx.try_recv()?;
         assert_eq!(received["x-static"], "public");
@@ -160,7 +160,6 @@ async fn invalid_group_sends_nothing_even_to_schema() -> anyhow::Result<()> {
         invalid,
         remapped,
         mixed,
-        bound(&format!("{endpoint}/different"), &["X-Key"]),
         bound(&endpoint, &["x-STATIC"]),
         bound(&endpoint, &["X-Key", "x-key"]),
         bound(&endpoint, &["Connection"]),

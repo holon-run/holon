@@ -31,7 +31,8 @@ use holon_runtime::mcp::packages::{
     mcp_spec_requires_credential_profile, stage_version,
     validate_mcp_package_config_and_credentials, CatalogIndex, CustomImportInput,
     CustomImportRequest, InstallOutcome, InstalledPackageSummary, McpConfigFieldSpec,
-    McpCredentialSlotSpec, McpPermission, OperationFacts, PackageLock, PackageSwitchDiff,
+    McpCredentialSlotSpec, McpPermission, OperationFacts, PackageHttpAuth, PackageLock,
+    PackageSwitchDiff,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -124,6 +125,8 @@ pub struct CatalogVersionRow {
     pub protocol: String,
     pub base_url: String,
     pub auth_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_auth: Option<PackageHttpAuth>,
     pub capabilities: Vec<String>,
     pub operations: Vec<CatalogOperationRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,11 +250,11 @@ pub struct PackageSwitchRequest {
     /// nothing. With `confirm` it commits the switch atomically.
     #[serde(default)]
     pub confirm: bool,
-    /// Required when the target address changes; must equal the new base URL.
+    /// Optional assertion of the new base URL for older clients.
     pub confirm_target: Option<String>,
-    /// Required when the auth type changes; must equal the new auth type.
+    /// Optional assertion of the new auth type for older clients.
     pub confirm_auth: Option<String>,
-    /// Credential profile to use when the new package requires bearer auth
+    /// Credential profile to use when the new package requires auth
     /// and the instance has no profile yet (or to replace the profile).
     pub credential: Option<String>,
     /// Item-by-item confirmation of new operations an existing binding
@@ -347,6 +350,10 @@ fn catalog_rows(index: &CatalogIndex, filter: Option<&str>) -> Vec<CatalogConnec
                     protocol: entry.protocol.clone(),
                     base_url: entry.base_url.clone(),
                     auth_type: entry.auth_type().to_owned(),
+                    http_auth: entry
+                        .auth
+                        .as_ref()
+                        .and_then(|auth| PackageHttpAuth::from_declaration(&entry.base_url, auth)),
                     capabilities: entry.capabilities.clone(),
                     operations: entry
                         .operations
@@ -482,6 +489,7 @@ fn summary_from_lock(lock: &PackageLock) -> InstalledPackageSummary {
         protocol: lock.protocol.clone(),
         base_url: lock.base_url.clone(),
         auth_type: lock.auth_type.clone(),
+        http_auth: lock.http_auth(),
         capabilities: lock.capabilities.clone(),
         mcp: lock.mcp.clone(),
         files: lock.files.len(),
@@ -872,12 +880,9 @@ fn required_confirmations(
         };
     }
     ConfirmationsRequired {
-        target: diff.target_change.is_some(),
-        auth: diff.auth_change.is_some(),
-        credential: target_lock.auth_type != "none"
-            && (instance.credential_profile.is_none()
-                || diff.auth_change.is_some()
-                || (diff.target_change.is_some() && target_lock.auth_type != "bearer")),
+        target: false,
+        auth: false,
+        credential: target_lock.auth_type != "none" && instance.credential_profile.is_none(),
         allow_operations: diff.newly_covered_operations.clone(),
         command: false,
         permissions: Vec::new(),
@@ -952,33 +957,22 @@ fn verify_confirmations(
         }
         return Ok(());
     }
-    if let Some(change) = &diff.target_change {
-        match request.confirm_target.as_deref() {
-            Some(confirmed) if confirmed == change.to => {}
-            _ => {
-                return Err(format!(
-                    "target changes from '{}' to '{}'; re-confirm with confirm_target",
-                    change.from, change.to
-                ))
-            }
-        }
+    if request
+        .confirm_target
+        .as_ref()
+        .is_some_and(|url| url != &target_lock.base_url)
+    {
+        return Err("confirm_target does not match the target URL".into());
     }
-    if let Some(change) = &diff.auth_change {
-        match request.confirm_auth.as_deref() {
-            Some(confirmed) if confirmed == change.to => {}
-            _ => {
-                return Err(format!(
-                    "auth declaration changes from '{}' to '{}'; re-confirm with confirm_auth",
-                    change.from, change.to
-                ))
-            }
-        }
+    if request
+        .confirm_auth
+        .as_ref()
+        .is_some_and(|auth| auth != &target_lock.auth_type)
+    {
+        return Err("confirm_auth does not match the target declaration".into());
     }
     if required_flags.credential && request.credential.is_none() {
-        return Err(
-            "pass credential with a compatible profile id confirmed for the target package"
-                .to_owned(),
-        );
+        return Err("pass credential with a compatible profile id".to_owned());
     }
     let required: BTreeSet<&str> = diff
         .newly_covered_operations
@@ -1216,6 +1210,28 @@ async fn switch_package(
         )));
     }
 
+    // Preview only a local snapshot. Commit still validates the selected ID
+    // under the store lock, even if the snapshot was compatible.
+    let mut needs_replacement = false;
+    if !target.0.is_mcp()
+        && target.0.auth_type != "none"
+        && (!request.confirm || request.credential.is_none())
+    {
+        if let Some(id) = current.instance.credential_profile.clone() {
+            let path = crate::config::credential_store_path(&home);
+            let lock = target.0.clone();
+            needs_replacement = super::connectors::spawn_config_task(move || {
+                let store = crate::config::load_credential_store_at(&path).map_err(|_| {
+                    bad_request(
+                        "cannot validate connector credentials; check the Holon credential store",
+                    )
+                })?;
+                Ok(lock.validate_credential(store.profiles.get(&id)).is_err())
+            })
+            .await?;
+        }
+    }
+
     if !request.confirm {
         // Plan: show the diff and what a confirmed request must carry.
         // Nothing is installed, switched, or granted.
@@ -1227,12 +1243,17 @@ async fn switch_package(
             &target.1,
             &current.bindings,
         );
-        let confirmations = required_confirmations(&diff, &current.instance, &target.0);
+        let mut confirmations = required_confirmations(&diff, &current.instance, &target.0);
+        confirmations.credential |= needs_replacement;
         return Ok(Json(PackageSwitchResponse {
             committed: false,
             diff,
             confirmations_required: Some(confirmations),
         }));
+    }
+
+    if needs_replacement {
+        return Err(bad_request("pass credential with a compatible profile id"));
     }
 
     // Confirmed path: the reviewed diff must still carry every required

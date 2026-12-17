@@ -1166,6 +1166,113 @@ async fn config_connector_package_install_configure_and_bind_from_cli() -> Resul
 const CUSTOM_DOC: &str = include_str!("../connectors/billing/1.0.0/openapi.yaml");
 const CUSTOM_V2_DOC: &str = include_str!("../connectors/billing/2.0.0/openapi.yaml");
 
+#[tokio::test]
+async fn package_cli_registers_shared_header_values_and_calls_only_after_grant() -> Result<()> {
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().route(
+        "/read",
+        get(move |headers: HeaderMap| async move {
+            sent.send(headers).unwrap();
+            Json(json!({"ok":true}))
+        }),
+    );
+    let mock = tokio::spawn(async move { axum::serve(listener, router).await });
+    let dir = home.join("connector-packages/official/demo/1.0.0");
+    std::fs::create_dir_all(&dir)?;
+    let auth = json!({"type":"headers",
+        "fields":[{"name":"apiToken","sensitive":true},{"name":"appKey","sensitive":true}],
+        "headers":[{"name":"Authorization","template":"Bearer {{apiToken}}"},{"name":"X-App-Key","template":"{{appKey}}"}]});
+    let manifest = json!({"formatVersion":1,"id":"demo","version":"1.0.0",
+        "protocol":"openapi3","baseUrl":endpoint,"apiSchema":"openapi.json","auth":auth});
+    let schema = json!({"openapi":"3.0.3","info":{"title":"Fixture","version":"1"},
+        "servers":[{"url":endpoint}],
+        "paths":{"/read":{"get":{"responses":{"200":{"description":"OK"}}}}}});
+    let mut files = vec![];
+    for (name, data) in [("connector.yaml", manifest), ("openapi.json", schema)] {
+        let bytes = serde_json::to_vec(&data)?;
+        std::fs::write(dir.join(name), &bytes)?;
+        files.push(json!({"path":format!("demo/1.0.0/{name}"),"bytes":bytes.len(),"sha256":sha256_hex(&bytes)}));
+    }
+    let lock = json!({"schema":1,"source":"official","origin":endpoint,"id":"demo","version":"1.0.0",
+        "name":"Demo","summary":"Fixture","protocol":"openapi3","base_url":endpoint,
+        "auth_type":"headers","auth":auth,"capabilities":["http","openapi3"],"files":files,
+        "installed_at":"2026-01-01T00:00:00Z"});
+    std::fs::write(dir.join("package-lock.json"), serde_json::to_vec(&lock)?)?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_holon"))
+        .env_clear()
+        .env("HOME", home)
+        .env("HOLON_HOME", home)
+        .current_dir(home)
+        .kill_on_drop(true)
+        .args([
+            "config",
+            "credentials",
+            "--offline",
+            "set",
+            "shared",
+            "--kind",
+            "api_key",
+            "--package",
+            "demo@1.0.0",
+            "--fields-json-stdin",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"fields":{"apiToken":"sample-private-token","appKey":"sample-private-key"}}"#,
+        )
+        .await?;
+    let output = timeout(Duration::from_secs(10), child.wait_with_output()).await??;
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(!diagnostics.contains("sample-private"));
+    assert!(diagnostics.contains(&endpoint) && diagnostics.contains("X-App-Key"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("sample-private"));
+    success(output, "save package credential")?;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+    let listed = edit(home, &base, &["installed"]).await?;
+    assert_eq!(
+        listed["packages"][0]["http_auth"]["headers"],
+        auth["headers"]
+    );
+    assert!(!listed.to_string().contains("sample-private"));
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "fixture",
+            "--package",
+            "demo@1.0.0",
+            "--credential",
+            "shared",
+        ],
+    )
+    .await?;
+    sync(home, &base).await?;
+    assert!(!call(home, &base, "get:/read", "{}").await?.status.success());
+    assert!(received.try_recv().is_err());
+    grant(home, &base, "get:/read").await?;
+    assert_eq!(
+        call_data(call(home, &base, "get:/read", "{}").await?)?,
+        json!({"ok":true})
+    );
+    let sent = received.try_recv()?;
+    assert_eq!(sent["authorization"], "Bearer sample-private-token");
+    assert_eq!(sent["x-app-key"], "sample-private-key");
+    mock.abort();
+    Ok(())
+}
+
 /// Run one `config connector` command with the document piped on stdin
 /// (the paste import entrance).
 async fn edit_with_stdin(home: &Path, base: &str, args: &[&str], document: &str) -> Result<Value> {
@@ -1750,7 +1857,11 @@ async fn config_connector_custom_and_official_billing_coexist() -> Result<()> {
     // The explicit switch plans the diff and requires confirmations.
     let plan = edit(home, &base, &["upgrade", "billing-custom", "--to", "2.0.0"]).await?;
     assert_eq!(plan["committed"], false);
-    assert_eq!(plan["confirmations_required"]["target"], true);
+    assert_eq!(plan["confirmations_required"]["target"], false);
+    assert_eq!(
+        plan["to_http"]["target"],
+        "https://api.billing-v2.example.com"
+    );
     let allow = plan["confirmations_required"]["allow_operations"]
         .as_array()
         .context("allow_operations")?
