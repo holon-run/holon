@@ -1,13 +1,15 @@
-//! End-to-end integration tests exercising the real `agentinbox-feishu-mcp`
-//! Node.js stdio plugin hosted by Holon's exclusive Source Host + `inbox.db`
-//! against a controllable offline mock Feishu HTTP/WebSocket server (`#5478`).
+//! End-to-end integration tests exercising the real npm-installed
+//! `@holon-run/agentinbox-plugin-feishu` (`agentinbox-feishu-mcp` bin and real
+//! `@larksuiteoapi/node-sdk`) hosted by Holon's exclusive Source Host +
+//! `inbox.db` against a controllable loopback mock Feishu HTTP/WebSocket server
+//! (`#5478`).
 //!
-//! By default these tests execute the reproducible pinned plugin build under
-//! `tests/mcp_event_plugin/fixtures/feishu-mcp/` (verified against
-//! `plugin-pin.json`, with a loopback-only SDK shim so CI runs offline).
-//! Set `HOLON_TEST_FEISHU_MCP_JS` to point directly at a local
-//! `agentinbox/plugins/feishu-mcp/dist/src/server.js` build to verify an
-//! uncommitted checkout with the real `@larksuiteoapi/node-sdk`.
+//! No copied plugin JavaScript or SDK shim is checked into this repository.
+//! Install the locked npm package first (CI runs
+//! `node scripts/install_feishu_mcp_plugin.mjs --install-dir ... --write-github-env`)
+//! and pass `HOLON_TEST_FEISHU_MCP_BIN` (or install into
+//! `target/feishu-mcp-plugin`). Missing Node.js (<22), missing package/bin, or
+//! unlocked npm integrity fails closed and never skips silently.
 
 use super::*;
 use anyhow::{ensure, Context, Result};
@@ -17,12 +19,11 @@ use chrono::Utc;
 use holon::host::RuntimeHost;
 use holon::mcp::McpSubscriptionAddRequest;
 use holon_inbox::{InboxConfig, ReadQuery, WakeClass};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -38,9 +39,11 @@ const FS_AGENT_UNGRANTED: &str = "fs-agent-ungranted";
 
 const FS_APP_ID: &str = "cli_5478abcdef012345";
 const FS_APP_SECRET: &str = "fake-feishu-app-secret-5478-do-not-leak";
+const FS_BAD_APP_SECRET: &str = "wrong-feishu-app-secret-5478-do-not-leak";
 const FS_TENANT_TOKEN: &str = "fake-feishu-tenant-token-5478-do-not-leak";
 const FS_BOT_OPEN_ID: &str = "ou_bot_feishu_5478";
 const FS_UPSTREAM_SECRET: &str = "mock-feishu-private-detail-5478";
+const MIN_NODE_MAJOR: u32 = 22;
 
 #[derive(Debug)]
 enum WsControl {
@@ -64,8 +67,6 @@ struct MockFeishuServer {
     next_conn_id: Arc<AtomicUsize>,
     rr_cursor: Arc<AtomicUsize>,
     active_ws: Arc<Mutex<HashMap<usize, mpsc::UnboundedSender<WsControl>>>>,
-    hold_ws_discover: Arc<AtomicBool>,
-    ws_discover_release: Arc<Notify>,
 }
 
 impl MockFeishuServer {
@@ -85,8 +86,6 @@ impl MockFeishuServer {
             next_conn_id: Arc::new(AtomicUsize::new(1)),
             rr_cursor: Arc::new(AtomicUsize::new(0)),
             active_ws: Arc::new(Mutex::new(HashMap::new())),
-            hold_ws_discover: Arc::new(AtomicBool::new(false)),
-            ws_discover_release: Arc::new(Notify::new()),
         }
     }
 
@@ -228,8 +227,7 @@ fn push_delimited(buf: &mut Vec<u8>, field: u64, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
-/// Encode a Feishu pbbp2 binary event frame compatible with `@larksuiteoapi/node-sdk` 1.77
-/// and the offline test shim.
+/// Encode a Feishu pbbp2 binary event frame compatible with `@larksuiteoapi/node-sdk` 1.77.
 fn encode_feishu_event_frame(frame_id: &str, envelope: &Value) -> Vec<u8> {
     let mut buf = vec![8, 1, 16, 1, 24, 1, 32, 1];
     let headers = [
@@ -434,7 +432,7 @@ async fn handle_feishu_tenant_token(
             StatusCode::UNAUTHORIZED,
             Json(json!({
                 "code": 10014,
-                "msg": format!("invalid app secret {} {}", FS_UPSTREAM_SECRET, state.expected_app_secret)
+                "msg": format!("invalid app secret {} {}", FS_UPSTREAM_SECRET, app_secret)
             })),
         )
             .into_response();
@@ -523,9 +521,6 @@ async fn handle_feishu_ws_endpoint(
             .into_response();
     }
     state.ws_discover_calls.fetch_add(1, Ordering::SeqCst);
-    if state.hold_ws_discover.load(Ordering::SeqCst) {
-        state.ws_discover_release.notified().await;
-    }
     let ws_port = state.ws_port.load(Ordering::SeqCst);
     (
         StatusCode::OK,
@@ -584,80 +579,64 @@ async fn spawn_mock_feishu_server(
     ))
 }
 
-async fn resolve_node_and_feishu_entrypoint(scratch: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
-    let explicit = std::env::var_os("HOLON_TEST_FEISHU_MCP_JS").map(PathBuf::from);
-    let node_out = match tokio::process::Command::new("node")
-        .args(["-p", "process.execPath"])
+/// Resolve the real npm-installed `agentinbox-feishu-mcp` executable and verify
+/// Node.js >= 22. Fails closed whenever Node.js or the installed package bin is
+/// absent — never silently skips and never falls back to copied files.
+async fn resolve_installed_feishu_plugin_bin(scratch: &Path) -> Result<PathBuf> {
+    let node_out = tokio::process::Command::new("node")
+        .args(["-p", "process.versions.node"])
         .output()
         .await
-    {
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            ensure!(
-                explicit.is_none(),
-                "HOLON_TEST_FEISHU_MCP_JS was set but Node.js is not installed"
-            );
-            eprintln!("skipping real Feishu plugin test: Node.js is not installed");
-            return Ok(None);
-        }
-        res => res?,
-    };
+        .context("Node.js >= 22 is required for Feishu real-plugin integration tests")?;
     ensure!(
         node_out.status.success(),
-        "Node.js executable lookup failed"
+        "Node.js version check failed (exit {:?})",
+        node_out.status.code()
     );
-    let node_bin = PathBuf::from(String::from_utf8(node_out.stdout)?.trim());
+    let version = String::from_utf8(node_out.stdout)?.trim().to_owned();
+    let major: u32 = version
+        .split('.')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .with_context(|| format!("unparseable Node.js version: {version:?}"))?;
+    ensure!(
+        major >= MIN_NODE_MAJOR,
+        "Node.js >= {MIN_NODE_MAJOR} is required for Feishu real-plugin tests, found {version}"
+    );
 
-    let fixture_dir =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_event_plugin/fixtures/feishu-mcp");
-    let (server_js, node_path_export) = match explicit {
-        Some(path) => {
-            ensure!(
-                path.is_file(),
-                "HOLON_TEST_FEISHU_MCP_JS does not exist: {}",
-                path.display()
-            );
-            (path, String::new())
-        }
-        None => {
-            let shim_root = fixture_dir.join("sdk_shim");
-            ensure!(
-                shim_root.is_dir(),
-                "Feishu offline SDK shim missing at {}",
-                shim_root.display()
-            );
-            (
-                fixture_dir.join("server.js"),
-                format!("export NODE_PATH='{}'\n", shim_root.display()),
-            )
-        }
+    let installed_bin = match std::env::var_os("HOLON_TEST_FEISHU_MCP_BIN") {
+        Some(path) => PathBuf::from(path),
+        None => Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/feishu-mcp-plugin/node_modules/.bin/agentinbox-feishu-mcp"),
     };
     ensure!(
-        server_js.is_file(),
-        "Feishu MCP plugin entrypoint missing at {}",
-        server_js.display()
+        installed_bin.is_file(),
+        "Installed @holon-run/agentinbox-plugin-feishu binary missing at {}. \
+         Install the pinned npm package first via `node scripts/install_feishu_mcp_plugin.mjs` \
+         (missing package must fail closed; never skipped).",
+        installed_bin.display()
     );
 
     // Launcher filename `agentinbox-feishu-mcp` ensures Holon's
-    // `derive_trusted_provider_id` resolves trusted_provider_id = "feishu-mcp".
+    // `derive_trusted_provider_id` resolves trusted_provider_id = "feishu-mcp"
+    // while keeping loopback proxy bypass scoped to this test child.
     use std::os::unix::fs::PermissionsExt;
     let launcher = scratch.join("agentinbox-feishu-mcp");
     let script = format!(
-        "#!/bin/sh\n{node_path_export}export NO_PROXY='127.0.0.1,localhost'\nexport no_proxy='127.0.0.1,localhost'\nexec '{}' '{}' \"$@\"\n",
-        node_bin.display(),
-        server_js.display()
+        "#!/bin/sh\nexport NO_PROXY='127.0.0.1,localhost'\nexport no_proxy='127.0.0.1,localhost'\nexec '{}' \"$@\"\n",
+        installed_bin.display()
     );
     std::fs::write(&launcher, script)?;
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))?;
-
-    Ok(Some((launcher, server_js)))
+    Ok(launcher)
 }
 
-fn feishu_credential_profile() -> CredentialProfileFile {
+fn feishu_credential_profile(app_secret: &str) -> CredentialProfileFile {
     let mut profile = CredentialProfileFile::new(CredentialKind::ApiKey, String::new());
     profile.fields.insert("app_id".into(), FS_APP_ID.into());
     profile
         .fields
-        .insert("app_secret".into(), FS_APP_SECRET.into());
+        .insert("app_secret".into(), app_secret.into());
     profile
 }
 
@@ -679,7 +658,7 @@ fn feishu_stdio_connector(
         "transport": "stdio",
         "program": launcher.to_string_lossy(),
         "args": [],
-        "description": "Real agentinbox-feishu-mcp stdio connector",
+        "description": "Real npm-installed agentinbox-feishu-mcp stdio connector",
         "credential_profile": credential_profile,
         "env": env,
         "enabled": true,
@@ -790,6 +769,10 @@ fn assert_no_feishu_secret_leaked(haystack: &str, label: &str) {
         "{label} must never leak Feishu app_secret"
     );
     assert!(
+        !haystack.contains(FS_BAD_APP_SECRET),
+        "{label} must never leak invalid Feishu app_secret"
+    );
+    assert!(
         !haystack.contains(FS_TENANT_TOKEN),
         "{label} must never leak Feishu tenant_access_token"
     );
@@ -800,17 +783,49 @@ fn assert_no_feishu_secret_leaked(haystack: &str, label: &str) {
 }
 
 #[test]
-fn feishu_pinned_plugin_manifest_matches_fixture_digests() -> Result<()> {
+fn feishu_pinned_npm_manifest_and_lockfile_are_valid() -> Result<()> {
     let fixture_dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_event_plugin/fixtures/feishu-mcp");
-    let pin_path = fixture_dir.join("plugin-pin.json");
-    let raw = std::fs::read_to_string(&pin_path)
-        .with_context(|| format!("missing pinned plugin record: {}", pin_path.display()))?;
-    let pin: Value = serde_json::from_str(&raw)?;
+
+    // Guardrail: no copied plugin JS artifacts or local SDK shim may be checked in.
+    for entry in std::fs::read_dir(&fixture_dir)? {
+        let path = entry?.path();
+        assert_ne!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("js"),
+            "copied plugin JS must not exist in fixture dir: {}",
+            path.display()
+        );
+        assert_ne!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("sdk_shim"),
+            "offline SDK shim must not exist in fixture dir"
+        );
+    }
+
+    let pin: Value = serde_json::from_str(&std::fs::read_to_string(
+        fixture_dir.join("plugin-pin.json"),
+    )?)?;
+    assert_eq!(pin["schemaVersion"], 1);
+    assert_eq!(pin["issue"], "holon-run/holon#5478");
     assert_eq!(pin["packageName"], "@holon-run/agentinbox-plugin-feishu");
+    let version = pin["packageVersion"]
+        .as_str()
+        .context("packageVersion must be a string")?;
+    assert!(
+        !version.is_empty() && !version.starts_with('^') && !version.starts_with('~'),
+        "packageVersion must be an exact semver string, got {version:?}"
+    );
+    assert_eq!(pin["binName"], "agentinbox-feishu-mcp");
     assert_eq!(pin["contractVersion"], 1);
     assert_eq!(pin["consumptionMode"], "exclusive_single_consumer");
     assert_eq!(pin["recoveryMode"], "live_only");
+    assert_eq!(
+        pin["sourceRepository"],
+        "https://github.com/holon-run/agentinbox"
+    );
+    assert_eq!(pin["sourceDirectory"], "plugins/feishu-mcp");
+    assert_eq!(pin["sourceBranch"], "main");
     let commit = pin["sourceCommit"]
         .as_str()
         .context("sourceCommit must be a string")?;
@@ -818,39 +833,67 @@ fn feishu_pinned_plugin_manifest_matches_fixture_digests() -> Result<()> {
         commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit()),
         "sourceCommit must be a full 40-char git commit SHA, got {commit:?}"
     );
-    let files = pin["files"]
-        .as_object()
-        .context("files must be a filename -> sha256 map")?;
-    let mut disk_js_files: Vec<String> = std::fs::read_dir(&fixture_dir)?
-        .filter_map(|entry| {
-            let path = entry.ok()?.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("js") {
-                path.file_name()?.to_str().map(str::to_owned)
-            } else {
-                None
-            }
-        })
-        .collect();
-    disk_js_files.sort();
-    let mut pinned_files: Vec<String> = files.keys().cloned().collect();
-    pinned_files.sort();
+    assert_eq!(pin["registry"], "https://registry.npmjs.org");
+    assert_eq!(pin["lockfile"], "package-lock.json");
     assert_eq!(
-        disk_js_files, pinned_files,
-        "fixture .js file set must exactly match plugin-pin.json files"
+        pin["installScript"],
+        "scripts/install_feishu_mcp_plugin.mjs"
     );
-    for required in ["server.js", "events.js", "feishu.js", "errors.js"] {
-        assert!(files.contains_key(required), "missing pinned {required}");
-    }
-    for (name, expected_digest) in files {
-        let bytes = std::fs::read(fixture_dir.join(name))
-            .with_context(|| format!("missing pinned plugin file {name}"))?;
-        let actual = format!("sha256:{:x}", Sha256::digest(&bytes));
-        assert_eq!(
-            expected_digest.as_str(),
-            Some(actual.as_str()),
-            "SHA-256 mismatch for pinned plugin file {name}"
-        );
-    }
+    assert_eq!(pin["binEnv"], "HOLON_TEST_FEISHU_MCP_BIN");
+    assert!(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("scripts/install_feishu_mcp_plugin.mjs")
+            .is_file(),
+        "installScript must exist"
+    );
+
+    let pkg: Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture_dir.join("package.json"))?)?;
+    assert_eq!(
+        pkg["dependencies"]["@holon-run/agentinbox-plugin-feishu"].as_str(),
+        Some(version),
+        "package.json must pin exact version matching plugin-pin.json"
+    );
+
+    // Fail closed until `@holon-run/agentinbox-plugin-feishu` is published to npm
+    // and locked with a verified registry `sha512-...` integrity in package-lock.json.
+    assert_eq!(
+        pin["integrityStatus"].as_str(),
+        Some("locked"),
+        "plugin-pin.json integrityStatus must be 'locked' (currently {:?}); publish @holon-run/agentinbox-plugin-feishu@{version} to npm and run `node scripts/install_feishu_mcp_plugin.mjs --refresh-lockfile`",
+        pin["integrityStatus"]
+    );
+    let integrity = pin["integrity"]
+        .as_str()
+        .context("plugin-pin.json integrity must be a locked sha512 SRI string")?;
+    assert!(
+        integrity.starts_with("sha512-") && integrity.len() > 20,
+        "plugin-pin.json integrity must be a sha512 SRI hash, got {integrity:?}"
+    );
+    let tarball_url = pin["tarballUrl"]
+        .as_str()
+        .context("tarballUrl must be a string")?;
+    assert!(
+        tarball_url
+            .starts_with("https://registry.npmjs.org/@holon-run/agentinbox-plugin-feishu/-/"),
+        "tarballUrl must point to npm registry, got {tarball_url:?}"
+    );
+
+    let lock_path = fixture_dir.join("package-lock.json");
+    ensure!(
+        lock_path.is_file(),
+        "package-lock.json missing at {}; run `node scripts/install_feishu_mcp_plugin.mjs --refresh-lockfile` after npm publish",
+        lock_path.display()
+    );
+    let lock: Value = serde_json::from_str(&std::fs::read_to_string(&lock_path)?)?;
+    assert!(
+        lock["lockfileVersion"].as_u64().unwrap_or(0) >= 3,
+        "package-lock.json must use lockfileVersion >= 3"
+    );
+    let locked_entry = &lock["packages"]["node_modules/@holon-run/agentinbox-plugin-feishu"];
+    assert_eq!(locked_entry["version"].as_str(), Some(version));
+    assert_eq!(locked_entry["resolved"].as_str(), Some(tarball_url));
+    assert_eq!(locked_entry["integrity"].as_str(), Some(integrity));
     Ok(())
 }
 
@@ -886,22 +929,28 @@ async fn stdio_rpc(
     method: &str,
     params: Value,
 ) -> Result<Value> {
-    let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-    stdin.write_all(format!("{}\n", req).as_bytes()).await?;
-    stdin.flush().await?;
-    let mut line = String::new();
-    stdout.read_line(&mut line).await?;
-    let parsed: Value = serde_json::from_str(&line)?;
-    Ok(parsed)
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        stdin.write_all(format!("{}\n", req).as_bytes()).await?;
+        stdin.flush().await?;
+        let mut line = String::new();
+        let bytes = stdout.read_line(&mut line).await?;
+        ensure!(
+            bytes > 0,
+            "plugin closed stdout before responding to {method}"
+        );
+        let parsed: Value = serde_json::from_str(&line)?;
+        Ok::<Value, anyhow::Error>(parsed)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for stdio RPC response to {method}"))?
 }
 
 #[tokio::test]
 async fn feishu_real_plugin_competition_single_receiver_routing_auth_missing_fields_and_redelivery(
 ) -> Result<()> {
     let scratch = tempfile::tempdir()?;
-    let Some((launcher, _)) = resolve_node_and_feishu_entrypoint(scratch.path()).await? else {
-        return Ok(());
-    };
+    let launcher = resolve_installed_feishu_plugin_bin(scratch.path()).await?;
 
     let mock = MockFeishuServer::new();
     let (api_base, _api_host, http_srv, ws_srv) = spawn_mock_feishu_server(mock.clone()).await?;
@@ -928,8 +977,14 @@ async fn feishu_real_plugin_competition_single_receiver_routing_auth_missing_fie
             json!({ "schemaVersion": 1, "streamId": "live_events", "intakeArguments": {}, "cursor": null }),
         )
         .await?;
-        let cur1 = b1["result"]["cursor"].as_str().unwrap().to_owned();
-        let cur2 = b2["result"]["cursor"].as_str().unwrap().to_owned();
+        let cur1 = b1["result"]["cursor"]
+            .as_str()
+            .context("missing cursor from competing plugin 1")?
+            .to_owned();
+        let cur2 = b2["result"]["cursor"]
+            .as_str()
+            .context("missing cursor from competing plugin 2")?
+            .to_owned();
 
         fs_wait_until("both competing plugin processes connected", || async {
             Ok(mock.active_ws_count() == 2)
@@ -1010,12 +1065,18 @@ async fn feishu_real_plugin_competition_single_receiver_routing_auth_missing_fie
         .with_control_token(CONTROL_TOKEN)
         .build_retained();
     let mut creds = CredentialStoreFile::default();
-    creds
-        .profiles
-        .insert("feishu-app-cred".into(), feishu_credential_profile());
+    creds.profiles.insert(
+        "feishu-app-cred".into(),
+        feishu_credential_profile(FS_APP_SECRET),
+    );
+    creds.profiles.insert(
+        "feishu-bad-cred".into(),
+        feishu_credential_profile(FS_BAD_APP_SECRET),
+    );
     save_credential_store_at(&credential_store_path(&config.home_dir), &creds)?;
 
-    // Two connector aliases pointing to the SAME verified Feishu app.
+    // Two connector aliases pointing to the SAME verified Feishu app, plus one bad-secret alias
+    // to verify upstream 401 failures are redacted without leaking secrets or opening WS.
     config.stored_config.connectors.instances.insert(
         "feishu-ops".into(),
         feishu_stdio_connector(&launcher, &api_base, "feishu-app-cred", &[]),
@@ -1024,12 +1085,22 @@ async fn feishu_real_plugin_competition_single_receiver_routing_auth_missing_fie
         "feishu-dev".into(),
         feishu_stdio_connector(&launcher, &api_base, "feishu-app-cred", &[]),
     );
+    config.stored_config.connectors.instances.insert(
+        "feishu-bad-auth".into(),
+        feishu_stdio_connector(&launcher, &api_base, "feishu-bad-cred", &[]),
+    );
     config.stored_config.connectors.bindings.extend([
         grant_feishu(
             FS_AGENT_A,
             "feishu-ops",
             &["feishu.chat.messages"],
             &["get_chat"],
+        ),
+        grant_feishu(
+            FS_AGENT_A,
+            "feishu-bad-auth",
+            &["feishu.chat.messages"],
+            &[],
         ),
         grant_feishu(FS_AGENT_B, "feishu-dev", &["feishu.chat.messages"], &[]),
         grant_feishu(FS_AGENT_C, "feishu-dev", &["feishu.chat.messages"], &[]),
@@ -1053,7 +1124,7 @@ async fn feishu_real_plugin_competition_single_receiver_routing_auth_missing_fie
         host.create_named_agent(agent, None).await?;
     }
 
-    // Tool calls must NOT start any WebSocket receiver.
+    // Tool calls must execute the real plugin path and MUST NOT start any WebSocket receiver.
     let chat_res = host
         .mcp_call_tool(
             FS_AGENT_A,
@@ -1063,10 +1134,37 @@ async fn feishu_real_plugin_competition_single_receiver_routing_auth_missing_fie
         )
         .await?;
     assert!(!chat_res.is_error);
+    let structured = chat_res
+        .structured_content
+        .as_ref()
+        .context("get_chat must return structured_content")?;
+    assert_eq!(structured["chat"]["chatId"], "oc_alpha");
+    assert_eq!(structured["chat"]["name"], "Mock Feishu Chat");
     assert_eq!(
         mock.ws_discover_count(),
         0,
         "tools/call must never open a WebSocket receiver"
+    );
+
+    // Upstream 401 auth failure on `events/resolve` must fail closed without leaking secrets
+    // and without opening any WebSocket connection.
+    let auth_err = host
+        .mcp_add_subscription(
+            FS_AGENT_A,
+            McpSubscriptionAddRequest {
+                event_name: "feishu.chat.messages".into(),
+                connector_id: Some("feishu-bad-auth".into()),
+                arguments: serde_json::from_value(json!({ "chatId": "oc_alpha" }))?,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("bad app_secret must fail closed on events/resolve");
+    assert_no_feishu_secret_leaked(&auth_err.to_string(), "upstream 401 resolve error");
+    assert_eq!(
+        mock.ws_discover_count(),
+        0,
+        "failed events/resolve must not open a WebSocket receiver"
     );
 
     // Unauthorized `allChats: true` MUST fail closed (never grants access).
@@ -1322,9 +1420,7 @@ async fn feishu_real_plugin_competition_single_receiver_routing_auth_missing_fie
 async fn feishu_real_plugin_gaps_pending_restart_disable_isolation_and_reconnect_fencing(
 ) -> Result<()> {
     let scratch = tempfile::tempdir()?;
-    let Some((launcher, _)) = resolve_node_and_feishu_entrypoint(scratch.path()).await? else {
-        return Ok(());
-    };
+    let launcher = resolve_installed_feishu_plugin_bin(scratch.path()).await?;
 
     let mock = MockFeishuServer::new();
     let (api_base, _api_host, http_srv, ws_srv) = spawn_mock_feishu_server(mock.clone()).await?;
@@ -1333,17 +1429,18 @@ async fn feishu_real_plugin_gaps_pending_restart_disable_isolation_and_reconnect
         .with_control_token(CONTROL_TOKEN)
         .build_retained();
     let mut creds = CredentialStoreFile::default();
-    creds
-        .profiles
-        .insert("feishu-app-cred".into(), feishu_credential_profile());
+    creds.profiles.insert(
+        "feishu-app-cred".into(),
+        feishu_credential_profile(FS_APP_SECRET),
+    );
     save_credential_store_at(&credential_store_path(&config.home_dir), &creds)?;
 
     // Two connector aliases sharing one Feishu app, with small ring buffer (capacity = 1)
-    // and 150ms collect cadence so a burst of 3 frames deterministically overflows the ring buffer
-    // while retaining exactly 1 event (`ev_ov_3`) that fits in A's `max_unread_count = 1` quota.
+    // and 300ms collect cadence so a burst of 3 frames deterministically overflows the ring buffer
+    // while retaining only `ev_ov_3`, which fits in A's `max_unread_count = 1` quota.
     let extra_env = [
         ("FEISHU_LIVE_BUFFER_CAPACITY", "1"),
-        ("FEISHU_POLL_INTERVAL_MS", "150"),
+        ("FEISHU_POLL_INTERVAL_MS", "300"),
     ];
     config.stored_config.connectors.instances.insert(
         "feishu-ops".into(),
@@ -1466,7 +1563,7 @@ async fn feishu_real_plugin_gaps_pending_restart_disable_isolation_and_reconnect
 
     // 3) Buffer overflow: push 3 events in a single burst against capacity=1 ring buffer!
     //    Wait for a fresh committed batch right before bursting so the reconnected WS is ready
-    //    and the full 150ms poll window is open.
+    //    and the full 300ms poll window is open.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let batches_before_burst =
         host1.mcp_exclusive_source_diagnostics().await?.streams[0].committed_batches;
@@ -1496,7 +1593,7 @@ async fn feishu_real_plugin_gaps_pending_restart_disable_isolation_and_reconnect
                 s.gap_detected
                     && s.last_gap_kind.as_deref() == Some("buffer_overflow")
                     && s.last_gap_replayable == Some(false)
-            }) && a_ids.iter().any(|id| id == "feishu:event:ev_ov_3"))
+            }) && a_ids == vec!["feishu:event:ev_1", "feishu:event:ev_ov_3"])
         },
     )
     .await?;
@@ -1545,7 +1642,7 @@ async fn feishu_real_plugin_gaps_pending_restart_disable_isolation_and_reconnect
                         && s.last_gap_replayable == Some(false)
                         && s.pending_delivery_count == 0
                 })
-                && b_ids.iter().any(|id| id == "feishu:event:ev_ov_3"))
+                && b_ids == vec!["feishu:event:ev_1", "feishu:event:ev_ov_3"])
         },
     )
     .await?;

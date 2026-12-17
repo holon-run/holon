@@ -1,35 +1,50 @@
-# Pinned `agentinbox-feishu-mcp` Fixture (`#5478`)
+# Pinned `@holon-run/agentinbox-plugin-feishu` Integration Spec (`#5478`)
 
-This directory holds the compiled Node.js build of
-`@holon-run/agentinbox-plugin-feishu` pinned by `plugin-pin.json` so
-`tests/mcp_event_plugin/feishu_exclusive.rs` executes the real plugin offline
-in CI.
+`tests/mcp_event_plugin/feishu_exclusive.rs` runs against the real installed
+`@holon-run/agentinbox-plugin-feishu` npm package (`agentinbox-feishu-mcp` bin
+and real `@larksuiteoapi/node-sdk`) talking only to a local loopback mock Feishu
+HTTP/WebSocket server. This directory intentionally contains **no copied plugin
+JavaScript or SDK shim**.
 
-Because `@holon-run/agentinbox-plugin-feishu` depends on
-`@larksuiteoapi/node-sdk`, `sdk_shim/` provides a loopback-only test shim
-implementing the same Feishu HTTP REST, `/callback/ws/endpoint` discovery,
-RFC 6455 WebSocket, and pbbp2 frame protocol so offline CI runs without
-`npm install` while `HOLON_TEST_FEISHU_MCP_JS` exercises the real SDK directly.
+## CI & Standard Registry Installation
 
-## Re-pinning from `holon-run/agentinbox`
-
-1. Check out the target `holon-run/agentinbox` commit and build:
-   ```sh
-   npm ci --ignore-scripts
-   npm run build --workspace @holon-run/agentinbox-plugin-feishu
-   ```
-2. Copy `plugins/feishu-mcp/dist/src/*.js` into this directory.
-3. Update `sourceCommit`, `sourceBranch`, `packageVersion`, and each file's
-   `sha256` digest in `plugin-pin.json`.
-4. Verify digests and integration tests:
-   ```sh
-   cargo test --test mcp_event_plugin feishu_ -- --nocapture
-   ```
-
-To run the same tests directly against a local `agentinbox` build with the
-real `@larksuiteoapi/node-sdk` without updating the pinned files, set:
+CI (`misc` shard in `.github/workflows/ci.yml`) installs the exact locked npm
+version and integrity into a standalone directory outside the checkout:
 
 ```sh
-HOLON_TEST_FEISHU_MCP_JS=/path/to/agentinbox/plugins/feishu-mcp/dist/src/server.js \
-  cargo test --test mcp_event_plugin feishu_real_plugin_ -- --nocapture
+node scripts/install_feishu_mcp_plugin.mjs \
+  --install-dir target/feishu-mcp-plugin
+HOLON_TEST_FEISHU_MCP_BIN="$PWD/target/feishu-mcp-plugin/node_modules/.bin/agentinbox-feishu-mcp" \
+  cargo test --target-dir target --test mcp_event_plugin feishu_ -- --nocapture
+```
+
+Both `scripts/install_feishu_mcp_plugin.mjs` and the Rust integration tests
+**fail closed** if `node` (<22), `package-lock.json`, locked `integrity`, the
+npm package, or the installed `agentinbox-feishu-mcp` binary is missing.
+
+## Updating the Lockfile After npm Publish
+
+Once `@holon-run/agentinbox-plugin-feishu@0.1.0` is published on npm:
+
+```sh
+node scripts/install_feishu_mcp_plugin.mjs --refresh-lockfile
+node scripts/install_feishu_mcp_plugin.mjs --install-dir target/feishu-mcp-plugin
+HOLON_TEST_FEISHU_MCP_BIN="$PWD/target/feishu-mcp-plugin/node_modules/.bin/agentinbox-feishu-mcp" \
+  cargo test --target-dir target --test mcp_event_plugin feishu_ -- --nocapture
+```
+
+## Local Pre-Verification Before Initial npm Publish
+
+Before the first npm release exists on `registry.npmjs.org`, local
+pre-verification can install a tarball packed from `holon-run/agentinbox`
+commit `fdc95ce5d2723848e29c34edf08100806c1d509e` (disallowed when `CI=true`;
+does **not** substitute for final npm registry CI verification):
+
+```sh
+node scripts/install_feishu_mcp_plugin.mjs \
+  --preverify-tarball /path/to/holon-run-agentinbox-plugin-feishu-0.1.0.tgz \
+  --expected-integrity sha512-... \
+  --install-dir target/feishu-mcp-plugin
+HOLON_TEST_FEISHU_MCP_BIN="$PWD/target/feishu-mcp-plugin/node_modules/.bin/agentinbox-feishu-mcp" \
+  cargo test --target-dir target --test mcp_event_plugin feishu_real_plugin_ -- --nocapture
 ```

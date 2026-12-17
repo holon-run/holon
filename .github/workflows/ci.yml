@@ -1320,6 +1320,13 @@ jobs:
         if: matrix.shard == 'misc'
         run: make app-sdk
 
+      - name: Install pinned Feishu MCP plugin from npm
+        if: matrix.shard == 'misc'
+        run: |
+          node scripts/install_feishu_mcp_plugin.mjs \
+            --install-dir "${{ runner.temp }}/feishu-mcp-plugin" \
+            --write-github-env
+
       - name: Run test shard
         env:
           # Scope selection to this step so the RUST_* cache fingerprint stays stable.
