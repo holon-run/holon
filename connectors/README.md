@@ -126,8 +126,9 @@ requires:
   official catalog.
 
 Official MCP stdio presets live alongside OpenAPI connectors in this catalog
-(for example `agentinbox-github-mcp` and `agentinbox-email-mcp`), and all
-manifests are validated by the same CI rules.
+(`agentinbox-github-mcp`, `agentinbox-email-mcp`, `agentinbox-telegram-mcp`,
+and `agentinbox-feishu-mcp`), and all manifests are validated by the same CI
+rules.
 
 ### Host installation and launch lifecycle (MCP stdio)
 

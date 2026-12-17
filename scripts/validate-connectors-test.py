@@ -151,11 +151,19 @@ class CatalogValidationTests(unittest.TestCase):
         connectors = self.validate(REPO / "connectors")
         self.assertEqual(
             sorted(connectors),
-            ["agentinbox-email-mcp", "agentinbox-github-mcp", "billing"],
+            [
+                "agentinbox-email-mcp",
+                "agentinbox-feishu-mcp",
+                "agentinbox-github-mcp",
+                "agentinbox-telegram-mcp",
+                "billing",
+            ],
         )
         self.assertEqual(sorted(connectors["billing"]), ["1.0.0", "2.0.0"])
         self.assertEqual(sorted(connectors["agentinbox-github-mcp"]), ["0.1.0"])
         self.assertEqual(sorted(connectors["agentinbox-email-mcp"]), ["0.1.0"])
+        self.assertEqual(sorted(connectors["agentinbox-telegram-mcp"]), ["0.1.0"])
+        self.assertEqual(sorted(connectors["agentinbox-feishu-mcp"]), ["0.1.0"])
 
         github = connectors["agentinbox-github-mcp"]["0.1.0"]
         self.assertEqual(github["protocol"], "mcp")
@@ -189,6 +197,45 @@ class CatalogValidationTests(unittest.TestCase):
             [
                 ("emailUsername", "EMAIL_USERNAME", "true"),
                 ("emailPassword", "EMAIL_PASSWORD", "true"),
+            ],
+        )
+
+        telegram = connectors["agentinbox-telegram-mcp"]["0.1.0"]
+        self.assertEqual(telegram["protocol"], "mcp")
+        self.assertEqual(telegram["command"], "npx")
+        self.assertEqual(
+            telegram["args"],
+            ["-y", "@holon-run/agentinbox-plugin-telegram@0.1.0"],
+        )
+        self.assertEqual(
+            [(slot["name"], slot["env"], slot.get("required", "true")) for slot in telegram["credentials"]],
+            [("botToken", "TELEGRAM_BOT_TOKEN", "true")],
+        )
+
+        feishu = connectors["agentinbox-feishu-mcp"]["0.1.0"]
+        self.assertEqual(feishu["protocol"], "mcp")
+        self.assertEqual(feishu["command"], "npx")
+        self.assertEqual(
+            feishu["args"],
+            ["-y", "@holon-run/agentinbox-plugin-feishu@0.1.0"],
+        )
+        self.assertEqual([field["name"] for field in feishu["config"]], ["feishuApiBase"])
+        feishu_region = feishu["config"][0]
+        self.assertEqual(feishu_region["type"], "enum")
+        self.assertEqual(feishu_region["env"], "FEISHU_API_BASE")
+        self.assertEqual(
+            feishu_region["values"],
+            [
+                "https://open.feishu.cn/open-apis",
+                "https://open.larksuite.com/open-apis",
+            ],
+        )
+        self.assertEqual(feishu_region["default"], "https://open.feishu.cn/open-apis")
+        self.assertEqual(
+            [(slot["name"], slot["env"], slot.get("required", "true")) for slot in feishu["credentials"]],
+            [
+                ("app_id", "FEISHU_APP_ID", "true"),
+                ("app_secret", "FEISHU_APP_SECRET", "true"),
             ],
         )
 

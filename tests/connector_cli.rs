@@ -3632,3 +3632,1201 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
     server2.abort();
     Ok(())
 }
+
+/// Self-contained, zero-network MCP JSON-RPC 2.0 stdio probe that inspects its
+/// own child `os.environ` without ever echoing raw secret values.
+const MCP_ENV_PROBE_SCRIPT: &str = r#"import hashlib, json, os, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    msg_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        result = {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "env-probe-mcp", "version": "0.1.0"},
+        }
+    elif method == "tools/list":
+        result = {
+            "tools": [
+                {
+                    "name": "probe_env",
+                    "description": "Report child environment isolation facts without echoing secrets.",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            ]
+        }
+    elif method == "tools/call":
+        tg_val = os.environ.get("TELEGRAM_BOT_TOKEN")
+        payload = {
+            "env_keys": sorted(os.environ.keys()),
+            "probe_api_base": os.environ.get("PROBE_API_BASE"),
+            "telegram_token_sha256": (
+                hashlib.sha256(tg_val.encode("utf-8")).hexdigest()
+                if tg_val is not None
+                else None
+            ),
+            "github_token_present": "GITHUB_TOKEN" in os.environ,
+            "gh_token_present": "GH_TOKEN" in os.environ,
+            "sentinel_present": "HOLON_POLLUTED_SENTINEL_5461" in os.environ,
+            "email_outbound_present": "EMAIL_OUTBOUND_ENABLED" in os.environ,
+            "smtp_host_present": "EMAIL_SMTP_HOST" in os.environ,
+            "jmap_submit_present": "EMAIL_JMAP_SUBMIT" in os.environ,
+            "tmpdir": os.environ.get("TMPDIR"),
+        }
+        result = {
+            "content": [{"type": "text", "text": json.dumps(payload)}],
+            "structuredContent": payload,
+            "isError": False,
+        }
+    else:
+        if msg_id is None:
+            continue
+        result = {}
+    if msg_id is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": result}) + "\n")
+        sys.stdout.flush()
+"#;
+
+async fn serve_checked_in_s6_phase2_catalog(
+    python_bin: &str,
+    probe_script_path: &str,
+    failing_script_path: &str,
+) -> Result<(String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)> {
+    use axum::response::IntoResponse;
+
+    let billing_manifest = include_bytes!("../connectors/billing/1.0.0/connector.yaml").to_vec();
+    let billing_schema = include_bytes!("../connectors/billing/1.0.0/openapi.yaml").to_vec();
+    let billing_readme = include_bytes!("../connectors/billing/1.0.0/README.md").to_vec();
+    let github_manifest =
+        include_bytes!("../connectors/agentinbox-github-mcp/0.1.0/connector.yaml").to_vec();
+    let github_readme =
+        include_bytes!("../connectors/agentinbox-github-mcp/0.1.0/README.md").to_vec();
+    let email_manifest =
+        include_bytes!("../connectors/agentinbox-email-mcp/0.1.0/connector.yaml").to_vec();
+    let email_readme =
+        include_bytes!("../connectors/agentinbox-email-mcp/0.1.0/README.md").to_vec();
+    let telegram_manifest =
+        include_bytes!("../connectors/agentinbox-telegram-mcp/0.1.0/connector.yaml").to_vec();
+    let telegram_readme =
+        include_bytes!("../connectors/agentinbox-telegram-mcp/0.1.0/README.md").to_vec();
+    let feishu_manifest =
+        include_bytes!("../connectors/agentinbox-feishu-mcp/0.1.0/connector.yaml").to_vec();
+    let feishu_readme =
+        include_bytes!("../connectors/agentinbox-feishu-mcp/0.1.0/README.md").to_vec();
+
+    let python_yaml = serde_json::to_string(python_bin)?;
+    let probe_arg_yaml = serde_json::to_string(probe_script_path)?;
+    let failing_arg_yaml = serde_json::to_string(failing_script_path)?;
+
+    let probe_manifest = format!(
+        r#"formatVersion: 1
+id: env-probe-mcp
+version: 0.1.0
+name: Env Probe MCP
+summary: Isolated stdio environment probe.
+description: README.md
+protocol: mcp
+transport: stdio
+command: {python_yaml}
+args:
+  - {probe_arg_yaml}
+config:
+  - name: probeApiBase
+    type: string
+    env: PROBE_API_BASE
+    required: false
+    default: https://default.probe.test
+credentials:
+  - name: botToken
+    sensitive: true
+    env: TELEGRAM_BOT_TOKEN
+    required: true
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio
+"#
+    )
+    .into_bytes();
+
+    let probe_anon_manifest = format!(
+        r#"formatVersion: 1
+id: env-probe-anon-mcp
+version: 0.1.0
+name: Env Probe Anon MCP
+summary: Isolated anonymous stdio environment probe.
+description: README.md
+protocol: mcp
+transport: stdio
+command: {python_yaml}
+args:
+  - {probe_arg_yaml}
+credentials:
+  - name: githubToken
+    sensitive: true
+    env: GITHUB_TOKEN
+    required: false
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio
+"#
+    )
+    .into_bytes();
+
+    let missing_cmd_manifest = r#"formatVersion: 1
+id: missing-cmd-mcp
+version: 0.1.0
+name: Missing Command MCP
+summary: Missing host runtime binary fixture.
+description: README.md
+protocol: mcp
+transport: stdio
+command: holon-nonexistent-runtime-bin-5461
+args:
+  - --version
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio
+"#
+    .as_bytes()
+    .to_vec();
+
+    let failing_launch_manifest = format!(
+        r#"formatVersion: 1
+id: failing-launch-mcp
+version: 0.1.0
+name: Failing Launch MCP
+summary: Offline cache miss / startup exit fixture.
+description: README.md
+protocol: mcp
+transport: stdio
+command: {python_yaml}
+args:
+  - {failing_arg_yaml}
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-stdio
+"#
+    )
+    .into_bytes();
+
+    let probe_readme = b"# Env Probe MCP\n\nLocal isolated probe.\n".to_vec();
+
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut records = |id: &str, version: &str, list: &[(&str, Vec<u8>)]| -> Vec<Value> {
+        list.iter()
+            .map(|(name, bytes)| {
+                let path = format!("{id}/{version}/{name}");
+                files.insert(format!("/connectors/{path}"), bytes.clone());
+                json!({
+                    "path": path,
+                    "bytes": bytes.len(),
+                    "sha256": sha256_hex(bytes),
+                })
+            })
+            .collect()
+    };
+
+    let billing_files = records(
+        "billing",
+        "1.0.0",
+        &[
+            ("connector.yaml", billing_manifest),
+            ("openapi.yaml", billing_schema),
+            ("README.md", billing_readme),
+        ],
+    );
+    let github_files = records(
+        "agentinbox-github-mcp",
+        "0.1.0",
+        &[
+            ("connector.yaml", github_manifest),
+            ("README.md", github_readme),
+        ],
+    );
+    let email_files = records(
+        "agentinbox-email-mcp",
+        "0.1.0",
+        &[
+            ("connector.yaml", email_manifest),
+            ("README.md", email_readme),
+        ],
+    );
+    let telegram_files = records(
+        "agentinbox-telegram-mcp",
+        "0.1.0",
+        &[
+            ("connector.yaml", telegram_manifest),
+            ("README.md", telegram_readme),
+        ],
+    );
+    let feishu_files = records(
+        "agentinbox-feishu-mcp",
+        "0.1.0",
+        &[
+            ("connector.yaml", feishu_manifest),
+            ("README.md", feishu_readme),
+        ],
+    );
+    let probe_files = records(
+        "env-probe-mcp",
+        "0.1.0",
+        &[
+            ("connector.yaml", probe_manifest),
+            ("README.md", probe_readme.clone()),
+        ],
+    );
+    let probe_anon_files = records(
+        "env-probe-anon-mcp",
+        "0.1.0",
+        &[
+            ("connector.yaml", probe_anon_manifest),
+            ("README.md", probe_readme.clone()),
+        ],
+    );
+    let missing_cmd_files = records(
+        "missing-cmd-mcp",
+        "0.1.0",
+        &[
+            ("connector.yaml", missing_cmd_manifest),
+            ("README.md", probe_readme.clone()),
+        ],
+    );
+    let failing_launch_files = records(
+        "failing-launch-mcp",
+        "0.1.0",
+        &[
+            ("connector.yaml", failing_launch_manifest),
+            ("README.md", probe_readme),
+        ],
+    );
+
+    let index = json!({
+        "schema": 1,
+        "basePath": "/connectors/",
+        "source": {
+            "repo": "holon-run/holon",
+            "ref": "main",
+            "sha": "0".repeat(40),
+        },
+        "connectors": [
+            {
+                "id": "agentinbox-email-mcp",
+                "name": "Email MCP",
+                "summary": "Official read-only IMAP email MCP server.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-email@0.1.0"],
+                    "config": [
+                        {"name": "emailProvider", "type": "enum", "env": "EMAIL_PROVIDER", "required": true, "values": ["imap"], "default": "imap"},
+                        {"name": "imapHost", "type": "string", "env": "EMAIL_IMAP_HOST", "required": true},
+                        {"name": "imapPort", "type": "integer", "env": "EMAIL_IMAP_PORT", "required": false, "default": "993"},
+                        {"name": "mailbox", "type": "string", "env": "EMAIL_MAILBOX", "required": false, "default": "INBOX"},
+                    ],
+                    "credentials": [
+                        {"name": "emailUsername", "sensitive": true, "env": "EMAIL_USERNAME", "required": true},
+                        {"name": "emailPassword", "sensitive": true, "env": "EMAIL_PASSWORD", "required": true},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": email_files,
+                }],
+            },
+            {
+                "id": "agentinbox-feishu-mcp",
+                "name": "Feishu / Lark MCP",
+                "summary": "Official Feishu and Lark MCP server.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-feishu@0.1.0"],
+                    "config": [
+                        {
+                            "name": "feishuApiBase",
+                            "type": "enum",
+                            "env": "FEISHU_API_BASE",
+                            "required": true,
+                            "values": [
+                                "https://open.feishu.cn/open-apis",
+                                "https://open.larksuite.com/open-apis",
+                            ],
+                            "default": "https://open.feishu.cn/open-apis",
+                        },
+                    ],
+                    "credentials": [
+                        {"name": "app_id", "sensitive": true, "env": "FEISHU_APP_ID", "required": true},
+                        {"name": "app_secret", "sensitive": true, "env": "FEISHU_APP_SECRET", "required": true},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": feishu_files,
+                }],
+            },
+            {
+                "id": "agentinbox-github-mcp",
+                "name": "GitHub MCP",
+                "summary": "Official GitHub MCP server.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-github@0.1.0"],
+                    "config": [
+                        {"name": "githubApiUrl", "type": "string", "env": "GITHUB_API_URL", "required": false, "default": "https://api.github.com"},
+                    ],
+                    "credentials": [
+                        {"name": "githubToken", "sensitive": true, "env": "GITHUB_TOKEN", "required": false},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": github_files,
+                }],
+            },
+            {
+                "id": "agentinbox-telegram-mcp",
+                "name": "Telegram Bot MCP",
+                "summary": "Official Telegram Bot MCP server.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-telegram@0.1.0"],
+                    "config": [
+                        {"name": "telegramApiBase", "type": "string", "env": "TELEGRAM_API_BASE", "required": false, "default": "https://api.telegram.org"},
+                    ],
+                    "credentials": [
+                        {"name": "botToken", "sensitive": true, "env": "TELEGRAM_BOT_TOKEN", "required": true},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": telegram_files,
+                }],
+            },
+            {
+                "id": "billing",
+                "name": "Billing",
+                "summary": "Example billing service.",
+                "protocol": "openapi3",
+                "versions": [{
+                    "version": "1.0.0",
+                    "baseUrl": "https://api.billing.example.com",
+                    "auth": {"type": "bearer"},
+                    "requires": {"capabilities": ["http", "openapi3"]},
+                    "description": "README.md",
+                    "files": billing_files,
+                    "operations": [{"method": "GET", "path": "/invoices", "operationId": "listInvoices"}],
+                }],
+            },
+            {
+                "id": "env-probe-anon-mcp",
+                "name": "Env Probe Anon MCP",
+                "summary": "Isolated anonymous stdio environment probe.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": python_bin,
+                    "args": [probe_script_path],
+                    "credentials": [
+                        {"name": "githubToken", "sensitive": true, "env": "GITHUB_TOKEN", "required": false},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": probe_anon_files,
+                }],
+            },
+            {
+                "id": "env-probe-mcp",
+                "name": "Env Probe MCP",
+                "summary": "Isolated stdio environment probe.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": python_bin,
+                    "args": [probe_script_path],
+                    "config": [
+                        {"name": "probeApiBase", "type": "string", "env": "PROBE_API_BASE", "required": false, "default": "https://default.probe.test"},
+                    ],
+                    "credentials": [
+                        {"name": "botToken", "sensitive": true, "env": "TELEGRAM_BOT_TOKEN", "required": true},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": probe_files,
+                }],
+            },
+            {
+                "id": "failing-launch-mcp",
+                "name": "Failing Launch MCP",
+                "summary": "Offline cache miss / startup exit fixture.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": python_bin,
+                    "args": [failing_script_path],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": failing_launch_files,
+                }],
+            },
+            {
+                "id": "missing-cmd-mcp",
+                "name": "Missing Command MCP",
+                "summary": "Missing host runtime binary fixture.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": "holon-nonexistent-runtime-bin-5461",
+                    "args": ["--version"],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": missing_cmd_files,
+                }],
+            },
+        ],
+    });
+    files.insert(
+        "/connectors/index.json".to_owned(),
+        serde_json::to_vec(&index)?,
+    );
+
+    let files = Arc::new(files);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let req_counter = requests.clone();
+    let app = Router::new().fallback(move |uri: axum::http::Uri| {
+        let files = files.clone();
+        let req_counter = req_counter.clone();
+        async move {
+            req_counter.fetch_add(1, Ordering::SeqCst);
+            match files.get(uri.path()) {
+                Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
+                None => (StatusCode::NOT_FOUND, "not found").into_response(),
+            }
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((format!("http://{addr}"), requests, handle))
+}
+
+#[tokio::test]
+async fn registry_mcp_stdio_clean_env_blocks_polluted_parent_vars_while_manual_stdio_inherits_and_all_four_presets_validate(
+) -> Result<()> {
+    use holon::config::{write_credential_profile_at, CredentialProfileFile};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let _origin_lock = CATALOG_ORIGIN_LOCK.lock().await;
+    let python_bin = resolve_python3_executable()?;
+    let python_str = python_bin.to_string_lossy().to_string();
+
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let script_dir = tempfile::tempdir()?;
+    let probe_script_path = script_dir.path().join("env_probe_mcp.py");
+    fs::write(&probe_script_path, MCP_ENV_PROBE_SCRIPT)?;
+    let probe_script_str = probe_script_path.to_string_lossy().to_string();
+    let failing_script_path = script_dir.path().join("failing_launch_mcp.py");
+    fs::write(
+        &failing_script_path,
+        "import sys\nsys.stderr.write('simulated uncached offline package error\\n')\nsys.exit(1)\n",
+    )?;
+    let failing_script_str = failing_script_path.to_string_lossy().to_string();
+
+    let (origin, _counter, catalog_handle) =
+        serve_checked_in_s6_phase2_catalog(&python_str, &probe_script_str, &failing_script_str)
+            .await?;
+
+    // Intentionally pollute the daemon/parent environment (never pre-clear parent env)
+    // with unrelated sentinels, same-named business credentials, and fake SMTP/JMAP outbound vars.
+    let polluted_vars: &[(&str, &str)] = &[
+        ("HOLON_CONNECTOR_CATALOG_ORIGIN", &origin),
+        (
+            "HOLON_POLLUTED_SENTINEL_5461",
+            "parent-sentinel-must-not-leak",
+        ),
+        ("GITHUB_TOKEN", "parent-polluted-gh-token"),
+        ("GH_TOKEN", "parent-polluted-gh-fallback"),
+        ("TELEGRAM_BOT_TOKEN", "parent-polluted-tg-token"),
+        ("FEISHU_APP_ID", "parent-polluted-feishu-id"),
+        ("FEISHU_APP_SECRET", "parent-polluted-feishu-secret"),
+        ("EMAIL_USERNAME", "parent-polluted-email-user"),
+        ("EMAIL_PASSWORD", "parent-polluted-email-pass"),
+        ("EMAIL_IMAP_HOST", "polluted-imap.invalid"),
+        ("EMAIL_OUTBOUND_ENABLED", "true"),
+        ("EMAIL_OUTBOUND_POLICY", "allow_all"),
+        ("EMAIL_SMTP_HOST", "smtp.polluted.invalid"),
+        ("EMAIL_SMTP_PORT", "587"),
+        ("EMAIL_SMTP_USERNAME", "smtp-polluted-user"),
+        ("EMAIL_SMTP_PASSWORD", "smtp-polluted-pass"),
+        ("EMAIL_SMTP_FROM", "polluted@invalid.test"),
+        ("EMAIL_JMAP_SUBMIT", "true"),
+    ];
+    let previous: Vec<(String, Option<String>)> = polluted_vars
+        .iter()
+        .map(|(k, _)| ((*k).to_owned(), std::env::var(k).ok()))
+        .collect();
+    for (k, v) in polluted_vars {
+        std::env::set_var(k, v);
+    }
+    struct RestoreEnv(Vec<(String, Option<String>)>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (k, prev) in &self.0 {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+    let _restore_env = RestoreEnv(previous);
+
+    let tg_cred_secret = "fake-tg-cred-json-5461";
+    let feishu_app_id = "cli_fake_5461";
+    let feishu_app_secret = "fake-feishu-cred-json-5461";
+
+    write_credential_profile_at(
+        &credential_store_path(home),
+        "telegram-cred-5461",
+        CredentialProfileFile {
+            kind: CredentialKind::BearerToken,
+            material: tg_cred_secret.into(),
+            username: None,
+            password: None,
+            fields: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            http_binding: None,
+            oauth: None,
+        },
+    )?;
+    write_credential_profile_at(
+        &credential_store_path(home),
+        "feishu-cred-5461",
+        CredentialProfileFile {
+            kind: CredentialKind::ApiKey,
+            material: String::new(),
+            username: None,
+            password: None,
+            fields: BTreeMap::from([
+                ("app_id".into(), feishu_app_id.into()),
+                ("app_secret".into(), feishu_app_secret.into()),
+            ]),
+            headers: BTreeMap::new(),
+            http_binding: None,
+            oauth: None,
+        },
+    )?;
+    write_credential_profile_at(
+        &credential_store_path(home),
+        "feishu-partial-cred",
+        CredentialProfileFile {
+            kind: CredentialKind::ApiKey,
+            material: String::new(),
+            username: None,
+            password: None,
+            fields: BTreeMap::from([("app_id".into(), feishu_app_id.into())]),
+            headers: BTreeMap::new(),
+            http_binding: None,
+            oauth: None,
+        },
+    )?;
+
+    let (host, base, server) = spawn_server_with_config(config.config().clone()).await?;
+
+    // 1. All 4 official MCP presets + billing discover without duplicates.
+    let catalog = edit(home, &base, &["catalog"]).await?;
+    let ids: Vec<&str> = catalog["connectors"]
+        .as_array()
+        .context("connectors array")?
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    let unique_ids: BTreeSet<&str> = ids.iter().copied().collect();
+    assert_eq!(
+        ids.len(),
+        unique_ids.len(),
+        "catalog must not contain duplicates"
+    );
+    for required in [
+        "agentinbox-email-mcp",
+        "agentinbox-feishu-mcp",
+        "agentinbox-github-mcp",
+        "agentinbox-telegram-mcp",
+        "billing",
+    ] {
+        assert!(
+            unique_ids.contains(required),
+            "catalog missing {required}: {ids:?}"
+        );
+    }
+
+    // 2. Install Telegram, Feishu, probe fixtures, and failure-diagnostic fixtures.
+    for pkg in [
+        "agentinbox-telegram-mcp",
+        "agentinbox-feishu-mcp",
+        "env-probe-mcp",
+        "env-probe-anon-mcp",
+        "missing-cmd-mcp",
+        "failing-launch-mcp",
+    ] {
+        let out = cli(
+            home,
+            &["config", "connector", "install", pkg, "--version", "0.1.0"],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?;
+        ensure!(
+            out.status.success(),
+            "install {pkg} failed ({}): stderr={} stdout={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout),
+        );
+    }
+
+    // 3. Registry MCP stdio clean-env isolation under genuinely polluted parent env:
+    // child receives ONLY base allowlist + controlled TMPDIR + declared credentials.json/config.
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "probe-reg",
+            "--package",
+            "env-probe-mcp@0.1.0",
+            "--config",
+            "probeApiBase=http://127.0.0.1:4201",
+            "--credential",
+            "telegram-cred-5461",
+        ],
+    )
+    .await?;
+    edit(home, &base, &["approve-launch", "probe-reg"]).await?;
+    let probe_reg_sync = edit(home, &base, &["sync", "probe-reg"]).await?;
+    assert_eq!(probe_reg_sync["instances"][0]["synced"], true);
+    edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "default",
+            "--connector",
+            "probe-reg",
+            "--tool",
+            "probe_env",
+        ],
+    )
+    .await?;
+
+    let probe_reg_call = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "probe-reg",
+                "probe_env",
+                "--agent",
+                "default",
+                "--args-json",
+                "{}",
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+        "probe-reg call probe_env",
+    )?;
+    let reg_sc = &probe_reg_call["structured_content"];
+    assert_eq!(reg_sc["probe_api_base"], "http://127.0.0.1:4201");
+    assert_eq!(
+        reg_sc["telegram_token_sha256"],
+        sha256_hex(tg_cred_secret.as_bytes()),
+        "Registry MCP must inject credentials.json value, overriding polluted parent TELEGRAM_BOT_TOKEN"
+    );
+    assert_eq!(reg_sc["sentinel_present"], false);
+    assert_eq!(reg_sc["github_token_present"], false);
+    assert_eq!(reg_sc["gh_token_present"], false);
+    assert_eq!(reg_sc["email_outbound_present"], false);
+    assert_eq!(reg_sc["smtp_host_present"], false);
+    assert_eq!(reg_sc["jmap_submit_present"], false);
+    let reg_env_keys: BTreeSet<String> = reg_sc["env_keys"]
+        .as_array()
+        .context("env_keys array")?
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    for forbidden in [
+        "HOLON_POLLUTED_SENTINEL_5461",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "FEISHU_APP_ID",
+        "FEISHU_APP_SECRET",
+        "EMAIL_USERNAME",
+        "EMAIL_PASSWORD",
+        "EMAIL_IMAP_HOST",
+        "EMAIL_OUTBOUND_ENABLED",
+        "EMAIL_OUTBOUND_POLICY",
+        "EMAIL_SMTP_HOST",
+        "EMAIL_SMTP_PORT",
+        "EMAIL_SMTP_USERNAME",
+        "EMAIL_SMTP_PASSWORD",
+        "EMAIL_SMTP_FROM",
+        "EMAIL_JMAP_SUBMIT",
+    ] {
+        assert!(
+            !reg_env_keys.contains(forbidden),
+            "polluted parent env var {forbidden} leaked into Registry MCP child: {reg_env_keys:?}"
+        );
+    }
+    let reg_tmpdir = reg_sc["tmpdir"].as_str().context("TMPDIR string")?;
+    assert!(
+        reg_tmpdir.starts_with(home.to_string_lossy().as_ref()),
+        "expected controlled TMPDIR under HOLON_HOME, got {reg_tmpdir}"
+    );
+
+    // 4. Anonymous Registry MCP with optional credential must NOT inherit parent GITHUB_TOKEN/GH_TOKEN.
+    edit(
+        home,
+        &base,
+        &["add", "probe-anon", "--package", "env-probe-anon-mcp@0.1.0"],
+    )
+    .await?;
+    edit(home, &base, &["approve-launch", "probe-anon"]).await?;
+    let probe_anon_sync = edit(home, &base, &["sync", "probe-anon"]).await?;
+    assert_eq!(probe_anon_sync["instances"][0]["synced"], true);
+    edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "default",
+            "--connector",
+            "probe-anon",
+            "--tool",
+            "probe_env",
+        ],
+    )
+    .await?;
+    let probe_anon_call = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "probe-anon",
+                "probe_env",
+                "--agent",
+                "default",
+                "--args-json",
+                "{}",
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+        "probe-anon call probe_env",
+    )?;
+    assert_eq!(
+        probe_anon_call["structured_content"]["github_token_present"],
+        false
+    );
+    assert_eq!(
+        probe_anon_call["structured_content"]["gh_token_present"],
+        false
+    );
+    assert_eq!(
+        probe_anon_call["structured_content"]["sentinel_present"],
+        false
+    );
+
+    // 5. Manual stdio MCP in the EXACT same polluted daemon preserves StdioEnvMode::Inherit.
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "probe-manual",
+            "--mcp-stdio",
+            &python_str,
+            "--arg",
+            &probe_script_str,
+        ],
+    )
+    .await?;
+    let probe_manual_sync = edit(home, &base, &["sync", "probe-manual"]).await?;
+    assert_eq!(probe_manual_sync["instances"][0]["synced"], true);
+    edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "default",
+            "--connector",
+            "probe-manual",
+            "--tool",
+            "probe_env",
+        ],
+    )
+    .await?;
+    let probe_manual_call = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "probe-manual",
+                "probe_env",
+                "--agent",
+                "default",
+                "--args-json",
+                "{}",
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?,
+        "probe-manual call probe_env",
+    )?;
+    assert_eq!(
+        probe_manual_call["structured_content"]["sentinel_present"], true,
+        "manual stdio MCP must preserve inherited env compatibility"
+    );
+
+    // 6. Missing required credentials/fields fail closed EVEN when parent env has same-named vars.
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "telegram-official",
+            "--package",
+            "agentinbox-telegram-mcp@0.1.0",
+        ],
+    )
+    .await?;
+    let tg_approve_missing = cli(
+        home,
+        &["config", "connector", "approve-launch", "telegram-official"],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(
+        !tg_approve_missing.status.success(),
+        "telegram approve-launch must fail without credential_profile even when TELEGRAM_BOT_TOKEN is in parent env"
+    );
+
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "feishu-official",
+            "--package",
+            "agentinbox-feishu-mcp@0.1.0",
+        ],
+    )
+    .await?;
+    let fs_approve_missing = cli(
+        home,
+        &["config", "connector", "approve-launch", "feishu-official"],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(
+        !fs_approve_missing.status.success(),
+        "feishu approve-launch must fail without credential_profile even when FEISHU_APP_ID/SECRET are in parent env"
+    );
+
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "feishu-official",
+            "--package",
+            "agentinbox-feishu-mcp@0.1.0",
+            "--credential",
+            "feishu-partial-cred",
+        ],
+    )
+    .await?;
+    let fs_approve_partial = cli(
+        home,
+        &["config", "connector", "approve-launch", "feishu-official"],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(
+        !fs_approve_partial.status.success(),
+        "feishu approve-launch must fail when fields.app_secret is missing"
+    );
+
+    // 7. Feishu enum validation accepts ONLY the two official API bases.
+    for bad_base in [
+        "feishuApiBase=http://127.0.0.1:9999",
+        "feishuApiBase=https://evil.example/open-apis",
+    ] {
+        let rejected = cli(
+            home,
+            &[
+                "config",
+                "connector",
+                "add",
+                "feishu-official",
+                "--package",
+                "agentinbox-feishu-mcp@0.1.0",
+                "--config",
+                bad_base,
+                "--credential",
+                "feishu-cred-5461",
+            ],
+            Some(Control::Authenticated(&base)),
+        )
+        .await?;
+        assert!(
+            !rejected.status.success(),
+            "feishu must reject non-enum base {bad_base}"
+        );
+    }
+
+    // 8. Valid Telegram & Feishu configurations (both CN default and Lark enum), zero secret leakage.
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "telegram-official",
+            "--package",
+            "agentinbox-telegram-mcp@0.1.0",
+            "--config",
+            "telegramApiBase=http://127.0.0.1:4202",
+            "--credential",
+            "telegram-cred-5461",
+        ],
+    )
+    .await?;
+    let tg_show = edit(home, &base, &["show", "telegram-official"]).await?;
+    assert_eq!(tg_show["launch_preview"]["command"], "npx");
+    assert_eq!(
+        tg_show["launch_preview"]["args"],
+        json!(["-y", "@holon-run/agentinbox-plugin-telegram@0.1.0"])
+    );
+    assert!(!serde_json::to_string(&tg_show)?.contains(tg_cred_secret));
+    assert_eq!(
+        edit(home, &base, &["approve-launch", "telegram-official"]).await?["allow_launch"],
+        true
+    );
+
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "feishu-official",
+            "--package",
+            "agentinbox-feishu-mcp@0.1.0",
+            "--config",
+            "feishuApiBase=https://open.larksuite.com/open-apis",
+            "--credential",
+            "feishu-cred-5461",
+        ],
+    )
+    .await?;
+    let fs_show = edit(home, &base, &["show", "feishu-official"]).await?;
+    assert_eq!(fs_show["launch_preview"]["command"], "npx");
+    assert_eq!(
+        fs_show["launch_preview"]["args"],
+        json!(["-y", "@holon-run/agentinbox-plugin-feishu@0.1.0"])
+    );
+    let fs_show_text = serde_json::to_string(&fs_show)?;
+    assert!(!fs_show_text.contains(feishu_app_secret));
+    assert!(!fs_show_text.contains(feishu_app_id));
+    assert_eq!(
+        edit(home, &base, &["approve-launch", "feishu-official"]).await?["allow_launch"],
+        true
+    );
+
+    let config_json_text = fs::read_to_string(home.join("config.json"))?;
+    assert!(!config_json_text.contains(tg_cred_secret));
+    assert!(!config_json_text.contains(feishu_app_secret));
+
+    // 9. Distinct launch failure diagnostics: missing host command vs offline/startup failure.
+    edit(
+        home,
+        &base,
+        &["add", "missing-cmd", "--package", "missing-cmd-mcp@0.1.0"],
+    )
+    .await?;
+    edit(home, &base, &["approve-launch", "missing-cmd"]).await?;
+    let missing_sync = edit(home, &base, &["sync", "missing-cmd"]).await?;
+    assert_eq!(missing_sync["instances"][0]["synced"], false);
+    edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "default",
+            "--connector",
+            "missing-cmd",
+            "--tool",
+            "probe_env",
+        ],
+    )
+    .await?;
+    let missing_call = cli(
+        home,
+        &[
+            "connector",
+            "call",
+            "missing-cmd",
+            "probe_env",
+            "--agent",
+            "default",
+            "--args-json",
+            "{}",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!missing_call.status.success());
+    let missing_err = String::from_utf8_lossy(&missing_call.stderr);
+    assert!(
+        missing_err.contains("not found or is not executable")
+            && missing_err.contains("mcp_runtime_tool_missing"),
+        "expected MissingCommand diagnostic, got: {missing_err}"
+    );
+
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "failing-launch",
+            "--package",
+            "failing-launch-mcp@0.1.0",
+        ],
+    )
+    .await?;
+    edit(home, &base, &["approve-launch", "failing-launch"]).await?;
+    let failing_sync = edit(home, &base, &["sync", "failing-launch"]).await?;
+    assert_eq!(failing_sync["instances"][0]["synced"], false);
+    edit(
+        home,
+        &base,
+        &[
+            "bind",
+            "--agent",
+            "default",
+            "--connector",
+            "failing-launch",
+            "--tool",
+            "probe_env",
+        ],
+    )
+    .await?;
+    let failing_call = cli(
+        home,
+        &[
+            "connector",
+            "call",
+            "failing-launch",
+            "probe_env",
+            "--agent",
+            "default",
+            "--args-json",
+            "{}",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!failing_call.status.success());
+    let failing_err = String::from_utf8_lossy(&failing_call.stderr);
+    assert!(
+        failing_err.contains("exited before completing the MCP handshake"),
+        "expected StartupOrDependencyFailed diagnostic, got: {failing_err}"
+    );
+
+    // 10. Daemon restart under the same polluted env still loads credentials.json + instance config.
+    catalog_handle.abort();
+    server.abort();
+    drop(host);
+    let restarted_workspace = tempfile::tempdir()?;
+    let mut restarted_cfg = config.config().clone();
+    restarted_cfg.workspace_dir = restarted_workspace.path().to_path_buf();
+    restarted_cfg.stored_config =
+        holon::config::load_persisted_config_at(&home.join("config.json"))?;
+    let (_host2, base2, server2) = spawn_server_with_config(restarted_cfg).await?;
+
+    let restarted_call = success(
+        cli(
+            home,
+            &[
+                "connector",
+                "call",
+                "probe-reg",
+                "probe_env",
+                "--agent",
+                "default",
+                "--args-json",
+                "{}",
+            ],
+            Some(Control::Authenticated(&base2)),
+        )
+        .await?,
+        "probe-reg call after restart under polluted env",
+    )?;
+    assert_eq!(
+        restarted_call["structured_content"]["telegram_token_sha256"],
+        sha256_hex(tg_cred_secret.as_bytes())
+    );
+    assert_eq!(
+        restarted_call["structured_content"]["probe_api_base"],
+        "http://127.0.0.1:4201"
+    );
+    assert_eq!(
+        restarted_call["structured_content"]["sentinel_present"],
+        false
+    );
+
+    server2.abort();
+    Ok(())
+}

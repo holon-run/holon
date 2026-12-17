@@ -21,7 +21,7 @@ use std::{
 use tokio::sync::Mutex as AsyncMutex;
 use uxc_mcp::{
     CredentialError, CredentialProvider, ManagedCredentials, McpClient, McpConnectOptions,
-    McpEndpoint, McpError, McpHttpAuth, McpTimeouts,
+    McpEndpoint, McpError, McpHttpAuth, McpTimeouts, StdioEnvMode,
 };
 
 const OAUTH_REFRESH_SKEW_SECONDS: i64 = 60;
@@ -697,8 +697,22 @@ pub(crate) async fn build_connect_options_with_fingerprint(
         }
     };
 
+    // Registry MCP stdio packages launch from a clean subprocess environment
+    // (base platform allowlist + controlled temp dir + declared config/credential
+    // env mappings only). Manual stdio connectors preserve inherited env behavior.
+    let stdio_env = if matches!(
+        installation.transport,
+        ConnectorTransportConfigFile::Package { .. }
+    ) {
+        StdioEnvMode::Clean
+    } else {
+        StdioEnvMode::Inherit
+    };
+
     Ok((
-        McpConnectOptions { endpoint, timeouts },
+        McpConnectOptions::new(endpoint)
+            .with_timeouts(timeouts)
+            .with_stdio_env(stdio_env),
         credential_fingerprint,
     ))
 }

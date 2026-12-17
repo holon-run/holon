@@ -107,7 +107,12 @@ pub struct ValidatedExclusiveSource {
 /// connector installation. Never trusts plugin self-reporting or connector aliases.
 pub fn derive_trusted_provider_id(installation: &ConnectorInstanceConfigFile) -> Option<String> {
     match &installation.transport {
-        ConnectorTransportConfigFile::Package { id, .. } => Some(id.clone()),
+        ConnectorTransportConfigFile::Package { id, .. } => Some(match id.as_str() {
+            "agentinbox-telegram-mcp" => "telegram-mcp".to_owned(),
+            "agentinbox-feishu-mcp" => "feishu-mcp".to_owned(),
+            "agentinbox-github-mcp" => "github-mcp".to_owned(),
+            other => other.to_owned(),
+        }),
         ConnectorTransportConfigFile::Stdio { program, .. } => {
             let basename = Path::new(program).file_name()?.to_str()?;
             match basename {
