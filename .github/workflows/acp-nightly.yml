@@ -76,6 +76,9 @@ jobs:
       # no build reads. The build step links an exact, complete restore into
       # its view; a miss, an unavailable cache service or an incomplete
       # restore never leaves that directory and it compiles cold.
+      # The save step archives the same list: actions/cache derives the entry
+      # version from the restore and save `path` lists and extracts archive
+      # entries where they were stored relative to the workspace.
       - name: Restore the ACP nightly Rust dependency cache
         if: steps.toolchain.outcome == 'success' && steps.toolchain.outputs.cache_key != ''
         id: cache
@@ -101,19 +104,21 @@ jobs:
         run: python3 scripts/acp_nightly.py build
       # Saved only after the locked build and exact discovery succeed, before
       # the credential is injected, so an authentication FAIL still prewarms.
-      # A save failure is visible on this step and never replaces a verdict.
+      # The build step links the dependency files into the same directory the
+      # restore step reads; a save failure is visible on this step and never
+      # replaces a verdict.
       - name: Save the ACP nightly Rust dependency cache
         if: steps.build.outputs.ready == 'true' && steps.build.outputs.cacheable == 'true' && steps.cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/debug/deps
-            target/debug/build
-            target/debug/.fingerprint
-            target/acp-nightly-cache.json
+            target/acp-nightly-restore/registry
+            target/acp-nightly-restore/git
+            target/acp-nightly-restore/deps
+            target/acp-nightly-restore/build
+            target/acp-nightly-restore/.fingerprint
+            target/acp-nightly-restore/acp-nightly-cache.json
           key: ${{ steps.toolchain.outputs.cache_key }}
       - name: Run existing ACP smoke test once
         if: success() && steps.build.outputs.ready == 'true'

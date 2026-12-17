@@ -57,20 +57,22 @@ PREPARE_STEPS = (
     "Build and discover the exact ACP smoke test",
 )
 # A workflow-scoped cache of third-party Rust dependencies only. One exact
-# key: an incomplete or foreign restore is discarded, never executed.
+# key: an incomplete or foreign restore is discarded, never executed. Both
+# cache actions read and write the same directory, which no build reads:
+# actions/cache derives the entry version from the restore and save `path`
+# lists and extracts archive entries where they were stored relative to the
+# workspace, so differing lists never match and anything else would unpack
+# into the build's own directories.
 CACHE_PREFIX = "acp-nightly-rust-deps-v1"
 CACHE_RESTORE_STEP = "Restore the ACP nightly Rust dependency cache"
 CACHE_SAVE_STEP = "Save the ACP nightly Rust dependency cache"
 CACHE_ACTION_SHA = "0057852bfaa89a56745cba8c7296529d2fc39830"  # actions/cache v4.3.0
-CACHE_PATHS = (
-    "~/.cargo/registry", "~/.cargo/git", "target/debug/deps", "target/debug/build",
-    "target/debug/.fingerprint", "target/acp-nightly-cache.json",
-)
 CACHE_MANIFEST = "target/acp-nightly-cache.json"
-# The restore action extracts into a directory no build reads. Only an exact,
-# complete restore is linked from there into the build's view; anything else
-# never leaves it, so a miss or a partial restore builds cold without deleting
-# anything in the checkout or the shared Cargo directories.
+# The save action archives this directory no build reads, after the build
+# linked the dependency files into it; the restore action extracts there. Only
+# an exact, complete restore is linked from it into the build's view; anything
+# else never leaves it, so a miss or a partial restore builds cold without
+# deleting anything in the checkout or the shared Cargo directories.
 CACHE_RESTORE_DIR = "target/acp-nightly-restore"
 CACHE_ENTRIES = ("registry", "git", "deps", "build", ".fingerprint", "acp-nightly-cache.json")
 CACHE_RESTORE_PATHS = tuple(f"{CACHE_RESTORE_DIR}/{name}" for name in CACHE_ENTRIES)
@@ -498,6 +500,7 @@ def cache_restore(key, hit, staging, root=ROOT, home=None):
     """
     if hit != "true":
         # Nothing was restored, so there is nothing partial to execute.
+        shutil.rmtree((root / CACHE_RESTORE_DIR).resolve(), ignore_errors=True)
         return None
     area = (root / CACHE_RESTORE_DIR).resolve()
     if not staging or Path(staging).resolve() != area:
@@ -508,16 +511,17 @@ def cache_restore(key, hit, staging, root=ROOT, home=None):
     try:
         verified = []
         if manifest.is_file():
-            data = json.loads(manifest.read_text(encoding="utf-8"))
-            files = data["files"]
-            if data["key"] != key or not key or not isinstance(files, list) or not files:
-                raise ValueError("foreign manifest")
-            for prefix, relative, size in files:
-                path = cache_staged(prefix, relative, area)
-                if (path is None or ".." in Path(relative).parts or type(size) is not int
-                        or not path.is_file() or path.is_symlink() or path.stat().st_size != size):
-                    raise ValueError("incomplete restore")
-                verified.append((path, cache_base(prefix, root, home) / relative, size))
+            if not manifest.is_symlink():
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                files = data["files"]
+                if data["key"] != key or not key or not isinstance(files, list) or not files:
+                    raise ValueError("foreign manifest")
+                for prefix, relative, size in files:
+                    path = cache_staged(prefix, relative, area)
+                    if (path is None or ".." in Path(relative).parts or type(size) is not int
+                            or not path.is_file() or path.is_symlink() or path.stat().st_size != size):
+                        raise ValueError("incomplete restore")
+                    verified.append((path, cache_base(prefix, root, home) / relative, size))
         present = {Path(current) / name for current, _, names in os.walk(area) for name in names}
         if not verified or present != {path for path, _, _ in verified} | {manifest}:
             raise ValueError("incomplete restore")
@@ -584,6 +588,34 @@ def write_manifest(key, root=ROOT, home=None):
     return len(files), total
 
 
+def cache_stage(root=ROOT, home=None):
+    """Link every cached file into the directory the save action archives.
+
+    Return (files, bytes). Any problem leaves nothing to archive, so the save
+    step is skipped and a later restore of this key simply misses.
+    """
+    area = (root / CACHE_RESTORE_DIR).resolve()
+    shutil.rmtree(area, ignore_errors=True)
+    files, total = [], 0
+    for prefix, directories in cache_roots(root, home).items():
+        base = cache_base(prefix, root, home)
+        for directory in directories:
+            for current, _, names in os.walk(directory):
+                for name in names:
+                    path = Path(current) / name
+                    if path.is_symlink():
+                        continue
+                    files.append((path, cache_staged(prefix, str(path.relative_to(base)), area), path.stat().st_size))
+    try:
+        for source, target, _ in files:
+            cache_link(source, target)
+        cache_link(root / CACHE_MANIFEST, area / Path(CACHE_MANIFEST).name)
+    except OSError:
+        shutil.rmtree(area, ignore_errors=True)
+        raise
+    return len(files), sum(size for _, _, size in files)
+
+
 def cache_prepare_save(key, binary, scratch, root=ROOT, home=None):
     """Return (test path, evidence or None). Cache problems never fail here."""
     # Only third-party dependency artifacts are saved; the discovered test is
@@ -605,7 +637,8 @@ def cache_prepare_save(key, binary, scratch, root=ROOT, home=None):
         # From here the original may be pruned; the smoke runs the held copy.
         test = held
         removed = prune_local(root, local_packages(root))
-        count, total = write_manifest(key, root, home)
+        write_manifest(key, root, home)
+        count, total = cache_stage(root, home)
     except CheckFailure as exc:
         cache_progress("prepare-failed", kind=exc.diagnostic["kind"])
         return test, None

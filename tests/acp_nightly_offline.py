@@ -469,6 +469,33 @@ def cache_contract(directory):
     for _, relative, size in manifest["files"]:
         assert ".." not in Path(relative).parts and type(size) is int and size > 0
 
+    # The save action archives the staged directory and nothing else: exactly
+    # the listed files and the manifest, each at its place in the area.
+    area = root / nightly.CACHE_RESTORE_DIR
+    staged = {Path(current) / name for current, _, names in os.walk(area) for name in names}
+    assert staged == {area / "acp-nightly-cache.json"} | {
+        nightly.cache_staged(prefix, relative, area) for prefix, relative, _ in manifest["files"]}
+    assert (area / "acp-nightly-cache.json").read_text() == saved_manifest[0]
+    assert not (root / nightly.CACHE_RESTORE_DIR / "deps/holon_runtime-0123456789abcdef").exists()
+    # Archiving that directory as the action does and extracting it into a
+    # clean checkout puts every entry back in the area; the restore then
+    # republishes exactly the saved files into the build's view.
+    for path in files:
+        path.unlink(missing_ok=True)
+    shutil.rmtree(root / "target/debug/incremental")
+    archive = scratch / "cache.tar"
+    with tarfile.open(archive, "w") as bundle:
+        bundle.add(area, arcname=nightly.CACHE_RESTORE_DIR)
+    shutil.rmtree(area)
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(root)
+    assert {Path(current) / name for current, _, names in os.walk(area) for name in names} == staged
+    assert nightly.cache_restore(key, "true", str(area), root, home) == (5, manifest["bytes"])
+    assert not area.exists()
+    restored = {nightly.cache_base(prefix, root, home) / relative for prefix, relative, _ in manifest["files"]}
+    for path, content in files.items():
+        assert (path.read_bytes() if path in restored else not path.exists()) == (content if path in restored else True)
+
     # The build only sees an exact, complete restore, linked in from the area
     # the restore action extracts into. Anything else stays a cold checkout.
     area = root / nightly.CACHE_RESTORE_DIR
@@ -544,6 +571,7 @@ def cache_contract(directory):
         "unlisted leftover": lambda: (area / "deps/librogue-0123456789abcdef.rlib").write_bytes(b"unverified"),
         "symlinked entry": lambda: ((area / serde).unlink(), (area / serde).symlink_to(root / "Cargo.lock")),
         "missing manifest": lambda: (area / "acp-nightly-cache.json").unlink(),
+        "symlinked manifest": lambda: ((area / "acp-nightly-cache.json").unlink(), (area / "acp-nightly-cache.json").symlink_to(root / "Cargo.lock")),
         "malformed manifest": lambda: (area / "acp-nightly-cache.json").write_text("{"),
         "empty manifest": lambda: (area / "acp-nightly-cache.json").write_text(nightly.render({"key": key, "files": [], "bytes": 0})),
         "wrong key": lambda: (area / "acp-nightly-cache.json").write_text(nightly.render({"key": "acp-nightly-rust-deps-v1-other", "files": manifest["files"], "bytes": manifest["bytes"]})),
@@ -738,26 +766,25 @@ def workflow_contract(directory):
         assert f"id: {step_id}\n" in step and f"if: {condition}\n" in step
         assert "ACP_NIGHTLY_PREPARE_DIR: ${{ steps.download.outputs.directory }}" in step
     action = f"actions/cache/{{}}@{nightly.CACHE_ACTION_SHA} # v4.3.0"
-    paths = "".join(f"            {path}\n" for path in nightly.CACHE_PATHS)
     staging = "".join(f"            {path}\n" for path in nightly.CACHE_RESTORE_PATHS)
     key = "          key: ${{ steps.toolchain.outputs.cache_key }}\n"
     assert ("if: steps.toolchain.outcome == 'success' && steps.toolchain.outputs.cache_key != ''\n"
             "        id: cache\n        continue-on-error: true\n"
             f"        uses: {action.format('restore')}\n        with:\n          path: |\n"
             + staging + key) in restore
-    # The restore extracts where no build reads; only the build step links a
-    # verified restore into the checkout and the Cargo directories.
+    # Both actions use the same list: it selects the cache entry version and
+    # is where the archive entries are stored and extracted, a directory no
+    # build reads. Only the build step links a verified restore into the
+    # checkout and the Cargo directories, or stages a verified save out of them.
     assert nightly.CACHE_RESTORE_PATHS == tuple(f"target/acp-nightly-restore/{name}" for name in (
         "registry", "git", "deps", "build", ".fingerprint", "acp-nightly-cache.json"))
-    # The save still archives the build's own directories.
-    assert "~/.cargo/registry" in paths and "target/debug/deps" in paths
-    assert "target/debug" not in restore and "~/" not in restore and nightly.CACHE_RESTORE_DIR not in save
+    assert "target/debug" not in restore + save and "~/" not in restore + save
     assert f"\n          {nightly.CACHE_DIR_ENV}: ${{{{ github.workspace }}}}/{nightly.CACHE_RESTORE_DIR}\n" in build
     assert "restore-keys" not in workflow and "secret" not in restore + save
     assert ("if: steps.build.outputs.ready == 'true' && steps.build.outputs.cacheable == 'true' "
             "&& steps.cache.outputs.cache-hit != 'true'\n        continue-on-error: true\n"
             f"        uses: {action.format('save')}\n        with:\n          path: |\n"
-            + paths + key) in save
+            + staging + key) in save
     assert "id: build\n" in build
     assert "\n          ACP_NIGHTLY_CACHE_KEY: ${{ steps.toolchain.outputs.cache_key }}\n" \
         "          ACP_NIGHTLY_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}\n" in build
