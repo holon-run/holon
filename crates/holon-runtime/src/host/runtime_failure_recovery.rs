@@ -9,9 +9,12 @@ impl RuntimeHost {
             return;
         };
         let host = self.clone();
-        let handle = tokio::spawn(async move {
-            host.run_runtime_recovery_coordinator(receiver).await;
-        });
+        let handle = tokio::spawn(
+            async move {
+                host.run_runtime_recovery_coordinator(receiver).await;
+            }
+            .with_current_subscriber(),
+        );
         *self.inner.runtime_recovery_handle.lock().unwrap() = Some(handle);
     }
 
@@ -34,9 +37,12 @@ impl RuntimeHost {
                 Some(notice) = receiver.recv() => {
                     if self.claim_runtime_recovery(&notice).await {
                         let host = self.clone();
-                        recoveries.spawn(async move {
-                            host.recover_runtime_after_failure(notice).await;
-                        });
+                        recoveries.spawn(
+                            async move {
+                                host.recover_runtime_after_failure(notice).await;
+                            }
+                            .with_current_subscriber(),
+                        );
                     }
                 }
                 Some(result) = recoveries.join_next(), if !recoveries.is_empty() => {
@@ -234,10 +240,15 @@ impl RuntimeHost {
                 {
                     Ok(runtime) => runtime,
                     Err(error) => {
+                        let descriptor = describe_runtime_error(&error);
                         tracing::warn!(
-                            agent_id = notice.agent_id,
+                            agent_id = %notice.agent_id,
+                            generation,
                             attempt,
-                            error = %error,
+                            phase = "activation",
+                            code = %descriptor.code,
+                            retryable = descriptor.retryable,
+                            error = %descriptor.operator_message,
                             "runtime automatic recovery activation failed"
                         );
                         continue;
@@ -304,10 +315,13 @@ impl RuntimeHost {
                 Err(error) => {
                     let descriptor = describe_runtime_error(&error);
                     tracing::warn!(
-                        agent_id = notice.agent_id,
+                        agent_id = %notice.agent_id,
+                        generation,
                         attempt,
+                        phase = "bootstrap",
+                        code = %descriptor.code,
                         retryable = descriptor.retryable,
-                        error = %error,
+                        error = %descriptor.operator_message,
                         "runtime automatic recovery bootstrap failed"
                     );
                     if !descriptor.retryable {

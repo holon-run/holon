@@ -353,8 +353,8 @@ const SUBAGENT_AGENT_PREFIX: &str = "subagent_";
 const HOST_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 #[cfg(test)]
 const HOST_SHUTDOWN_GRACE: Duration = Duration::from_millis(50);
-#[cfg(not(test))]
-const RUNTIME_RECOVERY_BACKOFF: &[Duration] = &[
+#[cfg_attr(test, allow(dead_code))]
+const PRODUCTION_RUNTIME_RECOVERY_BACKOFF: &[Duration] = &[
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(5),
@@ -362,6 +362,8 @@ const RUNTIME_RECOVERY_BACKOFF: &[Duration] = &[
     Duration::from_secs(30),
     Duration::from_secs(60),
 ];
+#[cfg(not(test))]
+const RUNTIME_RECOVERY_BACKOFF: &[Duration] = PRODUCTION_RUNTIME_RECOVERY_BACKOFF;
 #[cfg(test)]
 const RUNTIME_RECOVERY_BACKOFF: &[Duration] = &[
     Duration::from_millis(10),
@@ -465,6 +467,9 @@ pub(crate) struct HostInner {
     >,
     #[cfg(test)]
     clock_recovery_dispatch_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
+    #[cfg(test)]
+    bootstrap_inactive_queue_before_commit_hooks:
+        Mutex<BTreeMap<String, crate::runtime::BootstrapInactiveQueueBeforeCommitHook>>,
     #[cfg(test)]
     startup_recovery_agent_timeout_override: Mutex<Option<std::time::Duration>>,
     #[cfg(any(
@@ -608,6 +613,7 @@ impl AgentEntry {
             || reason == RuntimeActivationReason::OperatorQuarantineRetry)
             && !self.task.is_finished()
             && self.runtime.accepts_execution_admission()
+            && !self.runtime.bootstrap_failed()
             && matches!(
                 *self.phase.borrow(),
                 AgentRuntimePhase::Bootstrapping | AgentRuntimePhase::Running
@@ -1320,6 +1326,26 @@ impl RuntimeHost {
             .lock()
             .unwrap()
             .insert(agent_id.to_owned(), gate);
+    }
+
+    pub(crate) fn set_bootstrap_inactive_queue_before_commit_hook_for_test(
+        &self,
+        agent_id: &str,
+        hook: Option<crate::runtime::BootstrapInactiveQueueBeforeCommitHook>,
+    ) {
+        let mut hooks = self
+            .inner
+            .bootstrap_inactive_queue_before_commit_hooks
+            .lock()
+            .unwrap();
+        match hook {
+            Some(hook) => {
+                hooks.insert(agent_id.to_owned(), hook);
+            }
+            None => {
+                hooks.remove(agent_id);
+            }
+        }
     }
 }
 

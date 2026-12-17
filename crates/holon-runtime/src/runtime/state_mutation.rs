@@ -1640,7 +1640,8 @@ impl RuntimeMutation {
             })?;
             return prepared.with_stopped_provider_pause_memory(memory);
         }
-        self.runtime.attach_dispatch_memory_with_binding(prepared, |tx, prepared| {
+        let mut expected_inactive_binding = None;
+        let prepared = self.runtime.attach_dispatch_memory_with_binding(prepared, |tx, prepared| {
             if let Some(turn_id) = prepared.actual_memory_terminal_turn_id() {
                 if let Some(source) = prepared
                     .claim_only_queue_terminal_source(self.committed_state())
@@ -1660,25 +1661,28 @@ impl RuntimeMutation {
                     return Ok(None);
                 }
                 load_dispatch_memory_binding_by_turn_tx(tx, &scope, turn_id)
-            } else if let Some(turn_id) = prepared
-                .inactive_queue_memory_turn_id(self.committed_state())
+            } else if let Some(expected) = prepared
+                .inactive_queue_memory_binding(self.committed_state())
                 .filter(|_| self.current_run_abort.is_none())
             {
                 // Bootstrap has no physical producer. Ordinary business
                 // commands still require their exact live run below.
-                let state = self.committed_state();
-                let unchanged: bool = tx.query_row(
-                    "SELECT payload_json=?2 FROM agent_states WHERE agent_id=?1",
-                    rusqlite::params![scope.agent_id, serde_json::to_string(state)?],
-                    |row| row.get(0),
-                )?;
-                anyhow::ensure!(unchanged, "bootstrap memory original State changed");
-                load_dispatch_memory_binding_by_turn_tx(tx, &scope, turn_id)
+                // Capture the expected execution binding from the interrupted
+                // state here and validate it inside the commit transaction
+                // before any queue or memory write.
+                let binding =
+                    load_dispatch_memory_binding_by_turn_tx(tx, &scope, &expected.turn_id)?;
+                expected_inactive_binding = Some(expected);
+                Ok(binding)
             } else {
                 // Work and Focus candidates may already change fields. The
                 // original published State, never that candidate, locates the seed.
                 load_dispatch_memory_binding_tx(tx, &scope, self.committed_state())
             }
+        })?;
+        Ok(match expected_inactive_binding {
+            Some(expected) => prepared.with_inactive_queue_execution_binding(expected),
+            None => prepared,
         })
     }
 
@@ -1705,6 +1709,13 @@ impl RuntimeMutation {
         let prepared = prepared.with_scope_group(scopes)?;
         self.validate_initial_readonly_stop(&prepared)?;
         let prepared = self.attach_actual_dispatch_memory(prepared)?;
+        #[cfg(test)]
+        if prepared.has_inactive_queue_execution_binding() {
+            self.runtime
+                .run_bootstrap_inactive_queue_before_commit_hook_for_test(
+                    &self.input_evidence_scope(),
+                )?;
+        }
         let mut supplemental_task_bases =
             crate::runtime_db::transitions::PreparedTaskBaselines::default();
         let retry_candidate =
@@ -4289,6 +4300,11 @@ mod context_preparation_tests;
 #[cfg(test)]
 #[path = "state_mutation/dispatch_memory_auto_tests.rs"]
 mod dispatch_memory_auto_tests;
+
+#[cfg(holon_lib_test_shard = "a")]
+#[cfg(test)]
+#[path = "state_mutation/bootstrap_inactive_queue_memory_tests.rs"]
+mod bootstrap_inactive_queue_memory_tests;
 
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]

@@ -294,7 +294,9 @@ impl RuntimeHost {
                     return Ok(entry.runtime.clone());
                 }
                 if !entry.task.is_finished()
+                    && *entry.phase.borrow() != AgentRuntimePhase::Terminated
                     && (*entry.phase.borrow() == AgentRuntimePhase::FailedCleaning
+                        || entry.runtime.bootstrap_failed()
                         || !entry.runtime.accepts_execution_admission())
                 {
                     failed_runtime_phase = Some(entry.phase.clone());
@@ -581,6 +583,17 @@ impl RuntimeHost {
             .cloned()
         {
             runtime.set_clock_recovery_dispatch_gate_for_test(gate);
+        }
+        #[cfg(test)]
+        if let Some(hook) = self
+            .inner
+            .bootstrap_inactive_queue_before_commit_hooks
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .cloned()
+        {
+            runtime.set_bootstrap_inactive_queue_before_commit_hook_for_test(Some(hook));
         }
         runtime.enable_memory_index_notify(self.inner.memory_index_notify.clone());
         let (phase_tx, phase_rx) = watch::channel(AgentRuntimePhase::Bootstrapping);
