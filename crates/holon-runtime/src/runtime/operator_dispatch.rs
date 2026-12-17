@@ -243,6 +243,15 @@ impl RuntimeHandle {
         let (operator_binding_id, operator_reply_route_id) =
             Self::operator_transport_from_message(message);
         let current_input_notice = dispatch.and_then(|dispatch| dispatch.current_input_notice);
+        let acp_binding = self.acp_driver_binding().await?;
+        let prior_acp_recovery_summary = if acp_binding.is_some() {
+            // `begin_*_turn` clears `state.last_turn_terminal` before the ACP
+            // driver runs; capture the previous assistant summary first so a
+            // rotated ACP session still receives its bounded handoff.
+            super::acp::bounded_recovery_summary(&self.agent_state().await?)
+        } else {
+            None
+        };
         let (dispatch_turn_id, _) = if let Some(dispatch) = dispatch {
             self.begin_dispatch_turn(
                 message,
@@ -261,12 +270,13 @@ impl RuntimeHandle {
             )
             .await?
         };
-        if let Some(binding) = self.acp_driver_binding().await? {
+        if let Some(binding) = acp_binding {
             return Box::pin(self.settle_acp_interactive_turn(
                 message,
                 &binding,
                 trace_context.as_ref(),
                 current_input_notice,
+                prior_acp_recovery_summary,
             ))
             .await;
         }
@@ -572,6 +582,7 @@ impl RuntimeHandle {
         binding: &super::acp::AcpDriverBinding,
         trace_context: Option<&crate::observability::TraceContext>,
         current_input_notice: Option<CurrentInputNotice>,
+        prior_recovery_summary: Option<String>,
     ) -> Result<TurnTerminalTransition> {
         let started = std::time::Instant::now();
         let prompt = super::message_dispatch::message_text(&message.body);
@@ -596,7 +607,8 @@ impl RuntimeHandle {
             state.current_turn_work_item_id.as_deref(),
             state.current_work_item_id.as_deref(),
             message.effective_authority_class(),
-        )?;
+        )?
+        .with_prior_recovery_summary(prior_recovery_summary);
         let abort = self.current_run_abort_token().await;
         let cancel = abort
             .as_ref()
