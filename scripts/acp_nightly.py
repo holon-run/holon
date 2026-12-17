@@ -56,6 +56,20 @@ PREPARE_STEPS = (
     "Prepare the Rust toolchain",
     "Build and discover the exact ACP smoke test",
 )
+# A workflow-scoped cache of third-party Rust dependencies only. One exact
+# key: an incomplete or foreign restore is discarded, never executed.
+CACHE_PREFIX = "acp-nightly-rust-deps-v1"
+CACHE_RESTORE_STEP = "Restore the ACP nightly Rust dependency cache"
+CACHE_SAVE_STEP = "Save the ACP nightly Rust dependency cache"
+CACHE_ACTION_SHA = "0057852bfaa89a56745cba8c7296529d2fc39830"  # actions/cache v4.3.0
+CACHE_PATHS = (
+    "~/.cargo/registry", "~/.cargo/git", "target/debug/deps", "target/debug/build",
+    "target/debug/.fingerprint", "target/acp-nightly-cache.json",
+)
+CACHE_MANIFEST = "target/acp-nightly-cache.json"
+CACHE_ENV = ("ACP_NIGHTLY_CACHE_KEY", "ACP_NIGHTLY_CACHE_HIT")
+DEP_HASH = r"[0-9a-f]{16}"
+CRATE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Never copy stderr into the report, even after masking known environment values.
 # A command can print credentials the script does not know about.
 STDERR_CAUSES = (
@@ -173,11 +187,13 @@ def public_argv(command):
         MANIFEST, PACKAGE, *NO_PRIVS, "--version", "rustup", "update", "stable",
         "--no-self-update", "cargo", "test", "--locked", "--manifest-path",
         "--lib", "--no-run", "--message-format=json", "--list", "--exact", TEST,
+        "rustc", "-vV", "cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--manifest-path",
         str(INSTALL), str(INSTALL / "agy"), str(INSTALL / "acp_nightly_agy.sh"),
     }
     relative = {
         str(ROOT / "scripts/acp_nightly_agy.sh"): "scripts/acp_nightly_agy.sh",
         str(CRATE / "Cargo.toml"): "crates/holon-runtime/Cargo.toml",
+        str(ROOT / "Cargo.lock"): "Cargo.lock",
     }
     return [arg if arg in public else relative.get(arg, "[redacted]")
             for arg in map(os.fspath, command[:MAX_REPORTED_ARGS])]
@@ -394,6 +410,157 @@ def compiled_test(deadline):
     return artifacts.binaries[0]
 
 
+def cache_progress(event, **fields):
+    print(f"acp-nightly cache {event} {render(fields)}", file=sys.stderr, flush=True)
+
+
+def cache_key(deadline):
+    # Platform, host, toolchain, compile configuration and lock file each
+    # isolate the artifacts; a key never depends on the workspace sources.
+    lines = check(["rustc", "-vV"], cwd=ROOT, stdout=subprocess.PIPE,
+                  timeout=remaining(deadline, 15)).stdout.decode().splitlines()
+    facts = dict(line.split(": ", 1) for line in lines if ": " in line)
+    lock = hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest()[:16]
+    debug = os.environ.get("CARGO_PROFILE_TEST_DEBUG", "")
+    incremental = os.environ.get("CARGO_INCREMENTAL", "")
+    if not (re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9a-z.]+)?", facts.get("release", ""))
+            and re.fullmatch(r"[0-9a-f]{7,40}", facts.get("commit-hash", ""))
+            and re.fullmatch(r"[A-Za-z0-9_.-]+", facts.get("host", ""))
+            and re.fullmatch(r"[0-9a-z-]*", debug) and re.fullmatch(r"[0-9a-z-]*", incremental)):
+        raise ValueError("unrecognized toolchain or configuration")
+    environment = sorted((name, value) for name, value in os.environ.items()
+                         if name.startswith("CARGO_PROFILE_")
+                         or name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"))
+    config = hashlib.sha256(render(environment).encode()).hexdigest()[:16]
+    return (f"{CACHE_PREFIX}-{facts['host']}-rustc{facts['release']}-{facts['commit-hash'][:12]}"
+            f"-lock{lock}-testdebug{debug or 'default'}-incremental{incremental or 'default'}-config{config}")
+
+
+def cache_roots(root=ROOT, home=None):
+    # Prefixes keep the manifest independent of the checkout and home paths.
+    home = Path.home() if home is None else Path(home)
+    return {"root": (root / "target/debug/deps", root / "target/debug/build", root / "target/debug/.fingerprint"),
+            "home": (home / ".cargo/registry", home / ".cargo/git")}
+
+
+def cache_base(prefix, root, home):
+    if prefix == "root":
+        return root
+    if prefix == "home":
+        return Path.home() if home is None else Path(home)
+    raise ValueError("unknown manifest prefix")
+
+
+def cache_restore(key, hit, root=ROOT, home=None):
+    """Return (files, bytes) of an exact, complete restore; otherwise None."""
+    manifest = root / CACHE_MANIFEST
+    if hit != "true" or not manifest.is_file():
+        # Nothing was restored, so there is nothing partial to execute.
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        count = total = 0
+        if data["key"] != key or not key or not isinstance(data["files"], list):
+            raise ValueError("foreign manifest")
+        for prefix, relative, size in data["files"]:
+            path = cache_base(prefix, root, home) / relative
+            if (".." in Path(relative).parts or type(size) is not int
+                    or not path.is_file() or path.stat().st_size != size):
+                raise ValueError("incomplete restore")
+            count += 1
+            total += size
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, RecursionError):
+        try:
+            manifest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        shutil.rmtree(root / "target/debug", ignore_errors=True)
+        return None
+    return count, total
+
+
+def local_packages(root):
+    # Path crates have no registry or git source; they are never cached.
+    result = check(["cargo", "metadata", "--locked", "--offline", "--format-version", "1",
+                    "--manifest-path", str(root / CRATE.relative_to(ROOT) / "Cargo.toml")],
+                   cwd=root, stdout=subprocess.PIPE, timeout=120)
+    packages = json.loads(result.stdout)["packages"]
+    names = [package["name"] for package in packages if package.get("source") is None]
+    if not names or not all(isinstance(name, str) and CRATE_NAME.fullmatch(name.replace("-", "_")) for name in names):
+        raise ValueError("unrecognized local packages")
+    return names
+
+
+def prune_local(root, packages):
+    # Local crate artifacts, including the discovered test executable, are never
+    # cached; only third-party dependency artifacts remain.
+    removed = 0
+    for package in packages:
+        for directory, pattern in (("deps", rf"(?:lib)?{re.escape(package.replace('-', '_'))}-{DEP_HASH}"),
+                                   ("build", rf"{re.escape(package)}-{DEP_HASH}"),
+                                   (".fingerprint", rf"{re.escape(package)}-{DEP_HASH}")):
+            for path in (root / "target/debug" / directory).glob("*"):
+                if re.match(pattern, path.name):
+                    if path.is_dir() and not path.is_symlink():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
+                    removed += 1
+    return removed
+
+
+def write_manifest(key, root=ROOT, home=None):
+    files, total = [], 0
+    for prefix, directories in cache_roots(root, home).items():
+        base = cache_base(prefix, root, home)
+        for directory in directories:
+            for current, _, names in os.walk(directory):
+                for name in names:
+                    path = Path(current) / name
+                    if path.is_symlink():
+                        continue
+                    size = path.stat().st_size
+                    files.append([prefix, str(path.relative_to(base)), size])
+                    total += size
+    files.sort()
+    manifest = root / CACHE_MANIFEST
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(render({"key": key, "files": files, "bytes": total}), encoding="utf-8")
+    return len(files), total
+
+
+def cache_prepare_save(key, binary, scratch, root=ROOT, home=None):
+    """Return (test path, evidence or None). Cache problems never fail here."""
+    # Only third-party dependency artifacts are saved; the discovered test is
+    # moved out of the pruned tree first, and the smoke runs that copy.
+    if not key.startswith(CACHE_PREFIX):
+        return binary, None
+    test, held, started = binary, scratch / binary.name, time.monotonic()
+    try:
+        try:
+            os.link(binary, held)
+            method = "link"
+        except OSError:
+            try:
+                shutil.copy2(binary, held)
+            except OSError:
+                held.unlink(missing_ok=True)
+                raise
+            method = "copy"
+        # From here the original may be pruned; the smoke runs the held copy.
+        test = held
+        removed = prune_local(root, local_packages(root))
+        count, total = write_manifest(key, root, home)
+    except CheckFailure as exc:
+        cache_progress("prepare-failed", kind=exc.diagnostic["kind"])
+        return test, None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        cache_progress("prepare-failed", kind="cache_error")
+        return test, None
+    return test, {"method": method, "pruned": removed, "files": count, "bytes": total,
+                  "elapsed_ms": int((time.monotonic() - started) * 1000)}
+
+
 def prepare(sha, command, scratch=None):
     stage, actual = "prepare_state", None
 
@@ -460,7 +627,17 @@ def prepare(sha, command, scratch=None):
                 stage = "rust_toolchain"
                 check(["rustup", "update", "stable", "--no-self-update"],
                       stdout=subprocess.DEVNULL, timeout=remaining(deadline, 120))
+                output("cache_key", cache_key(deadline))
             elif command == "build":
+                key = os.environ.get("ACP_NIGHTLY_CACHE_KEY", "")
+                key = key if key.startswith(CACHE_PREFIX) else ""
+                stage = "cache_restore"
+                started = time.monotonic()
+                restored = cache_restore(key, os.environ.get("ACP_NIGHTLY_CACHE_HIT"))
+                cache_progress("restore", key=key or None, hit=restored is not None,
+                               files=None if restored is None else restored[0],
+                               bytes=None if restored is None else restored[1],
+                               elapsed_ms=int((time.monotonic() - started) * 1000))
                 stage = "build"
                 binary = compiled_test(deadline)
                 stage = "test_discovery"
@@ -471,7 +648,12 @@ def prepare(sha, command, scratch=None):
                 tests = [line for line in found.splitlines() if line.endswith(b": test")]
                 if tests != [f"{TEST}: test".encode()]:
                     return fail("test_count_mismatch")
-                (scratch / "test").write_text(str(binary), encoding="utf-8")
+                stage = "cache_prepare"
+                test, saved = cache_prepare_save(key, binary, scratch)
+                if saved:
+                    cache_progress("prepared", **saved)
+                    output("cacheable", "true")
+                (scratch / "test").write_text(str(test), encoding="utf-8")
                 output("ready", "true")
         return 0
     except PrepareTimeout:
