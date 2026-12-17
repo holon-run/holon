@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from datetime import datetime
 from email.utils import parsedate_to_datetime
 import json
 import re
@@ -15,6 +14,7 @@ from pathlib import Path
 from .fallback_storm import FaultRun, command, require_build
 from .runner import redact_evidence, require, write_json
 from .task_result_oracle import require_result_brief
+from .turn_protocol import rfc3339_seconds
 
 SCRIPT = "/fixtures/fault_proxy/server.py"
 CASES = {
@@ -40,7 +40,7 @@ LAYERED_COVERAGE = {
 
 
 def timestamp(value):
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    return rfc3339_seconds(value).timestamp()
 
 
 def header_deadline(row):

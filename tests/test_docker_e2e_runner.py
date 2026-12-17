@@ -5282,6 +5282,48 @@ class StorageBusyToleranceTests(unittest.TestCase):
         self.assertEqual(intolerable, [failure])
         self.assertEqual(records, [])
 
+    def test_nanosecond_event_timestamps_are_tolerated_on_old_python(self) -> None:
+        """Issue #5547: chrono emits 9 fractional digits; Python 3.10 rejects them."""
+        failures = [
+            self.busy_failure(
+                ts="2026-12-17T18:37:34.291799121+00:00", seq=1
+            ),
+            self.busy_failure(
+                ts="2026-12-17T18:37:35.291799121Z", seq=2
+            ),
+        ]
+        intolerable, records = runner.partition_storage_busy_failures(
+            "spawn-check", failures, self.TOLERANCE
+        )
+        self.assertEqual(intolerable, [])
+        self.assertEqual([record["event_seq"] for record in records], [1, 2])
+        evidence = runner.tolerated_storage_busy_evidence(self.TOLERANCE, records)
+        self.assertEqual(evidence["tolerated_count"], 2)
+        self.assertEqual(evidence["window_seconds"], 1.0)
+
+    def test_event_ts_seconds_accepts_nanosecond_fraction(self) -> None:
+        for offset in ("+00:00", "Z"):
+            with self.subTest(offset=offset):
+                event = self.busy_failure(
+                    ts="2026-12-17T18:37:34.291799121" + offset
+                )
+                self.assertAlmostEqual(
+                    runner.event_ts_seconds(event),
+                    1797532654.291799,
+                    places=5,
+                )
+
+    def test_shared_rfc3339_seconds_truncates_to_microseconds(self) -> None:
+        for value, expected_microsecond in (
+            ("2026-12-17T18:37:34.291799121+00:00", 291799),
+            ("2026-12-17T18:37:34.291799121Z", 291799),
+            ("2026-12-17T18:37:34.291799+00:00", 291799),
+            ("2026-12-17T18:37:34Z", 0),
+        ):
+            with self.subTest(value=value):
+                parsed = runner.rfc3339_seconds(value)
+                self.assertEqual(parsed.microsecond, expected_microsecond)
+
     def test_successful_tool_events_publishes_visible_tolerance_evidence(
         self,
     ) -> None:

@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .fallback_storm import FaultRun, SCRIPT
 from .runner import redact_evidence, require, write_json
+from .turn_protocol import rfc3339_seconds
 
 CASES = ("T3753", "I3754", "T3772", "T3772I", "R3773", "R3773I")
 # I3754 keeps its original contract and is not part of this new selected set.
@@ -604,12 +605,7 @@ def _source_has_reasoning(snapshot, message_id):
 
 
 def _instant(value):
-    timestamp = str(value).replace("Z", "+00:00")
-    # Python <3.11 accepts only 3/6 fractional digits; Rust emits nanoseconds.
-    timestamp = re.sub(r"\.(\d+)(?=[+-]|$)",
-                       lambda match: "." + match.group(1)[:6].ljust(6, "0"),
-                       timestamp)
-    return datetime.fromisoformat(timestamp)
+    return rfc3339_seconds(str(value))
 
 
 def evaluate_tool_continuation(events, http, snapshot):
@@ -849,7 +845,7 @@ class AcceptanceRun(FaultRun):
                 if row.get("last_model_ref") != model_ref:
                     continue
                 retry = row.get("next_retry_at")
-                if retry and datetime.fromisoformat(str(retry).replace("Z", "+00:00")) > now:
+                if retry and rfc3339_seconds(str(retry)) > now:
                     return row
         return None
 

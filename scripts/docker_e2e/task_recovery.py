@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .fallback_storm import FaultRun, SCRIPT, command, require_build
 from .runner import redact_evidence, require, write_json
-from .turn_protocol import agent_binding
+from .turn_protocol import agent_binding, rfc3339_seconds
 from .task_result_oracle import (
     IDENTITY_FIELDS, payload, recovery_ledger, recovery_root,
     require_coexisting_fairness, require_first_admission,
@@ -365,7 +365,7 @@ class RecoveryRun(FaultRun):
             due = record.get("next_recheck_at")
             return bool(
                 record["recovery_attempts"] == 1 and not barriers and due
-                and datetime.fromisoformat(due.replace("Z", "+00:00"))
+                and rfc3339_seconds(due)
                 > datetime.now(timezone.utc)
             )
         designated = record.get("last_recovery_root_attempt_id")
@@ -632,7 +632,7 @@ class RecoveryRun(FaultRun):
                 )
                 if first:
                     write_json(self.evidence / "alive-owner-before.json", redact_evidence(snapshot))
-                due = datetime.fromisoformat(record["next_recheck_at"].replace("Z", "+00:00"))
+                due = rfc3339_seconds(record["next_recheck_at"])
                 observed_at = datetime.now(timezone.utc)
                 if (observed_at - due).total_seconds() < 5:
                     time.sleep(.5)
@@ -798,7 +798,7 @@ class RecoveryRun(FaultRun):
                 active = json.loads((self.evidence / f"alive-owner-{name}.json").read_text())
                 require_live_task_owner(
                     active, captured=self.captured, activation_id=observed["activation_id"],
-                    observed_at=datetime.fromisoformat(observed["at"].replace("Z", "+00:00"))
+                    observed_at=rfc3339_seconds(observed["at"])
                     if name == "after" else None,
                 )
         if self.spec.get("fallback"):
