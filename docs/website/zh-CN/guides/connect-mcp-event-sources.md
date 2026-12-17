@@ -8,7 +8,7 @@ order: 108
 
 本指南说明操作者如何将 MCP 服务器注册为 Holon 中的连接器实例，为指定 Agent 绑定受限访问权限，将入站事件订阅到该 Agent 的 inbox，并通过 runtime 宿主调用已绑定的工具。
 
-也可在 Web GUI 的**设置 → 模型与能力 → 连接器**中创建连接器、从 AgentInbox 预设开始、同步目录并管理绑定（见 [Web GUI 设置](use-web-gui.md#设置)）。下文的 CLI 步骤仍适用于无头或脚本化环境，以及 OAuth 凭证配置。
+也可在 Web GUI 的**设置 → 模型与能力 → 连接器**中从**官方目录**安装官方 MCP 包、创建手动连接器、审批启动、同步目录并管理绑定（见 [Web GUI 设置](use-web-gui.md#设置)）。下文的 CLI 步骤仍适用于无头或脚本化环境，以及 OAuth 凭证配置。
 
 ## 适用场景
 
@@ -18,7 +18,41 @@ order: 108
 - 按需工具调用由 runtime 宿主代为转发，Agent 可以拉取外部上下文或发送回复，但它的 shell 环境中不会出现原始 API token 或 OAuth 凭据。
 - 访问权限在 `$HOLON_HOME/config.json` 的 `connectors.instances` 与 `connectors.bindings` 下按 `(agent, connector)` 绑定以及事件、投递模式与工具名授权控制。事件绑定中的 `allowed_arguments` 只是提示性元数据，不参与准入判断。
 
-Holon 本身不捆绑具体的连接器插件。事件名称、投递模式和工具名称均由你接入的 MCP 服务器定义。只有 MCP 传输（`stdio` 和 `streamable_http`）支持 inbox 事件订阅；OpenAPI、GraphQL 和 JSON-RPC 连接器仅提供工具，请参阅[将 HTTP API 接入为 Agent 工具](/zh-CN/guides/connect-http-connectors.md)。
+Holon 不在 runtime 二进制中捆绑连接器插件；官方 MCP stdio 包发布在连接器目录 `https://holon.run/connectors/` 中。事件名称、投递模式和工具名称均由你接入的 MCP 服务器定义。只有 MCP 传输（`stdio` 和 `streamable_http`）支持 inbox 事件订阅；OpenAPI、GraphQL 和 JSON-RPC 连接器仅提供工具，请参阅[将 HTTP API 接入为 Agent 工具](/zh-CN/guides/connect-http-connectors.md)。
+
+## 官方 MCP 连接器包
+
+官方目录 `https://holon.run/connectors/` 与 OpenAPI 包（例如 `billing`）一起发布四个版本为 `0.1.0` 的 MCP stdio 包：
+
+- `agentinbox-github-mcp`（GitHub MCP）
+- `agentinbox-email-mcp`（Email MCP）
+- `agentinbox-telegram-mcp`（Telegram Bot MCP）
+- `agentinbox-feishu-mcp`（飞书 / Lark MCP）
+
+同一目录同时支撑 CLI（`holon config connector catalog`）、Web GUI（**官方目录**）与 HTTP API（`GET /api/control/connector-packages/catalog`）。每个 MCP 包声明字面量 `command` 与 `args`（例如 `npx -y @holon-run/agentinbox-plugin-github@0.1.0`）、映射到子进程 `env` 名称的类型化 `config` 字段、映射到 `env` 名称的 `credentials` 槽位，以及必需的 `permissions`。
+
+安装、注册、审阅、审批启动、同步并绑定一个官方 MCP 包：
+
+```bash
+holon config connector catalog
+holon config connector install agentinbox-github-mcp --version 0.1.0
+holon config credentials set --kind bearer_token --stdin github-token
+holon config connector add github \
+  --package agentinbox-github-mcp@0.1.0 \
+  --credential github-token
+holon config connector show github
+holon config connector approve-launch github
+holon config connector sync github
+holon config connector bind --agent main --connector github --tool <TOOL_NAME>
+```
+
+- **只安装不启动：** `holon config connector install <id> [--version <ver>]` 校验并把固定版本保存到 `$HOLON_HOME/connector-packages/official/<id>/<version>/`。不会运行任何程序，也不授予任何访问权限。
+- **只注册不启动：** `holon config connector add <connector_id> --package <id>@<ver> [--config KEY=VALUE] [--credential <profile>]` 以关闭启动审批的状态（`allow_launch` 初始为 `false`）保存实例，绝不启动命令。`--env` 以及绑定 HTTP 目标的凭据 profile 或 OAuth 凭据 profile 会被拒绝；请使用保存在 Holon 凭据存储中的 profile（例如包只有一个凭据槽位时使用单槽 `bearer_token` profile，多个槽位时使用命名多字段 profile）。对已存在的 MCP 包实例重新执行 `add` 会把启动审批重置为关闭，并驱逐活跃会话与订阅 worker，直到重新审批启动。
+- **审阅并审批启动：** `holon config connector show <connector_id>` 打印不含密钥的启动预览：包来源、精确命令、逐项参数、config 与凭据的 env 映射、权限以及本地执行警告。`holon config connector approve-launch <connector_id>` 校验已安装包、命令/参数、必需的带类型配置和兼容的凭据 profile，且不会启动子进程。传入 `--revoke` 可清除审批并驱逐活跃的池化会话与订阅 worker。
+- **干净的声明式环境：** MCP stdio 包实例以干净环境启动：仅包含最小平台基础变量（`HOME`、`PATH`、`SHELL`、`TERM`、`USER` 等用于解析命令的变量）、连接器受管临时目录，以及声明的 config 与凭据 env 映射。Holon 绝不读取同名的父 shell 环境变量，因此即使父 shell 设置了同名变量，缺少必需的凭据或配置值也会失败关闭。手动 `stdio` 连接器仍保留继承 shell 环境的行为。
+- **升级、回滚与卸载：** `holon config connector upgrade <connector_id> --to <ver>`（或 `--latest`）与 `holon config connector rollback <connector_id> --to <ver>` 会先预览差异（命令/参数、权限、凭据映射与 config）。使用 `--confirm` 以及任何必需的确认参数（`--confirm-command <COMMAND>`、按精确顺序重复的 `--confirm-arg <ARG>`、`--confirm-permission <PERMISSION>`、`--confirm-credentials`、存在绑定时使用的 `--confirm-binding <AGENT_ID>`）加可选 `--config KEY=VALUE` 提交。更改命令、参数、config、凭据映射或 profile、权限的切换会重置启动审批；再次审批启动后才能同步。只要仍有实例引用该版本，`uninstall` 就会被阻止，且永不删除凭据 profile。
+
+全部包命令与确认参数见 [CLI 参考：连接器包](/zh-CN/reference/cli.md#连接器包)。
 
 ## 前置条件
 
@@ -64,7 +98,7 @@ Holon 本身不捆绑具体的连接器插件。事件名称、投递模式和�
 
 ## 1. 注册连接器实例
 
-使用 `holon config connector`（`holon config mcp` 为别名）通过运行中的 daemon 管理连接器。注册共享定义须走受信管理入口。对于 MCP 服务器，`--http` 与 `--stdio` 只能二选一。
+使用 `holon config connector`（`holon config mcp` 为别名）通过运行中的 daemon 管理连接器。注册共享定义须走受信管理入口。对于手动 MCP 服务器，`--http` 与 `--stdio` 只能二选一（或使用上文所示 `--package` 指向已安装的官方 MCP 包）。
 
 远程服务器使用 `streamable_http`：
 
@@ -87,7 +121,7 @@ holon config connector add local-events \
   --env 'SERVICE_TOKEN={{secret}}'
 ```
 
-对已存在的连接器 ID 重新执行 `holon config connector add` 会替换存储的定义（transport、参数、环境模板、凭据 profile、描述和超时），但保留当前的 `enabled` 状态与既有绑定。仍需使用的可选参数要重新指定。
+对已存在的连接器 ID 重新执行 `holon config connector add` 会替换存储的定义（transport、参数、环境模板、凭据 profile、描述和超时），但保留当前的 `enabled` 状态与既有绑定。仍需使用的可选参数要重新指定。对于 MCP 包实例，重新执行 `add` 还会把启动审批重置为关闭，并驱逐活跃会话与订阅 worker，直到重新审批启动。
 
 查看已注册的连接器实例：
 
@@ -140,7 +174,7 @@ holon config connector show team-events
 
 ### Schema 物化
 
-`holon config connector add` 在事务性保存配置后会尝试执行一次 schema 同步。之后可以随时用 `config connector sync` 刷新缓存：
+`holon config connector add` 在事务性保存配置后会为手动 MCP 实例尝试执行一次 schema 同步（MCP 包实例需先审批启动）。之后可以随时用 `config connector sync` 刷新缓存：
 
 ```bash
 holon config connector sync team-events

@@ -85,21 +85,24 @@ holon (v0.61.0)
 │   │       ├── refresh  Refresh an OAuth credential profile
 │   │       └── logout   Remove a local OAuth profile and pending login sessions
 │   ├── connector  Manage connector instances and bindings (alias: mcp)
-│   │   ├── add     Register or replace a connector instance
-│   │   ├── sync    Materialize public tool and event schemas
-│   │   ├── list    List configured connector instances
-│   │   ├── show    Show a connector instance and its bindings
-│   │   ├── enable  Enable a connector instance
-│   │   ├── disable Disable a connector instance
-│   │   ├── remove  Remove a connector instance, its bindings, and schema cache
-│   │   ├── bind    Bind an instance to an agent, optionally limiting exposure
-│   │   ├── unbind  Remove all or part of an agent's binding
-│   │   ├── catalog   List connector packages published in the catalog
-│   │   ├── install   Download and verify a catalog package into the local package store
-│   │   ├── installed List locally installed connector packages
-│   │   ├── upgrade   Show the upgrade diff for a package-backed instance; commit with --confirm
-│   │   ├── rollback  Switch a package-backed instance back to an installed older version
-│   │   └── uninstall Remove an installed package once no instance references it
+│   │   ├── add            Register or replace a connector instance
+│   │   ├── sync           Materialize public tool and event schemas
+│   │   ├── list           List configured connector instances
+│   │   ├── show           Show a connector instance and its bindings
+│   │   ├── enable         Enable a connector instance
+│   │   ├── disable        Disable a connector instance
+│   │   ├── approve-launch Approve or revoke launching an MCP stdio package command
+│   │   ├── remove         Remove a connector instance, its bindings, and schema cache
+│   │   ├── bind           Bind an instance to an agent, optionally limiting exposure
+│   │   ├── unbind         Remove all or part of an agent's binding
+│   │   ├── catalog        List connector packages published in the catalog
+│   │   ├── install        Download and verify a catalog package into the local package store
+│   │   ├── import         Import a custom OpenAPI 3 document into the custom package store
+│   │   ├── export         Export an installed package's secret-free definition files
+│   │   ├── installed      List locally installed connector packages
+│   │   ├── uninstall      Remove an installed package once no instance references it
+│   │   ├── upgrade        Show the upgrade diff for a package-backed instance; commit with --confirm
+│   │   └── rollback       Switch a package-backed instance back to an installed older version
 │   ├── models  Model catalog and discovery
 │   │   ├── list    List available models
 │   │   └── refresh Refresh discovered models for a provider
@@ -145,6 +148,7 @@ holon (v0.61.0)
 │   ├── start    Start an agent
 │   ├── stop     Stop an agent
 │   ├── delete   Permanently delete an agent and its data
+│   ├── deletions List stopped identity jobs or inspect/retry retained deletion resources
 │   ├── abort    Abort current run
 │   ├── reset-callback [compatibility] Rotate the external trigger callback for an agent
 │   ├── trigger  Manage an agent's external trigger ingress (url/status/rotate/revoke)
@@ -152,10 +156,13 @@ holon (v0.61.0)
 │   │   ├── status  Print sanitized external trigger status
 │   │   ├── rotate  Rotate the default external trigger
 │   │   └── revoke  Revoke the default or an explicit external trigger
-│   └── model    Per-agent model configuration
-│       ├── get  Get agent model override
-│       ├── set  Set agent model override
-│       └── clear Clear agent model override
+│   ├── model    Per-agent model configuration
+│   │   ├── get  Get agent model override
+│   │   ├── set  Set agent model override
+│   │   └── clear Clear agent model override
+│   ├── send     Send a direct message to another agent as the caller agent
+│   ├── invoke   Invoke an existing agent or spawn and invoke a supervised subagent
+│   └── enqueue  Enqueue an internal follow-up message for an agent
 ├── inbox        Read and acknowledge an agent's inbox
 │   ├── status   Show inbox watermarks, unread totals, and binding health
 │   ├── read     Read one inbox entry or page through entries
@@ -726,23 +733,27 @@ maintenance lock and never requests a reload. OAuth remains a local workflow
 `--offline`; provider authorization still happens at the OAuth provider (use
 `oauth start` / `oauth complete` in headless environments).
 
-For manual OpenAPI or `--package` credentials, use a dedicated profile and pipe
-JSON from a trusted secret manager into `holon config credentials --offline set
-billing-local --kind api_key --fields-json-stdin` (plus `--package ID@VERSION`
-for installed official packages). For manual HTTP bindings, supply
-`http_binding.target` (exact HTTPS base URL, or loopback HTTP),
-`http_binding.auth` (the complete `headers` declaration) and `fields` (one
+For an installed HTTP package, pipe the credential values as JSON from a
+trusted secret manager into
+`holon config credentials --offline set <PROFILE> --kind api_key --package <ID>@<VERSION> --fields-json-stdin`.
+Holon validates the values against the installed package and stores only the
+values, with no terminal confirmation prompt. The verified package declaration
+determines the request target and header mapping, and multiple instances may
+reuse the same profile ID across different HTTP package targets.
+
+For manual OpenAPI or JSON-RPC custom `headers` bindings, pipe JSON into
+`holon config credentials --offline set billing-local --kind api_key --fields-json-stdin`
+with `http_binding.target` (an informational HTTPS or loopback HTTP base URL),
+`http_binding.auth` (the complete `headers` declaration), and `fields` (one
 value per named field). Do not supply additional `headers`, material, or values
-on the command line. Confirm the target and templates on the controlling
-terminal (`yes`), or pass `--confirm-binding` in non-interactive runs after
-verifying the profile, target, mapping, and package version (for example after
-conversational agreement with the user). `--confirm-binding` replaces only the
-terminal prompt—it is not an authorization or identity check and still runs all
-target, mapping, and package validations. Without `--confirm-binding` and
-without a controlling terminal, the CLI fails fast (exit `1`), writes nothing,
-and prints a redacted retry command. Reconfirm whenever the target or mapping
-changes. Selecting the profile on an instance and granting agent access are
-separate steps.
+on the command line. Confirm the displayed target and templates on the
+controlling terminal (`yes`), or pass `--confirm-binding` in non-interactive
+runs. Without `--confirm-binding` and without a controlling terminal, the CLI
+exits `1`, writes nothing, and prints a redacted retry command. The stored
+target does not restrict reusing that profile across HTTP targets, while
+`http_binding` profiles remain incompatible with non-HTTP consumers (model
+providers, OAuth refresh, and MCP connectors). Selecting a profile on an
+instance and granting agent access are separate steps.
 
 ```bash
 holon config credentials set --kind api_key --stdin deepseek
@@ -825,8 +836,11 @@ configuration details.
 
 The official connector catalog is published at
 `https://holon.run/connectors/` with a versioned index and searchable catalog
-pages. `holon config connector catalog` fetches the index from that catalog
-origin.
+pages. It publishes OpenAPI packages (such as `billing`) and four official MCP
+stdio packages at version `0.1.0`: `agentinbox-github-mcp`,
+`agentinbox-email-mcp`, `agentinbox-telegram-mcp`, and
+`agentinbox-feishu-mcp`. `holon config connector catalog` fetches the index
+from that catalog origin without installing or launching anything.
 
 ```bash
 # Discover packages published in the catalog
@@ -835,6 +849,7 @@ holon config connector catalog --id billing
 
 # Download and verify one exact version into the local package store
 holon config connector install billing --version 1.0.0
+holon config connector install agentinbox-github-mcp --version 0.1.0
 
 # Import a custom OpenAPI 3 document from a file, a paste, or a URL
 holon config connector import billing-custom --version 1.0.0 \
@@ -853,11 +868,20 @@ holon config connector export billing-custom --version 1.0.0 --out ./contrib
 # List installed packages (local store only, no network access)
 holon config connector installed
 
-# Register an instance from an installed package, then bind it explicitly
+# Register an HTTP package instance, then bind it explicitly
 holon config connector add billing-api \
   --package billing@1.0.0 \
   --credential billing-prod
 holon config connector bind --agent main --connector billing-api --tool listInvoices
+
+# Register an MCP stdio package instance, review, approve launch, sync, and bind
+holon config connector add github \
+  --package agentinbox-github-mcp@0.1.0 \
+  --credential github-token
+holon config connector show github
+holon config connector approve-launch github
+holon config connector sync github
+holon config connector bind --agent main --connector github --tool <TOOL_NAME>
 
 # Register an instance from an imported custom package
 holon config connector add billing-partner \
@@ -868,40 +892,70 @@ holon config connector add billing-partner \
 holon config connector upgrade billing-api --to 2.0.0
 holon config connector upgrade billing-api --to 2.0.0 \
   --confirm \
-  --confirm-target https://api.billing-v2.example.com \
   --allow-operation createInvoice
 
 # Switch back to an installed older version
-holon config connector rollback billing-api --to 1.0.0 --confirm \
-  --confirm-target https://api.billing.example.com
+holon config connector rollback billing-api --to 1.0.0 --confirm
 
 # Remove an installed version once no instance references it
 holon config connector uninstall billing --version 1.0.0
 ```
 
 Connector packages are installed under
-`$HOLON_HOME/connector-packages/<source>/<id>/<version>/` with a local lock
-file that pins the origin, the exact version, and the per-file digests.
-Installing a package grants nothing: registering the instance, configuring
-its credential profile, and binding the agent are three separate steps.
-`upgrade` without `--confirm` only stages the target and returns the diff
-plus the confirmations it requires; a changed target address, a changed
-auth type, and every new operation an existing binding would cover
-(including wildcard grants) must be confirmed explicitly. A rejected or
-failed switch keeps the old version active, and the old package stays
-installed so `rollback` can restore it. `uninstall` is refused while an
-instance still references that version and never deletes shared credential
-profiles. For package credentials, `bearer` packages require a token-only
-`bearer_token` profile, `none` packages cannot reference a profile, and
-`basic` or `headers` packages require an `api_key` profile confirmed against
-the package target and declaration; create it offline with
-`holon config credentials --offline set <PROFILE> --kind api_key --fields-json-stdin --package <ID>@<VERSION>`.
-Holon validates the profile against the verified package target when saving an
-instance or binding an agent, committing a version switch, and reading
-credentials at runtime. Before reusing a local package or switching versions,
-Holon re-verifies the installed files against the local lock file and fails
-with an explicit error if the copy is corrupted; reinstall the version to
-recover.
+`$HOLON_HOME/connector-packages/<source>/<id>/<version>/` with a local
+`package-lock.json` that pins the origin, the exact version, and the per-file
+digests. Installing a package grants nothing and launches nothing: registering
+the instance, configuring its credential profile, and binding an agent are
+separate steps. `upgrade` without `--confirm` only stages the target and
+returns the diff plus required confirmations. For HTTP packages, target URL
+or header-mapping changes alone do not require extra confirmation or replacing
+the credential profile (`--confirm-target` and `--confirm-auth` remain optional
+assertions); every new operation an existing binding would cover (including
+wildcard grants) still requires `--allow-operation`, and `--credential <PROFILE>`
+is required only when the target version needs auth and the instance has no
+compatible profile. A rejected or failed switch keeps the old version active,
+and the old package stays installed so `rollback` can restore it. `uninstall`
+is refused while any instance still references that version and never deletes
+credential profiles. For HTTP package credentials, `bearer` packages require a
+token-only `bearer_token` profile, `none` packages cannot reference a profile,
+and `basic` or `headers` packages accept a compatible `api_key` profile
+(create one offline with
+`holon config credentials --offline set <PROFILE> --kind api_key --package <ID>@<VERSION> --fields-json-stdin`,
+which validates against the package and stores only the values). One profile ID
+may be reused across different HTTP package targets; the verified package
+declaration determines the request target and header mapping. Before reusing a
+local package or switching versions, Holon re-verifies the installed files
+against their recorded digests and fails if the copy is corrupted; reinstall
+the version to recover.
+
+For MCP stdio packages, `add <connector_id> --package <id>@<ver> [--config KEY=VALUE] [--credential <profile>]`
+registers the instance with launch approval off (`allow_launch` starts `false`),
+never starts the command, and rejects `--env` and HTTP-bound or OAuth
+credential profiles (use a non-HTTP-bound profile stored in Holon credentials,
+such as `bearer_token` for a single credential slot or a named-fields profile
+for multiple slots). Re-running `add` for an existing MCP package instance resets
+launch approval to off and evicts active sessions and subscription workers
+until launch is approved again. `show <connector_id>` prints the secret-free
+launch preview (source, exact command, itemized args, config and credential
+`env` mappings, permissions, and local-execution warning).
+`approve-launch <connector_id>` verifies the installed package, command/args,
+required typed config, and compatible credential profile without spawning a
+subprocess; pass `--revoke` to clear approval and evict active pooled sessions
+and subscription workers. Run `sync <connector_id>` for handshake and tool
+discovery, then `bind`. MCP stdio package instances launch with a clean
+environment: a minimal platform base, the connector temp directory, and the
+declared config and credential `env` mappings only. Holon never reads
+same-named parent shell variables and fails closed when a required value is
+missing; manual `stdio` connectors keep inherited shell behavior. On `upgrade`
+and `rollback`, the preview diffs command/args, permissions, credential
+mappings, and config; commit with `--confirm`, `--confirm-command <COMMAND>`,
+`--confirm-arg <ARG>` (repeated in exact order, requires `--confirm-command`),
+`--confirm-permission <PERMISSION>` (repeated), `--confirm-credentials`,
+`--confirm-binding <AGENT_ID>` (repeated when command/args, credential mapping,
+or permissions change while agent bindings exist), and optional
+`--config KEY=VALUE`. A switch that changes command, args, config, credential
+mapping or profile, or permissions resets launch approval; approve launch again
+before syncing.
 
 Custom imports land in `$HOLON_HOME/connector-packages/custom/<id>/<version>/`
 with the same digest lock: re-importing the same content is a no-op, the same

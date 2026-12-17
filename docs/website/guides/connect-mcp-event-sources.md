@@ -10,11 +10,11 @@ This guide shows how an operator registers an MCP server as a connector
 instance in Holon, binds an agent with scoped access, subscribes to inbound
 events into the agent's inbox, and calls bound tools through the runtime host.
 
-You can also create connectors, start from AgentInbox presets, sync catalogs,
-and manage bindings in the Web GUI under **Settings → Models & Capabilities →
-Connectors** (see [Web GUI Settings](use-web-gui.md#settings)). The CLI steps
-below remain useful for headless or scripted environments and for OAuth
-credential setup.
+You can also install official MCP packages from the **Official catalog**,
+create manual connectors, approve launch, sync catalogs, and manage bindings in
+the Web GUI under **Settings → Models & Capabilities → Connectors** (see
+[Web GUI Settings](use-web-gui.md#settings)). The CLI steps below remain useful
+for headless or scripted environments and for OAuth credential setup.
 
 ## When to use this
 
@@ -33,11 +33,89 @@ for external event sources and tools:
   `allowed_arguments` values are advisory metadata, not an authorization
   check.
 
-Holon does not bundle connector plugins. Event names, delivery modes, and tool
-names come from the MCP server you connect. Only MCP transports (`stdio` and
+Holon does not bundle connector plugins inside the runtime binary; official MCP
+stdio packages are published in the connector catalog at
+`https://holon.run/connectors/`. Event names, delivery modes, and tool names
+come from the MCP server you connect. Only MCP transports (`stdio` and
 `streamable_http`) support inbox event subscriptions; OpenAPI, GraphQL, and
 JSON-RPC connectors provide tools only—see
 [Connect HTTP APIs as agent tools](/guides/connect-http-connectors.md) for those.
+
+## Official MCP connector packages
+
+The official catalog at `https://holon.run/connectors/` publishes four MCP
+stdio packages at version `0.1.0` alongside OpenAPI packages (such as
+`billing`):
+
+- `agentinbox-github-mcp` (GitHub MCP)
+- `agentinbox-email-mcp` (Email MCP)
+- `agentinbox-telegram-mcp` (Telegram Bot MCP)
+- `agentinbox-feishu-mcp` (Feishu / Lark MCP)
+
+The same catalog powers the CLI (`holon config connector catalog`), Web GUI
+(**Official catalog**), and HTTP API (`GET /api/control/connector-packages/catalog`).
+Each MCP package declares a literal `command` and `args` (for example
+`npx -y @holon-run/agentinbox-plugin-github@0.1.0`), typed `config` fields
+mapped to child-process `env` names, declared `credentials` slots mapped to
+`env` names, and required `permissions`.
+
+Install, register, review, approve launch, sync, and bind an official MCP
+package:
+
+```bash
+holon config connector catalog
+holon config connector install agentinbox-github-mcp --version 0.1.0
+holon config credentials set --kind bearer_token --stdin github-token
+holon config connector add github \
+  --package agentinbox-github-mcp@0.1.0 \
+  --credential github-token
+holon config connector show github
+holon config connector approve-launch github
+holon config connector sync github
+holon config connector bind --agent main --connector github --tool <TOOL_NAME>
+```
+
+- **Install without launching:** `holon config connector install <id> [--version <ver>]`
+  verifies and stores a pinned version under
+  `$HOLON_HOME/connector-packages/official/<id>/<version>/`. Nothing runs and
+  no access is granted.
+- **Register without launching:** `holon config connector add <connector_id> --package <id>@<ver> [--config KEY=VALUE] [--credential <profile>]`
+  stores the instance with launch approval off (`allow_launch` starts `false`)
+  and never starts the command. `--env` and HTTP-bound or OAuth credential
+  profiles are rejected; use a profile stored in Holon credentials (for example
+  a single-slot `bearer_token` profile when the package has one credential
+  slot, or a named-fields profile for multiple slots). Re-running `add` for an
+  existing MCP package instance resets launch approval to off and evicts active
+  sessions and subscription workers until launch is approved again.
+- **Review and approve launch:** `holon config connector show <connector_id>`
+  prints the secret-free launch preview: package source, exact command,
+  itemized args, config and credential env mappings, permissions, and the
+  local-execution warning. `holon config connector approve-launch <connector_id>`
+  verifies the installed package, command/args, required typed config, and
+  compatible credential profile without spawning a subprocess. Pass `--revoke`
+  to clear approval and evict active pooled sessions and subscription workers.
+- **Clean declared environment:** MCP stdio package instances launch with a
+  clean environment: a minimal platform base (`HOME`, `PATH`, `SHELL`, `TERM`,
+  `USER`, and similar command-resolution variables), the connector's managed
+  temp directory, and the declared config and credential env mappings. Holon
+  never reads same-named parent shell variables, so a missing required
+  credential or config value fails closed even when the parent shell sets a
+  variable with that name. Manual `stdio` connectors keep inherited shell
+  behavior.
+- **Upgrade, rollback, and uninstall:** `holon config connector upgrade <connector_id> --to <ver>`
+  (or `--latest`) and `holon config connector rollback <connector_id> --to <ver>`
+  preview diffs first (command/args, permissions, credential mappings, and
+  config). Commit with `--confirm` and any required confirmation flags
+  (`--confirm-command <COMMAND>`, `--confirm-arg <ARG>` repeated in exact order,
+  `--confirm-permission <PERMISSION>`, `--confirm-credentials`,
+  `--confirm-binding <AGENT_ID>` when bound agents exist) plus optional
+  `--config KEY=VALUE`. A switch that changes command, args, config, credential
+  mapping or profile, or permissions resets launch approval; approve launch
+  again before syncing. `uninstall` stays blocked while any instance references
+  that version and never deletes credential profiles.
+
+For all package commands and confirmation flags, see
+[CLI reference: Connector packages](/reference/cli.md#connector-packages).
 
 ## Prerequisites
 
@@ -109,8 +187,9 @@ For username/password, custom headers, or other credential kinds, see
 
 Register connector instances with `holon config connector`
 (`holon config mcp` is an alias). These commands require a running daemon.
-Shared connector registration requires trusted management access. For an MCP
-server, pass either `--http` or `--stdio`, not both.
+Shared connector registration requires trusted management access. For a manual
+MCP server, pass either `--http` or `--stdio`, not both (or use `--package` for
+an installed official MCP package as shown above).
 
 For a remote server using `streamable_http`:
 
@@ -137,7 +216,9 @@ holon config connector add local-events \
 Re-running `holon config connector add` for an existing connector ID replaces
 the stored definition (transport, arguments, environment templates, credential
 profile, description, and timeouts) while keeping its current `enabled` state
-and existing bindings. Re-specify every optional flag you still want.
+and existing bindings. Re-specify every optional flag you still want. For an
+MCP package instance, re-running `add` also resets launch approval to off and
+evicts active sessions and subscription workers until launch is approved again.
 
 Inspect registered connector instances with:
 
@@ -226,7 +307,8 @@ sharing. Streaming subscriptions are unaffected.
 ### Schema materialization
 
 After saving the config transactionally, `holon config connector add` attempts
-one schema sync. You can refresh cached schemas at any time with
+one schema sync for manual MCP instances (MCP package instances wait until
+launch is approved). You can refresh cached schemas at any time with
 `config connector sync`:
 
 ```bash
