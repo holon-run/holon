@@ -40,11 +40,14 @@ of typing a manual `--openapi` URL. The official catalog is published at
 for each service, and a versioned index at `/connectors/index.json` that
 records each file's size and SHA-256 digest.
 
-Each connector package contains immutable declarative data (`connector.yaml`, a
-single OpenAPI 3 document, `README.md`, and an optional icon), with no
-executable code or credentials. Released versions are never overwritten; fixes
-ship as a new version. See `connectors/README.md` in the repository for the
-manifest format and validation rules.
+Each HTTP connector package contains immutable declarative data
+(`connector.yaml`, a single OpenAPI 3 document, `README.md`, and an optional
+icon), with no executable code or credentials. The same catalog also publishes
+official MCP stdio packages (see
+[Official MCP connector packages](/guides/connect-mcp-event-sources.md#official-mcp-connector-packages)).
+Released versions are never overwritten; fixes ship as a new version. See
+`connectors/README.md` in the repository for the manifest format and validation
+rules.
 
 Install a package, register an instance from it, and bind operations:
 
@@ -60,27 +63,39 @@ holon config connector bind --agent main --connector billing-api --tool listInvo
   steps.
 - Switch versions with `holon config connector upgrade billing-api --to 2.0.0`
   (omit `--confirm` first to review the diff and required confirmations) and
-  `holon config connector rollback billing-api --to 1.0.0 --confirm`.
+  `holon config connector rollback billing-api --to 1.0.0 --confirm`. Version
+  switch previews compare the current and target URLs and header mappings.
+  Target or header-mapping changes alone do not require extra confirmation or
+  replacing the instance's credential profile (`--confirm-target` and
+  `--confirm-auth` remain available as optional assertions). New operations an
+  existing binding would cover still require `--allow-operation` confirmation.
+  If the new version requires credentials and the instance has no compatible
+  profile, pass `--credential <PROFILE>` when committing. Confirming a switch
+  to a `none` version clears the credential reference on the instance without
+  deleting the shared profile.
 - `holon config connector uninstall billing --version 1.0.0` succeeds only when
-  no connector instance references that version.
-- Packages using `bearer` auth require a `bearer_token` profile that contains
-  only a token (no username/password, OAuth credentials, extra fields, custom
-  headers, or HTTP target binding); `none` packages cannot reference a
-  credential profile.
-- Packages using `basic` or `headers` auth require an `api_key` profile
-  confirmed against the package target and declaration. Create it offline
-  from the installed official package by piping the requested credential
-  values as JSON into
-  `holon config credentials --offline set <PROFILE> --kind api_key --fields-json-stdin --package <ID>@<VERSION>`,
-  then confirm the displayed target and mapping on the terminal.
-- Holon validates the referenced profile against the verified package target
-  when saving an instance or binding an agent, committing an `upgrade` or
-  `rollback`, and reading credentials at runtime, rejecting any profile that
-  does not match. Confirming a switch to a `none` version clears the
-  credential reference on the instance without deleting the shared profile.
-- Before reusing a local package or switching versions, Holon re-verifies its
-  file digests against the local lock file. Missing, modified, or undeclared
-  extra files fail immediately; reinstall that version to restore it.
+  no connector instance references that version, and never deletes credential
+  profiles.
+- An instance explicitly references a host credential profile ID, and one
+  profile ID can be reused across different HTTP package targets:
+  - `bearer` packages require a `bearer_token` profile containing only a token
+    (no username/password, OAuth credentials, extra fields, custom headers, or
+    HTTP binding); `none` packages cannot reference a credential profile.
+  - For `basic` or `headers` packages, create an `api_key` profile offline by
+    piping the requested credential values as JSON into
+    `holon config credentials --offline set <PROFILE> --kind api_key --package <ID>@<VERSION> --fields-json-stdin`.
+    Holon validates the values against the installed package and stores only
+    the values, with no terminal confirmation prompt. The verified package
+    declaration determines the request target and header mapping, and multiple
+    instances can reference the same profile ID across targets.
+  - Holon validates the referenced profile against the installed package when
+    saving an instance or binding an agent, when committing an `upgrade` or
+    `rollback`, and when reading credentials at runtime, and rejects any
+    profile that does not match.
+- Before reusing a local package or switching versions, Holon re-verifies the
+  installed files against its recorded digests. Missing, modified, or
+  undeclared extra files fail immediately; reinstall that version to restore
+  it.
 
 For all package commands and confirmation flags, see
 [CLI reference: Connector packages](/reference/cli.md#connector-packages).
@@ -98,16 +113,19 @@ For all package commands and confirmation flags, see
   ```
 
   HTTP connectors work with standard profiles such as bearer tokens and basic
-  auth. An OpenAPI or JSON-RPC connector whose credential profile uses custom
-  `headers` needs a dedicated target-bound profile. Create it offline with
+  auth. A manual OpenAPI or JSON-RPC connector whose credential profile uses
+  custom `headers` uses a legacy `http_binding` profile. Create it offline with
   `holon config credentials --offline set <PROFILE> --kind api_key --fields-json-stdin`,
-  piping JSON from a trusted secret manager with `http_binding.target` (the
-  exact connector URL: HTTPS, or loopback HTTP), `http_binding.auth` (the
-  complete `headers` declaration), and `fields` (the sensitive field values).
-  The controlling terminal shows the target and header mapping for
-  confirmation; see
-  [CLI reference: Credential setup](/reference/cli.md#credential-setup).
-  Unbound custom header template profiles are still rejected.
+  piping JSON from a trusted secret manager with `http_binding.target` (an
+  informational connector URL: HTTPS or loopback HTTP), `http_binding.auth`
+  (the complete `headers` declaration), and `fields` (the sensitive field
+  values). Confirm the displayed target and header mapping on the controlling
+  terminal, or pass `--confirm-binding` in non-interactive runs; see
+  [CLI reference: Credential setup](/reference/cli.md#credential-setup). The
+  stored target does not restrict reusing that profile across HTTP targets,
+  while `http_binding` profiles remain incompatible with non-HTTP consumers
+  (model providers, OAuth refresh, and MCP connectors). Unbound custom header
+  template profiles are still rejected.
 
 ## 1. Register a connector
 
@@ -277,12 +295,14 @@ holon config connector remove billing
   before any upstream HTTP request is sent.
 - **Host-side credentials:** Profiles from `$HOLON_HOME/credentials.json` are
   applied on the host without exposing secrets to agent shells. For HTTP
-  connectors, unbound custom header template profiles are rejected. A
-  host-confirmed, target-bound header profile works only with the confirmed
-  target and mapping; changing either requires reconfirmation. The binding is
-  exclusive: MCP connectors, model providers, and web providers reject
-  target-bound profiles, and GraphQL connectors do not yet support
-  target-bound credential groups.
+  package instances, the verified package declaration determines the request
+  target and header mapping, and a compatible profile ID can be reused across
+  targets. For manual HTTP connectors, unbound custom header template profiles
+  are rejected; legacy `http_binding` profiles require confirmation when
+  created, do not restrict reuse across HTTP targets, and remain incompatible
+  with non-HTTP consumers (MCP connectors, model providers, OAuth refresh, and
+  web providers). GraphQL connectors do not support custom header credential
+  groups.
 - **Anonymous, same-origin schema fetches:** Remote OpenAPI and OpenRPC schemas
   are fetched without credentials and must match the connector URL's scheme,
   host, and port; Holon uses the validated local snapshot thereafter.

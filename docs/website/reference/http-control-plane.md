@@ -433,6 +433,66 @@ Sends a prompt that enters the agent queue as an operator message with
 { "text": "What is the current status?" }
 ```
 
+**`POST /api/control/agents/:id/send-message`** — Send agent message
+
+Sends a direct agent-to-agent message as the path agent using the shared agent
+messaging service and the caller's authority context (same contract as
+`SendAgentMessage`). Preserves agent identity; it is not an operator prompt.
+Idempotency conflicts return `409 idempotency_conflict`.
+
+```json
+{
+  "target_agent_id": "reviewer",
+  "message": "Please check PR #42",
+  "forward": false,
+  "reply_context_id": null,
+  "correlation_id": null,
+  "idempotency_key": "req-42"
+}
+```
+
+Required fields are `target_agent_id` and `message`; optional fields are
+`forward`, `reply_context_id`, `correlation_id`, `idempotency_key`,
+`authority_class`, and `invocation_context`.
+
+**`POST /api/control/agents/:id/invoke`** — Invoke agent
+
+Invokes an existing agent or creates and invokes a supervised subagent as the
+path agent, returning a tracked invocation task handle (same contract as
+`InvokeAgent`).
+
+```json
+{
+  "target": {
+    "kind": "existing_agent",
+    "agent_id": "reviewer",
+    "reply_timeout_ms": 60000
+  },
+  "initial_message": "Audit the latest diff"
+}
+```
+
+`target` is either `{ "kind": "existing_agent", "agent_id": "...", "reply_timeout_ms": ... }`
+or `{ "kind": "new_subagent", ... }` with optional `template`, `name`,
+`workspace_mode` (`"inherit"` or `"worktree"`), `model`, and
+`execution_driver`. Optional top-level fields are `authority_class` and
+`invocation_context`.
+
+**`POST /api/control/agents/:id/enqueue`** — Enqueue internal follow-up
+
+Enqueues an internal follow-up message using the `Enqueue` tool contract,
+capped by self-enqueue authority.
+
+```json
+{
+  "text": "Verify follow-up checks",
+  "priority": "next"
+}
+```
+
+`text` is required; optional fields are `priority` (`"interject"`, `"next"`,
+`"normal"`, or `"background"`), `authority_class`, and `invocation_context`.
+
 **`POST /api/control/agents/:id/wake`** — Explicit wake
 
 Wakes a sleeping agent with a control-plane wake hint.
@@ -1179,6 +1239,20 @@ writes. Request body:
 { "enabled": false }
 ```
 
+**`PUT /api/control/connectors/:connector_id/launch-approval`** — Approve or revoke MCP package command launch
+
+Explicitly approves or revokes launching the declared stdio command of an MCP
+package connector instance. Request body:
+
+```json
+{ "allow_launch": true }
+```
+
+Approving verifies the local package lock, manifest command and arguments,
+required typed configuration, and compatible non-HTTP-bound credential profile
+without spawning a subprocess. Revoking (`allow_launch: false`) clears approval
+and evicts active pooled sessions and subscription workers.
+
 **`POST /api/control/connectors`** — Sync connector catalogs
 
 Refreshes the catalogs in the daemon and returns the results in `instances`.
@@ -1197,8 +1271,10 @@ Package installs, uninstalls, upgrades, and rollbacks write
 Discovers connector packages from the built-in catalog origin without modifying
 the local package store. Pass `?id=<package_id>` to filter to one connector
 package. Returns `{ origin, connectors }`, where each connector row includes
-`id`, `name`, `summary`, `latest_version`, and `versions` (each with `version`,
-`protocol`, `base_url`, `auth_type`, `capabilities`, and `operations`). Returns
+`id`, `name`, `summary`, `latest_version`, `protocol`, and `versions` (each
+with `version`, `protocol`, `base_url`, `auth_type`, `capabilities`, and
+`operations`, plus `command`, `args`, `config`, `credentials`, and
+`permissions` for MCP stdio packages where `protocol` is `"mcp"`). Returns
 `502` with `catalog_unavailable` when the catalog origin cannot be reached.
 
 **`POST /api/control/connector-packages/install`** — Install a connector package
@@ -1217,10 +1293,44 @@ together with `outcome` (`installed` or `already_present`). Installing a
 package grants no permissions; registering instances, configuring credentials,
 and binding agents are separate steps.
 
+**`POST /api/control/connector-packages/import`** — Import a custom connector package
+
+Imports a custom OpenAPI 3 document into the custom package store from a
+host-local file path (`file`), pasted document text (`document`), or anonymous
+HTTPS (or loopback HTTP) URL (`url`). The document is validated as a single
+OpenAPI 3 file with in-document references only and `none` or `bearer` auth,
+and stored with per-file digests. URL fetches never follow redirects, send
+credentials, or persist URL parameters. Re-importing the same content is
+idempotent (`already_present`); importing the same version with different
+content is rejected. Importing grants no permissions.
+
+```json
+{
+  "id": "billing-custom",
+  "version": "1.0.0",
+  "baseUrl": "https://api.billing.example.com",
+  "authType": "bearer",
+  "name": "Billing Custom",
+  "summary": "Partner billing API",
+  "document": "openapi: 3.0.3\n..."
+}
+```
+
+Required fields are `id`, `version`, `baseUrl`, and exactly one of `file`,
+`document`, or `url`. `authType` defaults to `"none"`; `name` and `summary` are
+optional.
+
 **`GET /api/control/connector-packages`** — List installed connector packages
 
 Returns `{ packages }` from the local package store only, without network
 access.
+
+**`GET /api/control/connector-packages/:source/:id/:version/export`** — Export connector package files
+
+Re-verifies the installed package against its recorded digests and returns the
+secret-free declarative files (`source`, `id`, `version`, and `files` with
+`path` and base64-encoded `bytes`). Never returns credential profiles, grants,
+bindings, or the lock file.
 
 **`DELETE /api/control/connector-packages/:source/:id/:version`** — Uninstall a connector package
 
@@ -1239,25 +1349,38 @@ Switches a package-backed connector instance to another package version using a
   "to": "2.0.0",
   "latest": false,
   "confirm": false,
-  "confirm_target": "https://api.billing-v2.example.com",
-  "confirm_auth": "bearer",
   "credential": "billing-prod",
   "allow_operations": ["createInvoice"]
 }
 ```
 
 - On `upgrade`, pass `to` or set `latest: true` to stage and verify the target
-  from the catalog.
-- On `rollback`, `to` is required (must be already installed locally;
+  from the catalog (or from local imported versions for custom packages).
+- On `rollback`, `to` is required (must already be installed locally;
   `latest: true` is rejected) and no catalog access is needed.
 - Without `confirm: true`, the endpoint only stages and verifies the target and
   returns `committed: false`, the switch diff, and `confirmations_required`
-  (`target`, `auth`, `credential`, and `allow_operations`) without changing
-  state.
-- With `confirm: true` and every required confirmation (`confirm_target`,
-  `confirm_auth`, `credential`, and `allow_operations`), the switch commits
-  atomically (`committed: true`). A rejected or failed switch keeps the old
-  version active, and the old package stays installed for rollback.
+  without changing state. `confirmations_required` can include `target`,
+  `auth`, `credential`, `allow_operations`, and for MCP packages `command`
+  (requiring `confirm_command` and `confirm_args`), `permissions`
+  (`confirm_permissions`), `credentials` (`confirm_credentials`), and
+  `bindings` (`confirm_bindings`, enumerating affected `agent_id`s).
+- For HTTP packages, target URL or header-mapping changes alone do not require
+  extra confirmation or replacing the credential profile, and one credential
+  profile ID may be reused across targets. `confirm_target` and `confirm_auth`
+  remain optional assertions; `credential` is required only when the target
+  needs authentication and the instance lacks a compatible profile (or when
+  replacing the profile).
+- For MCP packages, the request body also accepts an optional `config` map of
+  updated typed configuration strings plus the MCP confirmation fields
+  (`confirm_command`, `confirm_args`, `confirm_permissions`,
+  `confirm_credentials`, and `confirm_bindings`). Switching an MCP package
+  version when command, arguments, config, credential mapping or profile, or
+  permissions change resets launch approval until approved again via
+  `PUT /api/control/connectors/:connector_id/launch-approval`.
+- With `confirm: true` and every required confirmation supplied, the switch
+  commits atomically (`committed: true`). A rejected or failed switch keeps the
+  old version active, and the old package stays installed for rollback.
 
 The connector MCP session routes below use standard control-plane admission.
 

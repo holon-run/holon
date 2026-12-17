@@ -81,21 +81,24 @@ holon (v0.61.0)
 │   │       ├── refresh  刷新 OAuth 凭据 profile
 │   │       └── logout   删除本地 OAuth profile 与待完成的登录会话
 │   ├── connector  管理连接器实例与绑定（别名：mcp）
-│   │   ├── add     注册或替换连接器实例
-│   │   ├── sync    物化公开的工具与事件 schema
-│   │   ├── list    列出已配置的连接器实例
-│   │   ├── show    显示连接器实例及其绑定
-│   │   ├── enable  启用连接器实例
-│   │   ├── disable 停用连接器实例
-│   │   ├── remove  删除连接器实例、其绑定与 schema 缓存
-│   │   ├── bind    将实例绑定到 Agent，可选限制暴露范围
-│   │   ├── unbind  移除 Agent 的全部或部分绑定
-│   │   ├── catalog   列出目录中发布的连接器包
-│   │   ├── install   下载并校验目录包到本地包仓库
-│   │   ├── installed 列出本地已安装的连接器包
-│   │   ├── upgrade   显示包实例的升级差异；用 --confirm 提交
-│   │   ├── rollback  将包实例切回已安装的旧版本
-│   │   └── uninstall 在无实例引用后删除已安装的包
+│   │   ├── add            注册或替换连接器实例
+│   │   ├── sync           物化公开的工具与事件 schema
+│   │   ├── list           列出已配置的连接器实例
+│   │   ├── show           显示连接器实例及其绑定
+│   │   ├── enable         启用连接器实例
+│   │   ├── disable        停用连接器实例
+│   │   ├── approve-launch 批准或撤销启动 MCP stdio 包命令
+│   │   ├── remove         删除连接器实例、其绑定与 schema 缓存
+│   │   ├── bind           将实例绑定到 Agent，可选限制暴露范围
+│   │   ├── unbind         移除 Agent 的全部或部分绑定
+│   │   ├── catalog        列出目录中发布的连接器包
+│   │   ├── install        下载并校验目录包到本地包仓库
+│   │   ├── import         将自定义 OpenAPI 3 文档导入自定义包仓库
+│   │   ├── export         导出已安装包的无密定义文件
+│   │   ├── installed      列出本地已安装的连接器包
+│   │   ├── uninstall      在无实例引用后删除已安装的包
+│   │   ├── upgrade        显示包实例的升级差异；用 --confirm 提交
+│   │   └── rollback       将包实例切回已安装的旧版本
 │   ├── models  模型目录与发现
 │   │   ├── list    列出可用模型
 │   │   └── refresh 刷新某提供商已发现的模型
@@ -141,6 +144,7 @@ holon (v0.61.0)
 │   ├── start    启动 Agent
 │   ├── stop     停止 Agent
 │   ├── delete   永久删除 Agent 及其数据
+│   ├── deletions 列出已停止的身份删除任务，或查看/重试保留的删除资源
 │   ├── abort    中止当前运行
 │   ├── reset-callback [兼容] 轮换 Agent 的外部触发器回调
 │   ├── trigger  管理 Agent 的外部触发器入口（url/status/rotate/revoke）
@@ -148,10 +152,13 @@ holon (v0.61.0)
 │   │   ├── status  输出脱敏后的外部触发器状态
 │   │   ├── rotate  轮换默认外部触发器
 │   │   └── revoke  吊销默认或指定的外部触发器
-│   └── model    按 Agent 的模型配置
-│       ├── get  获取 Agent 模型覆盖
-│       ├── set  设置 Agent 模型覆盖
-│       └── clear 清除 Agent 模型覆盖
+│   ├── model    按 Agent 的模型配置
+│   │   ├── get  获取 Agent 模型覆盖
+│   │   ├── set  设置 Agent 模型覆盖
+│   │   └── clear 清除 Agent 模型覆盖
+│   ├── send     以调用方 Agent 身份向另一个 Agent 发送直接消息
+│   ├── invoke   调用现有 Agent，或创建并调用受监管子 Agent
+│   └── enqueue  为 Agent 入队一条内部后续消息
 ├── inbox        读取并确认 Agent 的收件箱条目
 │   ├── status   显示收件箱水位线、未读总量与绑定健康状态
 │   ├── read     读取单条收件箱条目或分页浏览条目
@@ -612,14 +619,21 @@ holon docs models --json         # 输出结构化 JSON（亦可使用 --output 
 OAuth 仍为本地工作流（不按 caller 拒绝，支持无头环境使用 `oauth start` /
 `oauth complete`，服务商授权仍在服务商侧完成），不接受 `--offline`。
 
-手工配置 OpenAPI 或 `--package` 凭据时，请使用独立的 profile，通过受信任的密码管理器将 JSON
-管道传入 `holon config credentials --offline set billing-local --kind api_key --fields-json-stdin`（已安装官方包附加 `--package ID@VERSION`）。
-手工 HTTP 绑定输入包含 `http_binding.target`（完整 HTTPS 基址，或回环 HTTP）、
+对于已安装的 HTTP 包，请将凭据值以 JSON 从受信任的密码管理器通过管道传入
+`holon config credentials --offline set <PROFILE> --kind api_key --package <ID>@<VERSION> --fields-json-stdin`。
+Holon 会按已安装的包校验这些值，并且只保存值本身，不进行终端确认提示。请求目标
+与请求头映射由已校验的包声明决定，多个实例可以跨不同 HTTP 包目标复用同一个
+profile ID。
+
+对于手动 OpenAPI 或 JSON-RPC 自定义 `headers` 绑定，将 JSON 通过管道传入
+`holon config credentials --offline set billing-local --kind api_key --fields-json-stdin`，
+其中包含 `http_binding.target`（仅供参考的 HTTPS 或回环 HTTP 基址）、
 `http_binding.auth`（完整的 `headers` 声明）和 `fields`（各具名字段的值）。
 不要额外指定 `headers`、`material`，也不要将敏感值放进命令参数。可在控制终端
-核对目标和映射后输入 `yes` 确认，或在无终端场景下核实 profile、目标、字段映射与包版本（例如经消息与用户确认）后附加 `--confirm-binding`。
-`--confirm-binding` 仅替代终端答复，不代表权限或用户身份，仍执行完整的目标、映射和包校验；未指定且无可用控制终端时快速失败（退出 1），不写入并输出脱敏的重试命令。修改目标或映射必须重新确认。实例选择该
-profile 和向 Agent 授权是两个独立步骤。
+核对显示的目标与模板后输入 `yes` 确认，或在非交互运行中附加 `--confirm-binding`；
+未指定且无可用控制终端时退出 1，不写入并输出脱敏的重试命令。保存的目标不会限制该
+profile 跨 HTTP 目标复用，而 `http_binding` profile 仍与模型提供商、OAuth 刷新和
+MCP 连接器等非 HTTP 消费方不兼容。在实例上选择 profile 和向 Agent 授权是两个独立步骤。
 
 ```bash
 holon config credentials set --kind api_key --stdin deepseek
@@ -676,7 +690,11 @@ holon config connector remove team-events
 
 ### 连接器包
 
-官方连接器目录发布在 `https://holon.run/connectors/`，包含版本化索引与可搜索的目录页。`holon config connector catalog` 会从该目录源拉取索引。
+官方连接器目录发布在 `https://holon.run/connectors/`，包含版本化索引与可搜索的目录页。
+它发布 OpenAPI 包（例如 `billing`）以及四个版本为 `0.1.0` 的官方 MCP stdio 包：
+`agentinbox-github-mcp`、`agentinbox-email-mcp`、`agentinbox-telegram-mcp` 与
+`agentinbox-feishu-mcp`。`holon config connector catalog` 会从该目录源拉取索引，
+不会安装或启动任何内容。
 
 ```bash
 # 发现目录中发布的连接器包
@@ -685,6 +703,7 @@ holon config connector catalog --id billing
 
 # 下载并校验一个精确版本到本地包仓库
 holon config connector install billing --version 1.0.0
+holon config connector install agentinbox-github-mcp --version 0.1.0
 
 # 从文件、粘贴或 URL 导入自定义 OpenAPI 3 文档
 holon config connector import billing-custom --version 1.0.0 \
@@ -703,11 +722,20 @@ holon config connector export billing-custom --version 1.0.0 --out ./contrib
 # 列出已安装的包（只读本地仓库，不访问网络）
 holon config connector installed
 
-# 基于已安装的包注册实例，然后显式绑定 Agent
+# 基于已安装的 HTTP 包注册实例，然后显式绑定 Agent
 holon config connector add billing-api \
   --package billing@1.0.0 \
   --credential billing-prod
 holon config connector bind --agent main --connector billing-api --tool listInvoices
+
+# 基于 MCP stdio 包注册实例、审阅、批准启动、同步并绑定
+holon config connector add github \
+  --package agentinbox-github-mcp@0.1.0 \
+  --credential github-token
+holon config connector show github
+holon config connector approve-launch github
+holon config connector sync github
+holon config connector bind --agent main --connector github --tool <TOOL_NAME>
 
 # 基于导入的自定义包注册实例
 holon config connector add billing-partner \
@@ -718,31 +746,51 @@ holon config connector add billing-partner \
 holon config connector upgrade billing-api --to 2.0.0
 holon config connector upgrade billing-api --to 2.0.0 \
   --confirm \
-  --confirm-target https://api.billing-v2.example.com \
   --allow-operation createInvoice
 
 # 回退到已安装的旧版本
-holon config connector rollback billing-api --to 1.0.0 --confirm \
-  --confirm-target https://api.billing.example.com
+holon config connector rollback billing-api --to 1.0.0 --confirm
 
 # 没有实例引用后删除已安装版本
 holon config connector uninstall billing --version 1.0.0
 ```
 
 连接器包安装在 `$HOLON_HOME/connector-packages/<source>/<id>/<version>/`，
-本地 lock 文件固定来源、精确版本与逐文件摘要。安装本身不授予任何权限：
-注册实例、配置凭据 Profile、绑定 Agent 是三个独立步骤。不带 `--confirm`
-的 `upgrade` 只暂存目标版本并返回差异与所需确认项；目标地址变化、认证
-方式变化，以及既有绑定会覆盖的每个新增操作（含通配授权）都必须逐项确认。
-被拒绝或失败的切换保留旧版本继续生效，旧包也会保留在仓库中以便
-`rollback` 回退。只要仍有实例引用该版本，`uninstall` 就会被拒绝，并且
-不会删除共享的凭据 Profile。对于包凭据，`bearer` 包需要仅含 token 的
-`bearer_token` profile，`none` 包不能引用 profile，`basic` 或 `headers` 包需要
-与包目标和声明匹配的 `api_key` profile，可使用
-`holon config credentials --offline set <PROFILE> --kind api_key --fields-json-stdin --package <ID>@<VERSION>` 离线创建。
-Holon 会在保存实例或绑定 Agent、提交版本切换以及运行时读取凭据时按校验过的
-包目标校验该 profile。复用本地包或切换版本前，Holon 会按本地 lock 文件
-重新校验已安装文件，副本损坏时明确报错；重新安装该版本即可恢复。
+并有本地 `package-lock.json` 固定来源、精确版本与逐文件摘要。安装包不授予
+任何权限，也不启动任何程序：注册实例、配置凭据 Profile、绑定 Agent 是三个独立步骤。
+不带 `--confirm` 的 `upgrade` 只暂存目标版本并返回差异与所需确认项。对于 HTTP 包，
+仅目标 URL 或请求头映射变化不会要求额外确认，也不要求替换凭据 Profile
+（`--confirm-target` 与 `--confirm-auth` 仍可作为可选的断言传入）；既有绑定会覆盖的
+每个新增操作（含通配授权）仍需通过 `--allow-operation` 确认，仅当目标版本需要认证
+且实例没有兼容 profile 时才需要传入 `--credential <PROFILE>`。被拒绝或失败的切换保留
+旧版本继续生效，旧包也会保留在仓库中以便 `rollback` 回退。只要仍有实例引用该版本，
+`uninstall` 就会被拒绝，并且不会删除凭据 Profile。对于 HTTP 包凭据，`bearer` 包需要
+仅含 token 的 `bearer_token` profile，`none` 包不能引用 profile，`basic` 或 `headers`
+包接受兼容的 `api_key` profile（可通过
+`holon config credentials --offline set <PROFILE> --kind api_key --package <ID>@<VERSION> --fields-json-stdin`
+离线创建，它会按包校验并且只保存值本身）。同一个 profile ID 可以跨不同的 HTTP 包目标
+复用；请求目标与请求头映射由已校验的包声明决定。复用本地包或切换版本前，Holon 会按
+记录的摘要重新校验已安装文件，副本损坏时失败；重新安装该版本即可恢复。
+
+对于 MCP stdio 包，`add <connector_id> --package <id>@<ver> [--config KEY=VALUE] [--credential <profile>]`
+以关闭启动审批的状态（`allow_launch` 初始为 `false`）注册实例，绝不启动命令，并拒绝
+`--env` 以及绑定 HTTP 目标的凭据 profile 或 OAuth 凭据 profile（请使用保存在 Holon
+凭据存储中的非 HTTP 绑定 profile，例如单凭据槽位的 `bearer_token` 或多槽位的命名多字段
+profile）。对已存在的 MCP 包实例重新执行 `add` 会把启动审批重置为关闭，并驱逐活跃
+会话与订阅 worker，直到重新审批启动。`show <connector_id>` 打印不含密钥的启动预览
+（来源、精确命令、逐项参数、config 与凭据的 `env` 映射、权限以及本地执行警告）。
+`approve-launch <connector_id>` 校验已安装包、命令/参数、必需的带类型配置和兼容的
+凭据 profile，且不会启动子进程；传入 `--revoke` 可清除审批并驱逐活跃的池化会话与
+订阅 worker。先运行 `sync <connector_id>` 完成握手与工具发现，再执行 `bind`。MCP
+stdio 包实例以干净环境启动：仅包含最小平台基础变量、连接器临时目录，以及声明的
+config 与凭据 `env` 映射。Holon 绝不读取同名的父 shell 环境变量，缺少必需值时失败
+关闭；手动 `stdio` 连接器仍保留继承 shell 环境的行为。`upgrade` 与 `rollback` 的预览
+会比较命令/参数、权限、凭据映射与 config；使用 `--confirm`、`--confirm-command <COMMAND>`、
+`--confirm-arg <ARG>`（按精确顺序重复，需配合 `--confirm-command`）、
+`--confirm-permission <PERMISSION>`（可重复）、`--confirm-credentials`、
+`--confirm-binding <AGENT_ID>`（命令/参数、凭据映射或权限变化且存在绑定 Agent 时重复）
+以及可选 `--config KEY=VALUE` 提交。更改命令、参数、config、凭据映射或 profile、权限的
+切换会重置启动审批；再次审批启动后才能同步。
 
 自定义导入保存在 `$HOLON_HOME/connector-packages/custom/<id>/<version>/`，
 使用同样的摘要锁：相同内容重复导入是无操作，同版本不同内容会被拒绝，

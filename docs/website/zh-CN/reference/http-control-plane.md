@@ -376,6 +376,61 @@ bearer 模式下，所有 `/api/control/*` 路由都要求 control token。
 { "text": "What is the current status?" }
 ```
 
+**`POST /api/control/agents/:id/send-message`** — 发送 Agent 消息
+
+以路径中的 Agent 身份，通过共享的 Agent 消息服务与调用方权限上下文发送一条
+直接的 Agent 间消息（契约与 `SendAgentMessage` 相同）。保留 Agent 身份，它不是
+operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
+
+```json
+{
+  "target_agent_id": "reviewer",
+  "message": "Please check PR #42",
+  "forward": false,
+  "reply_context_id": null,
+  "correlation_id": null,
+  "idempotency_key": "req-42"
+}
+```
+
+必填字段为 `target_agent_id` 与 `message`；可选字段为 `forward`、`reply_context_id`、
+`correlation_id`、`idempotency_key`、`authority_class` 与 `invocation_context`。
+
+**`POST /api/control/agents/:id/invoke`** — 调用 Agent
+
+以路径中的 Agent 身份调用一个现有 Agent，或创建并调用一个受监管子 Agent，返回
+可跟踪的调用 task handle（契约与 `InvokeAgent` 相同）。
+
+```json
+{
+  "target": {
+    "kind": "existing_agent",
+    "agent_id": "reviewer",
+    "reply_timeout_ms": 60000
+  },
+  "initial_message": "Audit the latest diff"
+}
+```
+
+`target` 为 `{ "kind": "existing_agent", "agent_id": "...", "reply_timeout_ms": ... }`
+或 `{ "kind": "new_subagent", ... }`，后者可选 `template`、`name`、
+`workspace_mode`（`"inherit"` 或 `"worktree"`）、`model` 与 `execution_driver`。
+顶层可选字段为 `authority_class` 与 `invocation_context`。
+
+**`POST /api/control/agents/:id/enqueue`** — 入队内部后续消息
+
+按照 `Enqueue` 工具契约入队一条内部后续消息，受 self-enqueue 权限上限约束。
+
+```json
+{
+  "text": "Verify follow-up checks",
+  "priority": "next"
+}
+```
+
+`text` 必填；可选字段为 `priority`（`"interject"`、`"next"`、`"normal"` 或
+`"background"`）、`authority_class` 与 `invocation_context`。
+
 **`POST /api/control/agents/:id/wake`** — 显式唤醒
 
 用控制平面唤醒提示唤醒一个休眠中的 agent。
@@ -1041,6 +1096,18 @@ caller 身份头（`x-holon-caller-agent-id` / `HOLON_CALLER_*`）
 { "enabled": false }
 ```
 
+**`PUT /api/control/connectors/:connector_id/launch-approval`** — 批准或撤销 MCP 包命令启动
+
+显式批准或撤销启动 MCP 包连接器实例声明的 stdio 命令。请求体：
+
+```json
+{ "allow_launch": true }
+```
+
+批准时会校验本地包 lock、manifest 命令与参数、必需的带类型配置以及兼容的非
+HTTP 绑定凭据 profile，且不会启动子进程。撤销（`allow_launch: false`）会清除
+批准并驱逐活跃的池化会话与订阅 worker。
+
 **`POST /api/control/connectors`** — 同步连接器目录
 
 在 daemon 中刷新目录，并在 `instances` 中返回结果。发送 `{}` 同步所有
@@ -1054,7 +1121,7 @@ caller 身份头（`x-holon-caller-agent-id` / `HOLON_CALLER_*`）
 
 **`GET /api/control/connector-packages/catalog`** — 列出连接器目录
 
-从内置目录源发现连接器包，不修改本地包仓库。传入 `?id=<package_id>` 可筛选单个连接器包。返回 `{ origin, connectors }`，每个连接器条目包含 `id`、`name`、`summary`、`latest_version` 与 `versions`（每项包含 `version`、`protocol`、`base_url`、`auth_type`、`capabilities` 与 `operations`）。目录源不可达时返回 `502 catalog_unavailable`。
+从内置目录源发现连接器包，不修改本地包仓库。传入 `?id=<package_id>` 可筛选单个连接器包。返回 `{ origin, connectors }`，每个连接器条目包含 `id`、`name`、`summary`、`latest_version`、`protocol` 与 `versions`（每项包含 `version`、`protocol`、`base_url`、`auth_type`、`capabilities` 与 `operations`，MCP stdio 包在 `protocol` 为 `"mcp"` 时还包含 `command`、`args`、`config`、`credentials` 与 `permissions`）。目录源不可达时返回 `502 catalog_unavailable`。
 
 **`POST /api/control/connector-packages/install`** — 安装连接器包
 
@@ -1066,9 +1133,31 @@ caller 身份头（`x-holon-caller-agent-id` / `HOLON_CALLER_*`）
 
 `version` 可省略，默认使用目录中的最新版本。返回已安装包的摘要（`source`、`id`、`version`、`name`、`summary`、`protocol`、`base_url`、`auth_type`、`capabilities`、`files`、`installed_at`）以及 `outcome`（`installed` 或 `already_present`）。安装包不会授予任何权限；注册实例、配置凭据与绑定 Agent 是独立步骤。
 
+**`POST /api/control/connector-packages/import`** — 导入自定义连接器包
+
+从宿主本地文件路径（`file`）、粘贴的文档文本（`document`）或匿名 HTTPS（或回环 HTTP）URL（`url`）将自定义 OpenAPI 3 文档导入自定义包仓库。文档会被校验为单份 OpenAPI 3 文件、仅含文内引用且认证为 `none` 或 `bearer`，并按逐文件摘要保存。URL 拉取绝不跟随重定向、不发送凭据，也不持久化 URL 参数。相同内容重复导入是幂等的（`already_present`）；同版本不同内容会被拒绝。导入不会授予任何权限。
+
+```json
+{
+  "id": "billing-custom",
+  "version": "1.0.0",
+  "baseUrl": "https://api.billing.example.com",
+  "authType": "bearer",
+  "name": "Billing Custom",
+  "summary": "Partner billing API",
+  "document": "openapi: 3.0.3\n..."
+}
+```
+
+必填字段为 `id`、`version`、`baseUrl` 以及 `file`、`document`、`url` 三者之一。`authType` 默认为 `"none"`；`name` 与 `summary` 可选。
+
 **`GET /api/control/connector-packages`** — 列出已安装的连接器包
 
 仅从本地包仓库返回 `{ packages }`，不访问网络。
+
+**`GET /api/control/connector-packages/:source/:id/:version/export`** — 导出连接器包文件
+
+按记录的摘要重新校验已安装包，并返回不含密钥的声明式文件（`source`、`id`、`version` 以及含 `path` 与 base64 编码 `bytes` 的 `files`）。绝不会返回凭据 profile、授权、绑定或 lock 文件。
 
 **`DELETE /api/control/connector-packages/:source/:id/:version`** — 卸载连接器包
 
@@ -1083,8 +1172,6 @@ caller 身份头（`x-holon-caller-agent-id` / `HOLON_CALLER_*`）
   "to": "2.0.0",
   "latest": false,
   "confirm": false,
-  "confirm_target": "https://api.billing-v2.example.com",
-  "confirm_auth": "bearer",
   "credential": "billing-prod",
   "allow_operations": ["createInvoice"]
 }
@@ -1092,8 +1179,10 @@ caller 身份头（`x-holon-caller-agent-id` / `HOLON_CALLER_*`）
 
 - 升级时传入 `to`，或设置 `latest: true`，从目录暂存并校验目标版本。
 - 回滚时 `to` 必填（该版本必须已安装在本地；`latest: true` 会被拒绝），且无需访问目录。
-- 不带 `confirm: true` 时，端点只暂存并校验目标，返回 `committed: false`、切换差异与 `confirmations_required`（`target`、`auth`、`credential` 与 `allow_operations`），不改变状态。
-- 带 `confirm: true` 且提供全部所需确认（`confirm_target`、`confirm_auth`、`credential` 与 `allow_operations`）时，切换会原子提交（`committed: true`）。被拒绝或失败的切换会保留旧版本继续生效，旧包也会保留以便回滚。
+- 不带 `confirm: true` 时，端点只暂存并校验目标，返回 `committed: false`、切换差异与 `confirmations_required`，不改变状态。`confirmations_required` 可能包含 `target`、`auth`、`credential`、`allow_operations`，对于 MCP 包还可能包含 `command`（需要 `confirm_command` 与 `confirm_args`）、`permissions`（`confirm_permissions`）、`credentials`（`confirm_credentials`）与 `bindings`（`confirm_bindings`，列出受影响的 `agent_id`）。
+- 对于 HTTP 包，仅目标 URL 或请求头映射变化不会要求额外确认或替换凭据 profile，同一个凭据 profile ID 可以跨目标复用。`confirm_target` 与 `confirm_auth` 仍可作为可选的断言传入；仅当目标版本需要认证且实例缺少兼容 profile（或主动替换 profile）时才需要 `credential`。
+- 对于 MCP 包，请求体还接受可选的 `config` 映射（更新后的带类型配置字符串）以及 MCP 确认字段（`confirm_command`、`confirm_args`、`confirm_permissions`、`confirm_credentials` 与 `confirm_bindings`）。切换 MCP 包版本时，如果命令、参数、config、凭据映射或 profile、权限发生变化，会重置启动审批，直到通过 `PUT /api/control/connectors/:connector_id/launch-approval` 重新批准。
+- 带 `confirm: true` 且提供全部所需确认时，切换会原子提交（`committed: true`）。被拒绝或失败的切换会保留旧版本继续生效，旧包也会保留以便回滚。
 
 以下连接器 MCP 会话路由使用标准控制平面准入。
 

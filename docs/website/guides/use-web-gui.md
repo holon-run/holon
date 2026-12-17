@@ -157,7 +157,10 @@ The Dashboard provides a runtime overview:
 Select an agent from the Dashboard to open its conversation page:
 
 - **Message stream** — recent messages, tool calls, and briefs displayed as a
-  threaded conversation.
+  threaded conversation. Markdown content in conversation messages and rendered
+  Markdown previews renders LaTeX math with KaTeX, accepting `$...$`, `$$...$$`,
+  and `\(...\)` / `\[...\]`; invalid formulas appear as inline error text rather
+  than breaking the message.
 - **Display levels** — switch between Info (compact user-facing output),
   Verbose (tool calls and intermediate results), and Debug (full runtime
   metadata including tool execution records).
@@ -389,23 +392,59 @@ Decision, Connectors, Credentials), **Library** (Skills, Agent Templates), and
 - **Runtime configuration** — view the current execution environment,
   attached workspaces, and policy snapshot.
 - **Decision settings** — configure decision routes and providers directly from the browser. Switch between remote endpoints (such as TypeSafe Jev or OpenAI-compatible models) and zero-egress local ONNX presets, view decision telemetry, and toggle advisory tool access.
-- **Connectors** — create and edit host connectors (`stdio`, `streamable_http`,
-  `openapi`, `graphql`, and `jsonrpc`) from the browser, including environment
-  variables, connect, request, and close timeouts, idle TTL, session scope, and
-  inline write-only credentials. **Add connector** offers presets for the
-  official AgentInbox MCP plugins (GitHub, Telegram Bot, Feishu/Lark, and
-  Email), generic templates (MCP Stdio, MCP Streamable HTTP, OpenAPI, GraphQL,
-  and JSON-RPC), or a blank connector. Preset fields stay editable before
-  saving, and a preset's default ID is made unique when it is already taken
-  (for example, `github` becomes `github-2`). Each list row shows the transport,
-  enabled state, cached tool and event counts, binding count, and a warning when
-  a referenced credential profile is missing. You can sync one connector or all
-  of them, enable or disable a connector, manage `*` or agent-specific bindings
-  with tool and inbox event scopes, and delete a connector after confirming how
-  many bindings will be removed. See
-  [Connect MCP event sources and tools](connect-mcp-event-sources.md) and
-  [Connect HTTP APIs as agent tools](connect-http-connectors.md) for transport
-  and event semantics.
+- **Connectors** — manage host connectors from the browser under **Settings →
+  Models & Capabilities → Connectors**:
+  - **Official catalog** — browse the host-trusted catalog, refresh it, install
+    an exact version, and view or uninstall installed packages (uninstalling
+    removes only that package version and never deletes credential profiles,
+    other instances, or other packages).
+  - **Configure instance** — open from an installed package to review the
+    package ID and version, pick a unique connector instance ID (existing
+    instances are never taken over), fill typed configuration parameters
+    declared by MCP packages (showing each target `env` name), and select or
+    create a credential profile stored in Holon `credentials.json`. For HTTP
+    packages the GUI configures `none` and `bearer` auth. For MCP stdio
+    packages it saves a single credential slot as a `bearer_token` profile, or
+    a profile with named fields for multiple slots, and leaves the profile
+    unset for anonymous packages. Registering saves the instance only; no
+    agent has access until you add a binding, and MCP package instances start
+    with launch approval off.
+  - **MCP package launch approval** — review the declared command and arguments
+    on an MCP package instance, then use **Approve launch** or
+    **Revoke launch**. Switching an MCP package version when command,
+    arguments, permissions, or credential mappings change resets launch
+    approval until launch is approved again.
+  - **Import custom package** — import one OpenAPI 3 document as a custom
+    package version by pasting text, uploading a file (read in the browser and
+    sent as document text, so the host never receives a local path), or
+    supplying an anonymous URL (fetched once by the host over HTTPS or loopback
+    HTTP with no embedded credentials and no redirects). Set the package ID,
+    version, base URL, auth type (`none` or `bearer`), and optional display
+    name and summary.
+  - **Version management** — click **Versions** on a package-backed instance to
+    switch to a catalog upgrade, a newer imported version, or an installed
+    rollback. Nothing changes until **Confirm and switch**. The preview shows
+    target and header mapping changes plus parameter and request-body diffs,
+    and requires explicit confirmations for newly covered operations and (for
+    MCP packages) command/arguments, permissions, credential mappings, and
+    affected bound agents. For HTTP packages, the GUI confirms `none` and
+    `bearer` versions; other auth types stay CLI-managed.
+  - **Add connector** — create manual connectors (`stdio`, `streamable_http`,
+    `openapi`, `graphql`, and `jsonrpc`) from generic templates (MCP Stdio, MCP
+    Streamable HTTP, OpenAPI, GraphQL, and JSON-RPC) or a blank connector,
+    including environment variables, timeouts, idle TTL, session scope, and
+    inline write-only credentials. Official integrations come from the
+    **Official catalog** rather than presets; legacy manual stdio instances
+    created from earlier presets remain recognized and editable.
+  - Each list row shows the transport, enabled state, cached tool and event
+    counts, binding count, and a warning when a referenced credential profile
+    is missing. You can sync one connector or all of them, enable or disable a
+    connector, manage `*` or agent-specific bindings with tool and inbox event
+    scopes, and delete a connector after confirming how many bindings will be
+    removed. See
+    [Connect MCP event sources and tools](connect-mcp-event-sources.md) and
+    [Connect HTTP APIs as agent tools](connect-http-connectors.md) for transport
+    and event semantics.
 - **Credentials** — create write-only credential profiles for API keys and
   tokens, basic auth, custom HTTP headers, or named fields. The list shows each
   profile's kind, non-secret metadata, and the connectors that reference it.
