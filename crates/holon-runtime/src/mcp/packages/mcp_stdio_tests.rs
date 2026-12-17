@@ -1,11 +1,14 @@
 //! Stage 5 (#5460) unit tests: single-array mixed catalog parsing, MCP stdio
 //! manifest validation, host-owned trusted plugin resolution, credential
 //! isolation, integrity verification, and MCP upgrade/rollback diffs.
+//! Stage 5 (#5503) extends them with the Holon-Home plugin layout, the
+//! trusted Node launch path, neutralized child env, and required fields.
 
 use super::trusted_plugins::{
-    register_test_trusted_plugin, register_test_trusted_plugins, resolve_mcp_package_launch,
-    verify_local_plugin_integrity, TrustedConfigMapping, TrustedCredentialMapping,
-    TrustedPluginEntry,
+    plugin_entry_path, register_test_trusted_plugin, register_test_trusted_plugins,
+    resolve_mcp_package_launch, trusted_node_path, verify_local_plugin_integrity,
+    verify_trusted_node, TrustedConfigMapping, TrustedCredentialMapping, TrustedPluginEntry,
+    NEUTRALIZED_CHILD_ENV,
 };
 use super::*;
 use axum::response::IntoResponse;
@@ -97,15 +100,33 @@ requires:
 
 const MCP_README: &str = "# Demo MCP\n\nIsolated stdio fixture.\n";
 
-fn write_fake_plugin_artifact(dir: &Path, name: &str, body: &[u8]) -> (PathBuf, String) {
-    let path = dir.join(name);
+/// Write one fake trusted Node runtime at the fixed trusted location.
+fn write_fake_trusted_node(home: &Path) -> PathBuf {
+    let path = home.join("mcp-plugins").join("node");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+    }
+    path
+}
+
+/// Write one self-contained single-file plugin entry under the trusted layout
+/// `<home>/mcp-plugins/<id>/<version>/<entry>` and return its path + digest.
+fn write_plugin_entry(home: &Path, id: &str, version: &str, body: &[u8]) -> (PathBuf, String) {
+    let dir = home.join("mcp-plugins").join(id).join(version);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("plugin.js");
     std::fs::write(&path, body).unwrap();
     (path, sha256_hex(body))
 }
 
 fn trusted_demo_entry(
     version: &str,
-    artifact_path: PathBuf,
     integrity_sha256: String,
     api_token_env: &str,
     extra_cred: bool,
@@ -118,6 +139,7 @@ fn trusted_demo_entry(
                 field_type: McpConfigFieldType::Enum,
                 allowed_values: Some(vec!["debug".into(), "info".into()]),
                 env_var: "DEMO_LOG_LEVEL".into(),
+                required: true,
             },
         ),
         (
@@ -126,6 +148,7 @@ fn trusted_demo_entry(
                 field_type: McpConfigFieldType::Integer,
                 allowed_values: None,
                 env_var: "DEMO_MAX_ITEMS".into(),
+                required: false,
             },
         ),
         (
@@ -134,6 +157,7 @@ fn trusted_demo_entry(
                 field_type: McpConfigFieldType::Boolean,
                 allowed_values: None,
                 env_var: "DEMO_DRY_RUN".into(),
+                required: false,
             },
         ),
         (
@@ -142,6 +166,7 @@ fn trusted_demo_entry(
                 field_type: McpConfigFieldType::String,
                 allowed_values: None,
                 env_var: "DEMO_REGION".into(),
+                required: false,
             },
         ),
     ]);
@@ -171,9 +196,8 @@ fn trusted_demo_entry(
     TrustedPluginEntry {
         id: "demo-plugin".into(),
         version: version.to_owned(),
-        program: artifact_path.clone(),
+        entry_file: "plugin.js".into(),
         fixed_args: vec!["--stdio".into()],
-        verified_file: artifact_path,
         integrity_sha256,
         allowed_config,
         allowed_credentials,
@@ -334,10 +358,10 @@ async fn serve_catalog(
 #[tokio::test]
 async fn mixed_catalog_parses_both_protocols_and_installs_billing_and_trusted_mcp() {
     let home = tempfile::tempdir().unwrap();
-    let (artifact, sha) = write_fake_plugin_artifact(home.path(), "demo-plugin-bin", b"v1-bin");
+    let (_entry, sha) = write_plugin_entry(home.path(), "demo-plugin", "1.2.3", b"v1-plugin");
     let _guard = register_test_trusted_plugin(
         home.path(),
-        trusted_demo_entry("1.2.3", artifact, sha, "DEMO_API_TOKEN", false, false),
+        trusted_demo_entry("1.2.3", sha, "DEMO_API_TOKEN", false, false),
     );
     let (origin, counter) = serve_catalog(mixed_catalog_index(), mixed_catalog_files()).await;
     let http = catalog_http_client().unwrap();
@@ -536,15 +560,8 @@ async fn untrusted_plugin_overprivileged_mapping_missing_and_tampered_binary_fai
     .exists());
 
     // 2. Over-privileged manifest (requests permission / config / slot outside audited mapping).
-    let (artifact, sha) = write_fake_plugin_artifact(home.path(), "plugin-bin", b"real-plugin");
-    let mut narrow_entry = trusted_demo_entry(
-        "1.2.3",
-        artifact.clone(),
-        sha.clone(),
-        "DEMO_API_TOKEN",
-        false,
-        false,
-    );
+    let (entry_path, sha) = write_plugin_entry(home.path(), "demo-plugin", "1.2.3", b"real-plugin");
+    let mut narrow_entry = trusted_demo_entry("1.2.3", sha.clone(), "DEMO_API_TOKEN", false, false);
     narrow_entry.allowed_credentials.clear();
     {
         let _guard = register_test_trusted_plugin(home.path(), narrow_entry);
@@ -556,14 +573,7 @@ async fn untrusted_plugin_overprivileged_mapping_missing_and_tampered_binary_fai
     }
 
     // 3. Trusted plugin installs, then missing or tampered local artifact fails integrity check.
-    let entry = trusted_demo_entry(
-        "1.2.3",
-        artifact.clone(),
-        sha,
-        "DEMO_API_TOKEN",
-        false,
-        false,
-    );
+    let entry = trusted_demo_entry("1.2.3", sha, "DEMO_API_TOKEN", false, false);
     let _guard = register_test_trusted_plugin(home.path(), entry.clone());
     install_version(
         &http,
@@ -577,8 +587,8 @@ async fn untrusted_plugin_overprivileged_mapping_missing_and_tampered_binary_fai
     .unwrap();
 
     // Tamper the local plugin binary -> integrity mismatch, zero subprocesses.
-    std::fs::write(&artifact, b"tampered-plugin").unwrap();
-    let err = verify_local_plugin_integrity(&entry).unwrap_err();
+    std::fs::write(&entry_path, b"tampered-plugin").unwrap();
+    let err = verify_local_plugin_integrity(home.path(), &entry).unwrap_err();
     assert!(
         err.to_string()
             .contains("failed local integrity verification"),
@@ -586,8 +596,8 @@ async fn untrusted_plugin_overprivileged_mapping_missing_and_tampered_binary_fai
     );
 
     // Delete the local plugin binary -> explicit dependency-preparation message, no npx fallback.
-    std::fs::remove_file(&artifact).unwrap();
-    let err = verify_local_plugin_integrity(&entry).unwrap_err();
+    std::fs::remove_file(&entry_path).unwrap();
+    let err = verify_local_plugin_integrity(home.path(), &entry).unwrap_err();
     assert!(err.to_string().contains("missing locally"), "{err}");
     assert!(err.to_string().contains("npx -y"), "{err}");
 }
@@ -595,8 +605,10 @@ async fn untrusted_plugin_overprivileged_mapping_missing_and_tampered_binary_fai
 #[test]
 fn mcp_credential_isolation_rejects_http_bound_profiles_and_validates_typed_config() {
     let home = tempfile::tempdir().unwrap();
-    let (artifact, sha) = write_fake_plugin_artifact(home.path(), "plugin-bin", b"plugin-bytes");
-    let entry = trusted_demo_entry("1.2.3", artifact, sha, "DEMO_API_TOKEN", false, false);
+    let node_path = write_fake_trusted_node(home.path());
+    let (entry_path, sha) =
+        write_plugin_entry(home.path(), "demo-plugin", "1.2.3", b"plugin-bytes");
+    let entry = trusted_demo_entry("1.2.3", sha, "DEMO_API_TOKEN", false, false);
     let _guard = register_test_trusted_plugin(home.path(), entry);
 
     let index = parse_catalog_index(
@@ -673,7 +685,23 @@ fn mcp_credential_isolation_rejects_http_bound_profiles_and_validates_typed_conf
         Some(&valid_profile),
     )
     .unwrap();
-    assert_eq!(launch.args, vec!["--stdio"]);
+    // The launch program is always the trusted Node runtime with the fixed
+    // host arguments followed by the resolved entry file; never PATH.
+    assert_eq!(launch.program, node_path.to_str().unwrap());
+    assert_eq!(
+        launch.args,
+        vec![
+            "--stdio".to_owned(),
+            entry_path.to_str().unwrap().to_owned()
+        ]
+    );
+    // Host-neutralized capability env names are forced inert.
+    for name in NEUTRALIZED_CHILD_ENV {
+        assert_eq!(
+            launch.env_overrides.get(*name).map(String::as_str),
+            Some("")
+        );
+    }
     assert_eq!(
         launch
             .env_overrides
@@ -723,13 +751,13 @@ fn mcp_credential_isolation_rejects_http_bound_profiles_and_validates_typed_conf
 #[tokio::test]
 async fn mcp_switch_diff_reports_plugin_permissions_credential_mapping_and_config_changes() {
     let home = tempfile::tempdir().unwrap();
-    let (bin1, sha1) = write_fake_plugin_artifact(home.path(), "plugin-v1", b"v1");
-    let (bin2, sha2) = write_fake_plugin_artifact(home.path(), "plugin-v2", b"v2");
+    let (_entry1, sha1) = write_plugin_entry(home.path(), "demo-plugin", "1.2.3", b"v1");
+    let (_entry2, sha2) = write_plugin_entry(home.path(), "demo-plugin", "1.2.4", b"v2");
     let _guard = register_test_trusted_plugins(
         home.path(),
         vec![
-            trusted_demo_entry("1.2.3", bin1, sha1, "DEMO_API_TOKEN", false, false),
-            trusted_demo_entry("1.2.4", bin2, sha2, "DEMO_API_TOKEN_V2", true, true),
+            trusted_demo_entry("1.2.3", sha1, "DEMO_API_TOKEN", false, false),
+            trusted_demo_entry("1.2.4", sha2, "DEMO_API_TOKEN_V2", true, true),
         ],
     );
     let (origin, _) = serve_catalog(mixed_catalog_index(), mixed_catalog_files()).await;
@@ -801,4 +829,293 @@ async fn mcp_switch_diff_reports_plugin_permissions_credential_mapping_and_confi
     );
     assert_eq!(diff.bindings.len(), 1);
     assert_eq!(diff.bindings[0].agent_id, "agent-a");
+}
+
+// Stage 5 (#5503): Holon-Home plugin layout, trusted Node launch, and
+// required-field enforcement.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plugin_entry_layout_is_home_rooted_and_rejects_bad_entry_names() {
+    let home = tempfile::tempdir().unwrap();
+    let (entry_path, sha) = write_plugin_entry(home.path(), "demo-plugin", "1.2.3", b"layout");
+    let entry = trusted_demo_entry("1.2.3", sha, "DEMO_API_TOKEN", false, false);
+
+    // The entry resolves under the effective Holon Home with the fixed
+    // plugin subdirectory, plugin id, exact version, and audited entry name.
+    let resolved = plugin_entry_path(home.path(), &entry).unwrap();
+    let expected = home
+        .path()
+        .join("mcp-plugins")
+        .join("demo-plugin")
+        .join("1.2.3")
+        .join("plugin.js");
+    assert_eq!(resolved, expected);
+    assert_eq!(resolved, entry_path);
+
+    // Entry names that are not one safe component are rejected before any
+    // path is composed.
+    for bad in [
+        "",
+        "..",
+        ".",
+        "a/b.js",
+        "a\\b.js",
+        ".hidden",
+        "sub dir.js",
+        "plugin#1",
+        &"x".repeat(65),
+    ] {
+        let mut bad_entry = entry.clone();
+        bad_entry.entry_file = bad.to_owned();
+        assert!(
+            plugin_entry_path(home.path(), &bad_entry).is_err(),
+            "entry name {bad:?} must be rejected"
+        );
+    }
+
+    // The plugin id `node` is reserved for the trusted Node runtime file.
+    let mut node_entry = entry.clone();
+    node_entry.id = "node".into();
+    let err =
+        super::trusted_plugins::lookup_trusted_plugin(home.path(), "node", "1.2.3").unwrap_err();
+    assert!(err.to_string().contains("reserved"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_entry_integrity_rejects_symlinks_escapes_and_non_regular_files() {
+    let home = tempfile::tempdir().unwrap();
+    write_fake_trusted_node(home.path());
+    let body = b"entry-bytes";
+    let (_, sha) = write_plugin_entry(home.path(), "demo-plugin", "1.2.3", body);
+    let entry = trusted_demo_entry("1.2.3", sha, "DEMO_API_TOKEN", false, false);
+    let entry_path = plugin_entry_path(home.path(), &entry).unwrap();
+
+    // Symlinked entry file is rejected.
+    let outside = home.path().join("outside.js");
+    std::fs::write(&outside, body).unwrap();
+    std::fs::remove_file(&entry_path).unwrap();
+    std::os::unix::fs::symlink(&outside, &entry_path).unwrap();
+    let err = verify_local_plugin_integrity(home.path(), &entry).unwrap_err();
+    assert!(
+        err.to_string().contains("regular non-symlink file"),
+        "{err}"
+    );
+
+    // Symlinked version directory (link escape) is rejected.
+    std::fs::remove_file(&entry_path).unwrap();
+    let version_dir = entry_path.parent().unwrap();
+    let outside_dir = home.path().join("outside-store");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::remove_dir(version_dir).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, version_dir).unwrap();
+    let err = verify_local_plugin_integrity(home.path(), &entry).unwrap_err();
+    assert!(err.to_string().contains("non-symlink directory"), "{err}");
+
+    // Non-regular entry file (fifo) is rejected.
+    std::fs::remove_file(version_dir).unwrap();
+    std::fs::create_dir_all(version_dir).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(&entry_path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "mkfifo fixture failed");
+    let err = verify_local_plugin_integrity(home.path(), &entry).unwrap_err();
+    assert!(
+        err.to_string().contains("regular non-symlink file"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_resolution_fails_closed_when_trusted_node_is_missing_or_invalid() {
+    let home = tempfile::tempdir().unwrap();
+    let (_, sha) = write_plugin_entry(home.path(), "demo-plugin", "1.2.3", b"plugin");
+    let entry = trusted_demo_entry("1.2.3", sha, "DEMO_API_TOKEN", false, false);
+    let _guard = register_test_trusted_plugin(home.path(), entry);
+    let spec = McpPackageSpec {
+        transport: "stdio".into(),
+        plugin: super::McpPluginRef {
+            id: "demo-plugin".into(),
+            version: "1.2.3".into(),
+        },
+        config: vec![super::McpConfigFieldSpec {
+            name: "logLevel".into(),
+            field_type: McpConfigFieldType::Enum,
+            values: vec!["debug".into(), "info".into()],
+            default: Some("info".into()),
+        }],
+        credentials: vec![super::McpCredentialSlotSpec {
+            name: "apiToken".into(),
+            sensitive: true,
+        }],
+        permissions: vec![McpPermission::Tools],
+    };
+
+    // Missing trusted Node runtime fails closed with provisioning guidance.
+    let err = resolve_mcp_package_launch(home.path(), &spec, &BTreeMap::new(), None).unwrap_err();
+    assert!(
+        err.to_string().contains("trusted Node runtime is missing"),
+        "{err}"
+    );
+    assert!(err.to_string().contains("mcp-plugins"), "{err}");
+
+    // A directory in place of the Node runtime is rejected.
+    std::fs::create_dir_all(home.path().join("mcp-plugins").join("node")).unwrap();
+    let err = resolve_mcp_package_launch(home.path(), &spec, &BTreeMap::new(), None).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("regular non-symlink executable file"),
+        "{err}"
+    );
+
+    // A non-executable Node runtime is rejected.
+    std::fs::remove_dir_all(home.path().join("mcp-plugins").join("node")).unwrap();
+    let node = write_fake_trusted_node(home.path());
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&node).unwrap().permissions();
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(&node, permissions).unwrap();
+    let err = resolve_mcp_package_launch(home.path(), &spec, &BTreeMap::new(), None).unwrap_err();
+    assert!(err.to_string().contains("not executable"), "{err}");
+
+    // With a valid Node runtime the same call resolves (required credential
+    // then becomes the next missing item, proving ordered fail-closed checks).
+    let mut permissions = std::fs::metadata(&node).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&node, permissions).unwrap();
+    let err = resolve_mcp_package_launch(home.path(), &spec, &BTreeMap::new(), None).unwrap_err();
+    assert!(
+        err.to_string().contains("credential slot 'apiToken'"),
+        "{err}"
+    );
+    assert_eq!(
+        trusted_node_path(home.path()).unwrap(),
+        home.path().join("mcp-plugins").join("node")
+    );
+    assert!(verify_trusted_node(home.path()).is_ok());
+}
+
+#[test]
+fn required_config_and_credential_fields_cannot_be_bypassed() {
+    let home = tempfile::tempdir().unwrap();
+    write_fake_trusted_node(home.path());
+    let (_, sha) = write_plugin_entry(home.path(), "demo-plugin", "1.2.3", b"plugin");
+    let entry = trusted_demo_entry("1.2.3", sha, "DEMO_API_TOKEN", false, false);
+    let _guard = register_test_trusted_plugin(home.path(), entry.clone());
+
+    let spec = McpPackageSpec {
+        transport: "stdio".into(),
+        plugin: super::McpPluginRef {
+            id: "demo-plugin".into(),
+            version: "1.2.3".into(),
+        },
+        config: vec![super::McpConfigFieldSpec {
+            name: "logLevel".into(),
+            field_type: McpConfigFieldType::Enum,
+            values: vec!["debug".into(), "info".into()],
+            default: Some("info".into()),
+        }],
+        credentials: vec![super::McpCredentialSlotSpec {
+            name: "apiToken".into(),
+            sensitive: true,
+        }],
+        permissions: vec![McpPermission::Tools],
+    };
+    let valid_profile = CredentialProfileFile {
+        kind: CredentialKind::ApiKey,
+        material: String::new(),
+        username: None,
+        password: None,
+        fields: BTreeMap::from([("apiToken".into(), "fake-secret-123".into())]),
+        headers: BTreeMap::new(),
+        http_binding: None,
+        oauth: None,
+    };
+
+    // Baseline: declared required config with a default and a bound profile
+    // resolves; optional fields may be omitted entirely.
+    resolve_mcp_package_launch(home.path(), &spec, &BTreeMap::new(), Some(&valid_profile)).unwrap();
+
+    // Omitting the required config declaration from the manifest is rejected.
+    let mut undeclared = spec.clone();
+    undeclared.config.clear();
+    let err = resolve_mcp_package_launch(
+        home.path(),
+        &undeclared,
+        &BTreeMap::new(),
+        Some(&valid_profile),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("must declare required config key 'logLevel'"),
+        "{err}"
+    );
+
+    // Omitting the required credential slot declaration is rejected.
+    let mut no_slot = spec.clone();
+    no_slot.credentials.clear();
+    let err = resolve_mcp_package_launch(
+        home.path(),
+        &no_slot,
+        &BTreeMap::new(),
+        Some(&valid_profile),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("must declare required credential slot 'apiToken'"),
+        "{err}"
+    );
+
+    // A required config field with no value (no default, no instance value)
+    // blocks launch with a message naming the missing field.
+    let mut no_default = spec.clone();
+    no_default.config[0].default = None;
+    let err = resolve_mcp_package_launch(
+        home.path(),
+        &no_default,
+        &BTreeMap::new(),
+        Some(&valid_profile),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("required MCP config field 'logLevel'")
+            && err.to_string().contains("has no value"),
+        "{err}"
+    );
+
+    // A missing required credential binding names the slot without leaking
+    // the secret value.
+    let err = resolve_mcp_package_launch(home.path(), &spec, &BTreeMap::new(), None).unwrap_err();
+    assert!(
+        err.to_string().contains("credential slot 'apiToken'"),
+        "{err}"
+    );
+    assert!(!err.to_string().contains("fake-secret-123"));
+
+    // An audited env target that collides with a host-neutralized name is
+    // rejected so audited data can never ride a capability env name.
+    let mut colliding = entry;
+    colliding
+        .allowed_config
+        .get_mut("logLevel")
+        .unwrap()
+        .env_var = "NODE_OPTIONS".into();
+    let _collide_guard = register_test_trusted_plugin(home.path(), colliding);
+    let err = resolve_mcp_package_launch(
+        home.path(),
+        &spec,
+        &BTreeMap::from([("logLevel".into(), "info".into())]),
+        Some(&valid_profile),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("collides with a host-neutralized"),
+        "{err}"
+    );
 }

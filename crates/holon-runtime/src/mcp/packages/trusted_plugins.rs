@@ -2,10 +2,20 @@
 //!
 //! Trust is decided exclusively by the host, never by catalog data:
 //! - Only the built-in audited mapping may resolve `(plugin.id, plugin.version)`
-//!   into a verified local executable and fixed startup arguments.
+//!   into a fixed entry file name, SHA-256 digest, fixed startup arguments,
+//!   and required/optional config and credential fields.
+//! - Plugin entry files live under the effective Holon Home in a fixed plugin
+//!   subdirectory (`<HOLON_HOME>/mcp-plugins/<id>/<version>/<entry>`); paths
+//!   are never composed from the working directory, catalog data, or instance
+//!   parameters, and symlinked or non-regular entries are rejected.
+//! - The child process is always the trusted Node runtime placed by the
+//!   operator at `<HOLON_HOME>/mcp-plugins/node`, spawned directly (no shell,
+//!   no PATH lookup) with fixed host arguments plus the verified entry file.
 //! - Allowed config keys/types/values, credential slot targets, and MCP
 //!   permissions are constrained by the audited mapping; manifests declaring
 //!   keys or permissions outside the mapping are rejected with zero subprocesses.
+//! - Required config keys and credential slots must be declared by the
+//!   package manifest and hold values before launch approval or launch.
 //! - Missing local plugins or SHA-256 integrity mismatches fail explicitly and
 //!   tell the operator to prepare the dependency independently; the host never
 //!   downloads executable code or falls back to `npx -y`.
@@ -26,6 +36,10 @@ pub struct TrustedConfigMapping {
     pub allowed_values: Option<Vec<String>>,
     /// Audited child-process environment variable that receives the validated value.
     pub env_var: String,
+    /// Whether the package manifest must declare the key and a value must be
+    /// present (instance value or manifest default) before launch approval or
+    /// launch. Optional keys may be omitted entirely.
+    pub required: bool,
 }
 
 /// Audited credential slot constraint and child-process env target.
@@ -42,14 +56,15 @@ pub struct TrustedCredentialMapping {
 pub struct TrustedPluginEntry {
     pub id: String,
     pub version: String,
-    /// Verified executable program to spawn (never `npx` or a package manager).
-    pub program: PathBuf,
-    /// Fixed startup arguments controlled by the host; catalog data can never
-    /// append or override arguments.
+    /// Fixed single-file JS entry name inside the plugin's version directory.
+    /// The verified file is exactly the file passed to the trusted Node
+    /// runtime on launch; it is never an executable spawned directly.
+    pub entry_file: String,
+    /// Fixed startup arguments controlled by the host, passed to the trusted
+    /// Node runtime before the entry file; catalog data can never append or
+    /// override arguments.
     pub fixed_args: Vec<String>,
-    /// Regular local file whose bytes must match `integrity_sha256` before launch.
-    pub verified_file: PathBuf,
-    /// Expected lowercase 64-char SHA-256 hex digest of `verified_file`.
+    /// Expected lowercase 64-char SHA-256 hex digest of the entry file.
     pub integrity_sha256: String,
     /// Permitted typed config fields and their audited env targets.
     pub allowed_config: BTreeMap<String, TrustedConfigMapping>,
@@ -72,11 +87,136 @@ pub struct ResolvedMcpPluginLaunch {
 
 /// Built-in audited MCP stdio plugins shipped with this Holon build.
 ///
-/// Stage 5 (#5460) delivers the protocol, trusted resolution, and lifecycle
-/// with isolated fixtures only; stage 6 (#5461) migrates the four official
-/// plugins here.
+/// Stage 5 (#5460, #5503) delivers the protocol, Holon-Home-rooted trusted
+/// resolution, the trusted Node launch path, required-field enforcement, and
+/// the lifecycle with isolated fixtures only; stage 6 (#5461) migrates the
+/// official plugins here.
 pub fn builtin_trusted_plugins() -> &'static [TrustedPluginEntry] {
     &[]
+}
+
+/// Fixed plugin subdirectory under the effective Holon Home.
+pub const MCP_PLUGINS_SUBDIR: &str = "mcp-plugins";
+
+/// Trusted Node runtime file name directly under the plugin subdirectory.
+/// The plugin id `node` is reserved for this file.
+pub const TRUSTED_NODE_FILE: &str = "node";
+
+/// Child env names the host always forces to inert empty values for MCP stdio
+/// package launches. The underlying stdio transport composes the child
+/// environment as the host process environment plus audited overrides; these
+/// names are forced to empty so values injected into the host environment
+/// (Node module injection or outbound proxy routing switches) never take
+/// effect in the plugin child. Audited config or credential env targets may
+/// never use one of these names.
+pub const NEUTRALIZED_CHILD_ENV: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+/// Resolve the effective Holon Home to an absolute path for plugin layout
+/// composition. Plugin paths are never relative to the process working
+/// directory.
+fn absolute_home(home: &Path) -> Result<PathBuf> {
+    std::path::absolute(home).map_err(|error| {
+        anyhow!(
+            "cannot resolve Holon Home '{:?}' to an absolute path: {error}",
+            home
+        )
+    })
+}
+
+/// Root of the host-owned trusted MCP plugin store:
+/// `<HOLON_HOME>/mcp-plugins`.
+pub fn trusted_plugins_root(home: &Path) -> Result<PathBuf> {
+    Ok(absolute_home(home)?.join(MCP_PLUGINS_SUBDIR))
+}
+
+/// Absolute path of the operator-provisioned trusted Node runtime:
+/// `<HOLON_HOME>/mcp-plugins/node`. The host never resolves Node through the
+/// instance or working directory `PATH` and never downloads or falls back to
+/// `npx -y`.
+pub fn trusted_node_path(home: &Path) -> Result<PathBuf> {
+    Ok(trusted_plugins_root(home)?.join(TRUSTED_NODE_FILE))
+}
+
+/// Directory holding one exact `(plugin id, plugin version)` pair:
+/// `<HOLON_HOME>/mcp-plugins/<id>/<version>`.
+fn plugin_version_dir(home: &Path, id: &str, version: &str) -> Result<PathBuf> {
+    Ok(trusted_plugins_root(home)?.join(id).join(version))
+}
+
+/// Validate that an audited entry file name is one safe path component.
+/// Entry names with separators, `.`/`..`, control characters, or non-simple
+/// characters are rejected so the composed entry path cannot escape the
+/// plugin version directory.
+fn validate_entry_file_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty() && name.len() <= 64,
+        "audited MCP plugin entry file name must be 1-64 bytes"
+    );
+    ensure!(
+        name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'),
+        "audited MCP plugin entry file name '{name}' may only contain ASCII letters, digits, '-', '_', and '.'"
+    );
+    ensure!(
+        !name.starts_with('.') && name != "." && name != "..",
+        "audited MCP plugin entry file name '{name}' must not start with '.'"
+    );
+    Ok(())
+}
+
+/// Absolute path of the single JS entry file for one audited plugin entry:
+/// `<HOLON_HOME>/mcp-plugins/<id>/<version>/<entry_file>`.
+///
+/// The path is composed only from the effective Holon Home and validated
+/// audited-mapping components; catalog data, instance parameters, and the
+/// working directory never influence it.
+pub fn plugin_entry_path(home: &Path, entry: &TrustedPluginEntry) -> Result<PathBuf> {
+    validate_entry_file_name(&entry.entry_file)?;
+    let path = plugin_version_dir(home, &entry.id, &entry.version)?.join(&entry.entry_file);
+    let root = trusted_plugins_root(home)?;
+    ensure!(
+        path.starts_with(&root),
+        "resolved MCP plugin entry path '{path:?}' escapes the trusted plugin store {root:?}"
+    );
+    Ok(path)
+}
+
+/// Verify the operator-provisioned trusted Node runtime exists at the fixed
+/// location as a regular executable non-symlink file. Spawns zero
+/// subprocesses.
+pub fn verify_trusted_node(home: &Path) -> Result<PathBuf> {
+    let root = trusted_plugins_root(home)?;
+    let node = root.join(TRUSTED_NODE_FILE);
+    let metadata = std::fs::symlink_metadata(&node).map_err(|_| {
+        anyhow!(
+            "trusted Node runtime is missing at {node:?}; provision a Node binary at this exact \
+             location (see docs/rfcs/connector-package-lifecycle.md stage 5). Holon never \
+             resolves Node through PATH, downloads executable code, or falls back to npx -y"
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!(
+            "trusted Node runtime at {node:?} must be a regular non-symlink executable file; \
+             prepare the dependency independently"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            metadata.permissions().mode() & 0o111 != 0,
+            "trusted Node runtime at {node:?} is not executable"
+        );
+    }
+    Ok(node)
 }
 
 mod test_registry {
@@ -161,6 +301,12 @@ pub fn lookup_trusted_plugin(home: &Path, id: &str, version: &str) -> Result<Tru
     ConnectorPackageSource::validate_package_version(version)
         .with_context(|| format!("invalid MCP plugin version '{version}'"))?;
 
+    ensure!(
+        id != TRUSTED_NODE_FILE,
+        "MCP plugin id '{id}' is reserved for the trusted Node runtime file under the \
+         trusted plugin store"
+    );
+
     if let Some(entry) = test_registry::lookup(home, id, version) {
         return Ok(entry);
     }
@@ -202,17 +348,10 @@ pub fn validate_mcp_spec_against_trusted(
         entry.id,
         entry.version
     );
-    let program_name = entry
-        .program
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    ensure!(
-        !matches!(program_name, "npx" | "npm" | "pnpm" | "yarn" | "bunx"),
-        "audited plugin '{}@{}' must not execute a package manager fallback ({program_name})",
-        entry.id,
-        entry.version
-    );
+    // The audited entry name must be a single safe component before any path
+    // is composed from it; the launch program is always the trusted Node
+    // runtime, so a package-manager fallback can never be selected.
+    validate_entry_file_name(&entry.entry_file)?;
 
     let mut seen_config = BTreeSet::new();
     for field in &spec.config {
@@ -257,6 +396,20 @@ pub fn validate_mcp_spec_against_trusted(
         }
     }
 
+    // Required keys cannot be bypassed by omitting the declaration from the
+    // package manifest: the host's audited mapping stays authoritative.
+    for (name, allowed) in &entry.allowed_config {
+        if allowed.required {
+            ensure!(
+                spec.config.iter().any(|field| field.name == *name),
+                "MCP package manifest for plugin '{}@{}' must declare required config key \
+                 '{name}'; omitting the declaration cannot bypass the requirement",
+                entry.id,
+                entry.version
+            );
+        }
+    }
+
     let mut seen_creds = BTreeSet::new();
     for slot in &spec.credentials {
         ensure!(
@@ -274,6 +427,19 @@ pub fn validate_mcp_spec_against_trusted(
                 "MCP package declares credential slot '{}' which is not permitted by the host's \
                  audited mapping for '{}@{}'",
                 slot.name,
+                entry.id,
+                entry.version
+            );
+        }
+    }
+
+    // Required credential slots must likewise be declared by the manifest.
+    for (name, allowed) in &entry.allowed_credentials {
+        if allowed.required {
+            ensure!(
+                spec.credentials.iter().any(|slot| slot.name == *name),
+                "MCP package manifest for plugin '{}@{}' must declare required credential \
+                 slot '{name}'; omitting the declaration cannot bypass the requirement",
                 entry.id,
                 entry.version
             );
@@ -301,41 +467,83 @@ pub fn validate_mcp_spec_against_trusted(
     Ok(entry)
 }
 
-/// Verify that the audited local plugin executable and artifact exist on disk
-/// and match the pinned SHA-256 digest. Spawns zero subprocesses and never
-/// downloads or falls back to `npx -y`.
-pub fn verify_local_plugin_integrity(entry: &TrustedPluginEntry) -> Result<()> {
-    if !entry.program.is_file() {
-        bail!(
-            "trusted MCP plugin '{}@{}' executable is missing locally; prepare the dependency \
-             independently ({}). Holon never downloads executable code or falls back to npx -y",
+/// Verify that the audited local plugin entry file exists on disk under the
+/// effective Holon Home, is a regular non-symlink file inside the trusted
+/// plugin store, and matches the pinned SHA-256 digest. Returns the resolved
+/// absolute entry path. Spawns zero subprocesses and never downloads or falls
+/// back to `npx -y`.
+pub fn verify_local_plugin_integrity(home: &Path, entry: &TrustedPluginEntry) -> Result<PathBuf> {
+    let root = trusted_plugins_root(home)?;
+    let version_dir = plugin_version_dir(home, &entry.id, &entry.version)?;
+    let entry_path = plugin_entry_path(home, entry)?;
+
+    // The store, plugin, and version directories must be real non-symlink
+    // directories so the entry cannot be redirected through a link escape.
+    for (label, dir) in [
+        ("trusted plugin store", root.as_path()),
+        ("plugin directory", version_dir.parent().unwrap_or(&root)),
+        ("plugin version directory", version_dir.as_path()),
+    ] {
+        let metadata = std::fs::symlink_metadata(dir).map_err(|_| {
+            anyhow!(
+                "trusted MCP plugin '{label}' for '{}@{}' is missing locally; prepare the \
+                 dependency independently ({}). Holon never downloads executable code or \
+                 falls back to npx -y",
+                entry.id,
+                entry.version,
+                entry.install_hint
+            )
+        })?;
+        ensure!(
+            !metadata.file_type().is_symlink() && metadata.is_dir(),
+            "trusted MCP plugin '{label}' for '{}@{}' must be a real non-symlink directory; \
+             prepare the dependency independently ({})",
             entry.id,
             entry.version,
             entry.install_hint
         );
     }
-    let metadata = std::fs::symlink_metadata(&entry.verified_file).map_err(|_| {
+
+    let metadata = std::fs::symlink_metadata(&entry_path).map_err(|_| {
         anyhow!(
-            "trusted MCP plugin '{}@{}' artifact is missing locally; prepare the dependency \
-             independently ({}). Holon never downloads executable code or falls back to npx -y",
+            "trusted MCP plugin '{}@{}' entry '{}' is missing locally at {:?}; prepare the \
+             dependency independently ({}). Holon never downloads executable code or falls \
+             back to npx -y",
             entry.id,
             entry.version,
+            entry.entry_file,
+            entry_path,
             entry.install_hint
         )
     })?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         bail!(
-            "trusted MCP plugin '{}@{}' artifact must be a regular non-symlink file; prepare \
-             the dependency independently ({})",
+            "trusted MCP plugin '{}@{}' entry '{}' must be a regular non-symlink file; \
+             prepare the dependency independently ({})",
             entry.id,
             entry.version,
+            entry.entry_file,
             entry.install_hint
         );
     }
-    let bytes = std::fs::read(&entry.verified_file).with_context(|| {
+    // Defense in depth: even with all components verified as real paths, the
+    // canonical entry must still resolve inside the trusted plugin store.
+    let canonical_root = std::fs::canonicalize(&root)
+        .with_context(|| format!("cannot resolve trusted plugin store {root:?}"))?;
+    let canonical_entry = std::fs::canonicalize(&entry_path)
+        .with_context(|| format!("cannot resolve MCP plugin entry {entry_path:?}"))?;
+    ensure!(
+        canonical_entry.starts_with(&canonical_root),
+        "trusted MCP plugin '{}@{}' entry '{:?}' escapes the trusted plugin store; refusing \
+         to launch",
+        entry.id,
+        entry.version,
+        entry_path
+    );
+    let bytes = std::fs::read(&entry_path).with_context(|| {
         format!(
-            "trusted MCP plugin '{}@{}' artifact could not be read",
-            entry.id, entry.version
+            "trusted MCP plugin '{}@{}' entry '{}' could not be read",
+            entry.id, entry.version, entry.entry_file
         )
     })?;
     let actual = sha256_hex(&bytes);
@@ -349,7 +557,7 @@ pub fn verify_local_plugin_integrity(entry: &TrustedPluginEntry) -> Result<()> {
             actual
         );
     }
-    Ok(())
+    Ok(entry_path)
 }
 
 /// Validate typed instance config values against the package manifest and
@@ -383,6 +591,15 @@ fn validate_and_map_config(
             .get(&field.name)
             .map(String::as_str)
             .or(field.default.as_deref());
+        if allowed.required && effective.is_none() {
+            bail!(
+                "required MCP config field '{}' for plugin '{}@{}' has no value; set it in the \
+                 instance configuration before approving or launching",
+                field.name,
+                entry.id,
+                entry.version
+            );
+        }
         let Some(raw) = effective else {
             continue;
         };
@@ -531,28 +748,54 @@ pub fn resolve_mcp_package_launch(
     profile: Option<&CredentialProfileFile>,
 ) -> Result<ResolvedMcpPluginLaunch> {
     let entry = validate_mcp_spec_against_trusted(home, spec)?;
-    verify_local_plugin_integrity(&entry)?;
+    let node_path = verify_trusted_node(home)?;
+    let entry_path = verify_local_plugin_integrity(home, &entry)?;
     let config_env = validate_and_map_config(spec, &entry, config_values)?;
     let cred_env = validate_and_map_credentials(spec, &entry, profile)?;
 
-    let program = entry
-        .program
+    let program = node_path
         .to_str()
-        .ok_or_else(|| anyhow!("trusted MCP plugin program path is not valid UTF-8"))?
+        .ok_or_else(|| anyhow!("trusted Node runtime path is not valid UTF-8"))?
         .to_owned();
-    let mut env_overrides = HashMap::with_capacity(config_env.len() + cred_env.len());
+    let entry_arg = entry_path
+        .to_str()
+        .ok_or_else(|| anyhow!("trusted MCP plugin entry path is not valid UTF-8"))?
+        .to_owned();
+    let mut env_overrides =
+        HashMap::with_capacity(config_env.len() + cred_env.len() + NEUTRALIZED_CHILD_ENV.len());
     for (key, value) in config_env {
+        ensure!(
+            !NEUTRALIZED_CHILD_ENV.contains(&key.as_str()),
+            "audited MCP config env target '{key}' collides with a host-neutralized \
+             child environment name"
+        );
         env_overrides.insert(key, value);
     }
     for (key, value) in cred_env {
+        ensure!(
+            !NEUTRALIZED_CHILD_ENV.contains(&key.as_str()),
+            "audited MCP credential env target '{key}' collides with a host-neutralized \
+             child environment name"
+        );
         if env_overrides.contains_key(&key) {
             bail!("audited MCP plugin mapping has conflicting config and credential env target '{key}'");
         }
         env_overrides.insert(key, value);
     }
+    // Force the fixed deny-list of capability-changing environment names to
+    // inert empty values so values inherited from the host process
+    // environment (Node module injection, proxy routing switches) never take
+    // effect in the plugin child.
+    for key in NEUTRALIZED_CHILD_ENV {
+        env_overrides.insert((*key).to_owned(), String::new());
+    }
     Ok(ResolvedMcpPluginLaunch {
         program,
-        args: entry.fixed_args,
+        args: {
+            let mut args = entry.fixed_args.clone();
+            args.push(entry_arg);
+            args
+        },
         env_overrides,
     })
 }

@@ -773,7 +773,10 @@ fn definition_set_launch_approval_blocking(
                 holon_runtime::mcp::packages::trusted_plugins::validate_mcp_spec_against_trusted(
                     &home, mcp_spec,
                 )?;
-            holon_runtime::mcp::packages::trusted_plugins::verify_local_plugin_integrity(&trusted)?;
+            holon_runtime::mcp::packages::trusted_plugins::verify_trusted_node(&home)?;
+            holon_runtime::mcp::packages::trusted_plugins::verify_local_plugin_integrity(
+                &home, &trusted,
+            )?;
             (
                 Value::String(format!(
                     "{}@{}",

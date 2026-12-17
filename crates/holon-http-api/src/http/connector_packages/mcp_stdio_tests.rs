@@ -188,7 +188,6 @@ fn mixed_index() -> Value {
 
 fn demo_plugin_entry(
     version: &str,
-    artifact: PathBuf,
     sha: String,
     token_env: &str,
     allow_resources: bool,
@@ -200,9 +199,8 @@ fn demo_plugin_entry(
     TrustedPluginEntry {
         id: "demo-plugin".into(),
         version: version.to_owned(),
-        program: artifact.clone(),
+        entry_file: "plugin.js".into(),
         fixed_args: vec!["--stdio".into()],
-        verified_file: artifact,
         integrity_sha256: sha,
         allowed_config: BTreeMap::from([(
             "logLevel".into(),
@@ -210,6 +208,7 @@ fn demo_plugin_entry(
                 field_type: McpConfigFieldType::Enum,
                 allowed_values: Some(vec!["debug".into(), "info".into()]),
                 env_var: "DEMO_LOG_LEVEL".into(),
+                required: true,
             },
         )]),
         allowed_credentials: BTreeMap::from([(
@@ -228,12 +227,20 @@ fn demo_plugin_entry(
 async fn mixed_catalog_discovers_both_protocols_and_installs_billing_and_mcp_lifecycle() {
     let _origin_lock = lock_origin().await;
     let home = tempdir().unwrap();
-    let bin_v1 = home.path().join("demo-plugin-1.2.3");
-    let bin_v2 = home.path().join("demo-plugin-1.2.4");
-    fs::write(&bin_v1, b"plugin-v1-bytes").unwrap();
-    fs::write(&bin_v2, b"plugin-v2-bytes").unwrap();
-    let sha_v1 = sha256_hex(b"plugin-v1-bytes");
-    let sha_v2 = sha256_hex(b"plugin-v2-bytes");
+    // Local trusted layout: Node runtime + two isolated single-file entries.
+    let spawn_log = home.path().join("spawns.log");
+    let node = write_trusted_node_fixture(home.path(), &spawn_log);
+    let (entry_v1, sha_v1) = write_plugin_entry_fixture(home.path(), "1.2.3", b"plugin-v1-bytes");
+    let (entry_v2, sha_v2) = write_plugin_entry_fixture(home.path(), "1.2.4", b"plugin-v2-bytes");
+    assert_eq!(node, home.path().join("mcp-plugins").join("node"));
+    assert_eq!(
+        entry_v1,
+        home.path()
+            .join("mcp-plugins")
+            .join("demo-plugin")
+            .join("1.2.3")
+            .join("plugin.js")
+    );
 
     let (origin, counter, server_handle) = serve_catalog(mixed_index(), mixed_files()).await;
     let _origin_guard = OriginGuard::new(&origin);
@@ -284,8 +291,8 @@ async fn mixed_catalog_discovers_both_protocols_and_installs_billing_and_mcp_lif
     let _plugin_guard = register_test_trusted_plugins(
         home.path(),
         vec![
-            demo_plugin_entry("1.2.3", bin_v1.clone(), sha_v1, "DEMO_API_TOKEN", false),
-            demo_plugin_entry("1.2.4", bin_v2.clone(), sha_v2, "DEMO_API_TOKEN_V2", true),
+            demo_plugin_entry("1.2.3", sha_v1, "DEMO_API_TOKEN", false),
+            demo_plugin_entry("1.2.4", sha_v2, "DEMO_API_TOKEN_V2", true),
         ],
     );
 
@@ -429,7 +436,7 @@ async fn mixed_catalog_discovers_both_protocols_and_installs_billing_and_mcp_lif
     assert_eq!(configured["allow_launch"], false);
 
     // 7. Tampered local binary blocks launch approval; restoring binary allows approval.
-    fs::write(&bin_v1, b"tampered-v1").unwrap();
+    fs::write(&entry_v1, b"tampered-v1").unwrap();
     let (status, err) = request_json(
         &app,
         "PUT",
@@ -445,7 +452,7 @@ async fn mixed_catalog_discovers_both_protocols_and_installs_billing_and_mcp_lif
             .contains("integrity"),
         "{err}"
     );
-    fs::write(&bin_v1, b"plugin-v1-bytes").unwrap();
+    fs::write(&entry_v1, b"plugin-v1-bytes").unwrap();
     let (status, approved) = request_json(
         &app,
         "PUT",
@@ -511,7 +518,7 @@ async fn mixed_catalog_discovers_both_protocols_and_installs_billing_and_mcp_lif
     .exists());
 
     // 10. Failed integrity on v2 plugin binary blocks commit and preserves v1.0.0.
-    fs::write(&bin_v2, b"corrupted-v2").unwrap();
+    fs::write(&entry_v2, b"corrupted-v2").unwrap();
     let confirm_upgrade_body = json!({
         "to": "2.0.0",
         "confirm": true,
@@ -541,7 +548,7 @@ async fn mixed_catalog_discovers_both_protocols_and_installs_billing_and_mcp_lif
     ));
 
     // 11. Restore v2 binary and commit upgrade cleanly.
-    fs::write(&bin_v2, b"plugin-v2-bytes").unwrap();
+    fs::write(&entry_v2, b"plugin-v2-bytes").unwrap();
     let (status, upgraded) = request_json(
         &app,
         "POST",
@@ -631,17 +638,39 @@ async fn mixed_catalog_discovers_both_protocols_and_installs_billing_and_mcp_lif
         .contains_key("other-manual-mcp"));
 }
 
+// Stage 5 (#5460, #5503) real-spawn fixtures: the trusted Node runtime at
+// `<home>/mcp-plugins/node` plus self-contained single-file plugin entries
+// under `<home>/mcp-plugins/<id>/<version>/plugin.js`.
 #[cfg(unix)]
-fn write_executable_mcp_fixture(path: &std::path::Path, spawn_log: &std::path::Path) -> String {
+fn write_plugin_entry_fixture(
+    home: &std::path::Path,
+    version: &str,
+    body: &[u8],
+) -> (PathBuf, String) {
+    let dir = home.join("mcp-plugins").join("demo-plugin").join(version);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("plugin.js");
+    fs::write(&path, body).unwrap();
+    (path, sha256_hex(body))
+}
+
+#[cfg(unix)]
+fn write_trusted_node_fixture(
+    home: &std::path::Path,
+    spawn_log: &std::path::Path,
+) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
+    let path = home.join("mcp-plugins").join("node");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
     let script = format!(
         r#"#!/usr/bin/env python3
 import json, os, sys
 
 SPAWN_LOG = {spawn_log:?}
+entry = sys.argv[-1]
 with open(SPAWN_LOG, "a", encoding="utf-8") as fh:
-    fh.write(f"spawn pid={{os.getpid()}} level={{os.environ.get('DEMO_LOG_LEVEL', '')}}\n")
+    fh.write(f"spawn pid={{os.getpid()}} entry={{entry}} level={{os.environ.get('DEMO_LOG_LEVEL', '')}}\n")
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -729,11 +758,11 @@ for raw in sys.stdin:
 "#,
         spawn_log = spawn_log.display().to_string(),
     );
-    fs::write(path, script.as_bytes()).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
+    fs::write(&path, script.as_bytes()).unwrap();
+    let mut perms = fs::metadata(&path).unwrap().permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
-    sha256_hex(script.as_bytes())
+    fs::set_permissions(&path, perms).unwrap();
+    path
 }
 
 #[cfg(unix)]
@@ -750,8 +779,8 @@ async fn revoking_launch_approval_via_config_edit_evicts_pooled_sessions_and_sto
     let _origin_lock = lock_origin().await;
     let home = tempdir().unwrap();
     let spawn_log = home.path().join("spawns.log");
-    let plugin_bin = home.path().join("demo-mcp-plugin.py");
-    let sha_v1 = write_executable_mcp_fixture(&plugin_bin, &spawn_log);
+    let _node = write_trusted_node_fixture(home.path(), &spawn_log);
+    let (entry_v1, sha_v1) = write_plugin_entry_fixture(home.path(), "1.2.3", b"demo-plugin-v1");
 
     let (origin, _counter, server_handle) = serve_catalog(mixed_index(), mixed_files()).await;
     let _origin_guard = OriginGuard::new(&origin);
@@ -763,9 +792,8 @@ async fn revoking_launch_approval_via_config_edit_evicts_pooled_sessions_and_sto
         vec![TrustedPluginEntry {
             id: "demo-plugin".into(),
             version: "1.2.3".into(),
-            program: plugin_bin.clone(),
+            entry_file: "plugin.js".into(),
             fixed_args: vec![],
-            verified_file: plugin_bin.clone(),
             integrity_sha256: sha_v1,
             allowed_config: BTreeMap::from([(
                 "logLevel".into(),
@@ -773,6 +801,7 @@ async fn revoking_launch_approval_via_config_edit_evicts_pooled_sessions_and_sto
                     field_type: McpConfigFieldType::Enum,
                     allowed_values: Some(vec!["debug".into(), "info".into()]),
                     env_var: "DEMO_LOG_LEVEL".into(),
+                    required: true,
                 },
             )]),
             allowed_credentials: BTreeMap::from([(
@@ -785,6 +814,14 @@ async fn revoking_launch_approval_via_config_edit_evicts_pooled_sessions_and_sto
             allowed_permissions: BTreeSet::from([McpPermission::Tools]),
             install_hint: "prepare demo-plugin@1.2.3 locally".into(),
         }],
+    );
+    assert_eq!(
+        entry_v1,
+        home.path()
+            .join("mcp-plugins")
+            .join("demo-plugin")
+            .join("1.2.3")
+            .join("plugin.js")
     );
 
     write_credential_profile_at(
@@ -989,8 +1026,8 @@ async fn revoking_launch_approval_succeeds_when_package_corrupt_or_plugin_untrus
     let _origin_lock = lock_origin().await;
     let home = tempdir().unwrap();
     let spawn_log = home.path().join("spawns.log");
-    let plugin_bin = home.path().join("demo-mcp-plugin.py");
-    let sha_v1 = write_executable_mcp_fixture(&plugin_bin, &spawn_log);
+    let _node = write_trusted_node_fixture(home.path(), &spawn_log);
+    let (_entry_v1, sha_v1) = write_plugin_entry_fixture(home.path(), "1.2.3", b"demo-plugin-v1");
 
     let (origin, _counter, server_handle) = serve_catalog(mixed_index(), mixed_files()).await;
     let _origin_guard = OriginGuard::new(&origin);
@@ -1000,9 +1037,8 @@ async fn revoking_launch_approval_succeeds_when_package_corrupt_or_plugin_untrus
     let plugin_entry = TrustedPluginEntry {
         id: "demo-plugin".into(),
         version: "1.2.3".into(),
-        program: plugin_bin.clone(),
+        entry_file: "plugin.js".into(),
         fixed_args: vec![],
-        verified_file: plugin_bin.clone(),
         integrity_sha256: sha_v1,
         allowed_config: BTreeMap::from([(
             "logLevel".into(),
@@ -1010,6 +1046,7 @@ async fn revoking_launch_approval_succeeds_when_package_corrupt_or_plugin_untrus
                 field_type: McpConfigFieldType::Enum,
                 allowed_values: Some(vec!["debug".into(), "info".into()]),
                 env_var: "DEMO_LOG_LEVEL".into(),
+                required: true,
             },
         )]),
         allowed_credentials: BTreeMap::from([(

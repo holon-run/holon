@@ -1481,7 +1481,9 @@ fn commit_package_switch(
         if existing_allow_launch {
             let trusted = trusted_plugins::validate_mcp_spec_against_trusted(home, target_mcp)
                 .map_err(package_edit_error)?;
-            trusted_plugins::verify_local_plugin_integrity(&trusted).map_err(package_edit_error)?;
+            trusted_plugins::verify_trusted_node(home).map_err(package_edit_error)?;
+            trusted_plugins::verify_local_plugin_integrity(home, &trusted)
+                .map_err(package_edit_error)?;
         }
         let audit = json!({
             "source": audit_source,

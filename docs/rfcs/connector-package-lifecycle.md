@@ -200,17 +200,18 @@ never falls back to the catalog origin and never re-downloads implicitly.
 
 ## MCP stdio packages and host-owned trusted plugin resolution (stage 5)
 
-Stage 5 ([#5460](https://github.com/holon-run/holon/issues/5460)) extends the
+Stage 5 ([#5460](https://github.com/holon-run/holon/issues/5460),
+[#5503](https://github.com/holon-run/holon/issues/5503)) extends the
 official package store and lifecycle to `protocol: mcp` + `transport: stdio`
 packages while keeping stage 3 custom import strictly OpenAPI-only:
 
 - **Trust is decided by the host.** Only the client's built-in audited mapping
-  resolves `(plugin.id, plugin.version)` into a verified local executable,
-  fixed startup arguments, SHA-256 artifact integrity digest, permitted typed
-  config keys/types/values, permitted credential slot targets, and permitted
-  MCP feature areas (`tools`, `resources`, `prompts`). Catalog data never
-  carries commands, scripts, arguments, download URLs, environment variables,
-  or floating plugin versions.
+  resolves `(plugin.id, plugin.version)` into a fixed single-file JS entry
+  name, SHA-256 entry digest, fixed startup arguments, required/optional
+  typed config keys/types/values, permitted credential slot targets, and
+  permitted MCP feature areas (`tools`, `resources`, `prompts`). Catalog data
+  never carries commands, scripts, entry paths, download URLs, environment
+  variables, or floating plugin versions.
 - **Fail closed with zero subprocesses.** Unknown or untrusted plugins/versions,
   over-privileged config/credential/permission declarations, command-injection
   fields, tampered digests, missing local plugin binaries, or local plugin
@@ -250,6 +251,94 @@ packages while keeping stage 3 custom import strictly OpenAPI-only:
   requests; missing or corrupted copies never fall back to the origin.
   Uninstalling a version removes only that version directory and preserves
   shared credential profiles and other instances.
+
+### Trusted plugin local layout and Node runtime (stage 5, #5503)
+
+Single-file MCP stdio plugins are located exclusively under the effective
+Holon Home resolved by the running runtime, in one fixed plugin subdirectory:
+
+```text
+$HOLON_HOME/
+└── mcp-plugins/                 # fixed trusted plugin store
+    ├── node                     # operator-provisioned trusted Node runtime
+    └── <plugin-id>/
+        └── <exact-version>/
+            └── <entry-file>     # e.g. plugin.js: the single audited JS entry
+```
+
+Reproducible path example for plugin `demo-plugin` at version `1.2.3` with
+audited entry `plugin.js` and Holon Home `~/.holon`:
+`~/.holon/mcp-plugins/demo-plugin/1.2.3/plugin.js`.
+
+Provisioning steps (offline, no `npm`/`npx` involved):
+
+1. Place the Node runtime binary at `$HOLON_HOME/mcp-plugins/node` as a
+   regular executable file (no symlink). The host always spawns this exact
+   absolute path; it never resolves Node through the instance or working
+   directory `PATH` and never downloads a runtime.
+2. Place each trusted single-file JS plugin at
+   `$HOLON_HOME/mcp-plugins/<plugin-id>/<exact-version>/<entry-file>` with the
+   exact bytes matching the SHA-256 digest locked in the host's audited
+   mapping for that `(plugin-id, version)` pair. AgentInbox is expected to
+   produce these self-contained single files (see
+   holon-run/agentinbox#366); the host never fetches them.
+3. The host composes entry paths only from the effective Holon Home plus
+   validated audited-mapping components (plugin id, exact version, entry file
+   name). Catalog data, instance parameters, and the process working
+   directory never contribute path components.
+
+The audited mapping locks, per `(plugin.id, plugin.version)`: the entry file
+name (a single safe path component), the entry SHA-256, fixed startup
+arguments, and the required/optional config and credential fields. The
+verified file is exactly the single JS entry passed to the trusted Node
+runtime at launch — the host never verifies one file and launches another.
+The plugin id `node` is reserved for the trusted Node runtime file.
+
+Before launch approval and again before every child process creation, the
+host re-checks on disk that the trusted Node runtime exists as a regular
+executable non-symlink file and that the plugin entry exists as a regular
+non-symlink file whose parent directories are real non-symlink directories,
+whose canonical path stays inside `$HOLON_HOME/mcp-plugins`, and whose bytes
+still match the locked SHA-256. Missing files, symlinked entries or parent
+directories, link escapes, non-regular files, and digest mismatches are all
+rejected with explicit operator-facing diagnostics and zero subprocesses; the
+host never switches versions, downloads replacements, or falls back to
+`npm`/`npx`.
+
+Child process contract for MCP stdio package launches:
+
+- The program is the trusted Node absolute path; arguments are the audited
+  fixed startup arguments followed by the resolved entry path, passed
+  directly to the process without a shell.
+- The audited env targets carry the validated config values and credential
+  slot secrets, plus the private per-connector temp directory (`TMPDIR`).
+- The host additionally forces a fixed deny-list of capability-changing
+  environment names (`NODE_OPTIONS`, `NODE_PATH`, `HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY`, and their lowercase variants) to inert empty
+  values, so values injected into the host process environment — Node module
+  injection or outbound proxy switches — never take effect in the plugin
+  child. Audited config or credential env targets may never use one of these
+  names. The underlying stdio transport composes the child environment as
+  the host process environment plus these overrides; plugin-relevant data
+  flows only through the audited targets, and a forged `PATH` never
+  influences program resolution because the program is always the absolute
+  trusted Node path.
+- Manual MCP instances (`transport: stdio` with an explicit `program`) are
+  unaffected: they keep their own program resolution and env rendering.
+
+Required vs optional validation:
+
+- Config keys and credential slots marked required in the audited mapping
+  must be declared by the package manifest; a manifest that omits a required
+  declaration is rejected, so required fields cannot be bypassed by omission.
+- Before launch approval and before every launch, required config keys must
+  hold a value (instance value or manifest default) and required credential
+  slots must be populated through a bound host credential profile. Errors
+  name the missing key or slot without echoing secret values. Optional keys
+  and slots may be omitted entirely.
+- Editing instance `config` or the `credential_profile` binding still revokes
+  a prior launch approval, and agent bindings/grants are approved
+  independently of launch approval.
 
 ## Control-plane and CLI surface
 

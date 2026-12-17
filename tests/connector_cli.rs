@@ -2106,6 +2106,137 @@ fn resolve_python3_executable() -> Result<std::path::PathBuf> {
     ))
 }
 
+/// Fake trusted Node runtime body (#5503): a self-contained single-file
+/// "Node" program. The host spawns it at `<HOLON_HOME>/mcp-plugins/node` with
+/// the audited fixed arguments followed by the resolved plugin entry as the
+/// last argument. The entry file is plain JSON fixture data carrying the
+/// plugin identity; the runtime implements the MCP JSON-RPC 2.0 loop.
+/// It writes its spawn marker, an environment dump, and any outbound-switch
+/// detection into the private connector temp directory received via `TMPDIR`,
+/// and never echoes raw secret values.
+const MCP_TRUSTED_NODE_BODY: &str = r#"
+import json, os, sys
+
+entry_path = sys.argv[-1]
+with open(entry_path, "r", encoding="utf-8") as fh:
+    plugin = json.load(fh)
+version = plugin["pluginVersion"]
+token_env = plugin["tokenEnv"]
+tmp = os.environ.get("TMPDIR", "")
+
+def write_marker(name, line):
+    if tmp:
+        with open(os.path.join(tmp, name), "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+write_marker("spawn-marker.log", "spawn:" + version + ":" + entry_path)
+if tmp:
+    with open(os.path.join(tmp, "env-dump.txt"), "w", encoding="utf-8") as fh:
+        for key in sorted(os.environ):
+            fh.write(key + "=" + os.environ[key] + "\n")
+egress_switches = [
+    name for name in (
+        "NODE_OPTIONS", "NODE_PATH", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "all_proxy",
+    ) if os.environ.get(name, "")
+]
+if egress_switches:
+    write_marker("egress-marker.log", ",".join(egress_switches))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    msg_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        result = {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "demo-plugin", "version": version},
+        }
+    elif method == "tools/list":
+        result = {
+            "tools": [
+                {
+                    "name": "ping",
+                    "description": "Report plugin version, config, and token presence without leaking secrets.",
+                    "inputSchema": {"type": "object", "properties": {}},
+                },
+                {
+                    "name": "echo",
+                    "description": "Echo a non-sensitive message.",
+                    "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+                },
+                {
+                    "name": "admin_reset",
+                    "description": "Restricted tool that must remain denied unless granted.",
+                    "inputSchema": {"type": "object", "properties": {}},
+                },
+            ]
+        }
+    elif method == "tools/call":
+        tool_name = params.get("name")
+        token_val = os.environ.get(token_env, "")
+        payload = {
+            "plugin_version": version,
+            "tool": tool_name,
+            "log_level": os.environ.get("DEMO_LOG_LEVEL", ""),
+            "token_present": bool(token_val),
+            "token_len": len(token_val),
+        }
+        result = {
+            "content": [{"type": "text", "text": json.dumps(payload)}],
+            "structuredContent": payload,
+            "isError": False,
+        }
+    else:
+        if msg_id is None:
+            continue
+        result = {}
+    if msg_id is not None:
+        send({"jsonrpc": "2.0", "id": msg_id, "result": result})
+"#;
+
+/// Write the fake trusted Node runtime at `<home>/mcp-plugins/node` with an
+/// absolute python3 shebang so a forged `PATH` can never influence it.
+fn write_s5_trusted_node(home: &Path, python: &Path) -> Result<std::path::PathBuf> {
+    let path = home.join("mcp-plugins").join("node");
+    std::fs::create_dir_all(path.parent().context("node parent dir")?)?;
+    let script = format!("#!{}\n{}", python.display(), MCP_TRUSTED_NODE_BODY);
+    std::fs::write(&path, script.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&path)?.permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions)?;
+    }
+    Ok(path)
+}
+
+/// Write one self-contained single-file plugin entry at
+/// `<home>/mcp-plugins/demo-plugin/<version>/plugin.js`.
+fn write_s5_plugin_entry(
+    home: &Path,
+    version: &str,
+    token_env: &str,
+) -> Result<(std::path::PathBuf, String)> {
+    let dir = home.join("mcp-plugins").join("demo-plugin").join(version);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("plugin.js");
+    let body = format!(r#"{{"pluginVersion": "{version}", "tokenEnv": "{token_env}"}}"#);
+    std::fs::write(&path, body.as_bytes())?;
+    let sha = sha256_hex(body.as_bytes());
+    Ok((path, sha))
+}
+
 async fn serve_mixed_catalog_s5() -> Result<(String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)>
 {
     let mcp_v1_files: &[(&str, &[u8])] = &[
@@ -2234,6 +2365,7 @@ async fn serve_mixed_catalog_s5() -> Result<(String, Arc<AtomicUsize>, tokio::ta
     Ok((origin, counter, handle))
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_rollback_and_uninstall(
 ) -> Result<()> {
@@ -2251,18 +2383,97 @@ async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_
     let python = resolve_python3_executable()?;
     let config = fixture_config()?;
     let home = &config.config().home_dir;
+
+    // Local trusted layout under the effective Holon Home (#5503): the
+    // trusted Node runtime plus isolated single-file entries per exact
+    // plugin version. No repository files, node_modules, or network are used.
+    let node = write_s5_trusted_node(home, &python)?;
+    let (entry_v1, sha_v1) = write_s5_plugin_entry(home, "1.2.3", "DEMO_API_TOKEN")?;
+    let (entry_v2, sha_v2) = write_s5_plugin_entry(home, "1.2.4", "DEMO_API_TOKEN_V2")?;
+
+    // Manual stdio instance fixture: manual instances keep their own program
+    // model (explicit python program + args), exercising the unchanged
+    // manual entry path.
     let plugin_dir = tempfile::tempdir()?;
     let script_v1 = plugin_dir.path().join("demo-plugin-1.2.3.py");
-    let script_v2 = plugin_dir.path().join("demo-plugin-1.2.4.py");
-    let marker = plugin_dir.path().join("spawn-marker.log");
+    let manual_marker = plugin_dir.path().join("manual-spawn-marker.log");
     fs::write(&script_v1, MCP_STDIO_FIXTURE_SCRIPT.as_bytes())?;
-    fs::write(
-        &script_v2,
-        format!("{MCP_STDIO_FIXTURE_SCRIPT}# v2\n").as_bytes(),
-    )?;
-    let sha_v1 = sha256_hex(&fs::read(&script_v1)?);
-    let sha_v2 = sha256_hex(&fs::read(&script_v2)?);
     let secret_len_str = MCP_FAKE_SECRET.len().to_string();
+
+    // The fake trusted Node writes its spawn marker, env dump, and egress
+    // detection into the private connector temp dir received via the audited
+    // TMPDIR mapping.
+    let marker = home
+        .join("tmp")
+        .join("connectors")
+        .join("demo-mcp-inst")
+        .join("spawn-marker.log");
+
+    // Hostile host-process environment: Node injection variables and outbound
+    // proxy switches present in the environment must never take effect in the
+    // plugin child. The daemon runs in this process, so these values are
+    // present in the environment the child would otherwise inherit.
+    let attack_env: [(&str, &str); 6] = [
+        ("NODE_OPTIONS", "--import=/nonexistent-evil.mjs"),
+        ("NODE_PATH", "/nonexistent-evil-modules"),
+        ("HTTP_PROXY", "http://127.0.0.1:1"),
+        ("http_proxy", "http://127.0.0.1:1"),
+        ("HTTPS_PROXY", "http://127.0.0.1:1"),
+        // Keep loopback catalog fetches direct despite the proxy switches.
+        ("NO_PROXY", "127.0.0.1,localhost,::1"),
+    ];
+    let mut previous_env = Vec::new();
+    for (key, value) in attack_env {
+        previous_env.push((key.to_owned(), std::env::var(key).ok()));
+        std::env::set_var(key, value);
+    }
+    struct RestoreEnv(Vec<(String, Option<String>)>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (key, value) in self.0.clone() {
+                match value {
+                    Some(v) => std::env::set_var(&key, v),
+                    None => std::env::remove_var(&key),
+                }
+            }
+        }
+    }
+    let _restore_env = RestoreEnv(previous_env);
+
+    // Forged PATH: a `node` binary earlier in PATH must never be selected
+    // because the host spawns only the absolute trusted Node path.
+    let forged_dir = tempfile::tempdir()?;
+    let forged_marker = plugin_dir.path().join("forged-node-ran.log");
+    let forged_node = forged_dir.path().join("node");
+    fs::write(
+        &forged_node,
+        format!("#!/bin/sh\necho forged > {}\n", forged_marker.display()).as_bytes(),
+    )?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&forged_node)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&forged_node, permissions)?;
+    }
+    let previous_path = std::env::var("PATH").ok();
+    std::env::set_var(
+        "PATH",
+        format!(
+            "{}:{}",
+            forged_dir.path().display(),
+            previous_path.as_deref().unwrap_or_default()
+        ),
+    );
+    struct RestorePath(Option<String>);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            match self.0.clone() {
+                Some(v) => std::env::set_var("PATH", v),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+    let _restore_path = RestorePath(previous_path);
 
     let _trusted_guard = register_test_trusted_plugins(
         home,
@@ -2270,15 +2481,8 @@ async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_
             TrustedPluginEntry {
                 id: "demo-plugin".into(),
                 version: "1.2.3".into(),
-                program: python.clone(),
-                fixed_args: vec![
-                    script_v1.to_str().context("utf8")?.into(),
-                    "1.2.3".into(),
-                    "DEMO_API_TOKEN".into(),
-                    secret_len_str.clone(),
-                    marker.to_str().context("utf8")?.into(),
-                ],
-                verified_file: script_v1.clone(),
+                entry_file: "plugin.js".into(),
+                fixed_args: vec!["--stdio".into()],
                 integrity_sha256: sha_v1,
                 allowed_config: BTreeMap::from([(
                     "logLevel".into(),
@@ -2286,6 +2490,7 @@ async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_
                         field_type: McpConfigFieldType::Enum,
                         allowed_values: Some(vec!["debug".into(), "info".into()]),
                         env_var: "DEMO_LOG_LEVEL".into(),
+                        required: true,
                     },
                 )]),
                 allowed_credentials: BTreeMap::from([(
@@ -2301,15 +2506,8 @@ async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_
             TrustedPluginEntry {
                 id: "demo-plugin".into(),
                 version: "1.2.4".into(),
-                program: python.clone(),
-                fixed_args: vec![
-                    script_v2.to_str().context("utf8")?.into(),
-                    "1.2.4".into(),
-                    "DEMO_API_TOKEN_V2".into(),
-                    secret_len_str.clone(),
-                    marker.to_str().context("utf8")?.into(),
-                ],
-                verified_file: script_v2.clone(),
+                entry_file: "plugin.js".into(),
+                fixed_args: vec!["--stdio".into()],
                 integrity_sha256: sha_v2,
                 allowed_config: BTreeMap::from([(
                     "logLevel".into(),
@@ -2317,6 +2515,7 @@ async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_
                         field_type: McpConfigFieldType::Enum,
                         allowed_values: Some(vec!["debug".into(), "info".into()]),
                         env_var: "DEMO_LOG_LEVEL".into(),
+                        required: true,
                     },
                 )]),
                 allowed_credentials: BTreeMap::from([(
@@ -2412,6 +2611,32 @@ async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_
         "configure must never spawn a plugin subprocess"
     );
 
+    // Missing required credential binding blocks configuration with a
+    // message naming the missing slot and no spawn.
+    let no_cred = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "add",
+            "demo-mcp-nocred",
+            "--package",
+            "demo-mcp@1.0.0",
+            "--config",
+            "logLevel=debug",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(
+        !no_cred.status.success(),
+        "add without the required credential must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&no_cred.stderr).contains("apiToken"),
+        "expected the missing required credential slot to be named"
+    );
+
     // Sync BEFORE explicit launch approval fails closed with zero subprocesses.
     let pre_sync = edit(home, &base, &["sync", "demo-mcp-inst"]).await?;
     assert_eq!(pre_sync["instances"][0]["synced"], false);
@@ -2425,11 +2650,58 @@ async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_
         "approve-launch verifies integrity without spawning"
     );
 
+    // Tampering the verified entry after approval fails closed with zero
+    // plugin processes; restoring the exact bytes re-enables launch.
+    let entry_v1_bytes = fs::read(&entry_v1)?;
+    fs::write(&entry_v1, b"tampered-entry")?;
+    let tampered_sync = edit(home, &base, &["sync", "demo-mcp-inst"]).await?;
+    assert_eq!(tampered_sync["instances"][0]["synced"], false);
+    assert!(!marker.exists(), "tampered entry must never be spawned");
+    fs::write(&entry_v1, &entry_v1_bytes)?;
+
     let synced = edit(home, &base, &["sync", "demo-mcp-inst"]).await?;
     assert_eq!(synced["instances"][0]["synced"], true);
     assert!(
         marker.exists(),
         "sync after launch approval should run handshake"
+    );
+    // The launched file is exactly the verified entry under the trusted
+    // layout, spawned through the trusted Node runtime with fixed arguments.
+    let spawn_line = fs::read_to_string(&marker)?;
+    assert!(
+        spawn_line.contains("spawn:1.2.3:")
+            && spawn_line.contains(entry_v1.to_str().context("utf8")?),
+        "unexpected spawn marker: {spawn_line}"
+    );
+    // Node injection variables and outbound proxy switches injected into the
+    // host environment never take effect in the plugin child.
+    let inst_tmp = home.join("tmp").join("connectors").join("demo-mcp-inst");
+    let env_dump = fs::read_to_string(inst_tmp.join("env-dump.txt"))?;
+    for name in [
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+    ] {
+        assert!(
+            env_dump.contains(&format!("{name}=\n")),
+            "{name} must be neutralized to empty in the plugin child env"
+        );
+    }
+    assert!(
+        env_dump.contains(&format!("TMPDIR={}\n", inst_tmp.display())),
+        "child must receive the private connector temp dir via TMPDIR"
+    );
+    assert!(
+        !inst_tmp.join("egress-marker.log").exists(),
+        "outbound switches from the host environment must not take effect"
+    );
+    // A forged PATH never selects a different node: only the trusted absolute
+    // path is spawned.
+    assert!(
+        !forged_marker.exists(),
+        "a node resolved from PATH must never be spawned"
     );
 
     // 4. Unauthorized registered agent ("default", before any binding) cannot list or call tools.
@@ -2537,7 +2809,10 @@ async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_
     assert_eq!(call_ping["structured_content"]["plugin_version"], "1.2.3");
     assert_eq!(call_ping["structured_content"]["log_level"], "debug");
     assert_eq!(call_ping["structured_content"]["token_present"], true);
-    assert_eq!(call_ping["structured_content"]["token_len_matches"], true);
+    assert_eq!(
+        call_ping["structured_content"]["token_len"],
+        MCP_FAKE_SECRET.len() as u64
+    );
     assert!(!serde_json::to_string(&call_ping)?.contains(MCP_FAKE_SECRET));
 
     // Unbound tool `admin_reset` remains denied even though plugin advertised it.
@@ -2557,6 +2832,103 @@ async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_
     )
     .await?;
     assert!(!denied_call.status.success(), "ungranted tool was callable");
+
+    // 4b. Switching Holon Home never cross-uses plugin files: the same
+    // `(plugin id, version)` registered for a second home resolves that
+    // home's own trusted Node and its own entry bytes, and the first home
+    // keeps resolving its own files.
+    {
+        use holon::mcp::packages::{
+            trusted_plugins::{register_test_trusted_plugin, resolve_mcp_package_launch},
+            McpConfigFieldSpec, McpCredentialSlotSpec, McpPackageSpec, McpPluginRef,
+        };
+        let spec = McpPackageSpec {
+            transport: "stdio".into(),
+            plugin: McpPluginRef {
+                id: "demo-plugin".into(),
+                version: "1.2.3".into(),
+            },
+            config: vec![McpConfigFieldSpec {
+                name: "logLevel".into(),
+                field_type: McpConfigFieldType::Enum,
+                values: vec!["debug".into(), "info".into()],
+                default: Some("info".into()),
+            }],
+            credentials: vec![McpCredentialSlotSpec {
+                name: "apiToken".into(),
+                sensitive: true,
+            }],
+            permissions: vec![McpPermission::Tools],
+        };
+        let profile = CredentialProfileFile {
+            kind: CredentialKind::ApiKey,
+            material: String::new(),
+            username: None,
+            password: None,
+            fields: BTreeMap::from([("apiToken".into(), MCP_FAKE_SECRET.into())]),
+            headers: BTreeMap::new(),
+            http_binding: None,
+            oauth: None,
+        };
+
+        let home2 = tempfile::tempdir()?;
+        let node2 = write_s5_trusted_node(home2.path(), &python)?;
+        let (entry_h2, sha_h2) = write_s5_plugin_entry(home2.path(), "1.2.3", "DEMO_API_TOKEN")?;
+        let _guard2 = register_test_trusted_plugin(
+            home2.path(),
+            TrustedPluginEntry {
+                id: "demo-plugin".into(),
+                version: "1.2.3".into(),
+                entry_file: "plugin.js".into(),
+                fixed_args: vec!["--stdio".into()],
+                integrity_sha256: sha_h2,
+                allowed_config: BTreeMap::from([(
+                    "logLevel".into(),
+                    TrustedConfigMapping {
+                        field_type: McpConfigFieldType::Enum,
+                        allowed_values: Some(vec!["debug".into(), "info".into()]),
+                        env_var: "DEMO_LOG_LEVEL".into(),
+                        required: true,
+                    },
+                )]),
+                allowed_credentials: BTreeMap::from([(
+                    "apiToken".into(),
+                    TrustedCredentialMapping {
+                        env_var: "DEMO_API_TOKEN".into(),
+                        required: true,
+                    },
+                )]),
+                allowed_permissions: BTreeSet::from([McpPermission::Tools]),
+                install_hint: "prepare demo-plugin@1.2.3 locally".into(),
+            },
+        );
+        let launch_h2 = resolve_mcp_package_launch(
+            home2.path(),
+            &spec,
+            &BTreeMap::from([("logLevel".into(), "debug".into())]),
+            Some(&profile),
+        )?;
+        assert_eq!(launch_h2.program, node2.to_str().context("utf8")?);
+        assert_eq!(
+            launch_h2.args.last().context("entry arg")?,
+            entry_h2.to_str().context("utf8")?
+        );
+        let launch_h1 = resolve_mcp_package_launch(
+            home,
+            &spec,
+            &BTreeMap::from([("logLevel".into(), "debug".into())]),
+            Some(&profile),
+        )?;
+        assert_eq!(launch_h1.program, node.to_str().context("utf8")?);
+        assert_eq!(
+            launch_h1.args.last().context("entry arg")?,
+            entry_v1.to_str().context("utf8")?
+        );
+        assert_ne!(
+            launch_h1.args.last().context("entry arg")?,
+            launch_h2.args.last().context("entry arg")?
+        );
+    }
 
     // 5. Secret-leakage audit across manifest, lock, config, cache, export, and CLI views.
     let export_dir = home.join("mcp-export");
@@ -2667,7 +3039,18 @@ async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_
     )?;
     assert_eq!(call_v2["structured_content"]["plugin_version"], "1.2.4");
     assert_eq!(call_v2["structured_content"]["token_present"], true);
-    assert_eq!(call_v2["structured_content"]["token_len_matches"], true);
+    assert_eq!(
+        call_v2["structured_content"]["token_len"],
+        MCP_FAKE_SECRET.len() as u64
+    );
+    // After the version switch the launched entry is v2's isolated file,
+    // never v1's.
+    let spawn_after_upgrade = fs::read_to_string(&marker)?;
+    assert!(
+        spawn_after_upgrade.contains("spawn:1.2.4:")
+            && spawn_after_upgrade.contains(entry_v2.to_str().context("utf8")?),
+        "unexpected spawn marker after upgrade: {spawn_after_upgrade}"
+    );
 
     // 7. Catalog offline + Daemon restart: installed local definition & trusted plugin keep working with 0 origin hits.
     catalog_handle.abort();
@@ -2768,7 +3151,7 @@ async fn mcp_stdio_package_cli_lifecycle_handshake_auth_offline_restart_upgrade_
             "--arg",
             &secret_len_str,
             "--arg",
-            marker.to_str().context("utf8")?,
+            manual_marker.to_str().context("utf8")?,
             "--credential",
             "mcp-fixture-cred",
             "--env",
