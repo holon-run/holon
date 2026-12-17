@@ -16,9 +16,10 @@ Generated surfaces (per locale for pages, single copy for data):
                               and no compatibility fallback
 - ``/connectors/<id>/<version>/<file>`` byte-identical fixed resources
 
-The catalog distributes declarative data only. MCP definitions declare a
-trusted plugin id with an exact plugin version; the host resolves plugins
-through its built-in audited mapping, never through catalog data.
+The catalog distributes auditable configuration templates only. MCP stdio
+definitions declare literal ``command`` and ``args`` plus typed config and
+credential env targets; the host never downloads executable code on its own
+and requires explicit launch approval before executing any local command.
 """
 
 from __future__ import annotations
@@ -142,7 +143,10 @@ def read_catalog(repo: Path, sha: str) -> dict:
                 entry["auth"] = manifest["auth"]
             else:
                 entry["transport"] = manifest["transport"]
-                entry["plugin"] = manifest["plugin"]
+                entry["command"] = manifest["command"]
+                entry["args"] = VALIDATOR.normalize_mcp_args(
+                    manifest["args"], f"connectors/{connector_id}/{version}/connector.yaml"
+                )
             entry["requires"] = manifest["requires"]
             entry["description"] = manifest.get("description", "README.md")
             entry["files"] = version_files(version_dir, connector_id, version)
@@ -150,15 +154,35 @@ def read_catalog(repo: Path, sha: str) -> dict:
                 entry["operations"] = operations(schema)
             else:
                 if "config" in manifest:
-                    entry["config"] = manifest["config"]
+                    entry["config"] = [
+                        {
+                            "name": field["name"],
+                            "type": field["type"],
+                            "env": field["env"],
+                            "required": field.get("required") in ("true", True),
+                            **(
+                                {"values": field["values"]}
+                                if "values" in field and field["values"] not in (None, "")
+                                else {}
+                            ),
+                            **(
+                                {"default": field["default"]}
+                                if "default" in field
+                                else {}
+                            ),
+                        }
+                        for field in manifest["config"]
+                    ]
                 if "credentials" in manifest:
                     # The restricted YAML reader returns strings. Emit the
-                    # validated `sensitive: true` flag as a JSON boolean to
-                    # match connectors/index.schema.json.
+                    # validated boolean flags as JSON booleans to match
+                    # connectors/index.schema.json.
                     entry["credentials"] = [
                         {
                             "name": slot["name"],
-                            "sensitive": slot["sensitive"] == "true",
+                            "sensitive": slot["sensitive"] in ("true", True),
+                            "env": slot["env"],
+                            "required": slot.get("required", "true") in ("true", True),
                         }
                         for slot in manifest["credentials"]
                     ]
@@ -272,12 +296,17 @@ def render_detail(catalog: dict, connector: dict, locale: str) -> str:
                 )
             tail.append('</ul>')
         else:
-            plugin = version["plugin"]
             facts.append(
                 f'<dt>{"传输" if zh else "Transport"}</dt><dd><code>{escape(version["transport"])}</code></dd>')
             facts.append(
-                f'<dt>{"插件" if zh else "Plugin"}</dt>'
-                f'<dd><code>{escape(plugin["id"])}@{escape(plugin["version"])}</code></dd>')
+                f'<dt>{"命令" if zh else "Command"}</dt>'
+                f'<dd><code>{escape(version["command"])}</code></dd>')
+            if version.get("args"):
+                args_html = " ".join(f'<code>{escape(arg)}</code>' for arg in version["args"])
+            else:
+                args_html = f'<em>{"无参数" if zh else "no arguments"}</em>'
+            facts.append(
+                f'<dt>{"参数" if zh else "Arguments"}</dt><dd>{args_html}</dd>')
             facts.append(
                 f'<dt>{"所需能力" if zh else "Required capabilities"}</dt><dd><code>{capabilities}</code></dd>')
             if "permissions" in version:
@@ -290,7 +319,15 @@ def render_detail(catalog: dict, connector: dict, locale: str) -> str:
                 tail.append(f'<h3>{"类型化配置" if zh else "Typed configuration"}</h3>')
                 tail.append('<ul class="connector-config">')
                 for field in version["config"]:
-                    line = f'<li><code>{escape(field["name"])}</code> · <code>{escape(field["type"])}</code>'
+                    req_label = (
+                        ("必填" if zh else "required")
+                        if field.get("required")
+                        else ("可选" if zh else "optional")
+                    )
+                    line = (
+                        f'<li><code>{escape(field["name"])}</code> · <code>{escape(field["type"])}</code>'
+                        f' · {"环境变量" if zh else "env"}: <code>{escape(field["env"])}</code> · {req_label}'
+                    )
                     if field.get("values"):
                         values = ", ".join(escape(value) for value in field["values"])
                         line += f' · {"取值" if zh else "values"}: {values}'
@@ -302,8 +339,16 @@ def render_detail(catalog: dict, connector: dict, locale: str) -> str:
                 tail.append(f'<h3>{"凭据槽" if zh else "Credential slots"}</h3>')
                 tail.append('<ul class="connector-credentials">')
                 for slot in version["credentials"]:
-                    tail.append(f'<li><code>{escape(slot["name"])}</code> · '
-                                f'{"仅槽名，值保存在宿主凭据库" if zh else "slot name only; values stay in the host credential store"}</li>')
+                    req_label = (
+                        ("必填" if zh else "required")
+                        if slot.get("required", True)
+                        else ("可选" if zh else "optional")
+                    )
+                    tail.append(
+                        f'<li><code>{escape(slot["name"])}</code> · '
+                        f'{"环境变量" if zh else "env"}: <code>{escape(slot["env"])}</code> · {req_label} · '
+                        f'{"仅槽名与目标变量，值保存在宿主凭据库" if zh else "slot name and target env only; values stay in the host credential store"}</li>'
+                    )
                 tail.append('</ul>')
         result.extend([
             f'<h2>{escape(version["version"])}</h2>',

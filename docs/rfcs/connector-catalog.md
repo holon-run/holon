@@ -79,19 +79,24 @@ Schema v1 was never released and has no real users, so the published index
 keeps a single protocol-branched list with no compatibility fallback
 (operator ruling of 2026-12-16).
 
-- `protocol: mcp` + `transport: stdio` manifests declare a trusted plugin
-  id with an exact plugin version, typed config fields, credential slots,
-  and required MCP permissions (`tools`, `resources`, `prompts`). They
-  carry no OpenAPI document, no `baseUrl`, and no `auth`. The definition
-  version (`version`) and the plugin version (`plugin.version`) are
-  distinct stable three-part numbers. Immutability (`--base`), per-file
-  digests, and the local lock are reused unchanged.
-- Command-injection rejection: the catalog distributes declarative data
-  only. Manifest, plugin, config, and credential-slot key sets are closed,
-  and fields named like commands, scripts, arguments, download URLs,
-  environments, or package managers fail with an explicit error. Catalog
-  validation and the isolated build spawn zero subprocesses; git is used
-  only by the CLI history mode and the release SHA lookup.
+- `protocol: mcp` + `transport: stdio` manifests declare a non-empty literal
+  `command`, a string array `args` (passed verbatim without shell parsing or
+  secret/user interpolation), typed `config` fields and `credentials` slots
+  with requiredness and declared child-process `env` targets, and required MCP
+  `permissions` (`tools`, `resources`, `prompts`). They carry no OpenAPI
+  document, no `baseUrl`, and no `auth`. When an official preset invokes a
+  package runner (such as `npx` or `uvx`), the referenced package must pin an
+  exact three-part version rather than a floating tag. Immutability (`--base`),
+  per-file digests, and the local lock are reused unchanged.
+- Template hygiene and legacy rejection: the catalog distributes auditable,
+  versioned configuration templates only—not executable bundles, download URLs,
+  shell scripts, or arbitrary environment maps. Manifest, config, and
+  credential-slot key sets are closed; shell interpreters (`sh`, `bash`, `cmd`,
+  `pwsh`, etc.), template placeholders (`{{...}}`) inside `command`/`args`,
+  reserved OS/loader/proxy `env` targets, floating package versions, and legacy
+  `plugin`-based MCP manifests fail with an explicit error. Catalog validation
+  and the isolated build spawn zero subprocesses; git is used only by the CLI
+  history mode and the release SHA lookup.
 - Index contract: `/connectors/index.json` keeps schema v1 with a single
   non-empty `connectors` array; every entry declares its `protocol`
   explicitly (`openapi3` or `mcp`), version entries follow the entry
@@ -115,8 +120,11 @@ keeps a single protocol-branched list with no compatibility fallback
 
 ## Trust boundary
 
-- The catalog distributes declarative data only. No executable code, no
-  commands, no credentials.
+- The catalog distributes auditable configuration templates only: no executable
+  bundles, no download URLs, no arbitrary environment overrides, and no
+  credentials. Trust for executing an MCP stdio command is decided by the user
+  or authorized operator through explicit launch approval after inspecting the
+  exact `command`, itemized `args`, env mappings, and permissions.
 - No separate signing infrastructure. First fetch trusts the built-in
   website HTTPS origin; digests protect integrity after first fetch and pin
   the repository content, not the website itself.

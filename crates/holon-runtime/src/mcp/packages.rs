@@ -17,8 +17,6 @@
 //! HTTPS origin; digests protect integrity after the first fetch and pin
 //! repository content, not the website itself.
 
-pub mod trusted_plugins;
-
 use super::McpHostError;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
@@ -31,8 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::Read,
     path::{Path, PathBuf},
     time::Duration,
@@ -62,8 +59,27 @@ pub const MCP_CAPABILITIES: [&str; 2] = ["mcp", "mcp-stdio"];
 /// Capabilities this client build can execute (compatibility check input).
 pub const CLIENT_CAPABILITIES: [&str; 4] = ["http", "openapi3", "mcp", "mcp-stdio"];
 
-/// Keys forbidden anywhere in catalog manifests or index entries because the
-/// catalog distributes declarative data only and never commands or downloads.
+/// Explicit operator-facing warning displayed before launch approval for MCP
+/// stdio package instances.
+pub const MCP_PACKAGE_EXECUTION_WARNING: &str =
+    "Approving launch runs the declared local command directly without a shell; depending on \
+     the command, it may access the network and execute local code.";
+
+/// Error returned whenever an incompatible legacy MCP definition using
+/// `plugin.id`/`plugin.version` is encountered in the catalog, manifest, or
+/// local package store. Holon never guesses commands, rewrites definitions, or
+/// carries over prior launch approvals.
+pub const LEGACY_MCP_FORMAT_REINSTALL_MESSAGE: &str =
+    "legacy MCP package definition using 'plugin' is incompatible with the command/args \
+     contract; uninstall and reinstall an updated package version (Holon never guesses \
+     commands, rewrites definitions, or carries over prior launch approvals)";
+
+/// Keys forbidden anywhere in catalog manifests or index entries because
+/// definitions are auditable templates and never carry shell wrappers,
+/// arbitrary environment maps, or download/install directives.
+/// `command` and `args` are allowed only at the top level of `mcp` entries;
+/// `env` is allowed only inside `config[]` and `credentials[]` items of `mcp`
+/// entries; `path` is allowed only inside `files[]` and `operations[]`.
 const FORBIDDEN_MANIFEST_KEYS: &[&str] = &[
     "command",
     "cmd",
@@ -90,6 +106,65 @@ const FORBIDDEN_MANIFEST_KEYS: &[&str] = &[
     "path",
 ];
 
+const SHELL_COMMANDS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "fish",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+];
+
+const FORBIDDEN_ENV_VARS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_USE_ENV_PROXY",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "IFS",
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "PWD",
+    "OLDPWD",
+    "HOLON_HOME",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
 const RESERVED_FIELD_NAMES: &[&str] = &[
     "secret",
     "material",
@@ -100,14 +175,8 @@ const RESERVED_FIELD_NAMES: &[&str] = &[
     "refresh_token",
 ];
 
-/// Trusted MCP plugin reference declared in an `mcp` manifest/index entry.
-/// Only the host's built-in audited mapping may resolve `(id, version)` to an
-/// executable and fixed startup arguments.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct McpPluginRef {
-    pub id: String,
-    pub version: String,
+fn default_true() -> bool {
+    true
 }
 
 /// Allowed typed configuration field kinds for MCP stdio packages.
@@ -127,19 +196,31 @@ pub struct McpConfigFieldSpec {
     pub name: String,
     #[serde(rename = "type")]
     pub field_type: McpConfigFieldType,
+    /// Declared child-process environment variable that receives this field's value.
+    pub env: String,
+    /// Whether this configuration field must have a value (explicit or default)
+    /// before launch approval and execution.
+    #[serde(default)]
+    pub required: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
 }
 
-/// One credential slot declared by an MCP stdio package (names only; values
-/// stay in the host credential store).
+/// One credential slot declared by an MCP stdio package (names, requiredness,
+/// and child-process env targets only; values stay in the host credential store).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct McpCredentialSlotSpec {
     pub name: String,
     pub sensitive: bool,
+    /// Declared child-process environment variable that receives this secret value.
+    pub env: String,
+    /// Whether this credential slot must be populated before launch approval and
+    /// execution (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub required: bool,
 }
 
 /// MCP feature areas an MCP stdio package may request.
@@ -168,13 +249,25 @@ impl McpPermission {
 #[serde(deny_unknown_fields)]
 pub struct McpPackageSpec {
     pub transport: String,
-    pub plugin: McpPluginRef,
+    /// Literal executable name or path launched directly without a shell.
+    pub command: String,
+    /// Literal argv elements passed verbatim without shell parsing or interpolation.
+    pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config: Vec<McpConfigFieldSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credentials: Vec<McpCredentialSlotSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<McpPermission>,
+}
+
+/// Resolved launch parameters for an approved MCP stdio package instance,
+/// ready to feed directly into the shared standard stdio launch chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMcpStdioLaunch {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env_overrides: HashMap<String, String>,
 }
 
 fn mcp_error(message: impl std::fmt::Display) -> McpHostError {
@@ -261,7 +354,8 @@ struct RawOpenApiVersionEntry {
 struct RawMcpVersionEntry {
     version: String,
     transport: String,
-    plugin: McpPluginRef,
+    command: String,
+    args: Vec<String>,
     requires: Value,
     #[serde(default)]
     config: Vec<McpConfigFieldSpec>,
@@ -397,9 +491,9 @@ impl CatalogVersionEntry {
     }
 
     /// Client compatibility check: unknown protocol, auth, capability, or
-    /// untrusted MCP plugin / over-privileged mapping is rejected with zero
-    /// subprocesses, never silently skipped.
-    pub fn check_compatibility(&self, home: &Path) -> Result<()> {
+    /// invalid MCP stdio spec is rejected with zero subprocesses, never
+    /// silently skipped.
+    pub fn check_compatibility(&self) -> Result<()> {
         validate_protocol_capabilities(&self.protocol, &self.capabilities)?;
         match self.protocol.as_str() {
             "openapi3" => {
@@ -416,7 +510,6 @@ impl CatalogVersionEntry {
                     .as_ref()
                     .ok_or_else(|| anyhow!("mcp package is missing mcp stdio declaration"))?;
                 validate_mcp_spec_shape(mcp)?;
-                trusted_plugins::validate_mcp_spec_against_trusted(home, mcp)?;
                 Ok(())
             }
             other => bail!(
@@ -488,18 +581,238 @@ fn validate_protocol_capabilities(protocol: &str, capabilities: &[String]) -> Re
     Ok(())
 }
 
-fn validate_mcp_spec_shape(spec: &McpPackageSpec) -> Result<()> {
+fn command_basename(command: &str) -> String {
+    let leaf = command
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(command)
+        .to_ascii_lowercase();
+    leaf.strip_suffix(".cmd")
+        .or_else(|| leaf.strip_suffix(".bat"))
+        .or_else(|| leaf.strip_suffix(".exe"))
+        .unwrap_or(&leaf)
+        .to_owned()
+}
+
+fn is_valid_pinned_npm_spec(spec: &str) -> bool {
+    let Some((name, version)) = spec.rsplit_once('@') else {
+        return false;
+    };
+    if name.is_empty() || ConnectorPackageSource::validate_package_version(version).is_err() {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return false;
+        };
+        let valid_part = |part: &str| {
+            !part.is_empty()
+                && part.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+                })
+        };
+        valid_part(scope) && valid_part(pkg)
+    } else {
+        name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+    }
+}
+
+fn is_valid_pinned_py_spec(spec: &str) -> bool {
+    let Some((name, version)) = spec.split_once("==") else {
+        return false;
+    };
+    !name.is_empty()
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && ConnectorPackageSource::validate_package_version(version).is_ok()
+}
+
+fn validate_package_runner_args(command: &str, args: &[String]) -> Result<()> {
+    let runner = command_basename(command);
+    match runner.as_str() {
+        "npx" | "bunx" | "pnpx" => {
+            let mut specs: Vec<&str> = Vec::new();
+            let mut idx = 0;
+            while idx < args.len() {
+                let arg = args[idx].as_str();
+                if arg == "--" {
+                    break;
+                }
+                if matches!(arg, "-c" | "--call") {
+                    bail!("{runner} shell execution flag '{arg}' is not allowed");
+                }
+                if matches!(arg, "-p" | "--package") {
+                    let Some(spec) = args.get(idx + 1) else {
+                        bail!("{runner} flag '{arg}' requires an exact pinned package spec");
+                    };
+                    specs.push(spec.as_str());
+                    idx += 2;
+                    continue;
+                }
+                if let Some(spec) = arg.strip_prefix("--package=") {
+                    specs.push(spec);
+                    idx += 1;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                if specs.is_empty() {
+                    specs.push(arg);
+                }
+                break;
+            }
+            ensure!(
+                !specs.is_empty(),
+                "{runner} must specify an exact pinned package version (name@MAJOR.MINOR.PATCH)"
+            );
+            for spec in specs {
+                ensure!(
+                    is_valid_pinned_npm_spec(spec),
+                    "{runner} package '{spec}' must pin an exact three-part version \
+                     (name@MAJOR.MINOR.PATCH; floating tags and ranges are not allowed)"
+                );
+            }
+        }
+        "npm" | "pnpm" | "yarn" => {
+            if let Some((sub, rest)) = args.split_first() {
+                if (runner == "npm" && sub == "exec")
+                    || ((runner == "pnpm" || runner == "yarn") && sub == "dlx")
+                {
+                    validate_package_runner_args("npx", rest)?;
+                }
+            }
+        }
+        "uvx" | "pipx" => {
+            let tail = if runner == "pipx" && args.first().map(String::as_str) == Some("run") {
+                &args[1..]
+            } else {
+                args
+            };
+            let mut specs: Vec<&str> = Vec::new();
+            let mut idx = 0;
+            while idx < tail.len() {
+                let arg = tail[idx].as_str();
+                if arg == "--" {
+                    break;
+                }
+                if matches!(arg, "--from" | "--spec") {
+                    let Some(spec) = tail.get(idx + 1) else {
+                        bail!("{runner} flag '{arg}' requires an exact pinned package spec");
+                    };
+                    specs.push(spec.as_str());
+                    idx += 2;
+                    continue;
+                }
+                if let Some(spec) = arg
+                    .strip_prefix("--from=")
+                    .or_else(|| arg.strip_prefix("--spec="))
+                {
+                    specs.push(spec);
+                    idx += 1;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                if specs.is_empty() {
+                    specs.push(arg);
+                }
+                break;
+            }
+            ensure!(
+                !specs.is_empty(),
+                "{runner} must specify an exact pinned package version (name==MAJOR.MINOR.PATCH)"
+            );
+            for spec in specs {
+                ensure!(
+                    is_valid_pinned_py_spec(spec),
+                    "{runner} package '{spec}' must pin an exact three-part version \
+                     (name==MAJOR.MINOR.PATCH; floating specs are not allowed)"
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn validate_mcp_command_and_args(command: &str, args: &[String]) -> Result<()> {
+    ensure!(
+        !command.trim().is_empty(),
+        "MCP stdio command must not be empty"
+    );
+    ensure!(
+        command == command.trim(),
+        "MCP stdio command must not have leading or trailing whitespace"
+    );
+    ensure!(
+        !command.chars().any(char::is_control),
+        "MCP stdio command must not contain control characters"
+    );
+    ensure!(
+        !command.contains("{{") && !command.contains("}}"),
+        "MCP stdio command must be a literal string without template placeholders"
+    );
+    let raw_leaf = command
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(command)
+        .to_ascii_lowercase();
+    let base = command_basename(command);
+    ensure!(
+        !SHELL_COMMANDS.contains(&raw_leaf.as_str()) && !SHELL_COMMANDS.contains(&base.as_str()),
+        "MCP stdio command '{command}' must not invoke a shell interpreter"
+    );
+    for (index, arg) in args.iter().enumerate() {
+        ensure!(
+            !arg.chars().any(char::is_control),
+            "MCP stdio args[{index}] must not contain control characters"
+        );
+        ensure!(
+            !arg.contains("{{") && !arg.contains("}}"),
+            "MCP stdio args[{index}] must be a literal string without template placeholders"
+        );
+    }
+    validate_package_runner_args(command, args)?;
+    Ok(())
+}
+
+fn validate_env_var_name(env: &str, subject: &str, seen_env: &mut BTreeSet<String>) -> Result<()> {
+    let valid = !env.is_empty()
+        && env.len() <= 128
+        && env.as_bytes()[0].is_ascii_alphabetic()
+        && env
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    ensure!(valid, "invalid {subject} env target '{env}'");
+    let upper = env.to_ascii_uppercase();
+    ensure!(
+        !FORBIDDEN_ENV_VARS.contains(&upper.as_str()),
+        "{subject} env target '{env}' is reserved and cannot be overwritten"
+    );
+    ensure!(
+        seen_env.insert(upper),
+        "duplicate env target '{env}' across MCP config and credential declarations"
+    );
+    Ok(())
+}
+
+pub fn validate_mcp_spec_shape(spec: &McpPackageSpec) -> Result<()> {
     ensure!(
         spec.transport == "stdio",
         "unsupported MCP transport '{}' (expected 'stdio')",
         spec.transport
     );
-    ConnectorPackageSource::validate_package_id(&spec.plugin.id)
-        .context("invalid MCP plugin id")?;
-    ConnectorPackageSource::validate_package_version(&spec.plugin.version).context(
-        "MCP plugin version must be an exact three-part number (floating versions are not allowed)",
-    )?;
+    validate_mcp_command_and_args(&spec.command, &spec.args)?;
     let mut seen_config = BTreeSet::new();
+    let mut seen_env = BTreeSet::new();
     for field in &spec.config {
         validate_identifier_name(&field.name, "MCP config field")?;
         ensure!(
@@ -507,6 +820,11 @@ fn validate_mcp_spec_shape(spec: &McpPackageSpec) -> Result<()> {
             "duplicate MCP config field '{}'",
             field.name
         );
+        validate_env_var_name(
+            &field.env,
+            &format!("MCP config field '{}'", field.name),
+            &mut seen_env,
+        )?;
         match field.field_type {
             McpConfigFieldType::Enum => {
                 ensure!(
@@ -578,6 +896,11 @@ fn validate_mcp_spec_shape(spec: &McpPackageSpec) -> Result<()> {
             "duplicate MCP credential slot '{}'",
             slot.name
         );
+        validate_env_var_name(
+            &slot.env,
+            &format!("MCP credential slot '{}'", slot.name),
+            &mut seen_env,
+        )?;
     }
     let mut seen_perms = BTreeSet::new();
     for permission in &spec.permissions {
@@ -590,13 +913,219 @@ fn validate_mcp_spec_shape(spec: &McpPackageSpec) -> Result<()> {
     Ok(())
 }
 
-fn reject_forbidden_json_keys(value: &Value, context_label: &str) -> Result<()> {
+fn extract_slot_secret(
+    spec: &McpPackageSpec,
+    profile: &CredentialProfileFile,
+    slot_name: &str,
+) -> Option<String> {
+    if let Some(value) = profile.fields.get(slot_name) {
+        if !value.is_empty() {
+            return Some(value.clone());
+        }
+    }
+    if spec.credentials.len() == 1
+        && profile.fields.is_empty()
+        && profile.username.is_none()
+        && profile.password.is_none()
+        && profile.oauth.is_none()
+    {
+        return profile.primary_secret().map(str::to_owned);
+    }
+    None
+}
+
+fn validate_and_map_mcp_config(
+    spec: &McpPackageSpec,
+    values: &BTreeMap<String, String>,
+    require_complete: bool,
+) -> Result<Vec<(String, String)>> {
+    let declared: BTreeMap<&str, &McpConfigFieldSpec> = spec
+        .config
+        .iter()
+        .map(|field| (field.name.as_str(), field))
+        .collect();
+    for key in values.keys() {
+        if !declared.contains_key(key.as_str()) {
+            bail!("config key '{key}' is not declared by the MCP package definition");
+        }
+    }
+    let mut mapped = Vec::new();
+    for field in &spec.config {
+        let effective = values
+            .get(&field.name)
+            .map(String::as_str)
+            .or(field.default.as_deref());
+        let Some(raw) = effective else {
+            if require_complete && field.required {
+                bail!("missing required MCP config field '{}'", field.name);
+            }
+            continue;
+        };
+        ensure!(
+            !raw.is_empty() && !raw.chars().any(char::is_control),
+            "invalid value for MCP config field '{}'",
+            field.name
+        );
+        match field.field_type {
+            McpConfigFieldType::String => {}
+            McpConfigFieldType::Integer => {
+                raw.parse::<i64>().map_err(|_| {
+                    anyhow!(
+                        "MCP config field '{}' requires an integer value",
+                        field.name
+                    )
+                })?;
+            }
+            McpConfigFieldType::Boolean => {
+                ensure!(
+                    matches!(raw, "true" | "false"),
+                    "MCP config field '{}' requires 'true' or 'false'",
+                    field.name
+                );
+            }
+            McpConfigFieldType::Enum => {
+                ensure!(
+                    field.values.iter().any(|allowed_val| allowed_val == raw),
+                    "MCP config field '{}' value must be one of {:?}",
+                    field.name,
+                    field.values
+                );
+            }
+        }
+        mapped.push((field.env.clone(), raw.to_owned()));
+    }
+    Ok(mapped)
+}
+
+fn validate_and_map_mcp_credentials(
+    spec: &McpPackageSpec,
+    profile: Option<&CredentialProfileFile>,
+    require_complete: bool,
+) -> Result<Vec<(String, String)>> {
+    if let Some(profile) = profile {
+        ensure!(
+            profile.http_binding.is_none() && profile.headers.is_empty(),
+            "MCP stdio package cannot reuse a credential profile bound to an HTTP target"
+        );
+        ensure!(
+            profile.oauth.is_none(),
+            "MCP stdio package does not accept an OAuth credential profile"
+        );
+        if spec.credentials.is_empty() {
+            bail!(
+                "MCP package declares no credential slots and cannot attach a credential profile"
+            );
+        }
+    }
+    let mut mapped = Vec::new();
+    for slot in &spec.credentials {
+        let secret = profile.and_then(|profile| extract_slot_secret(spec, profile, &slot.name));
+        match secret {
+            Some(value) => {
+                ensure!(
+                    !value.is_empty() && !value.chars().any(char::is_control),
+                    "credential slot '{}' contains an invalid secret value",
+                    slot.name
+                );
+                mapped.push((slot.env.clone(), value));
+            }
+            None if require_complete && slot.required => {
+                bail!(
+                    "MCP package requires credential slot '{}' in a non-HTTP-bound host \
+                     credential profile",
+                    slot.name
+                );
+            }
+            None => {}
+        }
+    }
+    Ok(mapped)
+}
+
+/// Validate MCP package spec, typed config, and credential profile without
+/// launching any subprocess or returning raw secret values.
+///
+/// Pass `require_complete = false` during staged instance configuration so
+/// operators can save partial config before attaching credentials; pass
+/// `require_complete = true` before launch approval and before execution.
+pub fn validate_mcp_package_config_and_credentials(
+    spec: &McpPackageSpec,
+    config_values: &BTreeMap<String, String>,
+    profile: Option<&CredentialProfileFile>,
+    require_complete: bool,
+) -> Result<()> {
+    validate_mcp_spec_shape(spec)?;
+    validate_and_map_mcp_config(spec, config_values, require_complete)?;
+    validate_and_map_mcp_credentials(spec, profile, require_complete)?;
+    Ok(())
+}
+
+/// Resolve an approved MCP stdio package definition into literal `command`,
+/// literal `args`, and declared-only child environment overrides for the shared
+/// standard stdio launch path.
+pub fn resolve_mcp_package_launch(
+    spec: &McpPackageSpec,
+    config_values: &BTreeMap<String, String>,
+    profile: Option<&CredentialProfileFile>,
+) -> Result<ResolvedMcpStdioLaunch> {
+    validate_mcp_spec_shape(spec)?;
+    let config_env = validate_and_map_mcp_config(spec, config_values, true)?;
+    let cred_env = validate_and_map_mcp_credentials(spec, profile, true)?;
+    let mut env_overrides = HashMap::with_capacity(config_env.len() + cred_env.len());
+    for (key, value) in config_env {
+        env_overrides.insert(key, value);
+    }
+    for (key, value) in cred_env {
+        if env_overrides
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(&key))
+        {
+            bail!("MCP package declares conflicting config and credential env target '{key}'");
+        }
+        env_overrides.insert(key, value);
+    }
+    Ok(ResolvedMcpStdioLaunch {
+        command: spec.command.clone(),
+        args: spec.args.clone(),
+        env_overrides,
+    })
+}
+
+/// Return true if an MCP package declares at least one required credential slot.
+pub fn mcp_spec_requires_credential_profile(spec: &McpPackageSpec) -> bool {
+    spec.credentials.iter().any(|slot| slot.required)
+}
+
+/// Return true if two MCP specs have different credential slot declarations
+/// (names, env targets, or requiredness).
+pub fn mcp_credential_mapping_changed(current: &McpPackageSpec, target: &McpPackageSpec) -> bool {
+    current.credentials != target.credentials
+}
+
+fn reject_forbidden_json_keys(value: &Value, context_label: &str, is_mcp: bool) -> Result<()> {
     match value {
         Value::Object(map) => {
             for (key, child) in map {
+                if is_mcp
+                    && matches!(context_label, "catalog version" | "manifest")
+                    && key == "plugin"
+                {
+                    bail!("{LEGACY_MCP_FORMAT_REINSTALL_MESSAGE}");
+                }
                 if FORBIDDEN_MANIFEST_KEYS.contains(&key.as_str()) {
-                    // `path` is legal inside `files[]` and `operations[]`, never on manifest/version/plugin/config/credentials objects.
+                    // `path` is legal inside `files[]` and `operations[]`.
                     if key == "path" && matches!(context_label, "file" | "operation") {
+                        continue;
+                    }
+                    // `command` and `args` are legal at the top level of MCP entries.
+                    if is_mcp
+                        && matches!(context_label, "catalog version" | "manifest")
+                        && matches!(key.as_str(), "command" | "args")
+                    {
+                        continue;
+                    }
+                    // `env` is legal inside MCP `config[]` and `credentials[]` items only.
+                    if is_mcp && matches!(context_label, "config" | "credentials") && key == "env" {
                         continue;
                     }
                     bail!(
@@ -609,12 +1138,12 @@ fn reject_forbidden_json_keys(value: &Value, context_label: &str) -> Result<()> 
                     "operations" => "operation",
                     other => other,
                 };
-                reject_forbidden_json_keys(child, child_label)?;
+                reject_forbidden_json_keys(child, child_label, is_mcp)?;
             }
         }
         Value::Array(items) => {
             for item in items {
-                reject_forbidden_json_keys(item, context_label)?;
+                reject_forbidden_json_keys(item, context_label, is_mcp)?;
             }
         }
         _ => {}
@@ -830,7 +1359,7 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
                      ({version_protocol}); protocol is fixed per connector id"
                 );
             }
-            reject_forbidden_json_keys(raw_version, "catalog version")?;
+            reject_forbidden_json_keys(raw_version, "catalog version", protocol == "mcp")?;
 
             let parsed_version = match protocol.as_str() {
                 "openapi3" => {
@@ -878,7 +1407,8 @@ pub fn parse_catalog_index(origin: &str, bytes: &[u8]) -> Result<CatalogIndex> {
                     validate_protocol_capabilities("mcp", &capabilities)?;
                     let spec = McpPackageSpec {
                         transport: entry.transport,
-                        plugin: entry.plugin,
+                        command: entry.command,
+                        args: entry.args,
                         config: entry.config,
                         credentials: entry.credentials,
                         permissions: entry.permissions,
@@ -1297,8 +1827,19 @@ async fn download_version_files(
 fn read_lock(dir: &Path) -> Result<PackageLock> {
     let path = lock_path(dir);
     let bytes = std::fs::read(&path).with_context(|| format!("package lock {}", path.display()))?;
+    let raw: Value = serde_json::from_slice(&bytes).context("package lock is not valid JSON")?;
+    if raw.get("protocol").and_then(Value::as_str) == Some("mcp") {
+        if let Some(mcp_obj) = raw.get("mcp").and_then(Value::as_object) {
+            if mcp_obj.contains_key("plugin")
+                || !mcp_obj.contains_key("command")
+                || !mcp_obj.contains_key("args")
+            {
+                bail!("{LEGACY_MCP_FORMAT_REINSTALL_MESSAGE}");
+            }
+        }
+    }
     let lock: PackageLock =
-        serde_json::from_slice(&bytes).context("package lock is not valid JSON")?;
+        serde_json::from_value(raw).context("package lock is not valid JSON")?;
     if lock.schema != 1 {
         bail!(
             "package lock schema {} is unsupported (expected 1)",
@@ -1359,7 +1900,7 @@ pub async fn install_version(
     connector: &CatalogConnectorEntry,
     entry: &CatalogVersionEntry,
 ) -> Result<(InstallOutcome, PackageLock)> {
-    entry.check_compatibility(home)?;
+    entry.check_compatibility()?;
     let target = package_dir(home, source, &connector.id, &entry.version);
     if target.try_exists().context("package store")? {
         let package = load_package(home, source, &connector.id, &entry.version)?;
@@ -1381,10 +1922,10 @@ pub async fn install_version(
     Ok((outcome, lock))
 }
 
-/// Best-effort read of a package's persisted `lock.json` without hashing local
-/// files or validating against the trusted plugin table. Used only by fail-safe
-/// downgrade paths (such as revoking launch approval) that must still succeed
-/// when local package files are missing, corrupted, or no longer trusted.
+/// Best-effort read of a package's persisted `package-lock.json` without
+/// hashing local files. Used only by fail-safe downgrade paths (such as
+/// revoking launch approval) that must still succeed when local package files
+/// are missing, corrupted, or in an incompatible legacy format.
 pub fn read_lock_best_effort(
     home: &Path,
     source: ConnectorPackageSource,
@@ -1438,10 +1979,10 @@ pub fn load_package(
     if let CheckedManifest::Mcp(spec) = manifest {
         if lock.source != ConnectorPackageSource::Official {
             return Err(mcp_error(
-                "custom packages cannot declare executable MCP stdio plugins",
+                "custom packages cannot declare executable MCP stdio definitions",
             ));
         }
-        trusted_plugins::validate_mcp_spec_against_trusted(home, &spec).map_err(mcp_error)?;
+        validate_mcp_spec_shape(&spec).map_err(mcp_error)?;
     }
     Ok(VerifiedPackage { dir, lock })
 }
@@ -1691,7 +2232,8 @@ struct McpManifest {
     icon: Option<String>,
     protocol: String,
     transport: String,
-    plugin: McpPluginRef,
+    command: String,
+    args: Vec<String>,
     #[serde(default)]
     config: Vec<McpConfigFieldSpec>,
     #[serde(default)]
@@ -1701,9 +2243,9 @@ struct McpManifest {
     requires: ManifestRequires,
 }
 
-fn reject_forbidden_manifest_yaml(value: &serde_yaml::Value) -> Result<()> {
+fn reject_forbidden_manifest_yaml(value: &serde_yaml::Value, is_mcp: bool) -> Result<()> {
     let json = yaml_value_to_json(value.clone())?;
-    reject_forbidden_json_keys(&json, "manifest")
+    reject_forbidden_json_keys(&json, "manifest", is_mcp)
 }
 
 /// Never derive consent from the lock's type alone, even for an old v1 lock.
@@ -1711,7 +2253,7 @@ fn checked_manifest(dir: &Path, lock: &PackageLock) -> Result<CheckedManifest> {
     let bytes = std::fs::read(dir.join("connector.yaml")).context("missing package manifest")?;
     let raw_yaml: serde_yaml::Value =
         serde_yaml::from_slice(&bytes).map_err(|_| anyhow!("invalid package manifest YAML"))?;
-    reject_forbidden_manifest_yaml(&raw_yaml)?;
+    reject_forbidden_manifest_yaml(&raw_yaml, lock.protocol == "mcp")?;
     match lock.protocol.as_str() {
         "openapi3" => {
             validate_package_target(&lock.base_url)?;
@@ -1774,14 +2316,15 @@ fn checked_manifest(dir: &Path, lock: &PackageLock) -> Result<CheckedManifest> {
             }
             let spec = McpPackageSpec {
                 transport: manifest.transport,
-                plugin: manifest.plugin,
+                command: manifest.command,
+                args: manifest.args,
                 config: manifest.config,
                 credentials: manifest.credentials,
                 permissions: manifest.permissions,
             };
             validate_mcp_spec_shape(&spec)?;
             if &spec != locked_spec {
-                bail!("MCP package manifest does not match the locked plugin, config, credentials, or permissions");
+                bail!("MCP package manifest does not match the locked command, args, config, credentials, or permissions");
             }
             Ok(CheckedManifest::Mcp(spec))
         }
@@ -1967,13 +2510,13 @@ pub struct PackageSwitchDiff {
     /// Auth type change, if any (OpenAPI packages).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_change: Option<AuthChange>,
-    /// Trusted plugin id or version change, if any (MCP stdio packages).
+    /// Declared stdio command or args change, if any (MCP stdio packages).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub plugin_change: Option<PluginChange>,
+    pub command_change: Option<CommandChange>,
     /// Requested MCP permissions change, if any (MCP stdio packages).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions_change: Option<PermissionsChange>,
-    /// Declared MCP credential slot or host mapping change, if any.
+    /// Declared MCP credential slot or env mapping change, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential_slots_change: Option<CredentialSlotsChange>,
     /// Declared typed MCP config schema change, if any.
@@ -2004,10 +2547,12 @@ pub struct AuthChange {
     pub to: String,
 }
 
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, PartialEq)]
-pub struct PluginChange {
-    pub from: String,
-    pub to: String,
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, PartialEq, Eq)]
+pub struct CommandChange {
+    pub from_command: String,
+    pub from_args: Vec<String>,
+    pub to_command: String,
+    pub to_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, PartialEq)]
@@ -2085,10 +2630,8 @@ fn facts_fields_changed(
 
 /// Compute the diff for switching one instance from its current package
 /// (lock + operation inventory) to a target (lock + operation inventory),
-/// given the instance's effective bindings. Pure for OpenAPI; consults the
-/// host's audited plugin mapping for MCP credential-mapping changes.
+/// given the instance's effective bindings. Pure for both OpenAPI and MCP.
 pub fn compute_switch_diff(
-    home: &Path,
     connector_id: &str,
     current_lock: &PackageLock,
     current_ops: &BTreeMap<String, OperationFacts>,
@@ -2110,17 +2653,17 @@ pub fn compute_switch_diff(
     }
 
     if current_lock.is_mcp() || target_lock.is_mcp() {
-        let (plugin_change, permissions_change, credential_slots_change, config_change) =
+        let (command_change, permissions_change, credential_slots_change, config_change) =
             match (current_lock.mcp.as_ref(), target_lock.mcp.as_ref()) {
                 (Some(current_mcp), Some(target_mcp)) => {
-                    let from_plugin =
-                        format!("{}@{}", current_mcp.plugin.id, current_mcp.plugin.version);
-                    let to_plugin =
-                        format!("{}@{}", target_mcp.plugin.id, target_mcp.plugin.version);
-                    let plugin_change = (from_plugin != to_plugin).then_some(PluginChange {
-                        from: from_plugin,
-                        to: to_plugin,
-                    });
+                    let command_change = (current_mcp.command != target_mcp.command
+                        || current_mcp.args != target_mcp.args)
+                        .then(|| CommandChange {
+                            from_command: current_mcp.command.clone(),
+                            from_args: current_mcp.args.clone(),
+                            to_command: target_mcp.command.clone(),
+                            to_args: target_mcp.args.clone(),
+                        });
 
                     let from_perms: BTreeSet<String> = current_mcp
                         .permissions
@@ -2149,8 +2692,7 @@ pub fn compute_switch_diff(
                         .iter()
                         .map(|slot| slot.name.clone())
                         .collect();
-                    let mapping_changed =
-                        trusted_plugins::credential_mapping_changed(home, current_mcp, target_mcp);
+                    let mapping_changed = mcp_credential_mapping_changed(current_mcp, target_mcp);
                     let credential_slots_change =
                         (from_slots != to_slots || mapping_changed).then(|| {
                             CredentialSlotsChange {
@@ -2196,7 +2738,7 @@ pub fn compute_switch_diff(
                             });
 
                     (
-                        plugin_change,
+                        command_change,
                         permissions_change,
                         credential_slots_change,
                         config_change,
@@ -2211,7 +2753,7 @@ pub fn compute_switch_diff(
             to_version: target_lock.version.clone(),
             target_change: None,
             auth_change: None,
-            plugin_change,
+            command_change,
             permissions_change,
             credential_slots_change,
             config_change,
@@ -2279,7 +2821,7 @@ pub fn compute_switch_diff(
                 to: target_lock.auth_type.clone(),
             },
         ),
-        plugin_change: None,
+        command_change: None,
         permissions_change: None,
         credential_slots_change: None,
         config_change: None,
@@ -2304,7 +2846,7 @@ pub async fn stage_version(
     connector: &CatalogConnectorEntry,
     entry: &CatalogVersionEntry,
 ) -> Result<StagedPackage> {
-    entry.check_compatibility(home)?;
+    entry.check_compatibility()?;
     let staging = staging_directory(&package_dir(home, source, &connector.id, &entry.version))?;
     let files = download_version_files(http, origin, entry, staging.path()).await?;
     let lock = lock_from_entries(origin, source, connector, entry, files);
@@ -2330,7 +2872,7 @@ pub async fn stage_version(
             (document, operations)
         }
         CheckedManifest::Mcp(spec) => {
-            trusted_plugins::validate_mcp_spec_against_trusted(home, &spec)?;
+            validate_mcp_spec_shape(&spec)?;
             (Value::Null, BTreeMap::new())
         }
     };

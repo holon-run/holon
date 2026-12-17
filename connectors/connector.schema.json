@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://holon.run/connectors/connector.schema.json",
   "title": "Holon connector manifest (format v1)",
-  "description": "Declarative connector definition checked into connectors/<id>/<version>/connector.yaml. Protocol-specific: an openapi3 definition targets an HTTP service; an mcp definition targets a stdio plugin that the client resolves through its built-in audited mapping. A connector id keeps one protocol across all of its versions, and required capabilities are closed per protocol: openapi3 may require only 'http' and 'openapi3', while mcp requires exactly 'mcp' and 'mcp-stdio'. Distributes data only: no executable code, no commands, no arguments, no download URLs, no environment variables, no credentials, no floating versions.",
+  "description": "Declarative connector definition checked into connectors/<id>/<version>/connector.yaml. Protocol-specific: an openapi3 definition targets an HTTP service; an mcp definition declares literal stdio command and args plus typed config/credential env mappings and permissions. A connector id keeps one protocol across all of its versions, and required capabilities are closed per protocol: openapi3 may require only 'http' and 'openapi3', while mcp requires exactly 'mcp' and 'mcp-stdio'. Distributes auditable configuration templates only: no executable code, no shell strings, no arbitrary environment maps, no download URLs, no credentials, no floating package versions.",
   "type": "object",
   "oneOf": [
     { "$ref": "#/$defs/openapi3Manifest" },
@@ -128,10 +128,15 @@
         }
       }
     },
+    "envVarName": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$",
+      "description": "Target child-process environment variable name for a declared config field or credential slot. Must be unique across config and credentials and must not target reserved runtime/OS/proxy variables."
+    },
     "mcpManifest": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["formatVersion", "id", "version", "name", "summary", "protocol", "transport", "plugin", "requires"],
+      "required": ["formatVersion", "id", "version", "name", "summary", "protocol", "transport", "command", "args", "requires"],
       "properties": {
         "formatVersion": { "$ref": "#/$defs/formatVersion" },
         "id": { "$ref": "#/$defs/connectorId" },
@@ -142,41 +147,38 @@
         "icon": { "$ref": "#/$defs/icon" },
         "protocol": {
           "const": "mcp",
-          "description": "Client protocol the definition targets: an MCP server started locally by the host."
+          "description": "Client protocol the definition targets: an MCP server started locally by the host over standard stdio."
         },
         "transport": {
           "const": "stdio",
-          "description": "Only stdio transport in format v1. The host launches the verified local plugin itself; the catalog never declares a command, script, arguments, download URL, or environment."
+          "description": "Only stdio transport in format v1. Executed directly without a shell using the declared literal command and args after explicit launch approval."
         },
-        "plugin": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["id", "version"],
-          "properties": {
-            "id": {
-              "type": "string",
-              "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
-              "description": "Trusted plugin id. Only the client's built-in audited mapping may resolve id + version into a verified local plugin and fixed startup arguments."
-            },
-            "version": {
-              "type": "string",
-              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
-              "description": "Exact plugin version. Distinct from the definition version; floating versions are not allowed."
-            }
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Literal executable name or path launched directly without a shell. Must not be a shell interpreter and must not contain template placeholders or control characters."
+        },
+        "args": {
+          "type": "array",
+          "description": "Literal argv array passed verbatim without shell parsing or secret/user interpolation. Package-runner invocations (such as npx or uvx) must pin exact three-part versions rather than floating tags.",
+          "items": {
+            "type": "string"
           }
         },
         "config": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "description": "Typed configuration fields. Allowed keys are additionally constrained by the host's audited mapping.",
+          "description": "Typed configuration fields and their declared child-process env targets.",
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["name", "type"],
+            "required": ["name", "type", "env"],
             "properties": {
               "name": { "$ref": "#/$defs/sensitiveName" },
               "type": { "enum": ["string", "integer", "boolean", "enum"] },
+              "env": { "$ref": "#/$defs/envVarName" },
+              "required": { "type": "boolean", "default": false },
               "values": {
                 "type": "array", "minItems": 1, "uniqueItems": true,
                 "items": { "type": "string", "minLength": 1 }
@@ -192,14 +194,16 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "description": "Credential slots declare names only. Values live in host credential profiles referenced at configuration time and are never distributed by the catalog.",
+          "description": "Credential slots declare names, requiredness, and child-process env targets only. Values live in host credential profiles referenced at configuration time and are never distributed by the catalog.",
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["name", "sensitive"],
+            "required": ["name", "sensitive", "env"],
             "properties": {
               "name": { "$ref": "#/$defs/sensitiveName" },
-              "sensitive": { "const": true }
+              "sensitive": { "const": true },
+              "env": { "$ref": "#/$defs/envVarName" },
+              "required": { "type": "boolean", "default": true }
             }
           }
         },
@@ -207,7 +211,7 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "description": "MCP feature areas the plugin requires. Changes across versions must be re-confirmed by the operator.",
+          "description": "MCP feature areas the server requires. Changes across versions must be re-confirmed by the operator.",
           "items": { "enum": ["tools", "resources", "prompts"] }
         },
         "requires": {

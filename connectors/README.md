@@ -36,8 +36,9 @@ python3 scripts/validate-connectors.py --base origin/main
   a new version.
 - No symlinks, no path traversal (`..`/absolute paths), no subdirectories
   inside a version directory, and no undeclared files.
-- Only declarative data: no executable code, no commands, and no credentials
-  (field names such as `apiKey`, `token`, or `password` are rejected).
+- Only auditable configuration templates: no executable bundles, no shell
+  wrappers, no arbitrary environment maps, and no credentials (field names
+  such as `apiKey`, `token`, or `password` are rejected).
 - The API schema must be a single OpenAPI 3 document with at least one
   operation and an `operationId` per operation.
 
@@ -58,24 +59,27 @@ separately in [#5351](https://github.com/holon-run/holon/issues/5351).
 ## MCP stdio definitions (stage 5)
 
 `protocol: mcp` definitions describe an MCP server that the host starts
-locally over stdio. The same CI rules apply, and the definition stays
-declarative only:
+locally over standard stdio using literal `command` and `args`. The same CI
+rules apply, and the definition stays an auditable configuration template:
 
 ```yaml
 formatVersion: 1
 id: demo-mcp
 version: 1.0.0
 name: Demo MCP
-summary: Example stdio plugin definition.
+summary: Example stdio MCP server definition.
 description: README.md
 protocol: mcp
 transport: stdio
-plugin:
-  id: demo-plugin
-  version: 1.2.3
+command: npx
+args:
+  - -y
+  - '@holon-run/demo-mcp@1.2.3'
 config:
   - name: logLevel
     type: enum
+    env: DEMO_LOG_LEVEL
+    required: false
     values:
       - debug
       - info
@@ -83,6 +87,8 @@ config:
 credentials:
   - name: apiToken
     sensitive: true
+    env: DEMO_API_TOKEN
+    required: true
 permissions:
   - tools
 requires:
@@ -93,18 +99,17 @@ requires:
 
 - No OpenAPI document: an `mcp` version directory holds `connector.yaml`,
   the description file, and an optional icon.
-- `version` is the definition version; `plugin.version` is the exact plugin
-  version. Both are stable three-part numbers, and floating versions are
-  rejected.
-- Trust is decided by the host, never by the catalog. Only the client's
-  built-in audited mapping may resolve `plugin.id` + `plugin.version` into
-  a verified local plugin and fixed startup arguments. A definition must
-  not declare a command, script, arguments, download URL, environment, or
-  floating version, and CI rejects such fields explicitly.
-- `config` declares typed fields (`string`, `integer`, `boolean`, `enum`);
-  the allowed keys are additionally constrained by the host mapping.
-- `credentials` declares slot names only. Values live in host credential
-  profiles and never enter the catalog.
+- `command` is a non-empty literal executable name or path (never a shell
+  interpreter), and `args` is a string array passed verbatim without shell
+  parsing or secret/user interpolation. Package-runner invocations (such as
+  `npx` or `uvx`) must pin exact three-part versions rather than floating tags.
+  Legacy `plugin`-based MCP manifests are rejected explicitly.
+- `config` declares typed fields (`string`, `integer`, `boolean`, `enum`) with
+  their child-process `env` target and optional `required` flag (default
+  `false`).
+- `credentials` declares slot names, child-process `env` targets, and optional
+  `required` flag (default `true`). Values live in host credential profiles and
+  never enter the catalog.
 - `permissions` declares the required MCP feature areas (`tools`,
   `resources`, `prompts`); changes across versions are re-confirmed by the
   operator.
@@ -120,28 +125,32 @@ requires:
   limit): a pure MCP directory is expressible but cannot be the whole
   official catalog.
 
-Real plugin presets migrate into this catalog in stage 6; until then MCP
+Real official presets migrate into this catalog in stage 6; until then MCP
 fixtures live only in the CI tests.
 
 ### Host installation and launch lifecycle (MCP stdio)
 
 1. Discover and install a pinned version (`holon config connector catalog`,
    `holon config connector install <id> --version <ver>`). Installing verifies
-   per-file digests and the host's built-in audited plugin mapping without
-   launching any subprocess or granting access.
-2. Prepare the trusted local plugin dependency independently (Holon never
-   downloads executable code or falls back to `npx -y`) and configure a
-   non-HTTP-bound host credential profile if the package declares `credentials`.
-3. Register the instance with `holon config connector add <connector_id> --package <id>@<ver> [--config KEY=VALUE] [--credential <profile>]`.
-   Configuration never starts the plugin.
-4. Explicitly approve launch with `holon config connector approve-launch <connector_id>`
-   (verifies local plugin integrity and config/credentials), then run
-   `holon config connector sync <connector_id>` for handshake and tool discovery,
-   and grant only the required tools with `holon config connector bind`.
-5. Upgrades and rollbacks (`upgrade` / `rollback`) diff plugin, permission,
-   credential-mapping, and config changes and require explicit re-confirmation
-   before switching; uninstalling a version preserves shared credential profiles
-   and other instances.
+   per-file digests and manifest rules without launching any subprocess,
+   fetching runtime dependencies, or granting access.
+2. Configure a non-HTTP-bound host credential profile if the package declares
+   required `credentials`, and register the instance (optionally step by step)
+   with `holon config connector add <connector_id> --package <id>@<ver> [--config KEY=VALUE] [--credential <profile>]`.
+   Configuration never starts the command.
+3. Inspect the secret-free launch preview (`holon config connector show <connector_id>`)
+   to review the source, exact `command`, itemized `args`, config/credential
+   `env` mappings, permissions, and local-execution warning, then explicitly
+   approve launch with `holon config connector approve-launch <connector_id>`.
+4. Run `holon config connector sync <connector_id>` for handshake and tool
+   discovery through the shared stdio execution path, and grant only the
+   required tools with `holon config connector bind`.
+5. Upgrades and rollbacks (`upgrade` / `rollback`) diff command/args,
+   permission, credential-mapping, and config changes, require explicit
+   re-confirmation before switching, and reset launch approval whenever
+   command, args, config, credential mapping/profile, or permissions change;
+   uninstalling a version preserves shared credential profiles and other
+   instances.
 
 
 ## HTTP credential declarations

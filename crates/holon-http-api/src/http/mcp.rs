@@ -67,6 +67,16 @@ fn mcp_error(error: McpHostError) -> (StatusCode, Json<Value>) {
             StatusCode::NOT_FOUND,
             HttpErrorEnvelope::new("session_not_found", message),
         ),
+        McpHostError::StdioLaunchFailed { kind, message } => match kind {
+            holon_runtime::mcp::StdioLaunchFailureKind::MissingCommand => http_error(
+                StatusCode::BAD_REQUEST,
+                HttpErrorEnvelope::new("mcp_runtime_tool_missing", message),
+            ),
+            holon_runtime::mcp::StdioLaunchFailureKind::StartupOrDependencyFailed => http_error(
+                StatusCode::BAD_GATEWAY,
+                HttpErrorEnvelope::new("mcp_dependency_launch_failed", message),
+            ),
+        },
         ref err @ McpHostError::Client(_) => {
             let message = err.to_string();
             match err.client_error_kind() {

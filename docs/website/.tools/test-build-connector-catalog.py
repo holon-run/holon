@@ -51,23 +51,26 @@ paths:
           description: OK
 """
 
-# Isolated MCP stdio fixture: fake plugin id and exact version, fake
-# credential slot, no network target, no executable. Real presets migrate
-# into the catalog in a later stage; fixtures stay in tests only.
+# Isolated MCP stdio fixture: literal command + pinned args, fake credential
+# slot, no network target, no executable. Real presets migrate into the
+# catalog in a later stage; fixtures stay in tests only.
 MCP_MANIFEST = """formatVersion: 1
 id: demo-mcp
 version: 1.0.0
 name: Demo MCP
-summary: Isolated stdio plugin fixture.
+summary: Isolated stdio MCP fixture.
 description: README.md
 protocol: mcp
 transport: stdio
-plugin:
-  id: demo-plugin
-  version: 1.2.3
+command: npx
+args:
+  - -y
+  - '@holon-run/demo-mcp@1.2.3'
 config:
   - name: logLevel
     type: enum
+    env: DEMO_LOG_LEVEL
+    required: false
     values:
       - debug
       - info
@@ -75,6 +78,8 @@ config:
 credentials:
   - name: apiToken
     sensitive: true
+    env: DEMO_API_TOKEN
+    required: true
 permissions:
   - tools
 requires:
@@ -125,11 +130,11 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.write(directory / "openapi.yaml", OPENAPI)
         return directory
 
-    def add_mcp_version(self, connector_id="demo-mcp", version="1.0.0", *, plugin_version="1.2.3"):
+    def add_mcp_version(self, connector_id="demo-mcp", version="1.0.0", *, package_version="1.2.3"):
         directory = self.connectors / connector_id / version
         self.write(directory / "connector.yaml", MCP_MANIFEST.replace(
             "version: 1.0.0", f"version: {version}"
-        ).replace("  version: 1.2.3", f"  version: {plugin_version}"))
+        ).replace("@1.2.3", f"@{package_version}"))
         self.write(directory / "README.md", DESCRIPTION)
         return directory
 
@@ -253,22 +258,31 @@ class ConnectorCatalogTests(unittest.TestCase):
         self.assertEqual(demo["protocol"], "mcp")
         mcp = demo["versions"][0]
         self.assertEqual(mcp["transport"], "stdio")
-        self.assertEqual(mcp["plugin"], {"id": "demo-plugin", "version": "1.2.3"})
+        self.assertEqual(mcp["command"], "npx")
+        self.assertEqual(mcp["args"], ["-y", "@holon-run/demo-mcp@1.2.3"])
         self.assertEqual(mcp["requires"]["capabilities"], ["mcp", "mcp-stdio"])
         self.assertEqual(mcp["permissions"], ["tools"])
-        self.assertEqual(mcp["credentials"], [{"name": "apiToken", "sensitive": True}])
+        self.assertEqual(mcp["credentials"], [{
+            "name": "apiToken",
+            "sensitive": True,
+            "env": "DEMO_API_TOKEN",
+            "required": True,
+        }])
         self.assertIs(mcp["credentials"][0]["sensitive"], True)
+        self.assertIs(mcp["credentials"][0]["required"], True)
         self.assertEqual(mcp["config"], [{
             "name": "logLevel",
             "type": "enum",
+            "env": "DEMO_LOG_LEVEL",
+            "required": False,
             "values": ["debug", "info"],
             "default": "info",
         }])
-        for forbidden in ("baseUrl", "auth", "operations"):
+        for forbidden in ("baseUrl", "auth", "operations", "plugin"):
             self.assertNotIn(forbidden, mcp)
         openapi = billing["versions"][0]
         self.assertEqual(openapi["auth"], {"type": "bearer"})
-        for forbidden in ("transport", "plugin"):
+        for forbidden in ("transport", "command", "args", "plugin"):
             self.assertNotIn(forbidden, openapi)
         self.assertNotEqual(billing["protocol"], demo["protocol"])
 
@@ -284,9 +298,13 @@ class ConnectorCatalogTests(unittest.TestCase):
             detail = self.output / locale / "connectors/demo-mcp/README.md"
             mcp_text = detail.read_text(encoding="utf-8")
             self.assertIn("stdio", mcp_text)
-            self.assertIn("demo-plugin@1.2.3", mcp_text)
+            self.assertIn("<code>npx</code>", mcp_text)
+            self.assertIn("<code>-y</code>", mcp_text)
+            self.assertIn("<code>@holon-run/demo-mcp@1.2.3</code>", mcp_text)
             self.assertIn("logLevel", mcp_text)
+            self.assertIn("DEMO_LOG_LEVEL", mcp_text)
             self.assertIn("apiToken", mcp_text)
+            self.assertIn("DEMO_API_TOKEN", mcp_text)
             self.assertIn("tools", mcp_text)
             self.assertNotIn("connector-operations", mcp_text)
             self.assertNotIn("Base URL", mcp_text)
@@ -316,7 +334,7 @@ class ConnectorCatalogTests(unittest.TestCase):
                             first_mcp["versions"][0]["files"][1]["sha256"])
 
     def test_rejects_invalid_mcp_catalog_before_publishing(self):
-        self.add_mcp_version(plugin_version="latest")
+        self.add_mcp_version(package_version="latest")
         with self.assertRaises(ValueError):
             self.build()
 

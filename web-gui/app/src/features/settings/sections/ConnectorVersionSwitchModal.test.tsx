@@ -342,7 +342,8 @@ describe("ConnectorVersionSwitchModal", () => {
       credential: null,
       allow_operations: [],
       config: null,
-      confirm_plugin: null,
+      confirm_command: null,
+      confirm_args: null,
       confirm_permissions: [],
       confirm_credentials: false,
       confirm_bindings: [],
@@ -377,7 +378,8 @@ describe("ConnectorVersionSwitchModal", () => {
       credential: null,
       allow_operations: ["createInvoice"],
       config: null,
-      confirm_plugin: null,
+      confirm_command: null,
+      confirm_args: null,
       confirm_permissions: [],
       confirm_credentials: false,
       confirm_bindings: [],
@@ -451,7 +453,8 @@ describe("ConnectorVersionSwitchModal", () => {
       credential: "billing-bearer-v2",
       allow_operations: ["createInvoice", "deleteInvoice"],
       config: null,
-      confirm_plugin: null,
+      confirm_command: null,
+      confirm_args: null,
       confirm_permissions: [],
       confirm_credentials: false,
       confirm_bindings: [],
@@ -580,7 +583,8 @@ describe("ConnectorVersionSwitchModal", () => {
       credential: null,
       allow_operations: [],
       config: null,
-      confirm_plugin: null,
+      confirm_command: null,
+      confirm_args: null,
       confirm_permissions: [],
       confirm_credentials: false,
       confirm_bindings: [],
@@ -603,7 +607,8 @@ describe("ConnectorVersionSwitchModal", () => {
       credential: null,
       allow_operations: [],
       config: null,
-      confirm_plugin: null,
+      confirm_command: null,
+      confirm_args: null,
       confirm_permissions: [],
       confirm_credentials: false,
       confirm_bindings: [],
@@ -704,7 +709,8 @@ describe("ConnectorVersionSwitchModal", () => {
       credential: null,
       allow_operations: [],
       config: null,
-      confirm_plugin: null,
+      confirm_command: null,
+      confirm_args: null,
       confirm_permissions: [],
       confirm_credentials: false,
       confirm_bindings: [],
@@ -999,17 +1005,25 @@ describe("ConnectorVersionSwitchModal", () => {
     expect(modal.switchRequests().filter((request) => request.body?.confirm)).toHaveLength(0);
   });
 
-  it("keeps MCP stdio switches read-only during the transition", async () => {
-    const mcpPackage = (version: string) => ({
+  it("keeps MCP stdio switches read-only during the transition and renders command/args diff", async () => {
+    const mcpPackage = (version: string, pkgVer: string) => ({
       source: "official",
       id: "billing",
       version,
       name: "Filesystem Tools",
       summary: "MCP stdio filesystem tools",
       protocol: "mcp",
-      base_url: "stdio://billing",
-      auth_type: "none",
-      capabilities: ["mcp", "stdio"],
+      base_url: "",
+      auth_type: "",
+      capabilities: ["mcp", "mcp-stdio"],
+      mcp: {
+        transport: "stdio",
+        command: "npx",
+        args: ["-y", `@acme/mcp-filesystem@${pkgVer}`],
+        config: [],
+        credentials: [],
+        permissions: ["tools"],
+      },
       files: 4,
       installed_at: "2026-12-15T10:00:00Z",
       lock_error: null,
@@ -1022,6 +1036,7 @@ describe("ConnectorVersionSwitchModal", () => {
           transport: "package",
           credential_profile: null,
           binding_count: 0,
+          allow_launch: true,
         },
         definition: {
           transport: "package",
@@ -1029,11 +1044,12 @@ describe("ConnectorVersionSwitchModal", () => {
           id: "billing",
           version: "1.0.0",
           enabled: true,
+          allow_launch: true,
         },
         bindings: [],
         catalog: null,
       }),
-      packages: [mcpPackage("1.0.0"), mcpPackage("2.0.0")],
+      packages: [mcpPackage("1.0.0", "1.2.0"), mcpPackage("2.0.0", "1.3.0")],
       catalog: () => ({
         origin: "https://holon.run",
         connectors: [
@@ -1046,22 +1062,24 @@ describe("ConnectorVersionSwitchModal", () => {
               {
                 version: "1.0.0",
                 protocol: "mcp",
-                base_url: "stdio://billing",
-                auth_type: "none",
-                capabilities: ["mcp", "stdio"],
+                base_url: "",
+                auth_type: "",
+                capabilities: ["mcp", "mcp-stdio"],
                 operations: [],
                 transport: "stdio",
-                plugin: { id: "holon-filesystem", version: "1.2.0" },
+                command: "npx",
+                args: ["-y", "@acme/mcp-filesystem@1.2.0"],
               },
               {
                 version: "2.0.0",
                 protocol: "mcp",
-                base_url: "stdio://billing",
-                auth_type: "none",
-                capabilities: ["mcp", "stdio"],
+                base_url: "",
+                auth_type: "",
+                capabilities: ["mcp", "mcp-stdio"],
                 operations: [],
                 transport: "stdio",
-                plugin: { id: "holon-filesystem", version: "1.3.0" },
+                command: "npx",
+                args: ["-y", "@acme/mcp-filesystem@1.3.0"],
               },
             ],
           },
@@ -1077,12 +1095,17 @@ describe("ConnectorVersionSwitchModal", () => {
                 to_version: "2.0.0",
                 target_change: null,
                 auth_change: null,
-                plugin_change: { from: "holon-filesystem@1.2.0", to: "holon-filesystem@1.3.0" },
+                command_change: {
+                  from_command: "npx",
+                  from_args: ["-y", "@acme/mcp-filesystem@1.2.0"],
+                  to_command: "npx",
+                  to_args: ["-y", "@acme/mcp-filesystem@1.3.0"],
+                },
                 permissions_change: {
-                  from: ["fs.list"],
-                  to: ["fs.list", "fs.read"],
-                  added: ["fs.read"],
-                  removed: ["fs.write"],
+                  from: ["tools"],
+                  to: ["tools", "resources"],
+                  added: ["resources"],
+                  removed: [],
                 },
                 credential_slots_change: {
                   from: ["legacy"],
@@ -1101,6 +1124,7 @@ describe("ConnectorVersionSwitchModal", () => {
                 auth: false,
                 credential: false,
                 allow_operations: [],
+                command: true,
               },
             },
           };
@@ -1111,16 +1135,17 @@ describe("ConnectorVersionSwitchModal", () => {
 
     expect(modal.container.textContent).toContain("Current v1.0.0");
     expect(modal.container.textContent).toContain(
-      "MCP stdio packages need plugin, permission, credential, and binding confirmations",
+      "MCP stdio packages need command/args, permission, credential, and binding confirmations",
     );
 
     await modal.click("Preview changes");
     expect(modal.container.textContent).toContain("Change preview");
-    // MCP-specific diff fields are displayed in the read-only preview.
-    expect(modal.container.textContent).toContain(
-      "Trusted plugin: holon-filesystem@1.2.0 → holon-filesystem@1.3.0",
-    );
-    expect(modal.container.textContent).toContain("Permissions: added fs.read; removed fs.write");
+    // MCP-specific command/args diff fields are displayed itemized in the read-only preview.
+    expect(modal.container.textContent).toContain("Command and arguments change");
+    expect(modal.container.textContent).toContain("@acme/mcp-filesystem@1.2.0");
+    expect(modal.container.textContent).toContain("@acme/mcp-filesystem@1.3.0");
+    expect(modal.container.textContent).toContain("without a shell");
+    expect(modal.container.textContent).toContain("Permissions: added resources; removed");
     expect(modal.container.textContent).toContain(
       "Credential slots: added token; removed legacy; mapping changed",
     );

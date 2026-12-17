@@ -27,9 +27,9 @@ export function isSupportedPackageAuth(authType: string): boolean {
 }
 
 /**
- * Transition guard: MCP stdio packages (S5) need plugin launch approval and
- * typed config this GUI cannot drive yet. Their instances and version
- * switches stay CLI-managed; the GUI still lists and installs them.
+ * Transition guard: MCP stdio packages (S5) need command/args launch approval
+ * and typed config this GUI cannot drive yet. Their instances and version
+ * switches stay CLI-managed; the GUI still lists, previews, and installs them.
  */
 export function isMcpPackageProtocol(protocol: string | null | undefined): boolean {
   return protocol === "mcp";

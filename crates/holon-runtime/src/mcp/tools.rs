@@ -6,7 +6,10 @@
 //! `(scope, installation_id, config_and_credential_fingerprint)`.
 
 use super::{
-    credentials::{build_connect_options, build_connect_options_with_fingerprint},
+    credentials::{
+        build_connect_options, build_connect_options_with_fingerprint, connect_mcp_client,
+        map_stdio_connect_error, stdio_program_name,
+    },
     http_catalog, load_effective_mcp_config, schema, McpConnectorSessionKillResult,
     McpConnectorSessionListResult, McpHostError, McpInstallationListResult, McpSessionInfo,
     McpToolCallOutcome, McpToolListResult, McpToolSummary,
@@ -456,12 +459,16 @@ pub(crate) async fn list_tools(
             session_scope_prefix(scope, agent_id, installation_id)
         );
         let policy = build_session_policy(installation);
+        let stdio_program = stdio_program_name(&options);
         let tools = host
             .inner
             .mcp_host
             .session_pool
             .list_tools(&session_key, options, policy)
-            .await?;
+            .await
+            .map_err(|err| {
+                map_stdio_connect_error(installation_id, stdio_program.as_deref(), err)
+            })?;
         log_refresh_failure(
             installation_id,
             refresh_pooled_schema(
@@ -483,7 +490,7 @@ pub(crate) async fn list_tools(
             host.inner.mcp_host.credential_lock.clone(),
         )
         .await?;
-        let mut client = McpClient::connect(options).await?;
+        let mut client = connect_mcp_client(installation_id, options).await?;
         let result = client.list_tools().await;
         if let Ok(tools) = &result {
             log_refresh_failure(
@@ -614,12 +621,16 @@ pub(crate) async fn call_tool(
             session_scope_prefix(scope, agent_id, installation_id)
         );
         let policy = build_session_policy(installation);
+        let stdio_program = stdio_program_name(&options);
         let outcome = host
             .inner
             .mcp_host
             .session_pool
             .call_tool(&session_key, options, policy, tool_name, arguments)
-            .await?;
+            .await
+            .map_err(|err| {
+                map_stdio_connect_error(installation_id, stdio_program.as_deref(), err)
+            })?;
         log_refresh_failure(
             installation_id,
             refresh_pooled_schema(host, installation_id, installation, &session_key, None).await,
@@ -634,7 +645,7 @@ pub(crate) async fn call_tool(
             host.inner.mcp_host.credential_lock.clone(),
         )
         .await?;
-        let mut client = McpClient::connect(options).await?;
+        let mut client = connect_mcp_client(installation_id, options).await?;
         let result = client.call_tool(tool_name, arguments).await;
         if result.is_ok() {
             log_refresh_failure(

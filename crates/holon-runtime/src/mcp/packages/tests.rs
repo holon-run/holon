@@ -294,7 +294,6 @@ async fn verified_manifest_must_match_index_and_local_lock() {
 
 #[test]
 fn compatibility_rejects_unknown_protocol_auth_and_capabilities() {
-    let home = tempfile::tempdir().unwrap();
     let entry = CatalogVersionEntry {
         version: "1.0.0".into(),
         protocol: "grpc".into(),
@@ -305,7 +304,7 @@ fn compatibility_rejects_unknown_protocol_auth_and_capabilities() {
         operations: vec![],
         mcp: None,
     };
-    let error = entry.check_compatibility(home.path()).unwrap_err();
+    let error = entry.check_compatibility().unwrap_err();
     let message = error.to_string();
     assert!(message.contains("protocol"), "{message}");
     let entry = CatalogVersionEntry {
@@ -318,7 +317,7 @@ fn compatibility_rejects_unknown_protocol_auth_and_capabilities() {
         ..entry.clone()
     };
     assert!(entry
-        .check_compatibility(home.path())
+        .check_compatibility()
         .unwrap_err()
         .to_string()
         .contains("auth"));
@@ -327,10 +326,7 @@ fn compatibility_rejects_unknown_protocol_auth_and_capabilities() {
         capabilities: vec!["http".into(), "websocket".into()],
         ..entry
     };
-    let cap_error = entry
-        .check_compatibility(home.path())
-        .unwrap_err()
-        .to_string();
+    let cap_error = entry.check_compatibility().unwrap_err().to_string();
     assert!(cap_error.contains("capability"), "{cap_error}");
 }
 
@@ -457,7 +453,6 @@ async fn switch_diff_covers_target_auth_operations_and_bindings() {
         events: vec![],
     }];
     let diff = compute_switch_diff(
-        home.path(),
         "billing",
         &staged.lock,
         &staged.operations,
@@ -480,7 +475,6 @@ async fn switch_diff_covers_target_auth_operations_and_bindings() {
         package.lock
     };
     let diff = compute_switch_diff(
-        home.path(),
         "billing",
         &current_lock,
         &current_ops,
@@ -552,7 +546,6 @@ async fn switch_diff_includes_before_and_after_facts_for_changed_operations() {
     target_ops.insert("listInvoices".to_owned(), after_facts.clone());
 
     let diff = compute_switch_diff(
-        home.path(),
         "billing",
         &current_lock,
         &current_ops,

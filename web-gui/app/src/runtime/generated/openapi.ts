@@ -2886,8 +2886,8 @@ export interface paths {
         };
         get?: never;
         /**
-         * Approve or revoke MCP package plugin launch
-         * @description Explicitly approve or revoke launching the locally verified stdio plugin for an MCP package connector instance. Approving verifies the local package lock, audited plugin mapping, local plugin SHA-256 integrity, typed config, and non-HTTP-bound credential profile without spawning a subprocess; revoking evicts active pooled sessions.
+         * Approve or revoke MCP package command launch
+         * @description Explicitly approve or revoke launching the declared stdio command for an MCP package connector instance. Approving verifies the local package lock, manifest command/args, required typed config, and non-HTTP-bound credential profile without spawning a subprocess; revoking evicts active pooled sessions.
          */
         put: operations["setConnectorLaunchApproval"];
         post?: never;
@@ -6775,12 +6775,22 @@ export interface components {
                 protocol: string;
                 summary: string;
                 versions: {
+                    args?: string[] | null;
                     auth_type: string;
                     base_url: string;
                     capabilities: string[];
+                    command?: string | null;
                     config?: {
                         default?: string | null;
+                        /** @description Declared child-process environment variable that receives this field's value. */
+                        env: string;
                         name: string;
+                        /**
+                         * @description Whether this configuration field must have a value (explicit or default)
+                         *      before launch approval and execution.
+                         * @default false
+                         */
+                        required: boolean;
                         /**
                          * @description Allowed typed configuration field kinds for MCP stdio packages.
                          * @enum {string}
@@ -6789,7 +6799,15 @@ export interface components {
                         values?: string[];
                     }[] | null;
                     credentials?: {
+                        /** @description Declared child-process environment variable that receives this secret value. */
+                        env: string;
                         name: string;
+                        /**
+                         * @description Whether this credential slot must be populated before launch approval and
+                         *      execution (defaults to `true`).
+                         * @default true
+                         */
+                        required: boolean;
                         sensitive: boolean;
                     }[] | null;
                     operations: {
@@ -6798,15 +6816,6 @@ export interface components {
                         path: string;
                     }[];
                     permissions?: ("tools" | "resources" | "prompts")[] | null;
-                    /**
-                     * @description Trusted MCP plugin reference declared in an `mcp` manifest/index entry.
-                     *      Only the host's built-in audited mapping may resolve `(id, version)` to an
-                     *      executable and fixed startup arguments.
-                     */
-                    plugin?: {
-                        id: string;
-                        version: string;
-                    } | null;
                     protocol: string;
                     transport?: string | null;
                     version: string;
@@ -6971,15 +6980,15 @@ export interface components {
                 url: string;
             } | {
                 /**
-                 * @description Explicit operator approval to launch a local MCP stdio plugin
-                 *      process. Defaults to false: browsing, installing, and configuring
-                 *      never launch the plugin. Must stay false for OpenAPI packages.
+                 * @description Explicit operator approval to launch the declared local stdio
+                 *      command of an MCP package instance. Defaults to false: browsing,
+                 *      installing, and configuring never launch the command. Must stay
+                 *      false for OpenAPI packages.
                  */
                 allow_launch?: boolean;
                 /**
                  * @description Typed configuration values for MCP stdio packages, validated
-                 *      against both the package manifest and the host's audited plugin
-                 *      mapping. Must stay empty for OpenAPI packages.
+                 *      against the package manifest. Must stay empty for OpenAPI packages.
                  */
                 config?: {
                     [key: string]: string;
@@ -7047,6 +7056,42 @@ export interface components {
                 request_timeout_ms?: number | null;
                 transport: string;
             };
+            /** @description Secret-free launch preview for MCP stdio package instances. */
+            launch_preview?: {
+                allow_launch: boolean;
+                args: string[];
+                command: string;
+                config_mappings: {
+                    configured: boolean;
+                    effective_value?: string | null;
+                    env: string;
+                    name: string;
+                    required: boolean;
+                    /**
+                     * @description Allowed typed configuration field kinds for MCP stdio packages.
+                     * @enum {string}
+                     */
+                    type: "string" | "integer" | "boolean" | "enum";
+                }[];
+                credential_mappings: {
+                    credential_profile?: string | null;
+                    env: string;
+                    name: string;
+                    required: boolean;
+                }[];
+                execution_warning: string;
+                origin: string;
+                package_id: string;
+                permissions: ("tools" | "resources" | "prompts")[];
+                source: string;
+                version: string;
+            } | null;
+            /**
+             * @description Diagnostic error when an MCP stdio package instance cannot produce a
+             *      launch preview (for example a corrupted or legacy `plugin` package that
+             *      must be reinstalled).
+             */
+            launch_preview_error?: string | null;
         };
         /** ConnectorDefinitionWriteResponse */
         ConnectorDefinitionWriteResponse: {
@@ -7166,15 +7211,15 @@ export interface components {
             url: string;
         } | {
             /**
-             * @description Explicit operator approval to launch a local MCP stdio plugin
-             *      process. Defaults to false: browsing, installing, and configuring
-             *      never launch the plugin. Must stay false for OpenAPI packages.
+             * @description Explicit operator approval to launch the declared local stdio
+             *      command of an MCP package instance. Defaults to false: browsing,
+             *      installing, and configuring never launch the command. Must stay
+             *      false for OpenAPI packages.
              */
             allow_launch?: boolean;
             /**
              * @description Typed configuration values for MCP stdio packages, validated
-             *      against both the package manifest and the host's audited plugin
-             *      mapping. Must stay empty for OpenAPI packages.
+             *      against the package manifest. Must stay empty for OpenAPI packages.
              */
             config?: {
                 [key: string]: string;
@@ -7266,9 +7311,21 @@ export interface components {
             lock_error?: string | null;
             /** @description Protocol-specific declarative metadata for an `mcp` + `stdio` package. */
             mcp?: {
+                /** @description Literal argv elements passed verbatim without shell parsing or interpolation. */
+                args: string[];
+                /** @description Literal executable name or path launched directly without a shell. */
+                command: string;
                 config?: {
                     default?: string | null;
+                    /** @description Declared child-process environment variable that receives this field's value. */
+                    env: string;
                     name: string;
+                    /**
+                     * @description Whether this configuration field must have a value (explicit or default)
+                     *      before launch approval and execution.
+                     * @default false
+                     */
+                    required: boolean;
                     /**
                      * @description Allowed typed configuration field kinds for MCP stdio packages.
                      * @enum {string}
@@ -7277,19 +7334,18 @@ export interface components {
                     values?: string[];
                 }[];
                 credentials?: {
+                    /** @description Declared child-process environment variable that receives this secret value. */
+                    env: string;
                     name: string;
+                    /**
+                     * @description Whether this credential slot must be populated before launch approval and
+                     *      execution (defaults to `true`).
+                     * @default true
+                     */
+                    required: boolean;
                     sensitive: boolean;
                 }[];
                 permissions?: ("tools" | "resources" | "prompts")[];
-                /**
-                 * @description Trusted MCP plugin reference declared in an `mcp` manifest/index entry.
-                 *      Only the host's built-in audited mapping may resolve `(id, version)` to an
-                 *      executable and fixed startup arguments.
-                 */
-                plugin: {
-                    id: string;
-                    version: string;
-                };
                 transport: string;
             } | null;
             name: string;
@@ -7323,9 +7379,21 @@ export interface components {
             lock_error?: string | null;
             /** @description Protocol-specific declarative metadata for an `mcp` + `stdio` package. */
             mcp?: {
+                /** @description Literal argv elements passed verbatim without shell parsing or interpolation. */
+                args: string[];
+                /** @description Literal executable name or path launched directly without a shell. */
+                command: string;
                 config?: {
                     default?: string | null;
+                    /** @description Declared child-process environment variable that receives this field's value. */
+                    env: string;
                     name: string;
+                    /**
+                     * @description Whether this configuration field must have a value (explicit or default)
+                     *      before launch approval and execution.
+                     * @default false
+                     */
+                    required: boolean;
                     /**
                      * @description Allowed typed configuration field kinds for MCP stdio packages.
                      * @enum {string}
@@ -7334,19 +7402,18 @@ export interface components {
                     values?: string[];
                 }[];
                 credentials?: {
+                    /** @description Declared child-process environment variable that receives this secret value. */
+                    env: string;
                     name: string;
+                    /**
+                     * @description Whether this credential slot must be populated before launch approval and
+                     *      execution (defaults to `true`).
+                     * @default true
+                     */
+                    required: boolean;
                     sensitive: boolean;
                 }[];
                 permissions?: ("tools" | "resources" | "prompts")[];
-                /**
-                 * @description Trusted MCP plugin reference declared in an `mcp` manifest/index entry.
-                 *      Only the host's built-in audited mapping may resolve `(id, version)` to an
-                 *      executable and fixed startup arguments.
-                 */
-                plugin: {
-                    id: string;
-                    version: string;
-                };
                 transport: string;
             } | null;
             name: string;
@@ -7372,9 +7439,21 @@ export interface components {
                 lock_error?: string | null;
                 /** @description Protocol-specific declarative metadata for an `mcp` + `stdio` package. */
                 mcp?: {
+                    /** @description Literal argv elements passed verbatim without shell parsing or interpolation. */
+                    args: string[];
+                    /** @description Literal executable name or path launched directly without a shell. */
+                    command: string;
                     config?: {
                         default?: string | null;
+                        /** @description Declared child-process environment variable that receives this field's value. */
+                        env: string;
                         name: string;
+                        /**
+                         * @description Whether this configuration field must have a value (explicit or default)
+                         *      before launch approval and execution.
+                         * @default false
+                         */
+                        required: boolean;
                         /**
                          * @description Allowed typed configuration field kinds for MCP stdio packages.
                          * @enum {string}
@@ -7383,19 +7462,18 @@ export interface components {
                         values?: string[];
                     }[];
                     credentials?: {
+                        /** @description Declared child-process environment variable that receives this secret value. */
+                        env: string;
                         name: string;
+                        /**
+                         * @description Whether this credential slot must be populated before launch approval and
+                         *      execution (defaults to `true`).
+                         * @default true
+                         */
+                        required: boolean;
                         sensitive: boolean;
                     }[];
                     permissions?: ("tools" | "resources" | "prompts")[];
-                    /**
-                     * @description Trusted MCP plugin reference declared in an `mcp` manifest/index entry.
-                     *      Only the host's built-in audited mapping may resolve `(id, version)` to an
-                     *      executable and fixed startup arguments.
-                     */
-                    plugin: {
-                        id: string;
-                        version: string;
-                    };
                     transport: string;
                 } | null;
                 name: string;
@@ -7427,18 +7505,30 @@ export interface components {
              * @default false
              */
             confirm: boolean;
+            /**
+             * @description Required for MCP packages when the declared command or args change;
+             *      must equal the target version's exact `args` array.
+             * @default null
+             */
+            confirm_args: string[] | null;
             /** @description Required when the auth type changes; must equal the new auth type. */
             confirm_auth?: string | null;
             /**
-             * @description Required for MCP packages when plugin, credential mapping, or
+             * @description Required for MCP packages when command/args, credential mapping, or
              *      permissions change while agent bindings exist; must enumerate every
              *      affected agent_id.
              * @default []
              */
             confirm_bindings: string[];
             /**
-             * @description Required for MCP packages when declared credential slots or audited
-             *      credential mappings change.
+             * @description Required for MCP packages when the declared command or args change;
+             *      must equal the target version's exact `command`.
+             * @default null
+             */
+            confirm_command: string | null;
+            /**
+             * @description Required for MCP packages when declared credential slots or env
+             *      mappings change.
              * @default false
              */
             confirm_credentials: boolean;
@@ -7448,12 +7538,6 @@ export interface components {
              * @default []
              */
             confirm_permissions: string[];
-            /**
-             * @description Required for MCP packages when the trusted plugin id or version
-             *      changes; must equal `<plugin.id>@<plugin.version>`.
-             * @default null
-             */
-            confirm_plugin: string | null;
             /** @description Required when the target address changes; must equal the new base URL. */
             confirm_target?: string | null;
             /**
@@ -7489,6 +7573,13 @@ export interface components {
                 tools: string[];
                 wildcard: boolean;
             }[];
+            /** @description Declared stdio command or args change, if any (MCP stdio packages). */
+            command_change?: {
+                from_args: string[];
+                from_command: string;
+                to_args: string[];
+                to_command: string;
+            } | null;
             /** @description False for a plan (nothing changed); true for a committed switch. */
             committed: boolean;
             /** @description Declared typed MCP config schema change, if any. */
@@ -7505,19 +7596,22 @@ export interface components {
                 auth: boolean;
                 /** @description Enumerate these affected agent_ids in `confirm_bindings`. */
                 bindings?: string[];
+                /**
+                 * @description Pass `confirm_command` and `confirm_args` matching the target's exact
+                 *      command and args array.
+                 */
+                command?: boolean;
                 /** @description Pass `credential` with a compatible profile id. */
                 credential: boolean;
                 /** @description Pass `confirm_credentials: true` to confirm credential mapping changes. */
                 credentials?: boolean;
                 /** @description Enumerate these permissions in `confirm_permissions`. */
                 permissions?: string[];
-                /** @description Pass `confirm_plugin` equal to this `<plugin.id>@<plugin.version>`. */
-                plugin?: string | null;
                 /** @description Pass `confirm_target` equal to the new base URL. */
                 target: boolean;
             } | null;
             connector_id: string;
-            /** @description Declared MCP credential slot or host mapping change, if any. */
+            /** @description Declared MCP credential slot or env mapping change, if any. */
             credential_slots_change?: {
                 added: string[];
                 from: string[];
@@ -7582,11 +7676,6 @@ export interface components {
                 from: string[];
                 removed: string[];
                 to: string[];
-            } | null;
-            /** @description Trusted plugin id or version change, if any (MCP stdio packages). */
-            plugin_change?: {
-                from: string;
-                to: string;
             } | null;
             /** @description Target address change, if any (OpenAPI packages). */
             target_change?: {

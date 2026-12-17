@@ -1352,6 +1352,13 @@
         "required": false
       },
       {
+        "long": "confirm-arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "confirm-auth",
         "short": null,
         "default_value": null,
@@ -1360,6 +1367,13 @@
       },
       {
         "long": "confirm-binding",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-command",
         "short": null,
         "default_value": null,
         "possible_values": null,
@@ -1377,13 +1391,6 @@
       },
       {
         "long": "confirm-permission",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "confirm-plugin",
         "short": null,
         "default_value": null,
         "possible_values": null,
@@ -1554,6 +1561,13 @@
         "required": false
       },
       {
+        "long": "confirm-arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "confirm-auth",
         "short": null,
         "default_value": null,
@@ -1562,6 +1576,13 @@
       },
       {
         "long": "confirm-binding",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "confirm-command",
         "short": null,
         "default_value": null,
         "possible_values": null,
@@ -1579,13 +1600,6 @@
       },
       {
         "long": "confirm-permission",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "confirm-plugin",
         "short": null,
         "default_value": null,
         "possible_values": null,

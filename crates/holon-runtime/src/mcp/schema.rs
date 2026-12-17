@@ -1,6 +1,9 @@
 //! Local public MCP catalogs. Connection options are never part of a snapshot.
 
-use super::{credentials::build_connect_options, http_catalog, McpHostError, McpToolSummary};
+use super::{
+    credentials::{build_connect_options, connect_mcp_client},
+    http_catalog, McpHostError, McpToolSummary,
+};
 use anyhow::{ensure, Context, Result};
 use holon_config::{load_persisted_config_at, persisted_config_path, ConnectorInstanceConfigFile};
 use serde::{Deserialize, Serialize};
@@ -524,7 +527,7 @@ pub async fn sync_installation(
         return Ok(discovery.skipped_operations);
     }
     let options = build_connect_options(home, id, installation, Arc::default()).await?;
-    let mut client = McpClient::connect(options).await?;
+    let mut client = connect_mcp_client(id, options).await?;
     let result = sync_connected(home, id, installation, &mut client).await;
     let _ = client.close().await;
     result.map(|()| BTreeMap::new())

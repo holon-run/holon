@@ -28,9 +28,10 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use holon_runtime::mcp::packages::{
     self, compute_switch_diff, export_package, inspect_installed, install_version, list_installed,
-    stage_version, trusted_plugins, CatalogIndex, CustomImportInput, CustomImportRequest,
-    InstallOutcome, InstalledPackageSummary, McpConfigFieldSpec, McpCredentialSlotSpec,
-    McpPermission, McpPluginRef, OperationFacts, PackageLock, PackageSwitchDiff,
+    mcp_spec_requires_credential_profile, stage_version,
+    validate_mcp_package_config_and_credentials, CatalogIndex, CustomImportInput,
+    CustomImportRequest, InstallOutcome, InstalledPackageSummary, McpConfigFieldSpec,
+    McpCredentialSlotSpec, McpPermission, OperationFacts, PackageLock, PackageSwitchDiff,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -128,7 +129,9 @@ pub struct CatalogVersionRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub plugin: Option<McpPluginRef>,
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<Vec<McpConfigFieldSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -255,19 +258,23 @@ pub struct PackageSwitchRequest {
     /// would cover after the switch (wildcard or pre-issued exact grants).
     #[serde(default)]
     pub allow_operations: Vec<String>,
-    /// Required for MCP packages when the trusted plugin id or version
-    /// changes; must equal `<plugin.id>@<plugin.version>`.
+    /// Required for MCP packages when the declared command or args change;
+    /// must equal the target version's exact `command`.
     #[serde(default)]
-    pub confirm_plugin: Option<String>,
+    pub confirm_command: Option<String>,
+    /// Required for MCP packages when the declared command or args change;
+    /// must equal the target version's exact `args` array.
+    #[serde(default)]
+    pub confirm_args: Option<Vec<String>>,
     /// Required for MCP packages when requested permissions change; must
     /// enumerate the target version's permission set.
     #[serde(default)]
     pub confirm_permissions: Vec<String>,
-    /// Required for MCP packages when declared credential slots or audited
-    /// credential mappings change.
+    /// Required for MCP packages when declared credential slots or env
+    /// mappings change.
     #[serde(default)]
     pub confirm_credentials: bool,
-    /// Required for MCP packages when plugin, credential mapping, or
+    /// Required for MCP packages when command/args, credential mapping, or
     /// permissions change while agent bindings exist; must enumerate every
     /// affected agent_id.
     #[serde(default)]
@@ -287,9 +294,10 @@ pub struct ConfirmationsRequired {
     pub credential: bool,
     /// Enumerate exactly these operation ids in `allow_operations`.
     pub allow_operations: Vec<String>,
-    /// Pass `confirm_plugin` equal to this `<plugin.id>@<plugin.version>`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plugin: Option<String>,
+    /// Pass `confirm_command` and `confirm_args` matching the target's exact
+    /// command and args array.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command: bool,
     /// Enumerate these permissions in `confirm_permissions`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
@@ -350,7 +358,8 @@ fn catalog_rows(index: &CatalogIndex, filter: Option<&str>) -> Vec<CatalogConnec
                         })
                         .collect(),
                     transport: entry.mcp.as_ref().map(|m| m.transport.clone()),
-                    plugin: entry.mcp.as_ref().map(|m| m.plugin.clone()),
+                    command: entry.mcp.as_ref().map(|m| m.command.clone()),
+                    args: entry.mcp.as_ref().map(|m| m.args.clone()),
                     config: entry
                         .mcp
                         .as_ref()
@@ -825,13 +834,12 @@ fn read_instance_package_state(
 }
 
 fn required_confirmations(
-    home: &std::path::Path,
     diff: &PackageSwitchDiff,
     instance: &ConnectorInstanceConfigFile,
     target_lock: &PackageLock,
 ) -> ConfirmationsRequired {
     if target_lock.is_mcp() {
-        let needs_binding_reconfirm = (diff.plugin_change.is_some()
+        let needs_binding_reconfirm = (diff.command_change.is_some()
             || diff.permissions_change.is_some()
             || diff.credential_slots_change.is_some())
             && !diff.bindings.is_empty();
@@ -846,15 +854,14 @@ fn required_confirmations(
             Vec::new()
         };
         let needs_profile = target_lock.mcp.as_ref().is_some_and(|spec| {
-            instance.credential_profile.is_none()
-                && trusted_plugins::requires_credential_profile(home, spec)
+            instance.credential_profile.is_none() && mcp_spec_requires_credential_profile(spec)
         });
         return ConfirmationsRequired {
             target: false,
             auth: false,
             credential: needs_profile,
             allow_operations: Vec::new(),
-            plugin: diff.plugin_change.as_ref().map(|change| change.to.clone()),
+            command: diff.command_change.is_some(),
             permissions: diff
                 .permissions_change
                 .as_ref()
@@ -872,7 +879,7 @@ fn required_confirmations(
                 || diff.auth_change.is_some()
                 || (diff.target_change.is_some() && target_lock.auth_type != "bearer")),
         allow_operations: diff.newly_covered_operations.clone(),
-        plugin: None,
+        command: false,
         permissions: Vec::new(),
         credentials: false,
         bindings: Vec::new(),
@@ -880,22 +887,22 @@ fn required_confirmations(
 }
 
 fn verify_confirmations(
-    home: &std::path::Path,
     diff: &PackageSwitchDiff,
     instance: &ConnectorInstanceConfigFile,
     target_lock: &PackageLock,
     request: &PackageSwitchRequest,
 ) -> Result<(), String> {
-    let required_flags = required_confirmations(home, diff, instance, target_lock);
+    let required_flags = required_confirmations(diff, instance, target_lock);
     if target_lock.is_mcp() {
-        if let Some(expected_plugin) = &required_flags.plugin {
-            match request.confirm_plugin.as_deref() {
-                Some(confirmed) if confirmed == expected_plugin => {}
-                _ => {
-                    return Err(format!(
-                        "plugin changes to '{expected_plugin}'; re-confirm with confirm_plugin"
-                    ));
-                }
+        if let Some(change) = &diff.command_change {
+            let command_ok = request.confirm_command.as_deref() == Some(change.to_command.as_str());
+            let args_ok = request.confirm_args.as_deref() == Some(change.to_args.as_slice());
+            if !command_ok || !args_ok {
+                return Err(format!(
+                    "command/args change to '{}' {:?}; re-confirm exact target command and args \
+                     with confirm_command and confirm_args",
+                    change.to_command, change.to_args
+                ));
             }
         }
         if let Some(change) = &diff.permissions_change {
@@ -1001,6 +1008,7 @@ pub(super) fn lock_and_validate_credential_profile(
     home: &std::path::Path,
     instance: &ConnectorInstanceConfigFile,
     lock: &PackageLock,
+    require_complete: bool,
 ) -> anyhow::Result<Option<crate::config::CredentialStoreLock>> {
     let (guard, profile) = match &instance.credential_profile {
         None => (None, None),
@@ -1031,11 +1039,11 @@ pub(super) fn lock_and_validate_credential_profile(
             ConnectorTransportConfigFile::Package { config, .. } => config,
             _ => anyhow::bail!("MCP package validation requires package transport"),
         };
-        trusted_plugins::validate_mcp_package_config_and_credentials(
-            home,
+        validate_mcp_package_config_and_credentials(
             mcp_spec,
             config,
             profile.as_ref(),
+            require_complete,
         )?;
     }
     Ok(guard)
@@ -1212,7 +1220,6 @@ async fn switch_package(
         // Plan: show the diff and what a confirmed request must carry.
         // Nothing is installed, switched, or granted.
         let diff = compute_switch_diff(
-            &home,
             connector_id,
             &current_package.lock,
             &current_operations,
@@ -1220,7 +1227,7 @@ async fn switch_package(
             &target.1,
             &current.bindings,
         );
-        let confirmations = required_confirmations(&home, &diff, &current.instance, &target.0);
+        let confirmations = required_confirmations(&diff, &current.instance, &target.0);
         return Ok(Json(PackageSwitchResponse {
             committed: false,
             diff,
@@ -1233,7 +1240,6 @@ async fn switch_package(
     // confirmation is rejected without touching the package store, so a
     // refused upgrade leaves no half-installed target version behind.
     let reviewed_diff = compute_switch_diff(
-        &home,
         connector_id,
         &current_package.lock,
         &current_operations,
@@ -1241,14 +1247,8 @@ async fn switch_package(
         &target.1,
         &current.bindings,
     );
-    verify_confirmations(
-        &home,
-        &reviewed_diff,
-        &current.instance,
-        &target.0,
-        &request,
-    )
-    .map_err(|message| bad_request(message))?;
+    verify_confirmations(&reviewed_diff, &current.instance, &target.0, &request)
+        .map_err(|message| bad_request(message))?;
 
     // Commit: hold the target package gate so uninstall cannot race the
     // switch, then install the target package (upgrade only), then commit
@@ -1434,7 +1434,6 @@ fn commit_package_switch(
     // Recompute the diff under the write lock: a concurrent binding change
     // invalidates the operator's review and fails the commit.
     let diff = compute_switch_diff(
-        home,
         connector_id,
         current_lock,
         current_ops,
@@ -1443,8 +1442,9 @@ fn commit_package_switch(
         &stored.connectors.bindings,
     );
     let instance_snapshot = instance.clone();
-    verify_confirmations(home, &diff, &instance_snapshot, target_lock, request)
+    verify_confirmations(&diff, &instance_snapshot, target_lock, request)
         .map_err(|message| bad_request(message))?;
+    let existing_credential_profile = instance.credential_profile.clone();
     let instance = stored
         .connectors
         .instances
@@ -1461,28 +1461,34 @@ fn commit_package_switch(
                     .to_owned(),
             );
         }
-        let next_config = request.config.clone().unwrap_or(existing_config);
+        let next_config = request
+            .config
+            .clone()
+            .unwrap_or_else(|| existing_config.clone());
+        // Changing command, args, config, credential mapping/profile, or
+        // permissions invalidates prior launch approval; the operator must
+        // explicitly approve launch again after switching.
+        let launch_contract_changed = diff.command_change.is_some()
+            || diff.permissions_change.is_some()
+            || diff.credential_slots_change.is_some()
+            || diff.config_change.is_some()
+            || next_config != existing_config
+            || instance.credential_profile != existing_credential_profile;
+        let next_allow_launch = existing_allow_launch && !launch_contract_changed;
         instance.transport = ConnectorTransportConfigFile::Package {
             source: current_lock.source,
             id: current_lock.id.clone(),
             version: target_lock.version.clone(),
             protocol: Some(ConnectorPackageProtocol::Mcp),
             config: next_config,
-            allow_launch: existing_allow_launch,
+            allow_launch: next_allow_launch,
         };
         instance
             .validate(connector_id)
             .map_err(package_edit_error)?;
-        let credential_guard = lock_and_validate_credential_profile(home, instance, target_lock)
-            .map_err(package_edit_error)?;
-        // If launch is already approved, verify the target plugin's local
-        // integrity before committing so a missing or tampered plugin leaves
-        // the old version active.
-        if existing_allow_launch {
-            let trusted = trusted_plugins::validate_mcp_spec_against_trusted(home, target_mcp)
+        let credential_guard =
+            lock_and_validate_credential_profile(home, instance, target_lock, next_allow_launch)
                 .map_err(package_edit_error)?;
-            trusted_plugins::verify_local_plugin_integrity(&trusted).map_err(package_edit_error)?;
-        }
         let audit = json!({
             "source": audit_source,
             "agent_id": Value::Null,
@@ -1492,10 +1498,11 @@ fn commit_package_switch(
             "package_id": current_lock.id,
             "from_version": current_lock.version,
             "to_version": target_lock.version,
-            "plugin_change": diff.plugin_change,
+            "command_change": diff.command_change,
             "permissions_change": diff.permissions_change,
             "credential_slots_change": diff.credential_slots_change,
             "config_change": diff.config_change,
+            "allow_launch": next_allow_launch,
         });
         let final_diff = diff.clone();
         connectors::save_audited_connector_change(state, None, audit, || {
@@ -1538,7 +1545,7 @@ fn commit_package_switch(
     instance
         .validate(connector_id)
         .map_err(package_edit_error)?;
-    let credential_guard = lock_and_validate_credential_profile(home, instance, target_lock)
+    let credential_guard = lock_and_validate_credential_profile(home, instance, target_lock, true)
         .map_err(package_edit_error)?;
     let audit = json!({
         "source": audit_source,

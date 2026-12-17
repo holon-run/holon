@@ -719,7 +719,7 @@ describe("ConnectorCatalogPanel", () => {
     expect(panel.requests.filter((request) => request.method === "PUT")).toHaveLength(0);
   });
 
-  it("lists MCP stdio catalog entries with plugin metadata and rejects their GUI configuration", async () => {
+  it("lists MCP stdio catalog entries with command/args, env mappings, warning, and rejects GUI configuration", async () => {
     const panel = await mountPanel({
       catalog: {
         origin: "https://holon.run",
@@ -733,12 +733,30 @@ describe("ConnectorCatalogPanel", () => {
               {
                 version: "1.0.0",
                 protocol: "mcp",
-                base_url: "stdio://filesystem-tools",
-                auth_type: "none",
-                capabilities: ["mcp", "stdio"],
+                base_url: "",
+                auth_type: "",
+                capabilities: ["mcp", "mcp-stdio"],
                 operations: [],
                 transport: "stdio",
-                plugin: { id: "holon-filesystem", version: "1.2.0" },
+                command: "npx",
+                args: ["-y", "@acme/mcp-filesystem@1.2.0", "--mode", "read only"],
+                config: [
+                  {
+                    name: "root",
+                    type: "string",
+                    env: "MCP_FS_ROOT",
+                    required: true,
+                  },
+                ],
+                credentials: [
+                  {
+                    name: "api_key",
+                    sensitive: true,
+                    env: "MCP_FS_API_KEY",
+                    required: false,
+                  },
+                ],
+                permissions: ["tools", "resources"],
               },
             ],
           },
@@ -749,8 +767,31 @@ describe("ConnectorCatalogPanel", () => {
           source: "official",
           id: "filesystem-tools",
           protocol: "mcp",
-          base_url: "stdio://filesystem-tools",
-          auth_type: "none",
+          base_url: "",
+          auth_type: "",
+          capabilities: ["mcp", "mcp-stdio"],
+          mcp: {
+            transport: "stdio",
+            command: "npx",
+            args: ["-y", "@acme/mcp-filesystem@1.2.0", "--mode", "read only"],
+            config: [
+              {
+                name: "root",
+                type: "string",
+                env: "MCP_FS_ROOT",
+                required: true,
+              },
+            ],
+            credentials: [
+              {
+                name: "api_key",
+                sensitive: true,
+                env: "MCP_FS_API_KEY",
+                required: false,
+              },
+            ],
+            permissions: ["tools", "resources"],
+          },
         }),
       ],
     });
@@ -758,16 +799,36 @@ describe("ConnectorCatalogPanel", () => {
     const catalogCard = panel.container.querySelectorAll(".settings-card")[0];
     expect(catalogCard.textContent).toContain("mcp");
     expect(catalogCard.textContent).toContain("stdio");
-    expect(catalogCard.textContent).toContain("holon-filesystem@1.2.0");
+    expect(catalogCard.textContent).toContain("npx");
+    expect(catalogCard.textContent).toContain("@acme/mcp-filesystem@1.2.0");
+    expect(catalogCard.textContent).toContain("read only");
+    expect(catalogCard.textContent).toContain("MCP_FS_ROOT");
+    expect(catalogCard.textContent).toContain("MCP_FS_API_KEY");
+    expect(catalogCard.textContent).toContain("tools, resources");
+    expect(catalogCard.textContent).toContain("without a shell");
+    // Each arg is rendered verbatim in its own code element, not joined into a shell string.
+    const catalogCodes = Array.from(catalogCard.querySelectorAll("code")).map(
+      (node) => node.textContent,
+    );
+    expect(catalogCodes).toContain("npx");
+    expect(catalogCodes).toContain("-y");
+    expect(catalogCodes).toContain("@acme/mcp-filesystem@1.2.0");
+    expect(catalogCodes).toContain("--mode");
+    expect(catalogCodes).toContain("read only");
 
     const installedCard = panel.container.querySelectorAll(".settings-card")[1];
     expect(installedCard.textContent).toContain("MCP");
+    expect(installedCard.textContent).toContain("@acme/mcp-filesystem@1.2.0");
 
     await panel.clickInRow("filesystem-tools", "Configure instance");
     const dialog = panel.container.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain(
       "MCP stdio packages need typed config and launch approval this GUI cannot drive yet",
     );
+    expect(dialog.textContent).toContain("@acme/mcp-filesystem@1.2.0");
+    expect(dialog.textContent).toContain("MCP_FS_ROOT");
+    expect(dialog.textContent).toContain("MCP_FS_API_KEY");
+    expect(dialog.textContent).toContain("without a shell");
     const submitButton = Array.from(dialog.querySelectorAll("button")).find(
       (button) => button.textContent?.trim() === "Register instance",
     );

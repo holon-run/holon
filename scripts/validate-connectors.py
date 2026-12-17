@@ -9,16 +9,18 @@ Checks the declarative data under ``connectors/``:
 - manifest fields against ``connectors/connector.schema.json`` rules
 - protocol-specific shape: OpenAPI 3 definitions need a single-document API
   schema with at least one operation; ``mcp`` definitions declare a stdio
-  transport, a trusted plugin id with an exact plugin version, typed config,
-  credential slots, and required permissions instead of an API schema
+  transport, literal ``command`` and ``args`` array (no shell strings, no
+  secret/user interpolation, exact pinned versions for package runners),
+  typed config and credential slots with child env targets and requiredness,
+  and required permissions instead of an API schema
 - protocol fixity and closed capabilities: a connector id keeps one protocol
   across all of its versions (switching requires a new id), and required
   capabilities are closed per protocol (openapi3 may require only ``http``
   and ``openapi3``; ``mcp`` requires exactly ``mcp`` and ``mcp-stdio``)
 - credential-like fields must not appear anywhere in a definition
-- catalog definitions never carry commands, scripts, arguments, download
-  URLs, or environment variables; the host resolves plugins through its own
-  built-in audited mapping
+- legacy MCP ``plugin`` definitions are rejected explicitly; definitions
+  distribute auditable configuration templates only and never carry shell
+  wrappers, arbitrary environment maps, or download URLs
 
 With ``--base <git-ref>`` it additionally rejects history rewrites: every
 ``connectors/<id>/<version>/`` file that exists at the base ref must still
@@ -49,7 +51,7 @@ COMMON_MANIFEST_KEYS = {
 }
 OPENAPI_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {"baseUrl", "apiSchema", "auth"}
 MCP_MANIFEST_KEYS = COMMON_MANIFEST_KEYS | {
-    "transport", "plugin", "config", "credentials", "permissions",
+    "transport", "command", "args", "config", "credentials", "permissions",
 }
 PROTOCOLS = {"openapi3", "mcp"}
 TRANSPORTS = {"stdio"}
@@ -68,11 +70,35 @@ CAPABILITY = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 BASE_URL = re.compile(r"^https://[a-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?$")
 RELATIVE_PATH = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 IDENTIFIER = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{0,63}")
+ENV_VAR_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,127}$")
 INTEGER = re.compile(r"-?[0-9]+")
-# A definition distributes declarative data only. The host resolves an MCP
-# plugin through its built-in audited mapping, so the catalog must never
-# carry executable or download declarations; unknown keys in this set fail
-# with an explicit command-injection error instead of a generic one.
+PINNED_NPM_SPEC = re.compile(
+    r"^(?:@[a-z0-9._-]+/)?[a-z0-9._-]+@[0-9]+\.[0-9]+\.[0-9]+$"
+)
+PINNED_PY_SPEC = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*==[0-9]+\.[0-9]+\.[0-9]+$"
+)
+SHELL_COMMANDS = {
+    "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish",
+    "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+}
+FORBIDDEN_ENV_VARS = {
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
+    "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED", "NODE_USE_ENV_PROXY",
+    "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME",
+    "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB",
+    "BASH_ENV", "ENV", "ZDOTDIR", "IFS",
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL",
+    "TMPDIR", "TMP", "TEMP", "PWD", "OLDPWD", "HOLON_HOME",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+}
+# Keys forbidden on manifests because definitions are auditable templates and
+# never carry shell wrappers, arbitrary env maps, or download/install specs.
+# Note: `command` and `args` are valid top-level fields on `mcp` manifests only,
+# and `env` is valid inside `config[]` and `credentials[]` items only.
 FORBIDDEN_MANIFEST_KEYS = {
     "command", "cmd", "script", "shell", "exec", "executable", "binary",
     "args", "argv", "env", "environment", "url", "download", "downloadUrl",
@@ -182,42 +208,166 @@ def reject_forbidden_keys(keys, location: str, subject: str) -> None:
              f"environment, or download fields: {', '.join(forbidden)}")
 
 
-def validate_plugin(plugin, location: str) -> None:
-    if not isinstance(plugin, dict):
-        fail(location, "plugin must be a mapping")
-    extra = set(plugin) - {"id", "version"}
-    reject_forbidden_keys(extra, location, "plugin")
-    if extra:
-        fail(location, "plugin must declare exactly an id and a version")
-    for field in ("id", "version"):
-        if field not in plugin:
-            fail(location, f"plugin is missing required field: {field}")
-    if not CONNECTOR_ID.match(str(plugin["id"])):
-        fail(location, "plugin id must match " + CONNECTOR_ID.pattern)
-    if not VERSION.match(str(plugin["version"])):
-        fail(location, "plugin version must be an exact three-part number "
-             "(floating versions are not allowed)")
+def normalize_mcp_args(raw_args, location: str) -> list[str]:
+    if raw_args == "[]":
+        return []
+    if not isinstance(raw_args, list):
+        fail(location, "args must be a list of literal strings")
+    result: list[str] = []
+    for index, item in enumerate(raw_args):
+        if not isinstance(item, str):
+            fail(location, f"args[{index}] must be a string")
+        if any(ord(character) < 32 for character in item):
+            fail(location, f"args[{index}] must not contain control characters")
+        if "\n" in item or "\r" in item:
+            fail(location, f"args[{index}] must be single-line")
+        if "{{" in item or "}}" in item:
+            fail(location, f"args[{index}] must be a literal string without template placeholders")
+        result.append(item)
+    return result
 
 
-def validate_config(fields, location: str) -> None:
+def command_basename(command: str) -> str:
+    leaf = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".cmd", ".bat", ".exe"):
+        if leaf.endswith(suffix):
+            leaf = leaf[: -len(suffix)]
+    return leaf
+
+
+def validate_package_runner_args(command: str, args: list[str], location: str) -> None:
+    runner = command_basename(command)
+    if runner in {"npx", "bunx", "pnpx"}:
+        specs: list[str] = []
+        idx = 0
+        while idx < len(args):
+            arg = args[idx]
+            if arg == "--":
+                break
+            if arg in ("-c", "--call"):
+                fail(location, f"{runner} shell execution flag '{arg}' is not allowed")
+            if arg in ("-p", "--package"):
+                if idx + 1 >= len(args):
+                    fail(location, f"{runner} flag '{arg}' requires an exact pinned package spec")
+                specs.append(args[idx + 1])
+                idx += 2
+                continue
+            if arg.startswith("--package="):
+                specs.append(arg.split("=", 1)[1])
+                idx += 1
+                continue
+            if arg.startswith("-"):
+                idx += 1
+                continue
+            if not specs:
+                specs.append(arg)
+            break
+        if not specs:
+            fail(location, f"{runner} must specify an exact pinned package version (name@MAJOR.MINOR.PATCH)")
+        for spec in specs:
+            if not PINNED_NPM_SPEC.fullmatch(spec):
+                fail(
+                    location,
+                    f"{runner} package '{spec}' must pin an exact three-part version "
+                    f"(name@MAJOR.MINOR.PATCH; floating tags and ranges are not allowed)",
+                )
+    elif runner in {"npm", "pnpm", "yarn"} and args:
+        sub = args[0]
+        if (runner == "npm" and sub == "exec") or (runner in {"pnpm", "yarn"} and sub == "dlx"):
+            validate_package_runner_args("npx", args[1:], location)
+    elif runner in {"uvx", "pipx"}:
+        tail = args[1:] if runner == "pipx" and args and args[0] == "run" else args
+        specs: list[str] = []
+        idx = 0
+        while idx < len(tail):
+            arg = tail[idx]
+            if arg == "--":
+                break
+            if arg in ("--from", "--spec"):
+                if idx + 1 >= len(tail):
+                    fail(location, f"{runner} flag '{arg}' requires an exact pinned package spec")
+                specs.append(tail[idx + 1])
+                idx += 2
+                continue
+            if arg.startswith("--from=") or arg.startswith("--spec="):
+                specs.append(arg.split("=", 1)[1])
+                idx += 1
+                continue
+            if arg.startswith("-"):
+                idx += 1
+                continue
+            if not specs:
+                specs.append(arg)
+            break
+        if not specs:
+            fail(location, f"{runner} must specify an exact pinned package version (name==MAJOR.MINOR.PATCH)")
+        for spec in specs:
+            if not PINNED_PY_SPEC.fullmatch(spec):
+                fail(
+                    location,
+                    f"{runner} package '{spec}' must pin an exact three-part version "
+                    f"(name==MAJOR.MINOR.PATCH; floating specs are not allowed)",
+                )
+
+
+def validate_command_and_args(command, raw_args, location: str) -> list[str]:
+    cmd = require_text(command, location, "command")
+    if cmd != cmd.strip():
+        fail(location, "command must not have leading or trailing whitespace")
+    if "{{" in cmd or "}}" in cmd:
+        fail(location, "command must be a literal string without template placeholders")
+    if command_basename(cmd) in SHELL_COMMANDS or cmd.replace("\\", "/").rsplit("/", 1)[-1].lower() in SHELL_COMMANDS:
+        fail(location, f"command '{cmd}' must not invoke a shell interpreter")
+    args = normalize_mcp_args(raw_args, location)
+    validate_package_runner_args(cmd, args, location)
+    return args
+
+
+def validate_env_var_name(value, location: str, subject: str, seen_env: set[str]) -> str:
+    env = require_text(value, location, f"{subject} env")
+    if not ENV_VAR_NAME.fullmatch(env):
+        fail(location, f"invalid {subject} env target '{env}'")
+    upper = env.upper()
+    if upper in FORBIDDEN_ENV_VARS:
+        fail(location, f"{subject} env target '{env}' is reserved and cannot be overwritten")
+    if upper in seen_env:
+        fail(location, f"duplicate env target '{env}' across MCP config and credential declarations")
+    seen_env.add(upper)
+    return env
+
+
+def validate_optional_bool(value, location: str, field: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if value in ("true", True):
+        return True
+    if value in ("false", False):
+        return False
+    fail(location, f"{field} must be true or false")
+
+
+def validate_config(fields, location: str, seen_env: set[str]) -> None:
     if not isinstance(fields, list) or not fields:
         fail(location, "config must be a non-empty list of typed fields")
     seen = set()
     for field in fields:
         if not isinstance(field, dict):
             fail(location, "config field must be a mapping")
-        extra = set(field) - {"name", "type", "values", "default"}
+        extra = set(field) - {"name", "type", "env", "required", "values", "default"}
         reject_forbidden_keys(extra, location, "config field")
         if extra:
-            fail(location, "config field supports only name, type, values, and default")
-        for required in ("name", "type"):
-            if required not in field:
-                fail(location, f"config field is missing required key: {required}")
+            fail(location, "config field supports only name, type, env, required, values, and default")
+        for required_key in ("name", "type", "env"):
+            if required_key not in field:
+                fail(location, f"config field is missing required key: {required_key}")
         name, kind = field["name"], field["type"]
         if (not isinstance(name, str) or not IDENTIFIER.fullmatch(name)
                 or name in seen or name in RESERVED_FIELDS):
             fail(location, "invalid, reserved, or duplicate config field name")
         seen.add(name)
+        validate_env_var_name(field["env"], location, f"config field '{name}'", seen_env)
+        if "required" in field:
+            validate_optional_bool(field["required"], location, f"config field '{name}' required", False)
         if kind not in CONFIG_TYPES:
             fail(location, f"unknown config field type {kind!r} (allowed: {sorted(CONFIG_TYPES)})")
         values = field.get("values")
@@ -239,25 +389,29 @@ def validate_config(fields, location: str) -> None:
                 fail(location, f"enum config field {name!r} default must be one of its values")
 
 
-def validate_credential_slots(slots, location: str) -> None:
+def validate_credential_slots(slots, location: str, seen_env: set[str]) -> None:
     if not isinstance(slots, list) or not slots:
         fail(location, "credentials must be a non-empty list of slots")
     seen = set()
     for slot in slots:
         if not isinstance(slot, dict):
             fail(location, "credential slot must be a mapping")
-        extra = set(slot) - {"name", "sensitive"}
+        extra = set(slot) - {"name", "sensitive", "env", "required"}
         reject_forbidden_keys(extra, location, "credential slot")
         if extra:
-            fail(location, "credential slot supports only name and sensitive")
-        for required in ("name", "sensitive"):
-            if required not in slot:
-                fail(location, f"credential slot is missing required key: {required}")
+            fail(location, "credential slot supports only name, sensitive, env, and required")
+        for required_key in ("name", "sensitive", "env"):
+            if required_key not in slot:
+                fail(location, f"credential slot is missing required key: {required_key}")
         name = slot["name"]
         if (not isinstance(name, str) or not IDENTIFIER.fullmatch(name)
-                or slot["sensitive"] != "true" or name in seen or name in RESERVED_FIELDS):
+                or slot["sensitive"] not in ("true", True)
+                or name in seen or name in RESERVED_FIELDS):
             fail(location, "invalid, reserved, or duplicate credential slot")
         seen.add(name)
+        validate_env_var_name(slot["env"], location, f"credential slot '{name}'", seen_env)
+        if "required" in slot:
+            validate_optional_bool(slot["required"], location, f"credential slot '{name}' required", True)
 
 
 def validate_permissions(permissions, location: str) -> None:
@@ -284,6 +438,12 @@ def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
         fail(location, f"protocol must be one of {sorted(PROTOCOLS)}")
     allowed = OPENAPI_MANIFEST_KEYS if manifest["protocol"] == "openapi3" else MCP_MANIFEST_KEYS
     unknown = sorted(set(manifest) - allowed)
+    if manifest["protocol"] == "mcp" and "plugin" in unknown:
+        fail(
+            location,
+            "legacy MCP package definition using 'plugin' is incompatible with the "
+            "command/args contract; migrate or reinstall an updated package version",
+        )
     reject_forbidden_keys(unknown, location, "manifest")
     if unknown:
         fail(location, f"unknown manifest fields: {', '.join(unknown)}")
@@ -291,7 +451,7 @@ def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
     if manifest["protocol"] == "openapi3":
         required += ["baseUrl", "apiSchema", "auth"]
     else:
-        required += ["transport", "plugin"]
+        required += ["transport", "command", "args"]
     for field in required:
         if field not in manifest:
             fail(location, f"missing required field: {field}")
@@ -318,11 +478,12 @@ def validate_manifest(manifest: dict, connector_id: str, version: str) -> None:
     else:
         if manifest["transport"] not in TRANSPORTS:
             fail(location, f"unsupported transport {manifest['transport']!r} (allowed: {sorted(TRANSPORTS)})")
-        validate_plugin(manifest["plugin"], location)
+        validate_command_and_args(manifest["command"], manifest["args"], location)
+        seen_env: set[str] = set()
         if "config" in manifest:
-            validate_config(manifest["config"], location)
+            validate_config(manifest["config"], location, seen_env)
         if "credentials" in manifest:
-            validate_credential_slots(manifest["credentials"], location)
+            validate_credential_slots(manifest["credentials"], location, seen_env)
         if "permissions" in manifest:
             validate_permissions(manifest["permissions"], location)
     description = manifest.get("description", "README.md")

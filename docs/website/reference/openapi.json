@@ -9436,6 +9436,15 @@
                 "versions": {
                   "items": {
                     "properties": {
+                      "args": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      },
                       "auth_type": {
                         "type": "string"
                       },
@@ -9448,6 +9457,12 @@
                         },
                         "type": "array"
                       },
+                      "command": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "config": {
                         "items": {
                           "additionalProperties": false,
@@ -9459,8 +9474,17 @@
                                 "null"
                               ]
                             },
+                            "env": {
+                              "description": "Declared child-process environment variable that receives this field's value.",
+                              "type": "string"
+                            },
                             "name": {
                               "type": "string"
+                            },
+                            "required": {
+                              "default": false,
+                              "description": "Whether this configuration field must have a value (explicit or default)\n before launch approval and execution.",
+                              "type": "boolean"
                             },
                             "type": {
                               "description": "Allowed typed configuration field kinds for MCP stdio packages.",
@@ -9481,7 +9505,8 @@
                           },
                           "required": [
                             "name",
-                            "type"
+                            "type",
+                            "env"
                           ],
                           "type": "object"
                         },
@@ -9493,10 +9518,19 @@
                       "credentials": {
                         "items": {
                           "additionalProperties": false,
-                          "description": "One credential slot declared by an MCP stdio package (names only; values\n stay in the host credential store).",
+                          "description": "One credential slot declared by an MCP stdio package (names, requiredness,\n and child-process env targets only; values stay in the host credential store).",
                           "properties": {
+                            "env": {
+                              "description": "Declared child-process environment variable that receives this secret value.",
+                              "type": "string"
+                            },
                             "name": {
                               "type": "string"
+                            },
+                            "required": {
+                              "default": true,
+                              "description": "Whether this credential slot must be populated before launch approval and\n execution (defaults to `true`).",
+                              "type": "boolean"
                             },
                             "sensitive": {
                               "type": "boolean"
@@ -9504,7 +9538,8 @@
                           },
                           "required": [
                             "name",
-                            "sensitive"
+                            "sensitive",
+                            "env"
                           ],
                           "type": "object"
                         },
@@ -9547,26 +9582,6 @@
                         },
                         "type": [
                           "array",
-                          "null"
-                        ]
-                      },
-                      "plugin": {
-                        "additionalProperties": false,
-                        "description": "Trusted MCP plugin reference declared in an `mcp` manifest/index entry.\n Only the host's built-in audited mapping may resolve `(id, version)` to an\n executable and fixed startup arguments.",
-                        "properties": {
-                          "id": {
-                            "type": "string"
-                          },
-                          "version": {
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "id",
-                          "version"
-                        ],
-                        "type": [
-                          "object",
                           "null"
                         ]
                       },
@@ -10007,14 +10022,14 @@
                 "description": "Connector driven by an installed catalog package under\n `$HOLON_HOME/connector-packages/{official,custom}/<id>/<version>/`\n (stage 2 OpenAPI and stage 5 MCP stdio of #5351). The runtime resolves\n it only through the locally locked definition and never falls back to\n the catalog origin.",
                 "properties": {
                   "allow_launch": {
-                    "description": "Explicit operator approval to launch a local MCP stdio plugin\n process. Defaults to false: browsing, installing, and configuring\n never launch the plugin. Must stay false for OpenAPI packages.",
+                    "description": "Explicit operator approval to launch the declared local stdio\n command of an MCP package instance. Defaults to false: browsing,\n installing, and configuring never launch the command. Must stay\n false for OpenAPI packages.",
                     "type": "boolean"
                   },
                   "config": {
                     "additionalProperties": {
                       "type": "string"
                     },
-                    "description": "Typed configuration values for MCP stdio packages, validated\n against both the package manifest and the host's audited plugin\n mapping. Must stay empty for OpenAPI packages.",
+                    "description": "Typed configuration values for MCP stdio packages, validated\n against the package manifest. Must stay empty for OpenAPI packages.",
                     "type": "object"
                   },
                   "id": {
@@ -10265,6 +10280,145 @@
               "env_keys"
             ],
             "type": "object"
+          },
+          "launch_preview": {
+            "description": "Secret-free launch preview for MCP stdio package instances.",
+            "properties": {
+              "allow_launch": {
+                "type": "boolean"
+              },
+              "args": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "command": {
+                "type": "string"
+              },
+              "config_mappings": {
+                "items": {
+                  "properties": {
+                    "configured": {
+                      "type": "boolean"
+                    },
+                    "effective_value": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "env": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "required": {
+                      "type": "boolean"
+                    },
+                    "type": {
+                      "description": "Allowed typed configuration field kinds for MCP stdio packages.",
+                      "enum": [
+                        "string",
+                        "integer",
+                        "boolean",
+                        "enum"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "type",
+                    "env",
+                    "required",
+                    "configured"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "credential_mappings": {
+                "items": {
+                  "properties": {
+                    "credential_profile": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "env": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "required": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "env",
+                    "required"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "execution_warning": {
+                "type": "string"
+              },
+              "origin": {
+                "type": "string"
+              },
+              "package_id": {
+                "type": "string"
+              },
+              "permissions": {
+                "items": {
+                  "description": "MCP feature areas an MCP stdio package may request.",
+                  "enum": [
+                    "tools",
+                    "resources",
+                    "prompts"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "source": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "package_id",
+              "version",
+              "origin",
+              "command",
+              "args",
+              "config_mappings",
+              "credential_mappings",
+              "permissions",
+              "allow_launch",
+              "execution_warning"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "launch_preview_error": {
+            "description": "Diagnostic error when an MCP stdio package instance cannot produce a\n launch preview (for example a corrupted or legacy `plugin` package that\n must be reinstalled).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -10505,14 +10659,14 @@
             "description": "Connector driven by an installed catalog package under\n `$HOLON_HOME/connector-packages/{official,custom}/<id>/<version>/`\n (stage 2 OpenAPI and stage 5 MCP stdio of #5351). The runtime resolves\n it only through the locally locked definition and never falls back to\n the catalog origin.",
             "properties": {
               "allow_launch": {
-                "description": "Explicit operator approval to launch a local MCP stdio plugin\n process. Defaults to false: browsing, installing, and configuring\n never launch the plugin. Must stay false for OpenAPI packages.",
+                "description": "Explicit operator approval to launch the declared local stdio\n command of an MCP package instance. Defaults to false: browsing,\n installing, and configuring never launch the command. Must stay\n false for OpenAPI packages.",
                 "type": "boolean"
               },
               "config": {
                 "additionalProperties": {
                   "type": "string"
                 },
-                "description": "Typed configuration values for MCP stdio packages, validated\n against both the package manifest and the host's audited plugin\n mapping. Must stay empty for OpenAPI packages.",
+                "description": "Typed configuration values for MCP stdio packages, validated\n against the package manifest. Must stay empty for OpenAPI packages.",
                 "type": "object"
               },
               "id": {
@@ -10813,6 +10967,17 @@
             "additionalProperties": false,
             "description": "Protocol-specific declarative metadata for an `mcp` + `stdio` package.",
             "properties": {
+              "args": {
+                "description": "Literal argv elements passed verbatim without shell parsing or interpolation.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "command": {
+                "description": "Literal executable name or path launched directly without a shell.",
+                "type": "string"
+              },
               "config": {
                 "items": {
                   "additionalProperties": false,
@@ -10824,8 +10989,17 @@
                         "null"
                       ]
                     },
+                    "env": {
+                      "description": "Declared child-process environment variable that receives this field's value.",
+                      "type": "string"
+                    },
                     "name": {
                       "type": "string"
+                    },
+                    "required": {
+                      "default": false,
+                      "description": "Whether this configuration field must have a value (explicit or default)\n before launch approval and execution.",
+                      "type": "boolean"
                     },
                     "type": {
                       "description": "Allowed typed configuration field kinds for MCP stdio packages.",
@@ -10846,7 +11020,8 @@
                   },
                   "required": [
                     "name",
-                    "type"
+                    "type",
+                    "env"
                   ],
                   "type": "object"
                 },
@@ -10855,10 +11030,19 @@
               "credentials": {
                 "items": {
                   "additionalProperties": false,
-                  "description": "One credential slot declared by an MCP stdio package (names only; values\n stay in the host credential store).",
+                  "description": "One credential slot declared by an MCP stdio package (names, requiredness,\n and child-process env targets only; values stay in the host credential store).",
                   "properties": {
+                    "env": {
+                      "description": "Declared child-process environment variable that receives this secret value.",
+                      "type": "string"
+                    },
                     "name": {
                       "type": "string"
+                    },
+                    "required": {
+                      "default": true,
+                      "description": "Whether this credential slot must be populated before launch approval and\n execution (defaults to `true`).",
+                      "type": "boolean"
                     },
                     "sensitive": {
                       "type": "boolean"
@@ -10866,7 +11050,8 @@
                   },
                   "required": [
                     "name",
-                    "sensitive"
+                    "sensitive",
+                    "env"
                   ],
                   "type": "object"
                 },
@@ -10884,30 +11069,14 @@
                 },
                 "type": "array"
               },
-              "plugin": {
-                "additionalProperties": false,
-                "description": "Trusted MCP plugin reference declared in an `mcp` manifest/index entry.\n Only the host's built-in audited mapping may resolve `(id, version)` to an\n executable and fixed startup arguments.",
-                "properties": {
-                  "id": {
-                    "type": "string"
-                  },
-                  "version": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "id",
-                  "version"
-                ],
-                "type": "object"
-              },
               "transport": {
                 "type": "string"
               }
             },
             "required": [
               "transport",
-              "plugin"
+              "command",
+              "args"
             ],
             "type": [
               "object",
@@ -11010,6 +11179,17 @@
             "additionalProperties": false,
             "description": "Protocol-specific declarative metadata for an `mcp` + `stdio` package.",
             "properties": {
+              "args": {
+                "description": "Literal argv elements passed verbatim without shell parsing or interpolation.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "command": {
+                "description": "Literal executable name or path launched directly without a shell.",
+                "type": "string"
+              },
               "config": {
                 "items": {
                   "additionalProperties": false,
@@ -11021,8 +11201,17 @@
                         "null"
                       ]
                     },
+                    "env": {
+                      "description": "Declared child-process environment variable that receives this field's value.",
+                      "type": "string"
+                    },
                     "name": {
                       "type": "string"
+                    },
+                    "required": {
+                      "default": false,
+                      "description": "Whether this configuration field must have a value (explicit or default)\n before launch approval and execution.",
+                      "type": "boolean"
                     },
                     "type": {
                       "description": "Allowed typed configuration field kinds for MCP stdio packages.",
@@ -11043,7 +11232,8 @@
                   },
                   "required": [
                     "name",
-                    "type"
+                    "type",
+                    "env"
                   ],
                   "type": "object"
                 },
@@ -11052,10 +11242,19 @@
               "credentials": {
                 "items": {
                   "additionalProperties": false,
-                  "description": "One credential slot declared by an MCP stdio package (names only; values\n stay in the host credential store).",
+                  "description": "One credential slot declared by an MCP stdio package (names, requiredness,\n and child-process env targets only; values stay in the host credential store).",
                   "properties": {
+                    "env": {
+                      "description": "Declared child-process environment variable that receives this secret value.",
+                      "type": "string"
+                    },
                     "name": {
                       "type": "string"
+                    },
+                    "required": {
+                      "default": true,
+                      "description": "Whether this credential slot must be populated before launch approval and\n execution (defaults to `true`).",
+                      "type": "boolean"
                     },
                     "sensitive": {
                       "type": "boolean"
@@ -11063,7 +11262,8 @@
                   },
                   "required": [
                     "name",
-                    "sensitive"
+                    "sensitive",
+                    "env"
                   ],
                   "type": "object"
                 },
@@ -11081,30 +11281,14 @@
                 },
                 "type": "array"
               },
-              "plugin": {
-                "additionalProperties": false,
-                "description": "Trusted MCP plugin reference declared in an `mcp` manifest/index entry.\n Only the host's built-in audited mapping may resolve `(id, version)` to an\n executable and fixed startup arguments.",
-                "properties": {
-                  "id": {
-                    "type": "string"
-                  },
-                  "version": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "id",
-                  "version"
-                ],
-                "type": "object"
-              },
               "transport": {
                 "type": "string"
               }
             },
             "required": [
               "transport",
-              "plugin"
+              "command",
+              "args"
             ],
             "type": [
               "object",
@@ -11191,6 +11375,17 @@
                   "additionalProperties": false,
                   "description": "Protocol-specific declarative metadata for an `mcp` + `stdio` package.",
                   "properties": {
+                    "args": {
+                      "description": "Literal argv elements passed verbatim without shell parsing or interpolation.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "command": {
+                      "description": "Literal executable name or path launched directly without a shell.",
+                      "type": "string"
+                    },
                     "config": {
                       "items": {
                         "additionalProperties": false,
@@ -11202,8 +11397,17 @@
                               "null"
                             ]
                           },
+                          "env": {
+                            "description": "Declared child-process environment variable that receives this field's value.",
+                            "type": "string"
+                          },
                           "name": {
                             "type": "string"
+                          },
+                          "required": {
+                            "default": false,
+                            "description": "Whether this configuration field must have a value (explicit or default)\n before launch approval and execution.",
+                            "type": "boolean"
                           },
                           "type": {
                             "description": "Allowed typed configuration field kinds for MCP stdio packages.",
@@ -11224,7 +11428,8 @@
                         },
                         "required": [
                           "name",
-                          "type"
+                          "type",
+                          "env"
                         ],
                         "type": "object"
                       },
@@ -11233,10 +11438,19 @@
                     "credentials": {
                       "items": {
                         "additionalProperties": false,
-                        "description": "One credential slot declared by an MCP stdio package (names only; values\n stay in the host credential store).",
+                        "description": "One credential slot declared by an MCP stdio package (names, requiredness,\n and child-process env targets only; values stay in the host credential store).",
                         "properties": {
+                          "env": {
+                            "description": "Declared child-process environment variable that receives this secret value.",
+                            "type": "string"
+                          },
                           "name": {
                             "type": "string"
+                          },
+                          "required": {
+                            "default": true,
+                            "description": "Whether this credential slot must be populated before launch approval and\n execution (defaults to `true`).",
+                            "type": "boolean"
                           },
                           "sensitive": {
                             "type": "boolean"
@@ -11244,7 +11458,8 @@
                         },
                         "required": [
                           "name",
-                          "sensitive"
+                          "sensitive",
+                          "env"
                         ],
                         "type": "object"
                       },
@@ -11262,30 +11477,14 @@
                       },
                       "type": "array"
                     },
-                    "plugin": {
-                      "additionalProperties": false,
-                      "description": "Trusted MCP plugin reference declared in an `mcp` manifest/index entry.\n Only the host's built-in audited mapping may resolve `(id, version)` to an\n executable and fixed startup arguments.",
-                      "properties": {
-                        "id": {
-                          "type": "string"
-                        },
-                        "version": {
-                          "type": "string"
-                        }
-                      },
-                      "required": [
-                        "id",
-                        "version"
-                      ],
-                      "type": "object"
-                    },
                     "transport": {
                       "type": "string"
                     }
                   },
                   "required": [
                     "transport",
-                    "plugin"
+                    "command",
+                    "args"
                   ],
                   "type": [
                     "object",
@@ -11357,6 +11556,17 @@
             "description": "Without `confirm` the request is a plan: it stages and verifies the\n target and returns the diff plus required confirmations, changing\n nothing. With `confirm` it commits the switch atomically.",
             "type": "boolean"
           },
+          "confirm_args": {
+            "default": null,
+            "description": "Required for MCP packages when the declared command or args change;\n must equal the target version's exact `args` array.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "confirm_auth": {
             "description": "Required when the auth type changes; must equal the new auth type.",
             "type": [
@@ -11366,15 +11576,23 @@
           },
           "confirm_bindings": {
             "default": [],
-            "description": "Required for MCP packages when plugin, credential mapping, or\n permissions change while agent bindings exist; must enumerate every\n affected agent_id.",
+            "description": "Required for MCP packages when command/args, credential mapping, or\n permissions change while agent bindings exist; must enumerate every\n affected agent_id.",
             "items": {
               "type": "string"
             },
             "type": "array"
           },
+          "confirm_command": {
+            "default": null,
+            "description": "Required for MCP packages when the declared command or args change;\n must equal the target version's exact `command`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "confirm_credentials": {
             "default": false,
-            "description": "Required for MCP packages when declared credential slots or audited\n credential mappings change.",
+            "description": "Required for MCP packages when declared credential slots or env\n mappings change.",
             "type": "boolean"
           },
           "confirm_permissions": {
@@ -11384,14 +11602,6 @@
               "type": "string"
             },
             "type": "array"
-          },
-          "confirm_plugin": {
-            "default": null,
-            "description": "Required for MCP packages when the trusted plugin id or version\n changes; must equal `<plugin.id>@<plugin.version>`.",
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "confirm_target": {
             "description": "Required when the target address changes; must equal the new base URL.",
@@ -11471,6 +11681,39 @@
             },
             "type": "array"
           },
+          "command_change": {
+            "description": "Declared stdio command or args change, if any (MCP stdio packages).",
+            "properties": {
+              "from_args": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "from_command": {
+                "type": "string"
+              },
+              "to_args": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "to_command": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from_command",
+              "from_args",
+              "to_command",
+              "to_args"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "committed": {
             "description": "False for a plan (nothing changed); true for a committed switch.",
             "type": "boolean"
@@ -11528,6 +11771,10 @@
                 },
                 "type": "array"
               },
+              "command": {
+                "description": "Pass `confirm_command` and `confirm_args` matching the target's exact\n command and args array.",
+                "type": "boolean"
+              },
               "credential": {
                 "description": "Pass `credential` with a compatible profile id.",
                 "type": "boolean"
@@ -11542,13 +11789,6 @@
                   "type": "string"
                 },
                 "type": "array"
-              },
-              "plugin": {
-                "description": "Pass `confirm_plugin` equal to this `<plugin.id>@<plugin.version>`.",
-                "type": [
-                  "string",
-                  "null"
-                ]
               },
               "target": {
                 "description": "Pass `confirm_target` equal to the new base URL.",
@@ -11570,7 +11810,7 @@
             "type": "string"
           },
           "credential_slots_change": {
-            "description": "Declared MCP credential slot or host mapping change, if any.",
+            "description": "Declared MCP credential slot or env mapping change, if any.",
             "properties": {
               "added": {
                 "items": {
@@ -11788,25 +12028,6 @@
               "to",
               "added",
               "removed"
-            ],
-            "type": [
-              "object",
-              "null"
-            ]
-          },
-          "plugin_change": {
-            "description": "Trusted plugin id or version change, if any (MCP stdio packages).",
-            "properties": {
-              "from": {
-                "type": "string"
-              },
-              "to": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "from",
-              "to"
             ],
             "type": [
               "object",
@@ -44600,7 +44821,7 @@
     },
     "/api/control/connectors/{connector_id}/launch-approval": {
       "put": {
-        "description": "Explicitly approve or revoke launching the locally verified stdio plugin for an MCP package connector instance. Approving verifies the local package lock, audited plugin mapping, local plugin SHA-256 integrity, typed config, and non-HTTP-bound credential profile without spawning a subprocess; revoking evicts active pooled sessions.",
+        "description": "Explicitly approve or revoke launching the declared stdio command for an MCP package connector instance. Approving verifies the local package lock, manifest command/args, required typed config, and non-HTTP-bound credential profile without spawning a subprocess; revoking evicts active pooled sessions.",
         "operationId": "setConnectorLaunchApproval",
         "parameters": [
           {
@@ -44660,7 +44881,7 @@
             "BearerAuth": []
           }
         ],
-        "summary": "Approve or revoke MCP package plugin launch",
+        "summary": "Approve or revoke MCP package command launch",
         "tags": [
           "control"
         ]

@@ -87,7 +87,7 @@ for (const prefix of ["", "/zh-CN"]) {
 
 // The single `connectors` array branches on the explicit entry protocol.
 // OpenAPI and MCP entries stay structurally disjoint: MCP versions carry no
-// baseUrl, auth, or operations, and declare an exact plugin id + version.
+// baseUrl, auth, or operations, and declare literal command + args.
 for (const connector of index.connectors) {
   assert.ok(["openapi3", "mcp"].includes(connector.protocol),
     "every index entry must declare an explicit protocol");
@@ -103,21 +103,29 @@ for (const connector of index.connectors) {
         "openapi3 entries must require a non-empty subset of the http/openapi3 capabilities");
     } else {
       assert.equal(version.transport, "stdio", "mcp entries must declare stdio transport");
-      assert.ok(typeof version.plugin?.id === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(version.plugin.id),
-        "mcp entries must declare a plugin id");
-      assert.ok(typeof version.plugin?.version === "string" && /^[0-9]+\.[0-9]+\.[0-9]+$/.test(version.plugin.version),
-        "mcp entries must declare an exact plugin version");
-      for (const forbidden of ["baseUrl", "auth", "operations"]) {
+      assert.ok(typeof version.command === "string" && version.command.trim().length > 0,
+        "mcp entries must declare a non-empty literal command");
+      assert.ok(Array.isArray(version.args) && version.args.every((arg) => typeof arg === "string"),
+        "mcp entries must declare a literal args string array");
+      for (const forbidden of ["baseUrl", "auth", "operations", "plugin"]) {
         assert.ok(!(forbidden in version), `mcp entries must not declare ${forbidden}`);
       }
       assert.deepEqual([...version.requires.capabilities].sort(), ["mcp", "mcp-stdio"],
         "mcp entries must require exactly the mcp and mcp-stdio capabilities");
+      if ("config" in version) {
+        assert.ok(
+          Array.isArray(version.config)
+            && version.config.length > 0
+            && version.config.every((field) => typeof field.env === "string" && field.env.length > 0 && typeof field.required === "boolean"),
+          "mcp config fields must declare env targets and boolean required flags",
+        );
+      }
       if ("credentials" in version) {
         assert.ok(
           Array.isArray(version.credentials)
             && version.credentials.length > 0
-            && version.credentials.every((slot) => slot.sensitive === true),
-          "mcp credential slots must declare sensitive: true as a boolean",
+            && version.credentials.every((slot) => slot.sensitive === true && typeof slot.env === "string" && slot.env.length > 0 && typeof slot.required === "boolean"),
+          "mcp credential slots must declare sensitive: true, env targets, and boolean required flags",
         );
       }
     }

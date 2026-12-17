@@ -144,6 +144,83 @@ async function mountSection(connectors: ConnectorSummary[]) {
         catalog: null,
       });
     }
+    if (url === `${control}/connectors/fs-mcp` && method === "GET") {
+      return Response.json({
+        instance: {
+          connector_id: "fs-mcp",
+          enabled: true,
+          transport: "package",
+          credential_profile: "fs-cred",
+          binding_count: 0,
+          allow_launch: false,
+        },
+        definition: {
+          transport: "package",
+          source: "official",
+          id: "filesystem-tools",
+          version: "1.0.0",
+          enabled: true,
+          credential_profile: "fs-cred",
+          allow_launch: false,
+        },
+        bindings: [],
+        catalog: null,
+        launch_preview: {
+          source: "official",
+          package_id: "filesystem-tools",
+          version: "1.0.0",
+          origin: "https://holon.run",
+          command: "npx",
+          args: ["-y", "@acme/mcp-filesystem@1.2.0", "--mode", "read only"],
+          config_mappings: [
+            {
+              name: "root",
+              type: "string",
+              env: "MCP_FS_ROOT",
+              required: true,
+              configured: true,
+              effective_value: "/srv/docs",
+            },
+          ],
+          credential_mappings: [
+            {
+              name: "api_key",
+              env: "MCP_FS_API_KEY",
+              required: true,
+              credential_profile: "fs-cred",
+            },
+          ],
+          permissions: ["tools", "resources"],
+          allow_launch: false,
+          execution_warning:
+            "Approving launch runs the declared local command directly without a shell; depending on the command, it may access the network and execute local code.",
+        },
+      });
+    }
+    if (url === `${control}/connectors/legacy-mcp` && method === "GET") {
+      return Response.json({
+        instance: {
+          connector_id: "legacy-mcp",
+          enabled: true,
+          transport: "package",
+          credential_profile: null,
+          binding_count: 0,
+          allow_launch: false,
+        },
+        definition: {
+          transport: "package",
+          source: "official",
+          id: "legacy-tools",
+          version: "1.0.0",
+          enabled: true,
+          allow_launch: false,
+        },
+        bindings: [],
+        catalog: null,
+        launch_preview_error:
+          "legacy MCP package definition using 'plugin' is incompatible with the command/args contract; uninstall and reinstall an updated package version",
+      });
+    }
     if (url === `${control}/connector-packages/catalog` && method === "GET") {
       return Response.json(catalogBody);
     }
@@ -281,5 +358,39 @@ describe("ConnectorsSettingsSection package integration", () => {
       close.click();
     });
     expect(section.container.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("displays MCP stdio launch preview and legacy reinstall diagnostics without exposing secrets", async () => {
+    const mcpConnector = summary({
+      connectorId: "fs-mcp",
+      transport: "package",
+      description: "MCP filesystem instance",
+      credentialProfile: "fs-cred",
+      allowLaunch: false,
+    });
+    const legacyConnector = summary({
+      connectorId: "legacy-mcp",
+      transport: "package",
+      description: "Legacy plugin MCP instance",
+      allowLaunch: false,
+    });
+
+    const section = await mountSection([mcpConnector, legacyConnector]);
+
+    const mcpRow = section.rowFor("fs-mcp");
+    expect(mcpRow.textContent).toContain("Launch approval required");
+    expect(mcpRow.textContent).toContain("npx");
+    expect(mcpRow.textContent).toContain("@acme/mcp-filesystem@1.2.0");
+    expect(mcpRow.textContent).toContain("read only");
+    expect(mcpRow.textContent).toContain("MCP_FS_ROOT");
+    expect(mcpRow.textContent).toContain("/srv/docs");
+    expect(mcpRow.textContent).toContain("MCP_FS_API_KEY");
+    expect(mcpRow.textContent).toContain("fs-cred");
+    expect(mcpRow.textContent).toContain("tools, resources");
+    expect(mcpRow.textContent).toContain("without a shell");
+
+    const legacyRow = section.rowFor("legacy-mcp");
+    expect(legacyRow.textContent).toContain("incompatible with the command/args contract");
+    expect(legacyRow.textContent).toContain("uninstall and reinstall");
   });
 });

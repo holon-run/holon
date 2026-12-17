@@ -775,6 +775,7 @@ export interface ConnectorSummary {
   cachedToolCount: number;
   cachedEventCount: number;
   bindingCount: number;
+  allowLaunch?: boolean | null;
 }
 
 export interface ConnectorBindingEventScope {
@@ -805,11 +806,72 @@ export interface ConnectorCachedCatalog {
   eventsEnumerated: boolean;
 }
 
+export type McpConfigFieldType = "string" | "integer" | "boolean" | "enum";
+
+export interface McpConfigFieldSpec {
+  name: string;
+  type: McpConfigFieldType;
+  env: string;
+  required: boolean;
+  values?: string[];
+  default?: string | null;
+}
+
+export interface McpCredentialSlotSpec {
+  name: string;
+  sensitive: boolean;
+  env: string;
+  required: boolean;
+}
+
+export type McpPermission = "tools" | "resources" | "prompts";
+
+export interface McpPackageSpec {
+  transport: string;
+  command: string;
+  args: string[];
+  config: McpConfigFieldSpec[];
+  credentials: McpCredentialSlotSpec[];
+  permissions: McpPermission[];
+}
+
+export interface McpPackageConfigMappingPreview {
+  name: string;
+  type: McpConfigFieldType;
+  env: string;
+  required: boolean;
+  configured: boolean;
+  effectiveValue?: string | null;
+}
+
+export interface McpPackageCredentialMappingPreview {
+  name: string;
+  env: string;
+  required: boolean;
+  credentialProfile?: string | null;
+}
+
+export interface McpPackageLaunchPreview {
+  source: string;
+  packageId: string;
+  version: string;
+  origin: string;
+  command: string;
+  args: string[];
+  configMappings: McpPackageConfigMappingPreview[];
+  credentialMappings: McpPackageCredentialMappingPreview[];
+  permissions: McpPermission[];
+  allowLaunch: boolean;
+  executionWarning: string;
+}
+
 export interface ConnectorDetail {
   instance: ConnectorSummary;
   definition: ConnectorDefinitionConfig;
   bindings: ConnectorBindingSummary[];
   catalog: ConnectorCachedCatalog | null;
+  launchPreview?: McpPackageLaunchPreview | null;
+  launchPreviewError?: string | null;
 }
 
 export interface ConnectorRemoveResult {
@@ -839,8 +901,16 @@ export interface ConnectorCatalogVersion {
   operations: ConnectorCatalogOperation[];
   /** Transport declared by MCP catalog versions (`stdio` today). */
   transport?: string | null;
-  /** Trusted plugin reference declared by MCP catalog versions. */
-  plugin?: { id: string; version: string } | null;
+  /** Literal executable command declared by MCP stdio catalog versions. */
+  command?: string | null;
+  /** Literal argv elements declared by MCP stdio catalog versions. */
+  args?: string[];
+  /** Typed config fields declared by MCP stdio catalog versions. */
+  config?: McpConfigFieldSpec[];
+  /** Credential slots declared by MCP stdio catalog versions. */
+  credentials?: McpCredentialSlotSpec[];
+  /** Requested MCP feature areas declared by MCP stdio catalog versions. */
+  permissions?: McpPermission[];
 }
 
 export interface ConnectorCatalogEntry {
@@ -866,6 +936,7 @@ export interface InstalledConnectorPackage {
   baseUrl: string;
   authType: string;
   capabilities: string[];
+  mcp?: McpPackageSpec | null;
   files: number;
   installedAt: string | null;
   /** Present when the store directory exists but its lock is unreadable. */
@@ -947,14 +1018,21 @@ export interface ConnectorSwitchConfirmations {
   allowOperations: string[];
 }
 
+export interface ConnectorSwitchCommandChange {
+  fromCommand: string;
+  fromArgs: string[];
+  toCommand: string;
+  toArgs: string[];
+}
+
 export interface ConnectorSwitchDiff {
   connectorId: string;
   fromVersion: string;
   toVersion: string;
   targetChange: ConnectorSwitchEndpointChange | null;
   authChange: ConnectorSwitchEndpointChange | null;
-  /** Trusted plugin id or version change, if any (MCP stdio packages). */
-  pluginChange: { from: string; to: string } | null;
+  /** Declared stdio command or args change, if any (MCP stdio packages). */
+  commandChange: ConnectorSwitchCommandChange | null;
   /** Requested MCP permissions change, if any (MCP stdio packages). */
   permissionsChange: {
     from: string[];

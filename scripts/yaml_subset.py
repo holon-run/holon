@@ -44,10 +44,25 @@ def _parse_scalar(raw: str) -> str:
     if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
         body = text[1:-1]
         if text[0] == '"':
-            if '"' in body:
-                raise YamlError(f"unescaped quote in double-quoted scalar: {raw}")
-            return body.replace('\\"', '"').replace("\\\\", "\\")
-        if "'" in body:
+            out = []
+            idx = 0
+            while idx < len(body):
+                ch = body[idx]
+                if ch == "\\":
+                    if idx + 1 >= len(body):
+                        raise YamlError(f"dangling escape in double-quoted scalar: {raw}")
+                    nxt = body[idx + 1]
+                    if nxt in ('"', "\\"):
+                        out.append(nxt)
+                        idx += 2
+                        continue
+                    raise YamlError(f"unsupported escape sequence in double-quoted scalar: {raw}")
+                if ch == '"':
+                    raise YamlError(f"unescaped quote in double-quoted scalar: {raw}")
+                out.append(ch)
+                idx += 1
+            return "".join(out)
+        if "'" in body.replace("''", ""):
             raise YamlError(f"unescaped quote in single-quoted scalar: {raw}")
         return body.replace("''", "'")
     if text[0] in "'\"":
@@ -69,9 +84,34 @@ def _split_key(line: str, path: str):
 
 
 def _looks_like_mapping(text: str) -> bool:
+    if text and text[0] in "'\"":
+        return False
     for index, character in enumerate(text):
         if character == ":" and (index + 1 == len(text) or text[index + 1] in " \t"):
             return True
+    return False
+
+
+def _has_unquoted_anchor(text: str) -> bool:
+    for line in text.splitlines():
+        content = _strip_comment(line)
+        quoted = None
+        escape = False
+        for character in content:
+            if quoted == '"':
+                if escape:
+                    escape = False
+                elif character == "\\":
+                    escape = True
+                elif character == '"':
+                    quoted = None
+            elif quoted == "'":
+                if character == "'":
+                    quoted = None
+            elif character in "'\"":
+                quoted = character
+            elif character == "&":
+                return True
     return False
 
 
@@ -180,7 +220,7 @@ def parse(text: str, source: str = "<yaml>") -> object:
     stripped = text.strip()
     if stripped.startswith("---"):
         raise YamlError(f"{source}: multi-document streams are not supported")
-    if "&" in text:
+    if _has_unquoted_anchor(text):
         raise YamlError(f"{source}: anchors and aliases are not supported")
     parser = _Parser(text.splitlines())
     line, content = parser.next_content()

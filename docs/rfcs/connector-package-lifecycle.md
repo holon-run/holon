@@ -21,8 +21,10 @@ retention.
 
 It also covers the stage 3 custom schema import and secret-free export
 ([#5455](https://github.com/holon-run/holon/issues/5455)) and stage 5 MCP stdio
-packages, host-owned trusted plugin resolution, explicit launch approval, and
-lifecycle rules ([#5460](https://github.com/holon-run/holon/issues/5460)).
+packages—declaring literal `command` and `args`, reusing the standard MCP stdio
+launch/session/invocation chain, explicit launch approval, and lifecycle rules
+([#5460](https://github.com/holon-run/holon/issues/5460),
+[#5509](https://github.com/holon-run/holon/issues/5509)).
 
 The GUI panel (stage 4) remains out of scope. Source spec: issue #5351 and
 the "规格定稿 · A" and "拆分口径" comments (2026-12-14/15, jolestar).
@@ -198,58 +200,79 @@ never falls back to the catalog origin and never re-downloads implicitly.
 - Uninstall removes only that version directory. It never deletes credential
   profiles, other instances, or other packages.
 
-## MCP stdio packages and host-owned trusted plugin resolution (stage 5)
+## MCP stdio packages and shared stdio execution (stage 5)
 
-Stage 5 ([#5460](https://github.com/holon-run/holon/issues/5460)) extends the
-official package store and lifecycle to `protocol: mcp` + `transport: stdio`
-packages while keeping stage 3 custom import strictly OpenAPI-only:
+Stage 5 ([#5460](https://github.com/holon-run/holon/issues/5460), updated by
+[#5509](https://github.com/holon-run/holon/issues/5509)) extends the official
+package store and lifecycle to `protocol: mcp` + `transport: stdio` packages
+while keeping stage 3 custom import strictly OpenAPI-only:
 
-- **Trust is decided by the host.** Only the client's built-in audited mapping
-  resolves `(plugin.id, plugin.version)` into a verified local executable,
-  fixed startup arguments, SHA-256 artifact integrity digest, permitted typed
-  config keys/types/values, permitted credential slot targets, and permitted
-  MCP feature areas (`tools`, `resources`, `prompts`). Catalog data never
-  carries commands, scripts, arguments, download URLs, environment variables,
-  or floating plugin versions.
-- **Fail closed with zero subprocesses.** Unknown or untrusted plugins/versions,
-  over-privileged config/credential/permission declarations, command-injection
-  fields, tampered digests, missing local plugin binaries, or local plugin
-  SHA-256 mismatches are all rejected with explicit errors and zero subprocesses.
-  When a trusted local plugin is missing or corrupted, the error tells the
-  operator to prepare the dependency independently; the host never downloads
-  executable code or falls back to `npx -y`.
-- **Separated lifecycle steps.** Browsing (`catalog`), installing (`install`),
-  and configuring (`add --package ID@VERSION --config KEY=VALUE --credential PROFILE`)
-  never launch the plugin or grant agent access. MCP package instances default
-  to `allow_launch: false` and reject raw `--env` overrides.
-- **Explicit launch approval.** `PUT /control/connectors/{connector_id}/launch-approval`
+- **Auditable configuration templates, not host-managed executables.** The
+  Registry distributes reviewable, versioned configuration templates and does
+  not manage MCP server installation, local binary directories, a bundled Node
+  runtime, or executable SHA-256 trust tables. An official `mcp` + `stdio`
+  manifest declares a non-empty literal `command`, a string array `args` (no
+  shell string assembly, no secret or user-input interpolation, and exact
+  three-part version pins for package runners such as `npx`/`uvx`), typed
+  `config` fields and `credentials` slots with requiredness and declared child
+  `env` targets, and required MCP `permissions` (`tools`, `resources`,
+  `prompts`). Source, version, per-file SHA-256 digests, and local lock
+  verification remain unchanged.
+- **Incompatible legacy `plugin` definitions fail closed.** OpenAPI packages
+  remain compatible with older clients. Legacy MCP definitions or local locks
+  using `plugin.id`/`plugin.version` fail closed with an explicit prompt to
+  uninstall and reinstall an updated version; the host never guesses commands,
+  silently rewrites definitions, or carries over prior launch approvals.
+- **One shared stdio execution path.** Once resolved from its verified local
+  package lock, a Registry MCP stdio instance shares the exact same stdio
+  endpoint builder, process launch, temp-dir isolation, session pool,
+  handshake, discovery, and tool invocation chain as a manual `stdio` MCP
+  instance. Dependencies are handled by system tools as declared; missing
+  runtime commands and dependency-fetch/offline-cache failures produce distinct
+  diagnostics without silently switching versions. Local definitions still load
+  when the catalog origin is offline, though first-time external package
+  fetches are not guaranteed offline.
+- **User- or operator-decided trust and separated lifecycle steps.** Before
+  launch approval, both CLI (`holon config connector show <id>`, `catalog`,
+  `installed`) and GUI expose the source, exact `command`, itemized `args`,
+  typed config and credential-slot `env` mappings (never secret values),
+  permissions, and an explicit warning that launching may access the network
+  and execute local code. Browsing, installing, and configuring never spawn a
+  subprocess, fetch runtime dependencies, or grant agent tools.
+- **Staged configuration, explicit launch approval, and revocation.**
+  Operators may register and configure an MCP package instance step by step
+  (`add --package ID@VERSION [--config KEY=VALUE] [--credential PROFILE]`) with
+  `allow_launch: false`, while rejecting raw `--env` overrides, unknown config
+  keys, invalid types, and HTTP-bound or OAuth credential profiles.
+  `PUT /control/connectors/{connector_id}/launch-approval`
   (`holon config connector approve-launch <id> [--revoke]`) verifies the local
-  package lock, audited plugin mapping, local plugin SHA-256 integrity, typed
-  config, and credential profile before enabling launch (`allow_launch: true`).
-  Editing `config` or `credential_profile` revokes prior launch approval.
-  Revoking approval evicts active pooled sessions.
-- **Credential isolation.** MCP stdio packages reference host credential
-  profiles by name and inject only audited slots into audited child env targets.
-  Credential profiles bound to an HTTP target (`http_binding` or custom HTTP
-  `headers`) or OAuth profiles are explicitly rejected.
-- **Dynamic tool discovery and grants.** After launch approval, `sync`,
-  `list_tools`, and `call_tool` connect to the verified local plugin for MCP
-  handshake and tool discovery. Unbound agents cannot list or call tools (zero
-  subprocesses), and dynamically discovered tools never expand an agent's
-  explicit grant list.
+  package lock, manifest shape, all required typed config fields, and all
+  required credential slots before setting `allow_launch: true`; runtime launch
+  re-verifies the same invariants before every connect. Changing `command`,
+  `args`, `config`, `credential_profile`, credential mapping, or permissions
+  cannot carry over prior launch approval, and revoking approval evicts active
+  pooled sessions. Agent tool authorization remains independent, with no new
+  caller restriction.
+- **Credential isolation.** MCP stdio packages reference independent host
+  credential profiles by ID and inject only declared `config[].env` and
+  `credentials[].env` targets into the child process alongside the necessary
+  system runtime environment. Reserved OS/loader/proxy env vars cannot be
+  targeted, arbitrary env overrides and unrelated secrets are never passed, and
+  secrets never appear in definitions, arguments, logs, previews, or exports.
 - **Upgrade, rollback, offline, and uninstall.** Switching an MCP package
-  version reports `plugin_change`, `permissions_change`,
-  `credential_slots_change` (including audited env-target changes),
-  `config_change`, and affected `bindings`. Changes to plugin, permissions, or
-  credential mapping require explicit confirmation (`confirm_plugin`,
+  version reports `command_change` (exact `from_command`/`from_args` vs
+  `to_command`/`to_args`), `permissions_change`, `credential_slots_change`
+  (including `env`/requiredness mapping changes), `config_change`, and affected
+  `bindings`. Changes to command/args, permissions, or credential mapping
+  require explicit confirmation (`confirm_command` + `confirm_args`,
   `confirm_permissions`, `confirm_credentials`, and `confirm_bindings` for
-  every affected agent). Rejected confirmations, stale state, or missing/tampered
-  target plugin binaries leave the previous version and authorization boundary
-  intact. After restart or when the catalog origin is offline, installed local
-  definitions and trusted local plugins continue to work with zero origin
-  requests; missing or corrupted copies never fall back to the origin.
-  Uninstalling a version removes only that version directory and preserves
-  shared credential profiles and other instances.
+  every affected agent). Any switch that changes command/args, config,
+  credential mapping/profile, or permissions resets `allow_launch` to `false`
+  and evicts active sessions. Rejected confirmations or validation failures
+  leave the previous version and authorization boundary intact. When the
+  catalog origin is offline, installed local definitions continue to load with
+  zero origin requests; uninstalling a version removes only that version
+  directory and preserves shared credential profiles and other instances.
 
 ## Control-plane and CLI surface
 

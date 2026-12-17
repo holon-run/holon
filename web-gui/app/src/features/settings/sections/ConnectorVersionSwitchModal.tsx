@@ -209,6 +209,7 @@ interface SwitchTargetOption {
   authType: string;
   baseUrl: string;
   protocol: string;
+  command?: string | null;
 }
 
 function toTargetOption(target: {
@@ -216,8 +217,16 @@ function toTargetOption(target: {
   authType: string;
   baseUrl: string;
   protocol: string;
+  command?: string | null;
+  mcp?: { command: string } | null;
 }): SwitchTargetOption {
-  return { ...target };
+  return {
+    version: target.version,
+    authType: target.authType,
+    baseUrl: target.baseUrl,
+    protocol: target.protocol,
+    command: target.command ?? target.mcp?.command ?? null,
+  };
 }
 
 /**
@@ -350,9 +359,9 @@ export function ConnectorVersionSwitchModal({
       (entry) => entry.version === selectedTarget,
     )?.authType ?? null;
   const unsupportedAuth = unsupportedSwitchAuthType(currentAuthType, targetAuthType);
-  // Transition guard: MCP stdio packages need plugin, permission, credential,
-  // and binding confirmations this GUI cannot collect yet. Previews stay
-  // read-only; commits are never sent for MCP packages.
+  // Transition guard: MCP stdio packages need command/args, permission,
+  // credential, and binding confirmations this GUI cannot collect yet.
+  // Previews stay read-only; commits are never sent for MCP packages.
   const currentProtocol = currentInstalledPkg?.protocol ?? null;
   const targetProtocol =
     (mode === "upgrade" ? upgradeOptions : rollbackOptions).find(
@@ -511,7 +520,9 @@ export function ConnectorVersionSwitchModal({
   const targetOptions =
     (mode === "upgrade" ? upgradeOptions : rollbackOptions).map((entry) => ({
       version: entry.version,
-      label: `v${entry.version} · ${entry.authType} · ${entry.baseUrl}`,
+      label: isMcpPackageProtocol(entry.protocol)
+        ? [`v${entry.version}`, entry.protocol, entry.command].filter(Boolean).join(" · ")
+        : [`v${entry.version}`, entry.authType, entry.baseUrl].filter(Boolean).join(" · "),
     }));
 
   function updateDraft(patch: Partial<SwitchConfirmationDraft>) {
@@ -589,7 +600,7 @@ export function ConnectorVersionSwitchModal({
                   </p>
                 ) : null}
 
-                {unsupportedAuth ? (
+                {unsupportedAuth && !mcpInvolved ? (
                   <div className="settings-error-banner">
                     {t("settings.connectors.version.unsupportedAuthRejection", {
                       authType: unsupportedAuth,
@@ -695,13 +706,61 @@ export function ConnectorVersionSwitchModal({
                         })}
                       </p>
                     ) : null}
-                    {plan.diff.pluginChange ? (
-                      <p>
-                        {t("settings.connectors.version.pluginChange", {
-                          from: plan.diff.pluginChange.from,
-                          to: plan.diff.pluginChange.to,
-                        })}
-                      </p>
+                    {plan.diff.commandChange ? (
+                      <div className="settings-callout settings-section-stack">
+                        <strong>{t("settings.connectors.version.commandChangeHeading")}</strong>
+                        <div className="connector-op-diff-grid">
+                          <div className="connector-op-diff-side">
+                            <span className="connector-op-diff-heading">
+                              {t("settings.connectors.version.diffBefore")}
+                            </span>
+                            <p className="settings-muted">
+                              {t("settings.connectors.package.mcpCommandLabel")}:{" "}
+                              <code>{plan.diff.commandChange.fromCommand}</code>
+                            </p>
+                            <div className="settings-muted">
+                              <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
+                              {plan.diff.commandChange.fromArgs.length > 0 ? (
+                                <ul>
+                                  {plan.diff.commandChange.fromArgs.map((arg, index) => (
+                                    <li key={`from-arg-${index}`}>
+                                      <code>{arg}</code>
+                                    </li>
+                                  ))}
+                                </ul>
+                              ) : (
+                                <span>{t("settings.connectors.package.mcpArgsNone")}</span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="connector-op-diff-side">
+                            <span className="connector-op-diff-heading">
+                              {t("settings.connectors.version.diffAfter")}
+                            </span>
+                            <p className="settings-muted">
+                              {t("settings.connectors.package.mcpCommandLabel")}:{" "}
+                              <code>{plan.diff.commandChange.toCommand}</code>
+                            </p>
+                            <div className="settings-muted">
+                              <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
+                              {plan.diff.commandChange.toArgs.length > 0 ? (
+                                <ul>
+                                  {plan.diff.commandChange.toArgs.map((arg, index) => (
+                                    <li key={`to-arg-${index}`}>
+                                      <code>{arg}</code>
+                                    </li>
+                                  ))}
+                                </ul>
+                              ) : (
+                                <span>{t("settings.connectors.package.mcpArgsNone")}</span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        <p className="settings-muted">
+                          {t("settings.connectors.package.mcpExecutionWarning")}
+                        </p>
+                      </div>
                     ) : null}
                     {plan.diff.permissionsChange ? (
                       <p>
