@@ -828,6 +828,13 @@ Optional `return_to` (required when removing the active root),
 Registered-worktree validation, occupancy checks, and unmerged-branch
 protection apply unchanged.
 
+Workspace control client errors are domain-classified: unknown workspace or
+execution-root selectors return 404 (`workspace_not_found`,
+`execution_root_not_found`), state mismatches such as an unattached workspace
+return 409 (`workspace_not_attached`), and invalid arguments such as an
+unresolvable `base_ref` return 400. Only unexpected internal failures keep the
+500 `runtime_error` envelope.
+
 **`POST /api/control/agents/:id/model`** — Set agent model
 
 ```json

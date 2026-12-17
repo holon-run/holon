@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use super::resident_work::StateWorkQueue;
 use crate::diagnostics::attribution;
 use crate::runtime::closure::{derive_closure_decision, ClosureFacts};
+use crate::runtime_error::RuntimeError;
 #[cfg(test)]
 use crate::storage::AppStorage;
 use crate::types::{
@@ -1460,7 +1461,11 @@ impl RuntimeHandle {
     pub async fn detach_workspace(&self, workspace_id: &str) -> Result<()> {
         let workspace_id = workspace_id.trim();
         if workspace_id.is_empty() {
-            return Err(anyhow!("workspace_id is required"));
+            return Err(RuntimeError::validation(
+                "workspace_id_required",
+                "workspace_id is required",
+            )
+            .into());
         }
         let state = self.agent_state().await?;
         let canonical_agent_home_id = crate::types::agent_home_workspace_id(&state.id);
@@ -1479,7 +1484,11 @@ impl RuntimeHandle {
                     .as_ref()
                     .is_some_and(|entry| entry.workspace_id == AGENT_HOME_WORKSPACE_ID);
             if !redundant_legacy_agent_home {
-                return Err(anyhow!("AgentHome cannot be detached"));
+                return Err(RuntimeError::validation(
+                    "agent_home_not_detachable",
+                    "AgentHome cannot be detached",
+                )
+                .into());
             }
         }
         if state

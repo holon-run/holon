@@ -1017,6 +1017,117 @@ async fn u6_workspace_state_switch_and_worktree_commands_preserve_peer_target_se
         assert_eq!(canonical["projection_kind"], "canonical_root");
     }
 
+    // Typed 4xx classification (review follow-up): known client precondition
+    // failures surface as domain-classified errors, never 500 `runtime_error`.
+    let (status, body) = f
+        .post_status(
+            None,
+            &format!("control/agents/{B}/workspace/switch"),
+            &serde_json::json!({ "workspace_id": "ws_missing" }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "workspace_not_found");
+    assert_eq!(body["domain"], "not_found");
+
+    // A workspace attached to another agent is registered but not attached
+    // to B: a state conflict instead of an internal error.
+    let other_repo = tempfile::tempdir()?;
+    support::init_git_repo(other_repo.path())?;
+    let attach_other = f
+        .cli(
+            None,
+            &[
+                "workspace",
+                "attach",
+                "--agent",
+                A,
+                other_repo.path().to_str().unwrap(),
+            ],
+        )
+        .await?;
+    let other_workspace_id = attach_other["workspace_id"].as_str().unwrap().to_string();
+    for (path, request, expected_status, expected_code) in [
+        (
+            format!("control/agents/{B}/workspace/switch"),
+            serde_json::json!({ "workspace_id": &other_workspace_id }),
+            StatusCode::CONFLICT,
+            "workspace_not_attached",
+        ),
+        (
+            format!("control/agents/{B}/worktrees"),
+            serde_json::json!({
+                "workspace_id": &other_workspace_id,
+                "branch": "cls-unattached",
+                "base_ref": "HEAD",
+            }),
+            StatusCode::CONFLICT,
+            "workspace_not_attached",
+        ),
+        (
+            format!("control/agents/{B}/worktrees"),
+            serde_json::json!({
+                "workspace_id": &workspace_id,
+                "branch": "cls-missing-ref",
+                "base_ref": "cls-no-such-ref",
+            }),
+            StatusCode::BAD_REQUEST,
+            "worktree_base_ref_invalid",
+        ),
+        (
+            format!("control/agents/{B}/worktrees/remove"),
+            serde_json::json!({ "execution_root_id": "er_missing" }),
+            StatusCode::NOT_FOUND,
+            "execution_root_not_found",
+        ),
+    ] {
+        let (status, body) = f.post_status(None, &path, &request).await?;
+        assert_eq!(status, expected_status, "{path}: {body}");
+        assert_eq!(body["code"], expected_code, "{path}: {body}");
+    }
+
+    // Unauthenticated requests are rejected before the control handlers.
+    // POST routes carry a minimal well-formed body so the request passes
+    // body extraction and reaches the auth layer instead of 415.
+    for (method, path, body) in [
+        (
+            Method::GET,
+            format!("control/agents/{B}/workspace/state"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("control/agents/{B}/workspace/switch"),
+            Some(serde_json::json!({ "workspace_id": "ws_missing" })),
+        ),
+        (
+            Method::POST,
+            format!("control/agents/{B}/worktrees"),
+            Some(serde_json::json!({
+                "workspace_id": "ws_missing",
+                "branch": "cls-unauth",
+                "base_ref": "HEAD",
+            })),
+        ),
+        (
+            Method::POST,
+            format!("control/agents/{B}/worktrees/remove"),
+            Some(serde_json::json!({ "execution_root_id": "er_missing" })),
+        ),
+    ] {
+        let mut request = f.request(None, method, &path);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let status = request.send().await?.status();
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+
+    // Omitted `--agent` in agent mode targets the declared caller itself,
+    // and the default `--output auto` emits JSON on a non-tty pipe.
+    let self_status = f.cli(Some(B), &["workspace", "status"]).await?;
+    assert_eq!(self_status["agent_id"], B);
+
     // CLI end-to-end per caller: status -> worktree create -> list -> remove.
     for (index, caller) in CALLERS.into_iter().enumerate() {
         let status = f
@@ -1067,7 +1178,12 @@ async fn u6_workspace_state_switch_and_worktree_commands_preserve_peer_target_se
             )
             .await?;
         assert_eq!(listed["agent_id"], B);
-        assert!(listed["summary"].as_str().is_some());
+        // `worktree list` reads the read-only worktree task summary route;
+        // it summarizes worktree-backed tasks, not the worktree registry.
+        let direct = f
+            .get(caller, &format!("agents/{B}/worktree-summary"))
+            .await?;
+        assert_eq!(listed["summary"], direct["summary"]);
 
         // Unmerged-branch protection: a commit only on the worktree branch is
         // not merged, so delete-if-merged removes the registered worktree

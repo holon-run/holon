@@ -740,6 +740,11 @@ Worktree 与占用情况。返回与内置工具 `GetWorkspaceState` 一致的
 `delete_if_merged`）与 `merged_into`。登记校验、占用检查与未合并分支保护
 保持不变。
 
+工作区控制面的客户端错误按域分类：未知的 workspace 或执行根选择器返回 404
+（`workspace_not_found`、`execution_root_not_found`）；未附加 workspace 等状态
+不匹配返回 409（`workspace_not_attached`）；无法解析的 `base_ref` 等非法参数
+返回 400。仅非预期内部错误才返回 500 `runtime_error`。
+
 **`POST /api/control/agents/:id/model`** — 设置 agent 模型
 
 ```json

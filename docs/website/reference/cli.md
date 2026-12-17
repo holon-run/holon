@@ -209,7 +209,7 @@ holon (v0.61.0)
 │   ├── status   Show workspace state for an agent
 │   ├── switch   Switch an agent's active workspace projection
 │   └── worktree Managed worktree operations
-│       ├── list     Show the managed worktree summary
+│       ├── list     Show the worktree task summary
 │       ├── create   Create or safely reuse a managed worktree
 │       └── remove   Remove a registered worktree
 ├── tui          Launch interactive terminal UI
@@ -1056,11 +1056,13 @@ holon workspace worktree remove --agent reviewer --path /home/user/worktrees/pro
 execution root, or a path inside an attached workspace through
 `POST /api/control/agents/{agent_id}/workspace/switch` with the same runtime
 validation as the `SwitchWorkspace` tool: exactly one of `--workspace-id`,
-`--execution-root-id`, or `--path`, with optional `--cwd`. The built-in tools
+`--execution-root-id`, or `--path`, with optional `--cwd`. A relative `--path`
+resolves from the CLI working directory, never the daemon's. The built-in tools
 are not removed by these commands.
 
-`holon workspace worktree list` reads the read-only worktree summary route
-(`GET /api/agents/{agent_id}/worktree-summary`, `{agent_id, summary}`).
+`holon workspace worktree list` reads the read-only worktree task summary
+route (`GET /api/agents/{agent_id}/worktree-summary`, `{agent_id, summary}`);
+it summarizes worktree-backed tasks, not the registered-worktree registry.
 `holon workspace worktree create` mirrors the `CreateWorktree` tool over
 `POST /api/control/agents/{agent_id}/worktrees`: `--workspace-id`,
 `--branch`, and `--base-ref` are required; the new worktree is activated by

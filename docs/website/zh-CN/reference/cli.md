@@ -879,10 +879,12 @@ holon workspace worktree remove --agent reviewer --path /home/user/worktrees/pro
 `holon workspace switch` 通过 `POST /api/control/agents/{agent_id}/workspace/switch`
 激活已附加的 Workspace、已登记的执行根或其内部路径，并完整复用 `SwitchWorkspace`
 工具的运行时校验：`--workspace-id`、`--execution-root-id`、`--path` 三者恰好
-选一，可选 `--cwd`。这些命令不会移除内置工具。
+选一，可选 `--cwd`。相对 `--path` 按 CLI 工作目录解析，而不是 daemon 的
+工作目录。这些命令不会移除内置工具。
 
 `holon workspace worktree list` 读取只读摘要路由
-`GET /api/agents/{agent_id}/worktree-summary`（`{agent_id, summary}`）。
+`GET /api/agents/{agent_id}/worktree-summary`（`{agent_id, summary}`）；
+它汇总的是 worktree 支撑的任务，而非已登记 worktree 清单。
 `holon workspace worktree create` 通过 `POST /api/control/agents/{agent_id}/worktrees`
 复刻 `CreateWorktree` 工具语义：`--workspace-id`、`--branch`、`--base-ref` 必填；
 默认创建后立即激活（`--no-activate` 关闭）；`--on-existing reuse`（默认）安全

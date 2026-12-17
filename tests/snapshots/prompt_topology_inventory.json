@@ -15,8 +15,8 @@
   },
   "embedded_docs": [
     {
-      "chars": 22196,
-      "estimated_tokens": 5549,
+      "chars": 22390,
+      "estimated_tokens": 5598,
       "slug": "cli",
       "title": "Holon CLI Control-Plane Contract"
     },
@@ -39,8 +39,8 @@
       "title": "Multi-Agent Delegation, Observation, and Cleanup"
     },
     {
-      "chars": 3421,
-      "estimated_tokens": 856,
+      "chars": 3591,
+      "estimated_tokens": 898,
       "slug": "workspace",
       "title": "Workspace & Worktree Lifecycle"
     },

@@ -25,9 +25,12 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 - `holon workspace switch [--agent <id>] (--workspace-id <id> | --execution-root-id <id> | --path <dir>) [--cwd <dir>] [--output auto|json|text]`
   mirrors `SwitchWorkspace` over `POST /api/control/agents/{agent_id}/workspace/switch`:
   exactly one selector, `--cwd` optional, and the runtime validation and
-  recovery-pause gating apply unchanged.
+  recovery-pause gating apply unchanged; a relative `--path` resolves from the
+  CLI working directory, never the daemon's.
 - `holon workspace worktree list [--agent <id>] [--output auto|json|text]` reads
-  `GET /api/agents/{agent_id}/worktree-summary` (`{agent_id, summary}`).
+  the worktree task summary route `GET /api/agents/{agent_id}/worktree-summary`
+  (`{agent_id, summary}`); it summarizes worktree-backed tasks, not the
+  registered-worktree registry.
 - `holon workspace worktree create [--agent <id>] --workspace-id <id> --branch <name> --base-ref <ref> [--label <label>] [--path <dir>] [--no-activate] [--on-existing reuse|error] [--output auto|json|text]`
   mirrors `CreateWorktree` over `POST /api/control/agents/{agent_id}/worktrees`.
   Creation activates by default; `--on-existing reuse` (default) reuses one

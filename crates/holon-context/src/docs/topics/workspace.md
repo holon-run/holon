@@ -13,10 +13,10 @@ Every agent has one explicit active workspace defining the instruction root (`AG
 - `holon workspace worktree create [--agent <id>] --workspace-id <id> --branch <name> --base-ref <ref> [--label <label>] [--path <dir>] [--no-activate] [--on-existing reuse|error]` — the same creation semantics over the control plane (`POST /api/control/agents/{agent_id}/worktrees`).
 - `RemoveWorktree` — remove a clean, unoccupied non-canonical worktree (`return_to` is required when removing the active root).
 - `holon workspace worktree remove [--agent <id>] (--execution-root-id <id> | --path <dir>) [--return-to <id|path>] [--branch-policy keep|delete-if-merged] [--merged-into <ref>]` — registered-worktree removal with unchanged occupancy and unmerged-branch protections (`POST /api/control/agents/{agent_id}/worktrees/remove`).
-- `holon workspace worktree list [--agent <id>]` — read the managed worktree summary (`GET /api/agents/{agent_id}/worktree-summary`).
+- `holon workspace worktree list [--agent <id>]` — read the agent's worktree task summary (`GET /api/agents/{agent_id}/worktree-summary`); it summarizes worktree-backed tasks, not the registered-worktree registry.
 - `DetachWorkspace` / `holon workspace detach <workspace_id>` — remove a workspace binding (returning to `agent_home` if active) without deleting retained worktrees on disk.
 
-All four command families accept `--agent <id>` (agent mode defaults to the declared caller itself) and `--output auto|json|text`. They are peer control-plane operations: declared caller context is a trace, not authorization, and admission is independent of the declaration.
+The `status`, `switch`, and `worktree` command families (`worktree` has `create`, `remove`, and `list` subcommands) accept `--agent <id>` (agent mode defaults to the declared caller itself) and `--output auto|json|text`. They are peer control-plane operations: declared caller context is a trace, not authorization, and admission is independent of the declaration.
 
 ## Subprocess Working Directory & File References
 

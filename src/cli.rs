@@ -1615,7 +1615,7 @@ pub enum WorkspaceCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum WorktreeCommands {
-    /// Show the managed worktree summary for the target agent
+    /// Show the worktree task summary for the target agent
     List {
         /// Target agent (agent mode: defaults to the caller itself)
         #[arg(long, value_name = "ID")]
@@ -1662,7 +1662,7 @@ pub enum WorktreeCommands {
         /// Remove by registered execution root id
         #[arg(long, value_name = "ID", conflicts_with = "path")]
         execution_root_id: Option<String>,
-        /// Remove by registered worktree path
+        /// Remove by registered worktree path; relative paths resolve from the CLI working directory
         #[arg(long, value_name = "DIR", conflicts_with = "execution_root_id")]
         path: Option<PathBuf>,
         /// Return target when removing the active root (id, `canonical`, `agent_home`, or path)

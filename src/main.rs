@@ -7370,6 +7370,27 @@ fn daemon_status_blocker(
     Some(DaemonError::new(kind, code, message, retryable))
 }
 
+/// Resolve an optional CLI workspace selector path against the CLI working
+/// directory so the daemon never interprets a relative path against its own
+/// cwd. Empty values stay absent so selector-exclusivity checks apply.
+fn resolve_cli_workspace_selector_path(
+    command: &str,
+    path: Option<std::path::PathBuf>,
+) -> Result<Option<std::path::PathBuf>> {
+    let path = match path {
+        Some(path) if !path.as_os_str().is_empty() => path,
+        _ => return Ok(None),
+    };
+    let resolved = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .with_context(|| format!("resolve {command} path from the CLI working directory"))?
+            .join(path)
+    };
+    Ok(Some(resolved))
+}
+
 async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands) -> Result<()> {
     let caller = control_caller()?;
     let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
@@ -7456,6 +7477,7 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
             output,
         } => {
             let agent = cli_target_agent(config, agent)?;
+            let resolved_path = resolve_cli_workspace_selector_path("workspace switch", path)?;
             let request = holon::client::wire::SwitchWorkspaceRequest {
                 workspace_id: workspace_id
                     .clone()
@@ -7463,7 +7485,7 @@ async fn handle_workspace_command(config: &AppConfig, command: WorkspaceCommands
                 execution_root_id: execution_root_id
                     .clone()
                     .filter(|value| !value.trim().is_empty()),
-                path: path
+                path: resolved_path
                     .as_ref()
                     .map(|path| path.display().to_string())
                     .filter(|value| !value.trim().is_empty()),
@@ -7555,13 +7577,14 @@ async fn handle_worktree_command(
             output,
         } => {
             let agent = cli_target_agent(config, agent)?;
+            let resolved_path = resolve_cli_workspace_selector_path("worktree remove", path)?;
             ensure_exactly_one_selector(
                 "worktree remove",
-                &[execution_root_id.is_some(), path.is_some()],
+                &[execution_root_id.is_some(), resolved_path.is_some()],
             )?;
             let request = holon::client::wire::RemoveWorktreeRequest {
                 execution_root_id,
-                path: path.map(|path| path.display().to_string()),
+                path: resolved_path.map(|path| path.display().to_string()),
                 return_to,
                 branch_policy: branch_policy.map(|policy| match policy {
                     holon::cli::RemoveWorktreeBranchPolicyArg::Keep => {
