@@ -72,9 +72,10 @@ jobs:
         env:
           ACP_NIGHTLY_PREPARE_DIR: ${{ steps.download.outputs.directory }}
         run: python3 scripts/acp_nightly.py toolchain
-      # Exact-key restore of third-party dependencies only. A miss, an
-      # unavailable cache service or an incomplete restore is discarded by
-      # the build step, which then compiles cold.
+      # Exact-key restore of third-party dependencies only, into a directory
+      # no build reads. The build step links an exact, complete restore into
+      # its view; a miss, an unavailable cache service or an incomplete
+      # restore never leaves that directory and it compiles cold.
       - name: Restore the ACP nightly Rust dependency cache
         if: steps.toolchain.outcome == 'success' && steps.toolchain.outputs.cache_key != ''
         id: cache
@@ -82,12 +83,12 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/debug/deps
-            target/debug/build
-            target/debug/.fingerprint
-            target/acp-nightly-cache.json
+            target/acp-nightly-restore/registry
+            target/acp-nightly-restore/git
+            target/acp-nightly-restore/deps
+            target/acp-nightly-restore/build
+            target/acp-nightly-restore/.fingerprint
+            target/acp-nightly-restore/acp-nightly-cache.json
           key: ${{ steps.toolchain.outputs.cache_key }}
       - name: Build and discover the exact ACP smoke test
         if: steps.toolchain.outcome == 'success'
@@ -96,6 +97,7 @@ jobs:
           ACP_NIGHTLY_PREPARE_DIR: ${{ steps.download.outputs.directory }}
           ACP_NIGHTLY_CACHE_KEY: ${{ steps.toolchain.outputs.cache_key }}
           ACP_NIGHTLY_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          ACP_NIGHTLY_CACHE_DIR: ${{ github.workspace }}/target/acp-nightly-restore
         run: python3 scripts/acp_nightly.py build
       # Saved only after the locked build and exact discovery succeed, before
       # the credential is injected, so an authentication FAIL still prewarms.

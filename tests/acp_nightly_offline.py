@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -468,30 +469,128 @@ def cache_contract(directory):
     for _, relative, size in manifest["files"]:
         assert ".." not in Path(relative).parts and type(size) is int and size > 0
 
-    # Exact and complete restore is the only hit.
-    for hit, restore_key in (("true", key), ("false", key), ("", key), ("true", "other")):
-        files, test = layout()
-        restored = nightly.cache_restore(restore_key, hit, root, home)
-        if (hit, restore_key) == ("true", key):
-            assert restored == (5, manifest["bytes"]) and test.exists()
-        else:
-            assert restored is None
-    files, test = layout()
-    (root / "target/debug/deps/libserde-0123456789abcdef.rlib").write_bytes(b"truncated")
-    with redirect_stderr(StringIO()):
-        assert nightly.cache_restore(key, "true", root, home) is None
-    assert not (root / "target/debug").exists() and not test.exists()
-    assert not (root / nightly.CACHE_MANIFEST).exists()
-    files, test = layout()
-    (home / ".cargo/registry/cache/index.crates.io-6f17d22bba15001f/serde-1.0.0.crate").unlink()
-    assert nightly.cache_restore(key, "true", root, home) is None and not (root / "target/debug").exists()
-    files, test = layout()
-    (root / nightly.CACHE_MANIFEST).write_text("[]")
-    assert nightly.cache_restore(key, "true", root, home) is None
+    # The build only sees an exact, complete restore, linked in from the area
+    # the restore action extracts into. Anything else stays a cold checkout.
+    area = root / nightly.CACHE_RESTORE_DIR
+    serde = "deps/libserde-0123456789abcdef.rlib"
+    crate = "registry/cache/index.crates.io-6f17d22bba15001f/serde-1.0.0.crate"
+    staged = {("root", "target/debug/" + serde): serde,
+              ("root", "target/debug/build/serde-0123456789abcdef/out/output"): "build/serde-0123456789abcdef/out/output",
+              ("root", "target/debug/.fingerprint/serde-0123456789abcdef/dep-lib-serde"): ".fingerprint/serde-0123456789abcdef/dep-lib-serde",
+              ("home", ".cargo/" + crate): crate,
+              ("home", ".cargo/git/checkouts/repo-0123456789abcdef/0123456/src/lib.rs"): "git/checkouts/repo-0123456789abcdef/0123456/src/lib.rs"}
 
-    # A miss never touches a checkout: nothing was restored, so nothing is partial.
-    files, test = layout()
-    assert nightly.cache_restore("", "", root, home) is None and test.exists()
+    def visible():
+        # Everything cargo could read: third-party artifacts, registry and git.
+        return {f"{label}/{path.relative_to(base)}": path.read_bytes()
+                for label, base in (("root", root / "target/debug"), ("home", home / ".cargo"))
+                if base.exists() for path in base.rglob("*") if path.is_file()}
+
+    def cold():
+        shutil.rmtree(root / "target", ignore_errors=True)
+        shutil.rmtree(home / ".cargo", ignore_errors=True)
+        (root / "target/debug/incremental").mkdir(parents=True)
+        (root / "target/debug/incremental/scratch").write_bytes(b"never cached")
+        (home / ".cargo/bin").mkdir(parents=True)
+        (home / ".cargo/bin/cargo").write_bytes(b"runner image cargo")
+        (home / ".cargo" / crate).parent.mkdir(parents=True)
+        (home / ".cargo" / crate).write_bytes(b"runner image crate")
+        assert not area.exists()
+
+    def extracted(text=saved_manifest[0]):
+        manifest = json.loads(text)
+        for entry, relative in staged.items():
+            content = files[root.joinpath(*entry[1].split("/"))] if entry[0] == "root" else files[home.joinpath(*entry[1].split("/"))]
+            (area / relative).parent.mkdir(parents=True, exist_ok=True)
+            (area / relative).write_bytes(content)
+        (area / nightly.CACHE_MANIFEST.split("/")[1]).write_text(text)
+        return manifest
+
+    sentinels = {"root/incremental/scratch": b"never cached", "home/bin/cargo": b"runner image cargo",
+                 "home/" + crate: b"runner image crate"}
+    hot = {**sentinels, "root/" + serde: b"third-party dependency",
+           "root/build/serde-0123456789abcdef/out/output": b"dependency build script",
+           "root/.fingerprint/serde-0123456789abcdef/dep-lib-serde": b"{}",
+           "home/" + crate: b"crate", "home/git/checkouts/repo-0123456789abcdef/0123456/src/lib.rs": b"git dependency"}
+    third_party = set(hot) - set(sentinels)
+
+    def restore(hit="true", restore_key=key, staging=str(area)):
+        return nightly.cache_restore(restore_key, hit, staging, root, home)
+
+    # A normal empty miss and an unavailable cache service leave the checkout alone.
+    for hit in ("", "false", None):
+        cold()
+        assert restore(hit) is None and visible() == sentinels and (root / "Cargo.lock").read_bytes() == b"fixture lock"
+    # Files the action extracted without reporting a hit are never linked in.
+    cold()
+    extracted()
+    assert restore("") is None and visible() == sentinels
+
+    # A complete hot hit is the only case the build can see third-party content.
+    cold()
+    (root / "target/debug" / serde).parent.mkdir(parents=True)
+    (root / "target/debug" / serde).write_bytes(b"stale artifact from the image")
+    manifest = extracted()
+    assert restore() == (5, manifest["bytes"]) and visible() == hot and not area.exists()
+
+    # Interrupted or foreign restores: no third-party artifact, registry or git
+    # file reaches the build, and the restore area is discarded.
+    partial = {
+        "missing artifact": lambda: (area / serde).unlink(),
+        "truncated artifact": lambda: (area / serde).write_bytes(b"truncated"),
+        "larger artifact": lambda: (area / serde).write_bytes(b"third-party dependency plus"),
+        "missing crate": lambda: (area / crate).unlink(),
+        "missing git source": lambda: (area / staged[("home", ".cargo/git/checkouts/repo-0123456789abcdef/0123456/src/lib.rs")]).unlink(),
+        "unlisted leftover": lambda: (area / "deps/librogue-0123456789abcdef.rlib").write_bytes(b"unverified"),
+        "symlinked entry": lambda: ((area / serde).unlink(), (area / serde).symlink_to(root / "Cargo.lock")),
+        "missing manifest": lambda: (area / "acp-nightly-cache.json").unlink(),
+        "malformed manifest": lambda: (area / "acp-nightly-cache.json").write_text("{"),
+        "empty manifest": lambda: (area / "acp-nightly-cache.json").write_text(nightly.render({"key": key, "files": [], "bytes": 0})),
+        "wrong key": lambda: (area / "acp-nightly-cache.json").write_text(nightly.render({"key": "acp-nightly-rust-deps-v1-other", "files": manifest["files"], "bytes": manifest["bytes"]})),
+        "escaping entry": lambda: (area / "acp-nightly-cache.json").write_text(nightly.render({"key": key, "files": [["root", "target/debug/../Cargo.lock", 12], *manifest["files"]], "bytes": manifest["bytes"] + 12})),
+    }
+    for name, mutate in partial.items():
+        cold()
+        extracted()
+        mutate()
+        assert restore() is None, name
+        assert visible() == sentinels and not area.exists() and (root / "Cargo.lock").read_bytes() == b"fixture lock", name
+    cold()
+    (area / serde).parent.mkdir(parents=True)
+    (area / serde).write_bytes(b"third-party dependency")
+    assert restore() is None and visible() == sentinels and not area.exists()
+
+    # Isolation that cannot be confirmed fails explicitly and deletes nothing.
+    cold()
+    extracted()
+    (root / "target/debug/deps").mkdir(parents=True)
+    (root / "target/debug/deps/unknown").write_bytes(b"unverified content in the build's view")
+    before = visible()
+    for staging in ("", str(root), str(root / "target/debug"), None):
+        try:
+            restore(staging=staging)
+        except nightly.CheckFailure as exc:
+            assert exc.diagnostic == {"kind": "cache_restore_unisolated"}
+        else:
+            raise AssertionError("expected an isolation failure")
+        assert visible() == before and area.exists()
+    # A failed publication is neither clean nor complete.
+    cold()
+    extracted()
+    with patch.object(nightly, "cache_link", side_effect=OSError(errno.ENOSPC, "no space", str(root))):
+        try:
+            restore()
+        except nightly.CheckFailure as exc:
+            assert exc.diagnostic == {"kind": "cache_restore_failed", "errno": errno.ENOSPC}
+        else:
+            raise AssertionError("expected a restore failure")
+    # A cross-device restore area falls back to a copy.
+    cold()
+    extracted()
+    with patch.object(nightly.os, "link", side_effect=OSError(errno.EXDEV, "cross-device", str(area))), \
+            redirect_stderr(StringIO()):
+        assert restore() == (5, manifest["bytes"]) and visible() == hot
+    cold()
 
     # Cache problems keep the discovered test and never produce a verdict.
     for failure in (nightly.CheckFailure({"kind": "command_exit", "returncode": 101}),
@@ -514,9 +613,11 @@ def cache_contract(directory):
     output = directory / "cache-output"
     held = scratch / "held"
     held.write_bytes(b"#!discovered test executable")
+    unisolated = str(directory / "elsewhere")
+    restore_dir = str(root / nightly.CACHE_RESTORE_DIR)
     with patch.dict(os.environ, {
         "PATH": str(directory), "HOME": str(directory), "GITHUB_STEP_SUMMARY": str(directory / "summary"),
-        "GITHUB_OUTPUT": str(output), "ACP_NIGHTLY_CACHE_KEY": key,
+        "GITHUB_OUTPUT": str(output), "ACP_NIGHTLY_CACHE_KEY": key, nightly.CACHE_DIR_ENV: restore_dir,
     }, clear=True):
         # (restore output, cache state, save outcome, expects a save step)
         for hit, restored, outcome, expected in (
@@ -532,7 +633,7 @@ def cache_contract(directory):
                     redirect_stderr(StringIO()) as stderr:
                 assert nightly.prepare(SHA, "build", work) == 0
             build.assert_called_once()
-            assert restore.call_args.args == (key, hit)
+            assert restore.call_args.args == (key, hit, restore_dir)
             assert save.call_args.args == (key, held, work)
             assert output.read_text() == ("cacheable=true\n" if expected else "") + "ready=true\n"
             assert (work / "test").read_text() == str(held)
@@ -542,6 +643,36 @@ def cache_contract(directory):
                 "key": key, "hit": restored is not None, "files": 5 if restored else None,
                 "bytes": 100 if restored else None, "elapsed_ms": json.loads(events[0][1])["elapsed_ms"],
             }
+
+        # A restore whose isolation is unknown, a failed build and a failed
+        # discovery never save and never leave a test for the smoke step.
+        listed = f"{nightly.TEST}: test\n".encode()
+        real_restore = nightly.cache_restore
+
+    def restore_in(key_, hit_, staging_):
+        return real_restore(key_, hit_, staging_, root, home)
+
+    for label, hit, cache_dir, built, found, kind in (
+            ("unisolated", "true", unisolated, held, listed, "cache_restore_unisolated"),
+            ("no restore directory", "true", "", held, listed, "cache_restore_unisolated"),
+            ("build failure", "true", restore_dir, nightly.CheckFailure({"kind": "command_exit"}), listed, "command_exit"),
+            ("discovery mismatch", "true", restore_dir, held, b"", "test_count_mismatch"),
+        ):
+            output.write_text("")
+            (work / "test").unlink(missing_ok=True)
+            with patch.object(nightly, "cache_restore", restore_in), patch.dict(os.environ, {"ACP_NIGHTLY_CACHE_HIT": hit, nightly.CACHE_DIR_ENV: cache_dir}), \
+                    patch.object(nightly, "compiled_test", side_effect=built if isinstance(built, Exception) else None,
+                                 return_value=built) as build, \
+                    patch.object(nightly, "cache_prepare_save") as save, \
+                    patch.object(nightly, "check", return_value=SimpleNamespace(stdout=found)), \
+                    patch.object(nightly, "run_probe") as probe, redirect_stdout(StringIO()) as stdout, \
+                    redirect_stderr(StringIO()):
+                assert nightly.prepare(SHA, "build", work) == 1, label
+            failure = json.loads(stdout.getvalue())
+            assert (failure["failure"], failure["verdict"], failure["model_calls"]) == ({"kind": kind}, "FAIL", 0), (label, failure)
+            save.assert_not_called() and probe.assert_not_called()
+            assert output.read_text() == "" and not (work / "test").exists(), label
+            assert build.call_count == (0 if kind == "cache_restore_unisolated" else 1), label
     assert not (directory / "summary").exists()
 
     # A cross-device scratch directory falls back to a copy, never a save.
@@ -608,11 +739,20 @@ def workflow_contract(directory):
         assert "ACP_NIGHTLY_PREPARE_DIR: ${{ steps.download.outputs.directory }}" in step
     action = f"actions/cache/{{}}@{nightly.CACHE_ACTION_SHA} # v4.3.0"
     paths = "".join(f"            {path}\n" for path in nightly.CACHE_PATHS)
+    staging = "".join(f"            {path}\n" for path in nightly.CACHE_RESTORE_PATHS)
     key = "          key: ${{ steps.toolchain.outputs.cache_key }}\n"
     assert ("if: steps.toolchain.outcome == 'success' && steps.toolchain.outputs.cache_key != ''\n"
             "        id: cache\n        continue-on-error: true\n"
             f"        uses: {action.format('restore')}\n        with:\n          path: |\n"
-            + paths + key) in restore
+            + staging + key) in restore
+    # The restore extracts where no build reads; only the build step links a
+    # verified restore into the checkout and the Cargo directories.
+    assert nightly.CACHE_RESTORE_PATHS == tuple(f"target/acp-nightly-restore/{name}" for name in (
+        "registry", "git", "deps", "build", ".fingerprint", "acp-nightly-cache.json"))
+    # The save still archives the build's own directories.
+    assert "~/.cargo/registry" in paths and "target/debug/deps" in paths
+    assert "target/debug" not in restore and "~/" not in restore and nightly.CACHE_RESTORE_DIR not in save
+    assert f"\n          {nightly.CACHE_DIR_ENV}: ${{{{ github.workspace }}}}/{nightly.CACHE_RESTORE_DIR}\n" in build
     assert "restore-keys" not in workflow and "secret" not in restore + save
     assert ("if: steps.build.outputs.ready == 'true' && steps.build.outputs.cacheable == 'true' "
             "&& steps.cache.outputs.cache-hit != 'true'\n        continue-on-error: true\n"
@@ -713,7 +853,7 @@ def exercise(directory):
     build_contract(directory)
     print("build: safe silent/noisy heartbeats, single libtest selection and both deadlines: OK")
     cache_contract(directory / "cache")
-    print("cache: keyed by toolchain, config and lock file; exact complete hit, cold fallback and no verdict: OK")
+    print("cache: keyed by toolchain, config and lock file; isolated exact complete hit, clean cold fallback on any unverified restore and no verdict: OK")
     workflow_contract(directory)
     print("workflow guards, credential boundary and Jobs API stage evidence without logs: OK")
 

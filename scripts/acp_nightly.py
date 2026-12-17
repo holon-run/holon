@@ -67,6 +67,14 @@ CACHE_PATHS = (
     "target/debug/.fingerprint", "target/acp-nightly-cache.json",
 )
 CACHE_MANIFEST = "target/acp-nightly-cache.json"
+# The restore action extracts into a directory no build reads. Only an exact,
+# complete restore is linked from there into the build's view; anything else
+# never leaves it, so a miss or a partial restore builds cold without deleting
+# anything in the checkout or the shared Cargo directories.
+CACHE_RESTORE_DIR = "target/acp-nightly-restore"
+CACHE_ENTRIES = ("registry", "git", "deps", "build", ".fingerprint", "acp-nightly-cache.json")
+CACHE_RESTORE_PATHS = tuple(f"{CACHE_RESTORE_DIR}/{name}" for name in CACHE_ENTRIES)
+CACHE_DIR_ENV = "ACP_NIGHTLY_CACHE_DIR"
 CACHE_ENV = ("ACP_NIGHTLY_CACHE_KEY", "ACP_NIGHTLY_CACHE_HIT")
 DEP_HASH = r"[0-9a-f]{16}"
 CRATE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -451,32 +459,79 @@ def cache_base(prefix, root, home):
     raise ValueError("unknown manifest prefix")
 
 
-def cache_restore(key, hit, root=ROOT, home=None):
-    """Return (files, bytes) of an exact, complete restore; otherwise None."""
-    manifest = root / CACHE_MANIFEST
-    if hit != "true" or not manifest.is_file():
-        # Nothing was restored, so there is nothing partial to execute.
-        return None
+def cache_staged(prefix, relative, area):
+    # The restore area holds each cached directory at its top level.
+    for name, base in (("deps", "target/debug/deps"), ("build", "target/debug/build"),
+                       (".fingerprint", "target/debug/.fingerprint")):
+        if prefix == "root" and relative.startswith(base + "/"):
+            return area / name / relative.removeprefix(base + "/")
+    for name, base in (("registry", ".cargo/registry"), ("git", ".cargo/git")):
+        if prefix == "home" and relative.startswith(base + "/"):
+            return area / name / relative.removeprefix(base + "/")
+    return None
+
+
+def cache_link(source, target):
+    # Publish one verified file atomically; a failed link falls back to a copy.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".acp-nightly-partial")
     try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-        count = total = 0
-        if data["key"] != key or not key or not isinstance(data["files"], list):
-            raise ValueError("foreign manifest")
-        for prefix, relative, size in data["files"]:
-            path = cache_base(prefix, root, home) / relative
-            if (".." in Path(relative).parts or type(size) is not int
-                    or not path.is_file() or path.stat().st_size != size):
-                raise ValueError("incomplete restore")
-            count += 1
-            total += size
-    except (ValueError, TypeError, KeyError, AttributeError, OSError, RecursionError):
         try:
-            manifest.unlink(missing_ok=True)
+            os.link(source, partial)
+        except OSError:
+            shutil.copy2(source, partial)
+        os.replace(partial, target)
+    except BaseException:
+        try:
+            partial.unlink(missing_ok=True)
         except OSError:
             pass
-        shutil.rmtree(root / "target/debug", ignore_errors=True)
+        raise
+
+
+def cache_restore(key, hit, staging, root=ROOT, home=None):
+    """Link an exact, complete restore into the build's view.
+
+    Return (files, bytes) only when every restored file is listed in the
+    manifest with this key and the right size. Anything else stays in the
+    restore area, which is then discarded; nothing is removed elsewhere.
+    """
+    if hit != "true":
+        # Nothing was restored, so there is nothing partial to execute.
         return None
-    return count, total
+    area = (root / CACHE_RESTORE_DIR).resolve()
+    if not staging or Path(staging).resolve() != area:
+        # Content may have landed where the build reads it and cannot be told
+        # apart from the checkout or the shared Cargo directories.
+        raise CheckFailure({"kind": "cache_restore_unisolated"})
+    manifest = area / Path(CACHE_MANIFEST).name
+    try:
+        verified = []
+        if manifest.is_file():
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            files = data["files"]
+            if data["key"] != key or not key or not isinstance(files, list) or not files:
+                raise ValueError("foreign manifest")
+            for prefix, relative, size in files:
+                path = cache_staged(prefix, relative, area)
+                if (path is None or ".." in Path(relative).parts or type(size) is not int
+                        or not path.is_file() or path.is_symlink() or path.stat().st_size != size):
+                    raise ValueError("incomplete restore")
+                verified.append((path, cache_base(prefix, root, home) / relative, size))
+        present = {Path(current) / name for current, _, names in os.walk(area) for name in names}
+        if not verified or present != {path for path, _, _ in verified} | {manifest}:
+            raise ValueError("incomplete restore")
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, RecursionError):
+        shutil.rmtree(area, ignore_errors=True)
+        return None
+    try:
+        for source, target, _ in verified:
+            cache_link(source, target)
+    except OSError as exc:
+        # Neither clean nor complete: never build, save or probe on it.
+        raise CheckFailure({"kind": "cache_restore_failed", "errno": exc.errno}) from None
+    shutil.rmtree(area, ignore_errors=True)
+    return len(verified), sum(size for _, _, size in verified)
 
 
 def local_packages(root):
@@ -633,7 +688,8 @@ def prepare(sha, command, scratch=None):
                 key = key if key.startswith(CACHE_PREFIX) else ""
                 stage = "cache_restore"
                 started = time.monotonic()
-                restored = cache_restore(key, os.environ.get("ACP_NIGHTLY_CACHE_HIT"))
+                restored = cache_restore(key, os.environ.get("ACP_NIGHTLY_CACHE_HIT"),
+                                         os.environ.get(CACHE_DIR_ENV, ""))
                 cache_progress("restore", key=key or None, hit=restored is not None,
                                files=None if restored is None else restored[0],
                                bytes=None if restored is None else restored[1],
