@@ -1800,7 +1800,10 @@ struct ResolvedProfile {
     spec: AcpHarnessSpec,
     role: Option<String>,
     session_options: holon_acp::harness::SessionOptions,
-    env: BTreeMap<String, String>,
+    /// Allowlisted environment variables forwarded from the host process.
+    host_env: BTreeMap<String, String>,
+    /// Explicit environment overrides declared on `runtime.acp.profiles.<name>.env`.
+    profile_env: BTreeMap<String, String>,
     sandbox: SandboxMode,
     permission_mode: AcpPermissionMode,
     interaction_timeout: Duration,
@@ -1842,6 +1845,15 @@ fn resolve_profile(
     config: &crate::config::AcpConfigFile,
     binding: &AcpDriverBinding,
     execution: &EffectiveExecution,
+) -> Result<ResolvedProfile> {
+    resolve_profile_with_host_env(config, binding, execution, &current_process_env())
+}
+
+fn resolve_profile_with_host_env(
+    config: &crate::config::AcpConfigFile,
+    binding: &AcpDriverBinding,
+    execution: &EffectiveExecution,
+    process_env: &BTreeMap<String, String>,
 ) -> Result<ResolvedProfile> {
     let registry = holon_acp::AcpHarnessRegistry::with_builtin_profiles();
     let mut spec = registry
@@ -1894,12 +1906,10 @@ fn resolve_profile(
         None => default_sandbox_mode(&binding.profile, execution),
     };
 
-    let mut env = spec.filter_env(&current_process_env());
-    if let Some(overrides) = overrides.and_then(|profile| profile.env.as_ref()) {
-        for (name, value) in overrides {
-            env.insert(name.clone(), value.clone());
-        }
-    }
+    let host_env = spec.filter_env(process_env);
+    let profile_env = overrides
+        .and_then(|profile| profile.env.clone())
+        .unwrap_or_default();
 
     let permission_mode =
         AcpPermissionMode::parse(overrides.and_then(|profile| profile.permission_mode.as_deref()))?;
@@ -1943,7 +1953,8 @@ fn resolve_profile(
         spec,
         role,
         session_options,
-        env,
+        host_env,
+        profile_env,
         sandbox,
         permission_mode,
         interaction_timeout,
@@ -1996,11 +2007,39 @@ fn current_process_env() -> BTreeMap<String, String> {
     std::env::vars().collect()
 }
 
-/// The host environment the harness process receives.
-fn harness_env(env: &BTreeMap<String, String>) -> Vec<(String, String)> {
-    env.iter()
+/// Merge allowlisted host env and explicit profile overrides.
+///
+/// For agent-scoped ACP harness launches (`strip_host_temp = true`), host temp
+/// keys (`TMPDIR`, `TMP`, `TEMP`) are never inherited; explicit profile
+/// overrides still win per key, and missing keys receive `<agent_home>/tmp`.
+fn merge_profile_env(
+    host_env: &BTreeMap<String, String>,
+    profile_env: &BTreeMap<String, String>,
+    strip_host_temp: bool,
+    windows: bool,
+) -> Vec<(String, String)> {
+    let mut merged: Vec<(String, String)> = host_env
+        .iter()
+        .filter(|(name, _)| {
+            if strip_host_temp && crate::private_temp_dir::is_temp_env_key(name) {
+                return false;
+            }
+            !profile_env.keys().any(|override_key| {
+                if windows {
+                    override_key.eq_ignore_ascii_case(name)
+                } else {
+                    override_key == *name
+                }
+            })
+        })
         .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+        .collect();
+    merged.extend(
+        profile_env
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone())),
+    );
+    merged
 }
 
 /// Base system variables a cleared Windows environment still needs.
@@ -2089,14 +2128,34 @@ impl AcpControlEnv {
 ///
 /// The result replaces the host environment entirely; any stray `HOLON_*`
 /// entries from profile overrides are stripped before the runtime injects the
-/// exact non-sensitive control-plane identity for this agent and turn. On
-/// Windows, base system variables required by `CreateProcess` are preserved.
+/// exact non-sensitive control-plane identity for this agent and turn. Host
+/// temporary-directory variables are not inherited: explicit profile overrides
+/// take precedence per key, and missing platform temp keys receive the safely
+/// prepared `<agent_home>/tmp` directory (#5515). On Windows, base system
+/// variables required by `CreateProcess` are preserved.
 fn harness_launch_env(
-    mut env: Vec<(String, String)>,
+    host_env: &BTreeMap<String, String>,
+    profile_env: &BTreeMap<String, String>,
     control_env: &AcpControlEnv,
 ) -> Result<Vec<(String, String)>> {
+    harness_launch_env_for_platform(host_env, profile_env, control_env, cfg!(windows))
+}
+
+fn harness_launch_env_for_platform(
+    host_env: &BTreeMap<String, String>,
+    profile_env: &BTreeMap<String, String>,
+    control_env: &AcpControlEnv,
+    windows: bool,
+) -> Result<Vec<(String, String)>> {
+    let mut env = merge_profile_env(host_env, profile_env, true, windows);
     env.retain(|(name, _)| !is_holon_env_key(name));
     env.extend(control_env.to_env_pairs()?);
+    crate::private_temp_dir::inject_agent_temp_env_for_platform(
+        &control_env.agent_home,
+        &mut env,
+        windows,
+    )
+    .context("failed to prepare agent temp directory for ACP harness")?;
     #[cfg(windows)]
     {
         for key in WINDOWS_SYSTEM_ENV {
@@ -2205,7 +2264,15 @@ fn launch_request(
         disable_telemetry: profile.disable_telemetry,
         dangerously_skip_permissions: profile.dangerously_skip_permissions,
     };
-    Ok((request, harness_env(&profile.env)))
+    Ok((
+        request,
+        merge_profile_env(
+            &profile.host_env,
+            &profile.profile_env,
+            false,
+            cfg!(windows),
+        ),
+    ))
 }
 
 /// Whether a launch argument asks the harness to stop gating its own tool
@@ -2393,10 +2460,10 @@ async fn spawn_harness(
     gate: Arc<AcpPermissionGate>,
     control_env: &AcpControlEnv,
 ) -> Result<SpawnedHarness> {
-    let (request, env) = launch_request(profile, execution)?;
+    let (request, _probe_env) = launch_request(profile, execution)?;
     let launch = profile.spec.build_launch(&request);
     ensure_permission_gate_preserved(&launch, profile)?;
-    let env = harness_launch_env(env, control_env)?;
+    let env = harness_launch_env(&profile.host_env, &profile.profile_env, control_env)?;
 
     #[cfg(test)]
     if let Some(harness) = runtime.test_acp_harness(gate.clone(), env.clone()).await {
@@ -8139,3 +8206,6 @@ mod acp_driver_tests {
         );
     }
 }
+
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+mod temp_dir_tests;

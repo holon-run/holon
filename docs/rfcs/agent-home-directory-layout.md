@@ -22,6 +22,7 @@ agent_home/
   notes/
   work/
   skills/
+  tmp/
   .holon/
     state/
     ledger/
@@ -106,6 +107,7 @@ The visible top-level zone is agent-authored:
 - `notes/`
 - `work/`
 - `skills/`
+- `tmp/`
 
 The hidden `.holon/` zone is runtime-owned:
 
@@ -241,6 +243,65 @@ It may contain copied skills, linked skills, or skill references, depending on
 the skill discovery implementation. The important contract is that these
 skills are scoped to the agent identity rather than user-global or
 workspace-wide.
+
+### `tmp/`
+
+`agent_home/tmp/` is the agent-private default temporary directory for child
+processes launched on behalf of that agent (`#5515`):
+
+- **Execution surfaces:** `ExecCommand` (including PTY), every item of
+  `ExecCommandBatch`, and every new or rebuilt ACP harness process receive the
+  runtime-determined absolute path of `<agent_home>/tmp` as their default
+  temporary directory (`TMPDIR` on Unix; `TMPDIR`, `TMP`, and `TEMP` matched
+  per-key and case-insensitively on Windows). The value always comes from the
+  current agent's runtime `agent_home` (never from the workspace path or
+  child-provided variables), and only the child launch environment is modified
+  (never the host process).
+- **Pre-launch safety preparation:** Before spawning a process that will use
+  the default directory, the runtime ensures `<agent_home>/tmp` exists as a
+  real directory and tightens its mode to `0700` on Unix. Symlinks, Windows
+  reparse points (including directory junctions), and non-directories are
+  rejected without touching any external link target. If the directory cannot
+  be safely prepared, the runtime returns a diagnosable error, does not start
+  the process, and never falls back to the host system temp directory.
+- **Explicit overrides:** Inline shell assignments (for example
+  `TMPDIR=/tmp/my-short-tmp <cmd>`) and explicit `runtime.acp.profiles.<name>.env`
+  entries take precedence per key. The runtime does not create, change
+  permissions on, or clean up explicitly configured external temp directories.
+- **Long paths (`SUN_LEN`):** Valid long `<agent_home>/tmp` paths are injected
+  verbatim with no path-length warning and no automatic short-path fallback.
+  Tools that create deep Unix Domain Sockets inside `$TMPDIR` and hit the OS
+  `sun_path` limit (104 bytes on macOS / 108 bytes on Linux) must override
+  `TMPDIR` explicitly to a caller-managed short private directory:
+
+  ```sh
+  # Single shell command override
+  TMPDIR=/tmp/holon-short ssh-agent -s
+  ```
+
+  ```json
+  {
+    "runtime": {
+      "acp": {
+        "profiles": {
+          "antigravity": {
+            "env": {
+              "TMPDIR": "/tmp/holon-short"
+            }
+          }
+        }
+      }
+    }
+  }
+  ```
+
+- **Retention and long-lived agent disk risk:** Deleting an agent removes
+  `<agent_home>/tmp` with `agent_home`, and deletion archives exclude `tmp/`.
+  For long-lived agents, however, child tools or external ACP harnesses that
+  leak temporary files can still accumulate disk usage inside `<agent_home>/tmp`
+  until periodic lifecycle-aware cleanup is implemented (tracked in `#2838`).
+  This contract also does not guarantee that every third-party tool honors
+  `TMPDIR`/`TMP`/`TEMP`.
 
 ### `.holon/state/`
 

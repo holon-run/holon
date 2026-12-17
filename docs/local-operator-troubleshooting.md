@@ -442,6 +442,56 @@ Plan, subagent, and usage events are emitted once per turn when the turn
 settles. Within a long turn they are buffered, so treat them as turn-level
 snapshots rather than a live stream.
 
+### Agent temporary directories (`<agent_home>/tmp` and `TMPDIR`)
+
+`ExecCommand` (including PTY), `ExecCommandBatch`, and ACP harness subprocesses
+automatically default to `<agent_home>/tmp` (`TMPDIR` on Unix; `TMPDIR`, `TMP`,
+and `TEMP` on Windows) rather than the host system `/tmp`.
+
+- **Pre-launch failure (`agent_temp_dir_unavailable` or ACP temp directory error):**
+  Before launching a command or harness process that uses the default temp
+  directory, Holon verifies `<agent_home>/tmp` is a real private directory
+  (`0700` on Unix) and rejects symlinks, Windows reparse points, and
+  non-directories without falling back to `/tmp`. Inspect `ls -ld <agent_home>/tmp`
+  (or Windows reparse attributes), fix ownership/permissions or replace a
+  misplaced file/link with a real private directory, and retry.
+- **Unix Domain Socket path length errors (`SUN_LEN` 104/108 bytes):**
+  Holon injects valid long `<agent_home>/tmp` paths verbatim without warnings or
+  automatic fallback. If a tool (`ssh-agent`, test IPC sockets, browser helpers)
+  fails to bind a socket under `$TMPDIR`, override `TMPDIR` explicitly to a
+  short private directory you manage (Holon will not create, chmod, or clean
+  explicitly configured external directories):
+
+  ```sh
+  # Single shell command override
+  mkdir -m 0700 -p /tmp/holon-short
+  TMPDIR=/tmp/holon-short <command>
+  ```
+
+  ```json
+  {
+    "runtime": {
+      "acp": {
+        "profiles": {
+          "antigravity": {
+            "env": {
+              "TMPDIR": "/tmp/holon-short"
+            }
+          }
+        }
+      }
+    }
+  }
+  ```
+
+- **Disk growth on long-lived agents:**
+  Temporary agents remove `<agent_home>/tmp` when deleted, and deletion archives
+  exclude `tmp/`. Long-lived agents, however, can accumulate leaked temporary
+  files from external ACP harnesses or test commands under `<agent_home>/tmp`
+  until periodic lifecycle cleanup (`#2838`) is available. Inspect per-agent
+  usage with `du -sh "$HOLON_HOME"/agents/*/tmp` and clean stale files only
+  after confirming no active command or ACP turn is using them.
+
 ## Recommended Quick Paths
 
 If one prompt failed:

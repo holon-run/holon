@@ -56,6 +56,7 @@ pub mod onboarding;
 pub use holon_tui::operator_event;
 pub mod policy;
 pub use holon_tui::presentation;
+pub(crate) mod private_temp_dir;
 pub mod projection_eval;
 pub mod prompt;
 pub mod provider;
