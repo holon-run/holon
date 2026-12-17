@@ -1110,6 +1110,12 @@ export interface AgentConnectorToolSummary {
   outputSchema?: unknown;
 }
 
+export type AgentInboxSubscriptionStopReason =
+  | "retired_on_terminal"
+  | "expired"
+  | "authorization_revoked"
+  | "revoked";
+
 export interface AgentInboxSubscriptionSummary {
   bindingId: string;
   ownerAgentId: string;
@@ -1117,6 +1123,7 @@ export interface AgentInboxSubscriptionSummary {
   eventName: string;
   deliveryMode: string;
   status: "opening" | "active" | "paused" | "revoked" | "degraded";
+  stopReason: AgentInboxSubscriptionStopReason | null;
   generation: number;
   notifyPolicy: "coalesced" | "quiet";
   gapDetected: boolean;

@@ -262,7 +262,8 @@ impl Member {
                 &self.owner,
                 &self.id,
                 self.generation,
-                "retired: ttl expired",
+                Some(BindingStopReason::Expired),
+                None,
             )
             .await;
             return Err(CommitError::StopWorker);
@@ -439,7 +440,8 @@ async fn run(
                                     &m.owner,
                                     &m.id,
                                     m.generation,
-                                    "retired: terminal lifecycle event",
+                                    Some(BindingStopReason::RetiredOnTerminal),
+                                    None,
                                 )
                                 .await;
                                 continue;

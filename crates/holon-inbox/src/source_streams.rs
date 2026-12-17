@@ -1306,7 +1306,7 @@ impl InboxStore {
                     page.execute(
                         "UPDATE inbox_bindings
                          SET status = 'active', last_error = NULL,
-                             mcp_failure_kind = NULL, updated_at = ?2
+                             mcp_failure_kind = NULL, stop_reason = NULL, updated_at = ?2
                          WHERE binding_id = ?1",
                         params![key.binding.binding_id, stamped],
                     )?;
@@ -1326,7 +1326,7 @@ impl InboxStore {
                 tx.execute(
                     "UPDATE inbox_bindings
                      SET status = 'degraded', last_error = ?2,
-                         mcp_failure_kind = NULL, updated_at = ?3
+                         mcp_failure_kind = NULL, stop_reason = NULL, updated_at = ?3
                      WHERE binding_id = ?1",
                     params![key.binding.binding_id, reason, stamped],
                 )?;

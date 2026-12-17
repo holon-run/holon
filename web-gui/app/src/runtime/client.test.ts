@@ -2534,6 +2534,27 @@ describe("connector and credential control client methods", () => {
                 updated_at: "2026-12-13T10:00:00Z",
                 expires_at: null,
               },
+              {
+                binding_id: "mcp:retired",
+                owner_agent_id: "agent-a",
+                connector_id: "github",
+                event_name: "github.pr.activity",
+                arguments: {},
+                delivery_mode: "poll",
+                status: "paused",
+                stop_reason: "retired_on_terminal",
+                generation: 1,
+                notify_policy: "coalesced",
+                quiet_window_ms: 1000,
+                max_hold_ms: 5000,
+                retire_on_terminal: true,
+                gap_detected: false,
+                last_error: null,
+                remote_checkpoint: "cp-2",
+                created_at: "2026-12-13T09:00:00Z",
+                updated_at: "2026-12-13T10:05:00Z",
+                expires_at: null,
+              },
             ],
           }),
           { status: 200 },
@@ -2573,11 +2594,21 @@ describe("connector and credential control client methods", () => {
     expect((await client.removeAgentConnectorBinding("agent-a", "github")).unbound).toBe(true);
     expect((await client.syncAgentConnector("agent-a", "github"))[0].synced).toBe(true);
     expect((await client.listAgentConnectorTools("agent-a", "github"))[0].name).toBe("list_issues");
-    expect((await client.listAgentInboxSubscriptions("agent-a"))[0]).toMatchObject({
+    const subs = await client.listAgentInboxSubscriptions("agent-a");
+    expect(subs[0]).toMatchObject({
       bindingId: "mcp:abc",
       connectorId: "github",
       eventName: "pr_review",
       status: "active",
+      stopReason: null,
+    });
+    expect(subs[1]).toMatchObject({
+      bindingId: "mcp:retired",
+      connectorId: "github",
+      eventName: "github.pr.activity",
+      status: "paused",
+      stopReason: "retired_on_terminal",
+      lastError: null,
     });
   });
 

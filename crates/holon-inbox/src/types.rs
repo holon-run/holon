@@ -199,6 +199,35 @@ sql_enum!(BindingStatus {
     Revoked => "revoked",
     Degraded => "degraded",
 });
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingStopReason {
+    RetiredOnTerminal,
+    Expired,
+    AuthorizationRevoked,
+    Revoked,
+}
+
+impl BindingStopReason {
+    pub(crate) fn sql(self) -> &'static str {
+        match self {
+            Self::RetiredOnTerminal => "retired_on_terminal",
+            Self::Expired => "expired",
+            Self::AuthorizationRevoked => "authorization_revoked",
+            Self::Revoked => "revoked",
+        }
+    }
+
+    pub(crate) fn from_sql(value: &str) -> Option<Self> {
+        match value {
+            "retired_on_terminal" => Some(Self::RetiredOnTerminal),
+            "expired" => Some(Self::Expired),
+            "authorization_revoked" => Some(Self::AuthorizationRevoked),
+            "revoked" => Some(Self::Revoked),
+            _ => None,
+        }
+    }
+}
 sql_enum!(NotifyPolicy { Coalesced => "coalesced", Quiet => "quiet" });
 
 /// Typed worker evidence for the current degraded generation. Old or
@@ -238,6 +267,7 @@ pub struct McpSubscriptionDiagnosticRow {
     pub binding_id: String,
     pub generation: u64,
     pub status: BindingStatus,
+    pub stop_reason: Option<BindingStopReason>,
     pub config_json: Option<String>,
     pub has_checkpoint: bool,
     pub gap_detected: bool,
@@ -272,6 +302,7 @@ pub struct BindingSpec {
 pub struct InboxBinding {
     pub spec: BindingSpec,
     pub generation: u64,
+    pub stop_reason: Option<BindingStopReason>,
     pub remote_checkpoint: Option<String>,
     pub gap_detected: bool,
     pub last_error: Option<String>,
@@ -541,6 +572,8 @@ pub struct BindingHealth {
     pub kind: BindingKind,
     pub generation: u64,
     pub status: BindingStatus,
+    #[serde(default)]
+    pub stop_reason: Option<BindingStopReason>,
     pub gap_detected: bool,
     pub last_error: Option<String>,
 }

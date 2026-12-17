@@ -4,10 +4,14 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import "../../i18n";
-import type { RuntimeConnection } from "../../runtime/types";
+import type { AgentInboxSubscriptionSummary, RuntimeConnection } from "../../runtime/types";
 import {
   AgentConnectorManagerPanel,
+  AgentConnectorsOverviewSection,
   classifyAgentConnectorBinding,
+  isNormalStoppedSubscription,
+  isSubscriptionDegradedOrError,
+  shouldCollapseSubscriptionToHistory,
   subscriptionStatusTone,
 } from "./AgentConnectorManagerPanel";
 
@@ -129,6 +133,65 @@ describe("AgentConnectorManagerPanel", () => {
     expect(subscriptionStatusTone("active")).toBe("success");
     expect(subscriptionStatusTone("degraded")).toBe("danger");
     expect(subscriptionStatusTone("paused")).toBe("warning");
+    expect(subscriptionStatusTone("paused", "retired_on_terminal")).toBe("muted");
+    expect(subscriptionStatusTone("paused", "expired")).toBe("muted");
+    expect(subscriptionStatusTone("paused", "authorization_revoked")).toBe("danger");
+    expect(subscriptionStatusTone("revoked", "revoked")).toBe("muted");
+    expect(subscriptionStatusTone("revoked")).toBe("muted");
+
+    const baseSub: AgentInboxSubscriptionSummary = {
+      bindingId: "sub-base",
+      ownerAgentId: "agent-1",
+      connectorId: "github",
+      eventName: "github.pr.activity",
+      deliveryMode: "poll",
+      status: "active",
+      stopReason: null,
+      generation: 1,
+      notifyPolicy: "coalesced",
+      gapDetected: false,
+      lastError: null,
+      remoteCheckpoint: null,
+      createdAt: "2026-12-13T00:00:00Z",
+      updatedAt: "2026-12-13T00:10:00Z",
+      expiresAt: null,
+    };
+
+    // Normal stopped items are not issues and collapse unless gapDetected is set.
+    for (const sub of [
+      { ...baseSub, status: "paused" as const, stopReason: "retired_on_terminal" as const },
+      { ...baseSub, status: "paused" as const, stopReason: "expired" as const },
+      { ...baseSub, status: "revoked" as const, stopReason: "revoked" as const },
+      { ...baseSub, status: "revoked" as const, stopReason: null },
+    ]) {
+      expect(isNormalStoppedSubscription(sub)).toBe(true);
+      expect(isSubscriptionDegradedOrError(sub)).toBe(false);
+      expect(shouldCollapseSubscriptionToHistory(sub)).toBe(true);
+      expect(shouldCollapseSubscriptionToHistory({ ...sub, gapDetected: true })).toBe(false);
+    }
+
+    // Authorization revoked, degraded, and unknown paused with error are issues and stay visible.
+    for (const sub of [
+      { ...baseSub, status: "paused" as const, stopReason: "authorization_revoked" as const },
+      {
+        ...baseSub,
+        status: "paused" as const,
+        stopReason: "authorization_revoked" as const,
+        lastError: "revoked: grant removed or installation unavailable",
+      },
+      { ...baseSub, status: "degraded" as const, lastError: "HTTP 503" },
+      // Frontend must NOT parse lastError strings to guess retirement when stopReason is null.
+      {
+        ...baseSub,
+        status: "paused" as const,
+        stopReason: null,
+        lastError: "retired: terminal lifecycle event",
+      },
+    ]) {
+      expect(isNormalStoppedSubscription(sub)).toBe(false);
+      expect(isSubscriptionDegradedOrError(sub)).toBe(true);
+      expect(shouldCollapseSubscriptionToHistory(sub)).toBe(false);
+    }
 
     const cls = classifyAgentConnectorBinding("agent-1", {
       instance: {} as never,
@@ -463,6 +526,286 @@ describe("AgentConnectorManagerPanel", () => {
     } finally {
       await act(async () => root.unmount());
       container.remove();
+    }
+  });
+
+  it("unifies degradedCount, hasSubError, error icons, collapsible history, and independent alerts across mixed subscriptions", async () => {
+    const mixedSubs = [
+      // Connector 1 ("github-clean"): only active + normal stopped history (plus one normal retired WITH gap)
+      {
+        binding_id: "sub-active",
+        owner_agent_id: "agent-1",
+        connector_id: "github-clean",
+        event_name: "github.pr.active",
+        delivery_mode: "poll",
+        status: "active",
+        stop_reason: null,
+        generation: 1,
+        notify_policy: "coalesced",
+        gap_detected: false,
+        last_error: null,
+        remote_checkpoint: "c-1",
+        created_at: "2026-12-13T00:00:00Z",
+        updated_at: "2026-12-13T00:10:00Z",
+        expires_at: null,
+      },
+      {
+        binding_id: "sub-retired",
+        owner_agent_id: "agent-1",
+        connector_id: "github-clean",
+        event_name: "github.pr.terminal_done",
+        delivery_mode: "poll",
+        status: "paused",
+        stop_reason: "retired_on_terminal",
+        generation: 1,
+        notify_policy: "coalesced",
+        gap_detected: false,
+        last_error: null,
+        remote_checkpoint: "c-2",
+        created_at: "2026-12-13T00:00:00Z",
+        updated_at: "2026-12-13T00:11:00Z",
+        expires_at: null,
+      },
+      {
+        binding_id: "sub-expired",
+        owner_agent_id: "agent-1",
+        connector_id: "github-clean",
+        event_name: "github.pr.expired",
+        delivery_mode: "poll",
+        status: "paused",
+        stop_reason: "expired",
+        generation: 1,
+        notify_policy: "coalesced",
+        gap_detected: false,
+        last_error: null,
+        remote_checkpoint: null,
+        created_at: "2026-12-13T00:00:00Z",
+        updated_at: "2026-12-13T00:12:00Z",
+        expires_at: "2026-12-13T00:12:00Z",
+      },
+      {
+        binding_id: "sub-revoked",
+        owner_agent_id: "agent-1",
+        connector_id: "github-clean",
+        event_name: "github.pr.removed",
+        delivery_mode: "poll",
+        status: "revoked",
+        stop_reason: "revoked",
+        generation: 2,
+        notify_policy: "coalesced",
+        gap_detected: false,
+        last_error: null,
+        remote_checkpoint: null,
+        created_at: "2026-12-13T00:00:00Z",
+        updated_at: "2026-12-13T00:13:00Z",
+        expires_at: null,
+      },
+      {
+        binding_id: "sub-legacy-revoked",
+        owner_agent_id: "agent-1",
+        connector_id: "github-clean",
+        event_name: "github.pr.legacy_removed",
+        delivery_mode: "poll",
+        status: "revoked",
+        stop_reason: null,
+        generation: 2,
+        notify_policy: "coalesced",
+        gap_detected: false,
+        last_error: null,
+        remote_checkpoint: null,
+        created_at: "2026-12-13T00:00:00Z",
+        updated_at: "2026-12-13T00:14:00Z",
+        expires_at: null,
+      },
+      {
+        binding_id: "sub-retired-with-gap",
+        owner_agent_id: "agent-1",
+        connector_id: "github-clean",
+        event_name: "github.pr.retired_gap",
+        delivery_mode: "poll",
+        status: "paused",
+        stop_reason: "retired_on_terminal",
+        generation: 1,
+        notify_policy: "coalesced",
+        gap_detected: true,
+        last_error: null,
+        remote_checkpoint: "c-gap",
+        created_at: "2026-12-13T00:00:00Z",
+        updated_at: "2026-12-13T00:15:00Z",
+        expires_at: null,
+      },
+      // Connector 2 ("github-alert"): authorization_revoked + real degraded error
+      {
+        binding_id: "sub-auth-revoked",
+        owner_agent_id: "agent-1",
+        connector_id: "github-alert",
+        event_name: "github.pr.auth_revoked",
+        delivery_mode: "poll",
+        status: "paused",
+        stop_reason: "authorization_revoked",
+        generation: 1,
+        notify_policy: "coalesced",
+        gap_detected: false,
+        last_error: "revoked: grant removed or installation unavailable",
+        remote_checkpoint: null,
+        created_at: "2026-12-13T00:00:00Z",
+        updated_at: "2026-12-13T00:16:00Z",
+        expires_at: null,
+      },
+      {
+        binding_id: "sub-degraded",
+        owner_agent_id: "agent-1",
+        connector_id: "github-alert",
+        event_name: "github.pr.degraded",
+        delivery_mode: "stream",
+        status: "degraded",
+        stop_reason: null,
+        generation: 1,
+        notify_policy: "coalesced",
+        gap_detected: false,
+        last_error: "HTTP 503 upstream failure",
+        remote_checkpoint: null,
+        created_at: "2026-12-13T00:00:00Z",
+        updated_at: "2026-12-13T00:17:00Z",
+        expires_at: null,
+      },
+    ];
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/control/agents/agent-1/connectors")) {
+        return Promise.resolve(
+          jsonResponse({
+            agent_id: "agent-1",
+            items: [
+              {
+                connector_id: "github-clean",
+                transport: "stdio",
+                has_credential_profile: true,
+                granted_tools: ["*"],
+                granted_events: ["github.pr.active"],
+              },
+              {
+                connector_id: "github-alert",
+                transport: "stdio",
+                has_credential_profile: true,
+                granted_tools: ["*"],
+                granted_events: ["github.pr.degraded"],
+              },
+            ],
+          }),
+        );
+      }
+      if (url.endsWith("/api/control/agents/agent-1/inbox/subscriptions")) {
+        return Promise.resolve(jsonResponse({ agent_id: "agent-1", items: mixedSubs }));
+      }
+      if (url.endsWith("/api/control/connectors/github-clean")) {
+        return Promise.resolve(
+          jsonResponse({
+            instance: { connector_id: "github-clean", enabled: true, transport: "stdio" },
+            definition: { enabled: true, transport: "stdio", program: "mcp" },
+            bindings: [{ agent_id: "agent-1", tools: ["*"], events: [] }],
+            catalog: { synced: true, tools: [], events: [] },
+          }),
+        );
+      }
+      if (url.endsWith("/api/control/connectors/github-alert")) {
+        return Promise.resolve(
+          jsonResponse({
+            instance: { connector_id: "github-alert", enabled: true, transport: "stdio" },
+            definition: { enabled: true, transport: "stdio", program: "mcp" },
+            bindings: [{ agent_id: "agent-1", tools: ["*"], events: [] }],
+            catalog: { synced: true, tools: [], events: [] },
+          }),
+        );
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+    const overviewContainer = document.body.appendChild(document.createElement("div"));
+    const overviewRoot = createRoot(overviewContainer);
+    const managerContainer = document.body.appendChild(document.createElement("div"));
+    const managerRoot = createRoot(managerContainer);
+
+    try {
+      // 1. Overview card badge & per-connector error badge (degradedCount & hasSubError)
+      await act(async () => {
+        overviewRoot.render(
+          <AgentConnectorsOverviewSection
+            agentId="agent-1"
+            connection={connection}
+            onOpenConnectorManager={vi.fn()}
+          />,
+        );
+      });
+      const toggleCardBtn = overviewContainer.querySelector("button");
+      expect(toggleCardBtn).toBeTruthy();
+      await act(async () => {
+        toggleCardBtn!.click();
+      });
+
+      // Exactly 2 issues: authorization_revoked + degraded (NOT retired/expired/revoked/gap)
+      expect(overviewContainer.textContent).toContain("2 issue(s)");
+      const overviewRows = Array.from(overviewContainer.querySelectorAll("li"));
+      const cleanRow = overviewRows.find((li) => li.textContent?.includes("github-clean"))!;
+      const alertRow = overviewRows.find((li) => li.textContent?.includes("github-alert"))!;
+      expect(cleanRow.textContent).not.toContain("Error");
+      expect(alertRow.textContent).toContain("Error");
+
+      // 2. Manager panel: normal stopped history collapsed by default; alerts & gap visible!
+      await act(async () => {
+        managerRoot.render(
+          <AgentConnectorManagerPanel agentId="agent-1" connection={connection} />,
+        );
+      });
+
+      const cards = Array.from(managerContainer.querySelectorAll(".agent-connector-card"));
+      const cleanCard = cards.find((c) => c.querySelector("code")?.textContent === "github-clean")!;
+      const alertCard = cards.find((c) => c.querySelector("code")?.textContent === "github-alert")!;
+
+      // Clean connector: active + retired_gap are visible; 4 normal history items are collapsed!
+      expect(cleanCard.textContent).toContain("github.pr.active");
+      expect(cleanCard.textContent).toContain("github.pr.retired_gap");
+      expect(cleanCard.textContent).toContain("Gap detected");
+      expect(cleanCard.textContent).not.toContain("github.pr.terminal_done");
+      expect(cleanCard.textContent).not.toContain("github.pr.expired");
+      expect(cleanCard.textContent).not.toContain("github.pr.removed");
+      expect(cleanCard.textContent).not.toContain("github.pr.legacy_removed");
+      expect(cleanCard.querySelectorAll(".agent-connector-sub-error")).toHaveLength(0);
+
+      // Expand stopped history on clean connector -> all 4 items appear with ZERO error alerts/icons
+      const historyBtn = cleanCard.querySelector(".agent-connector-sub-history-toggle") as HTMLButtonElement;
+      expect(historyBtn).toBeTruthy();
+      expect(historyBtn.getAttribute("aria-expanded")).toBe("false");
+      expect(historyBtn.textContent).toContain("Stopped history (4)");
+
+      await act(async () => {
+        historyBtn.click();
+      });
+      expect(historyBtn.getAttribute("aria-expanded")).toBe("true");
+      expect(cleanCard.textContent).toContain("github.pr.terminal_done");
+      expect(cleanCard.textContent).toContain("retired on terminal");
+      expect(cleanCard.textContent).toContain("github.pr.expired");
+      expect(cleanCard.textContent).toContain("expired");
+      expect(cleanCard.textContent).toContain("github.pr.removed");
+      expect(cleanCard.textContent).toContain("github.pr.legacy_removed");
+      expect(cleanCard.querySelectorAll(".agent-connector-sub-error")).toHaveLength(0);
+
+      // Alert connector: authorization_revoked + degraded are both visible immediately with alert boxes
+      expect(alertCard.textContent).toContain("github.pr.auth_revoked");
+      expect(alertCard.textContent).toContain("authorization revoked");
+      expect(alertCard.textContent).toContain("revoked: grant removed or installation unavailable");
+      expect(alertCard.textContent).toContain("github.pr.degraded");
+      expect(alertCard.textContent).toContain("HTTP 503 upstream failure");
+      expect(alertCard.querySelectorAll(".agent-connector-sub-error")).toHaveLength(2);
+    } finally {
+      await act(async () => overviewRoot.unmount());
+      await act(async () => managerRoot.unmount());
+      overviewContainer.remove();
+      managerContainer.remove();
     }
   });
 });

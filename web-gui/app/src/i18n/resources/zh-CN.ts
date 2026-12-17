@@ -1769,6 +1769,12 @@ const zh: Record<string, any> = {
       inputSchema: "输入 Schema",
       subscriptionsHeading: "收件箱事件订阅 ({{count}})",
       otherSubscriptionsHeading: "其他活动收件箱订阅",
+      subscriptionHistoryToggle: "已停止历史 ({{count}})",
+      stopReasonRetiredOnTerminal: "终态退役",
+      stopReasonExpired: "已到期",
+      stopReasonAuthorizationRevoked: "授权失效",
+      stopReasonRevoked: "已移除",
+      authorizationRevokedAlert: "连接器安装或事件授权已失效，请核查安装及授权配置。",
       gapDetected: "存在事件缺口",
     },
     webhooks: {

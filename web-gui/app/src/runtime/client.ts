@@ -2414,6 +2414,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         eventName: item.event_name,
         deliveryMode: item.delivery_mode,
         status: item.status,
+        stopReason: item.stop_reason ?? null,
         generation: item.generation,
         notifyPolicy: item.notify_policy,
         gapDetected: item.gap_detected,

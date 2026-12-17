@@ -2,10 +2,11 @@ use crate::*;
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 
-/// Columns joined as `w.webhook_name` (0) then `b` binding columns 1..=14.
+/// Columns joined as `w.webhook_name` (0) then `b` binding columns 1..=15.
 const WEBHOOK_JOIN_COLUMNS: &str = "w.webhook_name,b.binding_id,b.owner_agent_id,b.kind,
     b.generation,b.notify_policy,b.quiet_window_ms,b.max_hold_ms,b.status,
-    b.remote_checkpoint,b.gap_detected,b.last_error,b.created_at,b.updated_at,b.config_json";
+    b.remote_checkpoint,b.gap_detected,b.last_error,b.created_at,b.updated_at,b.config_json,
+    b.stop_reason";
 
 impl InboxStore {
     /// Idempotently create or update a named webhook binding and return its
@@ -78,8 +79,8 @@ impl InboxStore {
             Some(existing) if existing.spec.status == BindingStatus::Revoked => {
                 tx.execute(
                     "UPDATE inbox_bindings SET generation=generation+1,status='active',
-                         remote_checkpoint=NULL,gap_detected=0,last_error=NULL,updated_at=?2,
-                         config_json=?3
+                         remote_checkpoint=NULL,gap_detected=0,last_error=NULL,stop_reason=NULL,
+                         updated_at=?2,config_json=?3
                      WHERE binding_id=?1",
                     params![binding_id, stamped, config],
                 )?;
@@ -149,7 +150,7 @@ impl InboxStore {
         let binding_id = existing.spec.binding_id.clone();
         tx.execute(
             "UPDATE inbox_bindings SET generation=generation+1,status='active',
-                 last_error=NULL,updated_at=?2 WHERE binding_id=?1",
+                 last_error=NULL,stop_reason=NULL,updated_at=?2 WHERE binding_id=?1",
             params![binding_id, stamped],
         )?;
         cancel_generation_claims(&tx, owner, &binding_id, existing.generation, &stamped)?;
@@ -188,7 +189,8 @@ impl InboxStore {
         let stamped = stamp(now);
         let binding_id = existing.spec.binding_id.clone();
         tx.execute(
-            "UPDATE inbox_bindings SET generation=generation+1,status='revoked',updated_at=?2
+            "UPDATE inbox_bindings SET generation=generation+1,status='revoked',
+                 stop_reason='revoked',updated_at=?2
              WHERE binding_id=?1",
             params![binding_id, stamped],
         )?;
@@ -359,8 +361,10 @@ fn webhook_by_name(conn: &Connection, owner: &str, name: &str) -> Result<Option<
 /// `WEBHOOK_JOIN_COLUMNS` order: webhook_name(0), binding_id(1), owner(2),
 /// kind(3), generation(4), notify_policy(5), quiet_window_ms(6),
 /// max_hold_ms(7), status(8), remote_checkpoint(9), gap_detected(10),
-/// last_error(11), created_at(12), updated_at(13), config_json(14).
+/// last_error(11), created_at(12), updated_at(13), config_json(14),
+/// stop_reason(15).
 fn read_webhook_binding(row: &Row<'_>) -> rusqlite::Result<(InboxBinding, String)> {
+    let stop_reason: Option<String> = row.get(15)?;
     let binding = InboxBinding {
         spec: BindingSpec {
             binding_id: row.get(1)?,
@@ -373,6 +377,7 @@ fn read_webhook_binding(row: &Row<'_>) -> rusqlite::Result<(InboxBinding, String
             config: parse_column(row, 14, |s| Ok(serde_json::from_str(s)?))?,
         },
         generation: row.get(4)?,
+        stop_reason: stop_reason.as_deref().and_then(BindingStopReason::from_sql),
         remote_checkpoint: row.get(9)?,
         gap_detected: row.get(10)?,
         last_error: row.get(11)?,
@@ -384,7 +389,7 @@ fn read_webhook_binding(row: &Row<'_>) -> rusqlite::Result<(InboxBinding, String
 
 fn read_summary(row: &Row<'_>) -> rusqlite::Result<WebhookBindingSummary> {
     let (binding, webhook_name) = read_webhook_binding(row)?;
-    let token_fingerprint = row.get(15)?;
+    let token_fingerprint = row.get(16)?;
     let filters = binding
         .spec
         .config

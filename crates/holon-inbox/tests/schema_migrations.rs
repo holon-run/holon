@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 const APPLICATION_ID: i64 = 0x4849_4e42;
-const CURRENT_VERSION: i64 = 7;
+const CURRENT_VERSION: i64 = 8;
 
 fn legacy_database(conn: &Connection, version: i64) {
     // Build actual historical schemas, never by stamping a current schema.
@@ -27,6 +27,10 @@ fn legacy_database(conn: &Connection, version: i64) {
     }
     if version >= 6 {
         conn.execute_batch(include_str!("../src/schema_wake_batches.sql"))
+            .unwrap();
+    }
+    if version >= 7 {
+        conn.execute_batch(include_str!("../src/schema_source_streams.sql"))
             .unwrap();
     }
     conn.pragma_update(None, "application_id", APPLICATION_ID)
@@ -253,5 +257,354 @@ fn rejects_unknown_versions_without_relabeling_the_database() {
             Err(InboxError::Invalid("not a supported inbox database"))
         ));
         assert_eq!(header(&conn), (APPLICATION_ID, version));
+    }
+}
+
+#[test]
+fn v7_to_v8_maps_exact_legacy_stop_reasons_and_handles_restart_resubscribe_and_stale_gen() {
+    use holon_inbox::{
+        BatchProgress, BindingScope, BindingStatus, BindingStopReason, McpSubscriptionOptions,
+        NotifyPolicy,
+    };
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v7-stop-reason.db");
+    let conn = Connection::open(&path).unwrap();
+    legacy_database(&conn, 7);
+    let now = "2026-12-16T00:00:00Z";
+
+    let fixtures = [
+        // Exact MCP paused mappings
+        (
+            "mcp:terminal",
+            "mcp_subscription",
+            "paused",
+            Some("retired: terminal lifecycle event"),
+            Some("temporary_network_failure"),
+        ),
+        (
+            "mcp:ttl",
+            "mcp_subscription",
+            "paused",
+            Some("retired: ttl expired"),
+            Some("upstream_conflict"),
+        ),
+        (
+            "mcp:auth-grant",
+            "mcp_subscription",
+            "paused",
+            Some("revoked: grant removed or installation unavailable"),
+            Some("credentials_unavailable"),
+        ),
+        (
+            "mcp:auth-delivery",
+            "mcp_subscription",
+            "paused",
+            Some("revoked: delivery mode no longer granted"),
+            None,
+        ),
+        // Non-matching prefix-guess traps and unknown values
+        (
+            "mcp:retired-prefix-trap",
+            "mcp_subscription",
+            "paused",
+            Some("retired: custom reason"),
+            None,
+        ),
+        (
+            "mcp:revoked-prefix-trap",
+            "mcp_subscription",
+            "paused",
+            Some("revoked: installation disabled"),
+            None,
+        ),
+        (
+            "mcp:unknown-pause-err",
+            "mcp_subscription",
+            "paused",
+            Some("operator paused for maintenance"),
+            None,
+        ),
+        (
+            "mcp:unknown-pause-clean",
+            "mcp_subscription",
+            "paused",
+            None,
+            None,
+        ),
+        // Wrong status (degraded) must NOT be mapped or cleared
+        (
+            "mcp:degraded-literal",
+            "mcp_subscription",
+            "degraded",
+            Some("retired: terminal lifecycle event"),
+            Some("temporary_network_failure"),
+        ),
+        (
+            "mcp:degraded-real",
+            "mcp_subscription",
+            "degraded",
+            Some("HTTP 503 upstream failure"),
+            Some("temporary_network_failure"),
+        ),
+        // Existing active revocation keeps revoked status without guessing stop_reason
+        (
+            "mcp:legacy-revoked",
+            "mcp_subscription",
+            "revoked",
+            None,
+            None,
+        ),
+        // Non-MCP rows must NEVER be mapped or cleared
+        (
+            "webhook:alice:paused",
+            "webhook",
+            "paused",
+            Some("retired: terminal lifecycle event"),
+            None,
+        ),
+        (
+            "ext:alice:paused",
+            "external_trigger",
+            "paused",
+            Some("retired: ttl expired"),
+            None,
+        ),
+    ];
+
+    for (id, kind, status, last_error, failure_kind) in fixtures {
+        conn.execute(
+            "INSERT INTO inbox_bindings
+                (binding_id, owner_agent_id, kind, status, config_json, last_error,
+                 mcp_failure_kind, created_at, updated_at)
+             VALUES (?1, 'alice', ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            rusqlite::params![
+                id,
+                kind,
+                status,
+                r#"{"connector_id":"github","event_name":"github.pr.activity","delivery_mode":"poll"}"#,
+                last_error,
+                failure_kind,
+                now,
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    // First open upgrades v7 -> v8; close and reopen to verify restart durability.
+    let store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    drop(store);
+    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+
+    let assert_row = |store: &InboxStore,
+                      id: &str,
+                      expected_status: BindingStatus,
+                      expected_stop: Option<BindingStopReason>,
+                      expected_err: Option<&str>| {
+        let binding = store.get_binding("alice", id).unwrap().unwrap();
+        assert_eq!(binding.spec.status, expected_status, "{id}");
+        assert_eq!(binding.stop_reason, expected_stop, "{id}");
+        assert_eq!(binding.last_error.as_deref(), expected_err, "{id}");
+    };
+
+    assert_row(
+        &store,
+        "mcp:terminal",
+        BindingStatus::Paused,
+        Some(BindingStopReason::RetiredOnTerminal),
+        None,
+    );
+    assert_row(
+        &store,
+        "mcp:ttl",
+        BindingStatus::Paused,
+        Some(BindingStopReason::Expired),
+        None,
+    );
+    assert_row(
+        &store,
+        "mcp:auth-grant",
+        BindingStatus::Paused,
+        Some(BindingStopReason::AuthorizationRevoked),
+        Some("revoked: grant removed or installation unavailable"),
+    );
+    assert_row(
+        &store,
+        "mcp:auth-delivery",
+        BindingStatus::Paused,
+        Some(BindingStopReason::AuthorizationRevoked),
+        Some("revoked: delivery mode no longer granted"),
+    );
+    assert_row(
+        &store,
+        "mcp:retired-prefix-trap",
+        BindingStatus::Paused,
+        None,
+        Some("retired: custom reason"),
+    );
+    assert_row(
+        &store,
+        "mcp:revoked-prefix-trap",
+        BindingStatus::Paused,
+        None,
+        Some("revoked: installation disabled"),
+    );
+    assert_row(
+        &store,
+        "mcp:unknown-pause-err",
+        BindingStatus::Paused,
+        None,
+        Some("operator paused for maintenance"),
+    );
+    assert_row(
+        &store,
+        "mcp:unknown-pause-clean",
+        BindingStatus::Paused,
+        None,
+        None,
+    );
+    assert_row(
+        &store,
+        "mcp:degraded-literal",
+        BindingStatus::Degraded,
+        None,
+        Some("retired: terminal lifecycle event"),
+    );
+    assert_row(
+        &store,
+        "mcp:degraded-real",
+        BindingStatus::Degraded,
+        None,
+        Some("HTTP 503 upstream failure"),
+    );
+    assert_row(
+        &store,
+        "mcp:legacy-revoked",
+        BindingStatus::Revoked,
+        None,
+        None,
+    );
+    assert_row(
+        &store,
+        "webhook:alice:paused",
+        BindingStatus::Paused,
+        None,
+        Some("retired: terminal lifecycle event"),
+    );
+    assert_row(
+        &store,
+        "ext:alice:paused",
+        BindingStatus::Paused,
+        None,
+        Some("retired: ttl expired"),
+    );
+
+    // Diagnostic rows preserve real failure_kind and clear stale failure_kind on mapped rows.
+    let diag = store
+        .mcp_subscription_diagnostic_rows("alice", None)
+        .unwrap();
+    let diag_of = |id: &str| diag.iter().find(|r| r.binding_id == id).unwrap();
+    assert_eq!(diag_of("mcp:terminal").failure_kind, None);
+    assert_eq!(
+        diag_of("mcp:terminal").stop_reason,
+        Some(BindingStopReason::RetiredOnTerminal)
+    );
+    assert_eq!(diag_of("mcp:ttl").failure_kind, None);
+    assert_eq!(
+        diag_of("mcp:ttl").stop_reason,
+        Some(BindingStopReason::Expired)
+    );
+    assert_eq!(diag_of("mcp:auth-grant").failure_kind, None);
+    assert_eq!(
+        diag_of("mcp:auth-grant").stop_reason,
+        Some(BindingStopReason::AuthorizationRevoked)
+    );
+    assert_eq!(
+        diag_of("mcp:degraded-literal").failure_kind,
+        Some(holon_inbox::McpSubscriptionFailureKind::TemporaryNetworkFailure)
+    );
+    assert_eq!(
+        diag_of("mcp:degraded-real").failure_kind,
+        Some(holon_inbox::McpSubscriptionFailureKind::TemporaryNetworkFailure)
+    );
+
+    // Re-subscribing clears old stop_reason, last_error, and mcp_failure_kind and bumps generation.
+    let opts = McpSubscriptionOptions {
+        notify_policy: NotifyPolicy::Coalesced,
+        quiet_window_ms: 0,
+        max_hold_ms: 0,
+        config: json!({
+            "connector_id": "github",
+            "event_name": "github.pr.activity",
+            "delivery_mode": "poll",
+            "retire_on_terminal": true
+        }),
+    };
+    let t1 = Utc::now();
+    for id in ["mcp:terminal", "mcp:auth-grant", "mcp:legacy-revoked"] {
+        let reactivated = store
+            .ensure_mcp_subscription_binding("alice", id, opts.clone(), t1)
+            .unwrap();
+        assert!(reactivated.created, "{id}");
+        assert_eq!(reactivated.binding.generation, 2, "{id}");
+        assert_eq!(
+            reactivated.binding.spec.status,
+            BindingStatus::Opening,
+            "{id}"
+        );
+        assert_eq!(reactivated.binding.stop_reason, None, "{id}");
+        assert_eq!(reactivated.binding.last_error, None, "{id}");
+        let row = store
+            .mcp_subscription_diagnostic_rows("alice", Some(id))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(row.stop_reason, None, "{id}");
+        assert_eq!(row.failure_kind, None, "{id}");
+
+        // Stale generation (gen 1) late writes must never overwrite gen 2.
+        let stale_scope = BindingScope {
+            owner_agent_id: "alice",
+            binding_id: id,
+            generation: 1,
+        };
+        assert!(matches!(
+            store.retire_mcp_subscription_binding(
+                stale_scope,
+                Some(BindingStopReason::Expired),
+                None,
+                t1,
+            ),
+            Err(InboxError::StaleGeneration {
+                expected: 2,
+                supplied: 1
+            })
+        ));
+        assert!(matches!(
+            store.set_mcp_subscription_failure(
+                stale_scope,
+                "late error from gen 1",
+                Some(holon_inbox::McpSubscriptionFailureKind::TemporaryNetworkFailure),
+                t1,
+            ),
+            Err(InboxError::StaleGeneration {
+                expected: 2,
+                supplied: 1
+            })
+        ));
+        assert!(matches!(
+            store.ingest_batch(stale_scope, &[], BatchProgress::default(), t1),
+            Err(InboxError::StaleGeneration {
+                expected: 2,
+                supplied: 1
+            })
+        ));
+        let unchanged = store.get_binding("alice", id).unwrap().unwrap();
+        assert_eq!(unchanged.generation, 2, "{id}");
+        assert_eq!(unchanged.spec.status, BindingStatus::Opening, "{id}");
+        assert_eq!(unchanged.stop_reason, None, "{id}");
+        assert_eq!(unchanged.last_error, None, "{id}");
     }
 }

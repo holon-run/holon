@@ -270,7 +270,9 @@ CREATE TABLE inbox_bindings (
     config_json        TEXT NOT NULL DEFAULT '{}', -- MCP installation/event/args/grant or Tier 1 mapping rules
     remote_checkpoint  TEXT,
     gap_detected       INTEGER NOT NULL DEFAULT 0,
-    last_error         TEXT,
+    last_error         TEXT, -- real errors only; cleared on normal retirement/expiry
+    mcp_failure_kind   TEXT, -- allowlisted degraded failure evidence, not last_error text
+    stop_reason        TEXT, -- nullable: 'retired_on_terminal' | 'expired' | 'authorization_revoked' | 'revoked'
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL
 );

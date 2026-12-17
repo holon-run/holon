@@ -193,7 +193,7 @@ impl InboxStore {
                 if should_activate {
                     page.execute(
                         "UPDATE inbox_bindings SET status='active',last_error=NULL,
-                         mcp_failure_kind=NULL,updated_at=?2
+                         mcp_failure_kind=NULL,stop_reason=NULL,updated_at=?2
                          WHERE binding_id=?1",
                         params![scope.binding_id, stamp(now)],
                     )?;
@@ -209,7 +209,7 @@ impl InboxStore {
                     InboxError::Backpressure(limit) => {
                         tx.execute(
                             "UPDATE inbox_bindings SET status='degraded',last_error=?2,
-                             mcp_failure_kind=NULL,updated_at=?3
+                             mcp_failure_kind=NULL,stop_reason=NULL,updated_at=?3
                              WHERE binding_id=?1",
                             params![scope.binding_id, backpressure_reason(*limit), stamp(now)],
                         )?;

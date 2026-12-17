@@ -9881,6 +9881,11 @@ export interface components {
                 last_error?: string | null;
                 /** @enum {string} */
                 status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /**
+                 * @default null
+                 * @enum {string|null}
+                 */
+                stop_reason: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
             }[];
             /** Format: uint64 */
             discharged_position: number;
@@ -10067,7 +10072,7 @@ export interface components {
                     automatic_recovery: "not_needed" | "possible" | "not_possible" | "unknown";
                     next_step: string;
                     /** @enum {string} */
-                    reason_code: "healthy" | "opening" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
+                    reason_code: "healthy" | "opening" | "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
                     rebuild_guidance?: string | null;
                 };
                 gap_detected: boolean;
@@ -10076,6 +10081,8 @@ export interface components {
                 has_checkpoint: boolean;
                 /** @enum {string} */
                 status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /** @enum {string|null} */
+                stop_reason?: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
             }[];
             ok: boolean;
         };
@@ -10089,7 +10096,7 @@ export interface components {
                     automatic_recovery: "not_needed" | "possible" | "not_possible" | "unknown";
                     next_step: string;
                     /** @enum {string} */
-                    reason_code: "healthy" | "opening" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
+                    reason_code: "healthy" | "opening" | "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | "invalid_configuration" | "missing_reference" | "credentials_unavailable" | "temporary_network_failure" | "upstream_conflict" | "unknown";
                     rebuild_guidance?: string | null;
                 };
                 gap_detected: boolean;
@@ -10098,6 +10105,8 @@ export interface components {
                 has_checkpoint: boolean;
                 /** @enum {string} */
                 status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /** @enum {string|null} */
+                stop_reason?: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
             };
         };
         /** InboxMcpSubscriptionListResponse */
@@ -10153,6 +10162,8 @@ export interface components {
                 retire_on_terminal: boolean;
                 /** @enum {string} */
                 status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /** @enum {string|null} */
+                stop_reason?: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
                 /** Format: date-time */
                 updated_at: string;
             }[];
@@ -10167,6 +10178,8 @@ export interface components {
             owner_agent_id: string;
             /** @enum {string} */
             status: "opening" | "active" | "paused" | "revoked" | "degraded";
+            /** @enum {string|null} */
+            stop_reason?: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
         };
         /** InboxMcpSubscriptionStatusResponse */
         InboxMcpSubscriptionStatusResponse: {
@@ -10221,6 +10234,8 @@ export interface components {
                 retire_on_terminal: boolean;
                 /** @enum {string} */
                 status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /** @enum {string|null} */
+                stop_reason?: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
                 /** Format: date-time */
                 updated_at: string;
             };
