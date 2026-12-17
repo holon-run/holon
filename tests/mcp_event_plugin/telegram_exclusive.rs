@@ -341,30 +341,15 @@ async fn resolve_node_and_plugin_entrypoint(scratch: &Path) -> Result<Option<(Pa
 
     // Create a launcher script named `agentinbox-telegram-mcp` so Holon's
     // `derive_trusted_provider_id` resolves trusted_provider_id = "telegram-mcp".
-    #[cfg(unix)]
-    let launcher = {
-        use std::os::unix::fs::PermissionsExt;
-        let path = scratch.join("agentinbox-telegram-mcp");
-        let script = format!(
-            "#!/bin/sh\nexec '{}' '{}' \"$@\"\n",
-            node_bin.display(),
-            server_js.display()
-        );
-        std::fs::write(&path, script)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
-        path
-    };
-    #[cfg(not(unix))]
-    let launcher = {
-        let path = scratch.join("agentinbox-telegram-mcp.cmd");
-        let script = format!(
-            "@echo off\r\n\"{}\" \"{}\" %*\r\n",
-            node_bin.display(),
-            server_js.display()
-        );
-        std::fs::write(&path, script)?;
-        path
-    };
+    use std::os::unix::fs::PermissionsExt;
+    let launcher = scratch.join("agentinbox-telegram-mcp");
+    let script = format!(
+        "#!/bin/sh\nexec '{}' '{}' \"$@\"\n",
+        node_bin.display(),
+        server_js.display()
+    );
+    std::fs::write(&launcher, script)?;
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))?;
 
     Ok(Some((launcher, server_js)))
 }
@@ -495,12 +480,29 @@ fn telegram_pinned_plugin_manifest_matches_fixture_digests() -> Result<()> {
         .as_str()
         .context("sourceCommit must be a string")?;
     assert!(
-        commit.len() >= 7 && commit.chars().all(|c| c.is_ascii_hexdigit()),
-        "sourceCommit must be a valid git commit SHA, got {commit:?}"
+        commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit()),
+        "sourceCommit must be a full 40-char git commit SHA, got {commit:?}"
     );
     let files = pin["files"]
         .as_object()
         .context("files must be a filename -> sha256 map")?;
+    let mut disk_js_files: Vec<String> = std::fs::read_dir(&fixture_dir)?
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("js") {
+                path.file_name()?.to_str().map(str::to_owned)
+            } else {
+                None
+            }
+        })
+        .collect();
+    disk_js_files.sort();
+    let mut pinned_files: Vec<String> = files.keys().cloned().collect();
+    pinned_files.sort();
+    assert_eq!(
+        disk_js_files, pinned_files,
+        "fixture .js file set must exactly match plugin-pin.json files"
+    );
     assert!(files.contains_key("server.js"));
     assert!(files.contains_key("events.js"));
     assert!(files.contains_key("bot_api.js"));
@@ -526,7 +528,7 @@ async fn telegram_real_plugin_aliases_chats_filter_change_no_match_pause_and_res
     };
 
     let mock = MockTelegramBotApi::new(TG_BOT_ID, TG_BOT_TOKEN, "holon_ops_bot");
-    let (api_base, api_host, mock_srv) = spawn_mock_telegram_api(mock.clone()).await?;
+    let (api_base, _api_host, mock_srv) = spawn_mock_telegram_api(mock.clone()).await?;
 
     let mut config = TestConfigBuilder::new()
         .with_control_token(CONTROL_TOKEN)
@@ -917,7 +919,6 @@ async fn telegram_real_plugin_aliases_chats_filter_change_no_match_pause_and_res
         1,
         "must never have more than one concurrent getUpdates poller"
     );
-    assert!(!api_host.is_empty());
 
     host3.shutdown().await?;
     mock_srv.abort();
