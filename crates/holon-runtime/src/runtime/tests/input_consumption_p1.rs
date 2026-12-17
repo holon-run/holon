@@ -5103,7 +5103,9 @@ fn legacy_recovery_home_with_current_upgrade(
     workspace_directory: &str,
     amend: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
 ) -> Result<TempDir> {
-    use crate::runtime_db::migrations::{apply_migration, ensure_migration_table, MIGRATIONS};
+    use crate::runtime_db::migrations::{
+        apply_migration, ensure_migration_table, MIGRATIONS, RETIRED_DEAD_LEGACY_TABLES,
+    };
 
     let home = tempdir()?;
     let state_dir = home.path().join(state_directory).join(".holon/state");
@@ -5133,9 +5135,12 @@ fn legacy_recovery_home_with_current_upgrade(
     )?;
     let tx = connection.transaction()?;
     for table in tables {
-        // The v121/v134 source no longer has these retired tables. Leave the
-        // schema-89 copies empty so the forward migrations still remove them.
-        if matches!(table.as_str(), "destructive_operations" | "storage_domains") {
+        // The current source no longer has these retired tables (v121/v134/
+        // v143). Leave the schema-89 copies empty so the forward migrations
+        // still remove them.
+        if matches!(table.as_str(), "destructive_operations" | "storage_domains")
+            || RETIRED_DEAD_LEGACY_TABLES.contains(&table.as_str())
+        {
             continue;
         }
         let table = table.replace('"', "\"\"");
