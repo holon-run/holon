@@ -252,6 +252,46 @@ fn backfill_never_overwrites_existing_responsibility_records() -> Result<()> {
 }
 
 #[test]
+fn backfill_skips_retired_handoff_records() -> Result<()> {
+    let f = stopped_upgrade_fixture()?;
+    let mut connection = f.db.connection()?;
+    connection.execute(
+        "INSERT INTO dispatch_memory_retired_handoffs(agent_id,identity_incarnation,turn_id,source_message_id,turn_index,seed_digest,checkpoint_digest,control_command_id,control_digest,run_id,runtime_lease_id,record_digest,payload_json) VALUES(?1,1,?2,?3,1,?4,?4,?5,?4,?5,?5,?4,'{}')",
+        params![
+            &f.scope.agent_id,
+            &f.start.key.actual_dispatch_turn_id,
+            &f.source.id,
+            DIGEST,
+            "control:retired"
+        ],
+    )?;
+    backfill_legacy_dispatch_seals(&mut connection)?;
+    assert!(
+        seal_rows(&connection)?.is_empty(),
+        "a retired handoff on the owning agent must prevent legacy seal backfill"
+    );
+
+    // Deleting the retired handoff on the same database makes this address
+    // sealable, proving source ownership and all other preconditions passed
+    // and only the NOT EXISTS retired-handoff check prevented sealing.
+    connection.execute(
+        "DELETE FROM dispatch_memory_retired_handoffs WHERE agent_id=?1 AND identity_incarnation=1 AND turn_id=?2",
+        params![&f.scope.agent_id, &f.start.key.actual_dispatch_turn_id],
+    )?;
+    backfill_legacy_dispatch_seals(&mut connection)?;
+    assert_eq!(
+        seal_rows(&connection)?,
+        vec![(
+            1,
+            f.start.key.actual_dispatch_turn_id.clone(),
+            f.source.id.clone(),
+            1
+        )]
+    );
+    Ok(())
+}
+
+#[test]
 fn startup_seal_backfill_records_completion_marker_and_skips_repeat_scans() -> Result<()> {
     let f = stopped_upgrade_fixture()?;
     let mut connection = f.db.connection()?;
@@ -338,10 +378,14 @@ fn full_history_scan(tx: &Transaction<'_>) -> Result<usize> {
     Ok(tx.execute(FULL_HISTORY_SCAN_SQL, params![applied_at])?)
 }
 
-/// Clones the fixture agent's identity, Turn and stopped State under a new
-/// agent id. The clone still addresses the original source message, which only
-/// the fixture agent owns.
-fn clone_agent(tx: &Transaction<'_>, source: &str, target: &str) -> Result<()> {
+/// Clones the fixture agent's identity, Turn, and stopped State under a new
+/// agent id, wiring both the cloned Turn and State to `source_message_id`.
+fn clone_agent_with_source(
+    tx: &Transaction<'_>,
+    source: &str,
+    target: &str,
+    source_message_id: &str,
+) -> Result<()> {
     tx.execute(
         r#"INSERT INTO agent_identities
          SELECT ?1,kind,visibility,ownership,profile_preset,status,parent_agent_id,lineage_parent_agent_id,delegated_from_task_id,created_at,updated_at,archived_at,json_set(payload_json,'$.agent_id',?1),name,name_key
@@ -350,26 +394,47 @@ fn clone_agent(tx: &Transaction<'_>, source: &str, target: &str) -> Result<()> {
     )?;
     tx.execute(
         r#"INSERT INTO turn_records
-         SELECT ?1||':turn',turn_index,?1,run_id,current_work_item_id,trigger_message_id,terminal_kind,created_at,completed_at,json_set(payload_json,'$.agent_id',?1),owner_kind,owner_id,replay_source_turn_id,content_deleted_at,identity_incarnation,input_evidence_revision,input_evidence_birth_seq
+         SELECT ?1||':turn',turn_index,?1,run_id,current_work_item_id,?3,terminal_kind,created_at,completed_at,
+                json_set(payload_json,'$.agent_id',?1,'$.turn_id',?1||':turn','$.trigger.message_id',?3,'$.input_message_ids',json_array(?3)),
+                owner_kind,owner_id,replay_source_turn_id,content_deleted_at,identity_incarnation,input_evidence_revision,input_evidence_birth_seq
          FROM turn_records WHERE agent_id=?2"#,
-        params![target, source],
+        params![target, source, source_message_id],
     )?;
     tx.execute(
         r#"INSERT INTO agent_states
          SELECT ?1,status,turn_index,current_run_id,current_work_item_id,active_workspace_id,updated_at,
-                json_set(payload_json,'$.agent_id',?1,'$.current_turn_id',?1||':turn','$.current_execution_binding.turn_id',?1||':turn'),
+                json_set(payload_json,'$.agent_id',?1,'$.current_turn_id',?1||':turn','$.current_execution_binding.turn_id',?1||':turn','$.current_execution_binding.source_message_id',?3),
                 control_revision
          FROM agent_states WHERE agent_id=?2"#,
-        params![target, source],
+        params![target, source, source_message_id],
     )?;
     Ok(())
 }
 
-/// One database holding every refusal, duplicate-source and corruption case
-/// next to the fixture address and a reborn incarnation that must be sealed.
+/// Clones the fixture agent together with its own owned `messages` row so the
+/// clone is sealable unless a caller applies a specific refusal mutation.
+fn clone_agent_with_own_source(tx: &Transaction<'_>, f: &Fixture, target: &str) -> Result<String> {
+    let mut cloned_source = f.source.clone();
+    cloned_source.agent_id = target.to_string();
+    cloned_source.id = format!("{target}:message");
+    cloned_source.message_seq = None;
+    let (cloned_source, inserted) = append_message_tx(tx, &cloned_source)?;
+    assert!(inserted);
+    clone_agent_with_source(tx, f.scope.agent_id.as_str(), target, &cloned_source.id)?;
+    Ok(cloned_source.id)
+}
+
+/// One database holding an unmasked positive clone, every single-condition
+/// refusal and corruption case (each owning its own source message so the
+/// refusal condition is not masked by source ownership), a cross-agent
+/// duplicate-source clone, and a reborn incarnation on the fixture agent.
 fn mixed_history(f: &Fixture) -> Result<()> {
     let main = f.scope.agent_id.as_str();
     f.db.transaction(|tx| {
+        // Positive control using the exact same cloning helper: proves each
+        // refusal clone below would be sealed if its mutation were absent.
+        clone_agent_with_own_source(tx, f, "eligible-clone")?;
+
         for agent in [
             "no-binding",
             "live-run",
@@ -385,19 +450,27 @@ fn mixed_history(f: &Fixture) -> Result<()> {
             "corrupt-identity",
             "corrupt-turn",
         ] {
-            clone_agent(tx, main, agent)?;
+            clone_agent_with_own_source(tx, f, agent)?;
         }
+        // Dedicated cross-agent duplicate-source case: addresses the fixture
+        // agent's source message without owning it.
+        clone_agent_with_source(tx, main, "duplicate-source", &f.source.id)?;
+
         tx.execute("UPDATE agent_states SET payload_json=json_remove(payload_json,'$.current_execution_binding') WHERE agent_id='no-binding'", [])?;
         tx.execute("UPDATE agent_states SET current_run_id='run:live',payload_json=json_set(payload_json,'$.current_run_id','run:live') WHERE agent_id='live-run'", [])?;
         tx.execute("UPDATE turn_records SET terminal_kind=NULL,completed_at=NULL,payload_json=json_remove(payload_json,'$.terminal') WHERE agent_id='unfinished-turn'", [])?;
         tx.execute("UPDATE agent_states SET turn_index=7,payload_json=json_set(payload_json,'$.turn_index',7) WHERE agent_id='misindexed-turn'", [])?;
         tx.execute(
-            "INSERT INTO dispatch_memory_checkpoints(agent_id,identity_incarnation,turn_id,source_message_id,turn_index,state,seed_digest,record_digest,payload_json) VALUES('checkpointed',1,'checkpointed:turn',?1,1,'done',?2,?2,'{}')",
-            params![&f.source.id, DIGEST],
+            "INSERT INTO dispatch_memory_legacy_dispatches(agent_id,identity_incarnation,turn_id,source_message_id,turn_index) VALUES('sealed',1,'sealed:turn','sealed:message',1)",
+            [],
         )?;
         tx.execute(
-            "INSERT INTO dispatch_memory_retired_handoffs(agent_id,identity_incarnation,turn_id,source_message_id,turn_index,seed_digest,checkpoint_digest,control_command_id,control_digest,run_id,runtime_lease_id,record_digest,payload_json) VALUES('retired',1,'retired:turn',?1,1,?2,?2,?3,?2,?3,?3,?2,'{}')",
-            params![&f.source.id, DIGEST, "control:retired"],
+            "INSERT INTO dispatch_memory_checkpoints(agent_id,identity_incarnation,turn_id,source_message_id,turn_index,state,seed_digest,record_digest,payload_json) VALUES('checkpointed',1,'checkpointed:turn','checkpointed:message',1,'done',?1,?1,'{}')",
+            params![DIGEST],
+        )?;
+        tx.execute(
+            "INSERT INTO dispatch_memory_retired_handoffs(agent_id,identity_incarnation,turn_id,source_message_id,turn_index,seed_digest,checkpoint_digest,control_command_id,control_digest,run_id,runtime_lease_id,record_digest,payload_json) VALUES('retired',1,'retired:turn','retired:message',1,?1,?1,?2,?1,?2,?2,?1,'{}')",
+            params![DIGEST, "control:retired"],
         )?;
         // The fixture agent itself is on a later incarnation: the record held by
         // its previous incarnation must not block or satisfy this address.
@@ -446,16 +519,19 @@ fn candidate_lookup_seals_the_same_business_keys_as_the_full_history_scan() -> R
     // adds on top of them is the oracle.
     let baseline = full_business_keys(&scanned_connection)?;
     let tx = scanned_connection.unchecked_transaction()?;
-    assert_eq!(full_history_scan(&tx)?, 1);
+    assert_eq!(full_history_scan(&tx)?, 2);
     tx.commit()?;
     let expected = full_business_keys(&scanned_connection)?;
-    assert_eq!(expected.len(), baseline.len() + 1);
+    assert_eq!(expected.len(), baseline.len() + 2);
     let sealed_by_scan = expected
         .iter()
         .filter(|row| !baseline.contains(row))
         .map(|row| (row.0.as_str(), row.1))
         .collect::<Vec<_>>();
-    assert_eq!(sealed_by_scan, vec![(scanned.scope.agent_id.as_str(), 2)]);
+    assert_eq!(
+        sealed_by_scan,
+        vec![(scanned.scope.agent_id.as_str(), 2), ("eligible-clone", 1)]
+    );
 
     let addressed = stopped_upgrade_fixture()?;
     mixed_history(&addressed)?;
@@ -471,29 +547,47 @@ fn candidate_lookup_seals_the_same_business_keys_as_the_full_history_scan() -> R
     Ok(())
 }
 
+fn count_vm_steps(
+    connection: &mut Connection,
+    run: impl FnOnce(&mut Connection) -> Result<()>,
+) -> Result<u64> {
+    let steps = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&steps);
+    connection.progress_handler(
+        1,
+        Some(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    );
+    let outcome = run(connection);
+    connection.progress_handler(0, None::<fn() -> bool>);
+    outcome?;
+    Ok(steps.load(Ordering::Relaxed))
+}
+
+fn insert_unrelated_turns(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    unrelated_turns: usize,
+) -> Result<()> {
+    let mut stmt = tx.prepare(
+        r#"INSERT INTO turn_records
+         SELECT 'turn:history:'||?1,1000+?1,agent_id,run_id,current_work_item_id,trigger_message_id,terminal_kind,created_at,completed_at,payload_json,owner_kind,owner_id,replay_source_turn_id,content_deleted_at,identity_incarnation,input_evidence_revision,input_evidence_birth_seq
+         FROM turn_records WHERE agent_id=?2 LIMIT 1"#,
+    )?;
+    for index in 0..unrelated_turns {
+        stmt.execute(params![index as i64, agent_id])?;
+    }
+    Ok(())
+}
+
 /// SQLite may satisfy the pre-#5319 statement's Turn join by key instead of
 /// materializing it, so the old statement's cost is planner-dependent and is
 /// not asserted. What must hold is the new contract itself: without a
 /// supported dispatch address the lookup reads no Turn history at all.
 #[test]
 fn no_supported_candidate_reads_no_turn_history() -> Result<()> {
-    fn vm_steps(
-        connection: &mut Connection,
-        run: impl FnOnce(&mut Connection) -> Result<()>,
-    ) -> Result<u64> {
-        let steps = Arc::new(AtomicU64::new(0));
-        let counter = Arc::clone(&steps);
-        connection.progress_handler(
-            1,
-            Some(move || {
-                counter.fetch_add(1, Ordering::Relaxed);
-                false
-            }),
-        );
-        run(connection)?;
-        connection.progress_handler(0, None::<fn() -> bool>);
-        Ok(steps.load(Ordering::Relaxed))
-    }
     fn addressed_lookup_steps(unrelated_turns: usize) -> Result<u64> {
         let f = stopped_upgrade_fixture()?;
         f.db.transaction(|tx| {
@@ -501,19 +595,12 @@ fn no_supported_candidate_reads_no_turn_history() -> Result<()> {
                 "UPDATE agent_states SET payload_json=json_remove(payload_json,'$.current_execution_binding')",
                 [],
             )?;
-            for index in 0..unrelated_turns {
-                tx.execute(
-                    r#"INSERT INTO turn_records
-                     SELECT 'turn:history:'||?1,1000+?1,agent_id,run_id,current_work_item_id,trigger_message_id,terminal_kind,created_at,completed_at,payload_json,owner_kind,owner_id,replay_source_turn_id,content_deleted_at,identity_incarnation,input_evidence_revision,input_evidence_birth_seq
-                     FROM turn_records WHERE agent_id=?2 LIMIT 1"#,
-                    params![index as i64, &f.scope.agent_id],
-                )?;
-            }
+            insert_unrelated_turns(tx, &f.scope.agent_id, unrelated_turns)?;
             Ok(())
         })?;
         let mut connection = f.db.connection()?;
-        vm_steps(&mut connection, |connection| {
-            backfill_legacy_dispatch_seals(connection).map(|_| ())
+        count_vm_steps(&mut connection, |connection| {
+            backfill_legacy_dispatch_seals(connection)
         })
     }
     let small = addressed_lookup_steps(50)?;
@@ -522,6 +609,44 @@ fn no_supported_candidate_reads_no_turn_history() -> Result<()> {
         large <= small + 100,
         "the candidate lookup must not read unrelated history: {small} -> {large}"
     );
+    Ok(())
+}
+
+#[test]
+fn fixed_candidate_lookup_ignores_unrelated_turn_history() -> Result<()> {
+    fn fixed_candidate_steps(unrelated_turns: usize, analyze: bool) -> Result<u64> {
+        let f = stopped_upgrade_fixture()?;
+        f.db.transaction(|tx| {
+            insert_unrelated_turns(tx, &f.scope.agent_id, unrelated_turns)?;
+            Ok(())
+        })?;
+        let mut connection = f.db.connection()?;
+        if analyze {
+            connection.execute_batch("ANALYZE;")?;
+        }
+        let steps = count_vm_steps(&mut connection, |connection| {
+            backfill_legacy_dispatch_seals(connection)
+        })?;
+        assert_eq!(
+            seal_rows(&connection)?,
+            vec![(
+                1,
+                f.start.key.actual_dispatch_turn_id.clone(),
+                f.source.id.clone(),
+                1
+            )],
+            "fixed candidate must still be sealed when unrelated turn history grows"
+        );
+        Ok(steps)
+    }
+    for analyze in [false, true] {
+        let small = fixed_candidate_steps(50, analyze)?;
+        let large = fixed_candidate_steps(3000, analyze)?;
+        assert!(
+            large <= small + 100,
+            "fixed-candidate lookup must not scale with unrelated turns (analyze={analyze}): {small} -> {large}"
+        );
+    }
     Ok(())
 }
 
