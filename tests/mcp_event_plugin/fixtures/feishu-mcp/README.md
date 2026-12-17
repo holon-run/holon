@@ -6,7 +6,7 @@ This directory holds the compiled Node.js build of
 in CI.
 
 Because `@holon-run/agentinbox-plugin-feishu` depends on
-`@larksuiteoapi/node-sdk`, `sdk-shim/` provides a loopback-only test shim
+`@larksuiteoapi/node-sdk`, `sdk_shim/` provides a loopback-only test shim
 implementing the same Feishu HTTP REST, `/callback/ws/endpoint` discovery,
 RFC 6455 WebSocket, and pbbp2 frame protocol so offline CI runs without
 `npm install` while `HOLON_TEST_FEISHU_MCP_JS` exercises the real SDK directly.

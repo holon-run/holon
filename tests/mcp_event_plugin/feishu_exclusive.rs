@@ -619,15 +619,15 @@ async fn resolve_node_and_feishu_entrypoint(scratch: &Path) -> Result<Option<(Pa
             (path, String::new())
         }
         None => {
-            let shim_modules = fixture_dir.join("sdk-shim/node_modules");
+            let shim_root = fixture_dir.join("sdk_shim");
             ensure!(
-                shim_modules.is_dir(),
+                shim_root.is_dir(),
                 "Feishu offline SDK shim missing at {}",
-                shim_modules.display()
+                shim_root.display()
             );
             (
                 fixture_dir.join("server.js"),
-                format!("export NODE_PATH='{}'\n", shim_modules.display()),
+                format!("export NODE_PATH='{}'\n", shim_root.display()),
             )
         }
     };
