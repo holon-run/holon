@@ -864,8 +864,7 @@ fn message_actual_count_and_turn_assignment_are_acknowledged_before_receipts() -
     Ok(())
 }
 #[test]
-fn multi_scope_retention_is_receiptless_and_idempotent_after_inventory_becomes_empty() -> Result<()>
-{
+fn multi_scope_retention_receipt_replays_after_inventory_becomes_empty() -> Result<()> {
     let f = Fixture::new()?;
     let other = InputEvidenceScope {
         agent_id: "prepared-other".into(),
@@ -905,7 +904,6 @@ fn multi_scope_retention_is_receiptless_and_idempotent_after_inventory_becomes_e
         policy.clone(),
         f.at,
     )?);
-    assert!(!prepared.persists_receipt());
     let InputMutationExecution::Committed { value, receipt } =
         f.db.commit_prepared_external_input_evidence(&prepared)?
     else {
@@ -915,18 +913,17 @@ fn multi_scope_retention_is_receiptless_and_idempotent_after_inventory_becomes_e
         panic!("wrong retention result")
     };
     assert_eq!(actual.committed.report.tool_executions.deleted_rows, 2);
-    assert!(receipt.outcome.applied);
-    assert!(receipt.outcome.scopes.is_empty());
+    assert_eq!(receipt.outcome.scopes.len(), 2);
     assert_eq!(f.count("tool_executions")?, 2);
     assert!(f.db.retention_input_scopes(policy, f.at)?.is_empty());
-    let error =
-        f.db.commit_prepared_external_input_evidence(&prepared)
-            .expect_err("receiptless retention revalidates active scope inventory");
-    assert!(
-        format!("{error:#}").contains("retention reservation inventory changed before SQL"),
-        "{error:#}"
-    );
-    assert_eq!(f.count("input_mutation_receipts")?, 0);
+    let InputMutationExecution::Replayed {
+        receipt: replay, ..
+    } = f.db.commit_prepared_external_input_evidence(&prepared)?
+    else {
+        panic!("empty later inventory cannot invalidate receipt")
+    };
+    assert_eq!(replay, receipt);
+    assert_eq!(f.count("input_mutation_receipts")?, 1);
     Ok(())
 }
 #[test]

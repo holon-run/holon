@@ -1277,6 +1277,7 @@ impl PreparedInputTransition {
                 OriginalInputMutationAttempt::new_receiptless(
                     self.descriptor.clone(),
                     ReceiptlessRecoveryProbe::Audit {
+                        primary_scope: self.primary_scope.clone(),
                         event_ids: events.iter().map(|event| event.id.clone()).collect(),
                     },
                 )
@@ -1285,8 +1286,14 @@ impl PreparedInputTransition {
                 OriginalInputMutationAttempt::new_receiptless(
                     self.descriptor.clone(),
                     ReceiptlessRecoveryProbe::PlainPosture {
+                        primary_scope: self.primary_scope.clone(),
                         expected_before: command.agent_state.expected.clone(),
                         target_state: command.agent_state.record.clone(),
+                        audit_event_ids: command
+                            .audit_events
+                            .iter()
+                            .map(|event| event.id.clone())
+                            .collect(),
                     },
                 )
             }

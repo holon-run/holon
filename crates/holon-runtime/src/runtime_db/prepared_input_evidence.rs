@@ -171,8 +171,216 @@ pub(crate) enum InputEvidenceWrite {
 pub(crate) struct PreparedInputEvidence {
     descriptor: PreparedInputMutation,
     primary_scope: InputEvidenceScope,
-    command: Box<EvidenceCommand>,
+    command: std::sync::Arc<EvidenceCommand>,
     persists_receipt: bool,
+    #[cfg(test)]
+    fault: Option<super::transitions::TransitionFaultPoint>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReceiptlessEvidenceProbe(std::sync::Arc<EvidenceCommand>);
+
+impl ReceiptlessEvidenceProbe {
+    pub(super) fn resolve_in_tx(
+        &self,
+        primary_scope: &InputEvidenceScope,
+        prepared: &PreparedInputMutation,
+        tx: &Transaction<'_>,
+    ) -> Result<super::input_mutation_receipts::InputMutationResolution> {
+        use super::input_mutation_receipts::{InputMutationReceipt, InputMutationResolution};
+
+        let committed_at = prepared.prepared_at();
+        let build_scopes = || {
+            prepared
+                .scopes()
+                .iter()
+                .map(|reserved| {
+                    let primary = reserved == primary_scope;
+                    InputMutationScopeOutcome {
+                        install_keys: Default::default(),
+                        scope: reserved.clone(),
+                        audit_events: Vec::new(),
+                        notify_memory_index: primary,
+                        notify_scheduler: primary,
+                    }
+                })
+                .collect()
+        };
+        match self.0.as_ref() {
+            EvidenceCommand::Transcript { record } => {
+                let row: Option<(Option<i64>, String)> = tx
+                    .query_row(
+                        "SELECT transcript_seq, content_hash FROM transcript_entries
+                         WHERE agent_id=?1 AND identity_incarnation=?2
+                           AND evidence_id=?3 AND input_evidence_revision > 0",
+                        params![
+                            primary_scope.agent_id,
+                            primary_scope.identity_incarnation,
+                            record.id
+                        ],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((raw_seq, stored_hash)) = row else {
+                    return Ok(InputMutationResolution::Absent);
+                };
+                let actual_seq = raw_seq.map(u64::try_from).transpose()?;
+                if record.transcript_seq.is_some() && record.transcript_seq != actual_seq {
+                    return Ok(InputMutationResolution::Absent);
+                }
+                let mut expected_committed = record.clone();
+                expected_committed.transcript_seq = actual_seq;
+                let expected_hash = holon_storage::evidence::content_hash(&serde_json::to_string(
+                    &expected_committed,
+                )?);
+                if stored_hash != expected_hash {
+                    return Ok(InputMutationResolution::Absent);
+                }
+                Ok(InputMutationResolution::Present(InputMutationReceipt {
+                    prepared: prepared.clone(),
+                    outcome: InputMutationOutcome {
+                        result: InputMutationResult::Evidence {
+                            family: ResultFamily::Transcript,
+                            id: record.id.clone(),
+                            actual_seq,
+                            created_event_seq: None,
+                            created_at: None,
+                        },
+                        applied: true,
+                        delivery_receipt: None,
+                        scopes: build_scopes(),
+                    },
+                    committed_at,
+                }))
+            }
+            EvidenceCommand::Tool { record, .. } => {
+                let stored_hash: Option<String> = tx
+                    .query_row(
+                        "SELECT content_hash FROM tool_executions
+                         WHERE agent_id=?1 AND identity_incarnation=?2
+                           AND evidence_id=?3 AND input_evidence_revision > 0",
+                        params![
+                            primary_scope.agent_id,
+                            primary_scope.identity_incarnation,
+                            record.id
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(stored_hash) = stored_hash else {
+                    return Ok(InputMutationResolution::Absent);
+                };
+                let expected_hash = holon_storage::evidence::content_hash(
+                    &holon_storage::evidence::full_payload_json(record)?,
+                );
+                if stored_hash != expected_hash {
+                    return Ok(InputMutationResolution::Absent);
+                }
+                Ok(InputMutationResolution::Present(InputMutationReceipt {
+                    prepared: prepared.clone(),
+                    outcome: InputMutationOutcome {
+                        result: InputMutationResult::Evidence {
+                            family: ResultFamily::ToolExecution,
+                            id: record.id.clone(),
+                            actual_seq: None,
+                            created_event_seq: None,
+                            created_at: None,
+                        },
+                        applied: true,
+                        delivery_receipt: None,
+                        scopes: build_scopes(),
+                    },
+                    committed_at,
+                }))
+            }
+            #[cfg(test)]
+            EvidenceCommand::Message { record, .. } => {
+                let row: Option<(Option<i64>, String)> = tx
+                    .query_row(
+                        "SELECT message_seq, content_hash FROM messages
+                         WHERE agent_id=?1 AND identity_incarnation=?2
+                           AND evidence_id=?3 AND input_evidence_revision > 0",
+                        params![
+                            primary_scope.agent_id,
+                            primary_scope.identity_incarnation,
+                            record.id
+                        ],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((raw_seq, stored_hash)) = row else {
+                    return Ok(InputMutationResolution::Absent);
+                };
+                let actual_seq = raw_seq.map(u64::try_from).transpose()?;
+                let mut expected_committed = record.clone();
+                if expected_committed.message_seq.is_none() {
+                    expected_committed.message_seq = actual_seq;
+                }
+                let expected_hash = holon_storage::evidence::content_hash(&serde_json::to_string(
+                    &expected_committed,
+                )?);
+                if stored_hash != expected_hash {
+                    return Ok(InputMutationResolution::Absent);
+                }
+                Ok(InputMutationResolution::Present(InputMutationReceipt {
+                    prepared: prepared.clone(),
+                    outcome: InputMutationOutcome {
+                        result: InputMutationResult::Evidence {
+                            family: ResultFamily::Message,
+                            id: record.id.clone(),
+                            actual_seq,
+                            created_event_seq: None,
+                            created_at: None,
+                        },
+                        applied: true,
+                        delivery_receipt: None,
+                        scopes: build_scopes(),
+                    },
+                    committed_at,
+                }))
+            }
+            #[cfg(test)]
+            EvidenceCommand::Turn { record } => {
+                let stored_payload: Option<String> = tx
+                    .query_row(
+                        "SELECT payload_json FROM turn_records
+                         WHERE agent_id=?1 AND identity_incarnation=?2
+                           AND turn_id=?3 AND input_evidence_revision > 0",
+                        params![
+                            primary_scope.agent_id,
+                            primary_scope.identity_incarnation,
+                            record.turn_id
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(stored_payload) = stored_payload else {
+                    return Ok(InputMutationResolution::Absent);
+                };
+                let actual: TurnRecord = serde_json::from_str(&stored_payload)?;
+                if &actual != record {
+                    return Ok(InputMutationResolution::Absent);
+                }
+                Ok(InputMutationResolution::Present(InputMutationReceipt {
+                    prepared: prepared.clone(),
+                    outcome: InputMutationOutcome {
+                        result: InputMutationResult::Evidence {
+                            family: ResultFamily::Turn,
+                            id: record.turn_id.clone(),
+                            actual_seq: None,
+                            created_event_seq: None,
+                            created_at: None,
+                        },
+                        applied: true,
+                        delivery_receipt: None,
+                        scopes: build_scopes(),
+                    },
+                    committed_at,
+                }))
+            }
+            _ => Ok(InputMutationResolution::Absent),
+        }
+    }
 }
 // Exhaustive destructuring makes every non-batch Turn field part of the fence.
 fn idle_batch_invariants(record: &TurnRecord) -> impl PartialEq + '_ {
@@ -284,8 +492,10 @@ impl PreparedInputEvidence {
         Ok(Self {
             descriptor,
             primary_scope: scope,
-            command: Box::new(command),
+            command: std::sync::Arc::new(command),
             persists_receipt,
+            #[cfg(test)]
+            fault: None,
         })
     }
     #[cfg(test)]
@@ -528,6 +738,15 @@ impl PreparedInputEvidence {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_fault_for_test(
+        mut self,
+        fault: super::transitions::TransitionFaultPoint,
+    ) -> Self {
+        self.fault = Some(fault);
+        self
+    }
+
     pub(crate) fn descriptor(&self) -> &PreparedInputMutation {
         &self.descriptor
     }
@@ -543,25 +762,13 @@ impl PreparedInputEvidence {
         if self.persists_receipt {
             return OriginalInputMutationAttempt::new(self.descriptor.clone());
         }
-        match self.command.as_ref() {
-            EvidenceCommand::Transcript { record } => {
-                OriginalInputMutationAttempt::new_receiptless(
-                    self.descriptor.clone(),
-                    ReceiptlessRecoveryProbe::Transcript {
-                        primary_scope: self.primary_scope.clone(),
-                        evidence_id: record.id.clone(),
-                    },
-                )
-            }
-            EvidenceCommand::Tool { record, .. } => OriginalInputMutationAttempt::new_receiptless(
-                self.descriptor.clone(),
-                ReceiptlessRecoveryProbe::CompletedTool {
-                    primary_scope: self.primary_scope.clone(),
-                    evidence_id: record.id.clone(),
-                },
-            ),
-            _ => OriginalInputMutationAttempt::new(self.descriptor.clone()),
-        }
+        OriginalInputMutationAttempt::new_receiptless(
+            self.descriptor.clone(),
+            ReceiptlessRecoveryProbe::Evidence {
+                primary_scope: self.primary_scope.clone(),
+                probe: ReceiptlessEvidenceProbe(std::sync::Arc::clone(&self.command)),
+            },
+        )
     }
     pub(crate) fn primary_scope(&self) -> &InputEvidenceScope {
         &self.primary_scope
@@ -1116,6 +1323,13 @@ impl EvidenceRepository<'_> {
                     committed_at: Utc::now(),
                 }
             };
+            #[cfg(test)]
+            if let Some(fault) = prepared.fault {
+                super::transitions::inject_fault(
+                    Some(fault),
+                    super::transitions::TransitionFaultPoint::BeforeCommit,
+                )?;
+            }
             Ok(InputMutationExecution::Committed { value, receipt })
         };
         self.db
@@ -1177,24 +1391,16 @@ impl PreparedExternalInputEvidence {
             Self::Retention(p) => p.descriptor(),
         }
     }
-    pub(crate) fn persists_receipt(&self) -> bool {
-        match self {
-            Self::BriefCreated(p) => p.persists_receipt(),
-            Self::Retention(_) => false,
-        }
-    }
     pub(crate) fn recovery_attempt(
         &self,
     ) -> super::input_mutation_receipts::OriginalInputMutationAttempt {
-        use super::input_mutation_receipts::{
-            OriginalInputMutationAttempt, ReceiptlessRecoveryProbe,
-        };
         match self {
             Self::BriefCreated(p) => p.recovery_attempt(),
-            Self::Retention(p) => OriginalInputMutationAttempt::new_receiptless(
-                p.descriptor().clone(),
-                ReceiptlessRecoveryProbe::Retention,
-            ),
+            Self::Retention(p) => {
+                super::input_mutation_receipts::OriginalInputMutationAttempt::new(
+                    p.descriptor().clone(),
+                )
+            }
         }
     }
 }
@@ -1222,7 +1428,7 @@ impl PreparedInputRetention {
             InputMutationFamily::Retention,
             nonce,
             scopes,
-            RECEIPTLESS_COMMAND_DIGEST.to_owned(),
+            canonical_command_digest(&serde_json::json!({"policy":policy,"now":now}))?,
             at,
         )?;
         Ok(Self {
@@ -1233,9 +1439,6 @@ impl PreparedInputRetention {
     }
     pub(crate) fn descriptor(&self) -> &PreparedInputMutation {
         &self.descriptor
-    }
-    pub(crate) fn persists_receipt(&self) -> bool {
-        false
     }
 }
 
@@ -1320,6 +1523,13 @@ impl RuntimeDb {
                     for scope in prepared.descriptor.scopes() {
                         validate_input_evidence_scope_tx(tx, scope, &scope.agent_id)?;
                     }
+                    if let Some(receipt) =
+                        lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)?
+                    {
+                        return Ok(InputMutationExecution::Replayed { receipt });
+                    }
+                    // Recheck actual reservation inventory only for a new command;
+                    // previously pruned rows cannot invalidate exact original replay.
                     let completion = prepared
                         .descriptor
                         .scopes()
@@ -1365,22 +1575,39 @@ impl RuntimeDb {
                             }
                         }
                     }
+                    let scopes = prepared
+                        .descriptor
+                        .scopes()
+                        .iter()
+                        .map(|scope| {
+                            let affected = value.input_deltas.iter().any(|(s, _)| s == scope);
+                            InputMutationScopeOutcome {
+                                install_keys: Default::default(),
+                                scope: scope.clone(),
+                                audit_events: Vec::new(),
+                                notify_memory_index: affected,
+                                notify_scheduler: affected,
+                            }
+                        })
+                        .collect();
                     let report = &value.committed.report;
                     let applied = report.audit_events.deleted_rows > 0
                         || report.transcript_entries.deleted_rows > 0
                         || report.tool_executions.deleted_rows > 0;
-                    let receipt = super::input_mutation_receipts::InputMutationReceipt {
-                        prepared: prepared.descriptor.clone(),
-                        outcome: InputMutationOutcome {
-                            result: InputMutationResult::Retention {
-                                report: Box::new(report.clone()),
-                            },
-                            applied,
-                            delivery_receipt: None,
-                            scopes: Vec::new(),
+                    let outcome = InputMutationOutcome {
+                        result: InputMutationResult::Retention {
+                            report: Box::new(report.clone()),
                         },
-                        committed_at: Utc::now(),
+                        applied,
+                        delivery_receipt: None,
+                        scopes,
                     };
+                    let receipt = insert_input_mutation_receipt_tx(
+                        tx,
+                        &prepared.descriptor,
+                        &outcome,
+                        Utc::now(),
+                    )?;
                     Ok(InputMutationExecution::Committed {
                         value: PreparedExternalInputValue::Retention(value),
                         receipt,
