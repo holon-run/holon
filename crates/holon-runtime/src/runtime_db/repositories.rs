@@ -1380,24 +1380,25 @@ impl AgentIdentityRepository<'_> {
         delegated_task_id: &str,
     ) -> Result<()> {
         self.db.transaction(|tx| {
-            if let Some(task_payload) = tx
+            let task_payload: Option<String> = tx
                 .query_row(
                     "SELECT payload_json FROM tasks WHERE task_id = ?1",
                     [delegated_task_id],
-                    |row| row.get::<_, String>(0),
+                    |row| row.get(0),
                 )
-                .optional()?
-            {
-                let current = decode_task_payload(&task_payload)?;
-                anyhow::ensure!(
-                    current.agent_id == parent_agent_id,
-                    "supervised_invocation_task_owner_mismatch"
-                );
-                anyhow::ensure!(
-                    is_active_task_status(&current.status),
-                    "supervised_invocation_parent_task_not_active_child"
-                );
-            }
+                .optional()?;
+            let Some(task_payload) = task_payload else {
+                anyhow::bail!("supervised_invocation_missing_parent_task");
+            };
+            let current = decode_task_payload(&task_payload)?;
+            anyhow::ensure!(
+                current.agent_id == parent_agent_id,
+                "supervised_invocation_task_owner_mismatch"
+            );
+            anyhow::ensure!(
+                is_active_task_status(&current.status),
+                "supervised_invocation_parent_task_not_active_child"
+            );
             require_new_agent_scope_on(tx, &identity.agent_id)?;
             upsert_agent_identity_tx(tx, identity)?;
             upsert_canonical_record_set_tx(tx, relations)

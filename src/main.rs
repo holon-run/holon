@@ -9061,10 +9061,7 @@ async fn handle_agent_delete(
     if dry_run {
         let incarnation = match expected_incarnation {
             Some(incarnation) => incarnation,
-            None => match client.agent_detail(agent_id).await {
-                Ok(detail) => detail.identity.incarnation,
-                Err(_) => 1,
-            },
+            None => client.agent_detail(agent_id).await?.identity.incarnation,
         };
         let response = client
             .preflight_agent_cleanup(agent_id, incarnation)
@@ -9198,33 +9195,30 @@ async fn handle_agent_delete(
     Ok(())
 }
 
-/// Read the current incarnation for a private parent-supervised child target
-/// so the CLI can use the shared safe cleanup admission (#4845, #5526).
-/// Handles missing supervision records by also checking lifecycle attachment
-/// and delegated task provenance, so an anomalous child never silently falls
-/// through to destructive operator deletion. Returns `None` for non-child
-/// targets; read failures are deferred to the deletion request itself.
+/// Read the current incarnation for a private / child / supervision-attached
+/// target so the CLI routes through the shared safe cleanup admission (#4845,
+/// #5526). Fails closed on read errors (never falls back to destructive
+/// operator delete) and routes any child/private/parent-supervised/delegated
+/// identity—even with missing `parent_agent_id` or supervision records—through
+/// safe cleanup so the server's shared judgment decides eligibility.
 async fn supervised_child_incarnation(client: &LocalClient, agent_id: &str) -> Result<Option<u64>> {
-    match client.agent_detail(agent_id).await {
-        Ok(detail) => {
-            let is_supervised_child = detail.identity.parent_agent_id.is_some()
-                && (detail.canonical_relations.supervision.is_some()
-                    || detail
-                        .canonical_relations
-                        .lifecycle_attachment
-                        .as_ref()
-                        .is_some_and(|attachment| {
-                            attachment.attachment
-                                == holon::types::AgentLifecycleAttachment::SupervisionAttached
-                        })
-                    || detail.identity.delegated_from_task_id.is_some());
-            if is_supervised_child {
-                Ok(Some(detail.identity.incarnation))
-            } else {
-                Ok(None)
-            }
-        }
-        Err(_) => Ok(None),
+    let detail = client.agent_detail(agent_id).await?;
+    let is_safe_cleanup_candidate = detail.identity.kind == holon::types::AgentKind::Child
+        || detail.identity.visibility == holon::types::AgentVisibility::Private
+        || detail.identity.ownership == holon::types::AgentOwnership::ParentSupervised
+        || detail.canonical_relations.supervision.is_some()
+        || detail
+            .canonical_relations
+            .lifecycle_attachment
+            .as_ref()
+            .is_some_and(|attachment| {
+                attachment.attachment == holon::types::AgentLifecycleAttachment::SupervisionAttached
+            })
+        || detail.identity.delegated_from_task_id.is_some();
+    if is_safe_cleanup_candidate {
+        Ok(Some(detail.identity.incarnation))
+    } else {
+        Ok(None)
     }
 }
 

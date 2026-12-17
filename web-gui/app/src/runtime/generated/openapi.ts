@@ -16909,7 +16909,10 @@ export interface operations {
     };
     preflightAgentCleanup: {
         parameters: {
-            query?: never;
+            query: {
+                /** @description Exact target identity incarnation to check against durable runtime state. */
+                expected_incarnation: number;
+            };
             header?: never;
             path: {
                 /** @description Agent id. */

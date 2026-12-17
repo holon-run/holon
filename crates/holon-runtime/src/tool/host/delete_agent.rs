@@ -103,11 +103,11 @@ fn map_delete_agent_error(error: anyhow::Error) -> anyhow::Error {
             )
             .with_domain(RuntimeErrorDomain::Policy)
             .with_details(json!({
-                "category": "authorization_denied",
+                "category": "not_applicable",
                 "unmet_conditions": ["target_forbidden"],
             }))
             .with_recovery_hint(
-                "DeleteAgent applies only to directly supervised ephemeral child agents",
+                "explicit safe cleanup applies only to private ephemeral supervision-attached child agents (never self or the default agent)",
             ),
         );
     }

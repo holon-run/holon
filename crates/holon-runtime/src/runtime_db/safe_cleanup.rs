@@ -73,7 +73,6 @@ impl SafeCleanupEvaluation {
         self,
         agent_id: &str,
         expected_incarnation: u64,
-        resources: Option<holon_domain::DeletionResourceCounts>,
     ) -> AgentCleanupPreflight {
         match self {
             Self::Eligible => AgentCleanupPreflight {
@@ -108,7 +107,7 @@ impl SafeCleanupEvaluation {
                         .into(),
                 ),
                 existing_job: Some(job),
-                resources,
+                resources: None,
             },
             Self::NotApplicable {
                 reason_code,
@@ -258,8 +257,8 @@ pub(crate) fn validate_agent_cleanup_caller_tx(
         .optional()?;
     let Some((status, current_incarnation)) = caller_row else {
         return Err(ToolError::new(
-            "agent_cleanup_parent_unavailable",
-            "agent_cleanup_parent_unavailable: caller identity is not active",
+            "agent_cleanup_caller_unavailable",
+            "agent_cleanup_caller_unavailable: caller identity is not active",
         )
         .with_domain(RuntimeErrorDomain::Policy)
         .with_details(serde_json::json!({
@@ -271,8 +270,8 @@ pub(crate) fn validate_agent_cleanup_caller_tx(
     };
     if status != "active" {
         return Err(ToolError::new(
-            "agent_cleanup_parent_unavailable",
-            "agent_cleanup_parent_unavailable: caller identity is not active",
+            "agent_cleanup_caller_unavailable",
+            "agent_cleanup_caller_unavailable: caller identity is not active",
         )
         .with_domain(RuntimeErrorDomain::Policy)
         .with_details(serde_json::json!({
@@ -284,13 +283,13 @@ pub(crate) fn validate_agent_cleanup_caller_tx(
     }
     if current_incarnation != caller_incarnation {
         return Err(ToolError::new(
-            "agent_cleanup_stale_parent_incarnation",
-            "agent_cleanup_stale_parent_incarnation: caller runtime incarnation does not match current identity",
+            "agent_cleanup_stale_caller_incarnation",
+            "agent_cleanup_stale_caller_incarnation: caller runtime incarnation does not match current identity",
         )
         .with_domain(RuntimeErrorDomain::Conflict)
         .with_details(serde_json::json!({
             "category": "authorization_denied",
-            "unmet_conditions": ["stale_parent_incarnation"],
+            "unmet_conditions": ["stale_caller_incarnation"],
         }))
         .with_recovery_hint("reload the calling agent runtime before retrying DeleteAgent")
         .into());
@@ -333,6 +332,25 @@ pub(crate) fn validate_agent_cleanup_caller_tx(
     Ok(())
 }
 
+/// Shared structured admission error when a caller requests safe cleanup of
+/// itself or the default agent. Matches `SafeCleanupEvaluation::NotApplicable`
+/// so preflight and commit paths expose the exact same error contract.
+pub(crate) fn target_forbidden_admission_error(expected_incarnation: u64) -> anyhow::Error {
+    target_forbidden_evaluation()
+        .into_admission_result(expected_incarnation)
+        .expect_err("target_forbidden evaluation must fail admission")
+}
+
+fn target_forbidden_evaluation() -> SafeCleanupEvaluation {
+    SafeCleanupEvaluation::NotApplicable {
+        reason_code: "agent_cleanup_target_forbidden",
+        message: "agent_cleanup_target_forbidden: caller cannot delete itself or the default agent"
+            .into(),
+        unmet_conditions: vec!["target_forbidden".into()],
+        recovery_hint: "explicit safe cleanup applies only to private ephemeral supervision-attached child agents (never self or the default agent)".into(),
+    }
+}
+
 /// Shared runtime target judgment for explicit safe cleanup (#5526).
 ///
 /// Called by both read-only preflight and atomic commit admission across
@@ -345,13 +363,7 @@ pub(crate) fn evaluate_safe_cleanup_tx(
     caller_self_agent_id: Option<&str>,
 ) -> Result<SafeCleanupEvaluation> {
     if caller_self_agent_id == Some(agent_id) || default_agent_id == Some(agent_id) {
-        return Ok(SafeCleanupEvaluation::NotApplicable {
-            reason_code: "agent_cleanup_target_forbidden",
-            message: "agent_cleanup_target_forbidden: caller cannot delete itself or the default agent"
-                .into(),
-            unmet_conditions: vec!["target_forbidden".into()],
-            recovery_hint: "explicit safe cleanup applies only to private ephemeral supervision-attached child agents (never self or the default agent)".into(),
-        });
+        return Ok(target_forbidden_evaluation());
     }
 
     let Some(payload) = tx
@@ -520,7 +532,10 @@ pub(crate) fn evaluate_safe_cleanup_tx(
             AgentSupervisionState::Active | AgentSupervisionState::CleanupRequired
         )
     });
+    let supervision_canonical =
+        relations.sources.supervision == Some(crate::types::AgentCanonicalValueSource::Canonical);
     let supervision_normal = relations.resolution == AgentCanonicalResolution::Resolved
+        && supervision_canonical
         && supervision_active
         && !supervision_has_issue;
 
@@ -566,6 +581,27 @@ fn active_delegated_task_blocker_tx(
         if active {
             return Ok(Some(CleanupBlocker::Other("inbound_invocation")));
         }
+    }
+    // Guard against any other active task targeting this child only in
+    // payload detail when SQL `tasks.child_agent_id` is NULL. Uses idx_tasks_status.
+    let active_detail_bound: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM tasks
+            WHERE status IN ('queued','running','cancelling')
+              AND child_agent_id IS NULL
+              AND (
+                  json_extract(payload_json, '$.detail.child_agent_id') = ?1
+                  OR (
+                      json_extract(payload_json, '$.detail.target.kind') = 'child_agent'
+                      AND json_extract(payload_json, '$.detail.target.agent_id') = ?1
+                  )
+              )
+        )",
+        [&identity.agent_id],
+        |row| row.get(0),
+    )?;
+    if active_detail_bound {
+        return Ok(Some(CleanupBlocker::Other("inbound_invocation")));
     }
     Ok(None)
 }
@@ -862,12 +898,19 @@ fn verify_independent_delegation_evidence_tx(
                 )));
             }
             TaskStatus::Failed | TaskStatus::Cancelled => {
-                if matches!(
-                    judgment.state,
-                    InitialInputCommitState::NotCommitted | InitialInputCommitState::Committed
-                ) && judgment_matches_target
-                {
+                if judgment.state == InitialInputCommitState::Committed && judgment_matches_target {
                     return Ok(None);
+                }
+                if judgment.state == InitialInputCommitState::NotCommitted
+                    && judgment_matches_target
+                {
+                    if prove_no_initial_input_ever_committed_tx(tx, agent_id, &task)? {
+                        return Ok(None);
+                    }
+                    return Ok(Some(insufficient(
+                        vec!["initial_input_not_proven_uncommitted".into()],
+                        "prior not_committed judgment cannot override subsequent input, turn, or pruned-history evidence",
+                    )));
                 }
                 if judgment.state == InitialInputCommitState::Unknown
                     && prior_judgment.is_none()
@@ -978,12 +1021,23 @@ fn prove_no_initial_input_ever_committed_tx(
         "SELECT EXISTS(SELECT 1 FROM agent_message_deliveries WHERE target_agent_id = ?1)",
         "SELECT EXISTS(SELECT 1 FROM execution_protocol_attempts WHERE agent_id = ?1)",
         "SELECT EXISTS(SELECT 1 FROM task_result_settlements WHERE agent_id = ?1)",
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE owner_agent_id = ?1 OR child_agent_id = ?1)",
     ] {
         let present: bool = tx.query_row(sql, [agent_id], |row| row.get(0))?;
         if present {
             return Ok(false);
         }
+    }
+    let other_task_exists: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM tasks
+            WHERE (owner_agent_id = ?1 OR child_agent_id = ?1)
+              AND task_id != ?2
+        )",
+        params![agent_id, &task.id],
+        |row| row.get(0),
+    )?;
+    if other_task_exists {
+        return Ok(false);
     }
     Ok(true)
 }

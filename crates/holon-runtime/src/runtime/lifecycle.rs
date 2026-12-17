@@ -437,6 +437,9 @@ impl RuntimeHandle {
         {
             return Some("runtime_exiting");
         }
+        if self.resource_refresh_busy_for_cleanup() {
+            return Some("resource_refresh_exit_pending");
+        }
         let guard = self.inner.agent.lock().await;
         let tasks = self.inner.task_handles.lock().await;
         if !(matches!(
@@ -463,14 +466,21 @@ impl RuntimeHandle {
         {
             return Some("owned_task_exit_pending");
         }
-        if !self
-            .inner
-            .mutation_tasks
-            .lock()
-            .expect("mutation tasks poisoned")
-            .all_finished()
         {
-            return Some("mutation_exit_pending");
+            let mutation_tasks = self
+                .inner
+                .mutation_tasks
+                .lock()
+                .expect("mutation tasks poisoned");
+            if mutation_tasks.is_closed() {
+                return Some("runtime_exiting");
+            }
+            if !mutation_tasks.all_finished() {
+                return Some("mutation_exit_pending");
+            }
+        }
+        if self.inner.execution_admission.has_in_flight_or_closed() {
+            return Some("in_flight_admission");
         }
         None
     }

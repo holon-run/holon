@@ -2008,6 +2008,39 @@ fn agent_delete_expected_incarnation_rejects_public_target_without_fallback() {
     let status =
         run_json_with_env_retrying_busy(&home, &["agent", "get", "shared-cli-public"], &envs);
     assert_eq!(status["identity"]["agent_id"], json!("shared-cli-public"));
+
+    // `--dry-run` without `--expected-incarnation` must propagate lookup errors
+    // instead of guessing incarnation=1 and exiting 0 (#5526 review).
+    let (_missing_out, missing_err) = run_failure_with_env(
+        &home,
+        &[
+            "agent",
+            "delete",
+            "does-not-exist-5526",
+            "--dry-run",
+            "--json",
+        ],
+        &envs,
+    );
+    assert!(
+        !missing_err.trim().is_empty(),
+        "missing target dry-run without --expected-incarnation must report error"
+    );
+
+    // Unreachable server must fail closed for both `--dry-run` and `-y`
+    // (never guessing incarnation=1 or falling through to operator delete).
+    let offline_home = tempfile::tempdir().expect("create offline HOLON_HOME");
+    let bad_envs = [("HOLON_HTTP_ADDR", "127.0.0.1:1")];
+    let _ = run_failure_with_env(
+        &offline_home,
+        &["agent", "delete", "shared-cli-public", "--dry-run"],
+        &bad_envs,
+    );
+    let _ = run_failure_with_env(
+        &offline_home,
+        &["agent", "delete", "shared-cli-public", "-y"],
+        &bad_envs,
+    );
 }
 
 #[test]

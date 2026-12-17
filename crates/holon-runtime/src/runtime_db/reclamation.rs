@@ -178,7 +178,36 @@ pub(crate) fn parent_cleanup_admission_blocker_tx(
         return Ok(Some(blocker));
     }
     first_blocker_tx(tx, agent_id, &[
-        ("descendant_responsibility", "SELECT EXISTS(SELECT 1 FROM agent_supervisions WHERE supervisor_agent_id = ?1 AND state != 'closed')"),
+        (
+            "descendant_responsibility",
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_supervisions
+                WHERE supervisor_agent_id = ?1 AND state != 'closed'
+             ) OR EXISTS(
+                SELECT 1 FROM agent_identities i
+                LEFT JOIN agent_lineages l ON l.child_agent_id = i.agent_id
+                WHERE i.agent_id != ?1
+                  AND i.status != 'deleted'
+                  AND i.kind = 'child'
+                  AND i.visibility = 'private'
+                  AND COALESCE(i.ownership, json_extract(i.payload_json, '$.ownership')) = 'parent_supervised'
+                  AND COALESCE(
+                      (
+                          SELECT a.attachment
+                          FROM agent_lifecycle_attachment_records a
+                          WHERE a.agent_id = i.agent_id
+                          ORDER BY a.revision DESC
+                          LIMIT 1
+                      ),
+                      'supervision_attached'
+                  ) = 'supervision_attached'
+                  AND (
+                      l.parent_agent_id = ?1
+                      OR i.parent_agent_id = ?1
+                      OR i.lineage_parent_agent_id = ?1
+                  )
+             )",
+        ),
         ("protected_artifact", "SELECT EXISTS(SELECT 1 FROM artifact_metadata WHERE agent_id = ?1)"),
     ])
 }

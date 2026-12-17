@@ -221,20 +221,18 @@ impl RuntimeHost {
             .user_home_dir
             .as_deref()
             .unwrap_or(config.home_dir.as_path());
+        let home_dir = self.agent_data_dir(&child_agent_id);
+        let created_home_dir = !home_dir.exists();
         if let Some(template) = template {
             initialize_agent_home_from_template_with_catalog(
-                &self.agent_data_dir(&child_agent_id),
+                &home_dir,
                 template_home,
                 catalog_agent_home,
                 template,
             )
             .await?;
         } else {
-            initialize_agent_home_without_template_with_home(
-                &self.agent_data_dir(&child_agent_id),
-                template_home,
-            )
-            .await?;
+            initialize_agent_home_without_template_with_home(&home_dir, template_home).await?;
         }
         let mut record = AgentIdentityRecord::new(
             child_agent_id,
@@ -259,7 +257,16 @@ impl RuntimeHost {
             .agent_identities()
             .create_child_with_active_task_relations(&record, &relations, parent_agent_id, &task.id)
         {
-            let _ = tokio::fs::remove_dir_all(self.agent_data_dir(&record.agent_id)).await;
+            if created_home_dir {
+                if let Err(cleanup_err) = tokio::fs::remove_dir_all(&home_dir).await {
+                    tracing::warn!(
+                        agent_id = %record.agent_id,
+                        path = %home_dir.display(),
+                        error = %cleanup_err,
+                        "failed to clean up newly created child home after identity creation error"
+                    );
+                }
+            }
             return Err(error);
         }
         self.inner.registry.cache_agent_identity(&record)?;

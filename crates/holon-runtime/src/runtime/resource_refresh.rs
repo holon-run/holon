@@ -417,6 +417,23 @@ impl RuntimeHandle {
         })));
         Ok(())
     }
+    /// Pure read-only check matching [`Self::quiesce_resource_refresh`] without
+    /// holding guards, closing refresh admission, or waking workers.
+    pub(super) fn resource_refresh_busy_for_cleanup(&self) -> bool {
+        if self.inner.resources.refresh_admission.try_write().is_err() {
+            return true;
+        }
+        if !self
+            .inner
+            .mutation_tasks
+            .lock()
+            .expect("mutation tasks poisoned")
+            .resource_refresh_finished()
+        {
+            return true;
+        }
+        self.inner.resources.refresh_lock.try_lock().is_err()
+    }
     pub(super) fn quiesce_resource_refresh(
         &self,
     ) -> Result<(

@@ -214,6 +214,7 @@ async fn loaded_and_cold_child_summaries_keep_shared_state_and_observation() -> 
     let (_home, host) = test_host();
     let parent = host.config().default_agent_id.clone();
     let task = super::test_child_supervision_task(&parent, "summary-owned-identity");
+    host.runtime_db().tasks().upsert(&task)?;
     let loaded = host
         .create_child_identity(&parent, &task, None, None, &host.agent_data_dir(&parent))
         .await?;

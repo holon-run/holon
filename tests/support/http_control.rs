@@ -7454,6 +7454,32 @@ pub async fn control_agent_delete_cli_shared_admission_matches_tool_entry() -> R
         malformed_preflight.status(),
         reqwest::StatusCode::BAD_REQUEST
     );
+    // Missing, non-numeric, negative, and unknown query parameters must return
+    // structured 400 ErrorResponse JSON (never raw Axum plain-text rejection).
+    for bad_query in [
+        "".to_string(),
+        "?expected_incarnation=abc".to_string(),
+        "?expected_incarnation=-1".to_string(),
+        format!("?expected_incarnation={incarnation}&extra=1"),
+    ] {
+        let resp = raw
+            .get(format!(
+                "{base}/api/control/agents/{child_id}/cleanup-preflight{bad_query}"
+            ))
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "query={bad_query}"
+        );
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(body["ok"], false, "query={bad_query}, body={body}");
+        assert_eq!(
+            body["code"], "invalid_argument",
+            "query={bad_query}, body={body}"
+        );
+    }
     let malformed = raw
         .delete(format!("{base}/api/control/agents/{child_id}"))
         .header("x-holon-caller-agent-id", "default")
@@ -7464,6 +7490,31 @@ pub async fn control_agent_delete_cli_shared_admission_matches_tool_entry() -> R
     assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
 
     server.abort();
+
+    // Unauthenticated preflight with missing/invalid query must return 401
+    // (control auth runs before query parameter parsing).
+    let auth_config = TestConfigBuilder::new()
+        .with_control_token("secret")
+        .build_retained();
+    let (_auth_host, auth_base, auth_server) = spawn_server_with_config(auth_config).await?;
+    for bad_query in [
+        "",
+        "?expected_incarnation=abc",
+        "?expected_incarnation=1&x=2",
+    ] {
+        let unauth = raw
+            .get(format!(
+                "{auth_base}/api/control/agents/default/cleanup-preflight{bad_query}"
+            ))
+            .send()
+            .await?;
+        assert_eq!(
+            unauth.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "unauthenticated query={bad_query} must return 401 before query parsing"
+        );
+    }
+    auth_server.abort();
     Ok(())
 }
 
@@ -7518,6 +7569,14 @@ pub async fn control_agent_delete_cli_shared_admission_rejects_unsafe_targets() 
         .await?
         .identity
         .incarnation;
+    let running_preflight = held_client
+        .preflight_agent_cleanup(&held_child, held_incarnation)
+        .await?;
+    assert_eq!(
+        running_preflight.preflight.verdict,
+        holon::types::AgentCleanupPreflightVerdict::Blocked
+    );
+    assert!(!running_preflight.preflight.safe_to_submit);
     let running_error = held_client
         .delete_agent_supervised(&held_child, held_incarnation)
         .await

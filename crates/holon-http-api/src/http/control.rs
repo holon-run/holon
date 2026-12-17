@@ -1928,10 +1928,19 @@ pub async fn preflight_agent_cleanup(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<CleanupPreflightQuery>,
+    query: Result<Query<CleanupPreflightQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let _declared_caller = declared_control_caller(&headers)?;
+    let Query(query) = query.map_err(|_| {
+        http_error(
+            StatusCode::BAD_REQUEST,
+            HttpErrorEnvelope::new(
+                "invalid_argument",
+                "expected_incarnation query parameter is required and must be a non-negative integer; unknown query fields are not allowed",
+            ),
+        )
+    })?;
     let preflight = state
         .host
         .preflight_control_plane_agent_cleanup(&agent_id, query.expected_incarnation)

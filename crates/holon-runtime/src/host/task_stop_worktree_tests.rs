@@ -215,6 +215,7 @@ impl Fixture {
                 "original_branch":"original","registration":registration}})),
                 recovery: None,
             };
+            host.runtime_db().tasks().upsert(&task)?;
             let child = host
                 .create_child_identity(
                     &scope.agent_id,
@@ -224,6 +225,10 @@ impl Fixture {
                     &host.agent_data_dir(&scope.agent_id),
                 )
                 .await?;
+            host.runtime_db().transaction(|tx| {
+                tx.execute("DELETE FROM tasks WHERE task_id = ?1", [&task.id])?;
+                Ok(())
+            })?;
             task.detail.as_mut().unwrap()["child_agent_id"] = json!(child.agent_id);
             match target {
                 TargetFixture::DeletedMetadata => {

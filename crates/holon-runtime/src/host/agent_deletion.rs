@@ -209,10 +209,11 @@ impl RuntimeHost {
                 let resources = self
                     .runtime_db()
                     .deletion_resource_counts(&job.deletion_id)?;
-                Ok(
+                let mut preflight =
                     crate::runtime_db::safe_cleanup::SafeCleanupEvaluation::ExistingJob(job)
-                        .into_preflight(agent_id, expected_incarnation, resources),
-                )
+                        .into_preflight(agent_id, expected_incarnation);
+                preflight.resources = resources;
+                Ok(preflight)
             }
             crate::runtime_db::safe_cleanup::SafeCleanupEvaluation::Eligible => {
                 if let Some(runtime) = self.try_get_loaded_runtime(agent_id).await {
@@ -242,10 +243,17 @@ impl RuntimeHost {
                     &self.config().data_dir.join("agents"),
                     policy,
                 ) {
-                    let blocker = if error.is::<crate::deletion::UnregisteredHomeArtifact>() {
-                        "unregistered_home_artifact"
+                    let (blocker, hint) = if error.is::<crate::deletion::UnregisteredHomeArtifact>()
+                    {
+                        (
+                            "unregistered_home_artifact",
+                            "preserve or move protected user deliverables before retrying safe cleanup; do not delete user files blindly",
+                        )
                     } else {
-                        "protected_home_deliverables"
+                        (
+                            "unsafe_agent_home",
+                            "inspect the agent home path for symlinks, unexpected file types, or filesystem errors before retrying safe cleanup",
+                        )
                     };
                     return Ok(AgentCleanupPreflight {
                         agent_id: agent_id.to_owned(),
@@ -257,20 +265,17 @@ impl RuntimeHost {
                         unmet_conditions: vec![blocker.to_owned()],
                         missing_evidence: Vec::new(),
                         blocker: Some(blocker.to_owned()),
-                        recovery_hint: Some(
-                            "preserve or move protected user deliverables before retrying safe cleanup; do not delete user files blindly"
-                                .into(),
-                        ),
+                        recovery_hint: Some(hint.into()),
                         existing_job: None,
                         resources: None,
                     });
                 }
                 Ok(
                     crate::runtime_db::safe_cleanup::SafeCleanupEvaluation::Eligible
-                        .into_preflight(agent_id, expected_incarnation, None),
+                        .into_preflight(agent_id, expected_incarnation),
                 )
             }
-            other => Ok(other.into_preflight(agent_id, expected_incarnation, None)),
+            other => Ok(other.into_preflight(agent_id, expected_incarnation)),
         }
     }
 
@@ -313,10 +318,13 @@ impl RuntimeHost {
             )
         })?;
         self.validate_agent_id(agent_id)?;
-        anyhow::ensure!(
-            parent_agent_id != agent_id && agent_id != self.config().default_agent_id,
-            "agent_cleanup_target_forbidden"
-        );
+        if parent_agent_id == agent_id || agent_id == self.config().default_agent_id {
+            return Err(
+                crate::runtime_db::safe_cleanup::target_forbidden_admission_error(
+                    expected_incarnation,
+                ),
+            );
+        }
         self.active_agent_identity(&parent_agent_id)
             .map_err(anyhow::Error::new)?;
         let bootstrap_lock = self.agent_bootstrap_lock(agent_id);

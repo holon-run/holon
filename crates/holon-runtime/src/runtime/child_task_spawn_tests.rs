@@ -2943,3 +2943,168 @@ async fn restart_interruption_preserves_unbound_new_subagent_binding_and_initial
     host.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn loaded_runtime_peek_idle_cleanup_blocker_matches_refresh_and_admission_guards(
+) -> Result<()> {
+    let (_home, host, parent) = crate::runtime::tests::support::host_backed_test_runtime().await;
+    parent.wait_for_bootstrap().await?;
+    // Wait briefly for initial idle settlement before inspecting peek_idle_cleanup_blocker.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if parent.peek_idle_cleanup_blocker().await.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent runtime settles to idle");
+
+    {
+        let _refresh_guard = parent.hold_resource_refresh_for_test().await?;
+        assert_eq!(
+            parent.peek_idle_cleanup_blocker().await,
+            Some("resource_refresh_exit_pending")
+        );
+    }
+    assert_eq!(parent.peek_idle_cleanup_blocker().await, None);
+
+    {
+        let _lease = parent.inner.execution_admission.lease()?;
+        assert_eq!(
+            parent.peek_idle_cleanup_blocker().await,
+            Some("in_flight_admission")
+        );
+    }
+    assert_eq!(parent.peek_idle_cleanup_blocker().await, None);
+
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lifecycle_stop_interruption_preserves_binding_and_respects_frozen_source_binding(
+) -> Result<()> {
+    let (_home, host, parent) = crate::runtime::tests::support::host_backed_test_runtime().await;
+    let parent_state = parent.agent_state().await?;
+
+    // Case 1: Unbound new-subagent task interrupted via lifecycle stop preserves
+    // child_agent_id, target, and initial_input_delivery.
+    let task_unbound = parent
+        .create_agent_invocation_task(
+            "stop after child identity".into(),
+            "prompt".into(),
+            AuthorityClass::OperatorInstruction,
+            None,
+            true,
+            ChildAgentWorkspaceMode::Inherit,
+        )
+        .await?;
+    let child_id = crate::ids::runtime_id("subagent");
+    let mut child_identity = AgentIdentityRecord::new(
+        child_id.clone(),
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(parent_state.id.clone()),
+        Some(task_unbound.id.clone()),
+    )
+    .with_lineage_parent_agent_id(Some(parent_state.id.clone()));
+    child_identity.durability = Some(AgentDurability::Ephemeral);
+    let child_relations = crate::runtime_db::agent_relations::supervised_creation_records(
+        &child_identity,
+        &parent_state.id,
+        &task_unbound.id,
+        None,
+    );
+    parent
+        .runtime_db()
+        .agent_identities()
+        .create_child_with_active_task_relations(
+            &child_identity,
+            &child_relations,
+            &parent_state.id,
+            &task_unbound.id,
+        )?;
+
+    // Case 2: Historical task that already has `target(ChildAgent)` + `source_message_id`
+    // while `child_agent_id` is absent must NOT fail storage immutability check on interruption.
+    let now = parent.now();
+    let task_frozen = TaskRecord {
+        id: "task-frozen-source-binding-5526".into(),
+        agent_id: parent_state.id.clone(),
+        kind: TaskKind::ActorInvocation,
+        status: TaskStatus::Running,
+        created_at: now,
+        updated_at: now,
+        parent_message_id: None,
+        work_item_id: None,
+        summary: Some("frozen source binding".into()),
+        detail: Some(serde_json::json!({
+            "created_new_subagent": true,
+            "source_message_id": "msg-frozen-source-5526",
+            "target": { "kind": "child_agent", "agent_id": "child-frozen-5526", "incarnation": 1 }
+        })),
+        recovery: Some(TaskRecoverySpec::AgentInvocation {
+            summary: "frozen source binding".into(),
+            prompt: "prompt".into(),
+            authority_class: AuthorityClass::OperatorInstruction,
+            target_agent_id: None,
+            created_new_subagent: true,
+            workspace_mode: ChildAgentWorkspaceMode::Inherit,
+            lifecycle_disposition: AgentLifecycleDisposition::Retain,
+        }),
+    };
+    crate::runtime::tests::support::persist_task_transition(
+        &parent,
+        &task_frozen,
+        "frozen_source_binding_fixture",
+    )
+    .await?;
+
+    let interrupted = parent
+        .interrupt_active_tasks_for_lifecycle_stop(vec![task_unbound.clone(), task_frozen.clone()])
+        .await?;
+    assert_eq!(interrupted.len(), 2);
+
+    let persisted_unbound = parent
+        .runtime_db()
+        .tasks()
+        .latest(&task_unbound.id)?
+        .expect("unbound task persisted");
+    assert_eq!(persisted_unbound.status, TaskStatus::Interrupted);
+    assert_eq!(
+        persisted_unbound
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("child_agent_id"))
+            .and_then(serde_json::Value::as_str),
+        Some(child_id.as_str())
+    );
+    assert!(persisted_unbound
+        .detail
+        .as_ref()
+        .and_then(|d| d.get("initial_input_delivery"))
+        .is_some());
+
+    let persisted_frozen = parent
+        .runtime_db()
+        .tasks()
+        .latest(&task_frozen.id)?
+        .expect("frozen task persisted without source_binding_conflict");
+    assert_eq!(persisted_frozen.status, TaskStatus::Interrupted);
+    assert!(
+        persisted_frozen
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("child_agent_id"))
+            .is_none(),
+        "frozen source binding must leave child_agent_id untouched"
+    );
+
+    parent.join_owned_mutations().await?;
+    host.shutdown().await?;
+    Ok(())
+}

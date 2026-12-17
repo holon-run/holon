@@ -875,6 +875,15 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             "schema": {"type": "string", "enum": ["diagnosis"]}
         }));
     }
+    if spec.operation_id == "preflightAgentCleanup" {
+        parameters.push(json!({
+            "name": "expected_incarnation",
+            "in": "query",
+            "required": true,
+            "description": "Exact target identity incarnation to check against durable runtime state.",
+            "schema": {"type": "integer", "format": "uint64", "minimum": 0}
+        }));
+    }
     if spec.operation_id == "listDeletionResources" {
         parameters.extend([
             json!({"name":"deletion_id","in":"query","schema":{"type":"string"}}),

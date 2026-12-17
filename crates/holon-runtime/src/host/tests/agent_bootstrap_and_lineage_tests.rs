@@ -1312,6 +1312,7 @@ async fn child_runtime_reconfigures_provider_when_inheriting_model_override() {
     let parent_state = parent.agent_state().await.unwrap();
     let parent_agent_home = host.agent_data_dir(&parent_state.id);
     let task = test_child_supervision_task(&parent_state.id, "task-1");
+    host.runtime_db().tasks().upsert(&task).unwrap();
     let child_identity = host
         .create_child_identity(&parent_state.id, &task, None, None, &parent_agent_home)
         .await
@@ -1389,6 +1390,7 @@ async fn child_identity_template_resolves_parent_agent_template_catalog() {
     fs::write(template_dir.join("AGENTS.md"), "parent catalog worker").unwrap();
 
     let task = test_child_supervision_task(&parent_state.id, "task-1");
+    host.runtime_db().tasks().upsert(&task).unwrap();
     let child_identity = host
         .create_child_identity(&parent_state.id, &task, Some("worker"), None, &parent_agent_home)
         .await

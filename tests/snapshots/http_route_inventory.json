@@ -1270,6 +1270,11 @@
         "name": "agent_id",
         "location": "path",
         "required": true
+      },
+      {
+        "name": "expected_incarnation",
+        "location": "query",
+        "required": true
       }
     ],
     "request_schema": null,

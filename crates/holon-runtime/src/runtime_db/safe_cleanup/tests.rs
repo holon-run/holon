@@ -121,7 +121,7 @@ fn eval_preflight(
         let tx = conn.unchecked_transaction()?;
         let eval =
             evaluate_safe_cleanup_tx(&tx, agent_id, incarnation, default_agent_id, caller_self)?;
-        Ok(eval.into_preflight(agent_id, incarnation, None))
+        Ok(eval.into_preflight(agent_id, incarnation))
     })
     .unwrap()
 }
@@ -525,4 +525,474 @@ fn supervision_anomaly_rejects_missing_task_conflicts_interrupted_and_active_wor
     let attention = db.agent_deletions().needs_attention_jobs().unwrap();
     assert_eq!(attention.len(), 1);
     assert_eq!(attention[0].deletion_id, "del-unrelated-z");
+}
+
+#[test]
+fn bound_failed_task_with_prior_not_committed_rejects_pruned_turns_and_nonzero_message_sequence() {
+    let (_dir, db) = open_db();
+    create_public_agent(&db, "parent-a", true);
+    create_public_agent(&db, "cleaner-c", true);
+
+    let make_prior_not_committed = |child_id: &str| {
+        serde_json::json!({
+            "created_new_subagent": true,
+            "child_agent_id": child_id,
+            "target": { "kind": "child_agent", "agent_id": child_id, "incarnation": 1 },
+            "initial_input_delivery": {
+                "state": "not_committed",
+                "identity_state": "created",
+                "child_agent_id": child_id,
+                "child_incarnation": 1,
+                "recovery_action": "safe_to_redispatch",
+                "reason": "spawn_terminated_before_commit",
+                "next_step": "redispatch"
+            }
+        })
+    };
+
+    // 1. Bound Failed task with prior NotCommitted and truly zero history -> Eligible.
+    let task_clean = new_subagent_task(
+        "parent-a",
+        "task-prior-nc-clean",
+        TaskStatus::Failed,
+        make_prior_not_committed("child-prior-nc-clean"),
+    );
+    db.tasks().upsert(&task_clean).unwrap();
+    create_child(
+        &db,
+        "parent-a",
+        "child-prior-nc-clean",
+        "task-prior-nc-clean",
+    );
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM agent_supervisions WHERE child_agent_id = 'child-prior-nc-clean'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let clean = eval_preflight(
+        &db,
+        "child-prior-nc-clean",
+        1,
+        Some("parent-a"),
+        Some("cleaner-c"),
+    );
+    assert_eq!(clean.verdict, AgentCleanupPreflightVerdict::Eligible);
+
+    // 2. Prior NotCommitted + pruned turn_record must NOT masquerade as never-committed.
+    let task_pruned = new_subagent_task(
+        "parent-a",
+        "task-prior-nc-pruned",
+        TaskStatus::Failed,
+        make_prior_not_committed("child-prior-nc-pruned"),
+    );
+    db.tasks().upsert(&task_pruned).unwrap();
+    create_child(
+        &db,
+        "parent-a",
+        "child-prior-nc-pruned",
+        "task-prior-nc-pruned",
+    );
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM agent_supervisions WHERE child_agent_id = 'child-prior-nc-pruned'",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO turn_records(turn_id, turn_index, agent_id, created_at, completed_at, payload_json, content_deleted_at)
+             VALUES ('turn-prior-nc-pruned', 1, 'child-prior-nc-pruned', ?1, ?1, '{}', ?1)",
+            [Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let pruned = eval_preflight(
+        &db,
+        "child-prior-nc-pruned",
+        1,
+        Some("parent-a"),
+        Some("cleaner-c"),
+    );
+    assert_eq!(
+        pruned.verdict,
+        AgentCleanupPreflightVerdict::InsufficientEvidence
+    );
+    assert!(pruned
+        .missing_evidence
+        .iter()
+        .any(|m| m == "initial_input_not_proven_uncommitted"));
+
+    // 3. Prior NotCommitted + nonzero runtime_sequences(message) must also be rejected.
+    let task_seq = new_subagent_task(
+        "parent-a",
+        "task-prior-nc-seq",
+        TaskStatus::Cancelled,
+        make_prior_not_committed("child-prior-nc-seq"),
+    );
+    db.tasks().upsert(&task_seq).unwrap();
+    create_child(&db, "parent-a", "child-prior-nc-seq", "task-prior-nc-seq");
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM agent_supervisions WHERE child_agent_id = 'child-prior-nc-seq'",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO runtime_sequences(domain, scope_key, last_value) VALUES (?1, ?2, 1)",
+            params![
+                MESSAGE_SEQUENCE_DOMAIN,
+                agent_sequence_scope("child-prior-nc-seq")
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let seq = eval_preflight(
+        &db,
+        "child-prior-nc-seq",
+        1,
+        Some("parent-a"),
+        Some("cleaner-c"),
+    );
+    assert_eq!(
+        seq.verdict,
+        AgentCleanupPreflightVerdict::InsufficientEvidence
+    );
+    assert!(seq
+        .missing_evidence
+        .iter()
+        .any(|m| m == "initial_input_not_proven_uncommitted"));
+}
+
+#[test]
+fn bound_failed_task_with_sql_child_id_and_unknown_judgment_excludes_self_task_in_uncommitted_proof(
+) {
+    let (_dir, db) = open_db();
+    create_public_agent(&db, "parent-a", true);
+    create_public_agent(&db, "cleaner-c", true);
+
+    // Bound Failed task (SQL tasks.child_agent_id = 'child-bound-unknown') without
+    // prior initial_input_delivery judgment -> evaluate_initial_input_delivery_conn
+    // returns Unknown("unconfirmed_not_committed_without_durable_evidence").
+    // prove_no_initial_input_ever_committed_tx must exclude task.id itself and pass.
+    let task = new_subagent_task(
+        "parent-a",
+        "task-bound-unknown",
+        TaskStatus::Failed,
+        serde_json::json!({
+            "created_new_subagent": true,
+            "child_agent_id": "child-bound-unknown",
+            "target": { "kind": "child_agent", "agent_id": "child-bound-unknown", "incarnation": 1 }
+        }),
+    );
+    db.tasks().upsert(&task).unwrap();
+    create_child(&db, "parent-a", "child-bound-unknown", "task-bound-unknown");
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM agent_supervisions WHERE child_agent_id = 'child-bound-unknown'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Confirm SQL column tasks.child_agent_id is indeed populated.
+    let sql_child: Option<String> = db
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT child_agent_id FROM tasks WHERE task_id = 'task-bound-unknown'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(sql_child.as_deref(), Some("child-bound-unknown"));
+
+    let eligible = eval_preflight(
+        &db,
+        "child-bound-unknown",
+        1,
+        Some("parent-a"),
+        Some("cleaner-c"),
+    );
+    assert_eq!(eligible.verdict, AgentCleanupPreflightVerdict::Eligible);
+    assert!(eligible.safe_to_submit);
+
+    // Adding a second distinct task involving this child must cause the proof to fail.
+    let other_task = new_subagent_task(
+        "parent-a",
+        "task-other-for-child",
+        TaskStatus::Completed,
+        serde_json::json!({
+            "created_new_subagent": false,
+            "child_agent_id": "child-bound-unknown"
+        }),
+    );
+    db.tasks().upsert(&other_task).unwrap();
+    let blocked_by_other = eval_preflight(
+        &db,
+        "child-bound-unknown",
+        1,
+        Some("parent-a"),
+        Some("cleaner-c"),
+    );
+    assert_eq!(
+        blocked_by_other.verdict,
+        AgentCleanupPreflightVerdict::InsufficientEvidence
+    );
+}
+
+#[test]
+fn missing_supervision_with_valid_evidence_and_closed_supervision_preservation() {
+    let (_dir, db) = open_db();
+    create_public_agent(&db, "parent-a", true);
+    create_public_agent(&db, "cleaner-c", true);
+
+    // 1. Missing supervision row + bound Completed task with committed initial input -> Eligible.
+    let msg_id = "msg-missing-sup-ok";
+    let task = new_subagent_task(
+        "parent-a",
+        "task-missing-sup-ok",
+        TaskStatus::Completed,
+        serde_json::json!({
+            "created_new_subagent": true,
+            "child_agent_id": "child-missing-sup-ok",
+            "target": { "kind": "child_agent", "agent_id": "child-missing-sup-ok", "incarnation": 1 },
+            "source_message_id": msg_id
+        }),
+    );
+    db.tasks().upsert(&task).unwrap();
+    create_child(
+        &db,
+        "parent-a",
+        "child-missing-sup-ok",
+        "task-missing-sup-ok",
+    );
+    let mut msg = MessageEnvelope::new(
+        "child-missing-sup-ok",
+        MessageKind::InternalFollowup,
+        MessageOrigin::Task {
+            task_id: "task-missing-sup-ok".into(),
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "initial".into(),
+        },
+    );
+    msg.id = msg_id.into();
+    msg.metadata = Some(serde_json::json!({
+        "parent_agent_id": "parent-a",
+        "supervision_task_id": "task-missing-sup-ok",
+        "child_agent_id": "child-missing-sup-ok",
+        "parent_supervised": true,
+        "child_incarnation": 1
+    }));
+    db.transaction(|tx| {
+        crate::runtime_db::evidence::append_message_tx(tx, &msg)?;
+        tx.execute(
+            "DELETE FROM agent_supervisions WHERE child_agent_id = 'child-missing-sup-ok'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let preflight = eval_preflight(
+        &db,
+        "child-missing-sup-ok",
+        1,
+        Some("parent-a"),
+        Some("cleaner-c"),
+    );
+    assert_eq!(preflight.verdict, AgentCleanupPreflightVerdict::Eligible);
+
+    // 2. Active -> Deleting on a child whose supervision is Closed must preserve Closed
+    //    (must NOT reopen Closed back to CleanupRequired).
+    let closed_msg_id = "msg-keep-closed";
+    let closed_task = new_subagent_task(
+        "parent-a",
+        "task-keep-closed",
+        TaskStatus::Completed,
+        serde_json::json!({
+            "created_new_subagent": true,
+            "child_agent_id": "child-keep-closed",
+            "target": { "kind": "child_agent", "agent_id": "child-keep-closed", "incarnation": 1 },
+            "source_message_id": closed_msg_id
+        }),
+    );
+    db.tasks().upsert(&closed_task).unwrap();
+    create_child(&db, "parent-a", "child-keep-closed", "task-keep-closed");
+    let mut closed_msg = MessageEnvelope::new(
+        "child-keep-closed",
+        MessageKind::InternalFollowup,
+        MessageOrigin::Task {
+            task_id: "task-keep-closed".into(),
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "initial".into(),
+        },
+    );
+    closed_msg.id = closed_msg_id.into();
+    closed_msg.metadata = Some(serde_json::json!({
+        "parent_agent_id": "parent-a",
+        "supervision_task_id": "task-keep-closed",
+        "child_agent_id": "child-keep-closed",
+        "parent_supervised": true,
+        "child_incarnation": 1
+    }));
+    db.transaction(|tx| {
+        crate::runtime_db::evidence::append_message_tx(tx, &closed_msg)?;
+        transition_supervision_state_tx(
+            tx,
+            "child-keep-closed",
+            AgentSupervisionState::Closed,
+            10,
+            Utc::now(),
+        )
+    })
+    .unwrap();
+
+    let (deleting_identity, _job, created) = db
+        .agent_deletions()
+        .begin_parent_cleanup("child-keep-closed", "cleaner-c", 1, 1)
+        .unwrap();
+    assert!(created);
+    assert_eq!(deleting_identity.status, AgentRegistryStatus::Deleting);
+    let supervision_state: String = db
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT state FROM agent_supervisions WHERE child_agent_id = 'child-keep-closed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        supervision_state, "closed",
+        "Active -> Deleting must not reopen Closed supervision back to CleanupRequired"
+    );
+}
+
+#[test]
+fn anomalous_supervised_grandchild_and_detail_only_active_task_block_cleanup() {
+    let (_dir, db) = open_db();
+    create_public_agent(&db, "parent-a", true);
+    create_public_agent(&db, "cleaner-c", true);
+
+    // 1. Child B has a private supervision-attached grandchild D whose supervision row
+    //    was deleted -> must still block B with descendant_responsibility.
+    let task_b = new_subagent_task(
+        "parent-a",
+        "task-b",
+        TaskStatus::Completed,
+        serde_json::json!({
+            "created_new_subagent": true,
+            "child_agent_id": "child-b",
+            "target": { "kind": "child_agent", "agent_id": "child-b", "incarnation": 1 }
+        }),
+    );
+    db.tasks().upsert(&task_b).unwrap();
+    create_child(&db, "parent-a", "child-b", "task-b");
+    let task_d = new_subagent_task(
+        "child-b",
+        "task-d",
+        TaskStatus::Failed,
+        serde_json::json!({ "created_new_subagent": true }),
+    );
+    db.tasks().upsert(&task_d).unwrap();
+    create_child(&db, "child-b", "grandchild-d", "task-d");
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM agent_supervisions WHERE child_agent_id = 'grandchild-d'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let blocked_grandchild = eval_preflight(&db, "child-b", 1, Some("parent-a"), Some("cleaner-c"));
+    assert_eq!(
+        blocked_grandchild.verdict,
+        AgentCleanupPreflightVerdict::Blocked
+    );
+    assert_eq!(
+        blocked_grandchild.blocker.as_deref(),
+        Some("descendant_responsibility")
+    );
+
+    // Once grandchild-d is deleted, an independent public named child with lineage to
+    // child-b does NOT block safe cleanup of child-b.
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE agent_identities SET status = 'deleted' WHERE agent_id = 'grandchild-d'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let named_descendant = AgentIdentityRecord::new(
+        "named-from-b",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    )
+    .with_lineage_parent_agent_id(Some("child-b".into()));
+    let named_relations = independent_creation_records(
+        &named_descendant,
+        Some("child-b"),
+        AgentCanonicalDurability::Persistent,
+    );
+    db.agent_identities()
+        .create_with_relations(&named_descendant, &named_relations)
+        .unwrap();
+    let unblocked = eval_preflight(&db, "child-b", 1, Some("parent-a"), Some("cleaner-c"));
+    assert_eq!(unblocked.verdict, AgentCleanupPreflightVerdict::Eligible);
+
+    // 2. An active task targeting child-b ONLY via detail.target (SQL child_agent_id IS NULL)
+    //    must block safe cleanup with inbound_invocation.
+    let detail_only_task = new_subagent_task(
+        "parent-a",
+        "task-detail-only-active",
+        TaskStatus::Running,
+        serde_json::json!({
+            "created_new_subagent": false,
+            "target": { "kind": "child_agent", "agent_id": "child-b", "incarnation": 1 }
+        }),
+    );
+    db.tasks().upsert(&detail_only_task).unwrap();
+    let blocked_detail_task =
+        eval_preflight(&db, "child-b", 1, Some("parent-a"), Some("cleaner-c"));
+    assert_eq!(
+        blocked_detail_task.verdict,
+        AgentCleanupPreflightVerdict::Blocked
+    );
+    assert_eq!(
+        blocked_detail_task.blocker.as_deref(),
+        Some("inbound_invocation")
+    );
+}
+
+#[test]
+fn target_forbidden_error_matches_preflight_not_applicable_category() {
+    let (_dir, db) = open_db();
+    create_public_agent(&db, "parent-a", true);
+    let preflight = eval_preflight(&db, "parent-a", 1, Some("parent-a"), Some("parent-a"));
+    assert_eq!(
+        preflight.verdict,
+        AgentCleanupPreflightVerdict::NotApplicable
+    );
+    assert_eq!(preflight.reason_code, "agent_cleanup_target_forbidden");
+
+    let admission_err = target_forbidden_admission_error(1);
+    let tool_err = tool_error_from_anyhow(&admission_err);
+    assert_eq!(tool_err.kind, "agent_cleanup_target_forbidden");
+    assert_eq!(
+        tool_err.details.as_ref().and_then(|d| d.get("category")),
+        Some(&serde_json::json!("not_applicable"))
+    );
 }

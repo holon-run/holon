@@ -3483,25 +3483,38 @@ impl RuntimeHandle {
             task,
             &InitialInputJudgmentContext::for_task_status(task),
         );
+        // Respect the storage source-binding immutability invariant: once a
+        // ChildAgent target AND `source_message_id` are already persisted on
+        // the task row, `child_agent_id` and `target` must not be modified.
+        let source_binding_frozen = task
+            .target()
+            .is_some_and(|target| target.kind == crate::types::TaskTargetKind::ChildAgent)
+            && task
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("source_message_id"))
+                .is_some();
         if let Some(map) = task
             .detail
             .get_or_insert_with(|| serde_json::json!({}))
             .as_object_mut()
         {
-            if let (Some(ref cid), Some(inc)) =
-                (&judgment.child_agent_id, judgment.child_incarnation)
-            {
-                map.entry("child_agent_id".to_string())
-                    .or_insert_with(|| serde_json::json!(cid));
-                map.entry("target".to_string()).or_insert_with(|| {
-                    serde_json::json!({
-                        "kind": "child_agent",
-                        "agent_id": cid,
-                        "incarnation": inc,
-                    })
-                });
-                map.entry("target_identity_incarnation".to_string())
-                    .or_insert_with(|| serde_json::json!(inc));
+            if !source_binding_frozen {
+                if let (Some(ref cid), Some(inc)) =
+                    (&judgment.child_agent_id, judgment.child_incarnation)
+                {
+                    map.entry("child_agent_id".to_string())
+                        .or_insert_with(|| serde_json::json!(cid));
+                    map.entry("target".to_string()).or_insert_with(|| {
+                        serde_json::json!({
+                            "kind": "child_agent",
+                            "agent_id": cid,
+                            "incarnation": inc,
+                        })
+                    });
+                    map.entry("target_identity_incarnation".to_string())
+                        .or_insert_with(|| serde_json::json!(inc));
+                }
             }
             if let Ok(value) = serde_json::to_value(&judgment) {
                 map.entry("initial_input_delivery".to_string())
