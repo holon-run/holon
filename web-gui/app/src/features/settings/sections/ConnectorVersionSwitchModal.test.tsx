@@ -1052,7 +1052,7 @@ describe("ConnectorVersionSwitchModal", () => {
     expect(modal.switchRequests().filter((request) => request.body?.confirm)).toHaveLength(0);
   });
 
-  it("keeps MCP stdio switches read-only during the transition and renders command/args diff", async () => {
+  it("previews MCP stdio command/args/permission/credential/binding diffs and commits only after explicit confirmations", async () => {
     const mcpPackage = (version: string, pkgVer: string) => ({
       source: "official",
       id: "billing",
@@ -1082,7 +1082,7 @@ describe("ConnectorVersionSwitchModal", () => {
           enabled: true,
           transport: "package",
           credential_profile: null,
-          binding_count: 0,
+          binding_count: 1,
           allow_launch: true,
         },
         definition: {
@@ -1093,7 +1093,7 @@ describe("ConnectorVersionSwitchModal", () => {
           enabled: true,
           allow_launch: true,
         },
-        bindings: [],
+        bindings: [{ agent_id: "default", tools: ["read_file"], events: [] }],
         catalog: null,
       }),
       packages: [mcpPackage("1.0.0", "1.2.0"), mcpPackage("2.0.0", "1.3.0")],
@@ -1133,61 +1133,68 @@ describe("ConnectorVersionSwitchModal", () => {
         ],
       }),
       onSwitch: (_endpoint, body) => {
+        const diff = switchDiffBody({
+          connector_id: "billing",
+          to_version: "2.0.0",
+          target_change: null,
+          auth_change: null,
+          command_change: {
+            from_command: "npx",
+            from_args: ["-y", "@acme/mcp-filesystem@1.2.0"],
+            to_command: "npx",
+            to_args: ["-y", "@acme/mcp-filesystem@1.3.0"],
+          },
+          permissions_change: {
+            from: ["tools"],
+            to: ["tools", "resources"],
+            added: ["resources"],
+            removed: [],
+          },
+          credential_slots_change: {
+            from: ["legacy"],
+            to: ["token"],
+            added: ["token"],
+            removed: ["legacy"],
+            mapping_changed: true,
+          },
+          config_change: { added: ["root"], removed: ["tmpdir"], changed: ["timeout"] },
+          operations_added: [],
+          newly_covered_operations: [],
+          bindings: [{ agent_id: "default", tools: ["read_file"], wildcard: false }],
+        });
         if (!body.confirm) {
           return {
             body: {
               committed: false,
-              ...switchDiffBody({
-                connector_id: "billing",
-                to_version: "2.0.0",
-                target_change: null,
-                auth_change: null,
-                command_change: {
-                  from_command: "npx",
-                  from_args: ["-y", "@acme/mcp-filesystem@1.2.0"],
-                  to_command: "npx",
-                  to_args: ["-y", "@acme/mcp-filesystem@1.3.0"],
-                },
-                permissions_change: {
-                  from: ["tools"],
-                  to: ["tools", "resources"],
-                  added: ["resources"],
-                  removed: [],
-                },
-                credential_slots_change: {
-                  from: ["legacy"],
-                  to: ["token"],
-                  added: ["token"],
-                  removed: ["legacy"],
-                  mapping_changed: true,
-                },
-                config_change: { added: ["root"], removed: ["tmpdir"], changed: ["timeout"] },
-                operations_added: [],
-                newly_covered_operations: [],
-                bindings: [],
-              }),
+              ...diff,
               confirmations_required: {
                 target: false,
                 auth: false,
                 credential: false,
                 allow_operations: [],
                 command: true,
+                permissions: ["tools", "resources"],
+                credentials: true,
+                bindings: ["default"],
               },
             },
           };
         }
-        return { status: 400, body: { error: "unexpected commit" } };
+        return {
+          body: {
+            committed: true,
+            ...diff,
+            confirmations_required: null,
+          },
+        };
       },
     });
 
     expect(modal.container.textContent).toContain("Current v1.0.0");
-    expect(modal.container.textContent).toContain(
-      "MCP stdio packages need command/args, permission, credential, and binding confirmations",
-    );
+    expect(modal.container.textContent).toContain("resets launch approval");
 
     await modal.click("Preview changes");
     expect(modal.container.textContent).toContain("Change preview");
-    // MCP-specific command/args diff fields are displayed itemized in the read-only preview.
     expect(modal.container.textContent).toContain("Command and arguments change");
     expect(modal.container.textContent).toContain("@acme/mcp-filesystem@1.2.0");
     expect(modal.container.textContent).toContain("@acme/mcp-filesystem@1.3.0");
@@ -1201,8 +1208,31 @@ describe("ConnectorVersionSwitchModal", () => {
     );
     expect(modal.button("Confirm and switch").disabled).toBe(true);
 
-    expect(modal.switchRequests()).toHaveLength(1);
-    expect(modal.switchRequests().filter((request) => request.body?.confirm)).toHaveLength(0);
+    const checkboxes = Array.from(
+      modal.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+    );
+    expect(checkboxes).toHaveLength(4);
+    for (const checkbox of checkboxes) {
+      await act(async () => {
+        checkbox.click();
+      });
+    }
+    expect(modal.button("Confirm and switch").disabled).toBe(false);
+
+    await modal.click("Confirm and switch");
+    expect(modal.container.textContent).toContain("Switched billing from 1.0.0 to 2.0.0.");
+
+    const commits = modal.switchRequests().filter((request) => request.body?.confirm);
+    expect(commits).toHaveLength(1);
+    expect(commits[0].body).toMatchObject({
+      to: "2.0.0",
+      confirm: true,
+      confirm_command: "npx",
+      confirm_args: ["-y", "@acme/mcp-filesystem@1.3.0"],
+      confirm_permissions: ["tools", "resources"],
+      confirm_credentials: true,
+      confirm_bindings: ["default"],
+    });
   });
 
   it("renders added/removed operation parameters and request bodies, changed operation diffs, and inert grants", async () => {

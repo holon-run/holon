@@ -7,7 +7,7 @@ import {
   type CredentialFormDraft,
 } from "./connector-form-helpers";
 
-export type ConnectorPresetCategory = "official_plugins" | "generic";
+export type ConnectorPresetCategory = "generic";
 
 export interface ConnectorPresetDraftBundle {
   draft: ConnectorFormDraft;
@@ -53,6 +53,46 @@ export interface ConnectorPreset {
   buildDraft: (existingConnectorIds: readonly string[]) => ConnectorPresetDraftBundle;
 }
 
+/**
+ * Read-only metadata used strictly to recognize pre-existing legacy manual
+ * `stdio` installations of the four official AgentInbox plugins so they remain
+ * identifiable and editable without being auto-migrated, rewritten, or taken over.
+ * New official instances are created exclusively from the shared Registry catalog.
+ */
+export interface LegacyOfficialPluginIdentity {
+  id: string;
+  titleKey: string;
+  packageName: string;
+  defaultConnectorId: string;
+}
+
+export const LEGACY_OFFICIAL_PLUGIN_IDENTITIES: readonly LegacyOfficialPluginIdentity[] = [
+  {
+    id: "agentinbox-github-mcp",
+    titleKey: "settings.connectors.presets.githubTitle",
+    packageName: "@holon-run/agentinbox-plugin-github",
+    defaultConnectorId: "github",
+  },
+  {
+    id: "agentinbox-telegram-mcp",
+    titleKey: "settings.connectors.presets.telegramTitle",
+    packageName: "@holon-run/agentinbox-plugin-telegram",
+    defaultConnectorId: "telegram",
+  },
+  {
+    id: "agentinbox-feishu-mcp",
+    titleKey: "settings.connectors.presets.feishuTitle",
+    packageName: "@holon-run/agentinbox-plugin-feishu",
+    defaultConnectorId: "feishu",
+  },
+  {
+    id: "agentinbox-email-mcp",
+    titleKey: "settings.connectors.presets.emailTitle",
+    packageName: "@holon-run/agentinbox-plugin-email",
+    defaultConnectorId: "email",
+  },
+];
+
 export function resolveUniqueConnectorId(
   baseId: string,
   existingConnectorIds: readonly string[],
@@ -69,215 +109,12 @@ export function resolveUniqueConnectorId(
   return `${normalizedBase}-${suffix}`;
 }
 
+/**
+ * Generic manual connector creation templates. Official GitHub, Telegram,
+ * Feishu / Lark, and Email MCP integrations are served from the shared
+ * Registry catalog (`ConnectorCatalogPanel`) rather than hardcoded here.
+ */
 export const CONNECTOR_PRESETS: readonly ConnectorPreset[] = [
-  {
-    id: "agentinbox-github-mcp",
-    category: "official_plugins",
-    titleKey: "settings.connectors.presets.githubTitle",
-    summaryKey: "settings.connectors.presets.githubSummary",
-    packageName: "@holon-run/agentinbox-plugin-github",
-    transport: "stdio",
-    defaultConnectorId: "github",
-    keywords: ["github", "mcp", "agentinbox", "pr", "issues", "ci", "events"],
-    guidedSetup: {
-      granularityHintKey: "settings.connectors.presets.githubGranularity",
-      authMode: "secret",
-      credentialKind: "bearer_token",
-      credentialOptional: true,
-      secretLabelKey: "settings.connectors.presets.githubTokenLabel",
-      secretPlaceholderKey: "settings.connectors.presets.githubTokenPlaceholder",
-      secretHintKey: "settings.connectors.presets.githubTokenHint",
-    },
-    buildDraft(existingConnectorIds) {
-      const connectorId = resolveUniqueConnectorId("github", existingConnectorIds);
-      return {
-        draft: {
-          ...emptyConnectorDraft("stdio"),
-          connectorId,
-          description: "GitHub MCP event and reply plugin (@holon-run/agentinbox-plugin-github)",
-          program: "npx",
-          argsText: "-y\n@holon-run/agentinbox-plugin-github",
-          credentialProfile: connectorId,
-          env: [{ key: "GITHUB_TOKEN", value: "{{secret}}" }],
-        },
-        credentialDraft: emptyCredentialDraft({
-          profile: connectorId,
-          kind: "bearer_token",
-          mode: "secret",
-        }),
-      };
-    },
-  },
-  {
-    id: "agentinbox-telegram-mcp",
-    category: "official_plugins",
-    titleKey: "settings.connectors.presets.telegramTitle",
-    summaryKey: "settings.connectors.presets.telegramSummary",
-    packageName: "@holon-run/agentinbox-plugin-telegram",
-    transport: "stdio",
-    defaultConnectorId: "telegram",
-    keywords: ["telegram", "bot", "mcp", "agentinbox", "chat", "events"],
-    guidedSetup: {
-      granularityHintKey: "settings.connectors.presets.telegramGranularity",
-      authMode: "secret",
-      credentialKind: "bearer_token",
-      secretLabelKey: "settings.connectors.presets.telegramTokenLabel",
-      secretPlaceholderKey: "settings.connectors.presets.telegramTokenPlaceholder",
-      secretHintKey: "settings.connectors.presets.telegramTokenHint",
-    },
-    buildDraft(existingConnectorIds) {
-      const connectorId = resolveUniqueConnectorId("telegram", existingConnectorIds);
-      return {
-        draft: {
-          ...emptyConnectorDraft("stdio"),
-          connectorId,
-          description: "Telegram Bot MCP event and reply plugin (@holon-run/agentinbox-plugin-telegram)",
-          program: "npx",
-          argsText: "-y\n@holon-run/agentinbox-plugin-telegram",
-          credentialProfile: connectorId,
-          env: [{ key: "TELEGRAM_BOT_TOKEN", value: "{{secret}}" }],
-        },
-        credentialDraft: emptyCredentialDraft({
-          profile: connectorId,
-          kind: "bearer_token",
-          mode: "secret",
-        }),
-      };
-    },
-  },
-  {
-    id: "agentinbox-feishu-mcp",
-    category: "official_plugins",
-    titleKey: "settings.connectors.presets.feishuTitle",
-    summaryKey: "settings.connectors.presets.feishuSummary",
-    packageName: "@holon-run/agentinbox-plugin-feishu",
-    transport: "stdio",
-    defaultConnectorId: "feishu",
-    keywords: ["feishu", "lark", "mcp", "agentinbox", "chat", "events"],
-    guidedSetup: {
-      granularityHintKey: "settings.connectors.presets.feishuGranularity",
-      authMode: "fields",
-      credentialKind: "api_key",
-      credentialFields: [
-        {
-          key: "app_id",
-          labelKey: "settings.connectors.presets.feishuAppIdLabel",
-          placeholderKey: "settings.connectors.presets.feishuAppIdPlaceholder",
-        },
-        {
-          key: "app_secret",
-          labelKey: "settings.connectors.presets.feishuAppSecretLabel",
-          placeholderKey: "settings.connectors.presets.feishuAppSecretPlaceholder",
-          secret: true,
-        },
-      ],
-      configEnvFields: [
-        {
-          envKey: "FEISHU_API_BASE",
-          labelKey: "settings.connectors.presets.feishuApiBaseLabel",
-          options: [
-            { value: "https://open.feishu.cn/open-apis", label: "Feishu (open.feishu.cn)" },
-            { value: "https://open.larksuite.com/open-apis", label: "Lark (open.larksuite.com)" },
-          ],
-        },
-      ],
-    },
-    buildDraft(existingConnectorIds) {
-      const connectorId = resolveUniqueConnectorId("feishu", existingConnectorIds);
-      return {
-        draft: {
-          ...emptyConnectorDraft("stdio"),
-          connectorId,
-          description: "Feishu / Lark MCP event and reply plugin (@holon-run/agentinbox-plugin-feishu)",
-          program: "npx",
-          argsText: "-y\n@holon-run/agentinbox-plugin-feishu",
-          credentialProfile: connectorId,
-          env: [
-            { key: "FEISHU_APP_ID", value: "{{app_id}}" },
-            { key: "FEISHU_APP_SECRET", value: "{{app_secret}}" },
-            { key: "FEISHU_API_BASE", value: "https://open.feishu.cn/open-apis" },
-          ],
-        },
-        credentialDraft: emptyCredentialDraft({
-          profile: connectorId,
-          kind: "api_key",
-          mode: "fields",
-          fields: [
-            { key: "app_id", value: "" },
-            { key: "app_secret", value: "" },
-          ],
-        }),
-      };
-    },
-  },
-  {
-    id: "agentinbox-email-mcp",
-    category: "official_plugins",
-    titleKey: "settings.connectors.presets.emailTitle",
-    summaryKey: "settings.connectors.presets.emailSummary",
-    packageName: "@holon-run/agentinbox-plugin-email",
-    transport: "stdio",
-    defaultConnectorId: "email",
-    keywords: ["email", "imap", "jmap", "gmail", "graph", "mcp", "agentinbox", "events"],
-    guidedSetup: {
-      granularityHintKey: "settings.connectors.presets.emailGranularity",
-      authMode: "basic",
-      credentialKind: "api_key",
-      configEnvFields: [
-        {
-          envKey: "EMAIL_PROVIDER",
-          labelKey: "settings.connectors.presets.emailProviderLabel",
-          options: [
-            { value: "imap", label: "IMAP" },
-            { value: "jmap", label: "JMAP" },
-            { value: "gmail", label: "Gmail" },
-            { value: "graph", label: "Microsoft Graph" },
-          ],
-        },
-        {
-          envKey: "EMAIL_IMAP_HOST",
-          labelKey: "settings.connectors.presets.emailImapHostLabel",
-          placeholder: "imap.example.com",
-        },
-        {
-          envKey: "EMAIL_IMAP_PORT",
-          labelKey: "settings.connectors.presets.emailImapPortLabel",
-          placeholder: "993",
-        },
-        {
-          envKey: "EMAIL_MAILBOX",
-          labelKey: "settings.connectors.presets.emailMailboxLabel",
-          placeholder: "INBOX",
-        },
-      ],
-    },
-    buildDraft(existingConnectorIds) {
-      const connectorId = resolveUniqueConnectorId("email", existingConnectorIds);
-      return {
-        draft: {
-          ...emptyConnectorDraft("stdio"),
-          connectorId,
-          description: "Read-only Email MCP event and tool plugin (@holon-run/agentinbox-plugin-email)",
-          program: "npx",
-          argsText: "-y\n@holon-run/agentinbox-plugin-email",
-          credentialProfile: connectorId,
-          env: [
-            { key: "EMAIL_PROVIDER", value: "imap" },
-            { key: "EMAIL_IMAP_HOST", value: "imap.example.com" },
-            { key: "EMAIL_IMAP_PORT", value: "993" },
-            { key: "EMAIL_MAILBOX", value: "INBOX" },
-            { key: "EMAIL_USERNAME", value: "{{username}}" },
-            { key: "EMAIL_PASSWORD", value: "{{password}}" },
-          ],
-        },
-        credentialDraft: emptyCredentialDraft({
-          profile: connectorId,
-          kind: "api_key",
-          mode: "basic",
-        }),
-      };
-    },
-  },
   {
     id: "generic-mcp-stdio",
     category: "generic",
@@ -401,10 +238,16 @@ export function filterConnectorPresets(
 }
 
 export function identifyConnectorPreset(
-  connector: Pick<ConnectorSummary, "connectorId" | "description" | "envKeys">,
+  connector: Pick<ConnectorSummary, "connectorId" | "description" | "envKeys"> & {
+    transport?: string;
+  },
   detail?: ConnectorDetail,
-): ConnectorPreset | undefined {
-  const official = CONNECTOR_PRESETS.filter((p) => p.category === "official_plugins");
+): LegacyOfficialPluginIdentity | undefined {
+  // Registry package instances already carry their authoritative package badge;
+  // never treat them as legacy manual stdio instances.
+  if (connector.transport === "package" || detail?.definition.transport === "package") {
+    return undefined;
+  }
   const argsJoined =
     detail?.definition.transport === "stdio"
       ? [detail.definition.program, ...(detail.definition.args ?? [])].join(" ").toLowerCase()
@@ -412,27 +255,27 @@ export function identifyConnectorPreset(
   const desc = (connector.description ?? "").toLowerCase();
   const envKeys = new Set(connector.envKeys.map((k) => k.toUpperCase()));
 
-  for (const preset of official) {
-    const pkg = preset.packageName?.toLowerCase();
-    if (pkg && (argsJoined.includes(pkg) || desc.includes(pkg))) {
-      return preset;
+  for (const identity of LEGACY_OFFICIAL_PLUGIN_IDENTITIES) {
+    const pkg = identity.packageName.toLowerCase();
+    if (argsJoined.includes(pkg) || desc.includes(pkg)) {
+      return identity;
     }
-    const shortBin = `agentinbox-${preset.defaultConnectorId}-mcp`;
-    if (argsJoined.includes(shortBin) || argsJoined.includes(`${preset.defaultConnectorId}-mcp`)) {
-      return preset;
+    const shortBin = `agentinbox-${identity.defaultConnectorId}-mcp`;
+    if (argsJoined.includes(shortBin) || argsJoined.includes(`${identity.defaultConnectorId}-mcp`)) {
+      return identity;
     }
   }
   if (envKeys.has("GITHUB_TOKEN") || envKeys.has("GH_TOKEN")) {
-    return official.find((p) => p.id === "agentinbox-github-mcp");
+    return LEGACY_OFFICIAL_PLUGIN_IDENTITIES.find((p) => p.id === "agentinbox-github-mcp");
   }
   if (envKeys.has("TELEGRAM_BOT_TOKEN")) {
-    return official.find((p) => p.id === "agentinbox-telegram-mcp");
+    return LEGACY_OFFICIAL_PLUGIN_IDENTITIES.find((p) => p.id === "agentinbox-telegram-mcp");
   }
   if (envKeys.has("FEISHU_APP_ID") || envKeys.has("FEISHU_TENANT_ACCESS_TOKEN")) {
-    return official.find((p) => p.id === "agentinbox-feishu-mcp");
+    return LEGACY_OFFICIAL_PLUGIN_IDENTITIES.find((p) => p.id === "agentinbox-feishu-mcp");
   }
   if (envKeys.has("EMAIL_PROVIDER") || envKeys.has("EMAIL_IMAP_HOST")) {
-    return official.find((p) => p.id === "agentinbox-email-mcp");
+    return LEGACY_OFFICIAL_PLUGIN_IDENTITIES.find((p) => p.id === "agentinbox-email-mcp");
   }
   return undefined;
 }

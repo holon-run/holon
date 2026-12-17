@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { buildConnectorDefinitionFromDraft } from "./connector-form-helpers";
 import {
   CONNECTOR_PRESETS,
+  LEGACY_OFFICIAL_PLUGIN_IDENTITIES,
   filterConnectorPresets,
   identifyConnectorPreset,
   resolveUniqueConnectorId,
@@ -15,52 +16,19 @@ describe("connector-presets", () => {
     expect(resolveUniqueConnectorId("github", ["GITHUB", "github-2"])).toBe("github-3");
   });
 
-  it("includes official AgentInbox MCP plugins with accurate env and credential templates", () => {
-    const github = CONNECTOR_PRESETS.find((p) => p.id === "agentinbox-github-mcp");
-    const telegram = CONNECTOR_PRESETS.find((p) => p.id === "agentinbox-telegram-mcp");
-    const feishu = CONNECTOR_PRESETS.find((p) => p.id === "agentinbox-feishu-mcp");
-    const email = CONNECTOR_PRESETS.find((p) => p.id === "agentinbox-email-mcp");
-
-    expect(github?.packageName).toBe("@holon-run/agentinbox-plugin-github");
-    expect(telegram?.packageName).toBe("@holon-run/agentinbox-plugin-telegram");
-    expect(feishu?.packageName).toBe("@holon-run/agentinbox-plugin-feishu");
-    expect(email?.packageName).toBe("@holon-run/agentinbox-plugin-email");
-
-    // Multi-instance GitHub avoids collision and pairs credential profile
-    const ghBundle = github!.buildDraft(["github"]);
-    expect(ghBundle.draft.connectorId).toBe("github-2");
-    expect(ghBundle.draft.credentialProfile).toBe("github-2");
-    expect(ghBundle.credentialDraft?.profile).toBe("github-2");
-    expect(ghBundle.credentialDraft?.mode).toBe("secret");
-    expect(ghBundle.draft.env).toEqual([{ key: "GITHUB_TOKEN", value: "{{secret}}" }]);
-    expect(buildConnectorDefinitionFromDraft(ghBundle.draft).error).toBeUndefined();
-
-    // Feishu maps multi-field credential template + default API base
-    const feishuBundle = feishu!.buildDraft([]);
-    expect(feishuBundle.draft.connectorId).toBe("feishu");
-    expect(feishuBundle.draft.env).toEqual([
-      { key: "FEISHU_APP_ID", value: "{{app_id}}" },
-      { key: "FEISHU_APP_SECRET", value: "{{app_secret}}" },
-      { key: "FEISHU_API_BASE", value: "https://open.feishu.cn/open-apis" },
+  it("removes the four hardcoded official MCP creation templates from CONNECTOR_PRESETS", () => {
+    const ids = CONNECTOR_PRESETS.map((p) => p.id);
+    expect(ids).not.toContain("agentinbox-github-mcp");
+    expect(ids).not.toContain("agentinbox-telegram-mcp");
+    expect(ids).not.toContain("agentinbox-feishu-mcp");
+    expect(ids).not.toContain("agentinbox-email-mcp");
+    expect(CONNECTOR_PRESETS.every((p) => p.category === "generic")).toBe(true);
+    expect(LEGACY_OFFICIAL_PLUGIN_IDENTITIES.map((p) => p.id)).toEqual([
+      "agentinbox-github-mcp",
+      "agentinbox-telegram-mcp",
+      "agentinbox-feishu-mcp",
+      "agentinbox-email-mcp",
     ]);
-    expect(feishuBundle.credentialDraft?.mode).toBe("fields");
-    expect(feishuBundle.credentialDraft?.fields).toEqual([
-      { key: "app_id", value: "" },
-      { key: "app_secret", value: "" },
-    ]);
-    expect(buildConnectorDefinitionFromDraft(feishuBundle.draft).error).toBeUndefined();
-
-    // Telegram maps TELEGRAM_BOT_TOKEN
-    const tgBundle = telegram!.buildDraft([]);
-    expect(tgBundle.draft.env).toEqual([{ key: "TELEGRAM_BOT_TOKEN", value: "{{secret}}" }]);
-    expect(buildConnectorDefinitionFromDraft(tgBundle.draft).error).toBeUndefined();
-
-    // Email maps IMAP basic auth placeholders
-    const emailBundle = email!.buildDraft([]);
-    expect(emailBundle.credentialDraft?.mode).toBe("basic");
-    expect(emailBundle.draft.env).toContainEqual({ key: "EMAIL_USERNAME", value: "{{username}}" });
-    expect(emailBundle.draft.env).toContainEqual({ key: "EMAIL_PASSWORD", value: "{{password}}" });
-    expect(buildConnectorDefinitionFromDraft(emailBundle.draft).error).toBeUndefined();
   });
 
   it("produces valid definitions for all generic protocol presets", () => {
@@ -80,21 +48,22 @@ describe("connector-presets", () => {
     }
   });
 
-  it("filters presets by keyword, transport, or package name", () => {
+  it("filters generic presets by keyword or transport", () => {
     const identity = (k: string) => k;
-    expect(filterConnectorPresets(CONNECTOR_PRESETS, "lark", identity).map((p) => p.id)).toEqual([
-      "agentinbox-feishu-mcp",
-    ]);
     expect(filterConnectorPresets(CONNECTOR_PRESETS, "openapi", identity).map((p) => p.id)).toEqual([
       "generic-openapi",
+    ]);
+    expect(filterConnectorPresets(CONNECTOR_PRESETS, "stdio", identity).map((p) => p.id)).toEqual([
+      "generic-mcp-stdio",
     ]);
     expect(filterConnectorPresets(CONNECTOR_PRESETS, "nonexistent-xyz", identity)).toEqual([]);
   });
 
-  it("identifies official plugin presets from env keys or description", () => {
+  it("identifies legacy manual official plugin instances without classifying Registry package instances as legacy", () => {
     expect(
       identifyConnectorPreset({
         connectorId: "github-org",
+        transport: "stdio",
         description: null,
         envKeys: ["GITHUB_TOKEN"],
       })?.id,
@@ -102,13 +71,39 @@ describe("connector-presets", () => {
     expect(
       identifyConnectorPreset({
         connectorId: "my-tg",
+        transport: "stdio",
         description: null,
         envKeys: ["TELEGRAM_BOT_TOKEN"],
       })?.id,
     ).toBe("agentinbox-telegram-mcp");
     expect(
       identifyConnectorPreset({
+        connectorId: "my-feishu",
+        transport: "stdio",
+        description: null,
+        envKeys: ["FEISHU_APP_ID"],
+      })?.id,
+    ).toBe("agentinbox-feishu-mcp");
+    expect(
+      identifyConnectorPreset({
+        connectorId: "legacy-email",
+        transport: "stdio",
+        description: "Legacy email (@holon-run/agentinbox-plugin-email)",
+        envKeys: ["EMAIL_IMAP_HOST"],
+      })?.id,
+    ).toBe("agentinbox-email-mcp");
+    expect(
+      identifyConnectorPreset({
+        connectorId: "github-registry",
+        transport: "package",
+        description: "Official GitHub MCP",
+        envKeys: ["GITHUB_TOKEN"],
+      }),
+    ).toBeUndefined();
+    expect(
+      identifyConnectorPreset({
         connectorId: "custom-api",
+        transport: "openapi",
         description: "Internal REST service",
         envKeys: [],
       }),

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { KeyRound, Library, Link2, Pencil, Plug, Plus, RefreshCw, ShieldAlert, Trash2, X } from "lucide-react";
+import { KeyRound, Library, Link2, Pencil, Plug, Plus, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "../../../components/ui/Badge";
@@ -15,12 +15,14 @@ import type {
   ConnectorSummary,
   CredentialMutationResult,
   CredentialStoreState,
+  InstalledConnectorPackage,
   RuntimeConnection,
   SetCredentialOptions,
 } from "../../../runtime/types";
 import { ConnectorCatalogPanel } from "./ConnectorCatalogPanel";
 import { ConnectorBindingsModal } from "./ConnectorBindingsModal";
 import { ConnectorEditorModal } from "./ConnectorEditorModal";
+import { ConnectorPackageConfigureModal } from "./ConnectorPackageConfigureModal";
 import { ConnectorPresetPickerModal } from "./ConnectorPresetPickerModal";
 import { ConnectorVersionSwitchModal } from "./ConnectorVersionSwitchModal";
 import {
@@ -88,6 +90,15 @@ export function ConnectorsSettingsSection({
   const [deleteTarget, setDeleteTarget] = useState<ConnectorSummary | null>(null);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [versionTargetId, setVersionTargetId] = useState<string | null>(null);
+  const [mcpConfigureTarget, setMcpConfigureTarget] = useState<{
+    pkg: InstalledConnectorPackage;
+    existingInstance: {
+      connectorId: string;
+      description?: string | null;
+      credentialProfile?: string | null;
+      config?: Record<string, string>;
+    };
+  } | null>(null);
 
   const configuredProfiles = useMemo(
     () => new Set(credentialStore.profiles.filter((p) => p.configured).map((p) => p.profile)),
@@ -193,6 +204,80 @@ export function ConnectorsSettingsSection({
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function handleSetLaunchApproval(connector: ConnectorSummary, allowLaunch: boolean) {
+    setBusyId(connector.connectorId);
+    setActionError(undefined);
+    try {
+      await client.setConnectorLaunchApproval(connector.connectorId, allowLaunch);
+      setStatusMessage(
+        t(
+          allowLaunch
+            ? "settings.connectors.package.launchApprovedStatus"
+            : "settings.connectors.package.launchRevokedStatus",
+          { connectorId: connector.connectorId },
+        ),
+      );
+      await onRefreshConnectors();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function openMcpConfigure(connectorId: string) {
+    setBusyId(connectorId);
+    setActionError(undefined);
+    try {
+      const detail = await client.getConnector(connectorId);
+      setDetailsById((prev) => ({ ...prev, [connectorId]: detail }));
+      const ref = packageDefinitionOf(detail.definition);
+      if (!ref || detail.definition.transport !== "package") {
+        throw new Error(t("settings.connectors.version.notPackageInstance"));
+      }
+      const installed = await client.listConnectorPackages();
+      const pkg = installed.find(
+        (item) =>
+          item.source === ref.source && item.id === ref.id && item.version === ref.version,
+      );
+      if (!pkg || pkg.lockError || !pkg.mcp) {
+        throw new Error(
+          pkg?.lockError ?? t("settings.connectors.package.mcpMetadataMissing"),
+        );
+      }
+      setMcpConfigureTarget({
+        pkg,
+        existingInstance: {
+          connectorId,
+          description: detail.definition.description ?? null,
+          credentialProfile: detail.definition.credential_profile ?? null,
+          config: detail.definition.config ?? {},
+        },
+      });
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleSaveMcpPackageConfig(
+    connectorId: string,
+    definition: ConnectorDefinitionConfig,
+  ) {
+    setEditorSaving(true);
+    setActionError(undefined);
+    try {
+      await client.putConnector(connectorId, definition);
+      setMcpConfigureTarget(null);
+      setRecentlySavedId(connectorId);
+      setStatusMessage(t("settings.connectors.saved", { connectorId }));
+      await onRefreshConnectors();
+    } finally {
+      setEditorSaving(false);
     }
   }
 
@@ -517,6 +602,19 @@ export function ConnectorsSettingsSection({
                   </div>
 
                   <div className="settings-inline-actions">
+                    {isPackageBacked && typeof connector.allowLaunch === "boolean" ? (
+                      <Button
+                        type="button"
+                        variant={connector.allowLaunch ? "secondary" : "accent"}
+                        disabled={isBusy || (!connector.allowLaunch && Boolean(detail?.launchPreviewError))}
+                        onClick={() => void handleSetLaunchApproval(connector, !connector.allowLaunch)}
+                      >
+                        <ShieldCheck size={14} aria-hidden="true" />
+                        {connector.allowLaunch
+                          ? t("settings.connectors.package.revokeLaunchAction")
+                          : t("settings.connectors.package.approveLaunchAction")}
+                      </Button>
+                    ) : null}
                     <Button
                       type="button"
                       variant="secondary"
@@ -528,7 +626,7 @@ export function ConnectorsSettingsSection({
                     <Button
                       type="button"
                       variant="secondary"
-                      disabled={isBusy || !connector.enabled}
+                      disabled={isBusy || !connector.enabled || connector.allowLaunch === false}
                       onClick={() => void handleSync(connector.connectorId)}
                     >
                       <RefreshCw size={14} aria-hidden="true" />
@@ -543,6 +641,17 @@ export function ConnectorsSettingsSection({
                       <Link2 size={14} aria-hidden="true" />
                       {t("settings.connectors.bindingsAction")}
                     </Button>
+                    {isPackageBacked && typeof connector.allowLaunch === "boolean" ? (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        disabled={isBusy || Boolean(detail?.launchPreviewError)}
+                        onClick={() => void openMcpConfigure(connector.connectorId)}
+                      >
+                        <Settings2 size={14} aria-hidden="true" />
+                        {t("settings.connectors.package.configureMcpAction")}
+                      </Button>
+                    ) : null}
                     {isPackageBacked ? (
                       <Button
                         type="button"
@@ -605,12 +714,31 @@ export function ConnectorsSettingsSection({
         />
       ) : null}
 
+      {mcpConfigureTarget ? (
+        <ConnectorPackageConfigureModal
+          key={`edit-mcp-${mcpConfigureTarget.existingInstance.connectorId}`}
+          pkg={mcpConfigureTarget.pkg}
+          existingConnectorIds={connectors.map((connector) => connector.connectorId)}
+          existingInstance={mcpConfigureTarget.existingInstance}
+          credentialStore={credentialStore}
+          saving={editorSaving}
+          onSave={handleSaveMcpPackageConfig}
+          onCreateCredential={onSetCredential}
+          onOpenCredentials={onOpenCredentials}
+          onClose={() => setMcpConfigureTarget(null)}
+        />
+      ) : null}
+
       <ConnectorPresetPickerModal
         open={presetPickerOpen}
         existingConnectorIds={connectors.map((connector) => connector.connectorId)}
         onSelect={(draft, credentialDraft, preset) => {
           setPresetPickerOpen(false);
           openCreateEditor(draft, credentialDraft, preset);
+        }}
+        onOpenCatalog={() => {
+          setPresetPickerOpen(false);
+          setCatalogOpen(true);
         }}
         onClose={() => setPresetPickerOpen(false)}
       />

@@ -197,6 +197,17 @@ async function mountSection(connectors: ConnectorSummary[]) {
         },
       });
     }
+    if (url === `${control}/connectors/fs-mcp/launch-approval` && method === "PUT") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { allow_launch?: boolean };
+      return Response.json({
+        connector_id: "fs-mcp",
+        enabled: true,
+        transport: "package",
+        credential_profile: "fs-cred",
+        binding_count: 0,
+        allow_launch: Boolean(body.allow_launch),
+      });
+    }
     if (url === `${control}/connectors/legacy-mcp` && method === "GET") {
       return Response.json({
         instance: {
@@ -392,5 +403,17 @@ describe("ConnectorsSettingsSection package integration", () => {
     const legacyRow = section.rowFor("legacy-mcp");
     expect(legacyRow.textContent).toContain("incompatible with the command/args contract");
     expect(legacyRow.textContent).toContain("uninstall and reinstall");
+
+    // Approve launch explicitly via the shared launch-approval endpoint
+    const syncBtn = Array.from(mcpRow.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Sync",
+    )!;
+    expect(syncBtn.disabled).toBe(true);
+    await section.clickButton("Approve launch", mcpRow);
+    const approvalReqs = section.requests.filter(
+      (req) => req.url === `${control}/connectors/fs-mcp/launch-approval` && req.method === "PUT",
+    );
+    expect(approvalReqs).toHaveLength(1);
+    expect(section.container.textContent).toContain("Launch approved for fs-mcp.");
   });
 });

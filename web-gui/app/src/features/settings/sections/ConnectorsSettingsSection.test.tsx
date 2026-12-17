@@ -549,27 +549,26 @@ describe("ConnectorsSettingsSection", () => {
       });
 
       expect(container.textContent).toContain("Choose a connector preset");
-      expect(container.textContent).toContain("Feishu / Lark MCP");
-
-      const feishuCard = Array.from(container.querySelectorAll<HTMLButtonElement>(".connector-preset-card")).find((btn) =>
-        btn.textContent?.includes("Feishu / Lark MCP"),
+      // Hardcoded official creation cards are removed; picker redirects to the shared Official catalog
+      // while retaining the five generic manual protocol templates and legacy instance recognition.
+      expect(container.textContent).toContain("Official integrations (GitHub, Telegram, Feishu / Lark, Email)");
+      const presetCards = Array.from(
+        container.querySelectorAll<HTMLButtonElement>(".connector-preset-card"),
       );
-      expect(feishuCard).toBeTruthy();
+      expect(presetCards).toHaveLength(5);
+      expect(presetCards.some((btn) => btn.textContent?.includes("@holon-run/agentinbox-plugin-"))).toBe(
+        false,
+      );
+
+      const stdioCard = presetCards.find((btn) => btn.textContent?.includes("MCP Stdio Server"));
+      expect(stdioCard).toBeTruthy();
 
       await act(async () => {
-        feishuCard!.click();
+        stdioCard!.click();
       });
 
-      // Guided view shows friendly App ID / App Secret and collapses raw runtime settings
-      expect(container.textContent).toContain("Add Feishu / Lark MCP");
-      expect(container.textContent).toContain("App ID");
-      expect(container.textContent).toContain("App Secret");
-      expect(container.textContent).toContain("Runtime & command settings (Advanced)");
-
       const inputs = Array.from(container.querySelectorAll("input"));
-      expect(inputs.some((input) => input.value === "feishu")).toBe(true);
-      // Raw env key inputs are hidden until Runtime & command settings is expanded
-      expect(inputs.some((input) => input.value === "FEISHU_APP_ID")).toBe(false);
+      expect(inputs.some((input) => input.value === "mcp-server")).toBe(true);
     } finally {
       await act(async () => root.unmount());
       container.remove();

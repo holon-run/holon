@@ -9,6 +9,7 @@ import type {
   ConnectorSwitchRequest,
   CredentialProfileStatus,
   InstalledConnectorPackage,
+  McpPackageSpec,
 } from "../../../runtime/types";
 import { validateConnectorId } from "./connector-form-helpers";
 
@@ -27,13 +28,125 @@ export function isSupportedPackageAuth(authType: string): boolean {
   return SUPPORTED_PACKAGE_AUTH_TYPES.includes(authType);
 }
 
-/**
- * Transition guard: MCP stdio packages (S5) need command/args launch approval
- * and typed config this GUI cannot drive yet. Their instances and version
- * switches stay CLI-managed; the GUI still lists, previews, and installs them.
- */
+/** Returns true when a package declares the MCP stdio protocol. */
 export function isMcpPackageProtocol(protocol: string | null | undefined): boolean {
   return protocol === "mcp";
+}
+
+/**
+ * Host credential profiles compatible with an MCP stdio package's declared
+ * credential slots. Mirrors `validate_and_map_mcp_credentials` in the host:
+ * OAuth and HTTP-header-bound profiles are excluded; single-slot packages
+ * accept a matching field key or a plain secret (`bearer_token` / `api_key`);
+ * multi-slot packages require explicit `fields` entries (never legacy `basic`).
+ */
+export function compatibleMcpProfiles(
+  profiles: readonly CredentialProfileStatus[],
+  spec: Pick<McpPackageSpec, "credentials"> | null | undefined,
+): CredentialProfileStatus[] {
+  const slots = spec?.credentials ?? [];
+  if (slots.length === 0) return [];
+  const requiredNames = slots.filter((slot) => slot.required).map((slot) => slot.name);
+  const checkNames = requiredNames.length > 0 ? requiredNames : slots.map((slot) => slot.name);
+  return profiles.filter((profile) => {
+    if (!profile.configured || profile.hasOauth || profile.headerKeys?.length) {
+      return false;
+    }
+    const keys = profile.fieldKeys ?? [];
+    if (slots.length === 1) {
+      const slotName = slots[0].name;
+      if (keys.includes(slotName)) return true;
+      return Boolean(
+        profile.hasMaterial &&
+          !profile.hasUsername &&
+          !profile.hasPassword &&
+          keys.length === 0,
+      );
+    }
+    if (profile.hasUsername || profile.hasPassword) return false;
+    return checkNames.every((name) => keys.includes(name));
+  });
+}
+
+/** Initial non-secret config field values for an MCP stdio package form. */
+export function initialMcpConfigValues(
+  spec: Pick<McpPackageSpec, "config"> | null | undefined,
+  existingConfig?: Record<string, string> | null,
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const field of spec?.config ?? []) {
+    if (existingConfig && Object.hasOwn(existingConfig, field.name)) {
+      result[field.name] = existingConfig[field.name];
+    } else if (field.default !== undefined && field.default !== null) {
+      result[field.name] = field.default;
+    } else {
+      result[field.name] = "";
+    }
+  }
+  return result;
+}
+
+/**
+ * Build the instance registration definition for an installed MCP stdio
+ * package. Always saves with `allow_launch: false` so launch approval remains
+ * a separate explicit step; credentials stay referenced by profile ID only.
+ */
+export function buildMcpPackageInstanceDefinition(input: {
+  connectorId: string;
+  pkg: Pick<InstalledConnectorPackage, "source" | "id" | "version" | "mcp">;
+  configValues: Record<string, string>;
+  credentialProfile?: string;
+  enabled?: boolean;
+  description?: string;
+}): PackageInstanceBuildResult {
+  const connectorId = input.connectorId.trim();
+  const idError = validateConnectorId(connectorId);
+  if (idError) return { connectorId, error: idError };
+  const spec = input.pkg.mcp;
+  if (!spec) {
+    return { connectorId, error: "Installed MCP package metadata is missing." };
+  }
+  const profile = (input.credentialProfile ?? "").trim();
+  if (spec.credentials.length === 0 && profile) {
+    return {
+      connectorId,
+      error: "This MCP package declares no credential slots and cannot attach a credential profile.",
+    };
+  }
+  const config: Record<string, string> = {};
+  for (const field of spec.config) {
+    const raw = (input.configValues[field.name] ?? "").trim();
+    if (!raw) continue;
+    if (field.type === "integer" && !/^-?\d+$/.test(raw)) {
+      return { connectorId, error: `Config field '${field.name}' must be an integer.` };
+    }
+    if (field.type === "boolean" && raw !== "true" && raw !== "false") {
+      return { connectorId, error: `Config field '${field.name}' must be 'true' or 'false'.` };
+    }
+    if (field.type === "enum" && field.values?.length && !field.values.includes(raw)) {
+      return {
+        connectorId,
+        error: `Config field '${field.name}' must be one of: ${field.values.join(", ")}.`,
+      };
+    }
+    config[field.name] = raw;
+  }
+  const description = input.description?.trim();
+  return {
+    connectorId,
+    definition: {
+      transport: "package",
+      source: input.pkg.source,
+      id: input.pkg.id,
+      version: input.pkg.version,
+      protocol: "mcp",
+      config,
+      allow_launch: false,
+      enabled: input.enabled ?? true,
+      ...(description ? { description } : {}),
+      ...(profile ? { credential_profile: profile } : {}),
+    },
+  };
 }
 
 /** Sentinel error for packages whose auth type the GUI cannot configure yet. */
@@ -378,10 +491,23 @@ export interface SwitchConfirmationDraft {
   confirmAuth: boolean;
   credentialProfile: string;
   allowedOperations: string[];
+  confirmCommand?: boolean;
+  confirmPermissions?: boolean;
+  confirmCredentials?: boolean;
+  confirmBindings?: boolean;
 }
 
 export function emptySwitchConfirmationDraft(): SwitchConfirmationDraft {
-  return { confirmTarget: false, confirmAuth: false, credentialProfile: "", allowedOperations: [] };
+  return {
+    confirmTarget: false,
+    confirmAuth: false,
+    credentialProfile: "",
+    allowedOperations: [],
+    confirmCommand: false,
+    confirmPermissions: false,
+    confirmCredentials: false,
+    confirmBindings: false,
+  };
 }
 
 export interface RequiredSwitchConfirmations {
@@ -389,6 +515,10 @@ export interface RequiredSwitchConfirmations {
   auth: boolean;
   credential: boolean;
   allowOperations: string[];
+  command: boolean;
+  permissions: string[];
+  credentials: boolean;
+  bindings: string[];
 }
 
 export function requiredSwitchConfirmations(
@@ -399,6 +529,10 @@ export function requiredSwitchConfirmations(
     auth: confirmations?.auth ?? false,
     credential: confirmations?.credential ?? false,
     allowOperations: confirmations?.allowOperations ?? [],
+    command: confirmations?.command ?? false,
+    permissions: confirmations?.permissions ?? [],
+    credentials: confirmations?.credentials ?? false,
+    bindings: confirmations?.bindings ?? [],
   };
 }
 
@@ -414,6 +548,10 @@ export function canCommitSwitch(
     const selected = new Set(draft.allowedOperations);
     if (!required.allowOperations.every((operation) => selected.has(operation))) return false;
   }
+  if (required.command && !draft.confirmCommand) return false;
+  if (required.permissions.length > 0 && !draft.confirmPermissions) return false;
+  if (required.credentials && !draft.confirmCredentials) return false;
+  if (required.bindings.length > 0 && !draft.confirmBindings) return false;
   return true;
 }
 
@@ -421,15 +559,20 @@ export function buildSwitchRequest(input: {
   targetVersion: string;
   latest?: boolean;
   confirm: boolean;
+  isMcp?: boolean;
   diff?: ConnectorSwitchDiff | null;
   confirmations?: ConnectorSwitchConfirmations | null;
   draft: SwitchConfirmationDraft;
   currentAuthType?: string | null;
   targetAuthType?: string | null;
 }): ConnectorSwitchRequest | null {
-  // A confirming request is never built for auth the GUI cannot confirm;
-  // previews stay read-only and unaffected.
-  if (input.confirm && unsupportedSwitchAuthType(input.currentAuthType, input.targetAuthType)) {
+  // For OpenAPI packages, a confirming request is never built for auth the GUI
+  // cannot confirm; previews stay read-only and unaffected.
+  if (
+    input.confirm &&
+    !input.isMcp &&
+    unsupportedSwitchAuthType(input.currentAuthType, input.targetAuthType)
+  ) {
     return null;
   }
   if (!input.confirm) {
@@ -450,7 +593,24 @@ export function buildSwitchRequest(input: {
   if (required.auth) {
     request.confirmAuth = input.diff?.authChange?.to ?? null;
   }
-  if (required.credential || (input.targetAuthType && input.targetAuthType !== "none" && input.draft.credentialProfile.trim())) {
+  if (required.command && input.diff?.commandChange) {
+    request.confirmCommand = input.diff.commandChange.toCommand;
+    request.confirmArgs = input.diff.commandChange.toArgs;
+  }
+  if (required.permissions.length > 0) {
+    request.confirmPermissions = required.permissions;
+  }
+  if (required.credentials) {
+    request.confirmCredentials = true;
+  }
+  if (required.bindings.length > 0) {
+    request.confirmBindings = required.bindings;
+  }
+  if (
+    required.credential ||
+    (input.isMcp && input.draft.credentialProfile.trim()) ||
+    (!input.isMcp && input.targetAuthType && input.targetAuthType !== "none" && input.draft.credentialProfile.trim())
+  ) {
     request.credential = input.draft.credentialProfile.trim();
   }
   return request;
