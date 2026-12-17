@@ -154,14 +154,15 @@ export function buildCustomImportRequest(input: {
       ...(input.summary?.trim() ? { summary: input.summary.trim() } : {}),
     };
   }
-  const document = (input.document ?? "").trim();
-  if (!document) return { error: "import_document_required" };
+  const document = input.document ?? "";
+  if (!document.trim()) return { error: "import_document_required" };
   return {
     id,
     version,
     baseUrl,
     authType: input.authType,
     entrance: input.entrance,
+    // Preserve the document bytes so file/paste match URL and CLI imports.
     document,
     ...(input.name?.trim() ? { name: input.name.trim() } : {}),
     ...(input.summary?.trim() ? { summary: input.summary.trim() } : {}),

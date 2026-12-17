@@ -558,19 +558,46 @@ describe("custom import helpers", () => {
     ).toBe("invalid_import_document_url");
   });
 
-  it("requires document text for paste and file entrances", () => {
-    expect(
-      importError(
+  it("sends file and paste documents verbatim so trailing newlines match URL and CLI imports", () => {
+    const sourceDocument = 'openapi: 3.0.0\ninfo:\n  title: Billing API\n  version: "1.0.0"\n';
+    const expected = {
+      id: "billing",
+      version: "1.0.0",
+      baseUrl: "https://billing.example",
+      authType: "none" as const,
+      document: sourceDocument,
+    };
+    for (const entrance of ["file", "paste"] as const) {
+      expect(
         buildCustomImportRequest({
           id: "billing",
           version: "1.0.0",
           baseUrl: "https://billing.example",
           authType: "none",
-          entrance: "file",
-          document: "",
+          entrance,
+          document: sourceDocument,
         }),
-      ),
-    ).toBe("import_document_required");
+      ).toEqual({ ...expected, entrance });
+    }
+  });
+
+  it("requires non-whitespace document text for paste and file entrances", () => {
+    for (const document of ["", " \n\t\n"]) {
+      for (const entrance of ["file", "paste"] as const) {
+        expect(
+          importError(
+            buildCustomImportRequest({
+              id: "billing",
+              version: "1.0.0",
+              baseUrl: "https://billing.example",
+              authType: "none",
+              entrance,
+              document,
+            }),
+          ),
+        ).toBe("import_document_required");
+      }
+    }
   });
 
   it("flags MCP stdio packages for the transition guards", () => {
