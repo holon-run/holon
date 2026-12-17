@@ -1,5 +1,8 @@
 use super::schema::installation_component;
-use anyhow::{ensure, Context, Result};
+use crate::private_temp_dir::{
+    create_private_directory, directory_metadata, inject_temp_env_map_for_platform,
+};
+use anyhow::{Context, Result};
 use std::{
     collections::HashMap,
     fs,
@@ -7,74 +10,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const CONNECTOR_TEMP_LABEL: &str = "connector temp directory";
+
 fn paths(home: &Path, id: &str) -> [PathBuf; 3] {
     // Keep temp files outside the catalog tree: sync atomically replaces that tree.
     let tmp = home.join("tmp");
     let connectors = tmp.join("connectors");
     let installation = connectors.join(installation_component(id));
     [tmp, connectors, installation]
-}
-
-fn directory_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
-    let metadata = match path.symlink_metadata() {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("inspect connector temp directory {path:?}"));
-        }
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // A directory junction is a reparse point even when is_symlink() is false.
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        ensure!(
-            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-            "connector temp directory must not be a reparse point: {path:?}"
-        );
-    }
-    ensure!(
-        metadata.is_dir(),
-        "connector temp path is not a real directory: {path:?}"
-    );
-    Ok(Some(metadata))
-}
-
-fn create_private_directory(path: &Path) -> Result<()> {
-    let builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = builder;
-        builder.mode(0o700);
-        builder
-    };
-    match builder.create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("create connector temp directory {path:?}"));
-        }
-    }
-    let metadata = directory_metadata(path)?
-        .with_context(|| format!("connector temp directory disappeared: {path:?}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        if metadata.permissions().mode() & 0o7777 != 0o700 {
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(path)
-                .with_context(|| format!("open connector temp directory {path:?}"))?;
-            file.set_permissions(fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("set connector temp directory permissions: {path:?}"))?;
-        }
-    }
-    #[cfg(not(unix))]
-    drop(metadata);
-    Ok(())
 }
 
 pub(super) fn configure_stdio(
@@ -87,29 +30,17 @@ pub(super) fn configure_stdio(
         .to_str()
         .context("connector temp directory path must be valid UTF-8")?;
     for path in [&tmp, &connectors, &installation] {
-        create_private_directory(path)?;
+        create_private_directory(path, CONNECTOR_TEMP_LABEL)?;
     }
 
-    let keys: &[&str] = if cfg!(windows) {
-        &["TMPDIR", "TMP", "TEMP"]
-    } else {
-        &["TMPDIR"]
-    };
-    for &key in keys {
-        // Windows environment variable names are case-insensitive.
-        if cfg!(windows) && env.keys().any(|name| name.eq_ignore_ascii_case(key)) {
-            continue;
-        }
-        env.entry(key.to_owned())
-            .or_insert_with(|| value.to_owned());
-    }
+    inject_temp_env_map_for_platform(env, value, cfg!(windows));
     Ok(())
 }
 
 pub(super) fn remove(home: &Path, id: &str) -> Result<()> {
     let [tmp, connectors, installation] = paths(home, id);
     for path in [&tmp, &connectors, &installation] {
-        if directory_metadata(path)?.is_none() {
+        if directory_metadata(path, CONNECTOR_TEMP_LABEL)?.is_none() {
             return Ok(());
         }
     }
@@ -172,3 +103,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod regression_tests;

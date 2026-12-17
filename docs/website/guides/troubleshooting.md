@@ -232,6 +232,15 @@ process. Holon supervises the process and decides its permission requests.
    `acp_plan_updated`, `acp_subagents_updated`, and `acp_usage_updated` events.
    They are read-only evidence: harness subagents never enter Holon's own
    supervision tree. These events are emitted once per turn when it settles.
+6. **Agent temporary directory (`<agent_home>/tmp`):** Both shell commands
+   (`ExecCommand` / `ExecCommandBatch`) and ACP harness processes default to
+   `<agent_home>/tmp` (`TMPDIR` on Unix; `TMPDIR`/`TMP`/`TEMP` on Windows) with
+   `0700` Unix permissions and no symlinks or Windows reparse points. If a tool
+   hits Unix Domain Socket `SUN_LEN` path limits (104/108 bytes), Holon does not
+   warn or auto-fallback; override `TMPDIR` explicitly to a short private
+   directory either inline (`TMPDIR=/tmp/holon-short <command>`) or via
+   `runtime.acp.profiles.<profile>.env.TMPDIR`. For long-lived agents, monitor
+   `<agent_home>/tmp` disk usage until periodic cleanup (`#2838`) lands.
 
 See the full operator checklist in the repository's
 `docs/local-operator-troubleshooting.md`.

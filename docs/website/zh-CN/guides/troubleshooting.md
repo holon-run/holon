@@ -197,6 +197,7 @@ curl --fail --silent --show-error \
 3. `-32002` 表示持久化的 ACP 会话已失效。Holon 会重建会话并记录 `acp_session_rotated` 事件，原有的会话级 `allow_always` 授权也会随之失效。
 4. 默认的 `unattended` 权限模式不会等待人工响应。如需在控制台处理权限审批与表单输入，请将 `acp.profiles.<profile>.permission_mode` 设为 `interactive`，并按需调整 `acp.interaction_timeout_ms`，再携带控制面凭据调用 `GET/POST /api/control/agents/{agent_id}/acp-interactions`。超时未答复的请求会自动拒绝；对已结算的 ID 重复提交会返回 `409`（附带 `settled_reason`），未知 ID 返回 `404`。`interactive` 模式比 `unattended` 更严格：即使是工作区根目录内的操作也会等待审批，超时即拒绝。仅有 `allow_always` 会在当前会话内保留授权，`reject_always` 只作用于单次请求。
 5. 计划、外部托管工具内部子任务和上下文用量更新会记录为 `acp_plan_updated`、`acp_subagents_updated` 与 `acp_usage_updated` 事件。它们只是只读观测记录，托管进程内的 subagent 不会进入 Holon 自身的监管树；这些事件会在每轮结束结算时统一发出。
+6. **Agent 临时目录（`<agent_home>/tmp`）：** Shell 命令（`ExecCommand` / `ExecCommandBatch`）与 ACP 托管子进程默认均注入 `<agent_home>/tmp`（Unix 为 `TMPDIR`，Windows 为 `TMPDIR`/`TMP`/`TEMP`），启动前收紧为 `0700` 且拒绝符号链接、Windows 重解析点和非目录（失败时不降级到系统 `/tmp`）。合法长路径不会预警或自动回退；若工具受 Unix Domain Socket `SUN_LEN`（104/108 字节）限制，请显式覆盖为自备的短私有目录——单条命令可使用 `TMPDIR=/tmp/holon-short <command>`，ACP 可在 `runtime.acp.profiles.<profile>.env` 中设置 `"TMPDIR": "/tmp/holon-short"`。常驻 Agent 的 `<agent_home>/tmp` 在定期回收策略（`#2838`）落地前可能随子进程残留持续占盘，需按需巡检并确认无活跃任务后清理。
 
 完整操作清单可参阅仓库内的 `docs/local-operator-troubleshooting.md`。
 

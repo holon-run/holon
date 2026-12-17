@@ -931,6 +931,27 @@ impl RuntimeHandle {
                 .iter()
                 .cloned(),
         );
+        // Safely prepare `<agent_home>/tmp` and inject it as the child
+        // process's default temp directory before spawning (#5515).
+        if let Err(error) =
+            crate::private_temp_dir::inject_agent_temp_env(&self.agent_home(), &mut env)
+        {
+            let tmp_dir = crate::private_temp_dir::agent_temp_dir_path(&self.agent_home())
+                .unwrap_or_else(|_| self.agent_home().join("tmp"));
+            return Err(ToolError::new(
+                "agent_temp_dir_unavailable",
+                format!("failed to prepare agent temp directory: {error:#}"),
+            )
+            .with_details(json!({
+                "tmp_dir": tmp_dir.display().to_string(),
+                "error": format!("{error:#}"),
+            }))
+            .with_recovery_hint(
+                "ensure `<agent_home>/tmp` is a writable private directory (not a file, symlink, or reparse point)",
+            )
+            .with_retryable(false)
+            .into());
+        }
 
         Ok(ResolvedCommandTask {
             spec: spec.clone(),
@@ -944,29 +965,32 @@ impl RuntimeHandle {
         })
     }
 
-    /// Host-inherited `HOLON_*` keys stripped before a command task spawns.
+    /// Host-inherited keys stripped before a command task spawns.
     ///
-    /// The runtime injects the current agent/turn's `HOLON_*` values into
-    /// `resolved.env` explicitly. Any other `HOLON_*` key lingering in the
-    /// host process (stale turn context from an older restart, control-plane
-    /// tokens, external trigger URLs) must not pass through to command
-    /// subprocesses.
+    /// The runtime injects the current agent/turn's `HOLON_*` values and the
+    /// agent's default temporary directory into `resolved.env` explicitly. Any
+    /// other `HOLON_*` key lingering in the host process (stale turn context
+    /// from an older restart, control-plane tokens, external trigger URLs)
+    /// must not pass through to command subprocesses.
     ///
     /// Windows environment names are case-insensitive, so case-variant
-    /// spellings of runtime keys are stripped there too; Unix keeps
-    /// exact-case matching. Keys that are not valid UTF-8 are skipped
-    /// instead of panicking: the runtime only sets UTF-8 key names.
+    /// spellings of `HOLON_*` and `TMPDIR`/`TMP`/`TEMP` are stripped there
+    /// before the runtime injects the canonical keys; Unix keeps exact-case
+    /// matching. Keys that are not valid UTF-8 are skipped instead of
+    /// panicking: the runtime only sets UTF-8 key names.
     fn inherited_holon_env_keys() -> Vec<String> {
         std::env::vars_os()
-            .filter(|(key, _)| {
-                let key = key.as_encoded_bytes();
+            .filter_map(|(key, _)| key.into_string().ok())
+            .filter(|key| {
                 if cfg!(windows) {
-                    key.to_ascii_uppercase().starts_with(b"HOLON_")
+                    key.as_bytes()
+                        .get(..6)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"HOLON_"))
+                        || crate::private_temp_dir::is_temp_env_key(key)
                 } else {
-                    key.starts_with(b"HOLON_")
+                    key.starts_with("HOLON_")
                 }
             })
-            .filter_map(|(key, _)| key.into_string().ok())
             .collect()
     }
 
@@ -4214,3 +4238,6 @@ mod tests {
         }).unwrap();
     }
 }
+
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+mod temp_dir_tests;
