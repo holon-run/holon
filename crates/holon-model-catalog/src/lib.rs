@@ -723,8 +723,8 @@ impl BuiltInModelCatalog {
             (
                 "volcengine",
                 "doubao-seed-2-2-turbo-261215"
-                | "deepseek-v4-1-flash-1214-261214"
-                | "deepseek-v4-1-flash-1214-economy-261214",
+                | "deepseek-v4-1-flash-261214"
+                | "deepseek-v4-1-flash-economy-261214",
             ) => Some("default"),
             ("volcengine", "glm-5.4" | "minimax-m4") => Some("plan"),
             ("volcengine", "deepseek-v4.1-flash-1214" | "kimi-k3.1-pro") => Some("coding"),

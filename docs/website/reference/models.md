@@ -7,7 +7,7 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **403 static models**.
+across **54 endpoints** and **401 static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -231,9 +231,7 @@ and capabilities.
 | `fireworks` | `accounts/fireworks/models/minimax-m3p1-flash` | `fireworks/accounts/fireworks/models/minimax-m3p1-flash` | 1048576 | — | ✅ | ✅ |
 | `fireworks` | `accounts/fireworks/models/qwen3p6-plus` | `fireworks/accounts/fireworks/models/qwen3p6-plus` | — | — | ✅ | ✅ |
 | `fireworks` | `accounts/fireworks/models/qwen3p7-plus` | `fireworks/accounts/fireworks/models/qwen3p7-plus` | 262144 | — | ✅ | ✅ |
-| `gemini` | `gemini-2.5-flash` | `gemini/gemini-2.5-flash` | 1048576 | 65536 | ✅ | ✅ |
 | `gemini` | `gemini-2.5-flash-lite` | `gemini/gemini-2.5-flash-lite` | 1048576 | 65536 | ✅ | ✅ |
-| `gemini` | `gemini-2.5-pro` | `gemini/gemini-2.5-pro` | 1048576 | 65536 | ✅ | ✅ |
 | `gemini` | `gemini-3-pro-image` | `gemini/gemini-3-pro-image` | 65536 | 32768 | ✅ | ✅ |
 | `gemini` | `gemini-3.1-flash-image` | `gemini/gemini-3.1-flash-image` | 131072 | 32768 | ✅ | ✅ |
 | `gemini` | `gemini-3.1-flash-lite` | `gemini/gemini-3.1-flash-lite` | 1048576 | 65536 | ✅ | ✅ |
@@ -244,7 +242,6 @@ and capabilities.
 | `gemini` | `gemini-3.6-flash` | `gemini/gemini-3.6-flash` | 1048576 | 65536 | ✅ | ✅ |
 | `gemini` | `gemini-3.7-flash` | `gemini/gemini-3.7-flash` | 1048576 | 65536 | ✅ | ✅ |
 | `gemini` | `gemini-3.8-flash` | `gemini/gemini-3.8-flash` | 1048576 | 65536 | ✅ | ✅ |
-| `gemini` | `gemini-4-argon` | `gemini/gemini-4-argon` | 1048576 | 32768 | ✅ | ✅ |
 | `gemini` | `gemini-4-carbon` | `gemini/gemini-4-carbon` | 1048576 | 32768 | ✅ | ✅ |
 | `gemini` | `gemini-4-hydrogen` | `gemini/gemini-4-hydrogen` | 1048576 | 65536 | ✅ | ✅ |
 | `gemini` | `gemini-4-neon` | `gemini/gemini-4-neon` | 1048576 | 65536 | ✅ | ✅ |
@@ -332,6 +329,7 @@ and capabilities.
 | `qianfan` | `deepseek-v4-pro-0813` | `qianfan/deepseek-v4-pro-0813` | — | — | ✅ | — |
 | `qianfan` | `deepseek-v4.1-flash` | `qianfan/deepseek-v4.1-flash` | — | — | ✅ | — |
 | `qianfan` | `deepseek-v4.1-flash-1017` | `qianfan/deepseek-v4.1-flash-1017` | — | — | ✅ | — |
+| `qianfan` | `deepseek-v4.1-flash-1214` | `qianfan/deepseek-v4.1-flash-1214` | — | — | ✅ | — |
 | `qianfan` | `ernie-5.0-thinking-exp` | `qianfan/ernie-5.0-thinking-exp` | — | — | — | — |
 | `qianfan` | `ernie-5.1` | `qianfan/ernie-5.1` | — | — | — | — |
 | `qianfan` | `ernie-light-dt-1.0` | `qianfan/ernie-light-dt-1.0` | — | 65536 | ✅ | — |
@@ -428,11 +426,11 @@ and capabilities.
 | `volcengine` | `ark-code-latest` | `volcengine/ark-code-latest` | 256000 | 65536 | ✅ | — |
 | `volcengine` | `deepseek-latest` | `volcengine/deepseek-latest` | — | — | — | — |
 | `volcengine` | `deepseek-v3-2-251201` | `volcengine/deepseek-v3-2-251201` | 128000 | 4096 | — | — |
-| `volcengine` | `deepseek-v4-1-flash-1214-261214` | `volcengine/deepseek-v4-1-flash-1214-261214` | — | 131072 | ✅ | ✅ |
-| `volcengine` | `deepseek-v4-1-flash-1214-economy-261214` | `volcengine/deepseek-v4-1-flash-1214-economy-261214` | — | 131072 | ✅ | ✅ |
 | `volcengine` | `deepseek-v4-1-flash-260910` | `volcengine/deepseek-v4-1-flash-260910` | — | 131072 | ✅ | ✅ |
 | `volcengine` | `deepseek-v4-1-flash-261017` | `volcengine/deepseek-v4-1-flash-261017` | — | 131072 | ✅ | ✅ |
+| `volcengine` | `deepseek-v4-1-flash-261214` | `volcengine/deepseek-v4-1-flash-261214` | — | 131072 | ✅ | ✅ |
 | `volcengine` | `deepseek-v4-1-flash-economy-261017` | `volcengine/deepseek-v4-1-flash-economy-261017` | — | 131072 | ✅ | ✅ |
+| `volcengine` | `deepseek-v4-1-flash-economy-261214` | `volcengine/deepseek-v4-1-flash-economy-261214` | — | 131072 | ✅ | ✅ |
 | `volcengine` | `deepseek-v4-flash` | `volcengine/deepseek-v4-flash` | 1000000 | 8192 | ✅ | — |
 | `volcengine` | `deepseek-v4-flash-ga-260731` | `volcengine/deepseek-v4-flash-ga-260731` | 1000000 | 384000 | ✅ | — |
 | `volcengine` | `deepseek-v4-pro` | `volcengine/deepseek-v4-pro` | 1000000 | 8192 | ✅ | — |

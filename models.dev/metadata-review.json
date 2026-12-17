@@ -13479,149 +13479,7 @@
       }
     },
     {
-      "route_ref": "gemini@default/gemini-2.5-flash",
-      "facts": {
-        "context_window_tokens": 1048576,
-        "default_max_output_tokens": 65536,
-        "max_output_tokens_upper_limit": 65536,
-        "prompt_budget_estimated_tokens": 996147,
-        "runtime_max_output_tokens": 65536,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": true,
-          "image_generation": false,
-          "supports_reasoning": true,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": []
-      },
-      "inputs": {
-        "model": {
-          "context_window_tokens": 1048576,
-          "effective_context_window_percent": 95,
-          "auto_compact_token_limit": null,
-          "default_max_output_tokens": 65536,
-          "max_output_tokens_upper_limit": 65536,
-          "default_verbosity": null,
-          "tool_output_truncation_estimated_tokens": 2500,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": true,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          }
-        },
-        "route": {
-          "effective_context_window_percent": null,
-          "capabilities": {},
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "model_builtin",
-            "context_window_tokens": "model_builtin",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "derived",
-            "prompt_budget_estimated_tokens": "derived",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "model_builtin",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "model_builtin",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "derived"
-          }
-        }
-      },
-      "context_status": "known",
-      "output_status": "known",
-      "review": null
-    },
-    {
       "route_ref": "gemini@default/gemini-2.5-flash-lite",
-      "facts": {
-        "context_window_tokens": 1048576,
-        "default_max_output_tokens": 65536,
-        "max_output_tokens_upper_limit": 65536,
-        "prompt_budget_estimated_tokens": 996147,
-        "runtime_max_output_tokens": 65536,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": true,
-          "image_generation": false,
-          "supports_reasoning": true,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": []
-      },
-      "inputs": {
-        "model": {
-          "context_window_tokens": 1048576,
-          "effective_context_window_percent": 95,
-          "auto_compact_token_limit": null,
-          "default_max_output_tokens": 65536,
-          "max_output_tokens_upper_limit": 65536,
-          "default_verbosity": null,
-          "tool_output_truncation_estimated_tokens": 2500,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": true,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          }
-        },
-        "route": {
-          "effective_context_window_percent": null,
-          "capabilities": {},
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "model_builtin",
-            "context_window_tokens": "model_builtin",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "derived",
-            "prompt_budget_estimated_tokens": "derived",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "model_builtin",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "model_builtin",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "derived"
-          }
-        }
-      },
-      "context_status": "known",
-      "output_status": "known",
-      "review": null
-    },
-    {
-      "route_ref": "gemini@default/gemini-2.5-pro",
       "facts": {
         "context_window_tokens": 1048576,
         "default_max_output_tokens": 65536,
@@ -14413,86 +14271,6 @@
           "auto_compact_token_limit": 996147,
           "default_max_output_tokens": 65536,
           "max_output_tokens_upper_limit": 65536,
-          "default_verbosity": null,
-          "tool_output_truncation_estimated_tokens": 2500,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": true,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          },
-          "reasoning_effort_options": [
-            "low",
-            "medium",
-            "high"
-          ]
-        },
-        "route": {
-          "effective_context_window_percent": null,
-          "capabilities": {},
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "model_builtin",
-            "context_window_tokens": "model_builtin",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "model_builtin",
-            "prompt_budget_estimated_tokens": "derived",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "model_builtin",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "model_builtin",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "model_builtin"
-          }
-        }
-      },
-      "context_status": "known",
-      "output_status": "known",
-      "review": null
-    },
-    {
-      "route_ref": "gemini@default/gemini-4-argon",
-      "facts": {
-        "context_window_tokens": 1048576,
-        "default_max_output_tokens": 32768,
-        "max_output_tokens_upper_limit": 32768,
-        "prompt_budget_estimated_tokens": 996147,
-        "runtime_max_output_tokens": 32768,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": true,
-          "image_generation": false,
-          "supports_reasoning": true,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": [
-          "low",
-          "medium",
-          "high"
-        ]
-      },
-      "inputs": {
-        "model": {
-          "context_window_tokens": 1048576,
-          "effective_context_window_percent": 95,
-          "auto_compact_token_limit": 996147,
-          "default_max_output_tokens": 32768,
-          "max_output_tokens_upper_limit": 32768,
           "default_verbosity": null,
           "tool_output_truncation_estimated_tokens": 2500,
           "capabilities": {
@@ -26774,6 +26552,86 @@
         "reviewed_at": "2026-12-01",
         "reason": "Exact same-endpoint context/output integers remain unconfirmed; known Chat fields, intrinsic capabilities, and runtime budgets do not certify unknown protocol-specific capacities. ERNIE context shorthand contradicts prior integers and is not converted.",
         "recheck": "Recheck the exact endpoint/model integer limits when its official schema or model table changes.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
+      "route_ref": "qianfan@default/deepseek-v4.1-flash-1214",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": 393216,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": null,
+          "max_output_tokens_upper_limit": 393216,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "model_builtin",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "known",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-17",
+        "reason": "qianfan@default/deepseek-v4.1-flash-1214: Qianfan publishes an exact 393,216 output ceiling but only a 1M context abbreviation; exact context and output default remain unconfirmed. Listing and family capability evidence do not certify optional image input.",
+        "recheck": "Recheck the exact endpoint/model integer limits when its official model table changes.",
         "evidence": [
           "models.dev/endpoint-review.md",
           "models.dev/metadata-evidence.md"
@@ -41747,188 +41605,6 @@
       }
     },
     {
-      "route_ref": "volcengine@default/deepseek-v4-1-flash-1214-261214",
-      "facts": {
-        "context_window_tokens": null,
-        "default_max_output_tokens": 131072,
-        "max_output_tokens_upper_limit": null,
-        "prompt_budget_estimated_tokens": 128000,
-        "runtime_max_output_tokens": 131072,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": true,
-          "image_generation": false,
-          "supports_reasoning": true,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": [
-          "none",
-          "low",
-          "high",
-          "max"
-        ]
-      },
-      "inputs": {
-        "model": {
-          "context_window_tokens": null,
-          "effective_context_window_percent": 95,
-          "auto_compact_token_limit": null,
-          "default_max_output_tokens": 131072,
-          "max_output_tokens_upper_limit": null,
-          "default_verbosity": null,
-          "tool_output_truncation_estimated_tokens": 2500,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": true,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          },
-          "reasoning_effort_options": [
-            "none",
-            "low",
-            "high",
-            "max"
-          ]
-        },
-        "route": {
-          "effective_context_window_percent": null,
-          "capabilities": {},
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "model_builtin",
-            "context_window_tokens": "derived",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "derived",
-            "prompt_budget_estimated_tokens": "runtime_default",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "model_builtin",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "derived",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "model_builtin"
-          }
-        }
-      },
-      "context_status": "unknown",
-      "output_status": "unknown",
-      "review": {
-        "owner": "holon-model-provider",
-        "reviewed_at": "2026-12-16",
-        "reason": "volcengine@default/deepseek-v4-1-flash-1214-261214: Ark Responses specifies an output default, not a hard cap. Context and maximum output are abbreviated; leave exact limits unknown.",
-        "recheck": "Recheck exact native Responses context/output hard limits and lifecycle; do not infer an upper limit from the documented default.",
-        "evidence": [
-          "models.dev/endpoint-review.md",
-          "models.dev/metadata-evidence.md"
-        ]
-      }
-    },
-    {
-      "route_ref": "volcengine@default/deepseek-v4-1-flash-1214-economy-261214",
-      "facts": {
-        "context_window_tokens": null,
-        "default_max_output_tokens": 131072,
-        "max_output_tokens_upper_limit": null,
-        "prompt_budget_estimated_tokens": 128000,
-        "runtime_max_output_tokens": 131072,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": true,
-          "image_generation": false,
-          "supports_reasoning": true,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": [
-          "none",
-          "low",
-          "high",
-          "max"
-        ]
-      },
-      "inputs": {
-        "model": {
-          "context_window_tokens": null,
-          "effective_context_window_percent": 95,
-          "auto_compact_token_limit": null,
-          "default_max_output_tokens": 131072,
-          "max_output_tokens_upper_limit": null,
-          "default_verbosity": null,
-          "tool_output_truncation_estimated_tokens": 2500,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": true,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          },
-          "reasoning_effort_options": [
-            "none",
-            "low",
-            "high",
-            "max"
-          ]
-        },
-        "route": {
-          "effective_context_window_percent": null,
-          "capabilities": {},
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "model_builtin",
-            "context_window_tokens": "derived",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "derived",
-            "prompt_budget_estimated_tokens": "runtime_default",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "model_builtin",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "derived",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "model_builtin"
-          }
-        }
-      },
-      "context_status": "unknown",
-      "output_status": "unknown",
-      "review": {
-        "owner": "holon-model-provider",
-        "reviewed_at": "2026-12-16",
-        "reason": "volcengine@default/deepseek-v4-1-flash-1214-economy-261214: Ark Responses specifies an output default, not a hard cap. Context and maximum output are abbreviated; leave exact limits unknown.",
-        "recheck": "Recheck exact native Responses context/output hard limits and lifecycle; do not infer an upper limit from the documented default.",
-        "evidence": [
-          "models.dev/endpoint-review.md",
-          "models.dev/metadata-evidence.md"
-        ]
-      }
-    },
-    {
       "route_ref": "volcengine@default/deepseek-v4-1-flash-260910",
       "facts": {
         "context_window_tokens": null,
@@ -42111,6 +41787,97 @@
       }
     },
     {
+      "route_ref": "volcengine@default/deepseek-v4-1-flash-261214",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": 131072,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 131072,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": 131072,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          },
+          "reasoning_effort_options": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "model_builtin",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "model_builtin"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-17",
+        "reason": "volcengine@default/deepseek-v4-1-flash-261214: Ark Responses specifies an output default, not a hard cap. Context and maximum output are abbreviated; leave exact limits unknown.",
+        "recheck": "Recheck exact native Responses context/output hard limits and lifecycle; do not infer an upper limit from the documented default.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
       "route_ref": "volcengine@default/deepseek-v4-1-flash-economy-261017",
       "facts": {
         "context_window_tokens": null,
@@ -42194,6 +41961,97 @@
         "owner": "holon-model-provider",
         "reviewed_at": "2026-12-01",
         "reason": "The native Responses contract explicitly documents default output 131072 for this exact ID. This is not an output hard limit. Exact context and output upper limits remain unconfirmed; no subscription or Messages route inherits this default.",
+        "recheck": "Recheck exact native Responses context/output hard limits and lifecycle; do not infer an upper limit from the documented default.",
+        "evidence": [
+          "models.dev/endpoint-review.md",
+          "models.dev/metadata-evidence.md"
+        ]
+      }
+    },
+    {
+      "route_ref": "volcengine@default/deepseek-v4-1-flash-economy-261214",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": 131072,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 131072,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": null,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": null,
+          "default_max_output_tokens": 131072,
+          "max_output_tokens_upper_limit": null,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          },
+          "reasoning_effort_options": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "model_builtin",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "model_builtin"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-12-17",
+        "reason": "volcengine@default/deepseek-v4-1-flash-economy-261214: Ark Responses specifies an output default, not a hard cap. Context and maximum output are abbreviated; leave exact limits unknown.",
         "recheck": "Recheck exact native Responses context/output hard limits and lifecycle; do not infer an upper limit from the documented default.",
         "evidence": [
           "models.dev/endpoint-review.md",
