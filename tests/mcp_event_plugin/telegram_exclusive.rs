@@ -442,6 +442,23 @@ async fn tg_wait_for_fresh_idle_cycle(mock: &MockTelegramBotApi, label: &str) ->
     .await
 }
 
+async fn tg_wait_for_recovered_subscribers(
+    host: &RuntimeHost,
+    mock: &MockTelegramBotApi,
+    expected_subscribers: usize,
+    label: &str,
+) -> Result<()> {
+    tg_wait_until(label, || async {
+        let diag = host.mcp_exclusive_source_diagnostics().await?;
+        Ok(diag
+            .streams
+            .iter()
+            .any(|s| s.active && s.active_subscribers == expected_subscribers))
+    })
+    .await?;
+    tg_wait_for_fresh_idle_cycle(mock, label).await
+}
+
 async fn tg_wait_for_event_count(
     host: &RuntimeHost,
     agent: &str,
@@ -838,16 +855,33 @@ async fn telegram_real_plugin_aliases_chats_filter_change_no_match_pause_and_res
     //    never duplicates committed 9006, and delivers 9007.
     host.shutdown().await?;
     let polls_before_restart = mock.get_updates_calls().len();
+
+    let host2 = RuntimeHost::new(config.clone())?;
+    host2.mount_inbox().await?;
+    host2.spawn_mcp_subscriptions();
+
+    // Wait for all 3 active persisted subscribers (A, C, D) to recover and complete a fresh poll
+    // cycle at offset 9007 before enqueuing 9007 so no single early-recovered subscriber can
+    // consume 9007 ahead of its peers.
+    tg_wait_for_recovered_subscribers(&host2, &mock, 3, "host2 recovered A/C/D at offset 9007")
+        .await?;
+    let after_restart_polls: Vec<_> = mock
+        .get_updates_calls()
+        .into_iter()
+        .skip(polls_before_restart)
+        .collect();
+    assert_eq!(
+        after_restart_polls.first().and_then(|c| c.offset),
+        Some(9007),
+        "first getUpdates after restart must resume from committed offset 9007"
+    );
+
     mock.enqueue_update(update_edited_message(
         9007,
         -1001,
         "supergroup",
         "after restart",
     ));
-
-    let host2 = RuntimeHost::new(config.clone())?;
-    host2.mount_inbox().await?;
-    host2.spawn_mcp_subscriptions();
 
     assert_eq!(
         tg_wait_for_event_count(&host2, TG_AGENT_A, 3).await?,
@@ -867,22 +901,27 @@ async fn telegram_real_plugin_aliases_chats_filter_change_no_match_pause_and_res
             format!("telegram:{TG_BOT_ID}:9007"),
         ]
     );
-
-    let after_restart_polls: Vec<_> = mock
-        .get_updates_calls()
-        .into_iter()
-        .skip(polls_before_restart)
-        .collect();
-    assert_eq!(
-        after_restart_polls.first().and_then(|c| c.offset),
-        Some(9007),
-        "first getUpdates after restart must resume from committed offset 9007"
-    );
+    // Ensure 9007 is confirmed upstream (offset 9008) and cleared from mock.queue before
+    // simulating a cleared-cursor replay of lower update_id 9003.
+    tg_wait_until(
+        "offset 9008 confirmed before cleared-cursor replay",
+        || async {
+            Ok(mock
+                .get_updates_calls()
+                .iter()
+                .any(|c| c.offset == Some(9008)))
+        },
+    )
+    .await?;
 
     // 6) Verify redelivery dedup: even if cursor is cleared and Telegram replays already-committed
     //    unmatched update 9003 alongside a new 9008 for D, 9003 is deduped (never replayed to D)
     //    and only 9008 is delivered to D.
     host2.shutdown().await?;
+    assert!(
+        mock.queue_update_ids().is_empty(),
+        "mock queue must be drained before replaying 9003 + 9008"
+    );
     {
         let conn = rusqlite::Connection::open(config.runtime_db_path().with_file_name("inbox.db"))?;
         conn.execute(
@@ -890,6 +929,13 @@ async fn telegram_real_plugin_aliases_chats_filter_change_no_match_pause_and_res
             [],
         )?;
     }
+
+    let host3 = RuntimeHost::new(config.clone())?;
+    host3.mount_inbox().await?;
+    host3.spawn_mcp_subscriptions();
+    tg_wait_for_recovered_subscribers(&host3, &mock, 3, "host3 recovered A/C/D before replay")
+        .await?;
+
     mock.enqueue_update(update_message(
         9003,
         -1009999,
@@ -902,10 +948,6 @@ async fn telegram_real_plugin_aliases_chats_filter_change_no_match_pause_and_res
         "supergroup",
         "fresh update 9008 for D",
     ));
-
-    let host3 = RuntimeHost::new(config.clone())?;
-    host3.mount_inbox().await?;
-    host3.spawn_mcp_subscriptions();
 
     assert_eq!(
         tg_wait_for_event_count(&host3, TG_AGENT_D, 1).await?,
@@ -1170,6 +1212,10 @@ async fn telegram_real_plugin_pre_commit_failure_post_commit_restart_and_full_ta
     // 4) Even if upstream replays already-committed 5003 on a cleared-cursor restart alongside
     //    fresh 5004, source dedup ensures neither A nor B receives a duplicate 5003.
     host2.shutdown().await?;
+    assert!(
+        mock.queue_update_ids().is_empty(),
+        "mock queue must be drained before replaying 5003 + 5004"
+    );
     {
         let conn = rusqlite::Connection::open(&inbox_db_path)?;
         conn.execute(
@@ -1177,8 +1223,6 @@ async fn telegram_real_plugin_pre_commit_failure_post_commit_restart_and_full_ta
             [],
         )?;
     }
-    mock.enqueue_update(update_message(5003, -1001, "supergroup", "replayed 5003"));
-    mock.enqueue_update(update_message(5004, -1001, "supergroup", "fresh 5004"));
 
     let host3 = RuntimeHost::new(config.clone())?;
     host3
@@ -1188,6 +1232,11 @@ async fn telegram_real_plugin_pre_commit_failure_post_commit_restart_and_full_ta
         })
         .await?;
     host3.spawn_mcp_subscriptions();
+    tg_wait_for_recovered_subscribers(&host3, &mock, 2, "host3 recovered A/B before replay")
+        .await?;
+
+    mock.enqueue_update(update_message(5003, -1001, "supergroup", "replayed 5003"));
+    mock.enqueue_update(update_message(5004, -1001, "supergroup", "fresh 5004"));
 
     let expected_four = vec![
         format!("telegram:{TG_BOT_ID}:5001"),
@@ -1377,11 +1426,30 @@ async fn telegram_real_plugin_409_conflict_backoff_recovery_and_expired_retentio
         "409 conflict must backoff on the existing connection without respawning the plugin"
     );
 
+    // Wait until 7002 is confirmed upstream (offset 7003) and removed from mock.queue before
+    // simulating >24h retention expiry and a fresh update_id sequence starting at 1; otherwise an
+    // unconfirmed 7002 still sitting in mock.queue ahead of update_id 1 would produce an unordered
+    // [7002, 1] batch and legitimately halt the stream.
+    tg_wait_until(
+        "offset 7003 confirmed before retention expiry test",
+        || async {
+            Ok(mock
+                .get_updates_calls()
+                .iter()
+                .any(|c| c.offset == Some(7003)))
+        },
+    )
+    .await?;
+
     // 2) Retention expiry (> 24h): persist an aged v2 cursor (> 24h old) in inbox.db, restart,
     //    and verify the real plugin drops the expired offset, reports a non-replayable
     //    `upstream_retention_exceeded` gap, clears the expired cursor, and accepts a fresh
     //    update_id sequence (update_id = 1) without leaking tokens!
     host.shutdown().await?;
+    assert!(
+        mock.queue_update_ids().is_empty(),
+        "mock queue must be empty after 7003 confirmation before starting fresh sequence"
+    );
 
     let scope_input = serde_json::to_string(&json!([
         "telegram:v2",
@@ -1411,9 +1479,25 @@ async fn telegram_real_plugin_409_conflict_backoff_recovery_and_expired_retentio
     }
 
     let polls_before_gap = mock.get_updates_calls().len();
-    // First collect after expiry sees an empty queue (clearing expired cursor + recording gap),
-    // then a brand-new update_id sequence starting at 1 arrives.
+    // First collect after expiry sees an empty queue (clearing expired cursor + recording gap).
     mock.script_get_updates_batch(vec![]);
+
+    let host2 = RuntimeHost::new(config.clone())?;
+    host2.mount_inbox().await?;
+    host2.spawn_mcp_subscriptions();
+
+    // Wait for both persisted subscribers (A and B) to recover AND for the expired-cursor gap to
+    // commit before enqueuing the fresh update_id=1 sequence.
+    tg_wait_until("gap_detected committed on recovered stream", || async {
+        let diag = host2.mcp_exclusive_source_diagnostics().await?;
+        Ok(diag
+            .streams
+            .iter()
+            .any(|s| s.active && s.active_subscribers == 2 && s.gap_detected))
+    })
+    .await?;
+    tg_wait_for_fresh_idle_cycle(&mock, "host2 settled with A/B after expired gap").await?;
+
     mock.enqueue_update(update_message(
         1,
         -1001,
@@ -1421,11 +1505,7 @@ async fn telegram_real_plugin_409_conflict_backoff_recovery_and_expired_retentio
         "new sequence after 24h gap",
     ));
 
-    let host2 = RuntimeHost::new(config.clone())?;
-    host2.mount_inbox().await?;
-    host2.spawn_mcp_subscriptions();
-
-    // Wait for the gap to be persisted and for the new update_id=1 to be delivered.
+    // Wait for the new update_id=1 to be delivered to both A and B.
     assert_eq!(
         tg_wait_for_event_count(&host2, TG_AGENT_A, 3).await?,
         vec![
