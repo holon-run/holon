@@ -1549,7 +1549,8 @@ impl RuntimeDb {
         let legacy_dispatch_span = scope
             .zip(call_site)
             .map(|(scope, site)| scope.child(site.legacy_dispatch_backfill()));
-        let legacy_dispatch_result = migrations::backfill_legacy_dispatch_seals(&mut connection);
+        let legacy_dispatch_result =
+            migrations::ensure_legacy_dispatch_seals_backfilled(&mut connection);
         if let Some(span) = legacy_dispatch_span {
             if legacy_dispatch_result.is_err() {
                 span.counters().add_failed(1);

@@ -54,7 +54,6 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
     // Domain projections are private content, not retained identity fences.
     ("current_read_prune_tombstones", "agent_id"),
     ("input_evidence_prune_tombstones", "agent_id"),
-    ("input_evidence_ownership_audit", "agent_id"),
     ("work_prune_tombstones", "agent_id"),
     ("work_domain_result_heads", "agent_id"),
     ("work_domain_wait_edges", "agent_id"),
@@ -92,7 +91,6 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
     ("runtime_index_outbox_watermarks", "agent_id"),
     ("queue_head_no_progress", "agent_id"),
     ("source_revision_repair_blocks", "agent_id"),
-    ("brief_created_linkage_uncertain", "agent_id"),
     ("agent_brief_read_cursors", "agent_id"),
     ("operator_notifications", "agent_id"),
     // The notification's deduplication keys cascade with its recent row.
@@ -514,9 +512,7 @@ pub(crate) fn purge_private_history_with_batch_rows(
 
 fn without_rowid_primary_key(table: &str) -> Option<&'static [&'static str]> {
     match table {
-        "current_read_prune_tombstones"
-        | "input_evidence_prune_tombstones"
-        | "input_evidence_ownership_audit" => {
+        "current_read_prune_tombstones" | "input_evidence_prune_tombstones" => {
             Some(&["agent_id", "identity_incarnation", "family", "record_id"])
         }
         "acp_model_requests" => Some(&["agent_id"]),
@@ -2743,12 +2739,6 @@ mod tests {
                     [agent],
                 )?;
                 tx.execute(
-                    "INSERT INTO input_evidence_ownership_audit
-                     (agent_id,identity_incarnation,family,record_id,evidence_revision,disposition,reason,observed_at)
-                     VALUES (?1,1,'message',?2,1,'degraded','v132_unproven_historical_ownership','now')",
-                    params![agent, format!("audit-msg-{agent}")],
-                )?;
-                tx.execute(
                     "INSERT INTO current_read_prune_tombstones
                      (agent_id,identity_incarnation,family,record_id,prune_revision)
                      VALUES (?1,1,'event',?2,8)",
@@ -2813,17 +2803,7 @@ mod tests {
             }])
         );
         assert_eq!(exported["runtime_sequences"][0]["scope_key"], "1:a");
-        assert_eq!(
-            exported["input_evidence_ownership_audit"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            exported["input_evidence_ownership_audit"][0]["agent_id"],
-            "a"
-        );
+        assert!(!exported.contains_key("input_evidence_ownership_audit"));
         for &table in RETAINED_TABLES {
             assert!(!exported.contains_key(table), "{table}");
         }
@@ -2861,9 +2841,9 @@ mod tests {
         }
         assert_eq!(db.external_triggers().latest_all()?, retained_triggers);
         db.transaction(|tx| {
+            assert!(!table_exists(tx, "input_evidence_ownership_audit")?);
             for table in [
                 "current_read_prune_tombstones",
-                "input_evidence_ownership_audit",
                 "input_evidence_prune_tombstones",
             ] {
                 let owners: String = tx.query_row(

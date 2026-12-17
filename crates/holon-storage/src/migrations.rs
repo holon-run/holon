@@ -94,7 +94,6 @@ pub const RETAINED_SCHEDULER_AUDIT_TABLES: &[&str] = &[
     "scheduler_continuation_admissions",
     "scheduler_protocol_command_results",
     "scheduler_protocol_command_conflict_attempts",
-    "scheduler_rollout_command_results",
 ];
 
 pub const RETIRED_SCHEDULER_TABLES: &[&str] = &[
@@ -4918,6 +4917,28 @@ CREATE INDEX idx_audit_events_execution_recovered
         name: "deletion_resource_handoff",
         sql: include_str!("deletion_resources.sql"),
     },
+    Migration {
+        version: DEAD_LEGACY_TABLES_RETIREMENT_VERSION,
+        name: "retire_dead_legacy_tables",
+        sql: r#"
+DROP INDEX IF EXISTS event_history_ack_address;
+DROP TABLE IF EXISTS input_evidence_ownership_audit;
+DROP TABLE IF EXISTS brief_created_linkage_uncertain;
+DROP TABLE IF EXISTS scheduler_rollout_command_results;
+DROP TABLE IF EXISTS working_memory_deltas_unscoped_legacy;
+DROP TABLE IF EXISTS event_history_acks;
+"#,
+    },
+];
+
+pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
+
+pub const RETIRED_DEAD_LEGACY_TABLES: &[&str] = &[
+    "input_evidence_ownership_audit",
+    "brief_created_linkage_uncertain",
+    "scheduler_rollout_command_results",
+    "working_memory_deltas_unscoped_legacy",
+    "event_history_acks",
 ];
 
 // Snapshot ordering hints at admission, while the Message is still available.
