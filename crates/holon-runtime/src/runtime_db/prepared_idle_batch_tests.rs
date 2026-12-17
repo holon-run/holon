@@ -80,6 +80,7 @@ fn idle_recovery_digest_keeps_original_shape() -> Result<()> {
             let record = recovered_turn(&prior, first, (count - first).min(8));
             seen.extend(record.input_message_ids.iter().cloned());
             let prepared = prepare(&f, &prior, record, &ledger)?;
+            assert!(prepared.persists_receipt());
             assert_eq!(
                 prepared.descriptor().command_digest(),
                 canonical_command_digest(prepared.command.as_ref())?,

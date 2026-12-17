@@ -155,7 +155,7 @@ impl RuntimeHost {
             .collect();
         let witness = crate::runtime::mutation_witness::MutationWitness::input_mutation(
             command.descriptor().command_nonce().to_owned(),
-            OriginalInputMutationAttempt::new(command.descriptor().clone()),
+            command.recovery_attempt(),
         )?
         .with_input_runtime(original_runtime)?;
         let limits = self.inner.input_evidence_budget.limits();

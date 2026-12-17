@@ -120,6 +120,7 @@ impl RuntimeMutation {
         prepared: &PreparedInputEvidence,
         fault: Option<TransitionFaultPoint>,
     ) -> Result<InputMutationResult> {
+        let operation = prepared.descriptor().command_nonce().to_owned();
         let mut saved = vec![Arc::new(self.facts(Default::default()))];
         for (index, reservation) in self.reservations.iter().enumerate() {
             if index == self.primary_index {
@@ -144,10 +145,9 @@ impl RuntimeMutation {
                 }
             }
         }
-        let operation = prepared.descriptor().command_nonce().to_owned();
         let witness = super::super::mutation_witness::MutationWitness::input_mutation(
             operation.clone(),
-            OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
+            prepared.recovery_attempt(),
         )?
         .with_input_runtime(saved)?;
         let work_request = self.owner_work_load_request()?;

@@ -2482,7 +2482,7 @@ fn append_bootstrap_audit_event(
     };
     let witness = super::mutation_witness::MutationWitness::input_mutation(
         prepared.descriptor().command_nonce().to_owned(),
-        OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
+        prepared.recovery_attempt(),
     )?;
     if let Some(reservation) = reservation.as_deref_mut() {
         finish_bootstrap_metadata_ack(reservation, prior.clone())?;

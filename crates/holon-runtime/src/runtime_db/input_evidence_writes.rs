@@ -1,8 +1,8 @@
 //! Scoped canonical writer acknowledgements. Every helper borrows the original
 //! transaction; callers supply their already-reserved identity namespace.
 
-use anyhow::{ensure, Context, Result};
-use rusqlite::{OptionalExtension, Transaction};
+use anyhow::{bail, ensure, Context, Result};
+use rusqlite::{params, OptionalExtension, Transaction};
 
 use crate::{
     runtime::resident_input_evidence::{
@@ -34,19 +34,31 @@ pub(crate) fn validate_input_evidence_scope_tx(
         scope.agent_id == agent_id && scope.identity_incarnation > 0,
         "input evidence writer scope differs from the reserved namespace"
     );
-    let payload: String = tx
+    let check: Option<(bool, bool)> = tx
         .query_row(
-            "SELECT payload_json FROM agent_identities WHERE agent_id=?1",
-            [agent_id],
-            |row| row.get(0),
+            "SELECT
+                json_type(payload_json) = 'object',
+                status = 'active'
+                  AND json_extract(payload_json, '$.agent_id') = ?1
+                  AND json_extract(payload_json, '$.status') = 'active'
+                  AND (CASE
+                         WHEN json_type(payload_json, '$.incarnation') IS NULL THEN 1
+                         WHEN json_type(payload_json, '$.incarnation') = 'integer'
+                           AND json_extract(payload_json, '$.incarnation') > 0
+                         THEN json_extract(payload_json, '$.incarnation')
+                       END) = ?2
+             FROM agent_identities
+             WHERE agent_id = ?1",
+            params![agent_id, i64::try_from(scope.identity_incarnation)?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?
-        .context("input evidence writer requires its durable identity")?;
-    let identity: AgentIdentityRecord = serde_json::from_str(&payload)?;
+        .optional()?;
+    let Some((is_object, scope_current)) = check else {
+        bail!("input evidence writer requires its durable identity");
+    };
+    ensure!(is_object, "invalid agent identity payload");
     ensure!(
-        identity.agent_id == agent_id
-            && identity.incarnation == scope.identity_incarnation
-            && identity.status == AgentRegistryStatus::Active,
+        scope_current,
         "input evidence writer identity incarnation is no longer current"
     );
     Ok(())

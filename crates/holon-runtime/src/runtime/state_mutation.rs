@@ -1183,6 +1183,13 @@ impl RuntimeMutation {
                 command,
                 intent,
             )?
+        } else if started_turn.is_none() && dispatch_start.is_none() && original_claim.is_none() {
+            crate::runtime_db::transitions::PreparedInputTransition::plain_posture(
+                self.input_evidence_scope(),
+                event.id,
+                Utc::now(),
+                command,
+            )?
         } else {
             crate::runtime_db::transitions::PreparedInputTransition::posture(
                 self.input_evidence_scope(),
@@ -1766,7 +1773,7 @@ impl RuntimeMutation {
             let operation_id = prepared.descriptor().command_nonce().to_owned();
             let witness = super::mutation_witness::MutationWitness::input_mutation(
                 operation_id.clone(),
-                OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
+                prepared.recovery_attempt(),
             )
             .and_then(|witness| witness.with_input_runtime(saved_runtime))
             .and_then(|witness| {
@@ -1779,7 +1786,7 @@ impl RuntimeMutation {
             let measure_defer = prepared.is_task_result_defer();
             let mut defer_publication = None;
             let result = self
-                .commit_transition_with_witness(operation_id, witness, || {
+                .commit_transition_inner(operation_id, Some(witness), || {
                     match db
                         .transitions_in_scope(&scope)
                         .commit_prepared_transition_with_input_query_and_task_bases(

@@ -1409,7 +1409,7 @@ async fn runtime_loop_failure_recovers_and_replays_canonical_claim_without_host_
                 [&recovered.id],
                 |row| row.get(0),
             )?;
-            assert_eq!(receipt, 1);
+            assert_eq!(receipt, 0);
             Ok(())
         })
         .unwrap();

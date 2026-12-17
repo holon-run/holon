@@ -141,6 +141,12 @@ fn operator_delete(f: &Fixture, at: chrono::DateTime<Utc>) -> Result<()> {
             "original-result-deletion",
             at,
         )?;
+        // Seed a pre-handoff operator deletion job so late TaskResult settlement
+        // stays distinguishable from `parent_cleanup` admission fencing (#5464).
+        tx.execute(
+            "DELETE FROM deletion_handoffs WHERE agent_id=?1",
+            [&f.scope.agent_id],
+        )?;
         Ok(())
     })
 }

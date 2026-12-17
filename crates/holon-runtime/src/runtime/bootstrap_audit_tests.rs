@@ -154,8 +154,8 @@ fn unloaded_audit_scope_and_rollback_leave_owner_reusable() -> Result<()> {
     assert!(reservation.recovery()?.is_none());
     f.setup.runtime_db.transaction(|tx| {
         tx.execute_batch(
-            "CREATE TRIGGER reject_unloaded_audit BEFORE INSERT ON input_mutation_receipts
-             WHEN NEW.family='audit' BEGIN SELECT RAISE(ABORT,'unloaded Audit rejected'); END;",
+            "CREATE TRIGGER reject_unloaded_audit BEFORE INSERT ON audit_events
+             WHEN NEW.kind='unloaded_rejected_audit' BEGIN SELECT RAISE(ABORT,'unloaded Audit rejected'); END;",
         )?;
         Ok(())
     })?;
@@ -230,7 +230,7 @@ fn bootstrap_audit_original_body_and_receipt_do_not_write_state() -> Result<()> 
                 "SELECT COUNT(*) FROM input_mutation_receipts WHERE command_nonce=?1 AND family='audit'",
                 [&event.id], |row| row.get(0),
             )?;
-            assert_eq!(receipt, 1);
+            assert_eq!(receipt, 0);
             Ok(())
         })?;
         assert_eq!(
@@ -249,8 +249,8 @@ fn bootstrap_audit_failure_keeps_prior_metadata_known_and_rolls_back_ownership()
     reservation.begin("bootstrap-prior-phase".into())?;
     f.setup.runtime_db.transaction(|tx| {
         tx.execute_batch(
-            "CREATE TRIGGER reject_bootstrap_audit_receipt BEFORE INSERT ON input_mutation_receipts
-             WHEN NEW.family='audit' BEGIN SELECT RAISE(ABORT,'bootstrap Audit receipt rejected'); END;",
+            "CREATE TRIGGER reject_bootstrap_audit_receipt BEFORE INSERT ON audit_events
+             WHEN NEW.kind='bootstrap_audit_rejected' BEGIN SELECT RAISE(ABORT,'bootstrap Audit receipt rejected'); END;",
         )?;
         Ok(())
     })?;

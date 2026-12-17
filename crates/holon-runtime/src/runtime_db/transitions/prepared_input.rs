@@ -742,6 +742,9 @@ impl WorkCommandLane {
     }
 }
 
+const RECEIPTLESS_COMMAND_DIGEST: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 /// Deliberately not Clone: the owned command is not copied into its receipt or
 /// witness. The witness retains only descriptor + original-attempt completion.
 #[derive(Debug)]
@@ -749,6 +752,7 @@ pub(crate) struct PreparedInputTransition {
     descriptor: PreparedInputMutation,
     primary_scope: InputEvidenceScope,
     command: Box<InputTransitionCommand>,
+    persists_receipt: bool,
     memory: Option<crate::runtime_db::dispatch_memory::DispatchMemoryIntent>,
     ended_memory: Option<crate::runtime::ended_dispatch::EndedDispatchAuthorization>,
     original_dispatch_claim: Option<crate::runtime::started_dispatch::OriginalDispatchClaim>,
@@ -796,6 +800,7 @@ impl PreparedInputTransition {
             canonical_command_digest(self.command.as_ref())?,
             self.descriptor.prepared_at(),
         )?;
+        self.persists_receipt = true;
         Ok(self)
     }
 
@@ -850,8 +855,11 @@ impl PreparedInputTransition {
         events: Vec<AuditEvent>,
         fault: Option<TransitionFaultPoint>,
     ) -> Result<Self> {
+        let persists_receipt = events
+            .iter()
+            .any(|event| event.id.starts_with("audit:operator-provider-entry:"));
         let agent_id = scope.agent_id.clone();
-        Self::prepare(
+        Self::prepare_with_receipt_policy(
             scope,
             command_nonce,
             prepared_at,
@@ -860,6 +868,7 @@ impl PreparedInputTransition {
                 events,
                 fault,
             },
+            persists_receipt,
         )
     }
 
@@ -890,6 +899,29 @@ impl PreparedInputTransition {
             result,
             message,
         })
+    }
+
+    pub(crate) fn plain_posture(
+        scope: InputEvidenceScope,
+        command_nonce: String,
+        prepared_at: chrono::DateTime<Utc>,
+        command: AgentPostureTransitionCommand,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            command.agent_id == command.agent_state.record.id,
+            "agent posture transition identity mismatch"
+        );
+        Self::prepare_with_receipt_policy(
+            scope,
+            command_nonce,
+            prepared_at,
+            InputTransitionCommand::Posture {
+                command,
+                started_turn: None,
+                abort_intent: None,
+            },
+            false,
+        )
     }
 
     pub(crate) fn posture(
@@ -1164,21 +1196,37 @@ impl PreparedInputTransition {
         prepared_at: chrono::DateTime<Utc>,
         command: InputTransitionCommand,
     ) -> Result<Self> {
+        Self::prepare_with_receipt_policy(scope, command_nonce, prepared_at, command, true)
+    }
+
+    fn prepare_with_receipt_policy(
+        scope: InputEvidenceScope,
+        command_nonce: String,
+        prepared_at: chrono::DateTime<Utc>,
+        command: InputTransitionCommand,
+        persists_receipt: bool,
+    ) -> Result<Self> {
         anyhow::ensure!(
             scope.agent_id == command.agent_id(),
             "prepared transition differs from its original scope"
         );
+        let digest = if persists_receipt {
+            canonical_command_digest(&command)?
+        } else {
+            RECEIPTLESS_COMMAND_DIGEST.to_owned()
+        };
         let descriptor = PreparedInputMutation::new(
             command.family(),
             command_nonce,
             vec![scope.clone()],
-            canonical_command_digest(&command)?,
+            digest,
             prepared_at,
         )?;
         Ok(Self {
             descriptor,
             primary_scope: scope,
             command: Box::new(command),
+            persists_receipt,
             memory: None,
             ended_memory: None,
             original_dispatch_claim: None,
@@ -1209,6 +1257,48 @@ impl PreparedInputTransition {
     }
     pub(crate) fn descriptor(&self) -> &PreparedInputMutation {
         &self.descriptor
+    }
+
+    pub(crate) fn persists_receipt(&self) -> bool {
+        self.persists_receipt
+    }
+
+    pub(crate) fn recovery_attempt(
+        &self,
+    ) -> crate::runtime_db::input_mutation_receipts::OriginalInputMutationAttempt {
+        use crate::runtime_db::input_mutation_receipts::{
+            OriginalInputMutationAttempt, ReceiptlessRecoveryProbe,
+        };
+        if self.persists_receipt {
+            return OriginalInputMutationAttempt::new(self.descriptor.clone());
+        }
+        match self.command.as_ref() {
+            InputTransitionCommand::Audit { events, .. } => {
+                OriginalInputMutationAttempt::new_receiptless(
+                    self.descriptor.clone(),
+                    ReceiptlessRecoveryProbe::Audit {
+                        primary_scope: self.primary_scope.clone(),
+                        event_ids: events.iter().map(|event| event.id.clone()).collect(),
+                    },
+                )
+            }
+            InputTransitionCommand::Posture { command, .. } => {
+                OriginalInputMutationAttempt::new_receiptless(
+                    self.descriptor.clone(),
+                    ReceiptlessRecoveryProbe::PlainPosture {
+                        primary_scope: self.primary_scope.clone(),
+                        expected_before: command.agent_state.expected.clone(),
+                        target_state: command.agent_state.record.clone(),
+                        audit_event_ids: command
+                            .audit_events
+                            .iter()
+                            .map(|event| event.id.clone())
+                            .collect(),
+                    },
+                )
+            }
+            _ => OriginalInputMutationAttempt::new(self.descriptor.clone()),
+        }
     }
 
     pub(crate) fn is_task_result_defer(&self) -> bool {
@@ -1490,6 +1580,7 @@ impl PreparedInputTransition {
             digest,
             self.descriptor.prepared_at(),
         )?;
+        self.persists_receipt = true;
         self.memory = Some(memory);
         Ok(self)
     }
@@ -2902,7 +2993,9 @@ impl RuntimeTransitionRepository<'_> {
                     reserved_scope,
                 )?;
             } else if prepared.message_wait_scope() == Some(reserved_scope) {
-                if lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)?.is_some() {
+                if prepared.persists_receipt
+                    && lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)?.is_some()
+                {
                     crate::runtime_db::input_evidence_snapshot::require_original_input_recovery_scope(tx, reserved_scope)?;
                 } else {
                     crate::runtime_db::input_evidence_writes::validate_input_evidence_scope_tx(
@@ -2919,10 +3012,12 @@ impl RuntimeTransitionRepository<'_> {
             }
         }
         prepared.validate_primary_namespace()?;
-        if let Some(receipt) = lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)? {
-            return Ok(PreparedTransitionValidation::Replayed {
-                receipt: Box::new(receipt),
-            });
+        if prepared.persists_receipt {
+            if let Some(receipt) = lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)? {
+                return Ok(PreparedTransitionValidation::Replayed {
+                    receipt: Box::new(receipt),
+                });
+            }
         }
         if let InputTransitionCommand::Queue(queue) = prepared.command.as_ref() {
             if let Some(fence) = queue.terminal_settlement_fence.as_deref() {
@@ -4169,115 +4264,131 @@ impl RuntimeTransitionRepository<'_> {
             }
         }
 
-        // The original body has already materialized SQL sequences, linked
-        // Brief events, persisted index intent, exact count and aliases.
-        let mut install_keys =
-            super::super::input_recovery_install::InputMutationInstallKeys::from_effects(
-                scope,
-                &value.effects,
-            )?;
-        install_keys
-            .wait_conditions
-            .extend(value.effects.wait_condition_writes.wait_ids.iter().cloned());
-        install_keys
-            .continuations
-            .extend(prepared.explicit_frame_ids());
-        if let Some(preparation) = &value.effects.work_input_preparation {
-            anyhow::ensure!(
-                preparation.scope == *scope
-                    && value
-                        .effects
-                        .work_delta
-                        .as_ref()
-                        .is_some_and(|delta| delta.scope == preparation.scope
-                            && delta.revision == preparation.work_revision),
-                "Work input preparation differs from its committed scope/revision"
-            );
+        let receipt = if prepared.persists_receipt {
+            // The original body has already materialized SQL sequences, linked
+            // Brief events, persisted index intent, exact count and aliases.
+            let mut install_keys =
+                super::super::input_recovery_install::InputMutationInstallKeys::from_effects(
+                    scope,
+                    &value.effects,
+                )?;
             install_keys
-                .input_roots
-                .extend(preparation.owning_roots.iter().cloned());
-            // Head selection is not an ordinary mandatory-body lookup.
-            // Fresh recovery follows the current Work head and proves its
-            // optional edges separately from independent owning roots.
-            install_keys.completion_brief_ids.extend(
-                preparation
-                    .completion_heads
-                    .values()
-                    .map(|head| head.brief_id.clone()),
-            );
-        }
-        install_keys.input_roots.extend(memory_refs);
-        install_keys.validate()?;
-        let mut receipt_events = super::AuditEventAck::clone_batch(&value.effects.audit_events)?;
-        let outcome = InputMutationOutcome {
-            result,
-            applied: value.applied,
-            delivery_receipt: value.delivery_receipt.clone(),
-            scopes: prepared
-                .descriptor
-                .scopes()
-                .iter()
-                .map(|reserved_scope| {
-                    let primary = reserved_scope == scope;
-                    InputMutationScopeOutcome {
-                        install_keys: if primary {
-                            install_keys.clone()
-                        } else if prepared.original_child_terminal().is_some() {
-                            child_terminal::related_install_keys(prepared,reserved_scope)
-                        } else if let InputTransitionCommand::Queue(queue) = prepared.command.as_ref() {
-                            let mut keys = super::super::input_recovery_install::InputMutationInstallKeys::default();
-                            // An idempotent no-op binding writes no parent Task,
-                            // so it must not publish a parent current receipt.
-                            if supervised_parent_applied {
-                                if let Some(admission) = &queue.supervised_invocation {
-                                    if &admission.parent_scope == reserved_scope {
-                                        keys.tasks.insert(admission.parent_task.id.clone());
+                .wait_conditions
+                .extend(value.effects.wait_condition_writes.wait_ids.iter().cloned());
+            install_keys
+                .continuations
+                .extend(prepared.explicit_frame_ids());
+            if let Some(preparation) = &value.effects.work_input_preparation {
+                anyhow::ensure!(
+                    preparation.scope == *scope
+                        && value
+                            .effects
+                            .work_delta
+                            .as_ref()
+                            .is_some_and(|delta| delta.scope == preparation.scope
+                                && delta.revision == preparation.work_revision),
+                    "Work input preparation differs from its committed scope/revision"
+                );
+                install_keys
+                    .input_roots
+                    .extend(preparation.owning_roots.iter().cloned());
+                // Head selection is not an ordinary mandatory-body lookup.
+                // Fresh recovery follows the current Work head and proves its
+                // optional edges separately from independent owning roots.
+                install_keys.completion_brief_ids.extend(
+                    preparation
+                        .completion_heads
+                        .values()
+                        .map(|head| head.brief_id.clone()),
+                );
+            }
+            install_keys.input_roots.extend(memory_refs);
+            install_keys.validate()?;
+            let mut receipt_events =
+                super::AuditEventAck::clone_batch(&value.effects.audit_events)?;
+            let outcome = InputMutationOutcome {
+                result,
+                applied: value.applied,
+                delivery_receipt: value.delivery_receipt.clone(),
+                scopes: prepared
+                    .descriptor
+                    .scopes()
+                    .iter()
+                    .map(|reserved_scope| {
+                        let primary = reserved_scope == scope;
+                        InputMutationScopeOutcome {
+                            install_keys: if primary {
+                                install_keys.clone()
+                            } else if prepared.original_child_terminal().is_some() {
+                                child_terminal::related_install_keys(prepared,reserved_scope)
+                            } else if let InputTransitionCommand::Queue(queue) = prepared.command.as_ref() {
+                                let mut keys = super::super::input_recovery_install::InputMutationInstallKeys::default();
+                                // An idempotent no-op binding writes no parent Task,
+                                // so it must not publish a parent current receipt.
+                                if supervised_parent_applied {
+                                    if let Some(admission) = &queue.supervised_invocation {
+                                        if &admission.parent_scope == reserved_scope {
+                                            keys.tasks.insert(admission.parent_task.id.clone());
+                                        }
                                     }
                                 }
-                            }
-                            if queue.message_wait_scope.as_ref() == Some(reserved_scope)
-                                && value.effects.related_task_deltas.iter()
-                                    .any(|delta| &delta.scope == reserved_scope)
-                            {
-                                let task_id = queue.delivery.as_ref()
-                                    .and_then(|delivery| delivery.caller.current_task_id.as_ref())
-                                    .expect("validated message wait Task owner");
-                                keys.tasks.insert(task_id.clone());
-                            }
-                            keys
-                        } else {
-                            Default::default()
-                        },
-                        scope: reserved_scope.clone(),
-                        audit_events: if primary {
-                            std::mem::take(&mut receipt_events)
-                        } else {
-                            Vec::new()
-                        },
-                        notify_memory_index: primary && value.effects.notify_memory_index,
-                        notify_scheduler: primary && value.effects.notify_scheduler,
-                    }
-                })
-                .collect(),
-        };
-        if let Some(base) = &prepared.auto_base_descriptor {
-            mark_write_upgrade();
-            crate::runtime_db::dispatch_memory::insert_original_auto_memory_tx(
-                tx,
-                base,
-                &prepared.descriptor,
-                prepared
-                    .memory
-                    .as_ref()
-                    .context("automatic memory omitted intent")?,
-            )?;
-        }
-        let receipt = {
+                                if queue.message_wait_scope.as_ref() == Some(reserved_scope)
+                                    && value.effects.related_task_deltas.iter()
+                                        .any(|delta| &delta.scope == reserved_scope)
+                                {
+                                    let task_id = queue.delivery.as_ref()
+                                        .and_then(|delivery| delivery.caller.current_task_id.as_ref())
+                                        .expect("validated message wait Task owner");
+                                    keys.tasks.insert(task_id.clone());
+                                }
+                                keys
+                            } else {
+                                Default::default()
+                            },
+                            scope: reserved_scope.clone(),
+                            audit_events: if primary {
+                                std::mem::take(&mut receipt_events)
+                            } else {
+                                Vec::new()
+                            },
+                            notify_memory_index: primary && value.effects.notify_memory_index,
+                            notify_scheduler: primary && value.effects.notify_scheduler,
+                        }
+                    })
+                    .collect(),
+            };
+            if let Some(base) = &prepared.auto_base_descriptor {
+                mark_write_upgrade();
+                crate::runtime_db::dispatch_memory::insert_original_auto_memory_tx(
+                    tx,
+                    base,
+                    &prepared.descriptor,
+                    prepared
+                        .memory
+                        .as_ref()
+                        .context("automatic memory omitted intent")?,
+                )?;
+            }
             let _defer_receipt =
                 measure_defer.then(|| attribution::TASK_RESULT_DEFER_RECEIPT.start());
             let _settle_receipt = WriteCallbackPhase::QueueReceiptPersist.start(phases);
             mark_write_upgrade();
             insert_input_mutation_receipt_tx(tx, &prepared.descriptor, &outcome, Utc::now())?
+        } else {
+            anyhow::ensure!(
+                prepared.auto_base_descriptor.is_none(),
+                "receiptless transition cannot carry automatic dispatch memory"
+            );
+            InputMutationReceipt {
+                prepared: prepared.descriptor.clone(),
+                outcome: InputMutationOutcome {
+                    result,
+                    applied: value.applied,
+                    delivery_receipt: value.delivery_receipt.clone(),
+                    scopes: Vec::new(),
+                },
+                committed_at: Utc::now(),
+            }
         };
         // A successful no-op still wrote its receipt in this transaction.
         if let InputTransitionCommand::Audit { fault, .. } = prepared.command.as_ref() {

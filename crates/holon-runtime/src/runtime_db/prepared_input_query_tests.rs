@@ -87,14 +87,20 @@ fn original_query_publication_advances_complete_frontier_and_preserves_old_captu
     assert!(captured.lookup(&key)?.is_some());
     assert_eq!(empty.query.as_ref().unwrap().birth_cursor, 0);
     assert!(empty.records.is_empty());
-    // Exact replay precedes source validation and does not repeat the birth.
-    let InputMutationExecution::Replayed {
+    // Receiptless Transcript re-commit is an idempotent no-op without advancing birth.
+    let InputMutationExecution::Committed {
         receipt: replay, ..
-    } = commit(&f, &prepared, &ledger, &source)?
+    } = commit(
+        &f,
+        &prepared,
+        &ledger,
+        &next.original_query_source()?.context("next source")?,
+    )?
     else {
-        anyhow::bail!("exact receipt must replay");
+        anyhow::bail!("receiptless Transcript re-commit must succeed as no-op");
     };
-    assert_eq!(receipt, replay);
+    assert!(!replay.outcome.applied);
+    assert_eq!(receipt.outcome.result, replay.outcome.result);
     let next_source = next.original_query_source()?.context("next source")?;
     let mut second_record = record.clone();
     second_record.id.push_str("-second");
@@ -219,7 +225,7 @@ fn original_query_publication_rejects_foreign_ledger_stale_source_and_equal_othe
         "{error:#}"
     );
     assert_eq!(f.count("transcript_entries")?, 1);
-    assert_eq!(f.count("input_mutation_receipts")?, 1);
+    assert_eq!(f.count("input_mutation_receipts")?, 0);
     assert_eq!(f.transcript_birth_count()?, 1);
     assert_eq!(f.birth_cursor()?, Some(1));
     assert_eq!(
@@ -244,7 +250,7 @@ fn original_query_publication_receipt_fault_rolls_back_and_preserves_prepared_ba
         .original_query_source()?
         .context("original source")?;
     f.db.connection()?.execute_batch(
-        "CREATE TRIGGER reject_query_receipt BEFORE INSERT ON input_mutation_receipts BEGIN SELECT RAISE(ABORT,'query receipt fault'); END;",
+        "CREATE TRIGGER reject_query_receipt AFTER INSERT ON transcript_entries BEGIN SELECT RAISE(ABORT,'query receipt fault'); END;",
     )?;
     let prepared = PreparedInputEvidence::transcript(
         f.scope.clone(),

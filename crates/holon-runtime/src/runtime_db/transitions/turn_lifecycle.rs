@@ -40,22 +40,31 @@ impl RuntimeTransitionRepository<'_> {
     ) -> Result<TransitionCommit> {
         self.validate_input_scope_tx(tx, &command.agent_id)?;
         if let Some(expected) = command.expected_incarnation {
-            let identity = tx
+            let check: Option<(bool, bool)> = tx
                 .query_row(
-                    "SELECT payload_json FROM agent_identities WHERE agent_id = ?1",
-                    [&command.agent_id],
-                    |row| row.get::<_, String>(0),
+                    "SELECT
+                        json_type(payload_json) = 'object',
+                        COALESCE(json_extract(payload_json, '$.status'), '') != 'deleted'
+                          AND status != 'deleted'
+                          AND (CASE
+                                 WHEN json_type(payload_json, '$.incarnation') IS NULL THEN 1
+                                 WHEN json_type(payload_json, '$.incarnation') = 'integer'
+                                   AND json_extract(payload_json, '$.incarnation') > 0
+                                 THEN json_extract(payload_json, '$.incarnation')
+                               END) = ?2
+                     FROM agent_identities
+                     WHERE agent_id = ?1",
+                    rusqlite::params![&command.agent_id, i64::try_from(expected)?],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .optional()?
-                .map(|payload| serde_json::from_str::<crate::types::AgentIdentityRecord>(&payload))
-                .transpose()?;
-            anyhow::ensure!(
-                identity
-                    .as_ref()
-                    .is_none_or(|identity| identity.incarnation == expected
-                        && identity.status != crate::types::AgentRegistryStatus::Deleted),
-                "agent mutation identity incarnation is no longer current"
-            );
+                .optional()?;
+            if let Some((is_object, current)) = check {
+                anyhow::ensure!(is_object, "invalid agent identity payload");
+                anyhow::ensure!(
+                    current,
+                    "agent mutation identity incarnation is no longer current"
+                );
+            }
         }
         validate_agent_state_mutation_tx(tx, Some(&command.agent_state))?;
         if let Some(turn) = started_turn {

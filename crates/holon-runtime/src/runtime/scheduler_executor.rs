@@ -1059,12 +1059,11 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             audit_events: vec![event],
             fault: self.runtime.take_transition_fault(),
         };
-        let prepared = crate::runtime_db::transitions::PreparedInputTransition::posture(
+        let prepared = crate::runtime_db::transitions::PreparedInputTransition::plain_posture(
             guard.input_evidence_scope(),
             command.audit_events[0].id.clone(),
             Utc::now(),
             command,
-            None,
         )?;
         let commit = guard.commit_prepared_input_transition(prepared).await?;
         drop(guard);

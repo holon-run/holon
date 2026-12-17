@@ -136,12 +136,12 @@ async fn timer_route_uses_one_root_without_body_sql_and_preserves_fresh_merge_ca
         (first.0, first.1),
         "merge cannot add another Message or Queue source"
     );
-    // The real Timer TX and its original post-commit Audit each own a receipt.
+    // Only the real Timer TX owns a receipt; its ordinary post-commit Audit is receiptless.
     assert_eq!(
         receipt_counts()?,
-        (before_merge_receipts.0 + 1, before_merge_receipts.1 + 1)
+        (before_merge_receipts.0 + 1, before_merge_receipts.1)
     );
-    assert_eq!(merged.2, first.2 + 2);
+    assert_eq!(merged.2, first.2 + 1);
     assert_eq!(merged.3, 2);
     let owner = runtime.begin_mutation().await?;
     let route = owner

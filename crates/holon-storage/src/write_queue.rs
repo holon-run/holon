@@ -115,11 +115,17 @@ impl RuntimeDbFileIdentity {
     }
 }
 
+const UNSEEDED_ACTIVITY_SEQ: u64 = u64::MAX;
+
+pub(crate) const MAX_ACTIVITY_SEQ_SQL: &str =
+    "SELECT COALESCE(MAX(activity_seq), 0) FROM conversation_source_revisions WHERE activity_seq IS NOT NULL";
+
 pub(crate) struct RuntimeDbWriteQueue {
     pub(crate) state: Mutex<RuntimeDbWriteQueueState>,
     pub(crate) available: Condvar,
     pub(super) delivery_summary_generation: AtomicU64,
     pub(super) capability_policy_generation: AtomicU64,
+    activity_seq_head: AtomicU64,
     audit_event_frontiers: Mutex<BTreeMap<Arc<str>, Weak<AtomicU64>>>,
     workspace_context: Mutex<Option<SharedWorkspaceContext>>,
 }
@@ -276,6 +282,9 @@ impl RuntimeDbWriter {
         #[cfg(unix)]
         let database_identity = RuntimeDbFileIdentity::bind(&path, &connection)?;
         let queue = runtime_db_write_queue(&path)?;
+        queue
+            .activity_seq_head
+            .store(UNSEEDED_ACTIVITY_SEQ, Ordering::Release);
         let workspace_context = queue.workspace_context(
             #[cfg(unix)]
             database_identity,
@@ -865,25 +874,38 @@ impl RuntimeDbWriterState {
                 f,
             ),
         );
-        let mut writes = observations.finish();
-        if let Err(error) = &result {
-            if super::persistence::persistence_certainty(error)
-                == Some(PersistenceCertainty::Indeterminate)
-                && connection.is_autocommit()
-            {
-                // Recheck under the original write turn when COMMIT returned
-                // an uncertain result. On a failed read, fence the older cut.
-                for write in &mut writes {
-                    if let Ok(latest) = connection.query_row(
-                        "SELECT event_seq FROM audit_events WHERE agent_id=?1 ORDER BY event_seq DESC LIMIT 1",
-                        [write.agent_id.as_ref()],
-                        |row| row.get(0),
-                    ).optional() {
-                        write.sequence = latest.unwrap_or(0);
-                    }
+        let (mut writes, pending_activity_seq) = observations.finish();
+        match &result {
+            Ok(_) => {
+                if let Some(seq) = pending_activity_seq {
+                    self.queue.activity_seq_head.store(seq, Ordering::Release);
                 }
-            } else {
-                writes.clear();
+            }
+            Err(error) => {
+                if super::persistence::persistence_certainty(error)
+                    == Some(PersistenceCertainty::Indeterminate)
+                {
+                    self.queue
+                        .activity_seq_head
+                        .store(UNSEEDED_ACTIVITY_SEQ, Ordering::Release);
+                    if connection.is_autocommit() {
+                        // Recheck under the original write turn when COMMIT returned
+                        // an uncertain result. On a failed read, fence the older cut.
+                        for write in &mut writes {
+                            if let Ok(latest) = connection.query_row(
+                                "SELECT event_seq FROM audit_events WHERE agent_id=?1 ORDER BY event_seq DESC LIMIT 1",
+                                [write.agent_id.as_ref()],
+                                |row| row.get(0),
+                            ).optional() {
+                                write.sequence = latest.unwrap_or(0);
+                            }
+                        }
+                    } else {
+                        writes.clear();
+                    }
+                } else {
+                    writes.clear();
+                }
             }
         }
         for write in writes {
@@ -934,6 +956,7 @@ struct TransactionWrites {
     queue: Arc<RuntimeDbWriteQueue>,
     audit: Vec<ObservedAuditWrite>,
     capability_policy: Option<CapabilityPolicyWrite>,
+    pending_activity_seq: Option<u64>,
 }
 
 struct CapabilityPolicyWrite(Arc<RuntimeDbWriteQueue>);
@@ -965,18 +988,20 @@ impl TransactionObservation {
                     queue: queue.clone(),
                     audit: Vec::new(),
                     capability_policy: None,
+                    pending_activity_seq: None,
                 }))
             }),
             active: true,
         }
     }
 
-    fn finish(mut self) -> Vec<ObservedAuditWrite> {
+    fn finish(mut self) -> (Vec<ObservedAuditWrite>, Option<u64>) {
         self.active = false;
         TRANSACTION_WRITES.with(|writes| {
-            writes
-                .replace(self.previous.take())
-                .map_or_else(Vec::new, |writes| writes.audit)
+            writes.replace(self.previous.take()).map_or_else(
+                || (Vec::new(), None),
+                |writes| (writes.audit, writes.pending_activity_seq),
+            )
         })
     }
 }
@@ -1033,6 +1058,64 @@ pub fn begin_capability_policy_write() {
             CapabilityPolicyWrite(writes.queue.clone())
         });
     });
+}
+
+fn query_max_activity_seq(tx: &Transaction<'_>) -> Result<u64> {
+    let max_seq: i64 = tx.query_row(MAX_ACTIVITY_SEQ_SQL, [], |row| row.get(0))?;
+    u64::try_from(max_seq.max(0)).context("conversation activity_seq negative")
+}
+
+/// Allocates the next monotonic `conversation_source_revisions.activity_seq`.
+///
+/// Invariant: `RuntimeDbWriter` enforces single-process exclusive writer ownership
+/// via the runtime sidecar lock and serializes all `conversation_source_revisions`
+/// mutations through `RuntimeDbWriteQueue` (which resets `activity_seq_head` to
+/// `UNSEEDED_ACTIVITY_SEQ` whenever a new writer opens or an indeterminate commit
+/// occurs). Any out-of-band writer bypassing `RuntimeDbWriteQueue` is unsupported;
+/// `reseed_next_activity_seq_from_db_tx` exists only as a defensive fallback for
+/// raw in-process test fixtures that insert explicit `activity_seq` rows directly.
+pub(crate) fn allocate_next_activity_seq_tx(tx: &Transaction<'_>) -> Result<i64> {
+    TRANSACTION_WRITES.with(|writes| {
+        let mut slot = writes.borrow_mut();
+        if let Some(writes) = slot.as_mut() {
+            let base = match writes.pending_activity_seq {
+                Some(current) => current,
+                None => {
+                    let cached = writes.queue.activity_seq_head.load(Ordering::Acquire);
+                    if cached != UNSEEDED_ACTIVITY_SEQ {
+                        cached
+                    } else {
+                        query_max_activity_seq(tx)?
+                    }
+                }
+            };
+            let next = base
+                .checked_add(1)
+                .context("conversation activity_seq overflow")?;
+            let next_i64 = i64::try_from(next).context("conversation activity_seq overflow")?;
+            writes.pending_activity_seq = Some(next);
+            Ok(next_i64)
+        } else {
+            let next = query_max_activity_seq(tx)?
+                .checked_add(1)
+                .context("conversation activity_seq overflow")?;
+            i64::try_from(next).context("conversation activity_seq overflow")
+        }
+    })
+}
+
+pub(crate) fn reseed_next_activity_seq_from_db_tx(tx: &Transaction<'_>) -> Result<i64> {
+    let next = query_max_activity_seq(tx)?
+        .checked_add(1)
+        .context("conversation activity_seq overflow")?;
+    let next_i64 = i64::try_from(next).context("conversation activity_seq overflow")?;
+    TRANSACTION_WRITES.with(|writes| {
+        let mut slot = writes.borrow_mut();
+        if let Some(writes) = slot.as_mut() {
+            writes.pending_activity_seq = Some(next);
+        }
+    });
+    Ok(next_i64)
 }
 
 impl RuntimeDbWriteQueue {
@@ -1151,6 +1234,7 @@ fn runtime_db_write_queue(path: &Path) -> Result<Arc<RuntimeDbWriteQueue>> {
             available: Condvar::new(),
             delivery_summary_generation: AtomicU64::new(0),
             capability_policy_generation: AtomicU64::new(0),
+            activity_seq_head: AtomicU64::new(UNSEEDED_ACTIVITY_SEQ),
             audit_event_frontiers: Mutex::default(),
             workspace_context: Mutex::default(),
         })

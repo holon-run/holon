@@ -1,9 +1,6 @@
 use super::*;
 use crate::{
-    runtime_db::{
-        evidence::{upsert_agent_identity_tx, upsert_agent_state_tx},
-        input_evidence_snapshot::prune_input_evidence_for_test_tx,
-    },
+    runtime_db::evidence::{upsert_agent_identity_tx, upsert_agent_state_tx},
     types::{
         brief_created_event_for, AgentIdentityRecord, AgentKind, AgentOwnership,
         AgentProfilePreset, AgentState, AgentVisibility, AuthorityClass, BriefKind, MessageBody,
@@ -339,13 +336,15 @@ fn native_input_birth_uses_actual_ack_and_does_not_repeat_on_replay_or_noop() ->
         .validate_delta(&foreign, &value.input_delta.records)
         .is_err());
     assert_eq!(f.birth_cursor()?, Some(1));
-    let InputMutationExecution::Replayed {
+    let InputMutationExecution::Committed {
         receipt: replay, ..
     } = f.db.evidence().commit_prepared_input_evidence(&prepared)?
     else {
-        panic!("exact Native receipt must replay");
+        panic!("receiptless Transcript re-commit must succeed as an idempotent no-op");
     };
-    assert_eq!(replay, receipt);
+    assert!(!replay.outcome.applied);
+    assert_eq!(replay.outcome.result, receipt.outcome.result);
+    assert_eq!(f.count("input_mutation_receipts")?, 0);
     let next =
         PreparedInputEvidence::transcript(f.scope.clone(), "native-noop".into(), f.at, record)?;
     let InputMutationExecution::Committed {
@@ -463,14 +462,13 @@ fn native_input_ignores_legacy_hints_and_receipt_failure_rolls_back_birth() -> R
                     None,
                 )?;
         drop(ack);
-        for table in ["transcript_entries", "input_mutation_receipts"] {
-            assert_eq!(f.count(table)?, 1, "{table}");
-        }
+        assert_eq!(f.count("transcript_entries")?, 1);
+        assert_eq!(f.count("input_mutation_receipts")?, 0);
         assert_eq!(f.transcript_birth_count()?, 1);
         assert_eq!(f.birth_cursor()?, Some(1));
     }
     f.db.connection()?.execute_batch(
-        "CREATE TRIGGER reject_native_receipt BEFORE INSERT ON input_mutation_receipts BEGIN SELECT RAISE(ABORT,'original receipt fault'); END;",
+        "CREATE TRIGGER reject_native_receipt AFTER INSERT ON transcript_entries BEGIN SELECT RAISE(ABORT,'original receipt fault'); END;",
     )?;
     let error =
         f.db.evidence()
@@ -611,7 +609,7 @@ fn add_scope(db: &RuntimeDb, scope: &InputEvidenceScope) -> Result<()> {
 }
 
 #[test]
-fn transcript_original_sequence_replays_after_prune_without_recreating_body() -> Result<()> {
+fn transcript_append_is_receiptless_and_idempotent_by_primary_key_and_hash() -> Result<()> {
     let f = Fixture::new()?;
     let record = f.transcript();
     let prepared = PreparedInputEvidence::transcript(
@@ -620,39 +618,28 @@ fn transcript_original_sequence_replays_after_prune_without_recreating_body() ->
         f.at,
         record.clone(),
     )?;
+    assert!(!prepared.persists_receipt());
     let receipt = match f.db.evidence().commit_prepared_input_evidence(&prepared)? {
         InputMutationExecution::Committed { value, receipt } => {
             let PreparedEvidenceValue::Transcript(actual) = value.record else {
                 panic!("wrong first ACK")
             };
             assert_eq!(actual.transcript_seq, Some(1));
+            assert!(receipt.outcome.applied);
             receipt
         }
         _ => panic!("first append must commit"),
     };
-    f.db.transaction(|tx| {
-        prune_input_evidence_for_test_tx(
-            tx,
-            &f.scope,
-            &[InputEvidenceKey::new(Family::Transcript, &record.id)],
-        )?;
-        Ok(())
-    })?;
-    let InputMutationExecution::Replayed {
-        receipt: replay, ..
+    let InputMutationExecution::Committed {
+        receipt: second, ..
     } = f.db.evidence().commit_prepared_input_evidence(&prepared)?
     else {
-        panic!("pruned original result must replay")
+        panic!("idempotent second append must commit as no-op")
     };
-    assert_eq!(replay, receipt);
-    assert_eq!(f.count("transcript_entries")?, 0);
-    assert!(matches!(
-        replay.outcome.result,
-        InputMutationResult::Evidence {
-            actual_seq: Some(1),
-            ..
-        }
-    ));
+    assert!(!second.outcome.applied);
+    assert_eq!(second.outcome.result, receipt.outcome.result);
+    assert_eq!(f.count("transcript_entries")?, 1);
+    assert_eq!(f.count("input_mutation_receipts")?, 0);
     Ok(())
 }
 #[test]
@@ -669,29 +656,59 @@ fn idempotent_transcript_new_command_commits_successful_noop_receipt() -> Result
         };
         assert_eq!(receipt.outcome.applied, expected);
     }
-    assert_eq!(f.count("input_mutation_receipts")?, 2);
+    assert_eq!(f.count("input_mutation_receipts")?, 0);
     assert_eq!(f.count("transcript_entries")?, 1);
     Ok(())
 }
 #[test]
 fn tool_receipt_keeps_minimal_result_without_large_canonical_output() -> Result<()> {
     let f = Fixture::new()?;
-    let mut tool = f.tool();
+    let mut completed = f.tool();
     let sentinel = "original-large-tool-output";
+    completed.output =
+        serde_json::json!({"stdout":format!("{sentinel}{}","x".repeat(10*1024*1024))});
+    let completed_prepared = PreparedInputEvidence::tool(
+        f.scope.clone(),
+        "tool-completed-receiptless".into(),
+        f.at,
+        completed,
+        Vec::new(),
+    )?;
+    assert!(!completed_prepared.persists_receipt());
+    assert!(matches!(
+        f.db.evidence()
+            .commit_prepared_input_evidence(&completed_prepared)?,
+        InputMutationExecution::Committed { .. }
+    ));
+    assert_eq!(f.count("input_mutation_receipts")?, 0);
+
+    let mut tool = f.tool();
+    tool.id = "tool:settled-result".into();
     tool.output = serde_json::json!({"stdout":format!("{sentinel}{}","x".repeat(10*1024*1024))});
-    let prepared = PreparedInputEvidence::tool(
+    let event = AuditEvent::legacy(
+        "tool_executed",
+        serde_json::json!({
+            "agent_id": tool.agent_id,
+            "tool_execution_id": tool.id,
+        }),
+    );
+    let prepared = PreparedInputEvidence::tool_result(
         f.scope.clone(),
         "tool-original".into(),
         f.at,
         tool,
         Vec::new(),
+        event,
+        None,
     )?;
+    assert!(prepared.persists_receipt());
     let InputMutationExecution::Committed { value, receipt } =
         f.db.evidence().commit_prepared_input_evidence(&prepared)?
     else {
         panic!("first tool commit missing")
     };
-    assert!(matches!(value.record, PreparedEvidenceValue::ToolDone));
+    assert!(matches!(value.record, PreparedEvidenceValue::ToolResult(_)));
+    assert_eq!(f.count("input_mutation_receipts")?, 1);
     let json = serde_json::to_string(&receipt)?;
     assert!(json.len() < 16 * 1024);
     assert!(!json.contains(sentinel));
@@ -843,11 +860,11 @@ fn message_actual_count_and_turn_assignment_are_acknowledged_before_receipts() -
         value.input_delta.message_turn_keys[&message.id],
         Some("turn:original".into())
     );
-    assert_eq!(f.count("input_mutation_receipts")?, 2);
+    assert_eq!(f.count("input_mutation_receipts")?, 0);
     Ok(())
 }
 #[test]
-fn multi_scope_retention_replays_original_report_after_inventory_becomes_empty() -> Result<()> {
+fn multi_scope_retention_receipt_replays_after_inventory_becomes_empty() -> Result<()> {
     let f = Fixture::new()?;
     let other = InputEvidenceScope {
         agent_id: "prepared-other".into(),
@@ -932,11 +949,21 @@ fn standalone_group_keeps_primary_when_sorted_after_secondary() -> Result<()> {
         identity_incarnation: 1,
     };
     add_scope(&f.db, &secondary)?;
-    let prepared = PreparedInputEvidence::transcript(
+    let brief = BriefRecord::new(
+        &f.scope.agent_id,
+        BriefKind::Ack,
+        "group notice",
+        None,
+        None,
+    );
+    let event = brief_created_event_for(&brief)?;
+    let prepared = PreparedInputEvidence::brief_created(
         f.scope.clone(),
         "evidence-group".into(),
         f.at,
-        f.transcript(),
+        brief,
+        event,
+        Vec::new(),
     )?
     .with_scope_group(vec![f.scope.clone(), secondary.clone()])?;
     assert_eq!(prepared.primary_scope(), &f.scope);
@@ -946,10 +973,10 @@ fn standalone_group_keeps_primary_when_sorted_after_secondary() -> Result<()> {
     else {
         panic!("first group ACK missing")
     };
-    let PreparedEvidenceValue::Transcript(record) = value.record else {
+    let PreparedEvidenceValue::BriefCreated(actual) = value.record else {
         panic!("wrong result")
     };
-    assert_eq!(record.agent_id, f.scope.agent_id);
+    assert_eq!(actual.brief.agent_id, f.scope.agent_id);
     assert_eq!(receipt.outcome.scopes[0].scope, secondary);
     assert!(!receipt.outcome.scopes[0].notify_scheduler);
     assert!(!receipt.outcome.scopes[0].notify_memory_index);
