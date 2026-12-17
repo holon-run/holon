@@ -496,22 +496,35 @@ fn parse_catalog_index_rejects_legacy_plugin_shell_templates_floating_versions_a
         );
     }
 
-    // 8. Reserved or duplicate env targets are rejected.
-    for reserved in ["PATH", "LD_PRELOAD", "NODE_OPTIONS", "HTTP_PROXY", "TMPDIR"] {
+    // 8. Reserved or duplicate env targets are rejected (case-insensitively).
+    for reserved in [
+        "PATH",
+        "LD_PRELOAD",
+        "NODE_OPTIONS",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "node_use_env_proxy",
+        "HTTP_PROXY",
+        "TMPDIR",
+    ] {
         let mut idx = mixed_catalog_index();
         idx["connectors"][1]["versions"][0]["config"][0]["env"] = json!(reserved);
         let err = parse_catalog_index(DEFAULT_CATALOG_ORIGIN, &serde_json::to_vec(&idx).unwrap())
             .unwrap_err();
         assert!(err.to_string().contains("reserved"), "{reserved}: {err}");
     }
-    let mut dup_env = mixed_catalog_index();
-    dup_env["connectors"][1]["versions"][0]["config"][0]["env"] = json!("DEMO_API_TOKEN");
-    let err = parse_catalog_index(
-        DEFAULT_CATALOG_ORIGIN,
-        &serde_json::to_vec(&dup_env).unwrap(),
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("duplicate env target"), "{err}");
+    for dup in ["DEMO_API_TOKEN", "demo_api_token"] {
+        let mut dup_env = mixed_catalog_index();
+        dup_env["connectors"][1]["versions"][0]["config"][0]["env"] = json!(dup);
+        let err = parse_catalog_index(
+            DEFAULT_CATALOG_ORIGIN,
+            &serde_json::to_vec(&dup_env).unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate env target"),
+            "{dup}: {err}"
+        );
+    }
 
     // 9. Non-stdio transport and sensitive: false are rejected.
     let mut bad_transport = mixed_catalog_index();

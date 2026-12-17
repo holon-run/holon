@@ -456,7 +456,10 @@ class McpCatalogValidationTests(unittest.TestCase):
             ((("    env: DEMO_LOG_LEVEL\n", ""),), "missing required key: env"),
             ((("env: DEMO_LOG_LEVEL", "env: PATH"),), "reserved and cannot be overwritten"),
             ((("env: DEMO_LOG_LEVEL", "env: NODE_OPTIONS"),), "reserved and cannot be overwritten"),
+            ((("env: DEMO_LOG_LEVEL", "env: NODE_TLS_REJECT_UNAUTHORIZED"),), "reserved and cannot be overwritten"),
+            ((("env: DEMO_LOG_LEVEL", "env: node_use_env_proxy"),), "reserved and cannot be overwritten"),
             ((("env: DEMO_LOG_LEVEL", "env: DEMO_API_TOKEN"),), "duplicate env target"),
+            ((("env: DEMO_LOG_LEVEL", "env: demo_api_token"),), "duplicate env target"),
             ((("required: false", "required: maybe"),), "must be true or false"),
         ):
             with self.subTest(edits=edits):
