@@ -16,6 +16,9 @@ mod stdio_temp_dir;
 #[path = "mcp_event_plugin/subscription_diagnosis.rs"]
 mod subscription_diagnosis;
 mod support;
+#[cfg(unix)]
+#[path = "mcp_event_plugin/telegram_exclusive.rs"]
+mod telegram_exclusive;
 #[path = "mcp_event_plugin/waiting_work_items.rs"]
 mod waiting_work_items;
 
