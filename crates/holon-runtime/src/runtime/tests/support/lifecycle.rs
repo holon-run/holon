@@ -165,15 +165,6 @@ impl LifecycleHarness {
         }
     }
 
-    fn open_runtime(
-        data_dir: &TempDir,
-        workspace: &TempDir,
-        clock: Arc<crate::runtime::clock::TestClock>,
-        provider: Arc<dyn AgentProvider>,
-    ) -> RuntimeHandle {
-        Self::open_runtime_with_reader_budget(data_dir, workspace, clock, provider, None)
-    }
-
     fn open_runtime_with_reader_budget(
         data_dir: &TempDir,
         workspace: &TempDir,
@@ -189,6 +180,23 @@ impl LifecycleHarness {
             .expect("open bounded-reader lifecycle database");
             db.configure_reader_pool_for_tests(4, budget)
                 .expect("configure explicit test reader budget");
+            // Open all pooled reader connections up front so lazy SQLite WAL
+            // initialization does not consume a short test reader budget.
+            let warm_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match crate::runtime_db::cold_fixture::warm_readers(&db) {
+                    Ok(_) => break,
+                    Err(error)
+                        if crate::runtime_db::is_reader_checkout_pressure(&error)
+                            && std::time::Instant::now() < warm_deadline =>
+                    {
+                        std::thread::yield_now();
+                    }
+                    Err(error) => {
+                        panic!("warm bounded-reader lifecycle database: {error:#}");
+                    }
+                }
+            }
             db
         });
         let runtime = RuntimeHandle::new_with_clock_and_runtime_db(
@@ -216,11 +224,19 @@ impl LifecycleHarness {
     }
 
     pub(crate) fn restart(&mut self) {
-        self.runtime = Self::open_runtime(
+        self.restart_with_reader_budget(None);
+    }
+
+    pub(crate) fn restart_with_reader_budget(
+        &mut self,
+        reader_budget: Option<std::time::Duration>,
+    ) {
+        self.runtime = Self::open_runtime_with_reader_budget(
             &self.data_dir,
             &self.workspace,
             self.clock.clone(),
             self.provider.clone(),
+            reader_budget,
         );
     }
 
