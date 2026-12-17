@@ -1146,9 +1146,12 @@ fn commit_source_batch_tx(
                     ) =>
             {
                 // Binding was upgraded to a newer generation (e.g., filter edit) while
-                // this batch was in flight; exclude the stale snapshot without detaching
-                // the newer generation.
+                // this batch was in flight. Queue an Exact-fenced detach for the stale
+                // generation: if the new generation already attached, Exact fence is a
+                // no-op; if replacement attach failed, it cleans up the orphaned old
+                // subscriber instead of leaving a retry loop.
                 saw_upgraded_participant = true;
+                detach_bindings.push((snapshot.binding_id.clone(), snapshot.binding_generation));
                 continue;
             }
             Ok(_) | Err(InboxError::ScopeMismatch) => {

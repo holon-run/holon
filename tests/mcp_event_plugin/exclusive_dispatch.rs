@@ -29,6 +29,8 @@ struct FakeExclusiveMcp {
     sticky_cursor_page: Arc<Mutex<Option<(Option<String>, Value)>>>,
     /// Structured JSON-RPC errors injected before normal collect pages.
     collect_errors: Arc<Mutex<VecDeque<Value>>>,
+    /// Optional scripted outcomes for `events/resolve` (`None` = succeed, `Some(err)` = return error).
+    resolve_outcomes: Arc<Mutex<VecDeque<Option<Value>>>>,
     /// Recorded `events/collect` requests `(cursor, stream_id)`.
     collect_log: Arc<Mutex<Vec<(Option<String>, String)>>>,
     /// Number of in-flight `events/collect` calls (for concurrent 409 detection).
@@ -61,6 +63,7 @@ impl FakeExclusiveMcp {
             collect_pages: Arc::new(Mutex::new(VecDeque::new())),
             sticky_cursor_page: Arc::new(Mutex::new(None)),
             collect_errors: Arc::new(Mutex::new(VecDeque::new())),
+            resolve_outcomes: Arc::new(Mutex::new(VecDeque::new())),
             collect_log: Arc::new(Mutex::new(Vec::new())),
             in_flight_collects: Arc::new(AtomicUsize::new(0)),
             concurrent_409_count: Arc::new(AtomicUsize::new(0)),
@@ -251,6 +254,17 @@ async fn handle_fake_exclusive_mcp(
         }
         "events/resolve" => {
             state.resolve_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(Some(err)) = state.resolve_outcomes.lock().unwrap().pop_front() {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": err
+                    })),
+                )
+                    .into_response();
+            }
             let args = rpc["params"]["arguments"]
                 .as_object()
                 .cloned()
@@ -1724,7 +1738,8 @@ async fn exclusive_slow_target_backpressure_live_gap_wake_and_diagnostic_isolati
     .await?;
 
     // Cross-descriptor sharing: feishu.chat.messages + feishu.mentions share ONE live_only host/stream.
-    // Batch 1 carries an upstream live_disconnect gap; Batch 2 overflows staging (max_pending=2) while A & B are full.
+    // Batch 1 carries an upstream live_disconnect gap with a secret in `gap.reason`.
+    // Wait and assert `live_disconnect` redaction BEFORE pushing Batch 2 (`host_backpressure_overflow`)!
     live_fake.push_collect_page(json!({
         "schemaVersion": 1,
         "streamId": "live_events",
@@ -1746,6 +1761,38 @@ async fn exclusive_slow_target_backpressure_live_gap_wake_and_diagnostic_isolati
             "observedAt": "2026-12-16T08:20:00Z"
         }
     }));
+    wait_until("live_disconnect gap recorded before overflow batch", || {
+        let host = host.clone();
+        async move {
+            let d = host.mcp_exclusive_source_diagnostics().await?;
+            Ok(d.streams.iter().any(|s| {
+                s.recovery_mode == "live_only"
+                    && s.gap_detected
+                    && s.last_gap_kind.as_deref() == Some("live_disconnect")
+                    && s.pending_delivery_count == 2
+            }))
+        }
+    })
+    .await?;
+    let live_disconnect_status = runtime_status_json(&client, &base).await?;
+    assert!(
+        !live_disconnect_status
+            .to_string()
+            .contains("secret-gap-reason-leak-5476"),
+        "raw upstream live_disconnect gap.reason must never leak into runtime status: {live_disconnect_status}"
+    );
+    let live_disconnect_stream = live_disconnect_status["exclusive_event_sources"]["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["recovery_mode"] == "live_only")
+        .unwrap();
+    assert_eq!(live_disconnect_stream["last_gap_kind"], "live_disconnect");
+    assert_eq!(
+        live_disconnect_stream["last_gap_reason"],
+        "live_connection_disconnected"
+    );
+
     // Batch 2 arrives while staging is full (2 pending rows) -> live_only preserves existing pending & records host_backpressure_overflow!
     live_fake.push_collect_page(json!({
         "schemaVersion": 1,
@@ -2224,8 +2271,112 @@ async fn exclusive_review_regressions_sole_filter_edit_halted_doctor_ttl_termina
         "not_possible"
     );
 
-    // Attaching B on the same stream MUST replace the dead/halted stream loop instead of reusing it!
+    // Same-binding re-attach at the SAME generation (e.g. re-add with identical params)
+    // MUST replace the halted stream loop instead of returning a dead reused stream!
     host.with_inbox(|store| store.ack_through(AGENT_A, 1, Utc::now()))
+        .await?;
+    let reattached_a = host
+        .mcp_add_subscription(
+            AGENT_A,
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".into(),
+                connector_id: Some("tg".into()),
+                arguments: serde_json::from_value(json!({"chatId": "-1001"}))?,
+                filters: Some(BindingFilters {
+                    receive: Some(EventFilter {
+                        include: Some(EventMatch {
+                            group_key: Some(vec!["chat:-1001:keep".into()]),
+                            ..Default::default()
+                        }),
+                        exclude: None,
+                    }),
+                    wake: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(reattached_a.binding_id, sub_a.binding_id);
+    assert_eq!(reattached_a.generation, 2);
+
+    let mut ev504 = tg_event(504, "-1001", "recovered-after-same-binding-reattach");
+    ev504["inboxHints"]["groupKey"] = json!("chat:-1001:keep");
+    fake.push_collect_page(json!({
+        "schemaVersion": 1,
+        "streamId": "updates",
+        "events": [ev504],
+        "cursor": "c_504",
+        "hasMore": false,
+        "nextPollMs": 30,
+        "gap": null
+    }));
+    assert_eq!(
+        wait_for_event_count(&host, AGENT_A, 2).await?,
+        vec!["telegram:7700112233:503", "telegram:7700112233:504"]
+    );
+    let diag_recovered = host.mcp_exclusive_source_diagnostics().await?;
+    assert!(diag_recovered.streams[0].active);
+    assert!(!diag_recovered.streams[0].halted);
+
+    // Generation bump followed by replacement `attach_subscription` failure MUST detach the
+    // stale gen-2 subscriber cleanly instead of spinning in an unbounded 25ms retry loop!
+    {
+        let mut outcomes = fake.resolve_outcomes.lock().unwrap();
+        // 1st resolve (discovery in add_subscription) succeeds; 2nd resolve (attach_subscription) fails!
+        outcomes.push_back(None);
+        outcomes.push_back(Some(json!({
+            "code": -32000,
+            "message": "transient resolve error during replacement attach",
+            "data": {
+                "schemaVersion": 1,
+                "code": "UPSTREAM_UNAVAILABLE",
+                "scope": "host",
+                "retryable": true
+            }
+        })));
+    }
+    let failed_edit = host
+        .mcp_add_subscription(
+            AGENT_A,
+            holon::mcp::McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".into(),
+                connector_id: Some("tg".into()),
+                arguments: serde_json::from_value(json!({"chatId": "-1001"}))?,
+                filters: Some(BindingFilters {
+                    receive: Some(EventFilter {
+                        include: Some(EventMatch {
+                            group_key: Some(vec!["chat:-1001:keep-v3".into()]),
+                            ..Default::default()
+                        }),
+                        exclude: None,
+                    }),
+                    wake: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        failed_edit.is_err(),
+        "replacement attach should fail when scripted resolve errors"
+    );
+    assert!(
+        host.mcp_exclusive_source_diagnostics()
+            .await?
+            .hosts
+            .is_empty(),
+        "failed replacement attach after generation bump must detach stale gen-2 subscriber"
+    );
+    let polls_after_detach = fake.collect_log.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        fake.collect_log.lock().unwrap().len(),
+        polls_after_detach,
+        "detached stale stream must not spin in a 25ms retry loop"
+    );
+
+    // Attach B on the same stream for terminal & TTL checks.
+    host.with_inbox(|store| store.ack_through(AGENT_A, 2, Utc::now()))
         .await?;
     let sub_b = host
         .mcp_add_subscription(
@@ -2240,13 +2391,10 @@ async fn exclusive_review_regressions_sole_filter_edit_halted_doctor_ttl_termina
         )
         .await?;
     let polls_before = fake.collect_log.lock().unwrap().len();
-    wait_until(
-        "replacement stream loop actively polling after halted recovery",
-        || {
-            let fake = fake.clone();
-            async move { Ok(fake.collect_log.lock().unwrap().len() > polls_before) }
-        },
-    )
+    wait_until("stream actively polling with B attached", || {
+        let fake = fake.clone();
+        async move { Ok(fake.collect_log.lock().unwrap().len() > polls_before) }
+    })
     .await?;
 
     // ── 3. Terminal retirement invalidates remaining pending deliveries and detaches host ──
@@ -2388,7 +2536,7 @@ async fn exclusive_review_regressions_sole_filter_edit_halted_doctor_ttl_termina
             .is_empty(),
         "switching exclusive -> legacy must detach exclusive host"
     );
-    wait_for_event_count(&host, AGENT_A, 2).await?;
+    wait_for_event_count(&host, AGENT_A, 3).await?;
 
     // Switch back to exclusive -> bumps generation (2 -> 3), stops legacy worker, and re-attaches exclusive host!
     let legacy_calls_before = fake.legacy_poll_calls.load(Ordering::SeqCst);

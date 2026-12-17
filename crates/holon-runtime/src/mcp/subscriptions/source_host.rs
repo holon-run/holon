@@ -956,19 +956,26 @@ impl ExclusiveSourceHostManager {
                                 && existing.grant_digest == new_sub.grant_digest
                             {
                                 let stream = host.streams.get(&existing_stream_key).unwrap();
-                                let count = stream.subscribers.lock().unwrap().len();
-                                return Ok(AttachOutcome {
-                                    exclusive_host_key: validated.exclusive_host_key.clone(),
-                                    stream_key: validated.stream_key.clone(),
-                                    stream_generation: stream.stream_generation,
-                                    reused_host: true,
-                                    reused_stream: true,
-                                    active_stream_subscribers: count,
+                                let is_live = !stream.loop_handle.is_finished()
+                                    && !stream.diagnostics.lock().unwrap().halted;
+                                if is_live {
+                                    let count = stream.subscribers.lock().unwrap().len();
+                                    return Ok(AttachOutcome {
+                                        exclusive_host_key: validated.exclusive_host_key.clone(),
+                                        stream_key: validated.stream_key.clone(),
+                                        stream_generation: stream.stream_generation,
+                                        reused_host: true,
+                                        reused_stream: true,
+                                        active_stream_subscribers: count,
+                                    });
+                                }
+                                // Stream loop already exited/halted: fall through to
+                                // dead-stream replacement below instead of reusing it.
+                            } else {
+                                return Err(SourceHostError::SourceConflict {
+                                    reason: "binding conflict at same generation",
                                 });
                             }
-                            return Err(SourceHostError::SourceConflict {
-                                reason: "binding conflict at same generation",
-                            });
                         }
                         // Higher generation: remove old subscription entry before attaching.
                         if existing_stream_key != validated.stream_key {
@@ -1053,14 +1060,19 @@ impl ExclusiveSourceHostManager {
                 } else {
                     // Replace a finished/halted stream (carrying over any existing
                     // subscribers) or start a new independent stream on the active
-                    // Source Host connection.
+                    // Source Host connection. Keep the dead stream entry intact on
+                    // restart failure so carried-over subscribers remain visible as
+                    // halted rather than silently orphaned.
                     let mut carry_over_subs: BTreeMap<String, ActiveSubscription> = BTreeMap::new();
-                    if let Some(dead_stream) = host.streams.remove(&validated.stream_key) {
+                    if let Some(dead_stream) = host.streams.get(&validated.stream_key) {
                         carry_over_subs = dead_stream.subscribers.lock().unwrap().clone();
-                        let _ = self.stop_stream_loop(dead_stream).await;
+                        dead_stream.loop_cancel.cancel();
+                        let _ = self
+                            .progress_store
+                            .fence_stream(&dead_stream.stream_key, dead_stream.stream_generation)
+                            .await;
                     }
                     carry_over_subs.insert(new_sub.binding_id.clone(), new_sub.clone());
-                    let carry_over_ids: Vec<String> = carry_over_subs.keys().cloned().collect();
                     let count = carry_over_subs.len();
                     let active_stream = match self
                         .start_stream_with_subscribers(
@@ -1072,18 +1084,22 @@ impl ExclusiveSourceHostManager {
                     {
                         Ok(stream) => stream,
                         Err(err) => {
-                            let mut index = self.binding_index.lock().unwrap();
-                            for id in carry_over_ids {
-                                if id != new_sub.binding_id {
-                                    index.remove(&id);
-                                }
+                            if let Some(dead_stream) = host.streams.get(&validated.stream_key) {
+                                let mut diag = dead_stream.diagnostics.lock().unwrap();
+                                diag.halted = true;
+                                diag.backoff_active = false;
+                                diag.last_error_code = Some(err.diagnostic_code());
                             }
                             return Err(err);
                         }
                     };
                     let stream_generation = active_stream.stream_generation;
-                    host.streams
-                        .insert(validated.stream_key.clone(), active_stream);
+                    if let Some(old_dead) = host
+                        .streams
+                        .insert(validated.stream_key.clone(), active_stream)
+                    {
+                        let _ = self.stop_stream_loop(old_dead).await;
+                    }
                     self.record_binding_location(validated, &new_sub);
                     Ok(AttachOutcome {
                         exclusive_host_key: validated.exclusive_host_key.clone(),
@@ -2699,6 +2715,8 @@ async fn run_stream_loop(
     let mut conflict_backoff = PollConflictBackoff::default();
     let mut retry_delay = config.initial_retry_backoff;
     let mut burst_pages = 0usize;
+    let mut participant_retry_attempts = 0u32;
+    const MAX_CONSECUTIVE_PARTICIPANT_RETRIES: u32 = 8;
 
     loop {
         if params.cancel.is_cancelled() {
@@ -2812,6 +2830,7 @@ async fn run_stream_loop(
                 committed_cursor = next_cursor;
                 conflict_backoff = PollConflictBackoff::default();
                 retry_delay = config.initial_retry_backoff;
+                participant_retry_attempts = 0;
                 {
                     let mut diag = params.diagnostics.lock().unwrap();
                     diag.committed_batches += 1;
@@ -2833,6 +2852,7 @@ async fn run_stream_loop(
             Ok(StreamCommitOutcome::BackpressurePause { retry_after }) => {
                 // Backpressure: committed_cursor MUST NOT advance.
                 burst_pages = 0;
+                participant_retry_attempts = 0;
                 {
                     let mut diag = params.diagnostics.lock().unwrap();
                     diag.backpressure_pauses += 1;
@@ -2846,10 +2866,22 @@ async fn run_stream_loop(
             }
             Ok(StreamCommitOutcome::RetryParticipantsChanged { retry_after }) => {
                 // Frozen batch participants changed generation or were detached
-                // while in flight: keep committed_cursor unchanged, do not mark
-                // a fault, and re-snapshot active subscribers on the next cycle.
+                // while in flight: keep committed_cursor unchanged, apply bounded
+                // exponential backoff, and halt with a diagnostic code if the
+                // mismatch persists instead of hot-polling indefinitely.
                 burst_pages = 0;
-                let delay = retry_after.unwrap_or(Duration::from_millis(25));
+                participant_retry_attempts = participant_retry_attempts.saturating_add(1);
+                if participant_retry_attempts >= MAX_CONSECUTIVE_PARTICIPANT_RETRIES {
+                    let mut diag = params.diagnostics.lock().unwrap();
+                    diag.halted = true;
+                    diag.backoff_active = false;
+                    diag.last_error_code = Some("PARTICIPANT_SYNC_FAILED");
+                    break;
+                }
+                let base_ms = retry_after.unwrap_or(Duration::from_millis(25)).as_millis() as u64;
+                let exp_ms =
+                    base_ms.saturating_mul(1u64 << (participant_retry_attempts - 1).min(6));
+                let delay = Duration::from_millis(exp_ms).min(config.max_retry_backoff);
                 if sleep_or_cancel(delay, &params.cancel).await {
                     break;
                 }

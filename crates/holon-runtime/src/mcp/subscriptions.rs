@@ -253,6 +253,20 @@ pub(crate) async fn add_subscription(
                     })
                     .await;
             } else {
+                // Replacement attach failed after a generation bump: detach any
+                // stale prior-generation subscriber immediately so the stream
+                // never retries against an orphaned old generation.
+                if ensured.binding.generation > 1 {
+                    let _ = host
+                        .inner
+                        .mcp_host
+                        .exclusive
+                        .remove_subscription_if_generation_at_most(
+                            &binding_id,
+                            ensured.binding.generation - 1,
+                        )
+                        .await;
+                }
                 record_health_degraded(
                     host,
                     agent_id,

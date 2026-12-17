@@ -2904,3 +2904,61 @@ fn hygiene_rejects_nested_intake_filters_and_hyphenated_credential_keys() {
         "invalid_resolve_request"
     );
 }
+
+#[tokio::test]
+async fn generation_fenced_detach_preserves_newer_generation_and_detaches_matching() {
+    let plugin = CountingFakePlugin::new();
+    let tg_sub = ResolvedSourceSubscription {
+        declared_recovery: Some(EventRecoveryMode::Offset),
+        resolved: make_resolve_result(
+            "offset",
+            "api.telegram.org",
+            "telegram_bot",
+            "7700990001",
+            "updates",
+            "sha256:fence-test",
+            json!({}),
+        ),
+    };
+    plugin.plan_resolve("tg-fence", "telegram.bot.updates", tg_sub);
+
+    let store = Arc::new(InMemoryStreamProgressStore::new());
+    let manager = Arc::new(ExclusiveSourceHostManager::new(
+        Arc::new(plugin.clone()),
+        store,
+        Arc::new(AllowAllAuthorizer),
+        fast_config(),
+    ));
+
+    let mut req = attach_req(
+        "binding_fenced",
+        "agent_a",
+        "tg-fence",
+        "telegram-mcp",
+        "telegram.bot.updates",
+        "compat:tg-v1",
+    );
+    req.binding_generation = 2;
+    manager
+        .attach_subscription(req, CancellationToken::new())
+        .await
+        .unwrap();
+
+    // Older Exact or AtMost fence (gen 1) must NOT detach gen 2.
+    let stale_exact = manager
+        .remove_subscription_if_generation("binding_fenced", 1)
+        .await;
+    assert!(!stale_exact.detached);
+    let stale_at_most = manager
+        .remove_subscription_if_generation_at_most("binding_fenced", 1)
+        .await;
+    assert!(!stale_at_most.detached);
+    assert_eq!(plugin.total_active_consumers(), 1);
+
+    // Matching AtMost fence (gen 2) detaches gen 2 cleanly and releases the host.
+    let detached = manager
+        .remove_subscription_if_generation_at_most("binding_fenced", 2)
+        .await;
+    assert!(detached.detached && detached.stream_stopped && detached.host_released);
+    assert_eq!(plugin.total_active_consumers(), 0);
+}
