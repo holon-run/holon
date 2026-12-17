@@ -3114,3 +3114,519 @@ async fn mcp_stdio_package_cli_lifecycle_shared_stdio_parity_offline_restart_upg
     assert_eq!(manual_call["structured_content"]["token_present"], true);
     Ok(())
 }
+
+async fn serve_checked_in_s6_phase1_catalog(
+) -> Result<(String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)> {
+    use axum::response::IntoResponse;
+
+    let billing_manifest = include_bytes!("../connectors/billing/1.0.0/connector.yaml").to_vec();
+    let billing_schema = include_bytes!("../connectors/billing/1.0.0/openapi.yaml").to_vec();
+    let billing_readme = include_bytes!("../connectors/billing/1.0.0/README.md").to_vec();
+    let github_manifest =
+        include_bytes!("../connectors/agentinbox-github-mcp/0.1.0/connector.yaml").to_vec();
+    let github_readme =
+        include_bytes!("../connectors/agentinbox-github-mcp/0.1.0/README.md").to_vec();
+    let email_manifest =
+        include_bytes!("../connectors/agentinbox-email-mcp/0.1.0/connector.yaml").to_vec();
+    let email_readme =
+        include_bytes!("../connectors/agentinbox-email-mcp/0.1.0/README.md").to_vec();
+
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut records = |id: &str, version: &str, list: &[(&str, Vec<u8>)]| -> Vec<Value> {
+        list.iter()
+            .map(|(name, bytes)| {
+                let path = format!("{id}/{version}/{name}");
+                files.insert(format!("/connectors/{path}"), bytes.clone());
+                json!({
+                    "path": path,
+                    "bytes": bytes.len(),
+                    "sha256": sha256_hex(bytes),
+                })
+            })
+            .collect()
+    };
+
+    let billing_files = records(
+        "billing",
+        "1.0.0",
+        &[
+            ("connector.yaml", billing_manifest),
+            ("openapi.yaml", billing_schema),
+            ("README.md", billing_readme),
+        ],
+    );
+    let github_files = records(
+        "agentinbox-github-mcp",
+        "0.1.0",
+        &[
+            ("connector.yaml", github_manifest),
+            ("README.md", github_readme),
+        ],
+    );
+    let email_files = records(
+        "agentinbox-email-mcp",
+        "0.1.0",
+        &[
+            ("connector.yaml", email_manifest),
+            ("README.md", email_readme),
+        ],
+    );
+
+    let index = json!({
+        "schema": 1,
+        "basePath": "/connectors/",
+        "source": {
+            "repo": "holon-run/holon",
+            "ref": "main",
+            "sha": "0".repeat(40),
+        },
+        "connectors": [
+            {
+                "id": "agentinbox-email-mcp",
+                "name": "Email MCP",
+                "summary": "Official read-only IMAP email MCP server.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-email@0.1.0"],
+                    "config": [
+                        {"name": "emailProvider", "type": "enum", "env": "EMAIL_PROVIDER", "required": true, "values": ["imap"], "default": "imap"},
+                        {"name": "imapHost", "type": "string", "env": "EMAIL_IMAP_HOST", "required": true},
+                        {"name": "imapPort", "type": "integer", "env": "EMAIL_IMAP_PORT", "required": false, "default": "993"},
+                        {"name": "mailbox", "type": "string", "env": "EMAIL_MAILBOX", "required": false, "default": "INBOX"},
+                    ],
+                    "credentials": [
+                        {"name": "emailUsername", "sensitive": true, "env": "EMAIL_USERNAME", "required": true},
+                        {"name": "emailPassword", "sensitive": true, "env": "EMAIL_PASSWORD", "required": true},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": email_files,
+                }],
+            },
+            {
+                "id": "agentinbox-github-mcp",
+                "name": "GitHub MCP",
+                "summary": "Official GitHub MCP server.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-github@0.1.0"],
+                    "config": [
+                        {"name": "githubApiUrl", "type": "string", "env": "GITHUB_API_URL", "required": false, "default": "https://api.github.com"},
+                    ],
+                    "credentials": [
+                        {"name": "githubToken", "sensitive": true, "env": "GITHUB_TOKEN", "required": false},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": github_files,
+                }],
+            },
+            {
+                "id": "billing",
+                "name": "Billing",
+                "summary": "Example billing service.",
+                "protocol": "openapi3",
+                "versions": [{
+                    "version": "1.0.0",
+                    "baseUrl": "https://api.billing.example.com",
+                    "auth": {"type": "bearer"},
+                    "requires": {"capabilities": ["http", "openapi3"]},
+                    "description": "README.md",
+                    "files": billing_files,
+                    "operations": [{"method": "GET", "path": "/invoices", "operationId": "listInvoices"}],
+                }],
+            },
+        ],
+    });
+    files.insert(
+        "/connectors/index.json".to_owned(),
+        serde_json::to_vec(&index)?,
+    );
+
+    let files = Arc::new(files);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let req_counter = requests.clone();
+    let app = Router::new().fallback(move |uri: axum::http::Uri| {
+        let files = files.clone();
+        let req_counter = req_counter.clone();
+        async move {
+            req_counter.fetch_add(1, Ordering::SeqCst);
+            match files.get(uri.path()) {
+                Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
+                None => (StatusCode::NOT_FOUND, "not found").into_response(),
+            }
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((format!("http://{addr}"), requests, handle))
+}
+
+#[tokio::test]
+async fn checked_in_github_and_email_presets_cli_discovery_config_preview_validation_and_offline_isolation(
+) -> Result<()> {
+    use holon::config::{write_credential_profile_at, CredentialProfileFile};
+    use std::collections::BTreeMap;
+
+    let _origin_lock = CATALOG_ORIGIN_LOCK.lock().await;
+    let config = fixture_config()?;
+    let home = &config.config().home_dir;
+    let (origin, counter, catalog_handle) = serve_checked_in_s6_phase1_catalog().await?;
+    let previous_origin = std::env::var("HOLON_CONNECTOR_CATALOG_ORIGIN").ok();
+    std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", &origin);
+    struct RestoreOrigin(Option<String>);
+    impl Drop for RestoreOrigin {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("HOLON_CONNECTOR_CATALOG_ORIGIN", v),
+                None => std::env::remove_var("HOLON_CONNECTOR_CATALOG_ORIGIN"),
+            }
+        }
+    }
+    let _restore = RestoreOrigin(previous_origin);
+
+    let gh_secret = "fake-gh-cli-token-5461";
+    let email_user = "fake-reader@example.test";
+    let email_pass = "fake-email-cli-pass-5461";
+    let legacy_basic_pass = "legacy-basic-pass-5461";
+
+    write_credential_profile_at(
+        &credential_store_path(home),
+        "github-cli-cred",
+        CredentialProfileFile {
+            kind: CredentialKind::BearerToken,
+            material: gh_secret.into(),
+            username: None,
+            password: None,
+            fields: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            http_binding: None,
+            oauth: None,
+        },
+    )?;
+    write_credential_profile_at(
+        &credential_store_path(home),
+        "email-basic-legacy",
+        CredentialProfileFile {
+            kind: CredentialKind::ApiKey,
+            material: String::new(),
+            username: Some("legacy-user@example.test".into()),
+            password: Some(legacy_basic_pass.into()),
+            fields: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            http_binding: None,
+            oauth: None,
+        },
+    )?;
+    write_credential_profile_at(
+        &credential_store_path(home),
+        "email-fields-cred",
+        CredentialProfileFile {
+            kind: CredentialKind::ApiKey,
+            material: String::new(),
+            username: None,
+            password: None,
+            fields: BTreeMap::from([
+                ("emailUsername".into(), email_user.into()),
+                ("emailPassword".into(), email_pass.into()),
+            ]),
+            headers: BTreeMap::new(),
+            http_binding: None,
+            oauth: None,
+        },
+    )?;
+
+    let (host, base, server) = spawn_server_with_config(config.config().clone()).await?;
+
+    // Pre-existing legacy manual stdio Email connector (must never be taken over or altered).
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "legacy-email",
+            "--mcp-stdio",
+            "npx",
+            "--arg",
+            "-y",
+            "--arg",
+            "@holon-run/agentinbox-plugin-email",
+            "--credential",
+            "email-basic-legacy",
+            "--env",
+            "EMAIL_PROVIDER=imap",
+            "--env",
+            "EMAIL_USERNAME={{username}}",
+            "--env",
+            "EMAIL_PASSWORD={{password}}",
+        ],
+    )
+    .await?;
+
+    // 1. Catalog discovery returns GitHub, Email, and Billing without duplicates.
+    let catalog = edit(home, &base, &["catalog"]).await?;
+    let ids: Vec<&str> = catalog["connectors"]
+        .as_array()
+        .context("connectors array")?
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["agentinbox-email-mcp", "agentinbox-github-mcp", "billing"]
+    );
+
+    // 2. Install pinned 0.1.0 official MCP definitions + Billing OpenAPI regression.
+    let gh_installed = edit(
+        home,
+        &base,
+        &["install", "agentinbox-github-mcp", "--version", "0.1.0"],
+    )
+    .await?;
+    assert_eq!(gh_installed["protocol"], "mcp");
+    let email_installed = edit(
+        home,
+        &base,
+        &["install", "agentinbox-email-mcp", "--version", "0.1.0"],
+    )
+    .await?;
+    assert_eq!(email_installed["protocol"], "mcp");
+    let billing_installed =
+        edit(home, &base, &["install", "billing", "--version", "1.0.0"]).await?;
+    assert_eq!(billing_installed["protocol"], "openapi3");
+
+    // 3. GitHub: optional credential allows staged configure, preview, and launch approval;
+    // changing credential/config later resets launch approval.
+    let gh_anon = edit(
+        home,
+        &base,
+        &[
+            "add",
+            "github-official",
+            "--package",
+            "agentinbox-github-mcp@0.1.0",
+        ],
+    )
+    .await?;
+    assert_eq!(gh_anon["allow_launch"], false);
+    let gh_preview = edit(home, &base, &["show", "github-official"]).await?;
+    assert_eq!(gh_preview["launch_preview"]["command"], "npx");
+    assert_eq!(
+        gh_preview["launch_preview"]["args"],
+        json!(["-y", "@holon-run/agentinbox-plugin-github@0.1.0"])
+    );
+    assert!(gh_preview["launch_preview"]["execution_warning"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("network"));
+    let gh_approved = edit(home, &base, &["approve-launch", "github-official"]).await?;
+    assert_eq!(gh_approved["allow_launch"], true);
+
+    let gh_updated = edit(
+        home,
+        &base,
+        &[
+            "add",
+            "github-official",
+            "--package",
+            "agentinbox-github-mcp@0.1.0",
+            "--config",
+            "githubApiUrl=http://127.0.0.1:4101",
+            "--credential",
+            "github-cli-cred",
+        ],
+    )
+    .await?;
+    assert_eq!(
+        gh_updated["allow_launch"], false,
+        "updating config/credential must reset prior launch approval"
+    );
+    let gh_updated_show = edit(home, &base, &["show", "github-official"]).await?;
+    let gh_show_json = serde_json::to_string(&gh_updated_show)?;
+    assert!(!gh_show_json.contains(gh_secret));
+    edit(home, &base, &["approve-launch", "github-official"]).await?;
+
+    // 4. Email: staged config rejects non-IMAP / outbound keys, requires imapHost,
+    // rejects basic credential profile, and accepts fields.emailUsername/emailPassword.
+    let bad_provider = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "add",
+            "email-official",
+            "--package",
+            "agentinbox-email-mcp@0.1.0",
+            "--config",
+            "emailProvider=jmap",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!bad_provider.status.success());
+
+    let bad_outbound = cli(
+        home,
+        &[
+            "config",
+            "connector",
+            "add",
+            "email-official",
+            "--package",
+            "agentinbox-email-mcp@0.1.0",
+            "--config",
+            "imapHost=imap.example.test",
+            "--config",
+            "emailOutboundEnabled=true",
+        ],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!bad_outbound.status.success());
+
+    // Partial config missing imapHost saves with allow_launch=false, but approve-launch fails closed.
+    let email_partial = edit(
+        home,
+        &base,
+        &[
+            "add",
+            "email-official",
+            "--package",
+            "agentinbox-email-mcp@0.1.0",
+            "--credential",
+            "email-fields-cred",
+        ],
+    )
+    .await?;
+    assert_eq!(email_partial["allow_launch"], false);
+    let approve_missing_host = cli(
+        home,
+        &["config", "connector", "approve-launch", "email-official"],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!approve_missing_host.status.success());
+
+    // Attaching a legacy Basic profile fails approve-launch (never reads basic).
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "email-official",
+            "--package",
+            "agentinbox-email-mcp@0.1.0",
+            "--config",
+            "imapHost=imap.example.test",
+            "--credential",
+            "email-basic-legacy",
+        ],
+    )
+    .await?;
+    let approve_basic = cli(
+        home,
+        &["config", "connector", "approve-launch", "email-official"],
+        Some(Control::Authenticated(&base)),
+    )
+    .await?;
+    assert!(!approve_basic.status.success());
+    let approve_basic_err = String::from_utf8_lossy(&approve_basic.stderr);
+    assert!(!approve_basic_err.contains(legacy_basic_pass));
+
+    // Complete valid Email config with fields.emailUsername / fields.emailPassword.
+    edit(
+        home,
+        &base,
+        &[
+            "add",
+            "email-official",
+            "--package",
+            "agentinbox-email-mcp@0.1.0",
+            "--config",
+            "emailProvider=imap",
+            "--config",
+            "imapHost=imap.example.test",
+            "--config",
+            "imapPort=993",
+            "--config",
+            "mailbox=INBOX",
+            "--credential",
+            "email-fields-cred",
+        ],
+    )
+    .await?;
+    let email_show = edit(home, &base, &["show", "email-official"]).await?;
+    let email_show_json = serde_json::to_string(&email_show)?;
+    assert!(!email_show_json.contains(email_pass));
+    assert!(!email_show_json.contains(email_user));
+    assert_eq!(email_show["launch_preview"]["command"], "npx");
+    assert_eq!(
+        email_show["launch_preview"]["args"],
+        json!(["-y", "@holon-run/agentinbox-plugin-email@0.1.0"])
+    );
+    let email_approved = edit(home, &base, &["approve-launch", "email-official"]).await?;
+    assert_eq!(email_approved["allow_launch"], true);
+
+    // 5. Offline catalog restart: shut down catalog origin, restart daemon,
+    // verify local definitions load with zero catalog origin requests.
+    catalog_handle.abort();
+    let count_before_offline = counter.load(Ordering::SeqCst);
+    server.abort();
+    drop(host);
+    let restarted_workspace = tempfile::tempdir()?;
+    let mut restarted_cfg = config.config().clone();
+    restarted_cfg.workspace_dir = restarted_workspace.path().to_path_buf();
+    restarted_cfg.stored_config =
+        holon::config::load_persisted_config_at(&home.join("config.json"))?;
+    let (_host2, base2, server2) = spawn_server_with_config(restarted_cfg).await?;
+
+    let installed_offline = edit(home, &base2, &["installed"]).await?;
+    let installed_ids: Vec<&str> = installed_offline["packages"]
+        .as_array()
+        .context("packages array")?
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(installed_ids.contains(&"agentinbox-github-mcp"));
+    assert!(installed_ids.contains(&"agentinbox-email-mcp"));
+    assert!(installed_ids.contains(&"billing"));
+    let email_offline_show = edit(home, &base2, &["show", "email-official"]).await?;
+    assert_eq!(email_offline_show["launch_preview"]["allow_launch"], true);
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        count_before_offline,
+        "offline restart must not contact the catalog origin"
+    );
+
+    // 6. Uninstalling Email package preserves shared credential profile & legacy manual instance.
+    edit(home, &base2, &["remove", "email-official"]).await?;
+    edit(
+        home,
+        &base2,
+        &["uninstall", "agentinbox-email-mcp", "--version", "0.1.0"],
+    )
+    .await?;
+    let creds_text = fs::read_to_string(credential_store_path(home))?;
+    assert!(creds_text.contains("email-fields-cred"));
+    assert!(creds_text.contains("email-basic-legacy"));
+    let legacy_show = edit(home, &base2, &["show", "legacy-email"]).await?;
+    assert_eq!(legacy_show["definition"]["transport"], "stdio");
+    assert_eq!(
+        legacy_show["definition"]["credential_profile"],
+        "email-basic-legacy"
+    );
+
+    server2.abort();
+    Ok(())
+}
