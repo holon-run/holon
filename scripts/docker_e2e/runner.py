@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Callable
 from xml.etree import ElementTree
 
-from .turn_protocol import agent_attribution, agent_binding, turn_settlement
+from .turn_protocol import agent_attribution, agent_binding, rfc3339_seconds, turn_settlement
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -185,7 +185,7 @@ def event_ts_seconds(event: dict[str, Any]) -> float:
         isinstance(ts, str) and bool(ts.strip()),
         f"event envelope is missing ts for tolerance accounting: {event.get('id')}",
     )
-    return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    return rfc3339_seconds(ts).timestamp()
 
 
 def is_retryable_storage_busy_failure(event: dict[str, Any]) -> bool:
@@ -257,7 +257,7 @@ def tolerated_storage_busy_evidence(
     window = 0.0
     timestamps = [record["ts"] for record in records if record.get("ts")]
     if len(timestamps) > 1:
-        parsed = [datetime.fromisoformat(ts.replace("Z", "+00:00")) for ts in timestamps]
+        parsed = [rfc3339_seconds(ts) for ts in timestamps]
         window = (max(parsed) - min(parsed)).total_seconds()
     return {
         "tolerance": {
@@ -5181,10 +5181,7 @@ def require_provider_retry_parking(
     ]
 
     def timestamp(value: str) -> datetime:
-        # Python <3.11 needs an offset and at most microsecond precision.
-        return datetime.fromisoformat(
-            re.sub(r"(\.\d{6})\d+", r"\1", value.replace("Z", "+00:00"))
-        )
+        return rfc3339_seconds(value)
 
     require(
         len(parking) == 1 and parking[0][1].get("reason") == "chain_cooling"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from datetime import datetime
 from typing import Any
 
 
@@ -26,6 +28,25 @@ def agent_attribution(binding: dict[str, Any], agent_id: str) -> dict[str, str] 
     ):
         return attribution
     return None
+
+
+def rfc3339_seconds(value: str) -> datetime:
+    """Parse a Rust `to_rfc3339()` timestamp on Python 3.10 and older.
+
+    Python <3.11 `datetime.fromisoformat` accepts only 3 or 6 fractional
+    digits, while chrono emits nanoseconds and fixtures may use any length;
+    normalize the fraction to exactly 6 digits and the `Z` designator to an
+    explicit offset.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"invalid RFC3339 timestamp: {value!r}")
+    timestamp = value.strip().replace("Z", "+00:00")
+    timestamp = re.sub(
+        r"\.(\d+)(?=[+-]|$)",
+        lambda match: "." + match.group(1)[:6].ljust(6, "0"),
+        timestamp,
+    )
+    return datetime.fromisoformat(timestamp)
 
 
 def turn_settlement(

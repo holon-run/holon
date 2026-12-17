@@ -6,7 +6,7 @@ import re
 from datetime import datetime
 from typing import Any
 
-from .turn_protocol import agent_attribution, agent_binding, turn_settlement
+from .turn_protocol import agent_attribution, agent_binding, rfc3339_seconds, turn_settlement
 
 
 IDENTITY_FIELDS = (
@@ -31,7 +31,7 @@ def rfc3339_order_key(value: str) -> tuple[datetime, int]:
         value,
     )
     require(parts is not None, "invalid RFC3339 timestamp")
-    seconds = datetime.fromisoformat(parts[1] + parts[3].replace("Z", "+00:00"))
+    seconds = rfc3339_seconds(parts[1] + parts[3])
     return seconds, int((parts[2] or "").ljust(9, "0"))
 
 
@@ -216,7 +216,7 @@ def require_live_task_owner(
     )
     if observed_at is not None:
         require(bool(record.get("next_recheck_at")), "live owner lost its recheck deadline")
-        due = datetime.fromisoformat(record["next_recheck_at"].replace("Z", "+00:00"))
+        due = rfc3339_seconds(record["next_recheck_at"])
         require(observed_at >= due, "live owner was not observed beyond its recheck deadline")
     return record["activation_id"]
 
@@ -581,8 +581,8 @@ def recovery_ledger(
     if real_backoff:
         for previous, current, minimum in zip(rows, rows[1:], (60, 120, 240, 480)):
             interval = (
-                datetime.fromisoformat(current["admitted_at"].replace("Z", "+00:00"))
-                - datetime.fromisoformat(previous["admitted_at"].replace("Z", "+00:00"))
+                rfc3339_seconds(current["admitted_at"])
+                - rfc3339_seconds(previous["admitted_at"])
             ).total_seconds()
             require(interval >= minimum,
                     f"production recovery backoff shortened: {interval} < {minimum}")
