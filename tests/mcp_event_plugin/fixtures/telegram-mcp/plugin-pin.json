@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "issue": "holon-run/holon#5477",
+  "packageName": "@holon-run/agentinbox-plugin-telegram",
+  "packageVersion": "0.1.0",
+  "binName": "agentinbox-telegram-mcp",
+  "contractVersion": 1,
+  "consumptionMode": "exclusive_single_consumer",
+  "recoveryMode": "offset",
+  "sourceRepository": "https://github.com/holon-run/agentinbox",
+  "sourceDirectory": "plugins/telegram-mcp",
+  "sourceBranch": "feat/5477-telegram-single-bot-offset",
+  "sourceCommit": "8ec772c607c4e25d0e295b93e380fb8737733312",
+  "buildCommand": "npm ci --ignore-scripts && npm run build --workspace @holon-run/agentinbox-plugin-telegram",
+  "testCommand": "npm run test --workspace @holon-run/agentinbox-plugin-telegram",
+  "holonOverrideEnv": "HOLON_TEST_TELEGRAM_MCP_JS",
+  "presetCoordinationNote": "Aligned with #5461 official npm package name @holon-run/agentinbox-plugin-telegram; Registry protocol and published npm version pin remain owned by #5461/#5509.",
+  "files": {
+    "bot_api.js": "sha256:6f69d8e6b168724b1eba600ab69225c5aa6bd261a8fd3d68010fb3572de348db",
+    "errors.js": "sha256:488bce7fb737a2c46a59dc6440387cf925bdfc078de7f0c4d3abdfd3624c7572",
+    "events.js": "sha256:fcc5968c2328effeb543606300fe262495afad5e543f49cb6bd0645efdabe666",
+    "files.js": "sha256:4fe0e16d029e1f6af475adbde59b5a1e18b439e04f1c39c612feda15243a4e99",
+    "server.js": "sha256:85fa05a2b7b01b5bdcf78c3d282d1eef25b665b459ed45a8d9a3b25377b9a566",
+    "tools.js": "sha256:8ad5bd24ac3a2ba3057eff4cc61d788786bcd80c93ba0bafdca349fa9aaee870"
+  }
+}
