@@ -622,9 +622,9 @@ async fn resolve_installed_feishu_plugin_bin(scratch: &Path) -> Result<PathBuf> 
     // while keeping loopback proxy bypass scoped to this test child.
     use std::os::unix::fs::PermissionsExt;
     let launcher = scratch.join("agentinbox-feishu-mcp");
+    let escaped_bin = installed_bin.to_string_lossy().replace('\'', "'\\''");
     let script = format!(
-        "#!/bin/sh\nexport NO_PROXY='127.0.0.1,localhost'\nexport no_proxy='127.0.0.1,localhost'\nexec '{}' \"$@\"\n",
-        installed_bin.display()
+        "#!/bin/sh\nexport NO_PROXY='127.0.0.1,localhost'\nexport no_proxy='127.0.0.1,localhost'\nexec '{escaped_bin}' \"$@\"\n",
     );
     std::fs::write(&launcher, script)?;
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))?;

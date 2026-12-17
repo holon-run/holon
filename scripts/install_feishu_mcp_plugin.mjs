@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -95,6 +95,29 @@ function runNpm(args, cwd) {
   return result;
 }
 
+function isStrictlyInside(parentDir, candidatePath) {
+  const rel = relative(parentDir, candidatePath);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function assertSafeInstallDir(installDir) {
+  const resolvedDir = resolve(installDir);
+  const allowedRoots = [join(REPO_ROOT, "target"), resolve(tmpdir())];
+  if (process.env.RUNNER_TEMP) {
+    allowedRoots.push(resolve(process.env.RUNNER_TEMP));
+  }
+  const safe = allowedRoots.some((root) => isStrictlyInside(root, resolvedDir));
+  if (!safe) {
+    fail(
+      `refusing to wipe unsafe --install-dir ${resolvedDir}; must be a subdirectory under ${allowedRoots.join(", ")}`,
+    );
+  }
+}
+
+function isTruthyEnv(value) {
+  return /^(1|true|yes)$/i.test(String(value ?? "").trim());
+}
+
 function verifyInstalledPlugin(installDir, pin) {
   const pkgDir = join(installDir, "node_modules", ...pin.packageName.split("/"));
   const installedPkgPath = join(pkgDir, "package.json");
@@ -114,7 +137,8 @@ function verifyInstalledPlugin(installDir, pin) {
   }
   accessSync(binPath, fsConstants.X_OK);
   const resolvedBin = realpathSync(binPath);
-  if (!resolvedBin.startsWith(realpathSync(pkgDir))) {
+  const resolvedPkgDir = realpathSync(pkgDir);
+  if (!isStrictlyInside(resolvedPkgDir, resolvedBin)) {
     fail(`installed binary ${binPath} resolves outside package directory (${resolvedBin})`);
   }
   return binPath;
@@ -177,7 +201,7 @@ function refreshLockfile(pin, pkg) {
 }
 
 function installFromPreverifyTarball(opts, pin) {
-  if (process.env.CI === "true" || opts.writeGithubEnv) {
+  if (isTruthyEnv(process.env.CI) || isTruthyEnv(process.env.GITHUB_ACTIONS) || opts.writeGithubEnv) {
     fail("--preverify-tarball is strictly for local pre-verification and is forbidden in CI");
   }
   if (!existsSync(opts.preverifyTarball)) {
@@ -193,6 +217,7 @@ function installFromPreverifyTarball(opts, pin) {
     fail(`tarball integrity mismatch: expected ${opts.expectedIntegrity}, got ${actualIntegrity}`);
   }
 
+  assertSafeInstallDir(opts.installDir);
   rmSync(opts.installDir, { recursive: true, force: true });
   mkdirSync(opts.installDir, { recursive: true });
   writeFileSync(
@@ -269,6 +294,7 @@ function installFromNpmRegistry(opts, pin, pkg) {
     fail(`package-lock.json integrity mismatch: expected ${pin.integrity}, got ${entry.integrity}`);
   }
 
+  assertSafeInstallDir(opts.installDir);
   rmSync(opts.installDir, { recursive: true, force: true });
   mkdirSync(opts.installDir, { recursive: true });
   copyFileSync(PKG_PATH, join(opts.installDir, "package.json"));
