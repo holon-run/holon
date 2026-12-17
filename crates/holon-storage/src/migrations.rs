@@ -5018,10 +5018,146 @@ BEGIN
 END;
 "#,
     },
+    Migration {
+        version: RETIRED_REDUNDANT_RECEIPTS_CLEANUP_VERSION,
+        name: "cleanup_retired_redundant_receipts",
+        // One-time upgrade cleanup of legacy redundant `input_mutation_receipts`
+        // dual-writes retired from the hot path by #5497. Keeps all control-flow
+        // families, recent (< 24h) `evidence`/`agent_posture` retry windows,
+        // `task_stop_effects` / `dispatch_memory_auto_commands` nonces, deleting
+        // agents, and fail-closed malformed scopes/timestamps.
+        sql: r#"
+WITH protected_nonces AS (
+  SELECT command_nonce AS nonce FROM task_stop_effects
+  UNION
+  SELECT result_nonce AS nonce FROM task_stop_effects WHERE result_nonce IS NOT NULL
+  UNION
+  SELECT CASE
+           WHEN json_valid(intent_json) THEN
+             CASE
+               WHEN json_type(intent_json, '$.result.phase_nonce') = 'text'
+               THEN json_extract(intent_json, '$.result.phase_nonce')
+             END
+         END AS nonce
+  FROM task_stop_effects
+  WHERE CASE
+          WHEN json_valid(intent_json) THEN
+            CASE
+              WHEN json_type(intent_json, '$.result.phase_nonce') = 'text'
+              THEN json_extract(intent_json, '$.result.phase_nonce')
+            END
+        END IS NOT NULL
+  UNION
+  SELECT command_nonce AS nonce FROM dispatch_memory_auto_commands
+  UNION
+  SELECT CASE
+           WHEN json_valid(payload_json) THEN
+             CASE
+               WHEN json_type(payload_json, '$.original_start.command_nonce') = 'text'
+               THEN json_extract(payload_json, '$.original_start.command_nonce')
+             END
+         END AS nonce
+  FROM dispatch_memory_checkpoints
+  WHERE state != 'done'
+    AND CASE
+          WHEN json_valid(payload_json) THEN
+            CASE
+              WHEN json_type(payload_json, '$.original_start.command_nonce') = 'text'
+              THEN json_extract(payload_json, '$.original_start.command_nonce')
+            END
+        END IS NOT NULL
+  UNION
+  SELECT json_extract(member.value, '$.original.command_nonce') AS nonce
+  FROM dispatch_memory_checkpoints AS checkpoint,
+       json_each(
+         CASE
+           WHEN json_valid(checkpoint.payload_json) THEN
+             CASE
+               WHEN json_type(checkpoint.payload_json, '$.obligation.members') = 'object'
+               THEN json_extract(checkpoint.payload_json, '$.obligation.members')
+               ELSE '{}'
+             END
+           ELSE '{}'
+         END
+       ) AS member
+  WHERE checkpoint.state != 'done'
+    AND member.type = 'object'
+    AND COALESCE(json_type(member.value, '$.original.command_nonce'), '') = 'text'
+),
+protected_agents AS (
+  SELECT agent_id FROM agent_identities WHERE status = 'deleting'
+  UNION
+  SELECT agent_id FROM agent_deletion_jobs WHERE status != 'completed'
+  UNION
+  SELECT agent_id FROM dispatch_memory_checkpoints
+  WHERE state != 'done' AND NOT json_valid(payload_json)
+),
+unfinished_dispatch_agents AS (
+  SELECT agent_id FROM dispatch_memory_checkpoints WHERE state != 'done'
+)
+DELETE FROM input_mutation_receipts
+WHERE (
+    family = 'audit'
+    OR (
+      family IN ('evidence', 'agent_posture')
+      AND julianday(committed_at) < julianday('now', '-1 day')
+      AND NOT EXISTS (
+        SELECT 1
+        FROM json_each(
+          CASE
+            WHEN json_valid(scopes_json) THEN
+              CASE
+                WHEN json_type(scopes_json) = 'array' THEN scopes_json
+                ELSE '[]'
+              END
+            ELSE '[]'
+          END
+        ) AS scope_entry
+        WHERE scope_entry.type = 'object'
+          AND COALESCE(json_type(scope_entry.value, '$.agent_id'), '') = 'text'
+          AND json_extract(scope_entry.value, '$.agent_id') IN (SELECT agent_id FROM unfinished_dispatch_agents)
+      )
+    )
+  )
+  AND command_nonce NOT IN (SELECT nonce FROM protected_nonces)
+  AND json_valid(scopes_json)
+  AND CASE
+        WHEN json_valid(scopes_json) THEN json_type(scopes_json) = 'array'
+        ELSE 0
+      END
+  AND json_array_length(
+        CASE
+          WHEN json_valid(scopes_json) THEN
+            CASE
+              WHEN json_type(scopes_json) = 'array' THEN scopes_json
+              ELSE '[]'
+            END
+          ELSE '[]'
+        END
+      ) > 0
+  AND NOT EXISTS (
+    SELECT 1
+    FROM json_each(
+      CASE
+        WHEN json_valid(scopes_json) THEN
+          CASE
+            WHEN json_type(scopes_json) = 'array' THEN scopes_json
+            ELSE '[]'
+          END
+        ELSE '[]'
+      END
+    ) AS scope_entry
+    WHERE scope_entry.type != 'object'
+       OR COALESCE(json_type(scope_entry.value, '$.agent_id'), '') != 'text'
+       OR json_extract(scope_entry.value, '$.agent_id') IN (SELECT agent_id FROM protected_agents)
+  );
+"#,
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
 pub const TRANSCRIPT_TOOL_RESULT_REFS_VERSION: i64 = 144;
+pub const RETIRED_REDUNDANT_RECEIPTS_CLEANUP_VERSION: i64 = 145;
 
 pub const RETIRED_DEAD_LEGACY_TABLES: &[&str] = &[
     "input_evidence_ownership_audit",
@@ -10319,5 +10455,7 @@ mod runtime_backfill_tests;
 mod retired_destructive_operation_tests;
 #[cfg(test)]
 mod retired_outcome_migration_tests;
+#[cfg(test)]
+mod retired_receipt_cleanup_tests;
 #[cfg(test)]
 mod retired_work_item_in_flight_tests;
