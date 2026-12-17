@@ -8,7 +8,7 @@ Explicit model overrides across Holon tools and CLI commands use the canonical r
 provider@endpoint/model
 ```
 
-Examples: `openai@responses/gpt-5.4`, `anthropic@messages/claude-sonnet-4-6`, `google@gemini/gemini-2.5-pro`.
+Examples: `openai@responses/gpt-5.4`, `anthropic@messages/claude-sonnet-4-6`, `gemini@default/gemini-3.5-flash`.
 
 ## Tool Override Discipline
 
