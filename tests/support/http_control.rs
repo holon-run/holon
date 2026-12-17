@@ -8449,6 +8449,9 @@ async fn wait_for_offline_fixture_ready(
 const STATUS_BUSY_DEADLINE: Duration = Duration::from_secs(30);
 
 #[cfg(unix)]
+const CONTROL_STATUS_BUSY_RETRY: Duration = Duration::from_millis(100);
+
+#[cfg(unix)]
 fn is_transient_publication_busy(
     http_status: reqwest::StatusCode,
     body: &serde_json::Value,
@@ -8463,6 +8466,26 @@ fn is_transient_publication_busy(
             body["context"]["operation"].as_str(),
             Some("observer publication" | "child observer publication")
         )
+}
+
+/// Retry predicate for the control-plane runtime status probe. `/api/control/
+/// runtime/status` reads `public_agent_activity_snapshots()` and
+/// `count_needs_attention()`, so the retryable busy signature is matched
+/// without narrowing `context.operation`: the reader-pool and observer
+/// publication paths can produce the same retryable 503 while the daemon is
+/// still settling right after readiness.
+///
+/// Every other response, including a locked, quarantined, or unrelated 503,
+/// must stay visible to the caller unchanged.
+#[cfg(unix)]
+fn is_transient_retryable_status_busy(
+    http_status: reqwest::StatusCode,
+    body: &serde_json::Value,
+) -> bool {
+    http_status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && body["code"] == "runtime_db_busy"
+        && body["retryable"] == true
+        && body["context"]["persistence_certainty"] == "definitely_not_committed"
 }
 
 /// Fetch a status document, retrying only the transient publication-busy
@@ -8491,6 +8514,63 @@ async fn request_status_retrying_transient_busy(
         );
         sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Fetch the control-plane runtime status document with a bounded wall-clock
+/// retry for the transient retryable busy signature.
+///
+/// Only `is_transient_retryable_status_busy` is retried. Any other response
+/// (non-503, `runtime_db_locked`, `runtime_db_quarantined`, 400/401, ...) is
+/// returned unchanged on the first attempt so the caller keeps its own
+/// assertion. When the 30s `STATUS_BUSY_DEADLINE` budget is exhausted, the
+/// final HTTP status and response body are preserved in the error and no
+/// further attempt is made.
+#[cfg(unix)]
+async fn request_control_status_retrying_transient_busy(
+    client: &Client,
+    url: &str,
+    token: &str,
+) -> Result<(reqwest::StatusCode, serde_json::Value)> {
+    use anyhow::ensure;
+    use serde_json::Value;
+
+    let deadline = Instant::now() + STATUS_BUSY_DEADLINE;
+    loop {
+        let response = client.get(url).bearer_auth(token).send().await?;
+        let http_status = response.status();
+        let body: Value = response.json().await?;
+        if !is_transient_retryable_status_busy(http_status, &body) {
+            return Ok((http_status, body));
+        }
+        // Serialize canonically (sorted keys) so the exhausted-budget error
+        // carries a stable, comparable copy of the final response body.
+        let canonical_body = serde_json::to_string(&body)?;
+        ensure!(
+            Instant::now() < deadline,
+            "{url}: HTTP {http_status} persisted transient retryable status busy \
+             after {STATUS_BUSY_DEADLINE:?}: {canonical_body}"
+        );
+        sleep(CONTROL_STATUS_BUSY_RETRY).await;
+    }
+}
+
+/// Read the control-plane runtime status document, returning the final HTTP
+/// status and body unchanged when the probe fails so callers can assert on
+/// both fields.
+#[cfg(unix)]
+async fn read_control_runtime_status(
+    client: &Client,
+    url: &str,
+    token: &str,
+) -> Result<serde_json::Value> {
+    let (http_status, body) =
+        request_control_status_retrying_transient_busy(client, url, token).await?;
+    let canonical_body = serde_json::to_string(&body)?;
+    anyhow::ensure!(
+        http_status.is_success(),
+        "{url}: HTTP {http_status}: {canonical_body}"
+    );
+    Ok(body)
 }
 
 #[cfg(unix)]
@@ -8572,14 +8652,12 @@ pub async fn real_daemon_keeps_explicit_default_selection_across_restarts() -> R
             let check = async {
                 wait_for_offline_fixture_ready(&mut child, &client, &address).await?;
                 let base = format!("http://{address}");
-                let status: Value = client
-                    .get(format!("{base}/api/control/runtime/status"))
-                    .bearer_auth(TOKEN)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
+                let status: Value = read_control_runtime_status(
+                    &client,
+                    &format!("{base}/api/control/runtime/status"),
+                    TOKEN,
+                )
+                .await?;
                 ensure!(status["healthy"] == true, "management not ready: {status}");
                 let (default_status, default_body) = request_status_retrying_transient_busy(
                     &client,
@@ -9391,6 +9469,179 @@ pub async fn offline_daemon_shutdown_rejects_child_exit_timeout_and_nonzero_exit
             "timed-out child should have been killed and reaped for cleanup"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn start_request_status_stub_server(
+    responses: Vec<(axum::http::StatusCode, &'static str)>,
+    expected_token: &'static str,
+) -> Result<(
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+)> {
+    use axum::{http::HeaderMap, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let route_hits = hits.clone();
+    let responses = Arc::new(responses);
+    let app = Router::new().route(
+        "/api/control/runtime/status",
+        get(move |headers: HeaderMap| {
+            let route_hits = route_hits.clone();
+            let responses = responses.clone();
+            async move {
+                let index = route_hits.fetch_add(1, Ordering::SeqCst);
+                let expected = format!("Bearer {expected_token}");
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok());
+                assert_eq!(auth, Some(expected.as_str()));
+                let (status, body) = responses
+                    .get(index)
+                    .copied()
+                    .unwrap_or_else(|| *responses.last().expect("at least one response"));
+                (status, body)
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?.to_string();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("runtime status stub server");
+    });
+    Ok((address, hits, server))
+}
+
+/// Focused fixture for the bounded retry added to the
+/// `/api/control/runtime/status` probe in
+/// `real_daemon_keeps_explicit_default_selection_across_restarts` (#5531).
+///
+/// It pins the three paths the probe must support: a transient retryable 503
+/// that resolves to success, a persistent retryable 503 that exhausts the
+/// wall-clock budget while keeping the final status and body, and a
+/// non-retryable response that must fail immediately without another attempt.
+#[cfg(unix)]
+pub async fn control_runtime_status_probe_retries_transient_busy_only() -> Result<()> {
+    use axum::http::StatusCode;
+    use serde_json::Value;
+    use std::sync::atomic::Ordering;
+
+    const TOKEN: &str = "fixture-control-token";
+    const BUSY_BODY: &str = r#"{"code":"runtime_db_busy","retryable":true,"context":{"persistence_certainty":"definitely_not_committed","operation":"unknown"}}"#;
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+
+    // Subcase 1: a transient retryable 503 resolves to a healthy status, and
+    // the probe still returns the body for the caller's `healthy` assertion.
+    {
+        let (address, hits, server) = start_request_status_stub_server(
+            vec![
+                (StatusCode::SERVICE_UNAVAILABLE, BUSY_BODY),
+                (StatusCode::OK, r#"{"healthy":true}"#),
+            ],
+            TOKEN,
+        )
+        .await?;
+        let body = read_control_runtime_status(
+            &client,
+            &format!("http://{address}/api/control/runtime/status"),
+            TOKEN,
+        )
+        .await?;
+        assert_eq!(body["healthy"], true);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    // Subcase 2: a persistent retryable 503 exhausts the budget; the error
+    // keeps the final HTTP status and response body, and no attempt is made
+    // once the 30s wall-clock deadline has passed.
+    {
+        let (address, hits, server) = start_request_status_stub_server(
+            vec![(StatusCode::SERVICE_UNAVAILABLE, BUSY_BODY)],
+            TOKEN,
+        )
+        .await?;
+        let started = Instant::now();
+        let err = read_control_runtime_status(
+            &client,
+            &format!("http://{address}/api/control/runtime/status"),
+            TOKEN,
+        )
+        .await
+        .expect_err("persistent retryable busy must exhaust the budget");
+        let elapsed = started.elapsed();
+        let message = format!("{err:#}");
+        let busy: Value = serde_json::from_str(BUSY_BODY)?;
+        let expected_body = serde_json::to_string(&busy)?;
+        assert!(
+            message.contains("HTTP 503") && message.contains(&expected_body),
+            "exhausted budget error must keep final status and body, got: {message}"
+        );
+        assert!(
+            elapsed >= STATUS_BUSY_DEADLINE
+                && elapsed < STATUS_BUSY_DEADLINE + Duration::from_secs(5),
+            "retry budget should run to the 30s wall-clock deadline, took {elapsed:?}"
+        );
+        let attempts = hits.load(Ordering::SeqCst);
+        assert!(
+            attempts >= 2 && attempts <= 400,
+            "expected bounded retries within the deadline, got {attempts} attempts"
+        );
+        server.abort();
+    }
+
+    // Subcase 3: a non-retryable response (400, or a locked/quarantined 503)
+    // is returned unchanged after one attempt so the caller can assert on it.
+    for (case, status, body) in [
+        (
+            "bad-request",
+            StatusCode::BAD_REQUEST,
+            r#"{"code":"request_body_rejected"}"#,
+        ),
+        (
+            "runtime-db-locked",
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"code":"runtime_db_locked","retryable":false,"context":{"persistence_certainty":"unknown"}}"#,
+        ),
+        (
+            "runtime-db-quarantined",
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"code":"runtime_db_quarantined","retryable":false,"context":{"persistence_certainty":"unknown"}}"#,
+        ),
+    ] {
+        let (address, hits, server) =
+            start_request_status_stub_server(vec![(status, body)], TOKEN).await?;
+        let err = read_control_runtime_status(
+            &client,
+            &format!("http://{address}/api/control/runtime/status"),
+            TOKEN,
+        )
+        .await
+        .expect_err(&format!(
+            "{case}: non-retryable response must fail the probe"
+        ));
+        let message = format!("{err:#}");
+        let expected_body = serde_json::to_string(&serde_json::from_str::<Value>(body)?)?;
+        assert!(
+            message.contains(&format!("HTTP {status}")) && message.contains(&expected_body),
+            "{case}: expected final status and body in error, got: {message}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "{case}: non-retryable response must not be retried"
+        );
         server.abort();
     }
 

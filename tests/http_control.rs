@@ -117,6 +117,7 @@ http_async_tests!(
     offline_daemon_shutdown_rejects_error_http_status,
     offline_daemon_shutdown_rejects_malformed_or_negative_receipt,
     offline_daemon_shutdown_rejects_child_exit_timeout_and_nonzero_exit,
+    control_runtime_status_probe_retries_transient_busy_only,
     real_daemon_keeps_explicit_default_selection_across_restarts,
     real_daemon_offline_queue_schema_damage_fails_before_listening,
     real_daemon_offline_queue_schema_damage_fails_without_resolved_default,
