@@ -780,8 +780,9 @@ fn standalone_source_ack_carries_one_metadata_task_delta_and_original_receipt_re
         "standalone-source"
     );
     let revision = delta.revision;
-    let InputMutationExecution::Replayed {
-        receipt: replay, ..
+    let InputMutationExecution::Committed {
+        value: replay,
+        receipt: replay_receipt,
     } = db
         .evidence()
         .commit_prepared_input_evidence_with_task_budget(
@@ -793,16 +794,33 @@ fn standalone_source_ack_carries_one_metadata_task_delta_and_original_receipt_re
             None,
         )?
     else {
-        panic!("original whole receipt must replay")
+        panic!("receiptless Source ACK re-commit must succeed as an idempotent no-op")
     };
-    assert_eq!(receipt, replay);
+    assert!(!replay_receipt.outcome.applied);
+    assert_eq!(replay_receipt.outcome.result, receipt.outcome.result);
+    assert_eq!(
+        db.transaction(|tx| Ok(tx.query_row(
+            "SELECT COUNT(*) FROM input_mutation_receipts",
+            [],
+            |row| row.get::<_, u64>(0),
+        )?))?,
+        0
+    );
+    // Receiptless re-acknowledgement advances the canonical Message evidence
+    // revision, so Task coverage refreshes without publishing new Task records.
+    let replayed_delta = replay
+        .task_delta
+        .as_ref()
+        .context("receiptless Source ACK re-commit omitted Task coverage delta")?;
+    assert!(replayed_delta.records.is_empty() && replayed_delta.stop_records.is_empty());
+    assert_eq!(replayed_delta.revision, revision + 1);
     assert_eq!(
         db.transaction(
             |tx| Ok(super::super::loader::current_coverage(tx, &scope())?
                 .unwrap()
                 .revision)
         )?,
-        revision
+        revision + 1
     );
     drop((ack, before, after, captured, original, original_capture));
     Ok(())
@@ -860,8 +878,8 @@ fn standalone_source_ack_receipt_failure_rolls_back_message_and_task_heads() -> 
         .require_current()?;
         Ok(super::super::loader::current_coverage(tx, &scope())?.unwrap())
     })?;
-    db.connection()?.execute_batch("CREATE TRIGGER original_source_receipt_fault BEFORE INSERT ON input_mutation_receipts BEGIN SELECT RAISE(ABORT,'original source whole receipt failure'); END;")?;
-    let prepared = prepared_source("rolled-back-standalone", "rolled-back-standalone-command")?;
+    let prepared = prepared_source("rolled-back-standalone", "rolled-back-standalone-command")?
+        .with_fault_for_test(crate::runtime_db::transitions::TransitionFaultPoint::BeforeCommit);
     let error = db
         .evidence()
         .commit_prepared_input_evidence_with_task_budget(
@@ -874,9 +892,10 @@ fn standalone_source_ack_receipt_failure_rolls_back_message_and_task_heads() -> 
         )
         .err()
         .context("whole receipt fault did not abort original TX")?;
-    assert!(error
-        .to_string()
-        .contains("original source whole receipt failure"));
+    assert!(
+        format!("{error:#}").contains("injected runtime transition fault at BeforeCommit"),
+        "{error:#}"
+    );
     db.transaction(|tx| {
         assert_eq!(
             super::super::loader::current_coverage(tx, &scope())?.unwrap(),

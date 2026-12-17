@@ -472,8 +472,9 @@ fn direct_and_resumed_upgrades_match_standalone_reclaim() -> Result<()> {
         db.execute_batch("PRAGMA foreign_keys=ON")?;
         Ok(db)
     };
+    let pre_retirement = crate::runtime_db::migrations::DEAD_LEGACY_TABLES_RETIREMENT_VERSION - 1;
     let mut reference = copy("reference")?;
-    migrate_through(&mut reference, 133)?;
+    migrate_through(&mut reference, pre_retirement)?;
     let expected = ownership_snapshot(&reference)?;
     for version in 129..=132 {
         let mut db = copy(&format!("from-{version}"))?;
@@ -486,8 +487,17 @@ fn direct_and_resumed_upgrades_match_standalone_reclaim() -> Result<()> {
                 BEGIN SELECT RAISE(ABORT,'transient v132 tombstone'); END;",
             )?;
         }
-        crate::runtime_db::migrations::migrate(&mut db)?;
+        crate::runtime_db::migrations::migrate_to_version(&mut db, pre_retirement)?;
         assert_eq!(ownership_snapshot(&db)?, expected, "from v{version}");
+        crate::runtime_db::migrations::migrate(&mut db)?;
+        for table in crate::runtime_db::migrations::RETIRED_DEAD_LEGACY_TABLES {
+            let present: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                [table],
+                |row| row.get(0),
+            )?;
+            assert!(!present, "from v{version}: {table} must be retired");
+        }
         assert_eq!(ledger(&db)?, 1);
         assert_eq!(retirement(&db)?, retirement(&reference)?);
     }

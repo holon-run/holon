@@ -249,6 +249,24 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
     migrate_observed(connection).map(|_| ())
 }
 
+#[cfg(test)]
+pub(super) fn migrate_to_version(connection: &mut Connection, target: i64) -> Result<()> {
+    let current = migrations::current_schema_version(connection)?;
+    let mut pass = EvidencePass {
+        consolidate: true,
+        ..Default::default()
+    };
+    for migration in MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version > current && migration.version <= target)
+    {
+        migrations::apply_migration(connection, migration, |tx, step| {
+            apply_runtime_backfill(tx, step, &mut pass)
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) fn migrate_observed(
     connection: &mut Connection,
 ) -> Result<migrations::MigrationRunSummary> {

@@ -790,7 +790,9 @@ fn abort_fences_late_terminal_even_when_producer_rebases_its_state() -> Result<(
         f.queue("original-source")?.status,
         QueueEntryStatus::Dequeued
     );
-    assert_eq!(f.count("input_mutation_receipts")?, 2);
+    // Turn qualification is a receiptless Evidence command; only the abort
+    // transition persists a receipt.
+    assert_eq!(f.count("input_mutation_receipts")?, 1);
     Ok(())
 }
 
@@ -919,7 +921,9 @@ fn abort_ack_fences_a_prepared_late_completion_from_restoring_running_state() ->
         "{error:#}"
     );
     assert_eq!(f.state()?, stopped);
-    assert_eq!(f.count("input_mutation_receipts")?, 2);
+    // Turn qualification is a receiptless Evidence command; only the abort
+    // transition persists a receipt.
+    assert_eq!(f.count("input_mutation_receipts")?, 1);
     assert_eq!(f.count("current_run_abort_intents")?, 1);
     assert!(f
         .db()
