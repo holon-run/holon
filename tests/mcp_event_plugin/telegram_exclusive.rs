@@ -51,6 +51,7 @@ struct MockTelegramBotApi {
     /// Ordered call log for `getMe`, `getUpdates`, `sendMessage`, etc.
     calls: Arc<Mutex<Vec<BotApiCall>>>,
     in_flight_get_updates: Arc<AtomicUsize>,
+    completed_get_updates: Arc<AtomicUsize>,
     max_concurrent_get_updates: Arc<AtomicUsize>,
     get_updates_delay_ms: u64,
 }
@@ -65,6 +66,7 @@ impl MockTelegramBotApi {
             scripted_get_updates: Arc::new(Mutex::new(VecDeque::new())),
             calls: Arc::new(Mutex::new(Vec::new())),
             in_flight_get_updates: Arc::new(AtomicUsize::new(0)),
+            completed_get_updates: Arc::new(AtomicUsize::new(0)),
             max_concurrent_get_updates: Arc::new(AtomicUsize::new(0)),
             get_updates_delay_ms: 15,
         }
@@ -109,6 +111,10 @@ impl MockTelegramBotApi {
 
     fn max_concurrent_get_updates(&self) -> usize {
         self.max_concurrent_get_updates.load(Ordering::SeqCst)
+    }
+
+    fn completed_get_updates(&self) -> usize {
+        self.completed_get_updates.load(Ordering::SeqCst)
     }
 
     fn queue_update_ids(&self) -> Vec<u64> {
@@ -261,6 +267,7 @@ async fn handle_mock_telegram_api(
         };
 
         state.in_flight_get_updates.fetch_sub(1, Ordering::SeqCst);
+        state.completed_get_updates.fetch_add(1, Ordering::SeqCst);
         return response;
     }
 
@@ -439,6 +446,17 @@ where
     .map_err(|_| anyhow::anyhow!("timed out waiting for: {label}"))?
 }
 
+async fn tg_wait_for_fresh_idle_cycle(mock: &MockTelegramBotApi, label: &str) -> Result<()> {
+    // Wait for two completed getUpdates calls so any collect already in flight with a prior
+    // participant snapshot finishes AND a fresh cycle with the updated subscribers completes
+    // before the test enqueues new updates.
+    let before = mock.completed_get_updates();
+    tg_wait_until(label, || async {
+        Ok(mock.completed_get_updates() >= before + 2)
+    })
+    .await
+}
+
 async fn tg_wait_for_event_count(
     host: &RuntimeHost,
     agent: &str,
@@ -615,12 +633,8 @@ async fn telegram_real_plugin_aliases_chats_filter_change_no_match_pause_and_res
         "expected source conflict error, got: {conflict_err}"
     );
 
-    // Wait for at least one idle getUpdates poll after all 3 subscriptions attached.
-    let polls_before = mock.get_updates_calls().len();
-    tg_wait_until("single poller active after alias attachments", || async {
-        Ok(mock.get_updates_calls().len() > polls_before)
-    })
-    .await?;
+    // Wait for a fresh idle getUpdates cycle after all 3 subscriptions attached.
+    tg_wait_for_fresh_idle_cycle(&mock, "single poller active after alias attachments").await?;
 
     // Verify exactly ONE exclusive Source Host and ONE stream shared across aliases, with
     // verified upstream host + bot ID (no alias, no token, no chat ID).
@@ -714,11 +728,7 @@ async fn telegram_real_plugin_aliases_chats_filter_change_no_match_pause_and_res
             },
         )
         .await?;
-    let polls_after_filter = mock.get_updates_calls().len();
-    tg_wait_until("poller settled after filter change", || async {
-        Ok(mock.get_updates_calls().len() > polls_after_filter)
-    })
-    .await?;
+    tg_wait_for_fresh_idle_cycle(&mock, "poller settled after filter change").await?;
 
     mock.enqueue_update(update_message(
         9004,
@@ -761,11 +771,7 @@ async fn telegram_real_plugin_aliases_chats_filter_change_no_match_pause_and_res
         .mcp_pause_subscription(TG_AGENT_A, &sub_a2.binding_id)
         .await?;
     assert_eq!(paused_a.status, BindingStatus::Paused);
-    let polls_after_pause_a = mock.get_updates_calls().len();
-    tg_wait_until("collector observed idle poll after A paused", || async {
-        Ok(mock.get_updates_calls().len() > polls_after_pause_a)
-    })
-    .await?;
+    tg_wait_for_fresh_idle_cycle(&mock, "collector observed idle poll after A paused").await?;
     mock.enqueue_update(update_edited_message(
         9006,
         -1001,
@@ -983,12 +989,8 @@ async fn telegram_real_plugin_pre_commit_failure_post_commit_restart_and_full_ta
         )
         .await?;
 
-    let polls_idle = mock.get_updates_calls().len();
-    tg_wait_until(
-        "poller observed idle cycle before fault injection",
-        || async { Ok(mock.get_updates_calls().len() > polls_idle) },
-    )
-    .await?;
+    tg_wait_for_fresh_idle_cycle(&mock, "poller observed idle cycle before fault injection")
+        .await?;
 
     // 1) Inject a real SQLite pre-commit transaction failure on `inbox_source_events`!
     let inbox_db_path = config.runtime_db_path().with_file_name("inbox.db");
@@ -1266,6 +1268,10 @@ async fn telegram_real_plugin_409_conflict_backoff_recovery_and_expired_retentio
             },
         )
         .await?;
+
+    // Wait for a fresh idle cycle after both A and B attached so 7001 cannot be consumed by an
+    // earlier in-flight collect whose frozen participant snapshot included only A.
+    tg_wait_for_fresh_idle_cycle(&mock, "poller settled with both A and B before 7001").await?;
 
     // Commit initial update 7001 so a valid cursor exists before 409 conflict.
     mock.enqueue_update(update_message(7001, -1001, "supergroup", "before 409"));
