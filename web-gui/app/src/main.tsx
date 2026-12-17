@@ -4,6 +4,7 @@ import ReactDOM from "react-dom/client";
 import { I18nProvider } from "./i18n";
 import { ClipboardProvider } from "./components/ClipboardProvider";
 import { App } from "./app/App";
+import "katex/dist/katex.min.css";
 import "./styles/tokens.css";
 import "./styles/global.css";
 import "./styles/workspace-pages.css";
