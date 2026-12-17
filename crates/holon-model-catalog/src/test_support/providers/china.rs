@@ -194,6 +194,26 @@ pub(super) fn route_definitions() -> Vec<BuiltInModelRouteDefinition> {
             definition
         }),
     );
+    // 2026-12-18: the official DeepSeek V4.1 Flash page and the
+    // Anthropic-compatible Messages list (updated 2026-12-15) confirm
+    // `deepseek-v4.1-flash-1214` on the Beijing general API, with a 393,216
+    // output ceiling. The shared model entry is scoped to the Beijing Token
+    // Plan (384,000), so the default route records its own advisory ceiling
+    // and description instead of inheriting the plan value. Shared context and
+    // capability facts match both endpoints.
+    definitions.push(BuiltInModelRouteDefinition {
+        legacy_provider: provider_id("dashscope"),
+        model_ref: ModelRef::new(provider_id("dashscope"), "deepseek-v4.1-flash-1214"),
+        endpoint: ProviderEndpointId::parse("default").expect("valid endpoint"),
+        policy: BuiltInModelRoutePolicy {
+            description: Some(
+                "DashScope Beijing general Anthropic-compatible API DeepSeek V4.1 Flash 1214; 393,216 output ceiling reviewed from the official model page. The shared entry's 384,000 Beijing Token Plan ceiling does not apply here."
+                    .into(),
+            ),
+            max_output_tokens_upper_limit: Some(Some(393_216)),
+            ..BuiltInModelRoutePolicy::default()
+        },
+    });
     definitions.extend(
         [
             "qwen3.7-plus",

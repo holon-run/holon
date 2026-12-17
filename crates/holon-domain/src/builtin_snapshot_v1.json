@@ -8730,6 +8730,17 @@
       }
     },
     {
+      "route_ref": "dashscope@default/deepseek-v4.1-flash-1214",
+      "policy": {
+        "display_name": null,
+        "description": "DashScope Beijing general Anthropic-compatible API DeepSeek V4.1 Flash 1214; 393,216 output ceiling reviewed from the official model page. The shared entry's 384,000 Beijing Token Plan ceiling does not apply here.",
+        "effective_context_window_percent": null,
+        "max_output_tokens_upper_limit": 393216,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "dashscope@default/glm-4.7",
       "policy": {
         "display_name": null,

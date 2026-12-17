@@ -9,6 +9,65 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-18: endpoint review
+
+- DashScope's [DeepSeek V4.1 Flash page](https://help.aliyun.com/zh/model-studio/deepseek-v4-1-flash)
+  confirms the Beijing general API supports Chat Completions, Responses and
+  Anthropic Messages for `deepseek-v4.1-flash-1214` with 1,000,000 context,
+  393,216 maximum output, reasoning, text and image input, tool calling,
+  structured output, web search and implicit caching. The
+  [Anthropic-compatible Messages page](https://www.alibabacloud.com/help/en/model-studio/anthropic-api-messages)
+  (updated December 15, 2026) now lists the model, closing the protocol-evidence
+  gap recorded on December 17. Add `dashscope@default/deepseek-v4.1-flash-1214`
+  with its own 393,216 output ceiling and description; the shared canonical
+  entry's 384,000 ceiling stays scoped to the Beijing Token Plan. Keep
+  `dashscope@coding-plan` and `@coding-plan-intl` unregistered. The undated
+  `deepseek-v4.1-flash` alias currently maps to `1017` and is expected to
+  switch to `1214` on December 22; recheck on that date.
+- `dashscope@default/glm-5.2-fast-preview` stays deferred: the updated
+  Anthropic-compatible Messages page still lists only `glm-5.3`, `glm-5.2`,
+  `glm-5.1`, and `glm-5`, and that protocol does not support
+  `reasoning_effort`.
+- xAI [release notes](https://docs.x.ai/developers/release-notes) repeat the
+  November 2, 2026 retirement of `grok-imagine-image-quality`; requests to the
+  slug are still served by `grok-imagine-image-2.0` with `quality: "low"` and
+  unchanged request and response shapes. Keep the reviewed compatibility alias
+  `xai@default/grok-imagine-image-quality`; the missing upstream record is not
+  removal evidence while the redirect remains live.
+- OpenAI's [deprecations page](https://platform.openai.com/docs/deprecations)
+  marks `gpt-image-2` Deprecated since November 10, 2026 with a February 10,
+  2027 shutdown and `gpt-image-2.6-sunburst`/`-flare` replacements. Keep
+  `openai@default/gpt-image-2` and recheck before the shutdown date; the
+  Images route's text capacity stays not applicable.
+- Moonshot's [model list](https://platform.kimi.ai/docs/models) still serves
+  `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` and `kimi-k3`, and marks
+  `kimi-k2.6`, `kimi-k2.7-code` and `kimi-k2.7-code-highspeed` deprecated
+  without an exact shutdown date (expected in late December 2026 for existing
+  accounts). Keep the three `moonshot@default` routes and recheck before year
+  end. Do not add `kimi-k3.1-pro` routes this round: the API keeps a 131,072
+  default generation budget against a 1,048,576 ceiling, and its controls are
+  not a subscription contract.
+- OpenCode's Go discovery listing adds `deepseek-v4.1-flash-fast` (Go and Zen)
+  and `muse-ember-1.1` (Go only). Membership is runtime discovery; a reviewed
+  translation opt-in registers both `@default` and `@messages` shells, so hold
+  both additions until a single-endpoint translation review exists. Do not add
+  Zen-only variants.
+- Kimi Code's `k3` and `k3-256k` stay through the scheduled December 18, 20:00
+  Beijing time (12:00 UTC) removal; this review predates it. Recheck at that
+  time.
+- The pinned refresh drafted 13 supplement entries (macaron international
+  variants, OpenAI healthcare variants, `gemini-4-argon`, Volcengine
+  `glm-5-4-261123` and `kimi-k3-1-pro-261024`); all repeat previously declined
+  candidates and are declined again. The `openai/gpt-realtime-2.1`
+  MissingUpstream removal is rejected an eighth time: the official OpenAI
+  model index and model docs still list `gpt-realtime-2.1` and
+  `gpt-realtime-2.1-mini`. Retained-entry drift is declined without independent
+  official evidence. Rechecked Volcengine, Tencent TokenHub/Token Plan,
+  MiniMax, StepFun, Qianfan, Xiaomi (SPA documentation only), SiliconFlow,
+  Chutes (decline the third-party UNCENSORED-TEE variant), Novita, OpenRouter,
+  Vercel, GitHub Copilot (runtime discovery) and DeepSeek platform legacy
+  aliases: no additional confirmed route changes.
+
 ## 2026-12-17: endpoint review
 
 - Volcengine's [model list](https://ark.volcengine.com/region:cn-beijing/docs/model-list.md),
