@@ -81,12 +81,22 @@ impl RuntimeHost {
     /// without blocking foreground readers or writers.
     const RUNTIME_DB_WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
+    /// Short catch-up backoff between bounded retention batches while an
+    /// enabled policy still has remaining expired backlog to drain.
+    const RUNTIME_DB_RETENTION_CATCHUP_INTERVAL: Duration = Duration::from_secs(5);
+
+    /// Maximum consecutive zero-delete cursor-advance catch-up passes before
+    /// falling back to `interval_hours`, preventing a permanently protected
+    /// prefix from waking every few seconds indefinitely.
+    const MAX_ZERO_DELETE_CATCHUP_PASSES: u32 = 16;
+
     async fn run_daemon_runtime_db_retention(self) {
         let mut next_wal_checkpoint = tokio::time::Instant::now();
         // Retention keeps its own deadline so the shorter WAL checkpoint
         // cadence cannot silently raise the retention pass frequency above
         // the configured interval.
         let mut next_retention_pass = tokio::time::Instant::now();
+        let mut zero_delete_catchup_passes = 0_u32;
         loop {
             if self.inner.daemon_retention_token.is_cancelled() {
                 break;
@@ -123,6 +133,27 @@ impl RuntimeHost {
                     .await;
                 match result {
                     Ok(report) => {
+                        let catchup = if report.has_more_backlog() {
+                            if report.total_deleted_rows() > 0 {
+                                zero_delete_catchup_passes = 0;
+                                true
+                            } else if zero_delete_catchup_passes
+                                < Self::MAX_ZERO_DELETE_CATCHUP_PASSES
+                            {
+                                zero_delete_catchup_passes += 1;
+                                true
+                            } else {
+                                zero_delete_catchup_passes = 0;
+                                false
+                            }
+                        } else {
+                            zero_delete_catchup_passes = 0;
+                            false
+                        };
+                        if catchup {
+                            next_retention_pass = tokio::time::Instant::now()
+                                + Self::RUNTIME_DB_RETENTION_CATCHUP_INTERVAL.min(retention_round);
+                        }
                         tracing::info!(
                             audit_deleted = report.audit_events.deleted_rows,
                             transcript_deleted = report.transcript_entries.deleted_rows,
@@ -133,12 +164,14 @@ impl RuntimeHost {
                                 report.conversation_source_revisions.deleted_rows,
                             model_request_deleted = report.model_requests.deleted_rows,
                             queue_deleted = report.queue_entries.deleted_rows,
+                            catchup_scheduled = catchup,
                             elapsed_ms = report.elapsed_ms,
                             freelist_pages = report.freelist_pages_after,
                             "daemon runtime db retention pass completed"
                         );
                     }
                     Err(error) => {
+                        zero_delete_catchup_passes = 0;
                         tracing::warn!(
                             error = %error,
                             "daemon runtime db retention pass failed"

@@ -743,8 +743,8 @@ pub fn config_schema() -> Vec<ConfigSchemaEntry> {
         ConfigSchemaEntry {
             key: "runtime.retention.enabled",
             kind: "boolean",
-            description: "Enable bounded runtime SQLite retention. Enabled by default; set false to opt out.",
-            default: json!(true),
+            description: "Enable bounded runtime SQLite retention. Disabled unless explicitly configured.",
+            default: json!(false),
             allowed_values: vec!["true", "false"],
         },
         ConfigSchemaEntry {

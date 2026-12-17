@@ -3428,6 +3428,7 @@ kind = "none"
 fn runtime_retention_usage_ledger_keys_round_trip_defaults_and_bounds() {
     let mut config = HolonConfigFile::default();
     let defaults = resolve_runtime_db_retention_policy(&config).unwrap();
+    assert!(!defaults.enabled);
     assert_eq!(defaults.usage_attempts_days, 400);
     assert_eq!(defaults.usage_attempts_min_rows, 20_000);
     assert_eq!(

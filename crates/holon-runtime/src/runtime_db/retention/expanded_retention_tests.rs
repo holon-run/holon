@@ -11,7 +11,8 @@ use crate::{
     },
     types::{
         AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility,
-        TurnRecord, TurnTerminalKind, TurnTerminalSummary,
+        AuthorityClass, ToolExecutionRecord, ToolExecutionStatus, ToolResultData, ToolResultRef,
+        TranscriptEntry, TranscriptEntryKind, TurnRecord, TurnTerminalKind, TurnTerminalSummary,
     },
 };
 use holon_domain::conversation::{DetailCoverage, DetailCoverageReason};
@@ -52,9 +53,8 @@ fn aggressive_policy() -> RuntimeDbRetentionPolicy {
 }
 
 #[test]
-fn default_policy_is_enabled_and_prunes_receipts_models_sources_and_terminal_queues() -> Result<()>
-{
-    assert!(RuntimeDbRetentionPolicy::default().enabled);
+fn default_policy_is_opt_in_and_explicit_enablement_prunes_operational_tables() -> Result<()> {
+    assert!(!RuntimeDbRetentionPolicy::default().enabled);
 
     let (_dir, db) = test_db()?;
     let now = Utc::now();
@@ -262,5 +262,314 @@ fn default_policy_is_enabled_and_prunes_receipts_models_sources_and_terminal_que
         )
     })?;
     assert!(rev >= holon_domain::MAX_EVENT_STREAM_WINDOW as i64 + 101);
+    Ok(())
+}
+
+#[test]
+fn large_backlog_batches_early_stop_advance_cursors_and_preserve_indexed_tool_result_roots(
+) -> Result<()> {
+    let (_dir, db) = test_db()?;
+    let identity_b = AgentIdentityRecord::new(
+        "agent-b",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    db.transaction(|tx| upsert_agent_identity_tx(tx, &identity_b))?;
+
+    let now = Utc::now();
+    let old = now - Duration::days(60);
+    let old_ts = timestamp(old);
+    let recent = now - Duration::days(1);
+    let floor = holon_domain::MAX_EVENT_STREAM_WINDOW;
+
+    db.transaction(|tx| {
+        // Seed old completed turns outside the 64-turn tail plus 65 recent completed turns.
+        for (turn_id, idx) in [("turn-old-same", 1_u64), ("turn-old-turnless", 2_u64)] {
+            let mut t = TurnRecord::new("agent-a", turn_id, idx);
+            t.created_at = old;
+            t.terminal = Some(TurnTerminalSummary {
+                kind: TurnTerminalKind::Interrupted,
+                reason: None,
+                no_brief_reason: None,
+                completed_at: old + Duration::seconds(30),
+                duration_ms: 30_000,
+            });
+            upsert_turn_record_tx(tx, &t)?;
+        }
+        for idx in 0..65_u64 {
+            let mut t = TurnRecord::new("agent-a", format!("turn-tail-{idx}"), idx + 10);
+            t.created_at = now - Duration::minutes(idx as i64);
+            t.terminal = Some(TurnTerminalSummary {
+                kind: TurnTerminalKind::Interrupted,
+                reason: None,
+                no_brief_reason: None,
+                completed_at: now - Duration::minutes(idx as i64),
+                duration_ms: 5,
+            });
+            upsert_turn_record_tx(tx, &t)?;
+        }
+
+        // Seed >2048 recent turnless transcript rows for agent-a so ToolResultsRootLookup
+        // bypasses both global_exact and per-agent small exact caches and exercises
+        // indexed turn + turn-windowed lookups.
+        for idx in 0..2100_u32 {
+            let mut entry = TranscriptEntry::new(
+                "agent-a",
+                TranscriptEntryKind::IncomingMessage,
+                None,
+                None,
+                serde_json::json!({"text": idx}),
+            );
+            entry.id = format!("tr-recent-fill-{idx:04}");
+            entry.created_at = recent;
+            super::super::evidence::upsert_transcript_entry_tx(tx, &entry)?;
+        }
+
+        // Seed 1,250 expired transcript entries to verify batch early-stop.
+        for idx in 0..1250_u32 {
+            let mut entry = TranscriptEntry::new(
+                "agent-a",
+                TranscriptEntryKind::IncomingMessage,
+                None,
+                None,
+                serde_json::json!({"old": idx}),
+            );
+            entry.id = format!("tr-old-{idx:04}");
+            entry.created_at = old - Duration::seconds(2000 - idx as i64);
+            super::super::evidence::upsert_transcript_entry_tx(tx, &entry)?;
+        }
+
+        // Surviving same-turn ToolResults entry (recent) referencing old tool `tool-ref-same-turn`.
+        let mut same_turn_tr = TranscriptEntry::new(
+            "agent-a",
+            TranscriptEntryKind::ToolResults,
+            Some(1),
+            None,
+            serde_json::to_value(ToolResultData::RefsWithWrapper {
+                turn_id: Some("turn-old-same".into()),
+                refs: vec![ToolResultRef {
+                    tool_call_id: "call-1".into(),
+                    tool_execution_id: Some("tool-ref-same-turn".into()),
+                    provider_visible_text: Some("ok".into()),
+                    content_truncated: false,
+                    is_error: false,
+                }],
+            })?,
+        );
+        same_turn_tr.id = "tr-keep-same-turn".into();
+        same_turn_tr.created_at = recent;
+        super::super::evidence::upsert_transcript_entry_tx(tx, &same_turn_tr)?;
+
+        // Surviving legacy turnless ToolResults entry (`turn_id: None`, timestamp inside turn
+        // window but still inside retention window when transcript_entries_days > tool_executions_days).
+        let mut turnless_tr = TranscriptEntry::new(
+            "agent-a",
+            TranscriptEntryKind::ToolResults,
+            Some(1),
+            None,
+            serde_json::to_value(ToolResultData::RefsWithWrapper {
+                turn_id: None,
+                refs: vec![ToolResultRef {
+                    tool_call_id: "call-2".into(),
+                    tool_execution_id: Some("tool-ref-turnless".into()),
+                    provider_visible_text: Some("ok".into()),
+                    content_truncated: false,
+                    is_error: false,
+                }],
+            })?,
+        );
+        turnless_tr.id = "tr-keep-turnless".into();
+        turnless_tr.created_at = old + Duration::seconds(5);
+        super::super::evidence::upsert_transcript_entry_tx(tx, &turnless_tr)?;
+
+        // Seed the 2 referenced old tools + 1,200 unreferenced old tools + 1 recent tool.
+        let mk_tool = |id: String, turn_id: Option<&str>, ts| ToolExecutionRecord {
+            id: id.clone(),
+            agent_id: "agent-a".into(),
+            work_item_id: None,
+            turn_index: 1,
+            turn_id: turn_id.map(str::to_owned),
+            tool_name: "test_tool".into(),
+            created_at: ts,
+            completed_at: Some(ts),
+            duration_ms: 1,
+            authority_class: AuthorityClass::RuntimeInstruction,
+            status: ToolExecutionStatus::Success,
+            input: serde_json::json!({}),
+            output: serde_json::json!({"ok": true}),
+            summary: id,
+            call_binding: None,
+            invocation_surface: None,
+        };
+        super::super::evidence::insert_tool_evidence_tx(
+            tx,
+            &mk_tool("tool-ref-same-turn".into(), Some("turn-old-same"), old),
+        )?;
+        super::super::evidence::insert_tool_evidence_tx(
+            tx,
+            &mk_tool("tool-ref-turnless".into(), Some("turn-old-turnless"), old),
+        )?;
+        for idx in 0..1200_u32 {
+            super::super::evidence::insert_tool_evidence_tx(
+                tx,
+                &mk_tool(
+                    format!("tool-old-{idx:04}"),
+                    Some("turn-old-same"),
+                    old - Duration::seconds(2000 - idx as i64),
+                ),
+            )?;
+        }
+        super::super::evidence::insert_tool_evidence_tx(
+            tx,
+            &mk_tool("tool-recent".into(), None, recent),
+        )?;
+
+        // Seed audit_events across 2 scopes (floor + 700 expired each = 1,400 expired total).
+        for agent in ["agent-a", "agent-b"] {
+            let total = (floor + 700) as i64;
+            for seq in 1..=total {
+                tx.execute(
+                    "INSERT INTO audit_events(
+                       audit_event_id, event_seq, agent_id, kind, created_at, data_json
+                     ) VALUES (?1, ?2, ?3, 'test', ?4, '{}')",
+                    params![format!("aud-{agent}-{seq}"), seq, agent, old_ts],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO runtime_sequences(domain, scope_key, last_value)
+                 VALUES ('audit_event', ?1, ?2)",
+                params![format!("agent:{agent}"), total],
+            )?;
+        }
+
+        // Seed input_mutation_receipts: 5 protected head rows + (floor + 1,250) expired rows.
+        let scopes_a = r#"[{"agent_id":"agent-a","identity_incarnation":1}]"#;
+        let digest = "b".repeat(64);
+        for idx in 0..5_u32 {
+            let nonce = format!("rcpt-prot-{idx}");
+            tx.execute(
+                "INSERT INTO input_mutation_receipts(
+                   command_nonce, family, phase_version, command_digest, scope_digest,
+                   scopes_json, prepared_at, prepared_json, outcome_json, committed_at, result_digest
+                 ) VALUES (?1, 'audit', 1, ?2, ?2, ?3, ?4, '{}', '{}', ?4, ?2)",
+                params![nonce, digest, scopes_a, old_ts],
+            )?;
+            tx.execute(
+                "INSERT INTO task_stop_effects(
+                   command_nonce, agent_id, identity_incarnation, task_id, task_created_at,
+                   generation_digest, intent_digest, prepared_json, intent_json, ack_task_json,
+                   ack_task_digest, revision, physical_state, child_state, worktree_state,
+                   result_state, progress_json, created_at, updated_at
+                 ) VALUES (
+                   ?1, 'agent-a', 1, ?2, ?3,
+                   ?4, ?4, '{}', '{}', '{}',
+                   ?4, 1, 'monitor_joined', 'not_required', 'not_required',
+                   'completed', '{}', ?3, ?3
+                 )",
+                params![nonce, format!("stop-task-{idx}"), old_ts, digest],
+            )?;
+        }
+        for idx in 0..(floor + 1250) {
+            let nonce = format!("rcpt-exp-{idx:05}");
+            tx.execute(
+                "INSERT INTO input_mutation_receipts(
+                   command_nonce, family, phase_version, command_digest, scope_digest,
+                   scopes_json, prepared_at, prepared_json, outcome_json, committed_at, result_digest
+                 ) VALUES (?1, 'audit', 1, ?2, ?2, ?3, ?4, '{}', '{}', ?4, ?2)",
+                params![nonce, digest, scopes_a, old_ts],
+            )?;
+        }
+        Ok(())
+    })?;
+
+    // Keep transcript_entries_days = 90 (> 60d) while tool_executions_days = 30 so
+    // `tr-keep-turnless` (60d old) survives in `transcript_entries` and must protect
+    // `tool-ref-turnless` via the >2048 turn-windowed lookup!
+    let mut policy = aggressive_policy();
+    policy.transcript_entries_days = 60; // old (exact 60d) is not < cutoff, while old - 1..2000s IS < cutoff!
+
+    // Exercise scoped reservation + commit across passes to verify cursor consistency.
+    let scopes_1 = db.retention_input_scopes(policy.clone(), now)?;
+    let pass_1 = db
+        .commit_retention_pass_in_scopes(policy.clone(), now, &scopes_1)?
+        .committed
+        .report;
+    assert_eq!(
+        pass_1.audit_events.deleted_rows,
+        RETENTION_DELETE_BATCH_ROWS as u64
+    );
+    assert_eq!(
+        pass_1.transcript_entries.deleted_rows,
+        RETENTION_DELETE_BATCH_ROWS as u64
+    );
+    assert_eq!(
+        pass_1.tool_executions.deleted_rows,
+        RETENTION_DELETE_BATCH_ROWS as u64
+    );
+    assert_eq!(
+        pass_1.input_mutation_receipts.deleted_rows,
+        RETENTION_DELETE_BATCH_ROWS as u64
+    );
+    assert!(pass_1.has_more_backlog());
+
+    // Drain remaining backlog in bounded passes.
+    let mut final_report = pass_1;
+    for _ in 0..5 {
+        let scopes = db.retention_input_scopes(policy.clone(), now)?;
+        final_report = db
+            .commit_retention_pass_in_scopes(policy.clone(), now, &scopes)?
+            .committed
+            .report;
+        if !final_report.has_more_backlog() {
+            break;
+        }
+    }
+    assert!(!final_report.has_more_backlog());
+
+    // Both RefsWithWrapper-referenced old tool executions must survive!
+    assert!(db
+        .evidence()
+        .tool_execution_by_id("agent-a", "tool-ref-same-turn")?
+        .is_some());
+    assert!(db
+        .evidence()
+        .tool_execution_by_id("agent-a", "tool-ref-turnless")?
+        .is_some());
+    assert!(db
+        .evidence()
+        .tool_execution_by_id("agent-a", "tool-old-0000")?
+        .is_none());
+    assert!(db
+        .evidence()
+        .tool_execution_by_id("agent-a", "tool-old-1199")?
+        .is_none());
+
+    db.with_read(|conn| {
+        for agent in ["agent-a", "agent-b"] {
+            let left: usize = conn.query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1",
+                [agent],
+                |r| r.get(0),
+            )?;
+            assert_eq!(left, floor);
+        }
+        let receipts_left: usize =
+            conn.query_row("SELECT COUNT(*) FROM input_mutation_receipts", [], |r| {
+                r.get(0)
+            })?;
+        // Exactly the floor rows remain (including the 5 protected head rows).
+        assert_eq!(receipts_left, floor);
+        let protected_left: usize = conn.query_row(
+            "SELECT COUNT(*) FROM input_mutation_receipts WHERE command_nonce LIKE 'rcpt-prot-%'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(protected_left, 5);
+        Ok(())
+    })?;
     Ok(())
 }

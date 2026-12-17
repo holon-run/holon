@@ -298,6 +298,8 @@ pub struct RuntimeDb {
     /// Throttles the heal so a failing capability gate does not re-run the
     /// S1 verification on every request.
     observer_sync_self_heal_last_attempt_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Rotating in-memory scan cursors for bounded online retention passes.
+    retention_cursors: std::sync::Arc<std::sync::Mutex<retention::RetentionScanCursors>>,
 }
 
 pub use holon_storage::{
@@ -524,6 +526,7 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
+            retention_cursors: std::sync::Arc::default(),
         })
     }
 
@@ -572,6 +575,7 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
+            retention_cursors: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         let current_version: i64 = db.connection()?.query_row(
@@ -623,6 +627,7 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
+            retention_cursors: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         let current_version = db.current_schema_version()?;
@@ -686,6 +691,7 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
+            retention_cursors: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         db.writer.activate_sidecar_protection()?;
@@ -750,6 +756,7 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
+            retention_cursors: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         db.writer.activate_sidecar_protection()?;

@@ -9,7 +9,7 @@ handle: rfc-runtime-db-retention
 
 ## Summary
 
-Holon provides a default-enabled, bounded maintenance policy for the largest
+Holon provides an opt-in, bounded maintenance policy for the largest
 append-oriented tables in `runtime.sqlite`:
 
 - `audit_events`;
@@ -27,9 +27,9 @@ The attempt-level usage ledger (`usage_attempts`, see
 It is append-only usage state rather than evidence, so it is bounded only by its
 own age window and row floor and has no strong-root protection.
 
-Retention is enabled by default (`runtime.retention.enabled = true`); operators
-may opt out by setting `runtime.retention.enabled = false`. When enabled, a row
-is eligible only when
+Retention is disabled by default (`runtime.retention.enabled = false`) and runs
+only when explicitly enabled by the operator (`runtime.retention.enabled = true`).
+When enabled, a row is eligible only when
 it is older than the table's age window and is outside the configured minimum
 row floor. Active runtime evidence, active WorkItem references, context
 episode references, pending memory-index outbox sources, and a recent completed
@@ -75,7 +75,7 @@ The persisted surface is:
 
 ```toml
 [runtime.retention]
-enabled = true
+enabled = false
 audit_events_days = 30
 transcript_entries_days = 90
 tool_executions_days = 90
@@ -88,7 +88,7 @@ interval_hours = 6
 incremental_vacuum_pages = 256
 ```
 
-`enabled` defaults to `true` (set `false` to opt out). All other values have
+`enabled` defaults to `false` (opt-in). All other values have
 validated defaults. Age and count
 values are positive. The audit floor cannot be lower than the HTTP event
 replay window.
@@ -198,10 +198,13 @@ The daemon owns at most one maintenance loop. The loop:
 
 1. reads the latest effective config;
 2. does nothing while retention is disabled;
-3. plans and executes one bounded pass;
+3. plans and executes one bounded pass (capping both per-table scan budgets and
+   per-pass delete batches with rotating in-memory cursors so large backlogs or
+   protected prefixes never stall the single-writer queue);
 4. optionally runs `PRAGMA incremental_vacuum(N)` only when the database is
    already in incremental auto-vacuum mode;
-5. waits for the configured interval or shutdown.
+5. schedules a short catch-up backoff (`5s`) while remaining expired backlog is
+   draining, and otherwise waits for the configured interval or shutdown.
 
 Failures are logged and retried only on a later scheduled round. They do not
 make the runtime unhealthy and do not trigger a tight retry loop.
