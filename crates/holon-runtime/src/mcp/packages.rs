@@ -2628,6 +2628,10 @@ fn facts_fields_changed(
     }
 }
 
+fn openapi_tool_name(facts: &OperationFacts) -> String {
+    format!("{}:{}", facts.method.to_ascii_lowercase(), facts.path)
+}
+
 /// Compute the diff for switching one instance from its current package
 /// (lock + operation inventory) to a target (lock + operation inventory),
 /// given the instance's effective bindings. Pure for both OpenAPI and MCP.
@@ -2784,9 +2788,22 @@ pub fn compute_switch_diff(
             operations_removed.push(facts.clone());
         }
     }
+    // Map runtime OpenAPI tool names (`method:/path`) onto their `operationId`
+    // so exact grants match the same operation identity used by `operation_inventory`
+    // and `allow_operations` confirmations.
+    let current_by_tool: BTreeMap<String, &str> = current_ops
+        .iter()
+        .map(|(operation_id, facts)| (openapi_tool_name(facts), operation_id.as_str()))
+        .collect();
+    let target_by_tool: BTreeMap<String, &str> = target_ops
+        .iter()
+        .map(|(operation_id, facts)| (openapi_tool_name(facts), operation_id.as_str()))
+        .collect();
+
     // New operations an existing binding would already cover after the
-    // switch: wildcard grants, or exact grants issued earlier for the same
-    // operation id. Each must be confirmed item by item.
+    // switch: wildcard grants, or exact grants matching a target operation
+    // they did not already cover in the current version. Each must be
+    // confirmed item by item.
     let mut newly_covered: BTreeSet<String> = BTreeSet::new();
     let mut inert: BTreeSet<String> = BTreeSet::new();
     for binding in bindings
@@ -2800,10 +2817,16 @@ pub fn compute_switch_diff(
                         newly_covered.insert(operation_id.clone());
                     }
                 }
-            } else if !target_ops.contains_key(tool) {
-                inert.insert(tool.clone());
-            } else if !current_ops.contains_key(tool) {
-                newly_covered.insert(tool.clone());
+            } else if let Some(&target_operation_id) = target_by_tool.get(tool.as_str()) {
+                if current_by_tool.get(tool.as_str()).copied() != Some(target_operation_id) {
+                    newly_covered.insert(target_operation_id.to_owned());
+                }
+            } else {
+                let inert_id = current_by_tool
+                    .get(tool.as_str())
+                    .copied()
+                    .unwrap_or(tool.as_str());
+                inert.insert(inert_id.to_owned());
             }
         }
     }

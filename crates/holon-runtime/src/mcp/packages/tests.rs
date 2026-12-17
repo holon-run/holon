@@ -573,6 +573,107 @@ async fn switch_diff_includes_before_and_after_facts_for_changed_operations() {
     assert_eq!(serialized["to"]["request_body"], after_facts.request_body);
 }
 
+#[tokio::test]
+async fn switch_diff_maps_exact_openapi_tool_grants_for_retained_newly_covered_and_inert_operations(
+) {
+    let home = tempfile::tempdir().unwrap();
+    let (origin, _counter) = serve_catalog(billing_index(), billing_files()).await;
+    install_billing_v1(home.path(), &origin).await;
+    let http = catalog_http_client().unwrap();
+    let index = fetch_catalog_index(&http, &origin).await.unwrap();
+    let (connector, entry, _) = index.version("billing", Some("2.0.0")).unwrap();
+    let staged_v2 = stage_version(
+        &http,
+        home.path(),
+        &origin,
+        ConnectorPackageSource::Official,
+        connector,
+        entry,
+    )
+    .await
+    .unwrap();
+    let (v1_package, _v1_doc, v1_ops) = inspect_installed(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "billing",
+        "1.0.0",
+    )
+    .await
+    .unwrap();
+
+    // Exact grant for an operation unchanged across versions (GET /invoices -> listInvoices)
+    // must stay active (not listed in grants_becoming_inert) and require no new allow_operation.
+    let retained_bindings = vec![ConnectorBindingConfigFile {
+        agent_id: "main".into(),
+        connector_id: "billing-api".into(),
+        tools: vec!["get:/invoices".into()],
+        events: vec![],
+    }];
+    let retained_diff = compute_switch_diff(
+        "billing-api",
+        &v1_package.lock,
+        &v1_ops,
+        &staged_v2.lock,
+        &staged_v2.operations,
+        &retained_bindings,
+    );
+    assert!(
+        retained_diff.grants_becoming_inert.is_empty(),
+        "unchanged exact grant must not become inert: {:?}",
+        retained_diff.grants_becoming_inert
+    );
+    assert!(retained_diff.newly_covered_operations.is_empty());
+
+    // Exact grant that did not exist in v1 (POST /invoices) but is covered in v2
+    // must enter newly_covered_operations using its operationId (consistent with wildcard
+    // and --allow-operation) and must not be marked inert.
+    let newly_covered_bindings = vec![ConnectorBindingConfigFile {
+        agent_id: "main".into(),
+        connector_id: "billing-api".into(),
+        tools: vec!["get:/invoices".into(), "post:/invoices".into()],
+        events: vec![],
+    }];
+    let newly_covered_diff = compute_switch_diff(
+        "billing-api",
+        &v1_package.lock,
+        &v1_ops,
+        &staged_v2.lock,
+        &staged_v2.operations,
+        &newly_covered_bindings,
+    );
+    assert!(newly_covered_diff.grants_becoming_inert.is_empty());
+    assert_eq!(
+        newly_covered_diff.newly_covered_operations,
+        vec!["createInvoice".to_owned()]
+    );
+
+    // Rollback v2 -> v1: retained exact grant stays active, removed exact grant maps to its
+    // operationId in grants_becoming_inert, and an unknown grant stays visible as-is.
+    let rollback_bindings = vec![ConnectorBindingConfigFile {
+        agent_id: "main".into(),
+        connector_id: "billing-api".into(),
+        tools: vec![
+            "get:/invoices".into(),
+            "post:/invoices".into(),
+            "delete:/unknown".into(),
+        ],
+        events: vec![],
+    }];
+    let rollback_diff = compute_switch_diff(
+        "billing-api",
+        &staged_v2.lock,
+        &staged_v2.operations,
+        &v1_package.lock,
+        &v1_ops,
+        &rollback_bindings,
+    );
+    assert!(rollback_diff.newly_covered_operations.is_empty());
+    assert_eq!(
+        rollback_diff.grants_becoming_inert,
+        vec!["createInvoice".to_owned(), "delete:/unknown".to_owned()]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Custom import and export (stage 3 of #5351)
 // ---------------------------------------------------------------------------

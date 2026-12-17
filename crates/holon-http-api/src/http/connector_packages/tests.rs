@@ -264,11 +264,16 @@ async fn put_package_definition(
 }
 
 async fn bind(app: &Router, agent: &str) {
+    bind_tools(app, agent, &["*"]).await;
+}
+
+async fn bind_tools(app: &Router, agent: &str, tools: &[&str]) {
+    let body = json!({ "tools": tools, "events": [] }).to_string();
     let (status, response) = request_json(
         app,
         "PUT",
         &format!("/api/control/agents/{agent}/connectors/billing/binding"),
-        Some(r#"{"tools":["*"],"events":[]}"#),
+        Some(&body),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{response}");
@@ -813,6 +818,88 @@ async fn upgrade_requires_confirmations_rejects_tampered_download_and_rolls_back
     assert!(v1_dir.exists() && v2_dir.exists());
     let show = show_definition(&app).await;
     assert_eq!(show["instance"]["credential_profile"], "billing-prod");
+}
+
+#[tokio::test]
+async fn upgrade_with_exact_openapi_tool_grants_tracks_retention_and_allow_operations() {
+    let _lock = lock_origin().await;
+    let home = tempdir().unwrap();
+    let (origin, _counter, server) = serve_catalog(billing_index(), billing_files()).await;
+    let _env = OriginGuard::new(&origin);
+    let app = router(test_state(home.path()));
+    install_billing(&app, "1.0.0").await;
+    put_profile(&app, "billing-prod").await;
+    put_package_definition(&app, "billing", "1.0.0", Some("billing-prod")).await;
+    bind_tools(&app, "agent-1", &["get:/invoices"]).await;
+
+    // Preview with only an unchanged exact tool grant: not inert, no allow_operations needed.
+    let (status, plan) = request_json(
+        &app,
+        "POST",
+        "/api/control/connectors/billing/upgrade",
+        Some(r#"{"to":"2.0.0"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["committed"], false);
+    assert_eq!(plan["grants_becoming_inert"], json!([]));
+    assert_eq!(plan["newly_covered_operations"], json!([]));
+    assert_eq!(
+        plan["confirmations_required"]["allow_operations"],
+        json!([])
+    );
+    assert_eq!(plan["bindings"][0]["wildcard"], false);
+    assert_eq!(plan["bindings"][0]["tools"], json!(["get:/invoices"]));
+
+    // Add an exact grant for POST /invoices, which is absent in 1.0.0 and added in 2.0.0
+    // as operationId `createInvoice`. Preview and confirmation must agree on `createInvoice`.
+    bind_tools(&app, "agent-1", &["post:/invoices"]).await;
+    let (status, plan) = request_json(
+        &app,
+        "POST",
+        "/api/control/connectors/billing/upgrade",
+        Some(r#"{"to":"2.0.0"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["grants_becoming_inert"], json!([]));
+    assert_eq!(plan["newly_covered_operations"], json!(["createInvoice"]));
+    assert_eq!(
+        plan["confirmations_required"]["allow_operations"],
+        json!(["createInvoice"])
+    );
+
+    // Omitting allow_operations is rejected; confirming with `createInvoice` succeeds.
+    let (status, body) = request_json(
+        &app,
+        "POST",
+        "/api/control/connectors/billing/upgrade",
+        Some(
+            r#"{"to":"2.0.0","confirm":true,"confirm_target":"https://api.billing-v2.example.com"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("allow_operations"));
+    assert_eq!(persisted_version(home.path()), "1.0.0");
+
+    let (status, body) = request_json(
+        &app,
+        "POST",
+        "/api/control/connectors/billing/upgrade",
+        Some(
+            r#"{"to":"2.0.0","confirm":true,"confirm_target":"https://api.billing-v2.example.com","allow_operations":["createInvoice"]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["committed"], true);
+    assert_eq!(body["grants_becoming_inert"], json!([]));
+    assert_eq!(body["newly_covered_operations"], json!(["createInvoice"]));
+    assert_eq!(persisted_version(home.path()), "2.0.0");
+
+    server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]
