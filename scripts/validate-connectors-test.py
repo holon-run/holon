@@ -149,8 +149,48 @@ class CatalogValidationTests(unittest.TestCase):
 
     def test_accepts_the_checked_in_catalog(self) -> None:
         connectors = self.validate(REPO / "connectors")
-        self.assertEqual(sorted(connectors), ["billing"])
+        self.assertEqual(
+            sorted(connectors),
+            ["agentinbox-email-mcp", "agentinbox-github-mcp", "billing"],
+        )
         self.assertEqual(sorted(connectors["billing"]), ["1.0.0", "2.0.0"])
+        self.assertEqual(sorted(connectors["agentinbox-github-mcp"]), ["0.1.0"])
+        self.assertEqual(sorted(connectors["agentinbox-email-mcp"]), ["0.1.0"])
+
+        github = connectors["agentinbox-github-mcp"]["0.1.0"]
+        self.assertEqual(github["protocol"], "mcp")
+        self.assertEqual(github["command"], "npx")
+        self.assertEqual(
+            github["args"],
+            ["-y", "@holon-run/agentinbox-plugin-github@0.1.0"],
+        )
+        self.assertEqual(
+            [(slot["name"], slot["env"], slot.get("required", "true")) for slot in github["credentials"]],
+            [("githubToken", "GITHUB_TOKEN", "false")],
+        )
+
+        email = connectors["agentinbox-email-mcp"]["0.1.0"]
+        self.assertEqual(email["protocol"], "mcp")
+        self.assertEqual(email["command"], "npx")
+        self.assertEqual(
+            email["args"],
+            ["-y", "@holon-run/agentinbox-plugin-email@0.1.0"],
+        )
+        self.assertEqual(
+            [field["name"] for field in email["config"]],
+            ["emailProvider", "imapHost", "imapPort", "mailbox"],
+        )
+        provider_field = email["config"][0]
+        self.assertEqual(provider_field["type"], "enum")
+        self.assertEqual(provider_field["values"], ["imap"])
+        self.assertEqual(provider_field["default"], "imap")
+        self.assertEqual(
+            [(slot["name"], slot["env"], slot.get("required", "true")) for slot in email["credentials"]],
+            [
+                ("emailUsername", "EMAIL_USERNAME", "true"),
+                ("emailPassword", "EMAIL_PASSWORD", "true"),
+            ],
+        )
 
     def test_accepts_a_minimal_catalog(self) -> None:
         catalog = self.root / "connectors"

@@ -849,3 +849,371 @@ async fn mcp_switch_diff_reports_command_args_permissions_credential_mapping_and
     assert_eq!(diff.bindings.len(), 1);
     assert_eq!(diff.bindings[0].agent_id, "agent-a");
 }
+
+const CHECKED_IN_GITHUB_MANIFEST: &str =
+    include_str!("../../../../../connectors/agentinbox-github-mcp/0.1.0/connector.yaml");
+const CHECKED_IN_GITHUB_README: &str =
+    include_str!("../../../../../connectors/agentinbox-github-mcp/0.1.0/README.md");
+const CHECKED_IN_EMAIL_MANIFEST: &str =
+    include_str!("../../../../../connectors/agentinbox-email-mcp/0.1.0/connector.yaml");
+const CHECKED_IN_EMAIL_README: &str =
+    include_str!("../../../../../connectors/agentinbox-email-mcp/0.1.0/README.md");
+
+#[tokio::test]
+async fn checked_in_github_and_email_official_presets_enforce_schema_config_and_credential_boundaries(
+) {
+    let files: Vec<(&'static str, Vec<u8>)> = vec![
+        (
+            "billing/1.0.0/connector.yaml",
+            BILLING_V1_MANIFEST.as_bytes().to_vec(),
+        ),
+        (
+            "billing/1.0.0/openapi.yaml",
+            BILLING_V1_SCHEMA.as_bytes().to_vec(),
+        ),
+        (
+            "billing/1.0.0/README.md",
+            BILLING_V1_README.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-github-mcp/0.1.0/connector.yaml",
+            CHECKED_IN_GITHUB_MANIFEST.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-github-mcp/0.1.0/README.md",
+            CHECKED_IN_GITHUB_README.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-email-mcp/0.1.0/connector.yaml",
+            CHECKED_IN_EMAIL_MANIFEST.as_bytes().to_vec(),
+        ),
+        (
+            "agentinbox-email-mcp/0.1.0/README.md",
+            CHECKED_IN_EMAIL_README.as_bytes().to_vec(),
+        ),
+    ];
+    let index = json!({
+        "schema": 1,
+        "basePath": "/connectors/",
+        "source": {"repo": "holon-run/holon", "ref": "main", "sha": "0".repeat(40)},
+        "connectors": [
+            {
+                "id": "agentinbox-email-mcp",
+                "name": "Email MCP",
+                "summary": "Official read-only IMAP email MCP server.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-email@0.1.0"],
+                    "config": [
+                        {"name": "emailProvider", "type": "enum", "env": "EMAIL_PROVIDER", "required": true, "values": ["imap"], "default": "imap"},
+                        {"name": "imapHost", "type": "string", "env": "EMAIL_IMAP_HOST", "required": true},
+                        {"name": "imapPort", "type": "integer", "env": "EMAIL_IMAP_PORT", "required": false, "default": "993"},
+                        {"name": "mailbox", "type": "string", "env": "EMAIL_MAILBOX", "required": false, "default": "INBOX"},
+                    ],
+                    "credentials": [
+                        {"name": "emailUsername", "sensitive": true, "env": "EMAIL_USERNAME", "required": true},
+                        {"name": "emailPassword", "sensitive": true, "env": "EMAIL_PASSWORD", "required": true},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": file_records(&files[5..7]),
+                }],
+            },
+            {
+                "id": "agentinbox-github-mcp",
+                "name": "GitHub MCP",
+                "summary": "Official GitHub MCP server.",
+                "protocol": "mcp",
+                "versions": [{
+                    "version": "0.1.0",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@holon-run/agentinbox-plugin-github@0.1.0"],
+                    "config": [
+                        {"name": "githubApiUrl", "type": "string", "env": "GITHUB_API_URL", "required": false, "default": "https://api.github.com"},
+                    ],
+                    "credentials": [
+                        {"name": "githubToken", "sensitive": true, "env": "GITHUB_TOKEN", "required": false},
+                    ],
+                    "permissions": ["tools"],
+                    "requires": {"capabilities": ["mcp", "mcp-stdio"]},
+                    "description": "README.md",
+                    "files": file_records(&files[3..5]),
+                }],
+            },
+            {
+                "id": "billing",
+                "name": "Billing",
+                "summary": "Example billing service.",
+                "protocol": "openapi3",
+                "versions": [{
+                    "version": "1.0.0",
+                    "baseUrl": "https://api.billing.example.com",
+                    "auth": {"type": "bearer"},
+                    "requires": {"capabilities": ["http", "openapi3"]},
+                    "description": "README.md",
+                    "files": file_records(&files[0..3]),
+                    "operations": [{"method": "GET", "path": "/invoices", "operationId": "listInvoices"}],
+                }],
+            },
+        ],
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let (origin, _) = serve_catalog(index, files).await;
+    let http = catalog_http_client().unwrap();
+    let parsed = fetch_catalog_index(&http, &origin).await.unwrap();
+
+    // Install both checked-in MCP presets and verify manifest-vs-lock integrity.
+    let (gh_entry, gh_v, _) = parsed
+        .version("agentinbox-github-mcp", Some("0.1.0"))
+        .unwrap();
+    let (_, gh_lock) = install_version(
+        &http,
+        home.path(),
+        &origin,
+        ConnectorPackageSource::Official,
+        gh_entry,
+        gh_v,
+    )
+    .await
+    .unwrap();
+    let gh_loaded = load_package(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "agentinbox-github-mcp",
+        "0.1.0",
+    )
+    .unwrap();
+    let gh_spec = gh_loaded.lock.mcp_spec().unwrap();
+    assert_eq!(gh_lock.version, "0.1.0");
+    assert_eq!(gh_spec.command, "npx");
+    assert_eq!(
+        gh_spec.args,
+        vec!["-y", "@holon-run/agentinbox-plugin-github@0.1.0"]
+    );
+
+    // GitHub: optional credential allows anonymous public launch with default API URL.
+    let gh_anon = resolve_mcp_package_launch(gh_spec, &BTreeMap::new(), None).unwrap();
+    assert_eq!(
+        gh_anon
+            .env_overrides
+            .get("GITHUB_API_URL")
+            .map(String::as_str),
+        Some("https://api.github.com")
+    );
+    assert!(!gh_anon.env_overrides.contains_key("GITHUB_TOKEN"));
+
+    // GitHub: bearer_token profile and custom githubApiUrl override map cleanly.
+    let gh_bearer = CredentialProfileFile {
+        kind: CredentialKind::BearerToken,
+        material: "fake-github-token-5461".into(),
+        username: None,
+        password: None,
+        fields: BTreeMap::new(),
+        headers: BTreeMap::new(),
+        http_binding: None,
+        oauth: None,
+    };
+    let gh_auth = resolve_mcp_package_launch(
+        gh_spec,
+        &BTreeMap::from([("githubApiUrl".into(), "http://127.0.0.1:4100".into())]),
+        Some(&gh_bearer),
+    )
+    .unwrap();
+    assert_eq!(
+        gh_auth
+            .env_overrides
+            .get("GITHUB_API_URL")
+            .map(String::as_str),
+        Some("http://127.0.0.1:4100")
+    );
+    assert_eq!(
+        gh_auth
+            .env_overrides
+            .get("GITHUB_TOKEN")
+            .map(String::as_str),
+        Some("fake-github-token-5461")
+    );
+
+    // Install Email preset.
+    let (email_entry, email_v, _) = parsed
+        .version("agentinbox-email-mcp", Some("0.1.0"))
+        .unwrap();
+    install_version(
+        &http,
+        home.path(),
+        &origin,
+        ConnectorPackageSource::Official,
+        email_entry,
+        email_v,
+    )
+    .await
+    .unwrap();
+    let email_loaded = load_package(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "agentinbox-email-mcp",
+        "0.1.0",
+    )
+    .unwrap();
+    let email_spec = email_loaded.lock.mcp_spec().unwrap();
+    assert_eq!(email_spec.command, "npx");
+    assert_eq!(
+        email_spec.args,
+        vec!["-y", "@holon-run/agentinbox-plugin-email@0.1.0"]
+    );
+
+    // Email: missing required imapHost allowed when staged (require_complete = false)
+    // and rejected when complete validation runs.
+    assert!(
+        validate_mcp_package_config_and_credentials(email_spec, &BTreeMap::new(), None, false)
+            .is_ok()
+    );
+    let missing_host =
+        validate_mcp_package_config_and_credentials(email_spec, &BTreeMap::new(), None, true)
+            .unwrap_err();
+    assert!(
+        missing_host.to_string().contains("imapHost"),
+        "{missing_host}"
+    );
+
+    // Email: strictly IMAP-only; non-IMAP providers and all outbound keys are rejected.
+    for (key, bad_val) in [
+        ("emailProvider", "jmap"),
+        ("emailProvider", "gmail"),
+        ("emailProvider", "graph"),
+        ("emailProvider", "smtp"),
+        ("emailOutboundEnabled", "true"),
+        ("smtpHost", "smtp.example.test"),
+        ("smtpPort", "465"),
+        ("smtpFrom", "sender@example.test"),
+        ("jmapSubmit", "true"),
+        ("jmapEndpoint", "https://jmap.example.test/session"),
+        ("outboundPolicy", r#"{"tools":["send_text"]}"#),
+    ] {
+        assert!(
+            validate_mcp_package_config_and_credentials(
+                email_spec,
+                &BTreeMap::from([(key.into(), bad_val.into())]),
+                None,
+                false,
+            )
+            .is_err(),
+            "expected Email preset to reject {key}={bad_val}"
+        );
+    }
+
+    let valid_email_cfg = BTreeMap::from([("imapHost".into(), "imap.example.test".into())]);
+
+    // Email: MUST NOT implicitly read Basic auth (profile.username / profile.password).
+    let basic_profile = CredentialProfileFile {
+        kind: CredentialKind::ApiKey,
+        material: String::new(),
+        username: Some("legacy-basic-user".into()),
+        password: Some("legacy-basic-pass".into()),
+        fields: BTreeMap::new(),
+        headers: BTreeMap::new(),
+        http_binding: None,
+        oauth: None,
+    };
+    let basic_err =
+        resolve_mcp_package_launch(email_spec, &valid_email_cfg, Some(&basic_profile)).unwrap_err();
+    assert!(
+        basic_err.to_string().contains("emailUsername"),
+        "expected basic profile to fail closed on emailUsername slot: {basic_err}"
+    );
+    assert!(!basic_err.to_string().contains("legacy-basic-pass"));
+
+    // Email: MUST reject fields.username / fields.password (requires emailUsername / emailPassword).
+    let wrong_field_names = CredentialProfileFile {
+        kind: CredentialKind::ApiKey,
+        material: String::new(),
+        username: None,
+        password: None,
+        fields: BTreeMap::from([
+            ("username".into(), "wrong-slot-user".into()),
+            ("password".into(), "wrong-slot-pass".into()),
+        ]),
+        headers: BTreeMap::new(),
+        http_binding: None,
+        oauth: None,
+    };
+    assert!(
+        resolve_mcp_package_launch(email_spec, &valid_email_cfg, Some(&wrong_field_names)).is_err()
+    );
+
+    // Email: fields.emailUsername + fields.emailPassword resolves strictly read-only IMAP env.
+    let valid_email_profile = CredentialProfileFile {
+        kind: CredentialKind::ApiKey,
+        material: String::new(),
+        username: None,
+        password: None,
+        fields: BTreeMap::from([
+            ("emailUsername".into(), "reader@example.test".into()),
+            ("emailPassword".into(), "fake-imap-pass-5461".into()),
+            ("unrelatedSecret".into(), "must-not-inject".into()),
+        ]),
+        headers: BTreeMap::new(),
+        http_binding: None,
+        oauth: None,
+    };
+    let email_launch =
+        resolve_mcp_package_launch(email_spec, &valid_email_cfg, Some(&valid_email_profile))
+            .unwrap();
+    assert_eq!(
+        email_launch
+            .env_overrides
+            .get("EMAIL_PROVIDER")
+            .map(String::as_str),
+        Some("imap")
+    );
+    assert_eq!(
+        email_launch
+            .env_overrides
+            .get("EMAIL_IMAP_HOST")
+            .map(String::as_str),
+        Some("imap.example.test")
+    );
+    assert_eq!(
+        email_launch
+            .env_overrides
+            .get("EMAIL_IMAP_PORT")
+            .map(String::as_str),
+        Some("993")
+    );
+    assert_eq!(
+        email_launch
+            .env_overrides
+            .get("EMAIL_MAILBOX")
+            .map(String::as_str),
+        Some("INBOX")
+    );
+    assert_eq!(
+        email_launch
+            .env_overrides
+            .get("EMAIL_USERNAME")
+            .map(String::as_str),
+        Some("reader@example.test")
+    );
+    assert_eq!(
+        email_launch
+            .env_overrides
+            .get("EMAIL_PASSWORD")
+            .map(String::as_str),
+        Some("fake-imap-pass-5461")
+    );
+    assert_eq!(email_launch.env_overrides.len(), 6);
+    assert!(!email_launch
+        .env_overrides
+        .keys()
+        .any(|key| key.contains("SMTP") || key.contains("OUTBOUND") || key.contains("JMAP")));
+    assert!(!email_launch
+        .env_overrides
+        .values()
+        .any(|val| val.contains("must-not-inject")));
+}

@@ -125,8 +125,9 @@ requires:
   limit): a pure MCP directory is expressible but cannot be the whole
   official catalog.
 
-Real official presets migrate into this catalog in stage 6; until then MCP
-fixtures live only in the CI tests.
+Official MCP stdio presets live alongside OpenAPI connectors in this catalog
+(for example `agentinbox-github-mcp` and `agentinbox-email-mcp`), and all
+manifests are validated by the same CI rules.
 
 ### Host installation and launch lifecycle (MCP stdio)
 
