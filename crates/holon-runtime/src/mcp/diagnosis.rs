@@ -8,7 +8,8 @@ use super::{
 };
 use holon_config::ConnectorConfigFile;
 use holon_inbox::{
-    BindingStatus, McpSubscriptionDiagnosticRow, McpSubscriptionFailureKind as Failure,
+    BindingStatus, BindingStopReason, McpSubscriptionDiagnosticRow,
+    McpSubscriptionFailureKind as Failure,
 };
 use uxc_mcp::McpError;
 
@@ -66,14 +67,22 @@ pub(super) fn summarize(
     let stream_halted = exclusive.is_some_and(|ctx| ctx.stream_halted);
     let target_backpressure = exclusive.is_some_and(|ctx| ctx.target_backpressure);
 
-    let reason = match (&config, row.status) {
-        (None, _) => Reason::InvalidConfiguration,
-        (Some(cfg), _)
+    let reason = match (&config, row.status, row.stop_reason) {
+        (None, _, _) => Reason::InvalidConfiguration,
+        (_, BindingStatus::Paused, Some(BindingStopReason::RetiredOnTerminal)) => {
+            Reason::RetiredOnTerminal
+        }
+        (_, BindingStatus::Paused, Some(BindingStopReason::Expired)) => Reason::Expired,
+        (_, BindingStatus::Paused, Some(BindingStopReason::AuthorizationRevoked)) => {
+            Reason::AuthorizationRevoked
+        }
+        (_, BindingStatus::Revoked, _) => Reason::Revoked,
+        (Some(cfg), _, _)
             if connectors.is_some_and(|c| !c.instances.contains_key(&cfg.connector_id)) =>
         {
             Reason::MissingReference
         }
-        (_, BindingStatus::Active) => match source_error {
+        (_, BindingStatus::Active, _) => match source_error {
             Some("GET_UPDATES_CONFLICT") => Reason::UpstreamConflict,
             Some("AUTHENTICATION_FAILED" | "PERMISSION_DENIED") => Reason::CredentialsUnavailable,
             Some("UPSTREAM_UNAVAILABLE" | "RATE_LIMITED" | "PROGRESS_COMMIT_FAILED") => {
@@ -86,8 +95,8 @@ pub(super) fn summarize(
             None if stream_halted => Reason::Unknown,
             None => Reason::Healthy,
         },
-        (_, BindingStatus::Opening) => Reason::Opening,
-        (_, BindingStatus::Degraded) => match row.failure_kind {
+        (_, BindingStatus::Opening, _) => Reason::Opening,
+        (_, BindingStatus::Degraded, _) => match row.failure_kind {
             Some(Failure::InvalidConfiguration) => Reason::InvalidConfiguration,
             Some(Failure::CredentialsUnavailable) => Reason::CredentialsUnavailable,
             Some(Failure::TemporaryNetworkFailure) => Reason::TemporaryNetworkFailure,
@@ -110,7 +119,7 @@ pub(super) fn summarize(
                 _ => Reason::Unknown,
             },
         },
-        (_, BindingStatus::Paused | BindingStatus::Revoked) => Reason::Unknown,
+        (_, BindingStatus::Paused, _) => Reason::Unknown,
     };
 
     let mut diagnosis = guidance(reason, row.status);
@@ -134,6 +143,7 @@ pub(super) fn summarize(
     McpSubscriptionDiagnosticItem {
         binding_id: row.binding_id,
         status: row.status,
+        stop_reason: row.stop_reason,
         generation: row.generation,
         has_checkpoint,
         gap_detected,
@@ -145,6 +155,26 @@ fn guidance(reason: Reason, status: BindingStatus) -> McpSubscriptionDiagnosis {
     let (recovery, next, rebuild) = match reason {
         Reason::Healthy => (Recovery::NotNeeded, "No action needed.", false),
         Reason::Opening => (Recovery::Possible, "Wait for the existing worker to open the subscription, then check status again.", false),
+        Reason::RetiredOnTerminal => (
+            Recovery::NotNeeded,
+            "This subscription retired after receiving a terminal lifecycle event. No action needed.",
+            false,
+        ),
+        Reason::Expired => (
+            Recovery::NotNeeded,
+            "This subscription expired after its configured TTL elapsed. No action needed.",
+            false,
+        ),
+        Reason::AuthorizationRevoked => (
+            Recovery::NotPossible,
+            "This subscription stopped because the connector installation or event grant authorization is no longer valid. Check the connector installation, enabled state, and grant before recreating it if still needed.",
+            true,
+        ),
+        Reason::Revoked => (
+            Recovery::NotNeeded,
+            "This subscription was explicitly removed. No action needed.",
+            false,
+        ),
         Reason::InvalidConfiguration => (
             Recovery::NotPossible,
             "Check the saved subscription and connector settings. Correct the settings first; recreate the subscription if the saved subscription itself is invalid.",

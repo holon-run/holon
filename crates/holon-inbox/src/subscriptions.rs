@@ -99,7 +99,7 @@ impl InboxStore {
                                  SET generation=generation+1,notify_policy=?2,quiet_window_ms=?3,
                                      max_hold_ms=?4,status='opening',config_json=?5,
                                      remote_checkpoint=NULL,gap_detected=0,last_error=NULL,
-                                     mcp_failure_kind=NULL,updated_at=?6
+                                     mcp_failure_kind=NULL,stop_reason=NULL,updated_at=?6
                                  WHERE binding_id=?1",
                                 params![
                                     binding_id,
@@ -151,7 +151,7 @@ impl InboxStore {
                              SET generation=generation+1,notify_policy=?2,quiet_window_ms=?3,
                                  max_hold_ms=?4,status='opening',config_json=?5,
                                  remote_checkpoint=NULL,gap_detected=0,last_error=NULL,
-                                 updated_at=?6
+                                 mcp_failure_kind=NULL,stop_reason=NULL,updated_at=?6
                              WHERE binding_id=?1",
                             params![
                                 binding_id,
@@ -208,17 +208,19 @@ impl InboxStore {
     ) -> Result<Vec<McpSubscriptionDiagnosticRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT binding_id,generation,status,config_json,remote_checkpoint IS NOT NULL,
-                    gap_detected,mcp_failure_kind
+                    gap_detected,mcp_failure_kind,stop_reason
              FROM inbox_bindings
              WHERE owner_agent_id=?1 AND kind='mcp_subscription' AND (?2 IS NULL OR binding_id=?2)
              ORDER BY binding_id",
         )?;
         let rows = stmt.query_map(params![owner, binding_id], |row| {
             let evidence: Option<String> = row.get(6).ok();
+            let stop_reason: Option<String> = row.get(7).ok();
             Ok(McpSubscriptionDiagnosticRow {
                 binding_id: row.get(0)?,
                 generation: row.get(1)?,
                 status: BindingStatus::read(row, 2)?,
+                stop_reason: stop_reason.as_deref().and_then(BindingStopReason::from_sql),
                 config_json: row.get(3).ok(),
                 has_checkpoint: row.get(4)?,
                 gap_detected: row.get(5)?,
@@ -231,14 +233,22 @@ impl InboxStore {
     }
 
     /// Transition an active/opening/degraded MCP subscription out of active
-    /// polling (into `paused`) with a terminal reason, retaining all committed
-    /// entries, matched wait claims, and pending wake watermarks.
+    /// polling (into `paused`) with an optional structured stop reason, retaining
+    /// all committed entries, matched wait claims, and pending wake watermarks.
+    ///
+    /// Normal retirement (`RetiredOnTerminal`) and TTL expiry (`Expired`) always
+    /// clear `last_error` and `mcp_failure_kind`. Explicit revocation (`Revoked`)
+    /// requires a generation bump via `bump_or_revoke_binding_generation`.
     pub fn retire_mcp_subscription_binding(
         &mut self,
         scope: BindingScope<'_>,
-        reason: &str,
+        stop_reason: Option<BindingStopReason>,
+        last_error: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<InboxBinding> {
+        if stop_reason == Some(BindingStopReason::Revoked) {
+            return Err(InboxError::Invalid("revocation requires a generation bump"));
+        }
         let tx = self.write()?;
         let binding = crate::bindings::scoped_binding(&tx, scope)?;
         if binding.spec.kind != BindingKind::McpSubscription {
@@ -247,11 +257,21 @@ impl InboxStore {
         if binding.spec.status == BindingStatus::Revoked {
             return Err(InboxError::BindingInactive(BindingStatus::Revoked));
         }
+        let persisted_error = match stop_reason {
+            Some(BindingStopReason::RetiredOnTerminal | BindingStopReason::Expired) => None,
+            _ => last_error,
+        };
         let stamped = stamp(now);
         tx.execute(
-            "UPDATE inbox_bindings SET status='paused',last_error=?2,mcp_failure_kind=NULL,updated_at=?3
+            "UPDATE inbox_bindings
+             SET status='paused',stop_reason=?2,last_error=?3,mcp_failure_kind=NULL,updated_at=?4
              WHERE binding_id=?1",
-            params![scope.binding_id, reason, stamped],
+            params![
+                scope.binding_id,
+                stop_reason.map(BindingStopReason::sql),
+                persisted_error,
+                stamped
+            ],
         )?;
         crate::source_streams::invalidate_binding_generation_pending_tx(
             &tx,

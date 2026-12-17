@@ -16,7 +16,7 @@ use holon_config::{
 };
 use holon_inbox::{
     mcp_subscription_binding_id, BatchProgress, BindingKind, BindingScope, BindingStatus,
-    BusinessKeys, InboxBinding, InboxError, IncomingEvent, IncomingPayload,
+    BindingStopReason, BusinessKeys, InboxBinding, InboxError, IncomingEvent, IncomingPayload,
     McpSubscriptionFailureKind, McpSubscriptionOptions, NotifyPolicy, Receipt, WakeClass,
     MCP_GROUP_KEY_MAX_CHARS,
 };
@@ -580,6 +580,7 @@ pub(crate) async fn remove_subscription(
         binding_id: revoked.spec.binding_id,
         owner_agent_id: revoked.spec.owner_agent_id,
         status: revoked.spec.status,
+        stop_reason: revoked.stop_reason,
         generation: revoked.generation,
     })
 }
@@ -1094,7 +1095,8 @@ async fn run_poll_worker(
                     &owner_agent_id,
                     &binding_id,
                     generation,
-                    "retired: ttl expired",
+                    Some(BindingStopReason::Expired),
+                    None,
                 )
                 .await;
                 break;
@@ -1316,7 +1318,8 @@ async fn run_poll_worker(
                                     &owner_agent_id,
                                     &binding_id,
                                     generation,
-                                    "retired: terminal lifecycle event",
+                                    Some(BindingStopReason::RetiredOnTerminal),
+                                    None,
                                 )
                                 .await;
                                 retired = true;
@@ -1533,7 +1536,8 @@ async fn run_stream_worker(
                     &owner_agent_id,
                     &binding_id,
                     generation,
-                    "retired: ttl expired",
+                    Some(BindingStopReason::Expired),
+                    None,
                 )
                 .await;
                 break;
@@ -1756,7 +1760,15 @@ async fn run_stream_worker(
                             break 'messages;
                         }
                         _ = &mut ttl_sleep => {
-                            retire_subscription(&host, &owner_agent_id, &binding_id, generation, "retired: ttl expired").await;
+                            retire_subscription(
+                                &host,
+                                &owner_agent_id,
+                                &binding_id,
+                                generation,
+                                Some(BindingStopReason::Expired),
+                                None,
+                            )
+                            .await;
                             stop_permanently = true;
                             break 'messages;
                         }
@@ -1825,7 +1837,8 @@ async fn run_stream_worker(
                                     &owner_agent_id,
                                     &binding_id,
                                     generation,
-                                    "retired: terminal lifecycle event",
+                                    Some(BindingStopReason::RetiredOnTerminal),
+                                    None,
                                 )
                                 .await;
                                 stop_permanently = true;
@@ -1953,7 +1966,15 @@ async fn check_worker_authorization(
     match authorize_subscription(host, agent_id, subscription) {
         Ok(installation) => Ok(installation),
         Err(AuthorizationError::Revoked(reason)) => {
-            retire_subscription(host, agent_id, binding_id, generation, reason).await;
+            retire_subscription(
+                host,
+                agent_id,
+                binding_id,
+                generation,
+                Some(BindingStopReason::AuthorizationRevoked),
+                Some(reason),
+            )
+            .await;
             Err(CommitError::StopWorker)
         }
         Err(AuthorizationError::Unavailable) => {
@@ -2040,7 +2061,12 @@ async fn commit_mcp_items(
                 let installation = match authorize_subscription(&auth_host, &owner, &subscription) {
                     Ok(installation) => installation,
                     Err(AuthorizationError::Revoked(reason)) => {
-                        store.retire_mcp_subscription_binding(scope, reason, Utc::now())?;
+                        store.retire_mcp_subscription_binding(
+                            scope,
+                            Some(BindingStopReason::AuthorizationRevoked),
+                            Some(reason),
+                            Utc::now(),
+                        )?;
                         return Ok(None);
                     }
                     Err(AuthorizationError::Unavailable) => {
@@ -2060,7 +2086,8 @@ async fn commit_mcp_items(
                             if subscription.expires_at.is_some_and(|ttl| ttl <= Utc::now()) {
                                 store.retire_mcp_subscription_binding(
                                     scope,
-                                    "retired: ttl expired",
+                                    Some(BindingStopReason::Expired),
+                                    None,
                                     Utc::now(),
                                 )?;
                                 return Ok(None);
@@ -2307,11 +2334,12 @@ async fn retire_subscription(
     owner_agent_id: &str,
     binding_id: &str,
     generation: u64,
-    reason: &str,
+    stop_reason: Option<BindingStopReason>,
+    last_error: Option<&str>,
 ) {
     let owner = owner_agent_id.to_string();
     let bid = binding_id.to_string();
-    let reason = reason.to_string();
+    let last_error = last_error.map(str::to_owned);
     let _ = host
         .with_inbox(move |store| {
             let scope = BindingScope {
@@ -2319,7 +2347,12 @@ async fn retire_subscription(
                 binding_id: &bid,
                 generation,
             };
-            store.retire_mcp_subscription_binding(scope, &reason, Utc::now())
+            store.retire_mcp_subscription_binding(
+                scope,
+                stop_reason,
+                last_error.as_deref(),
+                Utc::now(),
+            )
         })
         .await;
 }
@@ -2726,6 +2759,7 @@ fn summary_from_binding(binding: InboxBinding) -> McpSubscriptionSummary {
             .map(|p| p.delivery_mode.clone())
             .unwrap_or_else(|| "poll".to_string()),
         status: binding.spec.status,
+        stop_reason: binding.stop_reason,
         generation: binding.generation,
         notify_policy: binding.spec.notify_policy,
         quiet_window_ms: binding.spec.quiet_window_ms,

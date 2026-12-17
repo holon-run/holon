@@ -3,7 +3,7 @@ use rusqlite::{params, OptionalExtension};
 
 const BINDING_COLUMNS: &str = "binding_id,owner_agent_id,kind,generation,notify_policy,\
     quiet_window_ms,max_hold_ms,status,config_json,remote_checkpoint,gap_detected,last_error,\
-    created_at,updated_at";
+    created_at,updated_at,stop_reason";
 
 impl InboxStore {
     /// Create at generation 1, or update configuration without replacing the
@@ -173,7 +173,8 @@ impl InboxStore {
             ));
         }
         tx.execute(
-            "UPDATE inbox_bindings SET status=?2,last_error=?3,updated_at=?4,mcp_failure_kind=?5
+            "UPDATE inbox_bindings SET status=?2,last_error=?3,updated_at=?4,mcp_failure_kind=?5,
+             stop_reason=NULL
              WHERE binding_id=?1",
             params![
                 scope.binding_id,
@@ -205,6 +206,7 @@ impl InboxStore {
             "UPDATE inbox_bindings SET status=?2,
              last_error=CASE WHEN ?2='active' THEN NULL ELSE last_error END,
              mcp_failure_kind=CASE WHEN ?2='degraded' THEN mcp_failure_kind ELSE NULL END,
+             stop_reason=NULL,
              updated_at=?3
              WHERE binding_id=?1",
             params![scope.binding_id, status.sql(), stamp(now)],
@@ -226,11 +228,13 @@ impl InboxStore {
             return Err(InboxError::Invalid("binding generation exhausted"));
         }
         let now = stamp(now);
+        let stop_reason =
+            (status == BindingStatus::Revoked).then_some(BindingStopReason::Revoked.sql());
         tx.execute(
             "UPDATE inbox_bindings SET generation=generation+1,status=?2,
              remote_checkpoint=NULL,gap_detected=0,last_error=NULL,mcp_failure_kind=NULL,
-             updated_at=?3 WHERE binding_id=?1",
-            params![scope.binding_id, status.sql(), now],
+             stop_reason=?3,updated_at=?4 WHERE binding_id=?1",
+            params![scope.binding_id, status.sql(), stop_reason, now],
         )?;
         tx.execute(
             "UPDATE inbox_wait_claims SET admission_status='cancelled',updated_at=?4
@@ -289,6 +293,7 @@ pub(crate) fn binding_by_id(conn: &Connection, id: &str) -> Result<Option<InboxB
 }
 
 fn read_binding(row: &Row<'_>) -> rusqlite::Result<InboxBinding> {
+    let stop_reason: Option<String> = row.get(14)?;
     Ok(InboxBinding {
         spec: BindingSpec {
             binding_id: row.get(0)?,
@@ -301,6 +306,7 @@ fn read_binding(row: &Row<'_>) -> rusqlite::Result<InboxBinding> {
             config: parse_column(row, 8, |s| Ok(serde_json::from_str(s)?))?,
         },
         generation: row.get(3)?,
+        stop_reason: stop_reason.as_deref().and_then(BindingStopReason::from_sql),
         remote_checkpoint: row.get(9)?,
         gap_detected: row.get(10)?,
         last_error: row.get(11)?,

@@ -282,9 +282,34 @@ merges or closes) must not leak zombie pollers:
   normal wake gate before retirement. Retiring the subscription does not
   suppress an eligible wake or require a `WaitFor`.
 - On terminal retirement or `--ttl` expiry, the host stops the poll/stream
-  worker (or calls `events/unsubscribe`), transitions the `InboxBinding` out
-  of `active` with a terminal reason, and retains previously received
-  `inbox_entries` under normal retention.
+  worker (or detaches an exclusive subscription), keeps the existing
+  `BindingStatus` enum without adding a `retired` status, updates `status`
+  together with nullable persisted `stop_reason`, and retains previously
+  received `inbox_entries` under normal retention:
+
+  | Scenario | `status` | `stop_reason` / `doctor.reason_code` | `doctor.automatic_recovery` |
+  | --- | --- | --- | --- |
+  | `retire_on_terminal` received a terminal occurrence | `paused` | `retired_on_terminal` | `not_needed` |
+  | Subscription TTL elapsed | `paused` | `expired` | `not_needed` |
+  | Connector installation or event/delivery authorization revoked | `paused` | `authorization_revoked` | `not_possible` |
+  | Explicit `holon inbox sub remove` | `revoked` | `revoked` | `not_needed` |
+  | Real runtime failure | `degraded` | `null` (use failure diagnosis) | existing classification |
+
+- `last_error` records real errors only. Normal terminal retirement and TTL
+  expiry clear `last_error` and `mcp_failure_kind`. Explicit `sub remove`
+  keeps generation-fenced revocation without physically deleting historical
+  records.
+- Schema upgrade from pre-`stop_reason` databases maps only exact legacy MCP
+  `paused` `last_error` strings (`retired: terminal lifecycle event` →
+  `retired_on_terminal` and clears `last_error`/`mcp_failure_kind`;
+  `retired: ttl expired` → `expired` and clears `last_error`/`mcp_failure_kind`;
+  `revoked: grant removed or installation unavailable` and
+  `revoked: delivery mode no longer granted` → `authorization_revoked`),
+  without prefix guessing or touching non-MCP rows or unrelated errors.
+  Existing active revocations are recognized by `status = 'revoked'`.
+  Re-subscribing bumps `generation` and clears prior `stop_reason`,
+  `last_error`, and `mcp_failure_kind`, so late writes from an older
+  generation cannot overwrite the new generation.
 
 ---
 
@@ -337,13 +362,25 @@ requests. Without that query parameter, `list` and `status` retain their
 existing response contracts. No worker state is mutated.
 
 Each diagnosed binding reports `binding_id`, `generation`, `status`,
-`has_checkpoint`, `gap_detected`, and a `diagnosis` object with:
+optional `stop_reason`, `has_checkpoint`, `gap_detected`, and a `diagnosis`
+object with:
 
-- `reason_code` — `healthy` when the binding is healthy; otherwise one of
-  `opening`, `unknown`, `invalid_configuration`, `missing_reference`,
-  `credentials_unavailable`, `temporary_network_failure`, `upstream_conflict`.
+- `reason_code` — `healthy` when the binding is healthy; `opening` while
+  opening; `retired_on_terminal`, `expired`, `authorization_revoked`, or
+  `revoked` when stopped with that reason (including legacy `status = 'revoked'`
+  records); otherwise one of `unknown`, `invalid_configuration`,
+  `missing_reference`, `credentials_unavailable`, `temporary_network_failure`,
+  `upstream_conflict`.
   `last_error` is not a fallback classifier: old or unclassified failures
-  report `unknown`, not a guessed code.
+  report `unknown`, not a guessed code. Normal stopped history
+  (`retired_on_terminal`, `expired`, `revoked`) reports `automatic_recovery:
+  not_needed`, omits `rebuild_guidance`, does not prompt troubleshooting, and
+  is not misdiagnosed as `missing_reference` if the connector is later removed.
+  `authorization_revoked` remains visible with `automatic_recovery:
+  not_possible` and prompts verifying connector installation and grants.
+  Unknown pauses, invalid configurations, real failures, and `gap_detected`
+  remain diagnosed independently; stopping one subscription is never reported
+  as a source connection fault.
 - `automatic_recovery` — `not_needed` / `possible` / `not_possible` / `unknown`.
 - `next_step` — a single human-readable sentence.
 - `rebuild_guidance` — optional; when present, a single human-readable string.

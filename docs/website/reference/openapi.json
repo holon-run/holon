@@ -19901,6 +19901,20 @@
                     "degraded"
                   ],
                   "type": "string"
+                },
+                "stop_reason": {
+                  "default": null,
+                  "enum": [
+                    "retired_on_terminal",
+                    "expired",
+                    "authorization_revoked",
+                    "revoked",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -20614,6 +20628,10 @@
                       "enum": [
                         "healthy",
                         "opening",
+                        "retired_on_terminal",
+                        "expired",
+                        "authorization_revoked",
+                        "revoked",
                         "invalid_configuration",
                         "missing_reference",
                         "credentials_unavailable",
@@ -20657,6 +20675,19 @@
                     "degraded"
                   ],
                   "type": "string"
+                },
+                "stop_reason": {
+                  "enum": [
+                    "retired_on_terminal",
+                    "expired",
+                    "authorization_revoked",
+                    "revoked",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -20711,6 +20742,10 @@
                     "enum": [
                       "healthy",
                       "opening",
+                      "retired_on_terminal",
+                      "expired",
+                      "authorization_revoked",
+                      "revoked",
                       "invalid_configuration",
                       "missing_reference",
                       "credentials_unavailable",
@@ -20754,6 +20789,19 @@
                   "degraded"
                 ],
                 "type": "string"
+              },
+              "stop_reason": {
+                "enum": [
+                  "retired_on_terminal",
+                  "expired",
+                  "authorization_revoked",
+                  "revoked",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -20998,6 +21046,19 @@
                   ],
                   "type": "string"
                 },
+                "stop_reason": {
+                  "enum": [
+                    "retired_on_terminal",
+                    "expired",
+                    "authorization_revoked",
+                    "revoked",
+                    null
+                  ],
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "updated_at": {
                   "format": "date-time",
                   "type": "string"
@@ -21061,6 +21122,19 @@
               "degraded"
             ],
             "type": "string"
+          },
+          "stop_reason": {
+            "enum": [
+              "retired_on_terminal",
+              "expired",
+              "authorization_revoked",
+              "revoked",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -21295,6 +21369,19 @@
                   "degraded"
                 ],
                 "type": "string"
+              },
+              "stop_reason": {
+                "enum": [
+                  "retired_on_terminal",
+                  "expired",
+                  "authorization_revoked",
+                  "revoked",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "updated_at": {
                 "format": "date-time",

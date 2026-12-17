@@ -329,15 +329,23 @@ fn print_subscription_diagnostics(response: &Value) {
             .and_then(Value::as_str)
             .unwrap_or("-");
         let status = entry.get("status").and_then(Value::as_str).unwrap_or("-");
+        let stop_reason = entry.get("stop_reason").and_then(Value::as_str);
         let generation = match entry.get("generation").and_then(Value::as_u64) {
             Some(generation) => generation.to_string(),
             None => "-".to_string(),
         };
-        println!(
-            "{binding_id}  {status}  generation={generation}  checkpoint={}  gap_detected={}",
-            flag_word(entry.get("has_checkpoint")),
-            flag_word(entry.get("gap_detected")),
-        );
+        match stop_reason {
+            Some(stop_reason) => println!(
+                "{binding_id}  {status} ({stop_reason})  generation={generation}  checkpoint={}  gap_detected={}",
+                flag_word(entry.get("has_checkpoint")),
+                flag_word(entry.get("gap_detected")),
+            ),
+            None => println!(
+                "{binding_id}  {status}  generation={generation}  checkpoint={}  gap_detected={}",
+                flag_word(entry.get("has_checkpoint")),
+                flag_word(entry.get("gap_detected")),
+            ),
+        }
         let diagnosis = entry.get("diagnosis");
         let reason_code = diagnosis
             .and_then(|diagnosis| diagnosis.get("reason_code"))

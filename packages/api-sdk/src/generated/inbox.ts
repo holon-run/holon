@@ -230,6 +230,11 @@ export interface components {
                 last_error?: string | null;
                 /** @enum {string} */
                 status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /**
+                 * @default null
+                 * @enum {string|null}
+                 */
+                stop_reason: "retired_on_terminal" | "expired" | "authorization_revoked" | "revoked" | null;
             }[];
             /** Format: uint64 */
             discharged_position: number;

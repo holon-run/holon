@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
+  ChevronRight,
   ExternalLink,
   Pencil,
   Plug,
@@ -53,8 +54,36 @@ export function classifyAgentConnectorBinding(
   };
 }
 
+export function isNormalStoppedSubscription(sub: AgentInboxSubscriptionSummary): boolean {
+  if (sub.status === "revoked") {
+    return true;
+  }
+  return (
+    sub.status === "paused" &&
+    (sub.stopReason === "retired_on_terminal" || sub.stopReason === "expired")
+  );
+}
+
+export function isSubscriptionDegradedOrError(sub: AgentInboxSubscriptionSummary): boolean {
+  if (isNormalStoppedSubscription(sub)) {
+    return false;
+  }
+  if (sub.status === "degraded") {
+    return true;
+  }
+  if (sub.status === "paused" && sub.stopReason === "authorization_revoked") {
+    return true;
+  }
+  return Boolean(sub.lastError);
+}
+
+export function shouldCollapseSubscriptionToHistory(sub: AgentInboxSubscriptionSummary): boolean {
+  return isNormalStoppedSubscription(sub) && !sub.gapDetected;
+}
+
 export function subscriptionStatusTone(
   status: AgentInboxSubscriptionSummary["status"],
+  stopReason?: AgentInboxSubscriptionSummary["stopReason"],
 ): SubscriptionBadgeTone {
   switch (status) {
     case "active":
@@ -62,10 +91,17 @@ export function subscriptionStatusTone(
     case "opening":
       return "accent";
     case "paused":
+      if (stopReason === "retired_on_terminal" || stopReason === "expired") {
+        return "muted";
+      }
+      if (stopReason === "authorization_revoked") {
+        return "danger";
+      }
       return "warning";
     case "degraded":
-    case "revoked":
       return "danger";
+    case "revoked":
+      return "muted";
     default:
       return "neutral";
   }
@@ -171,39 +207,119 @@ function createScopeEditorState(
   };
 }
 
+function stopReasonTranslationKey(
+  stopReason: NonNullable<AgentInboxSubscriptionSummary["stopReason"]>,
+): string {
+  switch (stopReason) {
+    case "retired_on_terminal":
+      return "rightPanel.connectors.stopReasonRetiredOnTerminal";
+    case "expired":
+      return "rightPanel.connectors.stopReasonExpired";
+    case "authorization_revoked":
+      return "rightPanel.connectors.stopReasonAuthorizationRevoked";
+    case "revoked":
+      return "rightPanel.connectors.stopReasonRevoked";
+  }
+}
+
+function SubscriptionDiagnosticItem({ sub }: { sub: AgentInboxSubscriptionSummary }) {
+  const { t } = useTranslation();
+  const hasIssue = isSubscriptionDegradedOrError(sub);
+  const alertMessage = hasIssue
+    ? (sub.lastError
+        ?? (sub.stopReason === "authorization_revoked"
+          ? t("rightPanel.connectors.authorizationRevokedAlert")
+          : null))
+    : null;
+
+  return (
+    <li className="agent-connector-sub-item">
+      <div className="agent-connector-sub-row">
+        <code>{sub.eventName}</code>
+        <Badge tone="neutral">{sub.deliveryMode}</Badge>
+        <Badge tone={subscriptionStatusTone(sub.status, sub.stopReason)}>{sub.status}</Badge>
+        {sub.stopReason ? (
+          <Badge tone={sub.stopReason === "authorization_revoked" ? "danger" : "muted"}>
+            {t(stopReasonTranslationKey(sub.stopReason))}
+          </Badge>
+        ) : null}
+        {sub.gapDetected ? (
+          <Badge tone="warning">{t("rightPanel.connectors.gapDetected")}</Badge>
+        ) : null}
+      </div>
+      {alertMessage ? (
+        <p className="agent-connector-sub-error" role="status">
+          <AlertTriangle size={12} aria-hidden="true" />
+          <span>{alertMessage}</span>
+        </p>
+      ) : null}
+    </li>
+  );
+}
+
 function SubscriptionDiagnosticsList({
   subscriptions,
 }: {
   subscriptions: AgentInboxSubscriptionSummary[];
 }) {
   const { t } = useTranslation();
+  const [historyOpen, setHistoryOpen] = useState(false);
   if (subscriptions.length === 0) return null;
+
+  const visibleSubscriptions = subscriptions.filter(
+    (sub) => !shouldCollapseSubscriptionToHistory(sub),
+  );
+  const historySubscriptions = subscriptions.filter((sub) =>
+    shouldCollapseSubscriptionToHistory(sub),
+  );
+
   return (
     <div className="agent-connector-subscriptions">
-      <div className="agent-connector-sub-head">
-        <Radio size={12} aria-hidden="true" />
-        <span>{t("rightPanel.connectors.subscriptionsHeading", { count: subscriptions.length })}</span>
-      </div>
-      <ul className="agent-connector-sub-list">
-        {subscriptions.map((sub) => (
-          <li key={sub.bindingId} className="agent-connector-sub-item">
-            <div className="agent-connector-sub-row">
-              <code>{sub.eventName}</code>
-              <Badge tone="neutral">{sub.deliveryMode}</Badge>
-              <Badge tone={subscriptionStatusTone(sub.status)}>{sub.status}</Badge>
-              {sub.gapDetected ? (
-                <Badge tone="warning">{t("rightPanel.connectors.gapDetected")}</Badge>
-              ) : null}
-            </div>
-            {sub.lastError ? (
-              <p className="agent-connector-sub-error" role="status">
-                <AlertTriangle size={12} aria-hidden="true" />
-                <span>{sub.lastError}</span>
-              </p>
-            ) : null}
-          </li>
-        ))}
-      </ul>
+      {visibleSubscriptions.length > 0 ? (
+        <>
+          <div className="agent-connector-sub-head">
+            <Radio size={12} aria-hidden="true" />
+            <span>
+              {t("rightPanel.connectors.subscriptionsHeading", {
+                count: visibleSubscriptions.length,
+              })}
+            </span>
+          </div>
+          <ul className="agent-connector-sub-list">
+            {visibleSubscriptions.map((sub) => (
+              <SubscriptionDiagnosticItem key={sub.bindingId} sub={sub} />
+            ))}
+          </ul>
+        </>
+      ) : null}
+      {historySubscriptions.length > 0 ? (
+        <div className="agent-connector-sub-history">
+          <button
+            type="button"
+            className="agent-connector-sub-history-toggle"
+            aria-expanded={historyOpen}
+            onClick={() => setHistoryOpen((prev) => !prev)}
+          >
+            {historyOpen ? (
+              <ChevronDown size={12} aria-hidden="true" />
+            ) : (
+              <ChevronRight size={12} aria-hidden="true" />
+            )}
+            <span>
+              {t("rightPanel.connectors.subscriptionHistoryToggle", {
+                count: historySubscriptions.length,
+              })}
+            </span>
+          </button>
+          {historyOpen ? (
+            <ul className="agent-connector-sub-list">
+              {historySubscriptions.map((sub) => (
+                <SubscriptionDiagnosticItem key={sub.bindingId} sub={sub} />
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -225,10 +341,7 @@ export function AgentConnectorsOverviewSection({
     expanded,
   );
   const degradedCount = useMemo(
-    () =>
-      subscriptions.filter(
-        (sub) => sub.status === "degraded" || (sub.status !== "revoked" && Boolean(sub.lastError)),
-      ).length,
+    () => subscriptions.filter((sub) => isSubscriptionDegradedOrError(sub)).length,
     [subscriptions],
   );
 
@@ -256,7 +369,7 @@ export function AgentConnectorsOverviewSection({
           {connectors.map((connector) => {
             const cls = classifyAgentConnectorBinding(agentId, detailsById[connector.connectorId]);
             const subs = subscriptions.filter((sub) => sub.connectorId === connector.connectorId);
-            const hasSubError = subs.some((sub) => sub.status === "degraded" || Boolean(sub.lastError));
+            const hasSubError = subs.some((sub) => isSubscriptionDegradedOrError(sub));
             return (
               <li key={connector.connectorId}>
                 <button
@@ -358,11 +471,12 @@ export function AgentConnectorManagerPanel({
   );
 
   const orphanSubscriptions = useMemo(
-    () =>
-      subscriptions.filter(
-        (sub) => !boundConnectorIds.has(sub.connectorId) && sub.status !== "revoked",
-      ),
+    () => subscriptions.filter((sub) => !boundConnectorIds.has(sub.connectorId)),
     [boundConnectorIds, subscriptions],
+  );
+  const hasVisibleOrphanSubscriptions = useMemo(
+    () => orphanSubscriptions.some((sub) => !shouldCollapseSubscriptionToHistory(sub)),
+    [orphanSubscriptions],
   );
 
   async function openQuickBind() {
@@ -888,7 +1002,9 @@ export function AgentConnectorManagerPanel({
 
       {orphanSubscriptions.length > 0 ? (
         <div className="agent-connector-card">
-          <strong>{t("rightPanel.connectors.otherSubscriptionsHeading")}</strong>
+          {hasVisibleOrphanSubscriptions ? (
+            <strong>{t("rightPanel.connectors.otherSubscriptionsHeading")}</strong>
+          ) : null}
           <SubscriptionDiagnosticsList subscriptions={orphanSubscriptions} />
         </div>
       ) : null}

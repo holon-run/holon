@@ -48,11 +48,12 @@ use holon_config::{
     persisted_config_path, with_persisted_config_read_lock, ConnectorTransportConfigFile,
 };
 use holon_inbox::{
-    BindingFilters, BindingKind, BindingPendingSummary, BindingScope, BindingStatus, BusinessKeys,
-    CursorUpdate, InboxError, IncomingEvent, IncomingPayload, PendingDeliveryKey,
-    PendingDeliveryOutcome, Receipt, SourceBatchCommit, SourceBatchCommitOutcome, SourceBatchEvent,
-    SourceEventCommitOutcome, SourceGap, SourceGapKind, SourcePendingTarget, SourceRecoveryMode,
-    SourceStream, SourceStreamSpec, TargetAuthorizationCheck, WakeClass, MCP_GROUP_KEY_MAX_CHARS,
+    BindingFilters, BindingKind, BindingPendingSummary, BindingScope, BindingStatus,
+    BindingStopReason, BusinessKeys, CursorUpdate, InboxError, IncomingEvent, IncomingPayload,
+    PendingDeliveryKey, PendingDeliveryOutcome, Receipt, SourceBatchCommit,
+    SourceBatchCommitOutcome, SourceBatchEvent, SourceEventCommitOutcome, SourceGap, SourceGapKind,
+    SourcePendingTarget, SourceRecoveryMode, SourceStream, SourceStreamSpec,
+    TargetAuthorizationCheck, WakeClass, MCP_GROUP_KEY_MAX_CHARS,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -708,7 +709,10 @@ impl ExclusiveDispatcher {
                         .as_deref()
                         .and_then(sanitize_binding_delivery_error_code)
                 });
-            let connection_has_error = stream_status
+            let connection_has_error = !matches!(
+                binding.spec.status,
+                BindingStatus::Paused | BindingStatus::Revoked
+            ) && stream_status
                 .is_some_and(|s| s.halted || s.backoff_active || s.connection_error_code.is_some());
             let has_config_error = recent_error_map.contains_key(binding.spec.binding_id.as_str())
                 && binding.spec.status == BindingStatus::Degraded;
@@ -1179,7 +1183,12 @@ fn commit_source_batch_tx(
         }
 
         if sub_cfg.expires_at.is_some_and(|ttl| ttl <= now) {
-            let _ = store.retire_mcp_subscription_binding(scope, "retired: ttl expired", now);
+            let _ = store.retire_mcp_subscription_binding(
+                scope,
+                Some(BindingStopReason::Expired),
+                None,
+                now,
+            );
             detach_bindings.push((snapshot.binding_id.clone(), snapshot.binding_generation));
             continue;
         }
@@ -1190,7 +1199,8 @@ fn commit_source_batch_tx(
                 let _ = store.invalidate_binding_pending_source_deliveries(scope, now);
                 let _ = store.retire_mcp_subscription_binding(
                     scope,
-                    "revoked: owner agent is not active",
+                    Some(BindingStopReason::AuthorizationRevoked),
+                    Some("revoked: owner agent is not active"),
                     now,
                 );
                 detach_bindings.push((snapshot.binding_id.clone(), snapshot.binding_generation));
@@ -1205,7 +1215,8 @@ fn commit_source_batch_tx(
                 let _ = store.invalidate_binding_pending_source_deliveries(scope, now);
                 let _ = store.retire_mcp_subscription_binding(
                     scope,
-                    "revoked: installation disabled",
+                    Some(BindingStopReason::AuthorizationRevoked),
+                    Some("revoked: installation disabled"),
                     now,
                 );
                 detach_bindings.push((snapshot.binding_id.clone(), snapshot.binding_generation));
@@ -1213,7 +1224,12 @@ fn commit_source_batch_tx(
             }
             Err(AuthorizationError::Revoked(reason)) => {
                 let _ = store.invalidate_binding_pending_source_deliveries(scope, now);
-                let _ = store.retire_mcp_subscription_binding(scope, reason, now);
+                let _ = store.retire_mcp_subscription_binding(
+                    scope,
+                    Some(BindingStopReason::AuthorizationRevoked),
+                    Some(reason),
+                    now,
+                );
                 detach_bindings.push((snapshot.binding_id.clone(), snapshot.binding_generation));
                 continue;
             }
@@ -1625,7 +1641,7 @@ fn deliver_one_pending_tx(
         Err(err) => return Err(err),
     };
 
-    let mut revoke_reason: Option<&'static str> = None;
+    let mut revoke_reason: Option<(Option<BindingStopReason>, &'static str)> = None;
     let mut retire_on_terminal = false;
     let auth = match &binding {
         None => TargetAuthorizationCheck::Authorized,
@@ -1643,7 +1659,7 @@ fn deliver_one_pending_tx(
         Some(b) => {
             match serde_json::from_value::<PersistedMcpSubscriptionConfig>(b.spec.config.clone()) {
                 Err(_) => {
-                    revoke_reason = Some("revoked: invalid MCP subscription config");
+                    revoke_reason = Some((None, "revoked: invalid MCP subscription config"));
                     TargetAuthorizationCheck::Revoked
                 }
                 Ok(sub_cfg) => {
@@ -1652,12 +1668,14 @@ fn deliver_one_pending_tx(
                         .as_ref()
                         .is_some_and(|meta| meta.stream_key == pending.stream_key)
                     {
-                        revoke_reason = Some("revoked: subscription moved off exclusive stream");
+                        revoke_reason =
+                            Some((None, "revoked: subscription moved off exclusive stream"));
                         TargetAuthorizationCheck::Revoked
                     } else if sub_cfg.expires_at.is_some_and(|ttl| ttl <= now) {
                         let _ = store.retire_mcp_subscription_binding(
                             scope,
-                            "retired: ttl expired",
+                            Some(BindingStopReason::Expired),
+                            None,
                             now,
                         );
                         return Ok(DeliverOneResult::Invalidated { detach: true });
@@ -1673,11 +1691,17 @@ fn deliver_one_pending_tx(
                                     TargetAuthorizationCheck::Authorized
                                 }
                                 Ok(_) => {
-                                    revoke_reason = Some("revoked: installation disabled");
+                                    revoke_reason = Some((
+                                        Some(BindingStopReason::AuthorizationRevoked),
+                                        "revoked: installation disabled",
+                                    ));
                                     TargetAuthorizationCheck::Revoked
                                 }
                                 Err(AuthorizationError::Revoked(reason)) => {
-                                    revoke_reason = Some(reason);
+                                    revoke_reason = Some((
+                                        Some(BindingStopReason::AuthorizationRevoked),
+                                        reason,
+                                    ));
                                     TargetAuthorizationCheck::Revoked
                                 }
                                 Err(AuthorizationError::Unavailable) => {
@@ -1685,7 +1709,10 @@ fn deliver_one_pending_tx(
                                 }
                             },
                             Ok(false) => {
-                                revoke_reason = Some("revoked: owner agent is not active");
+                                revoke_reason = Some((
+                                    Some(BindingStopReason::AuthorizationRevoked),
+                                    "revoked: owner agent is not active",
+                                ));
                                 TargetAuthorizationCheck::Revoked
                             }
                             Err(()) => return Ok(DeliverOneResult::Deferred),
@@ -1715,7 +1742,8 @@ fn deliver_one_pending_tx(
             if terminal && retire_on_terminal && !matches!(receipt, Receipt::Filtered) {
                 let _ = store.retire_mcp_subscription_binding(
                     scope,
-                    "retired: terminal lifecycle event",
+                    Some(BindingStopReason::RetiredOnTerminal),
+                    None,
                     now,
                 );
                 retired_terminal = true;
@@ -1730,8 +1758,9 @@ fn deliver_one_pending_tx(
             PendingDeliveryOutcome::DeferredPaused | PendingDeliveryOutcome::DeferredBackoff { .. },
         ) => Ok(DeliverOneResult::Deferred),
         Ok(PendingDeliveryOutcome::Invalidated { .. }) => {
-            if let Some(reason) = revoke_reason {
-                let _ = store.retire_mcp_subscription_binding(scope, reason, now);
+            if let Some((stop_reason, reason)) = revoke_reason {
+                let _ =
+                    store.retire_mcp_subscription_binding(scope, stop_reason, Some(reason), now);
             }
             Ok(DeliverOneResult::Invalidated {
                 detach: revoke_reason.is_some(),

@@ -1768,6 +1768,12 @@ const en = {
       inputSchema: "Input schema",
       subscriptionsHeading: "Inbox subscriptions ({{count}})",
       otherSubscriptionsHeading: "Other active inbox subscriptions",
+      subscriptionHistoryToggle: "Stopped history ({{count}})",
+      stopReasonRetiredOnTerminal: "retired on terminal",
+      stopReasonExpired: "expired",
+      stopReasonAuthorizationRevoked: "authorization revoked",
+      stopReasonRevoked: "revoked",
+      authorizationRevokedAlert: "Connector installation or event grant authorization is no longer valid.",
       gapDetected: "Gap detected",
     },
     webhooks: {

@@ -28,7 +28,7 @@ use holon_config::{
     load_persisted_config_at, persisted_config_path, BoundMcpInstanceSummary, ConnectorConfigFile,
     McpBindingError,
 };
-use holon_inbox::{BindingFilters, BindingStatus, NotifyPolicy};
+use holon_inbox::{BindingFilters, BindingStatus, BindingStopReason, NotifyPolicy};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -254,6 +254,8 @@ pub struct McpSubscriptionSummary {
     pub arguments: Map<String, Value>,
     pub delivery_mode: String,
     pub status: BindingStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<BindingStopReason>,
     pub generation: u64,
     pub notify_policy: NotifyPolicy,
     pub quiet_window_ms: u64,
@@ -277,6 +279,8 @@ pub struct McpSubscriptionDiagnosticItem {
     pub binding_id: String,
     pub generation: u64,
     pub status: BindingStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<BindingStopReason>,
     pub has_checkpoint: bool,
     pub gap_detected: bool,
     pub diagnosis: McpSubscriptionDiagnosis,
@@ -296,6 +300,10 @@ pub struct McpSubscriptionDiagnosis {
 pub enum McpSubscriptionReasonCode {
     Healthy,
     Opening,
+    RetiredOnTerminal,
+    Expired,
+    AuthorizationRevoked,
+    Revoked,
     InvalidConfiguration,
     MissingReference,
     CredentialsUnavailable,
@@ -330,6 +338,8 @@ pub struct McpSubscriptionRemoveResult {
     pub binding_id: String,
     pub owner_agent_id: String,
     pub status: BindingStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<BindingStopReason>,
     pub generation: u64,
 }
 

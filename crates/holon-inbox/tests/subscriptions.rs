@@ -94,15 +94,17 @@ fn mcp_subscription_ensure_activate_retire_and_reactivate_lifecycle() {
     let retired = store
         .retire_mcp_subscription_binding(
             scope,
-            "retired: terminal lifecycle event",
+            Some(BindingStopReason::RetiredOnTerminal),
+            None,
             t0 + TimeDelta::seconds(3),
         )
         .expect("retire");
     assert_eq!(retired.spec.status, BindingStatus::Paused);
     assert_eq!(
-        retired.last_error.as_deref(),
-        Some("retired: terminal lifecycle event")
+        retired.stop_reason,
+        Some(BindingStopReason::RetiredOnTerminal)
     );
+    assert_eq!(retired.last_error, None);
     let due = store
         .list_due_agent_wakes(t0 + TimeDelta::seconds(3))
         .expect("due wakes preserved");
@@ -131,6 +133,8 @@ fn mcp_subscription_ensure_activate_retire_and_reactivate_lifecycle() {
     assert_eq!(reactivated.start_position, 1);
     assert_eq!(reactivated.binding.generation, 2);
     assert_eq!(reactivated.binding.spec.status, BindingStatus::Opening);
+    assert_eq!(reactivated.binding.stop_reason, None);
+    assert_eq!(reactivated.binding.last_error, None);
     assert_eq!(reactivated.binding.remote_checkpoint, None);
 
     // Global lookup by kind finds it for restart recovery.
@@ -202,7 +206,8 @@ fn wait_arm_matches_retained_entries_on_terminally_retired_binding_without_armin
     store
         .retire_mcp_subscription_binding(
             scope,
-            "retired: terminal event",
+            Some(BindingStopReason::RetiredOnTerminal),
+            None,
             t0 + TimeDelta::seconds(2),
         )
         .expect("retire");
@@ -457,7 +462,8 @@ fn retiring_binding_and_route_switch_atomically_invalidate_pending_deliveries() 
     store
         .retire_mcp_subscription_binding(
             scope_v1,
-            "retired: ttl expired",
+            Some(BindingStopReason::Expired),
+            None,
             t0 + TimeDelta::seconds(3),
         )
         .expect("retire");

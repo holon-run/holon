@@ -72,11 +72,16 @@ holon inbox read --binding "$binding_id"
 holon inbox ack --id "$entry_id"
 ```
 
-Do not acknowledge unrelated or unfinished work. On merge or close, check
-both IDs with `holon inbox sub status "$binding_id"`: `retire_on_terminal`
-pauses each subscription when **that feed** reports a terminal event. Handle
-and acknowledge any remaining entries. If tracking ends early or a feed
-doesn't retire, remove only this task's authorized temporary bindings with
-`holon inbox sub remove "$binding_id"`. Likewise remove any temporary broad
-feed this task created once the narrow feeds work. Verify with
-`holon inbox sub list`; leave pre-existing or shared subscriptions alone.
+Do not acknowledge unrelated or unfinished work. On merge or close, process
+and acknowledge remaining entries per feed — including terminal entries —
+before concluding. Check both IDs with `holon inbox sub status "$binding_id"`:
+`retire_on_terminal` pauses each subscription when **that feed** reports a
+terminal event (`status: "paused"`, `stop_reason: "retired_on_terminal"`,
+cleared `last_error`). A feed that has already auto-retired does not need
+`holon inbox sub remove`. Call `holon inbox sub remove "$binding_id"` only when
+stopping tracking early or stopping a feed this task created that has not
+retired (and any temporary broad feed this task created once the narrow feeds
+work). Removing a subscription revokes and fences it (`status: "revoked"`,
+`stop_reason: "revoked"`); it neither purges historical Inbox rows nor replaces
+acknowledging handled entries. Verify with `holon inbox sub list`; leave
+pre-existing or shared subscriptions alone.

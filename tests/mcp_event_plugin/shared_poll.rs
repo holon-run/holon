@@ -771,6 +771,10 @@ async fn shared_poll_revocation_retires_only_the_revoked_member() -> Result<()> 
     wait_for_subscription_status(&host, AGENT_B, &id_b, BindingStatus::Paused).await?;
     let retired = host.mcp_subscription_status(AGENT_B, &id_b).await?;
     assert_eq!(
+        retired.stop_reason,
+        Some(holon_inbox::BindingStopReason::AuthorizationRevoked)
+    );
+    assert_eq!(
         retired.last_error.as_deref(),
         Some("revoked: grant removed or installation unavailable")
     );
@@ -1045,5 +1049,219 @@ async fn shared_poll_partial_commit_failure_rolls_back_and_resumes() -> Result<(
     host.shutdown().await?;
     let rollback = poll_entries(&log)?;
     assert_eq!(distinct_pids(&rollback[entries.len()..]).len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_poll_terminal_and_ttl_retire_independently_without_affecting_peers() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let program = write_shared_poll_fixture(scratch.path())?;
+    let log = scratch.path().join("polls.jsonl");
+    let pages = scratch.path().join("pages.json");
+
+    let terminal_event = |id: u64| {
+        json!({
+            "eventId": format!("ev-{id}"),
+            "name": EVENT,
+            "timestamp": "2026-12-12T00:00:00Z",
+            "data": {"id": id, "state": "merged"},
+            "_meta": {
+                "io.holon.inbox": {
+                    "subject": format!("pr:{id}"),
+                    "summary": format!("terminal event {id}"),
+                    "wakeClass": "immediate",
+                    "lifecycle": { "terminal": true }
+                }
+            }
+        })
+    };
+
+    write_pages(
+        &pages,
+        json!({
+            "null": {
+                "events": [event(1)],
+                "cursor": "C1",
+                "hasMore": false,
+                "truncated": true,
+                "nextPollMs": 40
+            },
+            "C1": page(vec![], "C1", false)
+        }),
+    )?;
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    let connectors = &mut config.stored_config.connectors;
+    connectors.instances.insert(
+        "github".into(),
+        shared_poll_connector(&program, &log, &pages, Some(McpSessionScope::Shared)),
+    );
+    connectors.bindings.push(github_grant(AGENT_A, REPO_A));
+    connectors.bindings.push(github_grant(AGENT_B, REPO_A));
+    connectors.bindings.push(github_grant(AGENT_C, REPO_A));
+
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    host.create_named_agent(AGENT_B, None).await?;
+    host.create_named_agent(AGENT_C, None).await?;
+    let client = Client::new();
+
+    let add_with = |agent: &str, body: Value| {
+        let client = &client;
+        let base = &base;
+        let agent = agent.to_string();
+        async move {
+            let added = expect_json(
+                client
+                    .post(format!(
+                        "{base}/api/control/agents/{agent}/inbox/subscriptions"
+                    ))
+                    .bearer_auth(CONTROL_TOKEN)
+                    .json(&body)
+                    .send()
+                    .await?,
+                StatusCode::OK,
+            )
+            .await?;
+            Ok::<String, anyhow::Error>(added["binding_id"].as_str().unwrap().to_string())
+        }
+    };
+
+    let id_a = add_with(
+        AGENT_A,
+        json!({
+            "connector_id": "github",
+            "event_name": EVENT,
+            "arguments": {"repo": REPO_A},
+            "delivery": "poll",
+            "retire_on_terminal": true
+        }),
+    )
+    .await?;
+    let id_b = add_with(
+        AGENT_B,
+        json!({
+            "connector_id": "github",
+            "event_name": EVENT,
+            "arguments": {"repo": REPO_A},
+            "delivery": "poll",
+            "retire_on_terminal": false
+        }),
+    )
+    .await?;
+    let id_c = add_with(
+        AGENT_C,
+        json!({
+            "connector_id": "github",
+            "event_name": EVENT,
+            "arguments": {"repo": REPO_A},
+            "delivery": "poll",
+            "retire_on_terminal": false,
+            "ttl_ms": 900
+        }),
+    )
+    .await?;
+
+    wait_for_heads(&host, &[AGENT_A, AGENT_B, AGENT_C], 1).await?;
+
+    write_pages(
+        &pages,
+        json!({
+            "null": page(vec![event(1)], "C1", false),
+            "C1": page(vec![terminal_event(2)], "C2", false),
+            "C2": page(vec![], "C2", false)
+        }),
+    )?;
+
+    wait_for_heads(&host, &[AGENT_A, AGENT_B, AGENT_C], 2).await?;
+    wait_for_subscription_status(&host, AGENT_A, &id_a, BindingStatus::Paused).await?;
+
+    let sub_a = host.mcp_subscription_status(AGENT_A, &id_a).await?;
+    assert_eq!(sub_a.status, BindingStatus::Paused);
+    assert_eq!(
+        sub_a.stop_reason,
+        Some(holon_inbox::BindingStopReason::RetiredOnTerminal)
+    );
+    assert_eq!(sub_a.last_error, None);
+    assert_eq!(sub_a.remote_checkpoint.as_deref(), Some("C2"));
+    assert!(
+        sub_a.gap_detected,
+        "gap_detected must survive terminal retirement"
+    );
+
+    let sub_b = host.mcp_subscription_status(AGENT_B, &id_b).await?;
+    assert_eq!(sub_b.status, BindingStatus::Active);
+    assert_eq!(sub_b.stop_reason, None);
+
+    wait_for_subscription_status(&host, AGENT_C, &id_c, BindingStatus::Paused).await?;
+    let sub_c = host.mcp_subscription_status(AGENT_C, &id_c).await?;
+    assert_eq!(sub_c.status, BindingStatus::Paused);
+    assert_eq!(
+        sub_c.stop_reason,
+        Some(holon_inbox::BindingStopReason::Expired)
+    );
+    assert_eq!(sub_c.last_error, None);
+    assert_eq!(sub_c.remote_checkpoint.as_deref(), Some("C2"));
+
+    write_pages(
+        &pages,
+        json!({
+            "null": page(vec![event(1)], "C1", false),
+            "C1": page(vec![terminal_event(2)], "C2", false),
+            "C2": page(vec![event(3)], "C3", false),
+            "C3": page(vec![], "C3", false)
+        }),
+    )?;
+    wait_for_heads(&host, &[AGENT_B], 3).await?;
+    assert_eq!(head_position(&host, AGENT_A).await?, 2);
+    assert_eq!(head_position(&host, AGENT_C).await?, 2);
+    assert_eq!(
+        host.mcp_subscription_status(AGENT_B, &id_b)
+            .await?
+            .remote_checkpoint
+            .as_deref(),
+        Some("C3")
+    );
+
+    for agent in [AGENT_A, AGENT_C] {
+        let entries = expect_json(
+            client
+                .get(format!("{base}/api/control/agents/{agent}/inbox/entries"))
+                .bearer_auth(CONTROL_TOKEN)
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?;
+        let ids: Vec<&str> = entries["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["latest"]["entry"]["entry_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2, "{agent} committed entries preserved");
+        let ack = expect_json(
+            client
+                .post(format!("{base}/api/control/agents/{agent}/inbox/ack"))
+                .bearer_auth(CONTROL_TOKEN)
+                .json(&json!({ "entry_ids": ids }))
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(ack["acked_count"], 2, "{agent} ACK preserved");
+    }
+
+    let entries = poll_entries(&log)?;
+    assert_eq!(
+        distinct_pids(&entries_for(&entries, REPO_A)).len(),
+        1,
+        "shared poll group connection must survive individual member retirements"
+    );
+
+    host.shutdown().await?;
+    server.abort();
     Ok(())
 }

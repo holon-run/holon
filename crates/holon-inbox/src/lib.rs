@@ -32,7 +32,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const V3_MIGRATION: &str = "ALTER TABLE inbox_bindings ADD COLUMN mcp_failure_kind TEXT";
 // SQLite application ID: ASCII "HINB". Refuse to initialize unrelated files.
 const APPLICATION_ID: i64 = 0x4849_4e42;
@@ -59,6 +59,7 @@ const V5_MIGRATION: &str =
     "ALTER TABLE inbox_entries ADD COLUMN wake_filter_suppressed INTEGER NOT NULL DEFAULT 0";
 const V6_MIGRATION: &str = include_str!("schema_wake_batches.sql");
 const V7_MIGRATION: &str = include_str!("schema_source_streams.sql");
+const V8_MIGRATION: &str = include_str!("schema_stop_reason.sql");
 
 pub struct InboxStore {
     conn: Connection,
@@ -109,7 +110,7 @@ impl InboxStore {
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         match (app_id, version) {
             (APPLICATION_ID, SCHEMA_VERSION) => {}
-            (APPLICATION_ID, 1..=6) => {
+            (APPLICATION_ID, 1..=7) => {
                 if version == 1 {
                     tx.execute_batch(V2_MIGRATION)?;
                 }
@@ -125,7 +126,10 @@ impl InboxStore {
                 if version < 6 {
                     tx.execute_batch(V6_MIGRATION)?;
                 }
-                tx.execute_batch(V7_MIGRATION)?;
+                if version < 7 {
+                    tx.execute_batch(V7_MIGRATION)?;
+                }
+                tx.execute_batch(V8_MIGRATION)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             (0, 0) => {

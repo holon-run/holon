@@ -818,6 +818,7 @@ async fn operator_revoke_fences_already_running_poll_and_stream() -> Result<()> 
         loop {
             let stream_status = status(&stream).await?;
             if stream_status["status"] == "paused" {
+                assert_eq!(stream_status["stop_reason"], "authorization_revoked");
                 assert_eq!(
                     stream_status["last_error"],
                     "revoked: delivery mode no longer granted"
@@ -1446,9 +1447,10 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
     assert!(final_status.get("installation_id").is_none());
     assert_eq!(final_status["remote_checkpoint"], "c-2");
     assert_eq!(final_status["gap_detected"], true);
-    assert_eq!(
-        final_status["last_error"],
-        "retired: terminal lifecycle event"
+    assert_eq!(final_status["stop_reason"], "retired_on_terminal");
+    assert!(
+        final_status.get("last_error").is_none() || final_status["last_error"].is_null(),
+        "normal terminal retirement must clear last_error: {final_status}"
     );
 
     // Ensure polling truly stopped after auto-retirement.
@@ -1653,6 +1655,7 @@ async fn mcp_subscription_arguments_are_not_limited_by_advisory_binding_hints() 
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(retired["status"], "paused", "{retired}");
+    assert_eq!(retired["stop_reason"], "authorization_revoked", "{retired}");
     assert_eq!(
         retired["last_error"],
         "revoked: grant removed or installation unavailable"
@@ -2264,10 +2267,11 @@ async fn readding_active_subscription_with_updated_options_restarts_worker() -> 
         let sub = &status["subscription"];
         if sub["status"] == "paused" {
             assert_eq!(sub["retire_on_terminal"], true);
-            assert!(sub["last_error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("retired"));
+            assert_eq!(sub["stop_reason"], "retired_on_terminal");
+            assert!(
+                sub.get("last_error").is_none() || sub["last_error"].is_null(),
+                "normal terminal retirement must clear last_error: {sub}"
+            );
             break;
         }
         assert!(
@@ -3217,5 +3221,447 @@ async fn connector_reload_fails_closed_when_plugin_declares_exclusive_contract()
     host.shutdown().await?;
     server.abort();
     mock_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_subscription_poll_and_stream_terminal_ttl_and_isolation() -> Result<()> {
+    // ── Part 1: Normal poll (terminal + retire_on_terminal=false + TTL + sibling isolation) ──
+    let poll_terminal_state = MockMcpState::default();
+    poll_terminal_state
+        .poll_pages
+        .lock()
+        .unwrap()
+        .push_back(json!({
+            "events": [
+                {
+                    "eventId": "poll-ev-1",
+                    "name": "github.pr.checks",
+                    "timestamp": "2026-12-03T12:00:00Z",
+                    "data": { "state": "open" },
+                    "_meta": {
+                        "io.holon.inbox": {
+                            "subject": "pr:5491",
+                            "summary": "PR opened",
+                            "wakeClass": "immediate"
+                        }
+                    }
+                },
+                {
+                    "eventId": "poll-ev-2-terminal",
+                    "name": "github.pr.checks",
+                    "timestamp": "2026-12-03T12:01:00Z",
+                    "data": { "state": "merged" },
+                    "_meta": {
+                        "io.holon.inbox": {
+                            "subject": "pr:5491",
+                            "summary": "PR merged",
+                            "wakeClass": "immediate",
+                            "lifecycle": { "terminal": true }
+                        }
+                    }
+                }
+            ],
+            "cursor": "p-c1",
+            "hasMore": false,
+            "truncated": true,
+            "nextPollMs": 80
+        }));
+
+    let poll_keep_state = MockMcpState::default();
+    {
+        let mut pages = poll_keep_state.poll_pages.lock().unwrap();
+        pages.push_back(json!({
+            "events": [{
+                "eventId": "keep-ev-1-terminal",
+                "name": "github.pr.checks",
+                "timestamp": "2026-12-03T12:00:00Z",
+                "data": { "state": "closed" },
+                "_meta": {
+                    "io.holon.inbox": {
+                        "subject": "pr:5492",
+                        "summary": "PR closed (keep polling)",
+                        "wakeClass": "immediate",
+                        "lifecycle": { "terminal": true }
+                    }
+                }
+            }],
+            "cursor": "k-c1",
+            "hasMore": false,
+            "nextPollMs": 80
+        }));
+        pages.push_back(json!({
+            "events": [{
+                "eventId": "keep-ev-2-reopened",
+                "name": "github.pr.checks",
+                "timestamp": "2026-12-03T12:01:00Z",
+                "data": { "state": "reopened" },
+                "_meta": {
+                    "io.holon.inbox": {
+                        "subject": "pr:5492",
+                        "summary": "PR reopened",
+                        "wakeClass": "immediate"
+                    }
+                }
+            }],
+            "cursor": "k-c2",
+            "hasMore": false,
+            "nextPollMs": 80
+        }));
+    }
+
+    let poll_ttl_state = MockMcpState::default();
+    poll_ttl_state.poll_pages.lock().unwrap().push_back(json!({
+        "events": [{
+            "eventId": "ttl-poll-ev-1",
+            "name": "github.pr.checks",
+            "timestamp": "2026-12-03T12:00:00Z",
+            "data": { "state": "open" },
+            "_meta": {
+                "io.holon.inbox": {
+                    "subject": "pr:5493",
+                    "summary": "PR before TTL",
+                    "wakeClass": "immediate"
+                }
+            }
+        }],
+        "cursor": "t-c1",
+        "hasMore": false,
+        "nextPollMs": 120
+    }));
+
+    // ── Part 2: Stream (terminal + retire_on_terminal=false + TTL + sibling isolation) ──
+    let stream_terminal_state = MockMcpState::default();
+    stream_terminal_state
+        .stream_events
+        .lock()
+        .unwrap()
+        .push(json!({
+            "eventId": "stream-term-ev-1",
+            "name": "feishu.mentions",
+            "timestamp": "2026-12-03T12:05:00Z",
+            "cursor": "st-c1",
+            "data": { "state": "closed" },
+            "_meta": {
+                "io.holon.inbox": {
+                    "subject": "thread:term",
+                    "summary": "Terminal stream event",
+                    "wakeClass": "immediate",
+                    "lifecycle": { "terminal": true }
+                }
+            }
+        }));
+
+    let stream_ttl_state = MockMcpState::default();
+    stream_ttl_state.stream_events.lock().unwrap().push(json!({
+        "eventId": "stream-ttl-ev-1",
+        "name": "feishu.mentions",
+        "timestamp": "2026-12-03T12:05:00Z",
+        "cursor": "st-ttl-c1",
+        "data": { "state": "open" },
+        "_meta": {
+            "io.holon.inbox": {
+                "subject": "thread:ttl",
+                "summary": "Stream event before TTL",
+                "wakeClass": "immediate"
+            }
+        }
+    }));
+
+    let (poll_term_base, poll_term_srv) = spawn_mock_mcp(poll_terminal_state.clone()).await?;
+    let (poll_keep_base, poll_keep_srv) = spawn_mock_mcp(poll_keep_state.clone()).await?;
+    let (poll_ttl_base, poll_ttl_srv) = spawn_mock_mcp(poll_ttl_state.clone()).await?;
+    let (stream_term_base, stream_term_srv) = spawn_mock_mcp(stream_terminal_state.clone()).await?;
+    let (stream_ttl_base, stream_ttl_srv) = spawn_mock_mcp(stream_ttl_state.clone()).await?;
+
+    let make_http_instance = |url: String| ConnectorInstanceConfigFile {
+        enabled: true,
+        description: None,
+        transport: ConnectorTransportConfigFile::StreamableHttp { url },
+        credential_profile: None,
+        env: BTreeMap::new(),
+        min_poll_interval_ms: Some(80),
+        connect_timeout_ms: Some(5_000),
+        request_timeout_ms: Some(5_000),
+        close_timeout_ms: Some(2_000),
+        idle_ttl_secs: None,
+        session_scope: None,
+        poll_scope: None,
+        exclusive_keys: Vec::new(),
+    };
+
+    let mut mcp_cfg = ConnectorConfigFile::default();
+    for (id, base_url, event_name, delivery) in [
+        ("poll-term", poll_term_base, "github.pr.checks", "poll"),
+        ("poll-keep", poll_keep_base, "github.pr.checks", "poll"),
+        ("poll-ttl", poll_ttl_base, "github.pr.checks", "poll"),
+        ("stream-term", stream_term_base, "feishu.mentions", "stream"),
+        ("stream-ttl", stream_ttl_base, "feishu.mentions", "stream"),
+    ] {
+        mcp_cfg
+            .instances
+            .insert(id.into(), make_http_instance(format!("{base_url}/mcp")));
+        mcp_cfg.bindings.push(ConnectorBindingConfigFile {
+            agent_id: "default".into(),
+            connector_id: id.into(),
+            events: vec![McpEventBindingConfigFile {
+                event_name: event_name.into(),
+                allowed_arguments: BTreeMap::new(),
+                allowed_delivery: vec![delivery.into()],
+            }],
+            tools: vec![],
+        });
+    }
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.connectors = mcp_cfg;
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    host.mount_inbox().await?;
+    let client = Client::new();
+    let subs_root = format!("{base}/api/control/agents/default/inbox/subscriptions");
+
+    let add_sub = |body: Value| {
+        let client = &client;
+        let subs_root = &subs_root;
+        async move {
+            let resp = expect_json(
+                client
+                    .post(subs_root)
+                    .bearer_auth(CONTROL_TOKEN)
+                    .json(&body)
+                    .send()
+                    .await?,
+                StatusCode::OK,
+            )
+            .await?;
+            Ok::<String, anyhow::Error>(resp["binding_id"].as_str().unwrap().to_string())
+        }
+    };
+
+    let poll_term_id = add_sub(json!({
+        "connector_id": "poll-term",
+        "event_name": "github.pr.checks",
+        "arguments": { "repo": "holon-run/holon" },
+        "delivery": "poll",
+        "retire_on_terminal": true
+    }))
+    .await?;
+    let poll_keep_id = add_sub(json!({
+        "connector_id": "poll-keep",
+        "event_name": "github.pr.checks",
+        "arguments": { "repo": "holon-run/holon" },
+        "delivery": "poll",
+        "retire_on_terminal": false
+    }))
+    .await?;
+    let poll_ttl_id = add_sub(json!({
+        "connector_id": "poll-ttl",
+        "event_name": "github.pr.checks",
+        "arguments": { "repo": "holon-run/holon" },
+        "delivery": "poll",
+        "retire_on_terminal": false,
+        "ttl_ms": 450
+    }))
+    .await?;
+    let stream_term_id = add_sub(json!({
+        "connector_id": "stream-term",
+        "event_name": "feishu.mentions",
+        "arguments": { "mode": "retire" },
+        "delivery": "stream",
+        "retire_on_terminal": true
+    }))
+    .await?;
+    let stream_keep_id = add_sub(json!({
+        "connector_id": "stream-term",
+        "event_name": "feishu.mentions",
+        "arguments": { "mode": "keep" },
+        "delivery": "stream",
+        "retire_on_terminal": false
+    }))
+    .await?;
+    let stream_ttl_id = add_sub(json!({
+        "connector_id": "stream-ttl",
+        "event_name": "feishu.mentions",
+        "delivery": "stream",
+        "retire_on_terminal": false,
+        "ttl_ms": 500
+    }))
+    .await?;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let p_term = host
+                .mcp_subscription_status("default", &poll_term_id)
+                .await?;
+            let p_keep = host
+                .mcp_subscription_status("default", &poll_keep_id)
+                .await?;
+            let p_ttl = host
+                .mcp_subscription_status("default", &poll_ttl_id)
+                .await?;
+            let s_term = host
+                .mcp_subscription_status("default", &stream_term_id)
+                .await?;
+            let s_keep = host
+                .mcp_subscription_status("default", &stream_keep_id)
+                .await?;
+            let s_ttl = host
+                .mcp_subscription_status("default", &stream_ttl_id)
+                .await?;
+
+            if p_term.status == holon_inbox::BindingStatus::Paused
+                && matches!(
+                    p_keep.remote_checkpoint.as_deref(),
+                    Some("k-c2" | "idle-cursor")
+                )
+                && p_ttl.status == holon_inbox::BindingStatus::Paused
+                && s_term.status == holon_inbox::BindingStatus::Paused
+                && s_keep.remote_checkpoint.as_deref() == Some("stream-c2")
+                && s_ttl.status == holon_inbox::BindingStatus::Paused
+            {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await??;
+
+    let p_term = host
+        .mcp_subscription_status("default", &poll_term_id)
+        .await?;
+    assert_eq!(p_term.status, holon_inbox::BindingStatus::Paused);
+    assert_eq!(
+        p_term.stop_reason,
+        Some(holon_inbox::BindingStopReason::RetiredOnTerminal)
+    );
+    assert_eq!(p_term.last_error, None);
+    assert_eq!(p_term.remote_checkpoint.as_deref(), Some("p-c1"));
+    assert!(p_term.gap_detected);
+
+    let p_ttl = host
+        .mcp_subscription_status("default", &poll_ttl_id)
+        .await?;
+    assert_eq!(p_ttl.status, holon_inbox::BindingStatus::Paused);
+    assert_eq!(
+        p_ttl.stop_reason,
+        Some(holon_inbox::BindingStopReason::Expired)
+    );
+    assert_eq!(p_ttl.last_error, None);
+    assert!(
+        matches!(
+            p_ttl.remote_checkpoint.as_deref(),
+            Some("t-c1" | "idle-cursor")
+        ),
+        "unexpected p_ttl checkpoint: {:?}",
+        p_ttl.remote_checkpoint
+    );
+
+    let p_keep = host
+        .mcp_subscription_status("default", &poll_keep_id)
+        .await?;
+    assert_eq!(p_keep.status, holon_inbox::BindingStatus::Active);
+    assert_eq!(p_keep.stop_reason, None);
+    assert_eq!(p_keep.last_error, None);
+
+    let s_term = host
+        .mcp_subscription_status("default", &stream_term_id)
+        .await?;
+    assert_eq!(s_term.status, holon_inbox::BindingStatus::Paused);
+    assert_eq!(
+        s_term.stop_reason,
+        Some(holon_inbox::BindingStopReason::RetiredOnTerminal)
+    );
+    assert_eq!(s_term.last_error, None);
+    assert_eq!(s_term.remote_checkpoint.as_deref(), Some("st-c1"));
+
+    let s_keep = host
+        .mcp_subscription_status("default", &stream_keep_id)
+        .await?;
+    assert_eq!(s_keep.status, holon_inbox::BindingStatus::Active);
+    assert_eq!(s_keep.stop_reason, None);
+    assert_eq!(s_keep.last_error, None);
+    assert_eq!(s_keep.remote_checkpoint.as_deref(), Some("stream-c2"));
+
+    let s_ttl = host
+        .mcp_subscription_status("default", &stream_ttl_id)
+        .await?;
+    assert_eq!(s_ttl.status, holon_inbox::BindingStatus::Paused);
+    assert_eq!(
+        s_ttl.stop_reason,
+        Some(holon_inbox::BindingStopReason::Expired)
+    );
+    assert_eq!(s_ttl.last_error, None);
+
+    let term_polls_before = poll_terminal_state.poll_count.load(Ordering::SeqCst);
+    let ttl_polls_before = poll_ttl_state.poll_count.load(Ordering::SeqCst);
+    let keep_polls_before = poll_keep_state.poll_count.load(Ordering::SeqCst);
+    let stream_ttl_opens_before = stream_ttl_state.stream_count.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(
+        poll_terminal_state.poll_count.load(Ordering::SeqCst),
+        term_polls_before,
+        "retired poll worker must stop polling"
+    );
+    assert_eq!(
+        poll_ttl_state.poll_count.load(Ordering::SeqCst),
+        ttl_polls_before,
+        "expired poll worker must stop polling"
+    );
+    assert_eq!(
+        stream_ttl_state.stream_count.load(Ordering::SeqCst),
+        stream_ttl_opens_before,
+        "expired stream worker must not reconnect"
+    );
+    assert!(
+        poll_keep_state.poll_count.load(Ordering::SeqCst) > keep_polls_before,
+        "sibling retire_on_terminal=false poll worker must continue polling"
+    );
+
+    let entries = expect_json(
+        client
+            .get(format!("{base}/api/control/agents/default/inbox/entries"))
+            .bearer_auth(CONTROL_TOKEN)
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    let entry_ids: Vec<String> = entries["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            e["latest"]["entry"]["entry_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        entry_ids.len(),
+        8,
+        "all committed entries preserved: {entries}"
+    );
+    let acked = expect_json(
+        client
+            .post(format!("{base}/api/control/agents/default/inbox/ack"))
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({ "entry_ids": entry_ids }))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(acked["acked_count"], 8);
+
+    host.shutdown().await?;
+    server.abort();
+    poll_term_srv.abort();
+    poll_keep_srv.abort();
+    poll_ttl_srv.abort();
+    stream_term_srv.abort();
+    stream_ttl_srv.abort();
     Ok(())
 }

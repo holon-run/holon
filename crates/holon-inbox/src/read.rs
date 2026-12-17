@@ -1,8 +1,9 @@
 use crate::{
     date, opt_date, parse_column, stamp, AgentStatus, BindingHealth, BindingKind, BindingStatus,
-    BusinessKey, BusinessKeyPage, ContextBoundary, ContextScope, ContextWindow, EntryDetail,
-    EntryRef, EntrySummary, InboxEntry, InboxError, InboxPayload, InboxStore, ReadPage, ReadQuery,
-    Result, WakeClass, WakeRefresh, MAX_CONTEXT_LIMIT, MCP_GROUP_KEY_MAX_CHARS,
+    BindingStopReason, BusinessKey, BusinessKeyPage, ContextBoundary, ContextScope, ContextWindow,
+    EntryDetail, EntryRef, EntrySummary, InboxEntry, InboxError, InboxPayload, InboxStore,
+    ReadPage, ReadQuery, Result, WakeClass, WakeRefresh, MAX_CONTEXT_LIMIT,
+    MCP_GROUP_KEY_MAX_CHARS,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -423,18 +424,20 @@ impl InboxStore {
             .unwrap_or_default();
         {
             let mut stmt = tx.prepare(
-                "SELECT binding_id, kind, generation, status, gap_detected, last_error
+                "SELECT binding_id, kind, generation, status, stop_reason, gap_detected, last_error
                  FROM inbox_bindings WHERE owner_agent_id = ?1 ORDER BY binding_id",
             )?;
             status.bindings = stmt
                 .query_map([owner], |row| {
+                    let stop_reason: Option<String> = row.get(4)?;
                     Ok(BindingHealth {
                         binding_id: row.get(0)?,
                         kind: BindingKind::read(row, 1)?,
                         generation: row.get(2)?,
                         status: BindingStatus::read(row, 3)?,
-                        gap_detected: row.get(4)?,
-                        last_error: row.get(5)?,
+                        stop_reason: stop_reason.as_deref().and_then(BindingStopReason::from_sql),
+                        gap_detected: row.get(5)?,
+                        last_error: row.get(6)?,
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?;
