@@ -3350,6 +3350,7 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
     let (host, base, server) = spawn_server_with_config(config.config().clone()).await?;
 
     // Pre-existing legacy manual stdio Email connector (must never be taken over or altered).
+    // Saved `--disabled` so the offline CLI integration test never triggers a live `npx` sync.
     edit(
         home,
         &base,
@@ -3358,6 +3359,7 @@ async fn checked_in_github_and_email_presets_cli_discovery_config_preview_valida
             "legacy-email",
             "--mcp-stdio",
             "npx",
+            "--disabled",
             "--arg",
             "-y",
             "--arg",
