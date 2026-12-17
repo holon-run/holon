@@ -122,6 +122,46 @@ pub struct ConnectorDefinitionListResponse {
     pub instances: Vec<ConnectorDefinitionSummary>,
 }
 
+#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct McpPackageConfigMappingPreview {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub field_type: holon_runtime::mcp::packages::McpConfigFieldType,
+    pub env: String,
+    pub required: bool,
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct McpPackageCredentialMappingPreview {
+    pub name: String,
+    pub env: String,
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_profile: Option<String>,
+}
+
+/// Secret-free launch preview for an MCP stdio package instance, returned so
+/// CLI and GUI operators can inspect source, exact command, itemized args,
+/// config/credential env mappings (never secret values), permissions, and
+/// local-execution warnings before approving launch.
+#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct McpPackageLaunchPreview {
+    pub source: String,
+    pub package_id: String,
+    pub version: String,
+    pub origin: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub config_mappings: Vec<McpPackageConfigMappingPreview>,
+    pub credential_mappings: Vec<McpPackageCredentialMappingPreview>,
+    pub permissions: Vec<holon_runtime::mcp::packages::McpPermission>,
+    pub allow_launch: bool,
+    pub execution_warning: String,
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConnectorDefinitionShowResponse {
     pub instance: ConnectorDefinitionSummary,
@@ -132,6 +172,14 @@ pub struct ConnectorDefinitionShowResponse {
     /// Locally cached tool/event catalog summary from `$HOLON_HOME/connectors/<id>/manifest.json`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog: Option<schema::CachedCatalogSummary>,
+    /// Secret-free launch preview for MCP stdio package instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_preview: Option<McpPackageLaunchPreview>,
+    /// Diagnostic error when an MCP stdio package instance cannot produce a
+    /// launch preview (for example a corrupted or legacy `plugin` package that
+    /// must be reinstalled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_preview_error: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -288,6 +336,77 @@ fn grant_summary(grant: &ConnectorBindingConfigFile) -> ConnectorBindingSummary 
     }
 }
 
+fn build_mcp_launch_preview(
+    home: &std::path::Path,
+    installation: &ConnectorInstanceConfigFile,
+) -> (Option<McpPackageLaunchPreview>, Option<String>) {
+    let ConnectorTransportConfigFile::Package {
+        source,
+        id,
+        version,
+        protocol,
+        config,
+        allow_launch,
+    } = &installation.transport
+    else {
+        return (None, None);
+    };
+    if *protocol != Some(crate::config::ConnectorPackageProtocol::Mcp) {
+        return (None, None);
+    }
+    let package = match holon_runtime::mcp::packages::load_package(home, *source, id, version) {
+        Ok(package) => package,
+        Err(error) => return (None, Some(error.to_string())),
+    };
+    let spec = match package.lock.mcp_spec() {
+        Ok(spec) => spec,
+        Err(error) => return (None, Some(error.to_string())),
+    };
+    let config_mappings = spec
+        .config
+        .iter()
+        .map(|field| {
+            let explicit = config.get(&field.name).cloned();
+            let effective_value = explicit.or_else(|| field.default.clone());
+            McpPackageConfigMappingPreview {
+                name: field.name.clone(),
+                field_type: field.field_type,
+                env: field.env.clone(),
+                required: field.required,
+                configured: effective_value.is_some(),
+                effective_value,
+            }
+        })
+        .collect();
+    let credential_mappings = spec
+        .credentials
+        .iter()
+        .map(|slot| McpPackageCredentialMappingPreview {
+            name: slot.name.clone(),
+            env: slot.env.clone(),
+            required: slot.required,
+            credential_profile: installation.credential_profile.clone(),
+        })
+        .collect();
+    (
+        Some(McpPackageLaunchPreview {
+            source: source.as_str().to_owned(),
+            package_id: id.clone(),
+            version: version.clone(),
+            origin: package.lock.origin.clone(),
+            command: spec.command.clone(),
+            args: spec.args.clone(),
+            config_mappings,
+            credential_mappings,
+            permissions: spec.permissions.clone(),
+            allow_launch: *allow_launch,
+            execution_warning: holon_runtime::mcp::packages::MCP_PACKAGE_EXECUTION_WARNING
+                .to_owned(),
+        }),
+        None,
+    )
+}
+
 fn validate_credential_binding(
     home: &std::path::Path,
     installation: &ConnectorInstanceConfigFile,
@@ -300,10 +419,12 @@ fn validate_credential_binding(
     } = &installation.transport
     {
         let package = holon_runtime::mcp::packages::load_package(home, *source, id, version)?;
+        let require_complete = !package.lock.is_mcp() || installation.transport.launch_permitted();
         return super::connector_packages::lock_and_validate_credential_profile(
             home,
             installation,
             &package.lock,
+            require_complete,
         );
     }
     if installation.transport.is_mcp() {
@@ -468,30 +589,42 @@ pub(super) async fn definition_show(
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let state_for_read = state.clone();
     let connector_id_for_read = connector_id.clone();
-    let (instance, definition, bindings, catalog) = spawn_config_task(move || {
-        let home = &state_for_read.host.config().home_dir;
-        let connectors = load_connectors(&state_for_read).map_err(edit_error)?;
-        let installation =
-            get_installation(&connectors, &connector_id_for_read).map_err(edit_error)?;
-        let bindings: Vec<_> = connectors
-            .bindings
-            .iter()
-            .filter(|grant| grant.connector_id == connector_id_for_read)
-            .map(grant_summary)
-            .collect();
-        let instance =
-            installation_summary(home, &connector_id_for_read, installation, bindings.len());
-        let catalog = schema::read_cached_catalog_summary(home, &connector_id_for_read)
-            .ok()
-            .flatten();
-        Ok((instance, installation.clone(), bindings, catalog))
-    })
-    .await?;
+    let (instance, definition, bindings, catalog, launch_preview, launch_preview_error) =
+        spawn_config_task(move || {
+            let home = &state_for_read.host.config().home_dir;
+            let connectors = load_connectors(&state_for_read).map_err(edit_error)?;
+            let installation =
+                get_installation(&connectors, &connector_id_for_read).map_err(edit_error)?;
+            let bindings: Vec<_> = connectors
+                .bindings
+                .iter()
+                .filter(|grant| grant.connector_id == connector_id_for_read)
+                .map(grant_summary)
+                .collect();
+            let instance =
+                installation_summary(home, &connector_id_for_read, installation, bindings.len());
+            let catalog = schema::read_cached_catalog_summary(home, &connector_id_for_read)
+                .ok()
+                .flatten();
+            let (launch_preview, launch_preview_error) =
+                build_mcp_launch_preview(home, installation);
+            Ok((
+                instance,
+                installation.clone(),
+                bindings,
+                catalog,
+                launch_preview,
+                launch_preview_error,
+            ))
+        })
+        .await?;
     Ok(Json(ConnectorDefinitionShowResponse {
         instance,
         definition,
         bindings,
         catalog,
+        launch_preview,
+        launch_preview_error,
     }))
 }
 
@@ -754,7 +887,7 @@ fn definition_set_launch_approval_blocking(
                  applies only to MCP stdio package instances"
             );
         };
-        let (plugin_audit, permissions_audit, resolved_mcp) = if allow_launch {
+        let (command_audit, args_audit, permissions_audit, resolved_mcp) = if allow_launch {
             let package =
                 holon_runtime::mcp::packages::load_package(&home, *pkg_source, id, version)?;
             if !package.lock.is_mcp() {
@@ -768,17 +901,11 @@ fn definition_set_launch_approval_blocking(
                 &home,
                 &installation,
                 &package.lock,
+                true,
             )?;
-            let trusted =
-                holon_runtime::mcp::packages::trusted_plugins::validate_mcp_spec_against_trusted(
-                    &home, mcp_spec,
-                )?;
-            holon_runtime::mcp::packages::trusted_plugins::verify_local_plugin_integrity(&trusted)?;
             (
-                Value::String(format!(
-                    "{}@{}",
-                    mcp_spec.plugin.id, mcp_spec.plugin.version
-                )),
+                Value::String(mcp_spec.command.clone()),
+                json!(mcp_spec.args),
                 json!(mcp_spec
                     .permissions
                     .iter()
@@ -794,8 +921,8 @@ fn definition_set_launch_approval_blocking(
                 );
             }
             // Revoking launch approval is a fail-safe downgrade and must
-            // succeed even when local package files are missing/corrupted or
-            // the plugin was removed from the host's trusted mapping.
+            // succeed even when local package files are missing, corrupted, or
+            // in an incompatible legacy format.
             let best_effort_lock = holon_runtime::mcp::packages::read_lock_best_effort(
                 &home,
                 *pkg_source,
@@ -815,10 +942,8 @@ fn definition_set_launch_approval_blocking(
                 .and_then(|lock| lock.mcp_spec().ok());
             match best_effort_spec {
                 Some(mcp_spec) => (
-                    Value::String(format!(
-                        "{}@{}",
-                        mcp_spec.plugin.id, mcp_spec.plugin.version
-                    )),
+                    Value::String(mcp_spec.command.clone()),
+                    json!(mcp_spec.args),
                     json!(mcp_spec
                         .permissions
                         .iter()
@@ -827,6 +952,7 @@ fn definition_set_launch_approval_blocking(
                     true,
                 ),
                 None => (
+                    Value::Null,
                     Value::Null,
                     json!([]),
                     *protocol == Some(crate::config::ConnectorPackageProtocol::Mcp),
@@ -854,7 +980,8 @@ fn definition_set_launch_approval_blocking(
             "agent_id": Value::Null,
             "connector_id": connector_id,
             "operation": if allow_launch { "approve_launch" } else { "revoke_launch" },
-            "plugin": plugin_audit,
+            "command": command_audit,
+            "args": args_audit,
             "permissions": permissions_audit,
         });
         Ok((

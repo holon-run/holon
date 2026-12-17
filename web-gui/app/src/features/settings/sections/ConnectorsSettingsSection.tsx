@@ -392,6 +392,13 @@ export function ConnectorsSettingsSection({
                       <Badge tone={connector.enabled ? "success" : "warning"}>
                         {connector.enabled ? t("common.enabled") : t("common.disabled")}
                       </Badge>
+                      {typeof connector.allowLaunch === "boolean" ? (
+                        <Badge tone={connector.allowLaunch ? "success" : "warning"}>
+                          {connector.allowLaunch
+                            ? t("settings.connectors.package.launchApprovedBadge")
+                            : t("settings.connectors.package.launchUnapprovedBadge")}
+                        </Badge>
+                      ) : null}
                       {connector.credentialProfile ? (
                         <Badge tone={missingCredential ? "danger" : "success"}>
                           {missingCredential ? <ShieldAlert size={12} aria-hidden="true" /> : <KeyRound size={12} aria-hidden="true" />}
@@ -416,6 +423,76 @@ export function ConnectorsSettingsSection({
                       {" · "}
                       {t("settings.connectors.bindingCount", { count: connector.bindingCount })}
                     </p>
+                    {detail?.launchPreview ? (
+                      <div className="settings-callout settings-section-stack">
+                        <p className="settings-muted">
+                          {t("settings.connectors.package.mcpCommandLabel")}:{" "}
+                          <code>{detail.launchPreview.command}</code>
+                        </p>
+                        <div className="settings-muted">
+                          <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
+                          {detail.launchPreview.args.length > 0 ? (
+                            <ul>
+                              {detail.launchPreview.args.map((arg, index) => (
+                                <li key={`${connector.connectorId}-arg-${index}`}>
+                                  <code>{arg}</code>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <span>{t("settings.connectors.package.mcpArgsNone")}</span>
+                          )}
+                        </div>
+                        {detail.launchPreview.configMappings.length > 0 ? (
+                          <p className="settings-muted">
+                            {t("settings.connectors.package.mcpConfigLabel")}:{" "}
+                            {detail.launchPreview.configMappings
+                              .map(
+                                (item) =>
+                                  `${item.name} (${item.type}, ${
+                                    item.required
+                                      ? t("settings.connectors.package.mcpRequiredTag")
+                                      : t("settings.connectors.package.mcpOptionalTag")
+                                  }) → ${item.env} = ${
+                                    item.configured && item.effectiveValue !== null && item.effectiveValue !== undefined
+                                      ? item.effectiveValue
+                                      : t("settings.connectors.package.mcpUnsetValue")
+                                  }`,
+                              )
+                              .join(" · ")}
+                          </p>
+                        ) : null}
+                        {detail.launchPreview.credentialMappings.length > 0 ? (
+                          <p className="settings-muted">
+                            {t("settings.connectors.package.mcpCredentialsLabel")}:{" "}
+                            {detail.launchPreview.credentialMappings
+                              .map(
+                                (item) =>
+                                  `${item.name} (${
+                                    item.required
+                                      ? t("settings.connectors.package.mcpRequiredTag")
+                                      : t("settings.connectors.package.mcpOptionalTag")
+                                  }) → ${item.env} (${
+                                    item.credentialProfile
+                                      ? item.credentialProfile
+                                      : t("settings.connectors.package.mcpUnsetValue")
+                                  })`,
+                              )
+                              .join(" · ")}
+                          </p>
+                        ) : null}
+                        {detail.launchPreview.permissions.length > 0 ? (
+                          <p className="settings-muted">
+                            {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
+                            {detail.launchPreview.permissions.join(", ")}
+                          </p>
+                        ) : null}
+                        <p className="settings-muted">{detail.launchPreview.executionWarning}</p>
+                      </div>
+                    ) : null}
+                    {detail?.launchPreviewError ? (
+                      <div className="settings-error-banner">{detail.launchPreviewError}</div>
+                    ) : null}
                     {bindings.length > 0 ? (
                       <div className="connector-bound-chips">
                         <span className="settings-muted">{t("settings.connectors.boundAgentsLabel")}</span>

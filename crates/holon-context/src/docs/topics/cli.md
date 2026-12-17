@@ -210,16 +210,19 @@ imports share the `holon config connector` lifecycle:
   evicts active sessions and subscription workers until `approve-launch` is run
   again.
 - `holon config connector approve-launch <connector_id> [--revoke]` explicitly
-  verifies the local package, built-in audited plugin mapping, local plugin
-  SHA-256 integrity, typed config, and credentials before permitting plugin
-  launch; `--revoke` clears approval unconditionally and evicts active sessions
-  and subscription workers. Run `holon config connector sync <connector_id>`
-  after approving launch for handshake and tool discovery.
+  verifies the local package lock, manifest command/args, required typed config,
+  and credentials before permitting launch through the shared stdio path (use
+  `holon config connector show <connector_id>` first to review the exact
+  command, itemized args, env mappings, permissions, and execution warning);
+  `--revoke` clears approval unconditionally and evicts active sessions and
+  subscription workers. Run `holon config connector sync <connector_id>` after
+  approving launch for handshake and tool discovery.
 - `holon config connector upgrade <connector_id> --to <ver>` (or `--latest`)
   and `holon config connector rollback <connector_id> --to <ver>` show diffs
   first and require explicit confirmation flags for target/auth/operation
-  changes (OpenAPI) or plugin/permission/credential-mapping/binding changes
-  (MCP stdio).
+  changes (OpenAPI) or command/args/permission/credential-mapping/binding
+  changes (MCP stdio); command, arg, config, credential, or permission changes
+  reset `allow_launch` to `false`.
 - `holon config connector installed`, `export`, and `uninstall` operate on the
   local package store; uninstalling a version is blocked while any instance
   references it and never deletes credential profiles.

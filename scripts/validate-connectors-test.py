@@ -60,23 +60,26 @@ paths:
 """
 
 
-# Isolated MCP stdio fixture: a fake plugin id and version, fake credential
+# Isolated MCP stdio fixture: literal command + pinned args, fake credential
 # slot names, no network target, no executable, no real secret. Real presets
 # migrate into the catalog in a later stage; fixtures stay in tests only.
 MCP_MANIFEST = """formatVersion: 1
 id: demo-mcp
 version: 1.0.0
 name: Demo MCP
-summary: Isolated stdio plugin fixture.
+summary: Isolated stdio MCP fixture.
 description: README.md
 protocol: mcp
 transport: stdio
-plugin:
-  id: demo-plugin
-  version: 1.2.3
+command: npx
+args:
+  - -y
+  - '@holon-run/demo-mcp@1.2.3'
 config:
   - name: logLevel
     type: enum
+    env: DEMO_LOG_LEVEL
+    required: false
     values:
       - debug
       - info
@@ -84,6 +87,8 @@ config:
 credentials:
   - name: apiToken
     sensitive: true
+    env: DEMO_API_TOKEN
+    required: true
 permissions:
   - tools
 requires:
@@ -345,33 +350,85 @@ class McpCatalogValidationTests(unittest.TestCase):
         self.assert_rejected(catalog, "switches protocol across versions")
         self.assert_rejected(catalog, "publish the new protocol under a new id")
 
-    def test_rejects_command_injection_fields(self) -> None:
+    def test_rejects_legacy_plugin_and_forbidden_fields(self) -> None:
         catalog = self.prepare()
-        for key in ("command", "cmd", "script", "shell", "args", "env",
+        legacy = MCP_MANIFEST.replace(
+            "command: npx\nargs:\n  - -y\n  - '@holon-run/demo-mcp@1.2.3'\n",
+            "plugin:\n  id: demo-plugin\n  version: 1.2.3\n",
+        )
+        write(catalog / "demo-mcp/1.0.0/connector.yaml", legacy)
+        self.assert_rejected(catalog, "legacy MCP package definition")
+
+        catalog = self.prepare()
+        for key in ("cmd", "script", "shell", "argv", "env",
                     "url", "download", "npm", "npx"):
             with self.subTest(key=key):
                 write(catalog / "demo-mcp/1.0.0/connector.yaml",
                       MCP_MANIFEST + f"{key}: npx -y demo-plugin\n")
                 self.assert_rejected(catalog, "must not declare command, script, argument")
-        with self.subTest(subject="plugin"):
-            self.replace(catalog, ("  version: 1.2.3", "  version: 1.2.3\n  args: --verbose"))
-            self.assert_rejected(catalog, "plugin must not declare command")
+        with self.subTest(subject="openapi-command-forbidden"):
+            write(catalog / "demo-mcp/1.0.0/connector.yaml",
+                  MANIFEST.replace("id: billing", "id: demo-mcp") + "command: echo\n")
+            self.assert_rejected(catalog, "must not declare command, script, argument")
 
-    def test_rejects_floating_plugin_versions(self) -> None:
+    def test_rejects_shell_commands_templates_and_floating_package_versions(self) -> None:
         catalog = self.prepare()
-        for plugin_version in ("1.x", "^1.2.3", "latest", "*", "1.2"):
-            with self.subTest(plugin_version=plugin_version):
-                self.replace(catalog, ("  version: 1.2.3", f"  version: {plugin_version}"))
-                self.assert_rejected(catalog, "exact three-part number")
+        for bad_cmd in ("sh", "/bin/bash", "zsh", "cmd.exe", "pwsh"):
+            with self.subTest(bad_cmd=bad_cmd):
+                self.replace(catalog, ("command: npx", f"command: {bad_cmd}"))
+                self.assert_rejected(catalog, "shell interpreter")
+        self.replace(catalog, ("command: npx", "command: '{{bin}}'"))
+        self.assert_rejected(catalog, "template placeholders")
+        self.replace(catalog, ("  - '@holon-run/demo-mcp@1.2.3'", "  - '{{apiToken}}'"))
+        self.assert_rejected(catalog, "template placeholders")
+        for bad_spec in (
+            "@holon-run/demo-mcp",
+            "@holon-run/demo-mcp@latest",
+            "@holon-run/demo-mcp@^1.2.3",
+            "@holon-run/demo-mcp@~1.2.3",
+            "@holon-run/demo-mcp@1.x",
+            "@holon-run/demo-mcp@1.2",
+            "demo-mcp@*",
+        ):
+            with self.subTest(bad_spec=bad_spec):
+                self.replace(catalog, ("  - '@holon-run/demo-mcp@1.2.3'", f"  - '{bad_spec}'"))
+                self.assert_rejected(catalog, "exact three-part version")
+        self.replace(
+            catalog,
+            ("command: npx\nargs:\n  - -y\n  - '@holon-run/demo-mcp@1.2.3'",
+             "command: npx\nargs:\n  - -c\n  - 'echo hi'"),
+        )
+        self.assert_rejected(catalog, "shell execution flag")
 
-    def test_rejects_unknown_transport_or_missing_plugin(self) -> None:
+    def test_accepts_literal_args_with_spaces_special_chars_and_empty_args(self) -> None:
+        catalog = self.prepare()
+        self.replace(
+            catalog,
+            ("command: npx\nargs:\n  - -y\n  - '@holon-run/demo-mcp@1.2.3'",
+             "command: demo-mcp-bin\nargs:\n  - '--label=hello world; a&b: c'\n  - 'two words'"),
+        )
+        connectors = self.validate(catalog)
+        self.assertEqual(
+            connectors["demo-mcp"]["1.0.0"]["args"],
+            ["--label=hello world; a&b: c", "two words"],
+        )
+        self.replace(
+            catalog,
+            ("command: npx\nargs:\n  - -y\n  - '@holon-run/demo-mcp@1.2.3'",
+             "command: demo-mcp-bin\nargs: []"),
+        )
+        self.validate(catalog)
+
+    def test_rejects_unknown_transport_or_missing_command_or_args(self) -> None:
         catalog = self.prepare()
         self.replace(catalog, ("transport: stdio", "transport: sse"))
         self.assert_rejected(catalog, "unsupported transport")
         self.replace(catalog, ("transport: stdio\n", ""))
         self.assert_rejected(catalog, "missing required field: transport")
-        self.replace(catalog, ("plugin:\n  id: demo-plugin\n  version: 1.2.3\n", ""))
-        self.assert_rejected(catalog, "missing required field: plugin")
+        self.replace(catalog, ("command: npx\n", ""))
+        self.assert_rejected(catalog, "missing required field: command")
+        self.replace(catalog, ("args:\n  - -y\n  - '@holon-run/demo-mcp@1.2.3'\n", ""))
+        self.assert_rejected(catalog, "missing required field: args")
 
     def test_rejects_protocol_field_mixing(self) -> None:
         catalog = self.prepare()
@@ -396,29 +453,36 @@ class McpCatalogValidationTests(unittest.TestCase):
               ("default: info", "default: maybe")), "default must be true or false"),
             ((("type: enum", "type: integer"), (values_block, "")), "default must be an integer"),
             ((("name: logLevel", "name: token"),), "reserved, or duplicate config field"),
+            ((("    env: DEMO_LOG_LEVEL\n", ""),), "missing required key: env"),
+            ((("env: DEMO_LOG_LEVEL", "env: PATH"),), "reserved and cannot be overwritten"),
+            ((("env: DEMO_LOG_LEVEL", "env: NODE_OPTIONS"),), "reserved and cannot be overwritten"),
+            ((("env: DEMO_LOG_LEVEL", "env: DEMO_API_TOKEN"),), "duplicate env target"),
+            ((("required: false", "required: maybe"),), "must be true or false"),
         ):
             with self.subTest(edits=edits):
                 self.replace(catalog, *edits)
                 self.assert_rejected(catalog, pattern)
         with self.subTest(case="duplicate names"):
-            duplicate = ("  - name: logLevel\n    type: enum\n"
+            duplicate = ("  - name: logLevel\n    type: enum\n    env: DEMO_LOG_LEVEL\n"
                          + values_block + "    default: info\n"
-                         "  - name: logLevel\n    type: string\n")
-            self.replace(catalog, ("config:\n  - name: logLevel\n    type: enum\n"
+                         "  - name: logLevel\n    type: string\n    env: DEMO_LOG_LEVEL_2\n")
+            self.replace(catalog, ("config:\n  - name: logLevel\n    type: enum\n    env: DEMO_LOG_LEVEL\n    required: false\n"
                                    + values_block + "    default: info\n",
                                    "config:\n" + duplicate))
             self.assert_rejected(catalog, "duplicate config field")
 
     def test_rejects_invalid_credential_slots(self) -> None:
         catalog = self.prepare()
-        slot = "- name: apiToken\n    sensitive: true"
+        slot = "- name: apiToken\n    sensitive: true\n    env: DEMO_API_TOKEN\n    required: true"
         for edits, pattern in (
             ((("sensitive: true", "sensitive: false"),), "credential slot"),
             ((("name: apiToken", "name: password"),), "credential slot"),
-            (((slot, slot + "\n  - name: apiToken\n    sensitive: true"),),
+            ((("    env: DEMO_API_TOKEN\n", ""),), "missing required key: env"),
+            ((("env: DEMO_API_TOKEN", "env: LD_PRELOAD"),), "reserved and cannot be overwritten"),
+            (((slot, slot + "\n  - name: apiToken\n    sensitive: true\n    env: OTHER_TOKEN"),),
              "credential slot"),
             (((slot, slot + "\n    token: smuggled"),),
-             "credential slot supports only name and sensitive"),
+             "credential slot supports only name, sensitive, env, and required"),
         ):
             with self.subTest(edits=edits):
                 self.replace(catalog, *edits)

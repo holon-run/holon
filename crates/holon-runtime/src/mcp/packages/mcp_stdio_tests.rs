@@ -1,12 +1,8 @@
-//! Stage 5 (#5460) unit tests: single-array mixed catalog parsing, MCP stdio
-//! manifest validation, host-owned trusted plugin resolution, credential
-//! isolation, integrity verification, and MCP upgrade/rollback diffs.
+//! Stage 5 (#5460 / #5509) unit tests: single-array mixed catalog parsing,
+//! MCP stdio literal `command` + `args` validation, legacy `plugin` rejection,
+//! credential & env isolation, staged required/optional config validation, and
+//! pure MCP upgrade/rollback diffs.
 
-use super::trusted_plugins::{
-    register_test_trusted_plugin, register_test_trusted_plugins, resolve_mcp_package_launch,
-    verify_local_plugin_integrity, TrustedConfigMapping, TrustedCredentialMapping,
-    TrustedPluginEntry,
-};
 use super::*;
 use axum::response::IntoResponse;
 use axum::{routing::get, Router};
@@ -29,29 +25,51 @@ const MCP_V1_MANIFEST: &str = r#"formatVersion: 1
 id: demo-mcp
 version: 1.0.0
 name: Demo MCP
-summary: Isolated stdio plugin fixture.
+summary: Isolated stdio MCP fixture.
 description: README.md
 protocol: mcp
 transport: stdio
-plugin:
-  id: demo-plugin
-  version: 1.2.3
+command: npx
+args:
+  - -y
+  - "@holon-run/demo-mcp@1.2.3"
+  - "--label=hello world; a&b: c"
 config:
+  - name: workspace
+    type: string
+    env: DEMO_WORKSPACE
+    required: true
   - name: logLevel
     type: enum
+    env: DEMO_LOG_LEVEL
+    required: false
     values:
       - debug
       - info
     default: info
   - name: maxItems
     type: integer
+    env: DEMO_MAX_ITEMS
+    required: false
     default: "10"
   - name: dryRun
     type: boolean
+    env: DEMO_DRY_RUN
+    required: false
     default: "false"
+  - name: optionalTag
+    type: string
+    env: DEMO_OPTIONAL_TAG
+    required: false
 credentials:
   - name: apiToken
     sensitive: true
+    env: DEMO_API_TOKEN
+    required: true
+  - name: optionalNote
+    sensitive: true
+    env: DEMO_OPTIONAL_NOTE
+    required: false
 permissions:
   - tools
 requires:
@@ -64,28 +82,41 @@ const MCP_V2_MANIFEST: &str = r#"formatVersion: 1
 id: demo-mcp
 version: 2.0.0
 name: Demo MCP
-summary: Isolated stdio plugin fixture v2.
+summary: Isolated stdio MCP fixture v2.
 description: README.md
 protocol: mcp
 transport: stdio
-plugin:
-  id: demo-plugin
-  version: 1.2.4
+command: npx
+args:
+  - -y
+  - "@holon-run/demo-mcp@1.2.4"
 config:
+  - name: workspace
+    type: string
+    env: DEMO_WORKSPACE
+    required: true
   - name: logLevel
     type: enum
+    env: DEMO_LOG_LEVEL
+    required: false
     values:
       - debug
       - info
     default: debug
   - name: region
     type: string
+    env: DEMO_REGION
+    required: false
     default: us
 credentials:
   - name: apiToken
     sensitive: true
+    env: DEMO_API_TOKEN_V2
+    required: true
   - name: secondaryKey
     sensitive: true
+    env: DEMO_SECONDARY_KEY
+    required: true
 permissions:
   - tools
   - resources
@@ -96,91 +127,6 @@ requires:
 "#;
 
 const MCP_README: &str = "# Demo MCP\n\nIsolated stdio fixture.\n";
-
-fn write_fake_plugin_artifact(dir: &Path, name: &str, body: &[u8]) -> (PathBuf, String) {
-    let path = dir.join(name);
-    std::fs::write(&path, body).unwrap();
-    (path, sha256_hex(body))
-}
-
-fn trusted_demo_entry(
-    version: &str,
-    artifact_path: PathBuf,
-    integrity_sha256: String,
-    api_token_env: &str,
-    extra_cred: bool,
-    allow_resources: bool,
-) -> TrustedPluginEntry {
-    let mut allowed_config = BTreeMap::from([
-        (
-            "logLevel".to_owned(),
-            TrustedConfigMapping {
-                field_type: McpConfigFieldType::Enum,
-                allowed_values: Some(vec!["debug".into(), "info".into()]),
-                env_var: "DEMO_LOG_LEVEL".into(),
-            },
-        ),
-        (
-            "maxItems".to_owned(),
-            TrustedConfigMapping {
-                field_type: McpConfigFieldType::Integer,
-                allowed_values: None,
-                env_var: "DEMO_MAX_ITEMS".into(),
-            },
-        ),
-        (
-            "dryRun".to_owned(),
-            TrustedConfigMapping {
-                field_type: McpConfigFieldType::Boolean,
-                allowed_values: None,
-                env_var: "DEMO_DRY_RUN".into(),
-            },
-        ),
-        (
-            "region".to_owned(),
-            TrustedConfigMapping {
-                field_type: McpConfigFieldType::String,
-                allowed_values: None,
-                env_var: "DEMO_REGION".into(),
-            },
-        ),
-    ]);
-    if !extra_cred {
-        allowed_config.remove("region");
-    }
-    let mut allowed_credentials = BTreeMap::from([(
-        "apiToken".to_owned(),
-        TrustedCredentialMapping {
-            env_var: api_token_env.to_owned(),
-            required: true,
-        },
-    )]);
-    if extra_cred {
-        allowed_credentials.insert(
-            "secondaryKey".to_owned(),
-            TrustedCredentialMapping {
-                env_var: "DEMO_SECONDARY_KEY".into(),
-                required: true,
-            },
-        );
-    }
-    let mut allowed_permissions = BTreeSet::from([McpPermission::Tools]);
-    if allow_resources {
-        allowed_permissions.insert(McpPermission::Resources);
-    }
-    TrustedPluginEntry {
-        id: "demo-plugin".into(),
-        version: version.to_owned(),
-        program: artifact_path.clone(),
-        fixed_args: vec!["--stdio".into()],
-        verified_file: artifact_path,
-        integrity_sha256,
-        allowed_config,
-        allowed_credentials,
-        allowed_permissions,
-        install_hint: format!("install demo-plugin@{version} locally"),
-    }
-}
 
 fn file_records(files: &[(&str, Vec<u8>)]) -> Vec<Value> {
     files
@@ -250,19 +196,25 @@ fn mixed_catalog_index() -> Value {
             {
                 "id": "demo-mcp",
                 "name": "Demo MCP",
-                "summary": "Isolated stdio plugin fixture.",
+                "summary": "Isolated stdio MCP fixture.",
                 "protocol": "mcp",
                 "versions": [
                     {
                         "version": "1.0.0",
                         "transport": "stdio",
-                        "plugin": {"id": "demo-plugin", "version": "1.2.3"},
+                        "command": "npx",
+                        "args": ["-y", "@holon-run/demo-mcp@1.2.3", "--label=hello world; a&b: c"],
                         "config": [
-                            {"name": "logLevel", "type": "enum", "values": ["debug", "info"], "default": "info"},
-                            {"name": "maxItems", "type": "integer", "default": "10"},
-                            {"name": "dryRun", "type": "boolean", "default": "false"},
+                            {"name": "workspace", "type": "string", "env": "DEMO_WORKSPACE", "required": true},
+                            {"name": "logLevel", "type": "enum", "env": "DEMO_LOG_LEVEL", "required": false, "values": ["debug", "info"], "default": "info"},
+                            {"name": "maxItems", "type": "integer", "env": "DEMO_MAX_ITEMS", "required": false, "default": "10"},
+                            {"name": "dryRun", "type": "boolean", "env": "DEMO_DRY_RUN", "required": false, "default": "false"},
+                            {"name": "optionalTag", "type": "string", "env": "DEMO_OPTIONAL_TAG", "required": false},
                         ],
-                        "credentials": [{"name": "apiToken", "sensitive": true}],
+                        "credentials": [
+                            {"name": "apiToken", "sensitive": true, "env": "DEMO_API_TOKEN", "required": true},
+                            {"name": "optionalNote", "sensitive": true, "env": "DEMO_OPTIONAL_NOTE", "required": false},
+                        ],
                         "permissions": ["tools"],
                         "requires": {"capabilities": ["mcp", "mcp-stdio"]},
                         "description": "README.md",
@@ -271,14 +223,16 @@ fn mixed_catalog_index() -> Value {
                     {
                         "version": "2.0.0",
                         "transport": "stdio",
-                        "plugin": {"id": "demo-plugin", "version": "1.2.4"},
+                        "command": "npx",
+                        "args": ["-y", "@holon-run/demo-mcp@1.2.4"],
                         "config": [
-                            {"name": "logLevel", "type": "enum", "values": ["debug", "info"], "default": "debug"},
-                            {"name": "region", "type": "string", "default": "us"},
+                            {"name": "workspace", "type": "string", "env": "DEMO_WORKSPACE", "required": true},
+                            {"name": "logLevel", "type": "enum", "env": "DEMO_LOG_LEVEL", "required": false, "values": ["debug", "info"], "default": "debug"},
+                            {"name": "region", "type": "string", "env": "DEMO_REGION", "required": false, "default": "us"},
                         ],
                         "credentials": [
-                            {"name": "apiToken", "sensitive": true},
-                            {"name": "secondaryKey", "sensitive": true},
+                            {"name": "apiToken", "sensitive": true, "env": "DEMO_API_TOKEN_V2", "required": true},
+                            {"name": "secondaryKey", "sensitive": true, "env": "DEMO_SECONDARY_KEY", "required": true},
                         ],
                         "permissions": ["tools", "resources"],
                         "requires": {"capabilities": ["mcp", "mcp-stdio"]},
@@ -332,13 +286,8 @@ async fn serve_catalog(
 }
 
 #[tokio::test]
-async fn mixed_catalog_parses_both_protocols_and_installs_billing_and_trusted_mcp() {
+async fn mixed_catalog_parses_both_protocols_and_installs_billing_and_mcp_stdio() {
     let home = tempfile::tempdir().unwrap();
-    let (artifact, sha) = write_fake_plugin_artifact(home.path(), "demo-plugin-bin", b"v1-bin");
-    let _guard = register_test_trusted_plugin(
-        home.path(),
-        trusted_demo_entry("1.2.3", artifact, sha, "DEMO_API_TOKEN", false, false),
-    );
     let (origin, counter) = serve_catalog(mixed_catalog_index(), mixed_catalog_files()).await;
     let http = catalog_http_client().unwrap();
     let index = fetch_catalog_index(&http, &origin).await.unwrap();
@@ -370,7 +319,7 @@ async fn mixed_catalog_parses_both_protocols_and_installs_billing_and_trusted_mc
     .unwrap();
     assert!(load_package_document(&loaded_billing).await.is_ok());
 
-    // Trusted MCP stdio package installs and verifies without spawning a subprocess.
+    // MCP stdio package installs and verifies without any host plugin trust table or subprocess.
     let (demo, demo_v1, _) = index.version("demo-mcp", Some("1.0.0")).unwrap();
     let (outcome, mcp_lock) = install_version(
         &http,
@@ -384,8 +333,16 @@ async fn mixed_catalog_parses_both_protocols_and_installs_billing_and_trusted_mc
     .unwrap();
     assert_eq!(outcome, InstallOutcome::Installed);
     assert_eq!(mcp_lock.protocol, "mcp");
-    assert_eq!(mcp_lock.mcp.as_ref().unwrap().plugin.id, "demo-plugin");
-    assert_eq!(mcp_lock.mcp.as_ref().unwrap().plugin.version, "1.2.3");
+    let spec = mcp_lock.mcp.as_ref().unwrap();
+    assert_eq!(spec.command, "npx");
+    assert_eq!(
+        spec.args,
+        vec![
+            "-y",
+            "@holon-run/demo-mcp@1.2.3",
+            "--label=hello world; a&b: c",
+        ]
+    );
 
     // Offline load and secret-free export never hit the origin.
     let hits_before_offline = counter.load(Ordering::SeqCst);
@@ -411,7 +368,7 @@ async fn mixed_catalog_parses_both_protocols_and_installs_billing_and_trusted_mc
 }
 
 #[test]
-fn parse_catalog_index_rejects_top_level_mcp_protocol_switching_cap_mismatch_and_injection() {
+fn parse_catalog_index_rejects_legacy_plugin_shell_templates_floating_versions_and_reserved_env() {
     // 1. Top-level `mcp` key is rejected.
     let mut with_top_mcp = mixed_catalog_index();
     with_top_mcp["mcp"] = json!([]);
@@ -464,10 +421,32 @@ fn parse_catalog_index_rejects_top_level_mcp_protocol_switching_cap_mismatch_and
         );
     }
 
-    // 5. Command-injection fields and floating plugin versions are rejected.
-    for key in ["command", "args", "env", "script", "npx", "downloadUrl"] {
+    // 5. Legacy `plugin` MCP entry fails closed with reinstall prompt.
+    let mut legacy = mixed_catalog_index();
+    let v0 = legacy["connectors"][1]["versions"][0]
+        .as_object_mut()
+        .unwrap();
+    v0.remove("command");
+    v0.remove("args");
+    v0.insert(
+        "plugin".into(),
+        json!({"id": "demo-plugin", "version": "1.2.3"}),
+    );
+    let err = parse_catalog_index(
+        DEFAULT_CATALOG_ORIGIN,
+        &serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("legacy MCP package definition")
+            && err.to_string().contains("reinstall"),
+        "{err}"
+    );
+
+    // 6. Forbidden top-level keys are rejected (including `command`/`args` on openapi3 and `env` on mcp).
+    for key in ["env", "script", "shell", "npx", "downloadUrl"] {
         let mut idx = mixed_catalog_index();
-        idx["connectors"][1]["versions"][0][key] = json!("npx -y evil");
+        idx["connectors"][1]["versions"][0][key] = json!("forbidden");
         let err = parse_catalog_index(DEFAULT_CATALOG_ORIGIN, &serde_json::to_vec(&idx).unwrap())
             .unwrap_err();
         assert!(
@@ -475,18 +454,66 @@ fn parse_catalog_index_rejects_top_level_mcp_protocol_switching_cap_mismatch_and
             "{key}: {err}"
         );
     }
+    let mut openapi_cmd = mixed_catalog_index();
+    openapi_cmd["connectors"][0]["versions"][0]["command"] = json!("echo");
+    assert!(parse_catalog_index(
+        DEFAULT_CATALOG_ORIGIN,
+        &serde_json::to_vec(&openapi_cmd).unwrap()
+    )
+    .is_err());
 
-    for floating in ["latest", "^1.2.3", "1.x", "1.2"] {
+    // 7. Shell interpreters, template placeholders, and floating package versions are rejected.
+    for shell_cmd in ["sh", "/bin/bash", "zsh", "cmd.exe", "pwsh"] {
         let mut idx = mixed_catalog_index();
-        idx["connectors"][1]["versions"][0]["plugin"]["version"] = json!(floating);
+        idx["connectors"][1]["versions"][0]["command"] = json!(shell_cmd);
+        let err = parse_catalog_index(DEFAULT_CATALOG_ORIGIN, &serde_json::to_vec(&idx).unwrap())
+            .unwrap_err();
+        assert!(err.to_string().contains("shell interpreter"), "{err}");
+    }
+
+    let mut templated = mixed_catalog_index();
+    templated["connectors"][1]["versions"][0]["args"] = json!(["{{apiToken}}"]);
+    let err = parse_catalog_index(
+        DEFAULT_CATALOG_ORIGIN,
+        &serde_json::to_vec(&templated).unwrap(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("template placeholders"), "{err}");
+
+    for floating in [
+        "@holon-run/demo-mcp",
+        "@holon-run/demo-mcp@latest",
+        "@holon-run/demo-mcp@^1.2.3",
+        "@holon-run/demo-mcp@1.x",
+        "@holon-run/demo-mcp@1.2",
+    ] {
+        let mut idx = mixed_catalog_index();
+        idx["connectors"][1]["versions"][0]["args"] = json!(["-y", floating]);
         assert!(
             parse_catalog_index(DEFAULT_CATALOG_ORIGIN, &serde_json::to_vec(&idx).unwrap())
                 .is_err(),
-            "floating version {floating} should be rejected"
+            "floating spec {floating} should be rejected"
         );
     }
 
-    // 6. Non-stdio transport and sensitive: false are rejected.
+    // 8. Reserved or duplicate env targets are rejected.
+    for reserved in ["PATH", "LD_PRELOAD", "NODE_OPTIONS", "HTTP_PROXY", "TMPDIR"] {
+        let mut idx = mixed_catalog_index();
+        idx["connectors"][1]["versions"][0]["config"][0]["env"] = json!(reserved);
+        let err = parse_catalog_index(DEFAULT_CATALOG_ORIGIN, &serde_json::to_vec(&idx).unwrap())
+            .unwrap_err();
+        assert!(err.to_string().contains("reserved"), "{reserved}: {err}");
+    }
+    let mut dup_env = mixed_catalog_index();
+    dup_env["connectors"][1]["versions"][0]["config"][0]["env"] = json!("DEMO_API_TOKEN");
+    let err = parse_catalog_index(
+        DEFAULT_CATALOG_ORIGIN,
+        &serde_json::to_vec(&dup_env).unwrap(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("duplicate env target"), "{err}");
+
+    // 9. Non-stdio transport and sensitive: false are rejected.
     let mut bad_transport = mixed_catalog_index();
     bad_transport["connectors"][1]["versions"][0]["transport"] = json!("sse");
     assert!(parse_catalog_index(
@@ -504,101 +531,70 @@ fn parse_catalog_index_rejects_top_level_mcp_protocol_switching_cap_mismatch_and
     .is_err());
 }
 
-#[tokio::test]
-async fn untrusted_plugin_overprivileged_mapping_missing_and_tampered_binary_fail_closed() {
+#[test]
+fn legacy_plugin_lock_on_disk_fails_closed_with_reinstall_prompt_and_surfaces_in_list_installed() {
     let home = tempfile::tempdir().unwrap();
-    let (origin, _) = serve_catalog(mixed_catalog_index(), mixed_catalog_files()).await;
-    let http = catalog_http_client().unwrap();
-    let index = fetch_catalog_index(&http, &origin).await.unwrap();
-    let (demo, demo_v1, _) = index.version("demo-mcp", Some("1.0.0")).unwrap();
-
-    // 1. Unknown / untrusted plugin is rejected before installing anything.
-    let err = install_version(
-        &http,
-        home.path(),
-        &origin,
-        ConnectorPackageSource::Official,
-        demo,
-        demo_v1,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("audited plugin mapping"),
-        "unexpected error: {err}"
-    );
-    assert!(!package_dir(
+    let dir = package_dir(
         home.path(),
         ConnectorPackageSource::Official,
-        "demo-mcp",
-        "1.0.0"
-    )
-    .exists());
-
-    // 2. Over-privileged manifest (requests permission / config / slot outside audited mapping).
-    let (artifact, sha) = write_fake_plugin_artifact(home.path(), "plugin-bin", b"real-plugin");
-    let mut narrow_entry = trusted_demo_entry(
-        "1.2.3",
-        artifact.clone(),
-        sha.clone(),
-        "DEMO_API_TOKEN",
-        false,
-        false,
+        "legacy-mcp",
+        "1.0.0",
     );
-    narrow_entry.allowed_credentials.clear();
-    {
-        let _guard = register_test_trusted_plugin(home.path(), narrow_entry);
-        let err = demo_v1.check_compatibility(home.path()).unwrap_err();
-        assert!(
-            err.to_string().contains("credential slot 'apiToken'"),
-            "unexpected error: {err}"
-        );
-    }
-
-    // 3. Trusted plugin installs, then missing or tampered local artifact fails integrity check.
-    let entry = trusted_demo_entry(
-        "1.2.3",
-        artifact.clone(),
-        sha,
-        "DEMO_API_TOKEN",
-        false,
-        false,
-    );
-    let _guard = register_test_trusted_plugin(home.path(), entry.clone());
-    install_version(
-        &http,
-        home.path(),
-        &origin,
-        ConnectorPackageSource::Official,
-        demo,
-        demo_v1,
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest_bytes = b"formatVersion: 1\nid: legacy-mcp\nversion: 1.0.0\nname: Legacy\nsummary: Legacy\nprotocol: mcp\ntransport: stdio\nplugin:\n  id: demo-plugin\n  version: 1.2.3\nrequires:\n  capabilities:\n    - mcp\n    - mcp-stdio\n";
+    std::fs::write(dir.join("connector.yaml"), manifest_bytes).unwrap();
+    let lock = json!({
+        "schema": 1,
+        "source": "official",
+        "origin": "https://holon.run",
+        "id": "legacy-mcp",
+        "version": "1.0.0",
+        "name": "Legacy",
+        "summary": "Legacy",
+        "protocol": "mcp",
+        "base_url": "",
+        "auth_type": "",
+        "mcp": {
+            "transport": "stdio",
+            "plugin": {"id": "demo-plugin", "version": "1.2.3"},
+            "permissions": ["tools"]
+        },
+        "capabilities": ["mcp", "mcp-stdio"],
+        "files": [{
+            "path": "legacy-mcp/1.0.0/connector.yaml",
+            "bytes": manifest_bytes.len(),
+            "sha256": sha256_hex(manifest_bytes),
+        }],
+        "installed_at": "2026-12-16T00:00:00Z",
+    });
+    std::fs::write(
+        dir.join(PACKAGE_LOCK_FILE),
+        serde_json::to_vec_pretty(&lock).unwrap(),
     )
-    .await
     .unwrap();
 
-    // Tamper the local plugin binary -> integrity mismatch, zero subprocesses.
-    std::fs::write(&artifact, b"tampered-plugin").unwrap();
-    let err = verify_local_plugin_integrity(&entry).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("failed local integrity verification"),
-        "{err}"
-    );
+    let err = load_package(
+        home.path(),
+        ConnectorPackageSource::Official,
+        "legacy-mcp",
+        "1.0.0",
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("legacy MCP package definition"), "{msg}");
+    assert!(msg.contains("reinstall"), "{msg}");
 
-    // Delete the local plugin binary -> explicit dependency-preparation message, no npx fallback.
-    std::fs::remove_file(&artifact).unwrap();
-    let err = verify_local_plugin_integrity(&entry).unwrap_err();
-    assert!(err.to_string().contains("missing locally"), "{err}");
-    assert!(err.to_string().contains("npx -y"), "{err}");
+    let installed = list_installed(home.path()).unwrap();
+    assert_eq!(installed.len(), 1);
+    let lock_error = installed[0].lock_error.as_deref().unwrap_or("");
+    assert!(
+        lock_error.contains("legacy MCP package definition") && lock_error.contains("reinstall"),
+        "{lock_error}"
+    );
 }
 
 #[test]
-fn mcp_credential_isolation_rejects_http_bound_profiles_and_validates_typed_config() {
-    let home = tempfile::tempdir().unwrap();
-    let (artifact, sha) = write_fake_plugin_artifact(home.path(), "plugin-bin", b"plugin-bytes");
-    let entry = trusted_demo_entry("1.2.3", artifact, sha, "DEMO_API_TOKEN", false, false);
-    let _guard = register_test_trusted_plugin(home.path(), entry);
-
+fn mcp_credential_isolation_staged_config_required_vs_optional_and_declared_env_only() {
     let index = parse_catalog_index(
         DEFAULT_CATALOG_ORIGIN,
         &serde_json::to_vec(&mixed_catalog_index()).unwrap(),
@@ -607,7 +603,23 @@ fn mcp_credential_isolation_rejects_http_bound_profiles_and_validates_typed_conf
     let (_, demo_v1, _) = index.version("demo-mcp", Some("1.0.0")).unwrap();
     let spec = demo_v1.mcp.as_ref().unwrap();
 
-    // HTTP-bound credential profile MUST be rejected.
+    // Staged config (require_complete = false) permits omitting required fields/credentials.
+    assert!(
+        validate_mcp_package_config_and_credentials(spec, &BTreeMap::new(), None, false).is_ok()
+    );
+
+    // Launch validation (require_complete = true) rejects missing required config field.
+    let err = validate_mcp_package_config_and_credentials(spec, &BTreeMap::new(), None, true)
+        .unwrap_err();
+    assert!(err.to_string().contains("workspace"), "{err}");
+
+    // Launch validation rejects missing required credential slot even when required config is present.
+    let required_cfg = BTreeMap::from([("workspace".into(), "acme".into())]);
+    let err =
+        validate_mcp_package_config_and_credentials(spec, &required_cfg, None, true).unwrap_err();
+    assert!(err.to_string().contains("apiToken"), "{err}");
+
+    // HTTP-bound credential profile MUST be rejected without leaking its secret.
     let http_bound = CredentialProfileFile {
         kind: CredentialKind::ApiKey,
         material: String::new(),
@@ -630,8 +642,7 @@ fn mcp_credential_isolation_rejects_http_bound_profiles_and_validates_typed_conf
         }),
         oauth: None,
     };
-    let err = resolve_mcp_package_launch(home.path(), spec, &BTreeMap::new(), Some(&http_bound))
-        .unwrap_err();
+    let err = resolve_mcp_package_launch(spec, &required_cfg, Some(&http_bound)).unwrap_err();
     assert!(err.to_string().contains("bound to an HTTP target"), "{err}");
     assert!(!err.to_string().contains("fake-http-secret"));
 
@@ -646,26 +657,27 @@ fn mcp_credential_isolation_rejects_http_bound_profiles_and_validates_typed_conf
         http_binding: None,
         oauth: Some(OAuthCredentialState::default()),
     };
-    assert!(
-        resolve_mcp_package_launch(home.path(), spec, &BTreeMap::new(), Some(&oauth_profile))
-            .is_err()
-    );
+    assert!(resolve_mcp_package_launch(spec, &required_cfg, Some(&oauth_profile)).is_err());
 
-    // Valid non-HTTP-bound profile + typed config resolves cleanly.
+    // Valid non-HTTP-bound profile with an extra unrelated secret:
+    // optional config/credential may be omitted, and unrelated secrets are NEVER injected.
     let valid_profile = CredentialProfileFile {
         kind: CredentialKind::ApiKey,
         material: String::new(),
         username: None,
         password: None,
-        fields: BTreeMap::from([("apiToken".into(), "fake-mcp-secret".into())]),
+        fields: BTreeMap::from([
+            ("apiToken".into(), "fake-mcp-secret".into()),
+            ("unrelatedSecret".into(), "must-not-leak".into()),
+        ]),
         headers: BTreeMap::new(),
         http_binding: None,
         oauth: None,
     };
     let launch = resolve_mcp_package_launch(
-        home.path(),
         spec,
         &BTreeMap::from([
+            ("workspace".into(), "acme".into()),
             ("logLevel".into(), "debug".into()),
             ("maxItems".into(), "42".into()),
             ("dryRun".into(), "true".into()),
@@ -673,7 +685,22 @@ fn mcp_credential_isolation_rejects_http_bound_profiles_and_validates_typed_conf
         Some(&valid_profile),
     )
     .unwrap();
-    assert_eq!(launch.args, vec!["--stdio"]);
+    assert_eq!(launch.command, "npx");
+    assert_eq!(
+        launch.args,
+        vec![
+            "-y",
+            "@holon-run/demo-mcp@1.2.3",
+            "--label=hello world; a&b: c",
+        ]
+    );
+    assert_eq!(
+        launch
+            .env_overrides
+            .get("DEMO_WORKSPACE")
+            .map(String::as_str),
+        Some("acme")
+    );
     assert_eq!(
         launch
             .env_overrides
@@ -699,8 +726,14 @@ fn mcp_credential_isolation_rejects_http_bound_profiles_and_validates_typed_conf
             .map(String::as_str),
         Some("fake-mcp-secret")
     );
+    assert!(!launch.env_overrides.contains_key("DEMO_OPTIONAL_TAG"));
+    assert!(!launch.env_overrides.contains_key("DEMO_OPTIONAL_NOTE"));
+    assert!(!launch
+        .env_overrides
+        .values()
+        .any(|val| val.contains("must-not-leak")));
 
-    // Invalid typed config values are rejected.
+    // Invalid typed config values are rejected even during staged configuration.
     for (key, bad) in [
         ("logLevel", "trace"),
         ("maxItems", "not-a-number"),
@@ -708,11 +741,11 @@ fn mcp_credential_isolation_rejects_http_bound_profiles_and_validates_typed_conf
         ("undeclaredKey", "value"),
     ] {
         assert!(
-            resolve_mcp_package_launch(
-                home.path(),
+            validate_mcp_package_config_and_credentials(
                 spec,
                 &BTreeMap::from([(key.into(), bad.into())]),
                 Some(&valid_profile),
+                false,
             )
             .is_err(),
             "expected rejection for {key}={bad}"
@@ -721,17 +754,8 @@ fn mcp_credential_isolation_rejects_http_bound_profiles_and_validates_typed_conf
 }
 
 #[tokio::test]
-async fn mcp_switch_diff_reports_plugin_permissions_credential_mapping_and_config_changes() {
+async fn mcp_switch_diff_reports_command_args_permissions_credential_mapping_and_config_changes() {
     let home = tempfile::tempdir().unwrap();
-    let (bin1, sha1) = write_fake_plugin_artifact(home.path(), "plugin-v1", b"v1");
-    let (bin2, sha2) = write_fake_plugin_artifact(home.path(), "plugin-v2", b"v2");
-    let _guard = register_test_trusted_plugins(
-        home.path(),
-        vec![
-            trusted_demo_entry("1.2.3", bin1, sha1, "DEMO_API_TOKEN", false, false),
-            trusted_demo_entry("1.2.4", bin2, sha2, "DEMO_API_TOKEN_V2", true, true),
-        ],
-    );
     let (origin, _) = serve_catalog(mixed_catalog_index(), mixed_catalog_files()).await;
     let http = catalog_http_client().unwrap();
     let index = fetch_catalog_index(&http, &origin).await.unwrap();
@@ -765,7 +789,6 @@ async fn mcp_switch_diff_reports_plugin_permissions_credential_mapping_and_confi
         events: vec![],
     }];
     let diff = compute_switch_diff(
-        home.path(),
         "demo-inst",
         &lock_v1,
         &BTreeMap::new(),
@@ -774,10 +797,16 @@ async fn mcp_switch_diff_reports_plugin_permissions_credential_mapping_and_confi
         &bindings,
     );
     assert_eq!(
-        diff.plugin_change,
-        Some(PluginChange {
-            from: "demo-plugin@1.2.3".into(),
-            to: "demo-plugin@1.2.4".into(),
+        diff.command_change,
+        Some(CommandChange {
+            from_command: "npx".into(),
+            from_args: vec![
+                "-y".into(),
+                "@holon-run/demo-mcp@1.2.3".into(),
+                "--label=hello world; a&b: c".into(),
+            ],
+            to_command: "npx".into(),
+            to_args: vec!["-y".into(), "@holon-run/demo-mcp@1.2.4".into()],
         })
     );
     assert_eq!(
@@ -791,13 +820,18 @@ async fn mcp_switch_diff_reports_plugin_permissions_credential_mapping_and_confi
     );
     let cred_change = diff.credential_slots_change.unwrap();
     assert_eq!(cred_change.added, vec!["secondaryKey".to_owned()]);
+    assert_eq!(cred_change.removed, vec!["optionalNote".to_owned()]);
     assert!(cred_change.mapping_changed);
     let cfg_change = diff.config_change.unwrap();
     assert_eq!(cfg_change.added, vec!["region".to_owned()]);
     assert_eq!(cfg_change.changed, vec!["logLevel".to_owned()]);
     assert_eq!(
         cfg_change.removed,
-        vec!["dryRun".to_owned(), "maxItems".to_owned()]
+        vec![
+            "dryRun".to_owned(),
+            "maxItems".to_owned(),
+            "optionalTag".to_owned(),
+        ]
     );
     assert_eq!(diff.bindings.len(), 1);
     assert_eq!(diff.bindings[0].agent_id, "agent-a");

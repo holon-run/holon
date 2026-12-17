@@ -341,7 +341,8 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             confirm_auth,
             credential,
             allow_operations,
-            confirm_plugin,
+            confirm_command,
+            confirm_args,
             confirm_permissions,
             confirm_credentials,
             confirm_bindings,
@@ -353,6 +354,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             } else {
                 Some(parse_pairs(&config, "--config", str::to_owned)?)
             };
+            let confirm_args = confirm_command.as_ref().map(|_| confirm_args);
             switch_request(
                 client,
                 "upgrade",
@@ -365,7 +367,8 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                     "confirm_auth": confirm_auth,
                     "credential": credential,
                     "allow_operations": allow_operations,
-                    "confirm_plugin": confirm_plugin,
+                    "confirm_command": confirm_command,
+                    "confirm_args": confirm_args,
                     "confirm_permissions": confirm_permissions,
                     "confirm_credentials": confirm_credentials,
                     "confirm_bindings": confirm_bindings,
@@ -382,7 +385,8 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             confirm_auth,
             credential,
             allow_operations,
-            confirm_plugin,
+            confirm_command,
+            confirm_args,
             confirm_permissions,
             confirm_credentials,
             confirm_bindings,
@@ -394,6 +398,7 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
             } else {
                 Some(parse_pairs(&config, "--config", str::to_owned)?)
             };
+            let confirm_args = confirm_command.as_ref().map(|_| confirm_args);
             switch_request(
                 client,
                 "rollback",
@@ -405,7 +410,8 @@ async fn forward(client: &LocalClient, command: ConfigConnectorCommands) -> Resu
                     "confirm_auth": confirm_auth,
                     "credential": credential,
                     "allow_operations": allow_operations,
-                    "confirm_plugin": confirm_plugin,
+                    "confirm_command": confirm_command,
+                    "confirm_args": confirm_args,
                     "confirm_permissions": confirm_permissions,
                     "confirm_credentials": confirm_credentials,
                     "confirm_bindings": confirm_bindings,

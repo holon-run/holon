@@ -697,13 +697,13 @@ pub enum ConnectorTransportConfigFile {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         protocol: Option<ConnectorPackageProtocol>,
         /// Typed configuration values for MCP stdio packages, validated
-        /// against both the package manifest and the host's audited plugin
-        /// mapping. Must stay empty for OpenAPI packages.
+        /// against the package manifest. Must stay empty for OpenAPI packages.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         config: BTreeMap<String, String>,
-        /// Explicit operator approval to launch a local MCP stdio plugin
-        /// process. Defaults to false: browsing, installing, and configuring
-        /// never launch the plugin. Must stay false for OpenAPI packages.
+        /// Explicit operator approval to launch the declared local stdio
+        /// command of an MCP package instance. Defaults to false: browsing,
+        /// installing, and configuring never launch the command. Must stay
+        /// false for OpenAPI packages.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         allow_launch: bool,
     },

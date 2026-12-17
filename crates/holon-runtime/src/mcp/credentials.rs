@@ -1,7 +1,7 @@
 //! Host-owned MCP credential provider backed exclusively by
 //! `$HOLON_HOME/credentials.json` (never reading or writing `~/.uxc/`).
 
-use super::{packages::VerifiedPackage, temp_dir, McpHostError};
+use super::{packages::VerifiedPackage, temp_dir, McpHostError, StdioLaunchFailureKind};
 use async_trait::async_trait;
 use chrono::Utc;
 use holon_config::{
@@ -20,8 +20,8 @@ use std::{
 };
 use tokio::sync::Mutex as AsyncMutex;
 use uxc_mcp::{
-    CredentialError, CredentialProvider, ManagedCredentials, McpConnectOptions, McpEndpoint,
-    McpHttpAuth, McpTimeouts,
+    CredentialError, CredentialProvider, ManagedCredentials, McpClient, McpConnectOptions,
+    McpEndpoint, McpError, McpHttpAuth, McpTimeouts,
 };
 
 const OAUTH_REFRESH_SKEW_SECONDS: i64 = 60;
@@ -416,6 +416,108 @@ pub(super) fn credential_profile_fingerprint(profile: &CredentialProfileFile) ->
     hex
 }
 
+/// Shared stdio endpoint builder used by BOTH manual `stdio` connectors and
+/// approved Registry MCP `stdio` packages so both follow the exact same
+/// process launch, temp-dir isolation, session, and invocation path.
+fn build_stdio_endpoint(
+    home_dir: &Path,
+    installation_id: &str,
+    program: String,
+    args: Vec<String>,
+    mut env_overrides: HashMap<String, String>,
+) -> Result<McpEndpoint, McpHostError> {
+    temp_dir::configure_stdio(home_dir, installation_id, &mut env_overrides)?;
+    Ok(McpEndpoint::Stdio {
+        program,
+        args,
+        env_overrides,
+    })
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_stdio_command_available(program: &str) -> bool {
+    let path = Path::new(program);
+    if path.components().count() > 1 || path.is_absolute() {
+        return is_executable_file(path);
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(program)))
+}
+
+/// Extract the stdio program name (if any) before consuming `McpConnectOptions`.
+pub(crate) fn stdio_program_name(options: &McpConnectOptions) -> Option<String> {
+    match &options.endpoint {
+        McpEndpoint::Stdio { program, .. } => Some(program.clone()),
+        _ => None,
+    }
+}
+
+/// Map a stdio `McpError` into a secret-free diagnostic distinguishing a
+/// missing host runtime tool from a dependency fetch / startup failure.
+pub(crate) fn map_stdio_connect_error(
+    installation_id: &str,
+    stdio_program: Option<&str>,
+    err: McpError,
+) -> McpHostError {
+    let Some(program) = stdio_program else {
+        return McpHostError::Client(err);
+    };
+    match err {
+        McpError::Configuration if !is_stdio_command_available(program) => {
+            McpHostError::StdioLaunchFailed {
+                kind: StdioLaunchFailureKind::MissingCommand,
+                message: format!(
+                    "MCP stdio runtime command '{program}' for connector '{installation_id}' \
+                     was not found or is not executable on this host; install the required \
+                     runtime tool independently (Holon does not install runtime tools or switch \
+                     versions automatically)"
+                ),
+            }
+        }
+        McpError::Disconnected => McpHostError::StdioLaunchFailed {
+            kind: StdioLaunchFailureKind::StartupOrDependencyFailed,
+            message: format!(
+                "MCP stdio command '{program}' for connector '{installation_id}' started but \
+                 exited before completing the MCP handshake (dependency fetch failed, offline \
+                 cache miss, or server startup error); verify the pinned dependency and retry \
+                 (Holon does not switch versions automatically)"
+            ),
+        },
+        other => McpHostError::Client(other),
+    }
+}
+
+/// Shared MCP client connection entry point used by both manual MCP connectors
+/// and approved Registry MCP stdio packages.
+pub(crate) async fn connect_mcp_client(
+    installation_id: &str,
+    options: McpConnectOptions,
+) -> Result<McpClient, McpHostError> {
+    let stdio_program = stdio_program_name(&options);
+    McpClient::connect(options)
+        .await
+        .map_err(|err| map_stdio_connect_error(installation_id, stdio_program.as_deref(), err))
+}
+
 /// Build `uxc_mcp::McpConnectOptions` for one operator-registered installation.
 ///
 /// Never reads or writes `~/.uxc/`. All secrets come from `$HOLON_HOME/credentials.json`.
@@ -474,15 +576,14 @@ pub(crate) async fn build_connect_options_with_fingerprint(
                     .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
                 env_overrides.insert(key.clone(), value);
             }
-            temp_dir::configure_stdio(home_dir, installation_id, &mut env_overrides)?;
-            (
-                McpEndpoint::Stdio {
-                    program: program.clone(),
-                    args: args.clone(),
-                    env_overrides,
-                },
-                fingerprint,
-            )
+            let endpoint = build_stdio_endpoint(
+                home_dir,
+                installation_id,
+                program.clone(),
+                args.clone(),
+                env_overrides,
+            )?;
+            (endpoint, fingerprint)
         }
         ConnectorTransportConfigFile::StreamableHttp { url } => {
             let (auth, fingerprint) = match &installation.credential_profile {
@@ -538,7 +639,7 @@ pub(crate) async fn build_connect_options_with_fingerprint(
             if !*allow_launch {
                 return Err(McpHostError::UnsupportedCapability(format!(
                     "MCP package connector '{installation_id}' has not been approved to launch; \
-                     approve launch explicitly before starting the plugin"
+                     approve launch explicitly before starting the command"
                 )));
             }
             let mcp_spec = package
@@ -562,22 +663,17 @@ pub(crate) async fn build_connect_options_with_fingerprint(
                 None => None,
             };
             let fingerprint = profile.as_ref().map(credential_profile_fingerprint);
-            let mut launch = super::packages::trusted_plugins::resolve_mcp_package_launch(
+            let launch =
+                super::packages::resolve_mcp_package_launch(mcp_spec, config, profile.as_ref())
+                    .map_err(|error| McpHostError::SourceUnavailable(error.to_string()))?;
+            let endpoint = build_stdio_endpoint(
                 home_dir,
-                mcp_spec,
-                config,
-                profile.as_ref(),
-            )
-            .map_err(|error| McpHostError::SourceUnavailable(error.to_string()))?;
-            temp_dir::configure_stdio(home_dir, installation_id, &mut launch.env_overrides)?;
-            (
-                McpEndpoint::Stdio {
-                    program: launch.program,
-                    args: launch.args,
-                    env_overrides: launch.env_overrides,
-                },
-                fingerprint,
-            )
+                installation_id,
+                launch.command,
+                launch.args,
+                launch.env_overrides,
+            )?;
+            (endpoint, fingerprint)
         }
         ConnectorTransportConfigFile::Openapi { .. }
         | ConnectorTransportConfigFile::Graphql { .. }

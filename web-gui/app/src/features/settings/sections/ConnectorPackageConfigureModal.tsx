@@ -187,7 +187,7 @@ export function ConnectorPackageConfigureModal({
           <div className="modal-body">
             {formError ? <div className="settings-error-banner">{formError}</div> : null}
 
-            {unsupportedAuth ? (
+            {unsupportedAuth && !mcpPackage ? (
               <div className="settings-error-banner">
                 {t("settings.connectors.package.unsupportedAuthRejection", {
                   authType: pkg.authType,
@@ -207,11 +207,75 @@ export function ConnectorPackageConfigureModal({
               <code>
                 {pkg.id}@{pkg.version}
               </code>
-              <Badge tone="neutral">
-                {t(`settings.connectors.auth.${pkg.authType}`, { defaultValue: pkg.authType })}
-              </Badge>
+              {!mcpPackage && pkg.authType ? (
+                <Badge tone="neutral">
+                  {t(`settings.connectors.auth.${pkg.authType}`, { defaultValue: pkg.authType })}
+                </Badge>
+              ) : null}
+              {mcpPackage ? <Badge tone="muted">MCP</Badge> : null}
             </div>
             <p className="settings-muted">{t("settings.connectors.package.separationHint")}</p>
+            {mcpPackage && pkg.mcp ? (
+              <div className="settings-callout settings-section-stack">
+                <p className="settings-muted">
+                  {t("settings.connectors.package.mcpCommandLabel")}:{" "}
+                  <code>{pkg.mcp.command}</code>
+                </p>
+                <div className="settings-muted">
+                  <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
+                  {pkg.mcp.args.length > 0 ? (
+                    <ul>
+                      {pkg.mcp.args.map((arg, index) => (
+                        <li key={`configure-mcp-arg-${index}`}>
+                          <code>{arg}</code>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <span>{t("settings.connectors.package.mcpArgsNone")}</span>
+                  )}
+                </div>
+                {pkg.mcp.config.length > 0 ? (
+                  <p className="settings-muted">
+                    {t("settings.connectors.package.mcpConfigLabel")}:{" "}
+                    {pkg.mcp.config
+                      .map(
+                        (field) =>
+                          `${field.name} (${field.type}, ${
+                            field.required
+                              ? t("settings.connectors.package.mcpRequiredTag")
+                              : t("settings.connectors.package.mcpOptionalTag")
+                          }) → ${field.env}`,
+                      )
+                      .join(" · ")}
+                  </p>
+                ) : null}
+                {pkg.mcp.credentials.length > 0 ? (
+                  <p className="settings-muted">
+                    {t("settings.connectors.package.mcpCredentialsLabel")}:{" "}
+                    {pkg.mcp.credentials
+                      .map(
+                        (slot) =>
+                          `${slot.name} (${
+                            slot.required
+                              ? t("settings.connectors.package.mcpRequiredTag")
+                              : t("settings.connectors.package.mcpOptionalTag")
+                          }) → ${slot.env}`,
+                      )
+                      .join(" · ")}
+                  </p>
+                ) : null}
+                {pkg.mcp.permissions.length > 0 ? (
+                  <p className="settings-muted">
+                    {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
+                    {pkg.mcp.permissions.join(", ")}
+                  </p>
+                ) : null}
+                <p className="settings-muted">
+                  {t("settings.connectors.package.mcpExecutionWarning")}
+                </p>
+              </div>
+            ) : null}
 
             <div className="connector-section-group">
               <div className="connector-form-grid">
@@ -237,9 +301,11 @@ export function ConnectorPackageConfigureModal({
                 </label>
               </div>
               <p className="settings-muted">{t("settings.connectors.package.instanceIdHint")}</p>
-              <p className="settings-muted">
-                <code>{pkg.baseUrl}</code>
-              </p>
+              {pkg.baseUrl ? (
+                <p className="settings-muted">
+                  <code>{pkg.baseUrl}</code>
+                </p>
+              ) : null}
             </div>
 
             {isAnonymousPackageAuth(pkg.authType) ? (

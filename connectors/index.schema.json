@@ -73,18 +73,19 @@
       "type": "object",
       "additionalProperties": false,
       "description": "Version entry of an 'mcp' connector; the entry-level protocol selects this shape.",
-      "required": ["version", "transport", "plugin", "requires", "description", "files", "sourcePath"],
+      "required": ["version", "transport", "command", "args", "requires", "description", "files", "sourcePath"],
       "properties": {
         "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
         "transport": { "const": "stdio" },
-        "plugin": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["id", "version"],
-          "properties": {
-            "id": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
-            "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" }
-          }
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Literal executable name or path launched directly without a shell after explicit launch approval."
+        },
+        "args": {
+          "type": "array",
+          "description": "Literal argv array passed verbatim without shell parsing or secret/user interpolation.",
+          "items": { "type": "string" }
         },
         "requires": {
           "type": "object",
@@ -103,12 +104,14 @@
         },
         "config": {
           "type": "array", "minItems": 1, "uniqueItems": true,
-          "description": "Typed configuration fields, additionally constrained by the host's audited mapping.",
+          "description": "Typed configuration fields and their declared child-process env targets.",
           "items": {
-            "type": "object", "additionalProperties": false, "required": ["name", "type"],
+            "type": "object", "additionalProperties": false, "required": ["name", "type", "env"],
             "properties": {
               "name": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$" },
               "type": { "enum": ["string", "integer", "boolean", "enum"] },
+              "env": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$" },
+              "required": { "type": "boolean", "default": false },
               "values": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
               "default": { "type": "string", "minLength": 1 }
             }
@@ -116,12 +119,14 @@
         },
         "credentials": {
           "type": "array", "minItems": 1, "uniqueItems": true,
-          "description": "Credential slot names only; values never leave the host credential store.",
+          "description": "Credential slot names, requiredness, and child-process env targets only; values never leave the host credential store.",
           "items": {
-            "type": "object", "additionalProperties": false, "required": ["name", "sensitive"],
+            "type": "object", "additionalProperties": false, "required": ["name", "sensitive", "env"],
             "properties": {
               "name": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$" },
-              "sensitive": { "const": true }
+              "sensitive": { "const": true },
+              "env": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$" },
+              "required": { "type": "boolean", "default": true }
             }
           }
         },

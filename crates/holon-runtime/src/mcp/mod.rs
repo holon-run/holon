@@ -52,6 +52,12 @@ pub enum McpClientErrorKind {
     UnsupportedCapability,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioLaunchFailureKind {
+    MissingCommand,
+    StartupOrDependencyFailed,
+}
+
 #[derive(Debug, Error)]
 pub enum McpHostError {
     #[error("{0}")]
@@ -73,6 +79,11 @@ pub enum McpHostError {
     SubscriptionNotFound(String),
     #[error("{0}")]
     SessionNotFound(String),
+    #[error("{message}")]
+    StdioLaunchFailed {
+        kind: StdioLaunchFailureKind,
+        message: String,
+    },
     #[error("{0}")]
     Client(#[from] McpError),
     #[error("{0}")]
@@ -81,17 +92,25 @@ pub enum McpHostError {
 
 impl McpHostError {
     pub fn client_error_kind(&self) -> Option<McpClientErrorKind> {
-        let Self::Client(err) = self else {
-            return None;
-        };
-        Some(match err {
-            err if err.is_authentication() => McpClientErrorKind::Authentication,
-            err if err.is_disconnected() => McpClientErrorKind::Disconnected,
-            McpError::Configuration => McpClientErrorKind::Configuration,
-            McpError::Timeout => McpClientErrorKind::Timeout,
-            McpError::UnsupportedCapability => McpClientErrorKind::UnsupportedCapability,
-            _ => McpClientErrorKind::Protocol,
-        })
+        match self {
+            Self::StdioLaunchFailed {
+                kind: StdioLaunchFailureKind::MissingCommand,
+                ..
+            } => Some(McpClientErrorKind::Configuration),
+            Self::StdioLaunchFailed {
+                kind: StdioLaunchFailureKind::StartupOrDependencyFailed,
+                ..
+            } => Some(McpClientErrorKind::Disconnected),
+            Self::Client(err) => Some(match err {
+                err if err.is_authentication() => McpClientErrorKind::Authentication,
+                err if err.is_disconnected() => McpClientErrorKind::Disconnected,
+                McpError::Configuration => McpClientErrorKind::Configuration,
+                McpError::Timeout => McpClientErrorKind::Timeout,
+                McpError::UnsupportedCapability => McpClientErrorKind::UnsupportedCapability,
+                _ => McpClientErrorKind::Protocol,
+            }),
+            _ => None,
+        }
     }
 }
 

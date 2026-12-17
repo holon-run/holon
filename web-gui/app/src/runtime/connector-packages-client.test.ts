@@ -46,7 +46,12 @@ const planResponse = {
   to_version: "2.0.0",
   target_change: { from: "https://billing.example", to: "https://billing-v2.example" },
   auth_change: null,
-  plugin_change: { from: "holon-filesystem@1.2.0", to: "holon-filesystem@1.3.0" },
+  command_change: {
+    from_command: "npx",
+    from_args: ["-y", "@acme/mcp-server@1.2.0"],
+    to_command: "npx",
+    to_args: ["-y", "@acme/mcp-server@1.3.0"],
+  },
   permissions_change: {
     from: ["fs.list"],
     to: ["fs.list", "fs.read"],
@@ -292,7 +297,8 @@ describe("connector package client methods", () => {
         credential: null,
         allow_operations: [],
         config: null,
-        confirm_plugin: null,
+        confirm_command: null,
+        confirm_args: null,
         confirm_permissions: [],
         confirm_credentials: false,
         confirm_bindings: [],
@@ -343,9 +349,11 @@ describe("connector package client methods", () => {
         },
       },
     ]);
-    expect(plan.diff.pluginChange).toEqual({
-      from: "holon-filesystem@1.2.0",
-      to: "holon-filesystem@1.3.0",
+    expect(plan.diff.commandChange).toEqual({
+      fromCommand: "npx",
+      fromArgs: ["-y", "@acme/mcp-server@1.2.0"],
+      toCommand: "npx",
+      toArgs: ["-y", "@acme/mcp-server@1.3.0"],
     });
     expect(plan.diff.permissionsChange).toEqual({
       from: ["fs.list"],
@@ -379,7 +387,7 @@ describe("connector package client methods", () => {
         from_version: "2.0.0",
         to_version: "1.0.0",
         target_change: { from: "https://billing-v2.example", to: "https://billing.example" },
-        plugin_change: null,
+        command_change: null,
         permissions_change: null,
         credential_slots_change: null,
         config_change: null,
@@ -407,7 +415,8 @@ describe("connector package client methods", () => {
         credential: "billing-bearer",
         allow_operations: ["createInvoice"],
         config: null,
-        confirm_plugin: null,
+        confirm_command: null,
+        confirm_args: null,
         confirm_permissions: [],
         confirm_credentials: false,
         confirm_bindings: [],
@@ -415,7 +424,7 @@ describe("connector package client methods", () => {
     });
     expect(committed.committed).toBe(true);
     expect(committed.confirmationsRequired).toBeNull();
-    expect(committed.diff.pluginChange).toBeNull();
+    expect(committed.diff.commandChange).toBeNull();
     expect(committed.diff.permissionsChange).toBeNull();
     expect(committed.diff.credentialSlotsChange).toBeNull();
     expect(committed.diff.configChange).toBeNull();

@@ -44,6 +44,11 @@ import type {
   CredentialStoreState,
   SetCredentialOptions,
   InstalledConnectorPackage,
+  McpConfigFieldSpec,
+  McpCredentialSlotSpec,
+  McpPackageLaunchPreview,
+  McpPackageSpec,
+  McpPermission,
   CodexDeviceLoginResponse,
   DashboardMetric,
   MemorySourceContent,
@@ -660,6 +665,121 @@ function mapConnectorSummary(dto: ConnectorDefinitionListDto["instances"][number
     cachedToolCount: dto.cached_tool_count ?? 0,
     cachedEventCount: dto.cached_event_count ?? 0,
     bindingCount: dto.binding_count ?? 0,
+    ...(typeof dto.allow_launch === "boolean" ? { allowLaunch: dto.allow_launch } : {}),
+  };
+}
+
+function mapMcpConfigField(dto: {
+  name: string;
+  type: McpConfigFieldSpec["type"];
+  env: string;
+  required?: boolean;
+  values?: string[];
+  default?: string | null;
+}): McpConfigFieldSpec {
+  return {
+    name: dto.name,
+    type: dto.type,
+    env: dto.env,
+    required: dto.required ?? false,
+    ...(dto.values && dto.values.length > 0 ? { values: dto.values } : {}),
+    ...(dto.default !== undefined && dto.default !== null ? { default: dto.default } : {}),
+  };
+}
+
+function mapMcpCredentialSlot(dto: {
+  name: string;
+  sensitive: boolean;
+  env: string;
+  required?: boolean;
+}): McpCredentialSlotSpec {
+  return {
+    name: dto.name,
+    sensitive: dto.sensitive,
+    env: dto.env,
+    required: dto.required ?? true,
+  };
+}
+
+function mapMcpPackageSpec(dto: {
+  transport: string;
+  command: string;
+  args?: string[];
+  config?: Array<{
+    name: string;
+    type: McpConfigFieldSpec["type"];
+    env: string;
+    required?: boolean;
+    values?: string[];
+    default?: string | null;
+  }>;
+  credentials?: Array<{
+    name: string;
+    sensitive: boolean;
+    env: string;
+    required?: boolean;
+  }>;
+  permissions?: McpPermission[];
+}): McpPackageSpec {
+  return {
+    transport: dto.transport,
+    command: dto.command,
+    args: dto.args ?? [],
+    config: (dto.config ?? []).map(mapMcpConfigField),
+    credentials: (dto.credentials ?? []).map(mapMcpCredentialSlot),
+    permissions: dto.permissions ?? [],
+  };
+}
+
+function mapMcpLaunchPreview(dto: {
+  source: string;
+  package_id: string;
+  version: string;
+  origin: string;
+  command: string;
+  args?: string[];
+  config_mappings?: Array<{
+    name: string;
+    type: McpConfigFieldSpec["type"];
+    env: string;
+    required: boolean;
+    configured: boolean;
+    effective_value?: string | null;
+  }>;
+  credential_mappings?: Array<{
+    name: string;
+    env: string;
+    required: boolean;
+    credential_profile?: string | null;
+  }>;
+  permissions?: McpPermission[];
+  allow_launch: boolean;
+  execution_warning: string;
+}): McpPackageLaunchPreview {
+  return {
+    source: dto.source,
+    packageId: dto.package_id,
+    version: dto.version,
+    origin: dto.origin,
+    command: dto.command,
+    args: dto.args ?? [],
+    configMappings: (dto.config_mappings ?? []).map((item) => ({
+      name: item.name,
+      type: item.type,
+      env: item.env,
+      required: item.required,
+      configured: item.configured,
+      effectiveValue: item.effective_value ?? null,
+    })),
+    credentialMappings: (dto.credential_mappings ?? []).map((item) => ({
+      name: item.name,
+      env: item.env,
+      required: item.required,
+      credentialProfile: item.credential_profile ?? null,
+    })),
+    permissions: dto.permissions ?? [],
+    allowLaunch: dto.allow_launch,
+    executionWarning: dto.execution_warning,
   };
 }
 
@@ -684,6 +804,7 @@ function mapInstalledConnectorPackage(
     baseUrl: dto.base_url,
     authType: dto.auth_type,
     capabilities: dto.capabilities ?? [],
+    ...(dto.mcp ? { mcp: mapMcpPackageSpec(dto.mcp) } : {}),
     files: dto.files,
     installedAt: normalizeOptionalRfc3339Timestamp(dto.installed_at) ?? dto.installed_at ?? null,
     lockError: dto.lock_error ?? null,
@@ -705,9 +826,13 @@ function mapConnectorCatalog(dto: ConnectorCatalogListDto): ConnectorCatalog {
         authType: version.auth_type,
         capabilities: version.capabilities ?? [],
         ...(version.transport ? { transport: version.transport } : {}),
-        ...(version.plugin
-          ? { plugin: { id: version.plugin.id, version: version.plugin.version } }
+        ...(version.command ? { command: version.command } : {}),
+        ...(version.args ? { args: version.args } : {}),
+        ...(version.config ? { config: version.config.map(mapMcpConfigField) } : {}),
+        ...(version.credentials
+          ? { credentials: version.credentials.map(mapMcpCredentialSlot) }
           : {}),
+        ...(version.permissions ? { permissions: version.permissions } : {}),
         operations: (version.operations ?? []).map((operation) => ({
           method: operation.method,
           path: operation.path,
@@ -730,7 +855,8 @@ function connectorSwitchRequestDto(request: ConnectorSwitchRequest): ConnectorPa
     // MCP stdio confirmations: the GUI cannot collect them yet and guards
     // MCP packages from confirming switches, so they stay at defaults.
     config: null,
-    confirm_plugin: null,
+    confirm_command: null,
+    confirm_args: null,
     confirm_permissions: [],
     confirm_credentials: false,
     confirm_bindings: [],
@@ -760,8 +886,13 @@ function mapConnectorPackageSwitch(dto: ConnectorPackageSwitchDto): ConnectorSwi
       toVersion: dto.to_version,
       targetChange: dto.target_change ?? null,
       authChange: dto.auth_change ?? null,
-      pluginChange: dto.plugin_change
-        ? { from: dto.plugin_change.from, to: dto.plugin_change.to }
+      commandChange: dto.command_change
+        ? {
+            fromCommand: dto.command_change.from_command,
+            fromArgs: dto.command_change.from_args ?? [],
+            toCommand: dto.command_change.to_command,
+            toArgs: dto.command_change.to_args ?? [],
+          }
         : null,
       permissionsChange: dto.permissions_change
         ? {
@@ -1963,6 +2094,12 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
               eventsEnumerated: response.catalog.events_enumerated,
             }
           : null,
+        ...(response.launch_preview
+          ? { launchPreview: mapMcpLaunchPreview(response.launch_preview) }
+          : {}),
+        ...(response.launch_preview_error
+          ? { launchPreviewError: response.launch_preview_error }
+          : {}),
       };
     },
     async putConnector(

@@ -269,27 +269,86 @@ export function ConnectorCatalogPanel({
                   {entry.versions.map((version) => {
                     const key = `install:${entry.id}@${version.version}`;
                     const installed = installedKeys.has(`official/${entry.id}@${version.version}`);
+                    const isMcp = isMcpPackageProtocol(version.protocol);
                     return (
                       <div key={version.version} className="settings-provider-row">
                         <div className="settings-provider-meta">
                           <div className="settings-provider-title">
                             <Badge tone="neutral">v{version.version}</Badge>
                             <Badge tone="muted">{version.protocol}</Badge>
-                            {isMcpPackageProtocol(version.protocol) && version.transport ? (
+                            {isMcp && version.transport ? (
                               <Badge tone="muted">{version.transport}</Badge>
                             ) : null}
-                            {version.plugin ? (
+                            {!isMcp && version.authType ? (
                               <Badge tone="neutral">
-                                {version.plugin.id}@{version.plugin.version}
+                                {t(`settings.connectors.auth.${version.authType}`, {
+                                  defaultValue: version.authType,
+                                })}
                               </Badge>
                             ) : null}
-                            <Badge tone="neutral">
-                              {t(`settings.connectors.auth.${version.authType}`, {
-                                defaultValue: version.authType,
-                              })}
-                            </Badge>
-                            <code>{version.baseUrl}</code>
+                            {version.baseUrl ? <code>{version.baseUrl}</code> : null}
                           </div>
+                          {isMcp && version.command ? (
+                            <div className="settings-section-stack">
+                              <p className="settings-muted">
+                                {t("settings.connectors.package.mcpCommandLabel")}:{" "}
+                                <code>{version.command}</code>
+                              </p>
+                              <div className="settings-muted">
+                                <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
+                                {version.args && version.args.length > 0 ? (
+                                  <ul>
+                                    {version.args.map((arg, index) => (
+                                      <li key={`${version.version}-arg-${index}`}>
+                                        <code>{arg}</code>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : (
+                                  <span>{t("settings.connectors.package.mcpArgsNone")}</span>
+                                )}
+                              </div>
+                              {version.config && version.config.length > 0 ? (
+                                <p className="settings-muted">
+                                  {t("settings.connectors.package.mcpConfigLabel")}:{" "}
+                                  {version.config
+                                    .map(
+                                      (field) =>
+                                        `${field.name} (${field.type}, ${
+                                          field.required
+                                            ? t("settings.connectors.package.mcpRequiredTag")
+                                            : t("settings.connectors.package.mcpOptionalTag")
+                                        }) → ${field.env}`,
+                                    )
+                                    .join(" · ")}
+                                </p>
+                              ) : null}
+                              {version.credentials && version.credentials.length > 0 ? (
+                                <p className="settings-muted">
+                                  {t("settings.connectors.package.mcpCredentialsLabel")}:{" "}
+                                  {version.credentials
+                                    .map(
+                                      (slot) =>
+                                        `${slot.name} (${
+                                          slot.required
+                                            ? t("settings.connectors.package.mcpRequiredTag")
+                                            : t("settings.connectors.package.mcpOptionalTag")
+                                        }) → ${slot.env}`,
+                                    )
+                                    .join(" · ")}
+                                </p>
+                              ) : null}
+                              {version.permissions && version.permissions.length > 0 ? (
+                                <p className="settings-muted">
+                                  {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
+                                  {version.permissions.join(", ")}
+                                </p>
+                              ) : null}
+                              <p className="settings-muted">
+                                {t("settings.connectors.package.mcpExecutionWarning")}
+                              </p>
+                            </div>
+                          ) : null}
                           {version.capabilities.length > 0 ? (
                             <p className="settings-muted">{version.capabilities.join(" · ")}</p>
                           ) : null}
@@ -375,6 +434,7 @@ export function ConnectorCatalogPanel({
           <div className="settings-provider-list">
             {packages.map((pkg) => {
               const rowKey = `${pkg.source}/${pkg.id}@${pkg.version}`;
+              const isMcp = isMcpPackageProtocol(pkg.protocol);
               return (
                 <div key={rowKey} className="settings-provider-row">
                   <div className="settings-provider-meta">
@@ -384,22 +444,84 @@ export function ConnectorCatalogPanel({
                       </Badge>
                       <code>{pkg.id}</code>
                       <Badge tone="neutral">v{pkg.version}</Badge>
-                      <Badge tone="neutral">
-                        {t(`settings.connectors.auth.${pkg.authType}`, {
-                          defaultValue: pkg.authType,
-                        })}
-                      </Badge>
-                      {isMcpPackageProtocol(pkg.protocol) ? (
-                        <Badge tone="muted">MCP</Badge>
+                      {!isMcp && pkg.authType ? (
+                        <Badge tone="neutral">
+                          {t(`settings.connectors.auth.${pkg.authType}`, {
+                            defaultValue: pkg.authType,
+                          })}
+                        </Badge>
                       ) : null}
+                      {isMcp ? <Badge tone="muted">MCP</Badge> : null}
                     </div>
                     {pkg.name || pkg.summary ? (
                       <p className="settings-muted">{[pkg.name, pkg.summary].filter(Boolean).join(" · ")}</p>
                     ) : null}
                     <p className="settings-muted">
-                      <code>{pkg.baseUrl}</code> ·{" "}
+                      {pkg.baseUrl ? (
+                        <>
+                          <code>{pkg.baseUrl}</code> ·{" "}
+                        </>
+                      ) : null}
                       {t("settings.connectors.catalog.files", { count: pkg.files })}
                     </p>
+                    {pkg.mcp ? (
+                      <div className="settings-section-stack">
+                        <p className="settings-muted">
+                          {t("settings.connectors.package.mcpCommandLabel")}:{" "}
+                          <code>{pkg.mcp.command}</code>
+                        </p>
+                        <div className="settings-muted">
+                          <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
+                          {pkg.mcp.args.length > 0 ? (
+                            <ul>
+                              {pkg.mcp.args.map((arg, index) => (
+                                <li key={`${rowKey}-arg-${index}`}>
+                                  <code>{arg}</code>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <span>{t("settings.connectors.package.mcpArgsNone")}</span>
+                          )}
+                        </div>
+                        {pkg.mcp.config.length > 0 ? (
+                          <p className="settings-muted">
+                            {t("settings.connectors.package.mcpConfigLabel")}:{" "}
+                            {pkg.mcp.config
+                              .map(
+                                (field) =>
+                                  `${field.name} (${field.type}, ${
+                                    field.required
+                                      ? t("settings.connectors.package.mcpRequiredTag")
+                                      : t("settings.connectors.package.mcpOptionalTag")
+                                  }) → ${field.env}`,
+                              )
+                              .join(" · ")}
+                          </p>
+                        ) : null}
+                        {pkg.mcp.credentials.length > 0 ? (
+                          <p className="settings-muted">
+                            {t("settings.connectors.package.mcpCredentialsLabel")}:{" "}
+                            {pkg.mcp.credentials
+                              .map(
+                                (slot) =>
+                                  `${slot.name} (${
+                                    slot.required
+                                      ? t("settings.connectors.package.mcpRequiredTag")
+                                      : t("settings.connectors.package.mcpOptionalTag")
+                                  }) → ${slot.env}`,
+                              )
+                              .join(" · ")}
+                          </p>
+                        ) : null}
+                        {pkg.mcp.permissions.length > 0 ? (
+                          <p className="settings-muted">
+                            {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
+                            {pkg.mcp.permissions.join(", ")}
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : null}
                     {pkg.lockError ? (
                       <div className="settings-error-banner">
                         {t("settings.connectors.catalog.lockError", { error: pkg.lockError })}

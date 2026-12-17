@@ -1159,7 +1159,7 @@ pub enum ConfigConnectorCommands {
         /// Package store the --package reference lives in (custom imports use custom).
         #[arg(long, value_enum, requires = "package", default_value = "official")]
         source: ConnectorPackageSourceArg,
-        /// Typed configuration key=value for an MCP stdio package (validated against manifest and host mapping).
+        /// Typed configuration key=value for an MCP stdio package (validated against the package manifest).
         #[arg(long = "config", requires = "package", value_name = "KEY=VALUE")]
         config: Vec<String>,
         #[arg(long, value_name = "URL")]
@@ -1219,7 +1219,7 @@ pub enum ConfigConnectorCommands {
     Disable {
         connector_id: String,
     },
-    /// Explicitly approve (or revoke) launching the verified local plugin of an MCP stdio package instance.
+    /// Explicitly approve (or revoke) launching the declared command of an MCP stdio package instance.
     ApproveLaunch {
         connector_id: String,
         /// Revoke launch approval and evict active pooled sessions.
@@ -1359,16 +1359,24 @@ pub enum ConfigConnectorCommands {
         /// Confirm one new operation an existing binding would cover; repeat per operation.
         #[arg(long = "allow-operation", value_name = "OPERATION_ID")]
         allow_operations: Vec<String>,
-        /// Required for MCP packages when the trusted plugin id or version changes (ID@VERSION).
-        #[arg(long, value_name = "PLUGIN_ID@VERSION")]
-        confirm_plugin: Option<String>,
+        /// Required for MCP packages when the declared command or args change.
+        #[arg(long, value_name = "COMMAND")]
+        confirm_command: Option<String>,
+        /// Required for MCP packages when the declared command or args change; repeat once per target argument in exact order.
+        #[arg(
+            long = "confirm-arg",
+            requires = "confirm_command",
+            allow_hyphen_values = true,
+            value_name = "ARG"
+        )]
+        confirm_args: Vec<String>,
         /// Required for MCP packages when requested permissions change; repeat per target permission.
         #[arg(long = "confirm-permission", value_name = "PERMISSION")]
         confirm_permissions: Vec<String>,
-        /// Required for MCP packages when credential slots or audited credential mappings change.
+        /// Required for MCP packages when credential slots or env mappings change.
         #[arg(long)]
         confirm_credentials: bool,
-        /// Required for MCP packages when plugin, credential mapping, or permissions change with active bindings; repeat per agent_id.
+        /// Required for MCP packages when command/args, credential mapping, or permissions change with active bindings; repeat per agent_id.
         #[arg(long = "confirm-binding", value_name = "AGENT_ID")]
         confirm_bindings: Vec<String>,
         /// Optional updated typed config KEY=VALUE for MCP stdio packages.
@@ -1396,16 +1404,24 @@ pub enum ConfigConnectorCommands {
         /// Confirm one new operation an existing binding would cover; repeat per operation.
         #[arg(long = "allow-operation", value_name = "OPERATION_ID")]
         allow_operations: Vec<String>,
-        /// Required for MCP packages when the trusted plugin id or version changes (ID@VERSION).
-        #[arg(long, value_name = "PLUGIN_ID@VERSION")]
-        confirm_plugin: Option<String>,
+        /// Required for MCP packages when the declared command or args change.
+        #[arg(long, value_name = "COMMAND")]
+        confirm_command: Option<String>,
+        /// Required for MCP packages when the declared command or args change; repeat once per target argument in exact order.
+        #[arg(
+            long = "confirm-arg",
+            requires = "confirm_command",
+            allow_hyphen_values = true,
+            value_name = "ARG"
+        )]
+        confirm_args: Vec<String>,
         /// Required for MCP packages when requested permissions change; repeat per target permission.
         #[arg(long = "confirm-permission", value_name = "PERMISSION")]
         confirm_permissions: Vec<String>,
-        /// Required for MCP packages when credential slots or audited credential mappings change.
+        /// Required for MCP packages when credential slots or env mappings change.
         #[arg(long)]
         confirm_credentials: bool,
-        /// Required for MCP packages when plugin, credential mapping, or permissions change with active bindings; repeat per agent_id.
+        /// Required for MCP packages when command/args, credential mapping, or permissions change with active bindings; repeat per agent_id.
         #[arg(long = "confirm-binding", value_name = "AGENT_ID")]
         confirm_bindings: Vec<String>,
         /// Optional updated typed config KEY=VALUE for MCP stdio packages.
