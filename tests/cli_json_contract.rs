@@ -2589,6 +2589,75 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
         }
     }
 
+    /// Project a search result onto the fields that are stable across the
+    /// independent HTTP and CLI snapshots.
+    ///
+    /// `score` is the raw SQLite FTS5 `bm25()` value: its IDF and document
+    /// length normalization depend on whole-corpus statistics, so background
+    /// index writes between the two requests can shift it without changing
+    /// which documents match or their order. Compare every other field
+    /// strictly and assert `score` only through finite-value and
+    /// ordering-direction invariants.
+    fn stable_result_fields(label: &str, side: &str, result: &Value) -> Value {
+        let object = result
+            .as_object()
+            .unwrap_or_else(|| panic!("{label} {side} result should be an object: {result}"));
+        let mut stable = serde_json::Map::new();
+        for (key, value) in object {
+            if key == "score" {
+                continue;
+            }
+            stable.insert(key.clone(), value.clone());
+        }
+        Value::Object(stable)
+    }
+
+    fn assert_score_invariants(label: &str, side: &str, results: &[Value]) {
+        let scores = results
+            .iter()
+            .map(|result| {
+                let score = result["score"]
+                    .as_f64()
+                    .unwrap_or_else(|| panic!("{label} {side} score should be a number: {result}"));
+                assert!(
+                    score.is_finite(),
+                    "{label} {side} score should be finite: {result}"
+                );
+                score
+            })
+            .collect::<Vec<_>>();
+        // FTS5 `bm25()` returns lower-is-better values and the query orders by
+        // `score ASC, updated_at DESC`; ties keep the same stable order on both
+        // sides because updated_at is part of the compared stable fields.
+        assert!(
+            scores.windows(2).all(|pair| pair[0] <= pair[1]),
+            "{label} {side} scores should be in ascending bm25 order: {results:?}"
+        );
+    }
+
+    fn assert_results_parity(label: &str, cli: &Value, http: &Value) {
+        let cli_results = cli["results"]
+            .as_array()
+            .expect("validated cli search results array");
+        let http_results = http["results"]
+            .as_array()
+            .expect("validated http search results array");
+        let cli_stable = cli_results
+            .iter()
+            .map(|result| stable_result_fields(label, "cli", result))
+            .collect::<Vec<_>>();
+        let http_stable = http_results
+            .iter()
+            .map(|result| stable_result_fields(label, "http", result))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cli_stable, http_stable,
+            "{label} stable result fields should match HTTP (count, order, and non-score fields)"
+        );
+        assert_score_invariants(label, "cli", cli_results);
+        assert_score_invariants(label, "http", http_results);
+    }
+
     // Wait until the background index is built and observed fresh once before
     // sampling. Dynamic `index_status` fields can still advance between the
     // HTTP and CLI requests as background outbox events arrive, so parity checks
@@ -2646,10 +2715,7 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
             cli["limit"], http["limit"],
             "{label} limit should match HTTP"
         );
-        assert_eq!(
-            cli["results"], http["results"],
-            "{label} results should match HTTP"
-        );
+        assert_results_parity(label, cli, http);
     };
 
     let http_default = stable_http_search(json!({"query": query}));
