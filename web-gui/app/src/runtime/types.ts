@@ -936,6 +936,8 @@ export interface ConnectorSwitchOperation {
 export interface ConnectorSwitchOperationChange {
   operationId: string;
   fields: string[];
+  from: ConnectorSwitchOperation | null;
+  to: ConnectorSwitchOperation | null;
 }
 
 export interface ConnectorSwitchConfirmations {

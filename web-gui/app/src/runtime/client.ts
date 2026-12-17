@@ -792,6 +792,8 @@ function mapConnectorPackageSwitch(dto: ConnectorPackageSwitchDto): ConnectorSwi
       operationsChanged: (dto.operations_changed ?? []).map((change) => ({
         operationId: change.operation_id,
         fields: change.fields ?? [],
+        from: change.from ? mapConnectorSwitchOperation(change.from) : null,
+        to: change.to ? mapConnectorSwitchOperation(change.to) : null,
       })),
       newlyCoveredOperations: dto.newly_covered_operations ?? [],
       grantsBecomingInert: dto.grants_becoming_inert ?? [],

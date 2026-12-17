@@ -11666,13 +11666,63 @@
                   },
                   "type": "array"
                 },
+                "from": {
+                  "description": "Operation facts in the current package version.",
+                  "properties": {
+                    "method": {
+                      "type": "string"
+                    },
+                    "parameters": {
+                      "description": "`parameters` array (or null) for change detection."
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "request_body": {
+                      "description": "`requestBody` object (or null) for change detection."
+                    }
+                  },
+                  "required": [
+                    "method",
+                    "path",
+                    "parameters",
+                    "request_body"
+                  ],
+                  "type": "object"
+                },
                 "operation_id": {
                   "type": "string"
+                },
+                "to": {
+                  "description": "Operation facts in the target package version.",
+                  "properties": {
+                    "method": {
+                      "type": "string"
+                    },
+                    "parameters": {
+                      "description": "`parameters` array (or null) for change detection."
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "request_body": {
+                      "description": "`requestBody` object (or null) for change detection."
+                    }
+                  },
+                  "required": [
+                    "method",
+                    "path",
+                    "parameters",
+                    "request_body"
+                  ],
+                  "type": "object"
                 }
               },
               "required": [
                 "operation_id",
-                "fields"
+                "fields",
+                "from",
+                "to"
               ],
               "type": "object"
             },

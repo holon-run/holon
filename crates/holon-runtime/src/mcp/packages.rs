@@ -2040,6 +2040,10 @@ pub struct ChangedOperation {
     /// Fields whose JSON value differs: `method`, `path`, `parameters`,
     /// `request_body`.
     pub fields: Vec<String>,
+    /// Operation facts in the current package version.
+    pub from: OperationFacts,
+    /// Operation facts in the target package version.
+    pub to: OperationFacts,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, PartialEq)]
@@ -2073,6 +2077,8 @@ fn facts_fields_changed(
         Some(ChangedOperation {
             operation_id: operation_id.to_owned(),
             fields,
+            from: current.clone(),
+            to: target.clone(),
         })
     }
 }

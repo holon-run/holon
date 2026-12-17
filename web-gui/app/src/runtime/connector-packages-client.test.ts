@@ -61,9 +61,46 @@ const planResponse = {
     mapping_changed: true,
   },
   config_change: { added: ["root"], removed: ["tmpdir"], changed: ["timeout"] },
-  operations_added: [{ method: "POST", path: "/invoices", parameters: null, request_body: {} }],
-  operations_removed: [],
-  operations_changed: [{ operation_id: "listInvoices", fields: ["parameters"] }],
+  operations_added: [
+    {
+      method: "POST",
+      path: "/invoices",
+      parameters: [{ name: "idempotency_key", in: "header", required: true }],
+      request_body: {
+        required: true,
+        content: { "application/json": { schema: { type: "object" } } },
+      },
+    },
+  ],
+  operations_removed: [
+    {
+      method: "DELETE",
+      path: "/drafts/{id}",
+      parameters: [{ name: "id", in: "path", required: true }],
+      request_body: null,
+    },
+  ],
+  operations_changed: [
+    {
+      operation_id: "listInvoices",
+      fields: ["parameters", "request_body"],
+      from: {
+        method: "GET",
+        path: "/invoices",
+        parameters: [{ name: "limit", in: "query" }],
+        request_body: null,
+      },
+      to: {
+        method: "GET",
+        path: "/invoices",
+        parameters: [
+          { name: "limit", in: "query" },
+          { name: "currency", in: "query", required: true },
+        ],
+        request_body: { required: false },
+      },
+    },
+  ],
   newly_covered_operations: ["createInvoice"],
   grants_becoming_inert: ["legacy_invoice_export"],
   bindings: [{ agent_id: "*", tools: ["*"], wildcard: true }],
@@ -267,10 +304,44 @@ describe("connector package client methods", () => {
       to: "https://billing-v2.example",
     });
     expect(plan.diff.operationsAdded).toEqual([
-      { method: "POST", path: "/invoices", parameters: null, requestBody: {} },
+      {
+        method: "POST",
+        path: "/invoices",
+        parameters: [{ name: "idempotency_key", in: "header", required: true }],
+        requestBody: {
+          required: true,
+          content: { "application/json": { schema: { type: "object" } } },
+        },
+      },
+    ]);
+    expect(plan.diff.operationsRemoved).toEqual([
+      {
+        method: "DELETE",
+        path: "/drafts/{id}",
+        parameters: [{ name: "id", in: "path", required: true }],
+        requestBody: null,
+      },
     ]);
     expect(plan.diff.operationsChanged).toEqual([
-      { operationId: "listInvoices", fields: ["parameters"] },
+      {
+        operationId: "listInvoices",
+        fields: ["parameters", "request_body"],
+        from: {
+          method: "GET",
+          path: "/invoices",
+          parameters: [{ name: "limit", in: "query" }],
+          requestBody: null,
+        },
+        to: {
+          method: "GET",
+          path: "/invoices",
+          parameters: [
+            { name: "limit", in: "query" },
+            { name: "currency", in: "query", required: true },
+          ],
+          requestBody: { required: false },
+        },
+      },
     ]);
     expect(plan.diff.pluginChange).toEqual({
       from: "holon-filesystem@1.2.0",
