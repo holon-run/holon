@@ -4862,6 +4862,12 @@ impl RuntimeHandle {
                 if wait_report_error_tool_call_id.as_deref() == Some(tool_call_id.as_str()) {
                     continue;
                 }
+                // On shell-enabled rounds (`ExecCommand` exposed), the 15 CLI-backed
+                // tools in `SHELL_HIDDEN_MODEL_TOOLS` are omitted from `available_tools`
+                // to save prompt budget rather than to revoke capability. Allow them
+                // through the round-exposure check on all shell rounds (not only
+                // transcript-present replay); `ToolRegistry::execute_with_context`
+                // still enforces the agent's capability policy for every call.
                 let shell_hidden_compat =
                     crate::tool::names::is_hidden_when_shell_available(&call.name)
                         && allowed_tool_names.contains(crate::tool::names::EXEC_COMMAND);

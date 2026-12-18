@@ -30,7 +30,6 @@ impl ToolRegistry {
         holon_tools::dispatch::ToolRegistry.tool_specs()
     }
 
-    #[cfg(test)]
     pub(crate) fn tool_specs_with_families(&self) -> Result<Vec<(ToolCapabilityFamily, ToolSpec)>> {
         holon_tools::dispatch::ToolRegistry.tool_specs_with_families()
     }
@@ -78,6 +77,19 @@ impl ToolRegistry {
             )
             .await
     }
+}
+
+pub(crate) fn filter_model_tool_specs_for_policy(
+    specs_with_families: Vec<(ToolCapabilityFamily, ToolSpec)>,
+    allows: impl Fn(ToolCapabilityFamily) -> bool,
+) -> Vec<ToolSpec> {
+    let has_shell = allows(ToolCapabilityFamily::LocalEnvironment);
+    specs_with_families
+        .into_iter()
+        .filter(|(family, _)| allows(*family))
+        .filter(|(_, tool)| !has_shell || !super::names::is_hidden_when_shell_available(&tool.name))
+        .map(|(_, tool)| tool)
+        .collect()
 }
 
 pub(crate) async fn attach_result_recovery(

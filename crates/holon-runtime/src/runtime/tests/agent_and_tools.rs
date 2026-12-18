@@ -798,6 +798,169 @@ async fn has_shell_hides_15_cli_backed_tools_and_sections_while_preserving_repla
 }
 
 #[tokio::test]
+async fn shell_hidden_compat_executes_allowed_hidden_tool_and_denies_disallowed_family_in_turn() {
+    use crate::types::{AgentCapabilityFamily, AgentCapabilityPolicyRule, AgentPolicyEffect};
+
+    struct ShellHiddenCompatProvider {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl AgentProvider for ShellHiddenCompatProvider {
+        async fn complete_turn(
+            &self,
+            request: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse> {
+            let mut calls = self.calls.lock().await;
+            *calls += 1;
+            if *calls == 1 {
+                assert!(request.tools.iter().any(|t| t.name == "ExecCommand"));
+                assert!(!request.tools.iter().any(|t| t.name == "GetAgent"));
+                assert!(!request.tools.iter().any(|t| t.name == "CreateAgent"));
+                return Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
+                    blocks: vec![
+                        ModelBlock::ToolUse {
+                            id: "compat-get-agent".into(),
+                            name: "GetAgent".into(),
+                            input: serde_json::json!({}),
+                            kind: crate::provider::ModelToolCallKind::Function,
+                            provider_data: None,
+                        },
+                        ModelBlock::ToolUse {
+                            id: "compat-create-agent-denied".into(),
+                            name: "CreateAgent".into(),
+                            input: serde_json::json!({ "agent_id": "denied-child" }),
+                            kind: crate::provider::ModelToolCallKind::Function,
+                            provider_data: None,
+                        },
+                    ],
+                    stop_reason: Some("tool_use".into()),
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cache_usage: None,
+                    provider_message_id: None,
+                    provider_request_id: None,
+                    request_diagnostics: None,
+                });
+            }
+            Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
+                blocks: vec![ModelBlock::Text {
+                    text: "compat check complete".into(),
+                }],
+                stop_reason: Some("end_turn".into()),
+                input_tokens: 100,
+                output_tokens: 50,
+                cache_usage: None,
+                provider_message_id: None,
+                provider_request_id: None,
+                request_diagnostics: None,
+            })
+        }
+    }
+
+    let home = tempdir().unwrap();
+    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    config.user_home_dir = None;
+    let host = RuntimeHost::new_with_provider(
+        config,
+        Arc::new(ShellHiddenCompatProvider {
+            calls: Mutex::new(0),
+        }),
+    )
+    .unwrap();
+    let runtime = host.default_runtime().await.unwrap();
+    let agent_id = runtime.agent_id().await.unwrap();
+
+    // Allow CoreAgent + LocalEnvironment (has_shell == true), but explicitly deny AgentCreation.
+    let mut policy = runtime.agent_capability_policy().await.unwrap().unwrap();
+    policy.revision += 1;
+    policy.rules = vec![
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::CoreAgent,
+            effect: AgentPolicyEffect::Allow,
+        },
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::LocalEnvironment,
+            effect: AgentPolicyEffect::Allow,
+        },
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::AgentCreation,
+            effect: AgentPolicyEffect::Deny,
+        },
+    ];
+    host.runtime_db()
+        .agent_canonical_relations()
+        .upsert_capability_policy(&policy)
+        .unwrap();
+
+    let message = MessageEnvelope::new(
+        agent_id.clone(),
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: Some("operator".into()),
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "exercise shell hidden compat in turn".into(),
+        },
+    )
+    .with_admission(
+        MessageDeliverySurface::CliPrompt,
+        AdmissionContext::LocalProcess,
+    );
+    runtime
+        .process_interactive_message(
+            &message,
+            LoopControlOptions {
+                max_tool_rounds: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let executions = runtime.storage().read_recent_tool_executions(10).unwrap();
+    let get_agent = executions
+        .iter()
+        .find(|record| record.tool_name == "GetAgent")
+        .expect("GetAgent execution should be recorded");
+    assert_eq!(
+        get_agent.status,
+        crate::types::ToolExecutionStatus::Success,
+        "allowed shell-hidden tool must succeed via shell_hidden_compat: {get_agent:?}"
+    );
+
+    let create_agent = executions
+        .iter()
+        .find(|record| record.tool_name == "CreateAgent")
+        .expect("CreateAgent execution should be recorded");
+    assert_eq!(
+        create_agent.status,
+        crate::types::ToolExecutionStatus::Error
+    );
+    let error_kind = create_agent
+        .output
+        .get("error")
+        .and_then(|value| value.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            create_agent
+                .output
+                .get("tool_error")
+                .and_then(|value| value.get("kind"))
+                .and_then(serde_json::Value::as_str)
+        });
+    assert_eq!(
+        error_kind,
+        Some("agent_capability_not_allowed"),
+        "denied family must fail capability policy rather than tool_not_exposed_for_round: {create_agent:?}"
+    );
+}
+
+#[tokio::test]
 async fn filtered_tool_specs_expose_x_search_only_after_xai_activation() {
     let (home, _host, runtime) = host_backed_test_runtime().await;
     assert!(!runtime

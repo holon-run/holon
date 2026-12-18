@@ -15,8 +15,8 @@
   },
   "embedded_docs": [
     {
-      "chars": 22636,
-      "estimated_tokens": 5659,
+      "chars": 22833,
+      "estimated_tokens": 5709,
       "slug": "cli",
       "title": "Holon CLI Control-Plane Contract"
     },
@@ -33,14 +33,14 @@
       "title": "Holon Local Apps & SDK Boundary"
     },
     {
-      "chars": 5972,
-      "estimated_tokens": 1493,
+      "chars": 6620,
+      "estimated_tokens": 1655,
       "slug": "agents",
       "title": "Multi-Agent Delegation, Observation, and Cleanup"
     },
     {
-      "chars": 3591,
-      "estimated_tokens": 898,
+      "chars": 3562,
+      "estimated_tokens": 891,
       "slug": "workspace",
       "title": "Workspace & Worktree Lifecycle"
     },
@@ -61,7 +61,7 @@
     {
       "apply_patch_surface": null,
       "profile": "zero-tools",
-      "rendered_system_chars": 13628,
+      "rendered_system_chars": 13626,
       "rendered_system_estimated_tokens": 3407,
       "shared_prefix_chars": 10997,
       "shared_prefix_estimated_tokens": 2750,
@@ -125,8 +125,8 @@
           "stability": "stable"
         },
         {
-          "chars": 445,
-          "estimated_tokens": 112,
+          "chars": 443,
+          "estimated_tokens": 111,
           "id": "workspace_context",
           "layout": "scoped_suffix",
           "name": "workspace_context",
@@ -157,7 +157,7 @@
     {
       "apply_patch_surface": null,
       "profile": "no-shell-steward",
-      "rendered_system_chars": 22847,
+      "rendered_system_chars": 22845,
       "rendered_system_estimated_tokens": 5712,
       "shared_prefix_chars": 19040,
       "shared_prefix_estimated_tokens": 4760,
@@ -277,8 +277,8 @@
           "stability": "stable"
         },
         {
-          "chars": 442,
-          "estimated_tokens": 111,
+          "chars": 440,
+          "estimated_tokens": 110,
           "id": "workspace_context",
           "layout": "scoped_suffix",
           "name": "workspace_context",
@@ -352,7 +352,7 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "coding-shell-patch-json",
-      "rendered_system_chars": 25299,
+      "rendered_system_chars": 25297,
       "rendered_system_estimated_tokens": 6325,
       "shared_prefix_chars": 21830,
       "shared_prefix_estimated_tokens": 5458,
@@ -488,8 +488,8 @@
           "stability": "stable"
         },
         {
-          "chars": 445,
-          "estimated_tokens": 112,
+          "chars": 443,
+          "estimated_tokens": 111,
           "id": "workspace_context",
           "layout": "scoped_suffix",
           "name": "workspace_context",
@@ -548,8 +548,8 @@
     {
       "apply_patch_surface": "codex_dsl_freeform",
       "profile": "coding-shell-patch-dsl",
-      "rendered_system_chars": 25138,
-      "rendered_system_estimated_tokens": 6285,
+      "rendered_system_chars": 25136,
+      "rendered_system_estimated_tokens": 6284,
       "shared_prefix_chars": 21669,
       "shared_prefix_estimated_tokens": 5418,
       "shared_prefix_fingerprint": "a25007449a888e00ad9c0d647f1142880187c7b83fcfded0368ec345d91d3f60",
@@ -684,8 +684,8 @@
           "stability": "stable"
         },
         {
-          "chars": 445,
-          "estimated_tokens": 112,
+          "chars": 443,
+          "estimated_tokens": 111,
           "id": "workspace_context",
           "layout": "scoped_suffix",
           "name": "workspace_context",
@@ -744,8 +744,8 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "delegated-child",
-      "rendered_system_chars": 22950,
-      "rendered_system_estimated_tokens": 5738,
+      "rendered_system_chars": 22948,
+      "rendered_system_estimated_tokens": 5737,
       "shared_prefix_chars": 19259,
       "shared_prefix_estimated_tokens": 4815,
       "shared_prefix_fingerprint": "749fb9d4d4100d8c552bfff49aab345a8944ffe28149b8b3ddfb55edbb0301a7",
@@ -848,8 +848,8 @@
           "stability": "stable"
         },
         {
-          "chars": 445,
-          "estimated_tokens": 112,
+          "chars": 443,
+          "estimated_tokens": 111,
           "id": "workspace_context",
           "layout": "scoped_suffix",
           "name": "workspace_context",
@@ -893,8 +893,8 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "full-surface",
-      "rendered_system_chars": 30373,
-      "rendered_system_estimated_tokens": 7594,
+      "rendered_system_chars": 30371,
+      "rendered_system_estimated_tokens": 7593,
       "shared_prefix_chars": 25753,
       "shared_prefix_estimated_tokens": 6439,
       "shared_prefix_fingerprint": "8f99b73533012fd8578572e9588342cd4cdc5a7f77520c841efa7d6525bfce08",
@@ -1045,8 +1045,8 @@
           "stability": "stable"
         },
         {
-          "chars": 445,
-          "estimated_tokens": 112,
+          "chars": 443,
+          "estimated_tokens": 111,
           "id": "workspace_context",
           "layout": "scoped_suffix",
           "name": "workspace_context",

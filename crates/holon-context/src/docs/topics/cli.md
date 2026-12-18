@@ -40,7 +40,10 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
   with unchanged registered-worktree, occupancy, and unmerged-branch protections.
 - These are peer control-plane commands: declared caller context is a trace,
   not authorization; malformed `HOLON_CALLER_*` context fails closed before any
-  request is sent; the built-in tools are not removed.
+  request is sent. On shell-enabled agents, the corresponding native
+  workspace/worktree tools are hidden from model tool specs in favor of these
+  CLI commands while remaining visible to no-shell profiles and dispatchable
+  for compatibility.
 
 ## Timers
 
@@ -68,7 +71,7 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 - Control-plane inspection commands emit JSON on stdout by default (or pass `--json` / `--output json` on dual-mode commands). Keep stdout for structured results and stderr for diagnostics.
 - Exit codes: `0` for success, `1` for an operational or control failure, and `2` for CLI usage failure.
 - Use `holon task list`, `holon task status <task_id>`, `holon work-item` subcommands, `holon config web-providers`, and `holon inbox` subcommands only for inspection or bounded control-plane mutations when native tools do not apply.
-- Never invoke recursive `holon run` or `holon prompt` from inside an agent turn as a substitute for `Enqueue`, `CreateAgent`, `InvokeAgent`, or the current WorkItem lifecycle.
+- Never invoke recursive `holon run` or `holon prompt` from inside an agent turn as a substitute for `Enqueue`, `InvokeAgent`, `holon agent create`, or the current WorkItem lifecycle.
 
 ## Agent Messaging, Invocation, and Internal Enqueue
 

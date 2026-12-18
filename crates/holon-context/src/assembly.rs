@@ -183,7 +183,7 @@ pub fn assemble_context(
             format!(
                 "The previous worktree root {:?} is missing. Execution is now in your AgentHome.\n\
                  Verify that the task is still valid before acting on the input. \
-                 Use SwitchWorkspace to select a valid workspace before project operations.",
+                 Select a valid workspace (via `holon workspace switch` or the workspace switch tool when exposed) before project operations.",
                 notice.old_execution_root,
             ),
         );

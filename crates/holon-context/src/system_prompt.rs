@@ -71,7 +71,7 @@ pub fn build_system_sections(
         "workspace_context",
         PromptStability::AgentScoped,
         format!(
-            "The active workspace root is the default long-lived project context: {}. It defines the default cwd, relative ApplyPatch targets, and scoped AGENTS.md guidance. Prefer keeping ordinary project edits in the active workspace, but explicit absolute paths from the operator or task context may target files outside it. Use AttachWorkspace to bind a new project and SwitchWorkspace to activate an existing workspace or execution root.",
+            "The active workspace root is the default long-lived project context: {}. It defines the default cwd, relative ApplyPatch targets, and scoped AGENTS.md guidance. Prefer keeping ordinary project edits in the active workspace, but explicit absolute paths from the operator or task context may target files outside it. Bind a new project or activate an existing workspace or execution root through the available workspace controls.",
             workspace_root.display()
         ),
     ));

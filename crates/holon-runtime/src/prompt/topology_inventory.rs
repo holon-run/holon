@@ -19,12 +19,16 @@ use holon_context::prompt_topology::{
 };
 
 use crate::{
-    tool::{names as tn, ApplyPatchSurface, ToolRegistry, ToolSpec},
+    tool::{
+        dispatch::filter_model_tool_specs_for_policy, names as tn, ApplyPatchSurface, ToolRegistry,
+        ToolSpec,
+    },
     types::{
         AgentIdentityView, AgentKind, AgentMemorySource, AgentOwnership, AgentProfilePreset,
         AgentRegistryStatus, AgentVisibility, AgentsMdKind, AgentsMdScope, AgentsMdSource,
         AuthorityClass, LoadedAgentMemory, LoadedAgentsMd, MessageBody, MessageEnvelope,
         MessageKind, MessageOrigin, Priority, SkillCatalogEntry, SkillScope, SkillsRuntimeView,
+        ToolCapabilityFamily,
     },
 };
 
@@ -107,17 +111,6 @@ fn select_tools(all_tools: &[ToolSpec], wanted: &[&str]) -> Vec<ToolSpec> {
         .collect()
 }
 
-fn filter_tools_for_shell_surface(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
-    let has_shell = tools.iter().any(|spec| spec.name == tn::EXEC_COMMAND);
-    if !has_shell {
-        return tools;
-    }
-    tools
-        .into_iter()
-        .filter(|spec| !tn::is_hidden_when_shell_available(&spec.name))
-        .collect()
-}
-
 fn sample_skills(workspace_root: &Path) -> SkillsRuntimeView {
     SkillsRuntimeView {
         discoverable_skills: vec![SkillCatalogEntry {
@@ -136,11 +129,16 @@ fn sample_skills(workspace_root: &Path) -> SkillsRuntimeView {
 
 pub fn prompt_topology_inventory() -> Result<Value> {
     let registry = ToolRegistry::new(PathBuf::from("."));
-    let all_tools = registry.tool_specs()?;
+    let specs_with_families = registry.tool_specs_with_families()?;
+    let no_shell_tools =
+        filter_model_tool_specs_for_policy(specs_with_families.clone(), |family| {
+            family != ToolCapabilityFamily::LocalEnvironment
+        });
+    let full_surface_tools = filter_model_tool_specs_for_policy(specs_with_families, |_| true);
     let workspace_root = PathBuf::from("/workspace/project");
 
-    let steward_tools = filter_tools_for_shell_surface(select_tools(
-        &all_tools,
+    let steward_tools = select_tools(
+        &no_shell_tools,
         &[
             tn::WAIT_FOR,
             tn::CREATE_WORK_ITEM,
@@ -161,10 +159,10 @@ pub fn prompt_topology_inventory() -> Result<Value> {
             tn::SEND_AGENT_MESSAGE,
             tn::ENQUEUE,
         ],
-    ));
+    );
 
-    let coding_tools = filter_tools_for_shell_surface(select_tools(
-        &all_tools,
+    let coding_tools = select_tools(
+        &full_surface_tools,
         &[
             tn::EXEC_COMMAND,
             tn::EXEC_COMMAND_BATCH,
@@ -178,19 +176,17 @@ pub fn prompt_topology_inventory() -> Result<Value> {
             tn::TASK_STATUS,
             tn::TASK_STOP,
         ],
-    ));
+    );
 
-    let delegated_tools = filter_tools_for_shell_surface(select_tools(
-        &all_tools,
+    let delegated_tools = select_tools(
+        &full_surface_tools,
         &[
             tn::EXEC_COMMAND,
             tn::APPLY_PATCH,
             tn::WAIT_FOR,
             tn::SEND_AGENT_MESSAGE,
         ],
-    ));
-
-    let full_surface_tools = filter_tools_for_shell_surface(all_tools);
+    );
 
     let workspace_agents_md = LoadedAgentsMd {
         workspace_source: Some(AgentsMdSource {

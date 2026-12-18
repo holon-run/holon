@@ -620,12 +620,9 @@ fn identity_skeleton_and_scoped_workspace_preserve_default_context_contract() {
     assert!(section
         .content
         .contains("explicit absolute paths from the operator or task context"));
-    assert!(section
-        .content
-        .contains("Use AttachWorkspace to bind a new project"));
-    assert!(section
-        .content
-        .contains("SwitchWorkspace to activate an existing workspace"));
+    assert!(section.content.contains("available workspace controls"));
+    assert!(!section.content.contains("AttachWorkspace"));
+    assert!(!section.content.contains("SwitchWorkspace"));
     assert!(!section.content.contains("Keep edits"));
 }
 
