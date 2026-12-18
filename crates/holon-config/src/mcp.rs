@@ -852,8 +852,9 @@ pub struct McpEventBindingConfigFile {
     /// arguments are required or valid.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allowed_arguments: BTreeMap<String, Value>,
-    /// Allowed delivery modes for this grant. When empty, allows both `poll`
-    /// and streaming (`push` / legacy `stream`).
+    /// Allowed delivery modes for this grant. When empty, allows `poll` and `stream`.
+    // Standard `push` and legacy `stream` share the streaming capability class
+    // (`McpDeliveryCapability::Stream`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_delivery: Vec<String>,
 }
