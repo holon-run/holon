@@ -744,6 +744,86 @@
       "source": "models_dev_supplement"
     },
     {
+      "model_ref": "gemini/gemini-helium",
+      "display_name": "Gemini Helium",
+      "description": "Google's fast, efficient Gemini model for high-volume workloads, parallel subagents and everyday coding, with five thinking levels and a 1M-token context window",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "source": "models_dev_supplement"
+    },
+    {
+      "model_ref": "mistral/mistral-5-flash",
+      "display_name": "Mistral 5 Flash",
+      "description": "Mistral's 422B-parameter (24B active) multimodal MoE reasoning model for agentic and coding work",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 256000,
+      "max_output_tokens_upper_limit": 256000,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "models_dev_supplement"
+    },
+    {
+      "model_ref": "mistral/mistral-5-nano",
+      "display_name": "Mistral 5 Nano",
+      "description": "Mistral's compact 95B-parameter (7B active) multimodal MoE reasoning model that runs on a single GPU",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 256000,
+      "max_output_tokens_upper_limit": 256000,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "models_dev_supplement"
+    },
+    {
       "model_ref": "mistral/mistral-large-4",
       "display_name": "Mistral Large 4",
       "description": "Mistral's 1T-parameter multimodal MoE for reasoning, coding, and agentic work",
@@ -1654,7 +1734,6 @@
     "dashscope@token-plan/qwen3.7-flash",
     "dashscope@token-plan/qwen3.8-omni-flash",
     "stepfun@plan/step-5",
-    "stepfun@plan/step-5-preview",
     "volcengine@plan/deepseek-v4-flash-ga-260731",
     "volcengine@plan/deepseek-v4-pro-ga-260813",
     "volcengine@plan/doubao-seed-2-1-pro-260628",

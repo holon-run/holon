@@ -9,6 +9,79 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-19: endpoint review
+
+The December 19 Beijing cycle pinned the live `models.dev` payload (SHA-256
+`d5aea1661ffba3143be87915745a0e18cfeee17364ab5f82c6ee05458ba7eec8`,
+7,086,229 bytes, sampled **December 18, 2026 20:31 UTC**) against main
+`4042a408058f`. The pinned refresh (with `--supplement-path`) reported 18
+drafted, 60 retained, 1 removed, 135 deferred. Fourteen drafted entries repeat
+previously declined candidates (macaron international variants, OpenAI
+healthcare variants, `gemini-4-argon`, `stepaudio-3-chat`, Volcengine
+`glm-5-4-261123` and `kimi-k3-1-pro-261024`); the `openai/gpt-realtime-2.1`
+MissingUpstream removal is rejected a ninth time because the official OpenAI
+model index and model docs still list it.
+
+**Adopted this cycle.**
+
+- `gemini@default/gemini-helium`: Google's
+  [Gemini Helium model page](https://aistudio.google.com/docs/models/gemini-helium)
+  marks it stable, with a unified 1,048,576-token context window, 65,536
+  default per-request output (up to the shared 1M window), five thinking
+  levels (`minimal`/`low`/`medium`/`high`/`xhigh`), text/image/video/audio/PDF
+  input, function calling, structured outputs, code execution, computer use
+  and context caching, on both GenerateContent and the Interactions API. No
+  `gemini-helium-latest` alias exists on the official pages, so none is added.
+  Keep the other 16 reviewed Gemini routes (`gemini-4-argon`, `gemini-2.5-flash`
+  and `gemini-2.5-pro` retired on December 15, 2026 and auto-routed).
+- `mistral@default/mistral-5-flash` and `mistral@default/mistral-5-nano`:
+  Mistral's [Mistral 5 announcement](https://mistral.ai/news/mistral-5/)
+  introduces the two preview open-weight models; official model pages publish
+  a 1M-token context window and 256K output, and the official inference page
+  documents Chat Completions and Responses with vision, reasoning, function
+  calling and structured outputs. Direct fetches of `mistral.ai` and
+  `docs.mistral.ai` still reset TLS from this host (persistent blocking
+  recorded in prior cycles), so the page facts were confirmed through
+  canonical official-page search snippets plus independent third-party
+  reports; recheck exact output and effort controls when direct access is
+  possible.
+- `volcengine@default/coze-2-2-turbo-261215`: the Ark
+  [model list](https://ark.volcengine.com/region:cn-beijing/docs/model-list.md),
+  [release announcement](https://ark.volcengine.com/region:cn-beijing/docs/model-release-announcement.md)
+  and Responses API capability tables list it as a recommended native
+  Responses model with deep thinking, 1024K context, 256K maximum output and
+  maximum reasoning chain, GUI tasks, multimodal understanding, tool calling
+  and structured output. Register only the default route with the same
+  endpoint scoping as the other dated Ark Responses IDs; Coding and Agent
+  Plan lists do not mention it, so no subscription route is added.
+- Remove `stepfun@plan/step-5-preview`: StepFun's
+  [Step Plan retirement notice](https://platform.stepfun.com/docs/zh/announcements/step-5-preview-retirement.md)
+  says the model stopped serving on the Step Plan channel at **2026-12-18
+  12:00 Beijing time** (04:00 UTC), before this review, and directs callers
+  to `step-5`. The paid general API remains unaffected, so
+  `stepfun@default/step-5-preview` stays. Keep `stepfun@plan/step-router-v1`
+  until its announced December 22, 2026 12:00 Beijing retirement.
+
+**Declined or deferred this cycle.**
+
+- `volcengine@default/doubao-seed-character-251128`: the official model list
+  documents a text-generation model (128K context, 96K input, 32K output, tool
+  calling, no deep thinking) with Responses API caching, but its release date
+  is outside the recency window and the model has been listed since April
+  2026; defer a separate route review rather than mixing it into this window.
+- DashScope's `glm-5.2-fast-preview` stays deferred: the updated
+  Anthropic-compatible Messages page still omits it and that protocol does not
+  support `reasoning_effort`. `vanchin/deepseek-v4.1-flash-1214` is recorded
+  only. Tencent Token Plan additions match the official plan table but Holon
+  has no registered token-plan routes yet, and the TokenHub protocol matrix
+  agrees with the existing three routes. Qianfan and Xiaomi stay unchanged.
+- OpenAI/Codex, DeepSeek, OpenCode Go (`deepseek-v4.1-flash-fast` and
+  `muse-ember-1.1` stay deferred; four listed IDs need a membership baseline
+  recheck), xAI, MiniMax and the aggregators (Chutes, NVIDIA, Hugging Face,
+  Together, Fireworks, NearAI, Venice, Vercel, Kilo) show no additional
+  confirmed route change. Retained-entry field drift is declined without
+  independent endpoint evidence.
+
 ## 2026-12-18: endpoint review
 
 - DashScope's [DeepSeek V4.1 Flash page](https://help.aliyun.com/zh/model-studio/deepseek-v4-1-flash)

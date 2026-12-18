@@ -723,6 +723,7 @@ impl BuiltInModelCatalog {
             (
                 "volcengine",
                 "doubao-seed-2-2-turbo-261215"
+                | "coze-2-2-turbo-261215"
                 | "deepseek-v4-1-flash-261214"
                 | "deepseek-v4-1-flash-economy-261214",
             ) => Some("default"),

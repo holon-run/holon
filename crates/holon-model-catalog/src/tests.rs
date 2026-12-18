@@ -1544,7 +1544,6 @@ fn stepfun_plan_shares_canonical_models_with_exact_routes() {
         "stepfun@default/step-5",
         "stepfun@plan/step-5",
         "stepfun@default/step-5-preview",
-        "stepfun@plan/step-5-preview",
         "stepfun@default/step-3.7-flash",
         "stepfun@default/step-3.5-flash-2603",
         "stepfun@default/step-3.5-flash",
@@ -1559,6 +1558,12 @@ fn stepfun_plan_shares_canonical_models_with_exact_routes() {
             "{route_ref} should be registered"
         );
     }
+    assert!(
+        catalog
+            .get_route(&ModelRouteRef::parse("stepfun@plan/step-5-preview").unwrap())
+            .is_none(),
+        "stepfun@plan/step-5-preview retired from Step Plan on 2026-12-18 12:00 Beijing time"
+    );
 
     let default_policy = catalog.resolve_route_policy(
         &ModelRouteRef::parse("stepfun@default/step-3.7-flash").unwrap(),
@@ -3134,6 +3139,7 @@ fn volcengine_dated_responses_defaults_do_not_apply_to_plans() {
     let catalog = BuiltInModelCatalog::new();
     for (model, output) in [
         ("doubao-seed-2-2-turbo-261215", 262_144),
+        ("coze-2-2-turbo-261215", 262_144),
         ("deepseek-v4-1-flash-261214", 131_072),
         ("deepseek-v4-1-flash-economy-261214", 131_072),
     ] {

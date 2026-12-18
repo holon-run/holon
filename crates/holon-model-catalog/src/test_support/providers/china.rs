@@ -1516,6 +1516,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
                 "doubao-seed-2-2-turbo-261215",
                 "Doubao Seed 2.2 Turbo 261215",
             ),
+            ("coze-2-2-turbo-261215", "Coze 2.2 Turbo 261215"),
             ("deepseek-v4-1-flash-261214", "DeepSeek V4.1 Flash 261214"),
             (
                 "deepseek-v4-1-flash-economy-261214",
@@ -1534,10 +1535,17 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             advertised_metadata: None,
             model_ref: ModelRef::new(provider_id("volcengine"), model),
             display_name: name.into(),
-            description: format!(
-                "Volcengine native Responses API {name}; abbreviated token limits \
-                 remain unknown; K3.1 output defaults conflict across official pages."
-            ),
+            description: if model == "coze-2-2-turbo-261215" {
+                "Volcengine native Responses API Coze 2.2 Turbo 261215; official Ark \
+                 tables publish 1024K context and 256K maximum output but abbreviated \
+                 units leave exact context and output hard limits unset."
+                    .into()
+            } else {
+                format!(
+                    "Volcengine native Responses API {name}; abbreviated token limits \
+                     remain unknown; K3.1 output defaults conflict across official pages."
+                )
+            },
             // Only K3.1 has an exact numeric context specification. A "k"
             // abbreviation is not evidence of an exact integer token limit.
             context_window_tokens: (model == "kimi-k3-1-pro").then_some(1_048_576),
@@ -1546,7 +1554,7 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             // Responses documents an exact default, not an output hard limit.
             // Do not propagate it to the separately reviewed subscription IDs.
             default_max_output_tokens: match model {
-                "doubao-seed-2-2-turbo-261215" => Some(262_144),
+                "doubao-seed-2-2-turbo-261215" | "coze-2-2-turbo-261215" => Some(262_144),
                 "deepseek-v4-1-flash-261017"
                 | "deepseek-v4-1-flash-260910"
                 | "deepseek-v4-1-flash-economy-261017"
@@ -1634,6 +1642,7 @@ fn volcengine_native_responses_ids_keep_protocol_and_unknown_limits_scoped() {
         "doubao-seed-2-1-pro-260915",
         "doubao-seed-2-1-lite-260915",
         "doubao-seed-2-2-turbo-261215",
+        "coze-2-2-turbo-261215",
         "deepseek-v4-1-flash-261214",
         "deepseek-v4-1-flash-economy-261214",
         "deepseek-v4-1-flash-261017",
@@ -1654,6 +1663,8 @@ fn volcengine_native_responses_ids_keep_protocol_and_unknown_limits_scoped() {
         let default_output = if model.starts_with("deepseek-") {
             Some(131_072)
         } else if model.starts_with("doubao-seed-2-2-") {
+            Some(262_144)
+        } else if model == "coze-2-2-turbo-261215" {
             Some(262_144)
         } else {
             None

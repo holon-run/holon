@@ -5,6 +5,40 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Capacity review: 2026-12-19
+
+Pinned models.dev SHA-256
+`d5aea1661ffba3143be87915745a0e18cfeee17364ab5f82c6ee05458ba7eec8`.
+Review the [endpoint decisions](endpoint-review.md#2026-12-19-endpoint-review)
+separately from the isolated refresh proposals. Coverage: 606 → 609 routes
+(four additions, one removal). The supplement ledger grows 61 → 64 models
+and shrinks 17 → 16 routes.
+
+- `gemini@default/gemini-helium`: official model page publishes a unified
+  1,048,576-token context window, 65,536 default per-request output and
+  five thinking levels `minimal`/`low`/`medium`/`high`/`xhigh`; the entry
+  records the reviewed default ceiling and thinking enum.
+- `mistral@default/mistral-5-flash` and `mistral@default/mistral-5-nano`:
+  official Mistral pages publish a 1M-token context window and 256K output
+  with vision, reasoning, function calling and structured outputs; direct
+  TLS remains blocked, so these facts come from canonical official-page
+  search snippets plus independent reports and keep a recheck note.
+- `volcengine@default/coze-2-2-turbo-261215`: official Ark tables publish
+  1024K context, 256K output, 256K reasoning chain, deep thinking, GUI,
+  multimodal understanding, tools and structured output. As with the other
+  dated Ark Responses IDs, the `k` abbreviations leave exact context and
+  maximum output upper limit unset; only the documented 262,144 Responses
+  default output is recorded, scoped to the default endpoint. Coding and
+  Agent Plan stay unregistered and resolve to unknown fallback.
+- `stepfun@plan/step-5-preview` is retired by the official Step Plan notice
+  effective 2026-12-18 12:00 Beijing time; its facts move out of the baseline
+  with the route. `stepfun@default/step-5-preview` keeps the reviewed
+  1M/65536 facts, and `stepfun@plan/step-router-v1` stays until its
+  December 22 retirement.
+- Declined: the `openai/gpt-realtime-2.1` MissingUpstream draft, 14 other
+  drafted entries and retained-entry field drift without independent
+  evidence; `doubao-seed-character-251128` is deferred outside the window.
+
 ## Capacity review: 2026-12-18
 
 Pinned models.dev SHA-256
