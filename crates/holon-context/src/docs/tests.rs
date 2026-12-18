@@ -14,7 +14,7 @@ fn agents_topic_documents_acp_harness_subagents() {
         "provider@endpoint/model",
         "strictly validated by the harness",
         "instead of falling back to another model",
-        "`acp_model` view (`choices`, `current`, `source`)",
+        "`acp_model` view (`choices`, `current_model`, `source`)",
         "Web GUI",
     ] {
         assert!(topic.content.contains(required), "missing {required:?}");

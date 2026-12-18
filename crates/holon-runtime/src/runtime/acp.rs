@@ -3819,7 +3819,8 @@ impl super::RuntimeHandle {
             ),
             None => None,
         };
-        session.model_attempt = Some((request, attempt, failure.as_ref().map(ToString::to_string)));
+        session.model_attempt =
+            Some((request, attempt, failure.as_ref().map(|e| format!("{e:#}"))));
         self.record_live_acp_model(session).await?;
         match failure {
             Some(error) => Err(error),
@@ -3845,14 +3846,18 @@ impl super::RuntimeHandle {
             .acp_profile_model_choices(&cache_key)
             .await;
         match cached {
-            Ok(Some(choices)) if !choices.is_empty() => error.context(format!(
-                "harness advertised no models in this session; models previously advertised for this profile: {}",
-                choices
+            Ok(Some(choices)) if !choices.is_empty() => {
+                let choices = choices
                     .iter()
                     .map(|choice| format!("`{}`", choice.id))
                     .collect::<Vec<_>>()
-                    .join(", ")
-            )),
+                    .join(", ");
+                let error_text = format!("{error:#}");
+                let message = format!(
+                    "{error_text}; harness advertised no models in this session; models previously advertised for this profile: {choices}"
+                );
+                error.context(message)
+            }
             _ => error,
         }
     }

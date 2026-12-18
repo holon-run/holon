@@ -409,6 +409,16 @@ async fn model_selection_failure_without_advertisement_reports_cached_choices() 
     assert!(error.contains("`cached-legacy-model`"), "{error}");
     assert_eq!(peer.method_count("session/set_model"), 1);
     assert_eq!(peer.method_count("session/prompt"), 0);
+    let failure = model_view(&runtime)
+        .await
+        .failure
+        .expect("failure is recorded in the model view");
+    assert!(
+        failure.contains("could not establish model `unknown-model`"),
+        "{failure}"
+    );
+    assert!(failure.contains("`cached-legacy-model`"), "{failure}");
+    assert!(!failure.contains('\n'), "{failure}");
 }
 
 #[test]
