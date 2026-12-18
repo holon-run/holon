@@ -12,7 +12,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use holon_client::wire::ExclusiveEventSourcesStatus;
 use holon_config::{
     persisted_config_path, with_persisted_config_read_lock, ConnectorInstanceConfigFile,
-    McpBindingError, ResolvedMcpEventBinding,
+    McpBindingError, McpDeliveryCapability, ResolvedMcpEventBinding,
 };
 use holon_inbox::{
     mcp_subscription_binding_id, BatchProgress, BindingKind, BindingScope, BindingStatus,
@@ -24,10 +24,10 @@ use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::MutexGuard as AsyncMutexGuard;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::warn;
 use uxc_mcp::{
-    EventDescriptor, EventItem, EventStreamMessage, ListEventsParams, McpClient, McpError,
-    PollEventsParams, ResolveEventParams, StreamEventsParams,
+    EventDescriptor, EventItem, ListEventsParams, McpClient, McpError, PollEventsParams,
+    ResolveEventParams,
 };
 
 const MAX_EVENT_CATALOG_PAGES: usize = 16;
@@ -42,9 +42,11 @@ const MAX_LABEL_CHARS: usize = 128;
 
 mod exclusive_dispatch;
 mod replayable_stream;
+pub mod server_host;
 pub mod source_host;
 pub(crate) use exclusive_dispatch::{ExclusiveBindingDoctorContext, ExclusiveDispatcher};
 pub(crate) use replayable_stream::ReplayableStreams;
+pub(crate) use server_host::McpServerHost;
 
 pub(crate) async fn add_subscription(
     host: &RuntimeHost,
@@ -63,6 +65,33 @@ pub(crate) async fn add_subscription(
     let installation = resolved.installation.clone();
     let trusted_provider = source_host::derive_trusted_provider_id(&installation);
     let known_exclusive = source_host::is_known_exclusive_provider(trusted_provider.as_deref());
+
+    let canonical_args_json = canonical_json_object(&request.arguments);
+    let binding_id = mcp_subscription_binding_id(
+        agent_id,
+        &connector_id,
+        &request.event_name,
+        &canonical_args_json,
+    );
+    let existing_active_delivery_mode = {
+        let check_owner = agent_id.to_string();
+        let check_bid = binding_id.clone();
+        host.with_inbox(move |store| store.get_binding(&check_owner, &check_bid))
+            .await
+            .map_err(McpHostError::Storage)?
+            .filter(|binding| {
+                binding.spec.kind == BindingKind::McpSubscription
+                    && matches!(
+                        binding.spec.status,
+                        BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
+                    )
+            })
+            .and_then(|binding| {
+                serde_json::from_value::<PersistedMcpSubscriptionConfig>(binding.spec.config).ok()
+            })
+            .filter(|cfg| cfg.exclusive.is_none())
+            .map(|cfg| cfg.delivery_mode)
+    };
 
     // Connect and verify server capability + EventDescriptor + inputSchema
     // (and side-effect-free `events/resolve` for exclusive sources) before
@@ -86,11 +115,35 @@ pub(crate) async fn add_subscription(
         let path = source_host::classify_consumption_declaration(&descriptor, known_exclusive)
             .map_err(map_source_host_error)?;
         validate_arguments_against_schema(&request.arguments, descriptor.input_schema.as_ref())?;
-        let delivery_mode = select_delivery_mode(
-            &descriptor.delivery,
-            &resolved,
-            request.delivery.unwrap_or_default(),
-        )?;
+        let delivery_mode = match (
+            &path,
+            existing_active_delivery_mode.as_deref(),
+            request.delivery,
+        ) {
+            (
+                source_host::ConsumptionPath::ReplayableExistingPath,
+                Some(persisted_mode),
+                None | Some(McpDeliveryPreference::Auto),
+            ) => {
+                if !resolved.allows_delivery(persisted_mode) {
+                    return Err(McpHostError::GrantDenied(format!(
+                        "persisted delivery mode '{persisted_mode}' is no longer granted"
+                    )));
+                }
+                if !descriptor_supports_persisted_mode(&descriptor.delivery, persisted_mode) {
+                    return Err(McpHostError::UnsupportedCapability(format!(
+                        "persisted delivery mode '{persisted_mode}' for event '{}' is no longer advertised by the MCP server (advertised={:?})",
+                        request.event_name, descriptor.delivery
+                    )));
+                }
+                persisted_mode.to_owned()
+            }
+            _ => select_delivery_mode(
+                &descriptor.delivery,
+                &resolved,
+                request.delivery.unwrap_or_default(),
+            )?,
+        };
 
         let (exclusive_validated, verified_replayable_stream) = match path {
             source_host::ConsumptionPath::ReplayableExistingPath => {
@@ -144,14 +197,6 @@ pub(crate) async fn add_subscription(
             .await
             .map_err(map_source_host_error)?;
     }
-
-    let canonical_args_json = canonical_json_object(&request.arguments);
-    let binding_id = mcp_subscription_binding_id(
-        agent_id,
-        &connector_id,
-        &request.event_name,
-        &canonical_args_json,
-    );
 
     let now = Utc::now();
     let expires_at = match request.ttl_ms {
@@ -776,6 +821,7 @@ pub(crate) async fn shutdown_all(host: &RuntimeHost) {
     for worker in workers {
         let _ = worker.handle.await;
     }
+    host.inner.mcp_host.server_host.shutdown().await;
     host.inner.mcp_host.exclusive.shutdown().await;
 }
 
@@ -824,6 +870,11 @@ pub(crate) async fn restart_connector_subscriptions_locked(
             stopped += 1;
         }
     }
+    host.inner
+        .mcp_host
+        .server_host
+        .evict_connector(connector_id)
+        .await;
 
     let bindings = host
         .with_inbox(|store| store.list_all_bindings_by_kind(BindingKind::McpSubscription))
@@ -1101,10 +1152,24 @@ async fn run_subscription_worker(
         }
     };
 
-    if parsed.delivery_mode == "stream" {
-        run_stream_worker(host, owner_agent_id, binding_id, generation, parsed, cancel).await;
-    } else {
-        run_poll_worker(host, owner_agent_id, binding_id, generation, parsed, cancel).await;
+    match McpDeliveryCapability::from_mode(&parsed.delivery_mode) {
+        Some(McpDeliveryCapability::Stream) => {
+            run_stream_worker(host, owner_agent_id, binding_id, generation, parsed, cancel).await;
+        }
+        Some(McpDeliveryCapability::Poll) => {
+            run_poll_worker(host, owner_agent_id, binding_id, generation, parsed, cancel).await;
+        }
+        None => {
+            record_health_degraded(
+                &host,
+                &owner_agent_id,
+                &binding_id,
+                generation,
+                "unsupported persisted MCP delivery mode",
+                Some(McpSubscriptionFailureKind::InvalidConfiguration),
+            )
+            .await;
+        }
     }
 }
 
@@ -1116,325 +1181,15 @@ async fn run_poll_worker(
     sub_cfg: PersistedMcpSubscriptionConfig,
     cancel: CancellationToken,
 ) {
-    let mut client: Option<McpClient> = None;
-    let mut backoff = INITIAL_RETRY_BACKOFF;
-    let mut conflict_backoff = PollConflictBackoff::default();
-
-    loop {
-        if cancel.is_cancelled() {
-            break;
-        }
-        if let Some(expires_at) = sub_cfg.expires_at {
-            if Utc::now() >= expires_at {
-                retire_subscription(
-                    &host,
-                    &owner_agent_id,
-                    &binding_id,
-                    generation,
-                    Some(BindingStopReason::Expired),
-                    None,
-                )
-                .await;
-                break;
-            }
-        }
-
-        let current =
-            match load_current_binding(&host, &owner_agent_id, &binding_id, generation).await {
-                Some(binding) => binding,
-                None => break,
-            };
-
-        let installation = match check_worker_authorization(
-            &host,
-            &owner_agent_id,
-            &binding_id,
-            generation,
-            &sub_cfg,
-        )
-        .await
-        {
-            Ok(installation) => installation,
-            Err(CommitError::StopWorker) => break,
-            Err(CommitError::Retryable | CommitError::IdentityChanged) => {
-                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                continue;
-            }
-        };
-
-        let min_poll_ms = installation.min_poll_interval_ms();
-        let transport_kind = installation.transport.kind_str().to_string();
-
-        if client.is_none() {
-            let options = match build_connect_options(
-                &host.config().home_dir,
-                &sub_cfg.connector_id,
-                &installation,
-                host.inner.mcp_host.credential_lock.clone(),
-            )
-            .await
-            {
-                Ok(opts) => opts,
-                Err(err) => {
-                    let summary = if transport_kind == "stdio" {
-                        "MCP stdio connection configuration failed".to_owned()
-                    } else {
-                        err.to_string()
-                    };
-                    record_health_degraded(
-                        &host,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        &summary,
-                        diagnosis::host_failure(&err, &transport_kind),
-                    )
-                    .await;
-                    if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-                        break;
-                    }
-                    backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                    continue;
-                }
-            };
-            match McpClient::connect(options).await {
-                Ok(mut connected) => {
-                    if cancel.is_cancelled() {
-                        let _ = connected.close().await;
-                        break;
-                    }
-                    match verify_connected_descriptor_for_legacy_worker(
-                        &mut connected,
-                        &installation,
-                        &sub_cfg.event_name,
-                        &transport_kind,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            client = Some(connected);
-                        }
-                        Err(LegacyDescriptorCheckError::FailClosed(reason)) => {
-                            let _ = connected.close().await;
-                            record_health_degraded(
-                                &host,
-                                &owner_agent_id,
-                                &binding_id,
-                                generation,
-                                &reason,
-                                Some(McpSubscriptionFailureKind::InvalidConfiguration),
-                            )
-                            .await;
-                            break;
-                        }
-                        Err(LegacyDescriptorCheckError::Retryable { summary, kind }) => {
-                            let _ = connected.close().await;
-                            record_health_degraded(
-                                &host,
-                                &owner_agent_id,
-                                &binding_id,
-                                generation,
-                                &summary,
-                                kind,
-                            )
-                            .await;
-                            if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-                                break;
-                            }
-                            backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                            continue;
-                        }
-                    }
-                }
-                Err(err) => {
-                    let summary = if transport_kind == "stdio" {
-                        stdio_poll_error_summary("connect", &err)
-                    } else {
-                        err.to_string()
-                    };
-                    record_health_degraded(
-                        &host,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        &summary,
-                        diagnosis::client_failure(&err, &transport_kind),
-                    )
-                    .await;
-                    if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-                        break;
-                    }
-                    backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                    continue;
-                }
-            }
-        }
-
-        let mut cursor = current.remote_checkpoint.clone();
-        let mut next_delay = Duration::from_millis(min_poll_ms);
-        let mut retired = false;
-        let mut stop_loop = false;
-        let mut failed_transport = false;
-
-        for _ in 0..MAX_BURST_POLL_PAGES {
-            if cancel.is_cancelled() {
-                stop_loop = true;
-                break;
-            }
-            match check_worker_authorization(
-                &host,
-                &owner_agent_id,
-                &binding_id,
-                generation,
-                &sub_cfg,
-            )
-            .await
-            {
-                Ok(_) => {}
-                Err(CommitError::StopWorker) => {
-                    stop_loop = true;
-                    break;
-                }
-                Err(CommitError::Retryable | CommitError::IdentityChanged) => {
-                    next_delay = backoff;
-                    backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                    break;
-                }
-            }
-            let Some(active_client) = client.as_mut() else {
-                break;
-            };
-            let mut params = PollEventsParams::new(sub_cfg.event_name.clone());
-            params.arguments = sub_cfg.arguments.clone();
-            params.cursor = cursor.clone();
-            params.max_events = Some(DEFAULT_POLL_MAX_EVENTS);
-
-            let poll_outcome = tokio::select! {
-                _ = cancel.cancelled() => {
-                    stop_loop = true;
-                    break;
-                }
-                res = active_client.poll_events_once(params) => res,
-            };
-
-            match poll_outcome {
-                Ok(page) => {
-                    let commit_res = commit_mcp_items(
-                        &host,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        &sub_cfg,
-                        &transport_kind,
-                        &page.events,
-                        McpBatchProgress::Poll {
-                            cursor: page.cursor.clone(),
-                            truncated: page.truncated,
-                            fence: None,
-                        },
-                    )
-                    .await;
-
-                    match commit_res {
-                        Ok(outcome) => {
-                            backoff = INITIAL_RETRY_BACKOFF;
-                            conflict_backoff = PollConflictBackoff::default();
-                            if page.cursor.as_deref() != Some("") {
-                                cursor = page.cursor;
-                            }
-                            if outcome.inserted > 0 {
-                                host.notify_inbox_wake();
-                            }
-                            if sub_cfg.retire_on_terminal && outcome.saw_terminal {
-                                retire_subscription(
-                                    &host,
-                                    &owner_agent_id,
-                                    &binding_id,
-                                    generation,
-                                    Some(BindingStopReason::RetiredOnTerminal),
-                                    None,
-                                )
-                                .await;
-                                retired = true;
-                                break;
-                            }
-                            let suggested = page.next_poll_ms.unwrap_or(min_poll_ms);
-                            next_delay = Duration::from_millis(suggested.max(min_poll_ms));
-                            if !page.has_more {
-                                break;
-                            }
-                        }
-                        Err(CommitError::StopWorker) => {
-                            stop_loop = true;
-                            break;
-                        }
-                        Err(CommitError::Retryable | CommitError::IdentityChanged) => {
-                            // Checkpoint was NOT advanced; back off and retry.
-                            next_delay = backoff;
-                            backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                            break;
-                        }
-                    }
-                }
-                Err(err) if transport_kind == "stdio" && is_get_updates_conflict(&err) => {
-                    record_health_degraded(
-                        &host,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        &stdio_poll_error_summary("events/poll", &err),
-                        Some(McpSubscriptionFailureKind::UpstreamConflict),
-                    )
-                    .await;
-                    next_delay = conflict_backoff
-                        .next_delay(min_poll_ms, uuid::Uuid::new_v4().as_u128() as u32);
-                    // This is a plugin response on a healthy transport, not a page or disconnect.
-                    break;
-                }
-                Err(err) => {
-                    conflict_backoff = PollConflictBackoff::default();
-                    let summary = if transport_kind == "stdio" {
-                        stdio_poll_error_summary("events/poll", &err)
-                    } else {
-                        err.to_string()
-                    };
-                    record_health_degraded(
-                        &host,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        &summary,
-                        diagnosis::client_failure(&err, &transport_kind),
-                    )
-                    .await;
-                    failed_transport = true;
-                    next_delay = backoff;
-                    backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                    break;
-                }
-            }
-        }
-
-        if failed_transport {
-            if let Some(old) = client.take() {
-                let _ = old.close().await;
-            }
-        }
-        if stop_loop || retired {
-            break;
-        }
-        if sleep_or_cancel(next_delay, sub_cfg.expires_at, &cancel).await {
-            break;
-        }
-    }
-
-    if let Some(old) = client.take() {
-        let _ = old.close().await;
-    }
-    debug!(binding_id = %binding_id, generation, "MCP poll worker exited");
+    server_host::run_hosted_poll_worker(
+        host,
+        owner_agent_id,
+        binding_id,
+        generation,
+        sub_cfg,
+        cancel,
+    )
+    .await;
 }
 
 fn is_get_updates_conflict(error: &McpError) -> bool {
@@ -1559,393 +1314,15 @@ async fn run_stream_worker(
     sub_cfg: PersistedMcpSubscriptionConfig,
     cancel: CancellationToken,
 ) {
-    let mut backoff = INITIAL_RETRY_BACKOFF;
-
-    loop {
-        if cancel.is_cancelled() {
-            break;
-        }
-        if let Some(expires_at) = sub_cfg.expires_at {
-            if Utc::now() >= expires_at {
-                retire_subscription(
-                    &host,
-                    &owner_agent_id,
-                    &binding_id,
-                    generation,
-                    Some(BindingStopReason::Expired),
-                    None,
-                )
-                .await;
-                break;
-            }
-        }
-
-        let current =
-            match load_current_binding(&host, &owner_agent_id, &binding_id, generation).await {
-                Some(binding) => binding,
-                None => break,
-            };
-
-        let installation = match check_worker_authorization(
-            &host,
-            &owner_agent_id,
-            &binding_id,
-            generation,
-            &sub_cfg,
-        )
-        .await
-        {
-            Ok(installation) => installation,
-            Err(CommitError::StopWorker) => break,
-            Err(CommitError::Retryable | CommitError::IdentityChanged) => {
-                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                continue;
-            }
-        };
-        let transport_kind = installation.transport.kind_str().to_string();
-
-        let options = match build_connect_options(
-            &host.config().home_dir,
-            &sub_cfg.connector_id,
-            &installation,
-            host.inner.mcp_host.credential_lock.clone(),
-        )
-        .await
-        {
-            Ok(opts) => opts,
-            Err(err) => {
-                record_health_degraded(
-                    &host,
-                    &owner_agent_id,
-                    &binding_id,
-                    generation,
-                    &err.to_string(),
-                    diagnosis::host_failure(&err, &transport_kind),
-                )
-                .await;
-                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                continue;
-            }
-        };
-
-        let mut client = match McpClient::connect(options).await {
-            Ok(mut client) => {
-                if cancel.is_cancelled() {
-                    let _ = client.close().await;
-                    break;
-                }
-                match verify_connected_descriptor_for_legacy_worker(
-                    &mut client,
-                    &installation,
-                    &sub_cfg.event_name,
-                    &transport_kind,
-                )
-                .await
-                {
-                    Ok(()) => client,
-                    Err(LegacyDescriptorCheckError::FailClosed(reason)) => {
-                        let _ = client.close().await;
-                        record_health_degraded(
-                            &host,
-                            &owner_agent_id,
-                            &binding_id,
-                            generation,
-                            &reason,
-                            Some(McpSubscriptionFailureKind::InvalidConfiguration),
-                        )
-                        .await;
-                        break;
-                    }
-                    Err(LegacyDescriptorCheckError::Retryable { summary, kind }) => {
-                        let _ = client.close().await;
-                        record_health_degraded(
-                            &host,
-                            &owner_agent_id,
-                            &binding_id,
-                            generation,
-                            &summary,
-                            kind,
-                        )
-                        .await;
-                        if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-                            break;
-                        }
-                        backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                        continue;
-                    }
-                }
-            }
-            Err(err) => {
-                record_health_degraded(
-                    &host,
-                    &owner_agent_id,
-                    &binding_id,
-                    generation,
-                    &err.to_string(),
-                    diagnosis::client_failure(&err, &transport_kind),
-                )
-                .await;
-                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                continue;
-            }
-        };
-
-        let mut stream_params = StreamEventsParams::new(sub_cfg.event_name.clone());
-        stream_params.arguments = sub_cfg.arguments.clone();
-        stream_params.cursor = current.remote_checkpoint.clone();
-
-        let mut handle = match client.open_event_stream(stream_params).await {
-            Ok(handle) => {
-                if cancel.is_cancelled() {
-                    let _ = client.close_event_stream(handle).await;
-                    let _ = client.close().await;
-                    break;
-                }
-                handle
-            }
-            Err(err) => {
-                let _ = client.close().await;
-                record_health_degraded(
-                    &host,
-                    &owner_agent_id,
-                    &binding_id,
-                    generation,
-                    &err.to_string(),
-                    diagnosis::client_failure(&err, &transport_kind),
-                )
-                .await;
-                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                continue;
-            }
-        };
-
-        // Transition opening -> active on open_event_stream confirmation.
-        let initial_cursor = handle.latest_cursor().map(str::to_string);
-        match commit_mcp_items(
-            &host,
-            &owner_agent_id,
-            &binding_id,
-            generation,
-            &sub_cfg,
-            &transport_kind,
-            &[],
-            McpBatchProgress::Stream {
-                checkpoint: initial_cursor,
-                gap_detected: None,
-                activate_opening: true,
-            },
-        )
-        .await
-        {
-            Ok(_) => {
-                backoff = INITIAL_RETRY_BACKOFF;
-            }
-            Err(CommitError::StopWorker) => {
-                let _ = client.close_event_stream(handle).await;
-                let _ = client.close().await;
-                break;
-            }
-            Err(CommitError::Retryable | CommitError::IdentityChanged) => {
-                let _ = client.close_event_stream(handle).await;
-                let _ = client.close().await;
-                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                continue;
-            }
-        }
-
-        let mut stop_permanently = false;
-        let mut recheck = tokio::time::interval_at(
-            tokio::time::Instant::now() + STREAM_AUTHORIZATION_INTERVAL,
-            STREAM_AUTHORIZATION_INTERVAL,
-        );
-        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        'messages: loop {
-            let ttl_sleep = async {
-                match sub_cfg.expires_at {
-                    Some(deadline) => {
-                        let remaining = (deadline - Utc::now()).to_std().unwrap_or(Duration::ZERO);
-                        tokio::time::sleep(remaining).await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-
-            let next_msg = {
-                let receive = client.next_event_message(&mut handle);
-                tokio::pin!(receive, ttl_sleep);
-                loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => {
-                            stop_permanently = true;
-                            break 'messages;
-                        }
-                        _ = &mut ttl_sleep => {
-                            retire_subscription(
-                                &host,
-                                &owner_agent_id,
-                                &binding_id,
-                                generation,
-                                Some(BindingStopReason::Expired),
-                                None,
-                            )
-                            .await;
-                            stop_permanently = true;
-                            break 'messages;
-                        }
-                        _ = recheck.tick() => {
-                            if let Err(error) = check_worker_authorization(
-                                &host, &owner_agent_id, &binding_id, generation, &sub_cfg,
-                            ).await {
-                                stop_permanently = matches!(error, CommitError::StopWorker);
-                                break 'messages;
-                            }
-                        }
-                        msg = &mut receive => break msg,
-                    }
-                }
-            };
-
-            match next_msg {
-                Some(EventStreamMessage::Active {
-                    cursor, truncated, ..
-                }) => {
-                    if let Err(error) = commit_mcp_items(
-                        &host,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        &sub_cfg,
-                        &transport_kind,
-                        &[],
-                        McpBatchProgress::Stream {
-                            checkpoint: cursor,
-                            gap_detected: truncated.then_some(true),
-                            activate_opening: true,
-                        },
-                    )
-                    .await
-                    {
-                        stop_permanently = matches!(error, CommitError::StopWorker);
-                        break;
-                    }
-                }
-                Some(EventStreamMessage::Event(item)) => {
-                    let cursor = item.cursor.clone();
-                    match commit_mcp_items(
-                        &host,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        &sub_cfg,
-                        &transport_kind,
-                        &[item],
-                        McpBatchProgress::Stream {
-                            checkpoint: cursor,
-                            gap_detected: None,
-                            activate_opening: false,
-                        },
-                    )
-                    .await
-                    {
-                        Ok(outcome) => {
-                            if outcome.inserted > 0 {
-                                host.notify_inbox_wake();
-                            }
-                            if sub_cfg.retire_on_terminal && outcome.saw_terminal {
-                                retire_subscription(
-                                    &host,
-                                    &owner_agent_id,
-                                    &binding_id,
-                                    generation,
-                                    Some(BindingStopReason::RetiredOnTerminal),
-                                    None,
-                                )
-                                .await;
-                                stop_permanently = true;
-                                break;
-                            }
-                        }
-                        Err(CommitError::StopWorker) => {
-                            stop_permanently = true;
-                            break;
-                        }
-                        Err(CommitError::Retryable | CommitError::IdentityChanged) => {
-                            // Reconnect from last committed checkpoint after backoff.
-                            break;
-                        }
-                    }
-                }
-                Some(EventStreamMessage::Heartbeat { cursor }) => {
-                    if let Some(cursor) = cursor {
-                        if let Err(error) = commit_mcp_items(
-                            &host,
-                            &owner_agent_id,
-                            &binding_id,
-                            generation,
-                            &sub_cfg,
-                            &transport_kind,
-                            &[],
-                            McpBatchProgress::Stream {
-                                checkpoint: Some(cursor),
-                                gap_detected: None,
-                                activate_opening: false,
-                            },
-                        )
-                        .await
-                        {
-                            stop_permanently = matches!(error, CommitError::StopWorker);
-                            break;
-                        }
-                    }
-                }
-                Some(EventStreamMessage::Error { code, .. }) => {
-                    let msg = format!("MCP stream occurrence error (code: {code})");
-                    record_health_degraded(
-                        &host,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        &msg,
-                        None,
-                    )
-                    .await;
-                }
-                Some(EventStreamMessage::Terminated) | None => {
-                    break;
-                }
-                Some(_) => {}
-            }
-        }
-
-        let _ = client.close_event_stream(handle).await;
-        let _ = client.close().await;
-
-        if stop_permanently {
-            break;
-        }
-        if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-            break;
-        }
-        backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-    }
-
-    debug!(binding_id = %binding_id, generation, "MCP stream worker exited");
+    server_host::run_hosted_stream_worker(
+        host,
+        owner_agent_id,
+        binding_id,
+        generation,
+        sub_cfg,
+        cancel,
+    )
+    .await;
 }
 
 struct CommitOutcome {
@@ -2029,16 +1406,22 @@ async fn check_worker_authorization(
     }
 }
 
+enum PollFence {
+    Replayable(replayable_stream::Fence),
+    Hosted(server_host::HostedPollFence),
+}
+
 enum McpBatchProgress {
     Poll {
         cursor: Option<String>,
         truncated: bool,
-        fence: Option<replayable_stream::Fence>,
+        fence: Option<PollFence>,
     },
     Stream {
         checkpoint: Option<String>,
         gap_detected: Option<bool>,
         activate_opening: bool,
+        fence: Option<server_host::StreamFence>,
     },
 }
 
@@ -2115,8 +1498,8 @@ async fn commit_mcp_items(
                         cursor,
                         truncated,
                         fence,
-                    } => {
-                        if let Some(fence) = fence {
+                    } => match fence {
+                        Some(PollFence::Replayable(fence)) => {
                             if fence.cancel.is_cancelled() {
                                 return Ok(None);
                             }
@@ -2141,26 +1524,76 @@ async fn commit_mcp_items(
                                 fence.checkpoint.as_deref(),
                                 &fence.config,
                             )?
-                        } else {
-                            store.ingest_poll_page(
+                        }
+                        Some(PollFence::Hosted(fence)) => {
+                            if fence.cancel.is_cancelled() {
+                                return Ok(None);
+                            }
+                            if subscription.expires_at.is_some_and(|ttl| ttl <= Utc::now()) {
+                                store.retire_mcp_subscription_binding(
+                                    scope,
+                                    Some(BindingStopReason::Expired),
+                                    None,
+                                    Utc::now(),
+                                )?;
+                                return Ok(None);
+                            }
+                            // Lock order: persisted config, credential store, inbox transaction.
+                            let _credential_guard =
+                                fence.lock_identity(&auth_host, &installation)?;
+                            store.ingest_poll_page_if_current(
                                 scope,
                                 &incoming,
                                 cursor.as_deref(),
                                 truncated,
                                 now,
+                                fence.checkpoint.as_deref(),
+                                &fence.config,
                             )?
                         }
-                    }
+                        None => store.ingest_poll_page(
+                            scope,
+                            &incoming,
+                            cursor.as_deref(),
+                            truncated,
+                            now,
+                        )?,
+                    },
                     McpBatchProgress::Stream {
                         checkpoint,
                         gap_detected,
                         activate_opening,
+                        fence,
                     } => {
                         let progress = BatchProgress {
                             remote_checkpoint: checkpoint.as_deref(),
                             gap_detected,
                         };
-                        if activate_opening {
+                        if let Some(fence) = fence {
+                            if fence.cancel.is_cancelled() {
+                                return Ok(None);
+                            }
+                            if subscription.expires_at.is_some_and(|ttl| ttl <= Utc::now()) {
+                                store.retire_mcp_subscription_binding(
+                                    scope,
+                                    Some(BindingStopReason::Expired),
+                                    None,
+                                    Utc::now(),
+                                )?;
+                                return Ok(None);
+                            }
+                            // Lock order: persisted config, credential store, inbox transaction.
+                            let _credential_guard =
+                                fence.lock_identity(&auth_host, &installation)?;
+                            store.ingest_stream_batch_if_current(
+                                scope,
+                                &incoming,
+                                progress,
+                                activate_opening,
+                                &fence.config,
+                                now,
+                            )?
+                        } else if activate_opening {
                             store.activate_and_ingest_batch(scope, &incoming, progress, now)?
                         } else {
                             store.ingest_batch(scope, &incoming, progress, now)?
@@ -2193,9 +1626,15 @@ async fn commit_mcp_items(
                 InboxError::StaleGeneration { .. }
                 | InboxError::BindingNotFound
                 | InboxError::ScopeMismatch
-                | InboxError::BindingInactive(BindingStatus::Revoked | BindingStatus::Paused),
+                | InboxError::BindingInactive(BindingStatus::Revoked | BindingStatus::Paused)
+                | InboxError::Invalid("stream worker cancelled"),
             ) => Err(CommitError::StopWorker),
-            Some(InboxError::Invalid("poll identity changed")) => Err(CommitError::IdentityChanged),
+            Some(InboxError::Invalid(
+                "poll identity changed"
+                | "stream identity changed"
+                | "stale poll request"
+                | "stale stream batch",
+            )) => Err(CommitError::IdentityChanged),
             Some(InboxError::Backpressure(_)) => Err(CommitError::Retryable),
             _ => {
                 warn!(binding_id = %binding_id, %error, "MCP inbox batch commit failed");
@@ -2353,6 +1792,27 @@ async fn record_health_degraded(
     error_message: &str,
     evidence: Option<McpSubscriptionFailureKind>,
 ) {
+    record_health_degraded_with_gap(
+        host,
+        owner_agent_id,
+        binding_id,
+        generation,
+        error_message,
+        evidence,
+        false,
+    )
+    .await;
+}
+
+async fn record_health_degraded_with_gap(
+    host: &RuntimeHost,
+    owner_agent_id: &str,
+    binding_id: &str,
+    generation: u64,
+    error_message: &str,
+    evidence: Option<McpSubscriptionFailureKind>,
+    gap_detected: bool,
+) {
     let owner = owner_agent_id.to_string();
     let bid = binding_id.to_string();
     let sanitized = truncate_chars(error_message, 200);
@@ -2363,7 +1823,13 @@ async fn record_health_degraded(
                 binding_id: &bid,
                 generation,
             };
-            store.set_mcp_subscription_failure(scope, &sanitized, evidence, Utc::now())
+            store.set_mcp_subscription_failure_with_gap(
+                scope,
+                &sanitized,
+                evidence,
+                gap_detected,
+                Utc::now(),
+            )
         })
         .await;
 }
@@ -2412,14 +1878,6 @@ async fn sleep_or_cancel(
         _ = cancel.cancelled() => true,
         _ = tokio::time::sleep(effective) => false,
     }
-}
-
-enum LegacyDescriptorCheckError {
-    FailClosed(String),
-    Retryable {
-        summary: String,
-        kind: Option<McpSubscriptionFailureKind>,
-    },
 }
 
 fn build_attach_request(
@@ -2614,33 +2072,6 @@ fn ensure_legacy_consumption_allowed(
     }
 }
 
-async fn verify_connected_descriptor_for_legacy_worker(
-    client: &mut McpClient,
-    installation: &ConnectorInstanceConfigFile,
-    event_name: &str,
-    transport_kind: &str,
-) -> Result<(), LegacyDescriptorCheckError> {
-    let descriptor = match find_event_descriptor(client, event_name).await {
-        Ok(descriptor) => descriptor,
-        Err(McpHostError::Client(err)) => {
-            let summary = if transport_kind == "stdio" {
-                stdio_poll_error_summary("events/list", &err)
-            } else {
-                err.to_string()
-            };
-            return Err(LegacyDescriptorCheckError::Retryable {
-                summary,
-                kind: diagnosis::client_failure(&err, transport_kind),
-            });
-        }
-        Err(err) => {
-            return Err(LegacyDescriptorCheckError::FailClosed(err.to_string()));
-        }
-    };
-    ensure_legacy_consumption_allowed(installation, &descriptor, event_name)
-        .map_err(LegacyDescriptorCheckError::FailClosed)
-}
-
 async fn find_event_descriptor(
     client: &mut McpClient,
     event_name: &str,
@@ -2669,25 +2100,40 @@ async fn find_event_descriptor(
     )))
 }
 
+pub(super) fn descriptor_supports_mode(advertised: &[String], mode: &str) -> bool {
+    if advertised.is_empty() {
+        mode == "poll"
+    } else {
+        advertised.iter().any(|m| m == mode)
+    }
+}
+
+pub(super) fn descriptor_supports_persisted_mode(
+    advertised: &[String],
+    persisted_mode: &str,
+) -> bool {
+    match McpDeliveryCapability::from_mode(persisted_mode) {
+        Some(McpDeliveryCapability::Poll) => descriptor_supports_mode(advertised, "poll"),
+        Some(McpDeliveryCapability::Stream) => {
+            descriptor_supports_mode(advertised, "push")
+                || descriptor_supports_mode(advertised, "stream")
+        }
+        None => false,
+    }
+}
+
 fn select_delivery_mode(
     advertised: &[String],
     grant: &ResolvedMcpEventBinding<'_>,
     preference: McpDeliveryPreference,
 ) -> Result<String, McpHostError> {
-    let server_supports = |mode: &str| {
-        if advertised.is_empty() {
-            mode == "poll"
-        } else {
-            advertised.iter().any(|m| m == mode)
-        }
-    };
     let candidates: &[&str] = match preference {
         McpDeliveryPreference::Poll => &["poll"],
-        McpDeliveryPreference::Stream => &["stream"],
-        McpDeliveryPreference::Auto => &["stream", "poll"],
+        McpDeliveryPreference::Stream => &["push", "stream"],
+        McpDeliveryPreference::Auto => &["push", "stream", "poll"],
     };
     for mode in candidates {
-        if server_supports(mode) && grant.allows_delivery(mode) {
+        if descriptor_supports_mode(advertised, mode) && grant.allows_delivery(mode) {
             return Ok((*mode).to_string());
         }
     }

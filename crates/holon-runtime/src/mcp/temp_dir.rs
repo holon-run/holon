@@ -20,6 +20,10 @@ fn paths(home: &Path, id: &str) -> [PathBuf; 3] {
     [tmp, connectors, installation]
 }
 
+pub(crate) fn connector_dir(home: &Path, id: &str) -> PathBuf {
+    paths(home, id)[2].clone()
+}
+
 pub(super) fn configure_stdio(
     home: &Path,
     id: &str,

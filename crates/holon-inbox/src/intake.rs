@@ -2,6 +2,12 @@ use crate::{bindings::scoped_binding, waits::match_arrival, wake::advance_gate, 
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 
+struct ExpectedBinding<'a> {
+    checkpoint: Option<Option<&'a str>>,
+    config: &'a serde_json::Value,
+    stale_error: &'static str,
+}
+
 impl InboxStore {
     pub fn ingest(
         &mut self,
@@ -54,6 +60,32 @@ impl InboxStore {
         )
     }
 
+    /// Atomically commit a streaming batch and progress only when the stored
+    /// binding configuration still matches `expected_config`.
+    pub fn ingest_stream_batch_if_current(
+        &mut self,
+        scope: BindingScope<'_>,
+        events: &[IncomingEvent<'_>],
+        progress: BatchProgress<'_>,
+        activate_opening: bool,
+        expected_config: &serde_json::Value,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Receipt>> {
+        self.ingest_batch_inner(
+            scope,
+            events,
+            progress.remote_checkpoint.map(Some),
+            progress.gap_detected,
+            activate_opening,
+            Some(ExpectedBinding {
+                checkpoint: None,
+                config: expected_config,
+                stale_error: "stale stream batch",
+            }),
+            now,
+        )
+    }
+
     /// Commit a successful poll page, including its health and checkpoint.
     /// No cursor clears the checkpoint; an empty string leaves it unchanged.
     pub fn ingest_poll_page(
@@ -101,6 +133,11 @@ impl InboxStore {
             Some("") => None,
             cursor => Some(cursor),
         };
+        let expected = expected.map(|(checkpoint, config)| ExpectedBinding {
+            checkpoint: Some(checkpoint),
+            config,
+            stale_error: "stale poll request",
+        });
         self.ingest_batch_inner(
             scope,
             events,
@@ -120,16 +157,18 @@ impl InboxStore {
         checkpoint: Option<Option<&str>>,
         gap_detected: Option<bool>,
         activate_opening: bool,
-        expected: Option<(Option<&str>, &serde_json::Value)>,
+        expected: Option<ExpectedBinding<'_>>,
         now: DateTime<Utc>,
     ) -> Result<Vec<Receipt>> {
         let config = self.config.clone();
         let mut tx = self.write()?;
         let binding = scoped_binding(&tx, scope)?;
-        if let Some((checkpoint, config)) = expected {
-            if binding.remote_checkpoint.as_deref() != checkpoint || &binding.spec.config != config
-            {
-                return Err(InboxError::Invalid("stale poll request"));
+        if let Some(expected) = expected {
+            let checkpoint_mismatch = expected
+                .checkpoint
+                .is_some_and(|cp| binding.remote_checkpoint.as_deref() != cp);
+            if checkpoint_mismatch || &binding.spec.config != expected.config {
+                return Err(InboxError::Invalid(expected.stale_error));
             }
         }
         let allowed = match binding.spec.status {

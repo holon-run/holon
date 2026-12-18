@@ -12,7 +12,9 @@ use holon_inbox::{BusinessKey, ReadQuery};
 use std::sync::{Arc, Mutex};
 use tempfile::{tempdir, TempDir};
 use tokio::net::TcpListener;
-use uxc_mcp::{McpConnectOptions, McpEndpoint, McpHttpAuth};
+use uxc_mcp::{
+    EventStreamMessage, McpConnectOptions, McpEndpoint, McpHttpAuth, StreamEventsParams,
+};
 
 const EVENTS_EXTENSION: &str = "io.modelcontextprotocol/events";
 const CONNECTOR_ID: &str = "github-test";
@@ -373,6 +375,7 @@ async fn poll_and_push_preserve_valid_business_keys_across_subscriptions_and_loo
                 checkpoint: stream_items[0].cursor.clone(),
                 gap_detected: None,
                 activate_opening: true,
+                fence: None,
             },
         )
         .await,
@@ -588,6 +591,7 @@ async fn poll_and_push_missing_or_invalid_business_keys_do_not_dedup_or_drop() {
                     checkpoint: Some(format!("stream-cursor-{}", idx + 1)),
                     gap_detected: None,
                     activate_opening: idx == 0,
+                    fence: None,
                 },
             )
             .await,

@@ -2,6 +2,17 @@ use crate::*;
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 
+fn delivery_mode_class(config: &serde_json::Value) -> Option<&str> {
+    match config
+        .get("delivery_mode")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("poll") => Some("poll"),
+        Some("push" | "stream") => Some("stream"),
+        other => other,
+    }
+}
+
 /// Deterministic binding ID for `(owner, installation_id, event_name, canonical_arguments_json)`.
 pub fn mcp_subscription_binding_id(
     owner: &str,
@@ -89,7 +100,11 @@ impl InboxStore {
                         let next_filters = BindingFilters::from_config(&options.config)?;
                         let existing_exclusive = existing.spec.config.get("exclusive");
                         let next_exclusive = options.config.get("exclusive");
-                        if existing_filters != next_filters || existing_exclusive != next_exclusive
+                        let existing_delivery_class = delivery_mode_class(&existing.spec.config);
+                        let next_delivery_class = delivery_mode_class(&options.config);
+                        if existing_filters != next_filters
+                            || existing_exclusive != next_exclusive
+                            || existing_delivery_class != next_delivery_class
                         {
                             if existing.generation == i64::MAX as u64 {
                                 return Err(InboxError::Invalid("binding generation exhausted"));

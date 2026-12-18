@@ -297,6 +297,38 @@ impl ConnectorConfigFile {
         by_id.into_values().collect()
     }
 
+    /// Return the canonical sorted list of effective event grants
+    /// `(event_name, allows_poll, allows_stream)` for `(agent_id, installation_id)`,
+    /// combining exact-agent and wildcard bindings.
+    pub fn effective_event_grants(
+        &self,
+        agent_id: &str,
+        installation_id: &str,
+    ) -> Vec<(String, bool, bool)> {
+        let mut by_event: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+        for binding in self.bindings_for_agent_instance(agent_id, installation_id) {
+            for ev in &binding.events {
+                let entry = by_event
+                    .entry(ev.event_name.clone())
+                    .or_insert((false, false));
+                entry.0 |= ev.allows_delivery("poll");
+                entry.1 |= ev.allows_delivery("stream");
+            }
+        }
+        by_event
+            .into_iter()
+            .map(|(event_name, (poll, stream))| (event_name, poll, stream))
+            .collect()
+    }
+
+    /// Returns true when `agent_id` has an explicit per-agent binding row on
+    /// `installation_id` (rather than inheriting solely from a `"*"` wildcard).
+    pub fn has_exact_agent_binding(&self, agent_id: &str, installation_id: &str) -> bool {
+        self.bindings
+            .iter()
+            .any(|b| b.connector_id == installation_id && b.agent_id == agent_id)
+    }
+
     fn bindings_for_agent_instance<'a, 'b>(
         &'a self,
         agent_id: &'b str,
@@ -786,6 +818,31 @@ impl ConnectorBindingConfigFile {
     }
 }
 
+/// Canonical MCP event delivery capability class.
+///
+/// Standard `"push"` and legacy `"stream"` both use JSON-RPC `events/stream`
+/// and map to the same [`McpDeliveryCapability::Stream`] capability across
+/// discovery, grant checks, startup, and recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum McpDeliveryCapability {
+    Poll,
+    Stream,
+}
+
+impl McpDeliveryCapability {
+    pub fn from_mode(mode: &str) -> Option<Self> {
+        match mode {
+            "poll" => Some(Self::Poll),
+            "push" | "stream" => Some(Self::Stream),
+            _ => None,
+        }
+    }
+
+    pub fn is_streaming(mode: &str) -> bool {
+        matches!(Self::from_mode(mode), Some(Self::Stream))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct McpEventBindingConfigFile {
     pub event_name: String,
@@ -796,6 +853,8 @@ pub struct McpEventBindingConfigFile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allowed_arguments: BTreeMap<String, Value>,
     /// Allowed delivery modes for this grant. When empty, allows `poll` and `stream`.
+    // Standard `push` and legacy `stream` share the streaming capability class
+    // (`McpDeliveryCapability::Stream`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_delivery: Vec<String>,
 }
@@ -818,10 +877,15 @@ impl McpEventBindingConfigFile {
     }
 
     pub fn allows_delivery(&self, mode: &str) -> bool {
+        let Some(requested) = McpDeliveryCapability::from_mode(mode) else {
+            return false;
+        };
         if self.allowed_delivery.is_empty() {
-            matches!(mode, "poll" | "stream")
+            true
         } else {
-            self.allowed_delivery.iter().any(|allowed| allowed == mode)
+            self.allowed_delivery
+                .iter()
+                .any(|allowed| McpDeliveryCapability::from_mode(allowed) == Some(requested))
         }
     }
 }
@@ -836,10 +900,10 @@ pub struct ResolvedMcpEventBinding<'a> {
 
 impl ResolvedMcpEventBinding<'_> {
     pub fn allows_delivery(&self, mode: &str) -> bool {
-        match mode {
-            "poll" => self.poll,
-            "stream" => self.stream,
-            _ => false,
+        match McpDeliveryCapability::from_mode(mode) {
+            Some(McpDeliveryCapability::Poll) => self.poll,
+            Some(McpDeliveryCapability::Stream) => self.stream,
+            None => false,
         }
     }
 }
