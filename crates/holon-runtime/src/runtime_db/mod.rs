@@ -80,6 +80,8 @@ pub(crate) mod transitions;
 pub use transitions::WorkCommandLane;
 pub mod turn_content_deletion;
 #[cfg(all(test, holon_lib_test_shard = "b"))]
+mod turn_content_deletion_projection_proof_tests;
+#[cfg(all(test, holon_lib_test_shard = "b"))]
 mod turn_content_deletion_tests;
 pub mod turn_settlement_repair;
 mod turn_start;
@@ -300,6 +302,11 @@ pub struct RuntimeDb {
     /// Throttles the heal so a failing capability gate does not re-run the
     /// S1 verification on every request.
     observer_sync_self_heal_last_attempt_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Per-database observed availability state for observer-sync capabilities,
+    /// used to emit WARN on first absence / regression, deduplicate repeated
+    /// missing observations, and emit INFO on recovery.
+    observer_sync_capability_log_state:
+        std::sync::Arc<std::sync::Mutex<observer_sync::ObserverSyncCapabilityLogState>>,
     /// Rotating in-memory scan cursors for bounded online retention passes.
     retention_cursors: std::sync::Arc<std::sync::Mutex<retention::RetentionScanCursors>>,
 }
@@ -528,6 +535,7 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
+            observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
         })
     }
@@ -577,6 +585,7 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
+            observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
@@ -629,6 +638,7 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
+            observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
@@ -693,6 +703,7 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
+            observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
@@ -758,6 +769,7 @@ impl RuntimeDb {
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
+            observer_sync_capability_log_state: std::sync::Arc::default(),
             retention_cursors: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
@@ -849,6 +861,12 @@ impl RuntimeDb {
     pub fn observer_self_heal_attempt_for_test(&self) -> u64 {
         self.observer_sync_self_heal_last_attempt_ms
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "http-test-support")]
+    pub fn verify_observer_sync_foundations_for_http_test(&self) -> Result<()> {
+        let mut connection = self.connection()?;
+        observer_sync::verify_observer_sync_foundations(&mut connection)
     }
 
     /// Polling HTTP handlers must read through this instead of calling a

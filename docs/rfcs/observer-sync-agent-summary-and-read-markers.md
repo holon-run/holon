@@ -674,14 +674,49 @@ the capability disabled.
 
 The durable verification proof is keyed by an explicit classifier version,
 `event_log_epoch`, and an audit-event mutation generation. The audit table
-advances that generation for inserts and classification-relevant updates.
-Trusted runtime appends classify the new envelope and advance the verified
-generation in the same transaction; direct SQL, import, or recovery writes
-that bypass the trusted append helper leave the proof stale. Database open
-reuses a current proof and performs the full historical inventory only after a
-classifier/epoch change or a stale mutation generation. `event_seq` is
-Agent-scoped, so the mutation generation is the global verification boundary
-rather than a fabricated global event sequence.
+triggers stay active and advance `event_generation` once per inserted or
+updated row (`AFTER INSERT`, `AFTER UPDATE OF kind, data_json`). Trusted
+runtime appends classify the new envelope and advance
+`verified_event_generation` in the same transaction.
+
+Trusted in-place body redaction during turn-content deletion is the only other
+write path allowed to advance `verified_event_generation`, and only inside the
+same write transaction immediately around its fixed `$.data.*` body-scrubbing
+`UPDATE` statements when all of the following hold:
+
+1. Before the rewrite, the proof is reusable and `verified = true`: classifier
+   version and `event_log_epoch` match, and both `event_generation` and
+   `verified_event_generation` equal the same non-negative value `G`.
+2. Every rewritten row removes only specified `$.data.*` body fields and leaves
+   all classification inputs (`kind`, `contract_version`, `payload_schema`,
+   `payload_schema_version`) unchanged.
+3. `N` is the sum of rows actually matched by those redaction `UPDATE`
+   statements (counted by trigger executions, not deduplicated event count).
+   When `N == 0`, the proof row is not touched. When `N > 0`,
+   `verified_event_generation` advances from `G` to `G + N` only if the proof
+   row still holds `verified = true`, matching classifier version and
+   `event_log_epoch`, `verified_event_generation == G`, and
+   `event_generation == G + N`.
+4. Any unmet precondition leaves the proof untouched without writing
+   `verified = true`, so redaction never masks prior drift, negative proofs, or
+   extra generation increments; SQL errors roll back with the transaction.
+   Arbitrary `data_json` updates are never whitelisted, and any new rewrite
+   path that cannot uphold the same classification-preservation contract leaves
+   the proof stale until re-verification.
+
+Direct SQL, import, recovery writes, or arbitrary updates that bypass these
+trusted helpers leave the proof stale. Recovery for a stale proof runs only on
+database reopen / daemon restart through the existing full historical inventory
+verification: valid proofs continue to be reused without scanning, while an
+invalidated proof triggers a full inventory check and restores
+`events.projection-effect.v1` only when every stored `audit_events` row
+classifies soundly. Read-side identity self-heal is not expanded to
+projection-effect drift, no background scan is added, and neither turn deletion
+nor handshake/GUI retries trigger a full inventory scan. Clients (including the
+Web GUI) remain fail-closed when `events.projection-effect.v1` is absent rather
+than silently downgrading or advancing projection readiness across unknown
+events. `event_seq` is Agent-scoped, so the mutation generation is the global
+verification boundary rather than a fabricated global event sequence.
 
 A known self-contained event may be applied directly. A reference event creates
 or updates durable hydration work. A delete event must include enough tombstone
@@ -1287,7 +1322,12 @@ The server should report:
 
 - roster snapshot duration, Agent count, response bytes, and failure reason;
 - projection snapshot duration, boundary, head distance, and failure reason;
-- capability enablement and migration verification status;
+- capability enablement and migration verification status, including per-database
+  and per-capability state-transition logging (`WARN` on first observed absence
+  or `available -> missing` transition, deduplicated while continuously missing,
+  and `INFO` with state reset on recovery, reporting reason code, capability
+  name, both generations, classifier version, epoch match status, and recovery
+  hint without event bodies);
 - cursor-not-found counts by Agent scope without exposing private identifiers;
 - record/event outbox lag or transaction failure; and
 - identity-registry or Brief-linkage invariant violations.

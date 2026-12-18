@@ -1,6 +1,11 @@
 use anyhow::Result;
-use holon_storage::observer_sync::{read_foundations, ObserverSync};
+pub(super) use holon_storage::observer_sync::EVENT_PROJECTION_EFFECT_VERIFIER_VERSION;
+use holon_storage::observer_sync::{
+    read_foundations_with_projection_effect_status, EventProjectionEffectStatus, ObserverSync,
+    TrustedAuditEventRedactionTx, PROJECTION_EFFECT_CAPABILITY,
+};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 pub(crate) use holon_storage::observer_sync::{parse_work_item_plan_status, parse_work_item_state};
@@ -13,7 +18,6 @@ pub use holon_storage::observer_sync::{
 #[cfg(all(test, any(holon_lib_test_shard = "b", holon_lib_test_shard = "core-b")))]
 pub(super) use holon_storage::observer_sync::{
     AGENT_IDENTITY_RESERVED, AGENT_LATEST_BRIEF_SQL, AGENT_ROSTER_LATEST_BRIEFS_SQL,
-    EVENT_PROJECTION_EFFECT_VERIFIER_VERSION,
 };
 
 #[cfg(all(test, holon_lib_test_shard = "b"))]
@@ -60,6 +64,38 @@ pub(crate) fn record_appended_event_projection_effect(
     OBSERVER_SYNC.record_appended_event_projection_effect(connection, event)
 }
 
+pub(crate) fn preserve_event_projection_effect_proof_for_redaction<F>(
+    tx: &Transaction<'_>,
+    run_redaction: F,
+) -> Result<usize>
+where
+    F: FnOnce(&mut TrustedAuditEventRedactionTx<'_, '_>) -> Result<()>,
+{
+    OBSERVER_SYNC.preserve_event_projection_effect_proof_for_redaction(tx, run_redaction)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedCapabilityState {
+    Available,
+    Missing,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ObserverSyncCapabilityLogState {
+    states: HashMap<&'static str, ObservedCapabilityState>,
+}
+
+struct OptI64(Option<i64>);
+
+impl std::fmt::Display for OptI64 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(value) => write!(f, "{value}"),
+            None => f.write_str("none"),
+        }
+    }
+}
+
 pub(crate) fn agent_event_recovery_window_on(
     connection: &Connection,
     agent_id: Option<&str>,
@@ -82,8 +118,9 @@ impl crate::runtime_db::RuntimeDb {
     pub fn observer_sync_foundations_with_self_heal(
         &self,
     ) -> Result<ObserverSyncFoundationVerification> {
-        let foundations = self.observer_sync_foundations()?;
+        let (foundations, status) = self.read_observer_sync_foundations_with_status()?;
         if foundations.runtime_identity_stable && foundations.agent_identity_reserved {
+            self.observe_projection_effect_capability(&status);
             return Ok(foundations);
         }
         let now_ms = std::time::SystemTime::now()
@@ -97,6 +134,7 @@ impl crate::runtime_db::RuntimeDb {
             && now_ms.saturating_sub(last_attempt_ms)
                 < Self::OBSERVER_SYNC_SELF_HEAL_MIN_INTERVAL_MS
         {
+            self.observe_projection_effect_capability(&status);
             return Ok(foundations);
         }
         if self
@@ -110,12 +148,13 @@ impl crate::runtime_db::RuntimeDb {
             .is_err()
         {
             // Another caller won the heal slot for this window.
+            self.observe_projection_effect_capability(&status);
             return Ok(foundations);
         }
         let mut connection = self.connection()?;
         match verify_observer_sync_foundations(&mut connection) {
             Ok(()) => {
-                let healed = self.observer_sync_foundations()?;
+                let (healed, healed_status) = self.read_observer_sync_foundations_with_status()?;
                 if healed.agent_identity_reserved && !foundations.agent_identity_reserved {
                     tracing::info!(
                         "observer-sync identity-reservation verification self-healed \
@@ -128,6 +167,7 @@ impl crate::runtime_db::RuntimeDb {
                          after the database converged"
                     );
                 }
+                self.observe_projection_effect_capability(&healed_status);
                 Ok(healed)
             }
             Err(error) => {
@@ -135,6 +175,7 @@ impl crate::runtime_db::RuntimeDb {
                     error = %error,
                     "observer-sync self-heal re-verification failed; keeping the persisted verdict"
                 );
+                self.observe_projection_effect_capability(&status);
                 Ok(foundations)
             }
         }
@@ -143,7 +184,63 @@ impl crate::runtime_db::RuntimeDb {
     /// Loads the durable observer-sync verification results. Missing rows
     /// read as false; load errors should degrade, not fail, the caller.
     pub fn observer_sync_foundations(&self) -> Result<ObserverSyncFoundationVerification> {
-        self.with_read(|connection| read_foundations(connection))
+        let (foundations, status) = self.read_observer_sync_foundations_with_status()?;
+        self.observe_projection_effect_capability(&status);
+        Ok(foundations)
+    }
+
+    fn read_observer_sync_foundations_with_status(
+        &self,
+    ) -> Result<(
+        ObserverSyncFoundationVerification,
+        EventProjectionEffectStatus,
+    )> {
+        self.with_read(|connection| read_foundations_with_projection_effect_status(connection))
+    }
+
+    fn observe_projection_effect_capability(&self, status: &EventProjectionEffectStatus) {
+        let next = if status.complete {
+            ObservedCapabilityState::Available
+        } else {
+            ObservedCapabilityState::Missing
+        };
+        let previous = {
+            let mut guard = self
+                .observer_sync_capability_log_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.states.insert(PROJECTION_EFFECT_CAPABILITY, next)
+        };
+
+        match (previous, next) {
+            (None | Some(ObservedCapabilityState::Available), ObservedCapabilityState::Missing) => {
+                tracing::warn!(
+                    capability = PROJECTION_EFFECT_CAPABILITY,
+                    reason_code = status.reason_code,
+                    event_generation = %OptI64(status.event_generation),
+                    verified_event_generation = %OptI64(status.verified_event_generation),
+                    verification_version = %OptI64(status.verification_version),
+                    expected_verification_version = EVENT_PROJECTION_EFFECT_VERIFIER_VERSION,
+                    event_log_epoch_matches = status.event_log_epoch_matches,
+                    recovery_hint = status.recovery_hint,
+                    "observer-sync capability unavailable"
+                );
+            }
+            (Some(ObservedCapabilityState::Missing), ObservedCapabilityState::Available) => {
+                tracing::info!(
+                    capability = PROJECTION_EFFECT_CAPABILITY,
+                    reason_code = status.reason_code,
+                    event_generation = %OptI64(status.event_generation),
+                    verified_event_generation = %OptI64(status.verified_event_generation),
+                    verification_version = %OptI64(status.verification_version),
+                    expected_verification_version = EVENT_PROJECTION_EFFECT_VERIFIER_VERSION,
+                    event_log_epoch_matches = status.event_log_epoch_matches,
+                    recovery_hint = "none",
+                    "observer-sync capability recovered"
+                );
+            }
+            _ => {}
+        }
     }
 
     /// Reads every roster anchor family — identity registry, active public
