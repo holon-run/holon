@@ -213,7 +213,8 @@ migrated, but fallback behavior must be explicit:
 - no write path should treat the index as canonical state.
 
 The canonical reference syntax lives in `holon-domain`. The Memory Index
-projects command receipts and tool outputs from resolved records. Runtime
+projection formats command receipts and tool outputs from resolved records for
+`MemoryGet` only; tool executions are not indexed for `MemorySearch`. Runtime
 resolves sources, enforces visibility, and supplies the command preview formatter.
 
 ## Visibility and Trust

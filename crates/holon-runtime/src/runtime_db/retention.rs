@@ -23,12 +23,11 @@ use crate::{
     runtime_db::{
         evidence::{audit_event_sequence_scope, insert_runtime_index_changes_tx},
         write_queue::RuntimeDbWriteContext,
-        RuntimeDb, RuntimeDbLock, RuntimeIndexChange, RuntimeIndexOperation,
+        RuntimeDb, RuntimeDbLock,
     },
-    tool::helpers::{command_output_source_ref, command_receipt_source_ref},
     types::{
         AgentIdentityRecord, AgentRegistryStatus, BriefRecord, ContextEpisodeRecord, TaskRecord,
-        ToolExecutionRecord, WaitConditionRecord, WorkItemRecord, WorkItemRefStatus,
+        WaitConditionRecord, WorkItemRecord, WorkItemRefStatus,
     },
 };
 
@@ -2607,7 +2606,7 @@ fn execute_evidence_deletions(
     let mut delete = tx.prepare(&format!(
         "DELETE FROM {table} WHERE agent_id=?1 AND evidence_id=?2
          RETURNING identity_incarnation,input_evidence_revision,
-                   CASE WHEN ?5 OR (?3 AND identity_incarnation IS NOT NULL) THEN payload_json END,
+                   CASE WHEN ?3 AND identity_incarnation IS NOT NULL THEN payload_json END,
                    CASE WHEN ?4 THEN turn_id END"
     ))?;
     for candidate in &deletions {
@@ -2617,8 +2616,7 @@ fn execute_evidence_deletions(
                     candidate.agent_id,
                     candidate.id,
                     input_removals.is_some(),
-                    family == InputEvidenceFamily::Transcript,
-                    delete_index_sources
+                    family == InputEvidenceFamily::Transcript
                 ],
                 |row| {
                     Ok((
@@ -2677,13 +2675,6 @@ fn execute_evidence_deletions(
                     previous_content_digest: Some(format!("{:x}", Sha256::digest(body.as_bytes()))),
                 });
             }
-        }
-        if delete_index_sources {
-            let record: ToolExecutionRecord =
-                serde_json::from_str(payload.as_deref().ok_or_else(|| {
-                    anyhow!("tool execution payload missing for {}", candidate.id)
-                })?)?;
-            insert_runtime_index_changes_tx(tx, &tool_index_delete_changes(&record))?;
         }
         let resolved_turn_id = match candidate.turn_id.clone() {
             Some(turn_id) => Some(turn_id),
@@ -3238,48 +3229,6 @@ fn collect_source_ref(source_ref: &str, roots: &mut StrongRoots) {
     }
 }
 
-fn tool_index_delete_changes(record: &ToolExecutionRecord) -> Vec<RuntimeIndexChange> {
-    let mut changes = Vec::new();
-    let mut push = |source_kind: &str, source_ref: String| {
-        changes.push(RuntimeIndexChange {
-            agent_id: record.agent_id.clone(),
-            source_kind: source_kind.into(),
-            source_id: source_ref.clone(),
-            source_ref,
-            operation: RuntimeIndexOperation::Delete,
-            source_updated_at: record.completed_at.or(Some(record.created_at)),
-            reason: "tool_execution_retention_deleted".into(),
-        });
-    };
-    match record.tool_name.as_str() {
-        crate::tool::names::EXEC_COMMAND => {
-            if record.input.get("cmd").and_then(Value::as_str).is_some() {
-                push(
-                    "tool_command_receipt",
-                    command_receipt_source_ref(&record.id, None),
-                );
-            }
-        }
-        crate::tool::names::EXEC_COMMAND_BATCH => {
-            if let Some(items) = record.input.get("items").and_then(Value::as_array) {
-                for (offset, item) in items.iter().enumerate() {
-                    if item.get("cmd").and_then(Value::as_str).is_some() {
-                        push(
-                            "tool_command_receipt",
-                            command_receipt_source_ref(&record.id, Some(offset + 1)),
-                        );
-                    }
-                }
-            }
-        }
-        _ => push(
-            "tool_execution_output_preview",
-            command_output_source_ref(&record.id, None, "output"),
-        ),
-    }
-    changes
-}
-
 fn persist_last_report(db: &RuntimeDb, report: &RuntimeDbRetentionReport) -> Result<()> {
     let value = serde_json::to_string(report)?;
     let now = timestamp(Utc::now());
@@ -3330,7 +3279,8 @@ mod expanded_retention_tests;
 mod tests {
     use super::*;
     use crate::types::{
-        AuthorityClass, ToolExecutionStatus, TranscriptEntry, TranscriptEntryKind, TurnRecord,
+        AuthorityClass, ToolExecutionRecord, ToolExecutionStatus, TranscriptEntry,
+        TranscriptEntryKind, TurnRecord,
     };
     use tempfile::TempDir;
 
@@ -3726,37 +3676,6 @@ mod tests {
         let window = db.agent_event_recovery_window(Some("agent-a"))?;
         assert_eq!(window.event_head_seq, 6);
         assert_eq!(window.oldest_retained_seq, 7);
-        Ok(())
-    }
-
-    #[test]
-    fn active_turn_protects_tool_and_delete_writes_index_tombstone() -> Result<()> {
-        let (_directory, db) = runtime_db()?;
-        let now = Utc::now();
-        let old = now - Duration::days(60);
-        let mut active_turn = TurnRecord::new("agent-a", "turn-active", 1);
-        active_turn.created_at = old;
-        db.turn_records().upsert(&active_turn)?;
-        db.evidence()
-            .append_tool_execution(&tool("tool-protected", Some("turn-active"), old))?;
-        db.evidence()
-            .append_tool_execution(&tool("tool-deleted", None, old))?;
-
-        let report = db.run_retention_pass(policy(), now)?;
-        assert_eq!(report.tool_executions.protected_rows, 1);
-        assert_eq!(report.tool_executions.deleted_rows, 1);
-        assert!(db
-            .evidence()
-            .tool_execution_by_id("agent-a", "tool-protected")?
-            .is_some());
-        assert!(db
-            .evidence()
-            .tool_execution_by_id("agent-a", "tool-deleted")?
-            .is_none());
-        let pending = db.runtime_index_outbox().read_after("agent-a", 0, 10)?;
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].operation, RuntimeIndexOperation::Delete);
-        assert_eq!(pending[0].source_ref, "tool_execution:tool-deleted:output");
         Ok(())
     }
 

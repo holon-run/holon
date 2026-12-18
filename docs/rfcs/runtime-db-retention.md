@@ -176,9 +176,11 @@ triggers without a startup scan and backfill historical rows incrementally in
 bounded retention slices before `tool_executions` pruning unlocks, preserving
 exact reference protection across arbitrary timestamps, turns, and agents.
 
-Deleting a tool execution also writes memory-index delete intents in the same
-transaction for every index source derived from that record. A rollback
-therefore preserves both the evidence and its current index state.
+Tool executions are not memory index sources, so deleting one writes no
+memory-index delete intent. Legacy index rows of any kind an older runtime
+wrote for a tool execution (`tool_command_receipt`, `tool_command_output`,
+`tool_execution_output`, and their `*_preview` variants) are hidden from search
+and pruned by the next index rebuild, not by retention.
 
 ### Operational ledgers and projection revisions
 

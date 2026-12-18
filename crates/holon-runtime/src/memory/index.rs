@@ -28,12 +28,11 @@ use crate::{
 use crate::types::WorkspaceEntry;
 
 use holon_memory_index::projection::{
-    self, command_execution_record_document_count, command_execution_record_documents_slice,
-    episode_document, memory_get_result, message_document, message_document_body_with_limit,
+    self, episode_document, memory_get_result, message_document, message_document_body_with_limit,
     task_document, turn_document, work_item_document,
 };
 use holon_memory_index::{
-    all_backfill_source_kinds, document_key_for,
+    all_backfill_source_kinds, document_key_for, is_non_memory_source_kind,
     maintenance::{
         self, IndexOutbox, IndexOutboxChange, MaintenanceSources, MemoryMarkdownSource,
         OutboxConsumption, RebuildPage, RebuildSourceRecord, RebuildSources, RebuildStart,
@@ -41,7 +40,7 @@ use holon_memory_index::{
     status::{aggregate_index_status, IndexOutboxStatus},
     IndexStore, MemoryDocument, PendingSource, PreparedPendingSource, RebuildJob, WriterMetrics,
     INDEX_FILENAME, MEMORY_INDEX_OUTBOX_CURSOR, MEMORY_INDEX_REBUILD_SOURCE_KIND,
-    REGISTRY_WORKSPACE_PROFILE_KIND,
+    RETIRED_BACKFILL_SOURCE_KINDS,
 };
 pub use holon_memory_index::{
     status::{MemorySearchIndexStatus, MemorySearchQueryResult},
@@ -504,7 +503,7 @@ impl MainDatabaseSourceRef for MemorySearchResult {
     fn main_database_source_key(&self) -> (String, String, String) {
         (
             self.kind.clone(),
-            main_database_source_id(&self.kind, &self.source_ref),
+            main_database_source_id(&self.source_ref),
             self.agent_id.clone(),
         )
     }
@@ -514,22 +513,14 @@ impl MainDatabaseSourceRef for MemoryGetResult {
     fn main_database_source_key(&self) -> (String, String, String) {
         (
             self.kind.clone(),
-            main_database_source_id(&self.kind, &self.source_ref),
+            main_database_source_id(&self.source_ref),
             self.agent_id.clone(),
         )
     }
 }
 
 /// Extracts the evidence id from a source ref for the existence check.
-/// Command receipt refs embed the tool execution id mid-ref.
-fn main_database_source_id(kind: &str, source_ref: &str) -> String {
-    if kind == "tool_command_receipt" {
-        return source_ref
-            .strip_prefix("tool_execution:")
-            .and_then(|rest| rest.split(':').next())
-            .unwrap_or(source_ref)
-            .to_owned();
-    }
+fn main_database_source_id(source_ref: &str) -> String {
     source_ref
         .split_once(':')
         .map(|(_, id)| id)
@@ -548,9 +539,6 @@ fn main_database_existence_sql(kind: &str) -> Option<String> {
         "context_episode" => Some(
             "SELECT 1 FROM context_episode_anchors WHERE agent_id = ?1 AND episode_id = ?2".into(),
         ),
-        "tool_command_receipt" => {
-            Some("SELECT 1 FROM tool_executions WHERE agent_id = ?1 AND evidence_id = ?2".into())
-        }
         _ => None,
     }
 }
@@ -633,8 +621,8 @@ fn prepare_pending_source(
     storage: &AppStorage,
     source: &PendingSource,
 ) -> Result<PreparedPendingSource> {
-    if source.source_kind == REGISTRY_WORKSPACE_PROFILE_KIND {
-        tracing::debug!(source_kind = %source.source_kind, "skipping retired registry projection: not a memory source");
+    if is_non_memory_source_kind(&source.source_kind) {
+        tracing::debug!(source_kind = %source.source_kind, "skipping non-memory projection: registry entries and tool executions stay out of the memory index");
         return Ok(PreparedPendingSource::Ignore);
     }
     if source.operation == RuntimeIndexOperation::Delete.as_str() {
@@ -651,10 +639,9 @@ fn rebuild_source_records(
     source_kind: &str,
     cursor: &str,
     inclusive: bool,
-    source_offset: usize,
     limit: usize,
 ) -> Result<Vec<RebuildSourceRecord>> {
-    if source_kind == REGISTRY_WORKSPACE_PROFILE_KIND {
+    if RETIRED_BACKFILL_SOURCE_KINDS.contains(&source_kind) {
         return Ok(Vec::new());
     }
     let runtime_db = storage
@@ -774,36 +761,6 @@ fn rebuild_source_records(
             total_documents: 1,
         })
         .collect()),
-        "tool_command_receipt" => Ok(runtime_payload_page::<ToolExecutionRecord>(
-            &runtime_db,
-            "tool_executions",
-            "evidence_id",
-            Some(("agent_id", &agent_id)),
-            cursor,
-            inclusive,
-            1,
-        )?
-        .into_iter()
-        .map(|(record_cursor, record)| {
-            let document_offset = if inclusive && record_cursor == cursor {
-                source_offset
-            } else {
-                0
-            };
-            let total_documents = command_execution_record_document_count(&record);
-            RebuildSourceRecord {
-                cursor: record_cursor,
-                documents: command_execution_record_documents_slice(
-                    &record,
-                    document_offset,
-                    limit,
-                    command_preview,
-                ),
-                document_offset,
-                total_documents,
-            }
-        })
-        .collect()),
         other => anyhow::bail!("unsupported memory index rebuild source kind {other:?}"),
     }
 }
@@ -882,12 +839,6 @@ fn document_for_pending_source(
         "context_episode" => context_episode_document_by_id(storage, &source.source_id),
         "work_item" => work_item_document_by_id(storage, &source.source_id),
         "task" => task_document_by_id(storage, &source.source_id),
-        "tool_command_receipt" | "tool_command_output" | "tool_command_output_preview" => {
-            command_tool_execution_document_by_ref(storage, &source.source_ref)
-        }
-        "tool_execution_output" | "tool_execution_output_preview" => {
-            generic_tool_execution_output_document_by_ref(storage, &source.source_ref)
-        }
         _ => Ok(None),
     }
 }
@@ -986,18 +937,12 @@ fn context_episode_document_by_id(
     episode_id: &str,
 ) -> Result<Option<MemoryDocument>> {
     Ok(storage
-        .read_recent_context_episodes(usize::MAX)?
-        .into_iter()
-        .find(|episode| episode.id == episode_id)
+        .read_context_episode_by_id(episode_id)?
         .map(episode_document))
 }
 
 fn turn_document_by_id(storage: &AppStorage, turn_id: &str) -> Result<Option<MemoryDocument>> {
-    let Some(turn) = storage
-        .read_recent_turns(usize::MAX)?
-        .into_iter()
-        .find(|turn| turn.turn_id == turn_id)
-    else {
+    let Some(turn) = storage.read_turn_by_id(turn_id)? else {
         return Ok(None);
     };
     let tool_execution_ids = turn
@@ -1035,38 +980,6 @@ fn task_document_by_id(storage: &AppStorage, task_id: &str) -> Result<Option<Mem
         storage.latest_task_record(task_id)?
     };
     Ok(task.map(|task| task_document(task, command_preview)))
-}
-
-fn command_tool_execution_document_by_ref(
-    storage: &AppStorage,
-    source_ref: &str,
-) -> Result<Option<MemoryDocument>> {
-    let runtime_ref = RuntimeRef::parse(source_ref).ok();
-    if let Some(RuntimeRef::ToolExecution {
-        id,
-        batch_item_index,
-        selector,
-    }) = runtime_ref
-    {
-        return command_tool_execution_document(storage, &id, batch_item_index, selector);
-    };
-    Ok(None)
-}
-
-fn generic_tool_execution_output_document_by_ref(
-    storage: &AppStorage,
-    source_ref: &str,
-) -> Result<Option<MemoryDocument>> {
-    let runtime_ref = RuntimeRef::parse(source_ref).ok();
-    if let Some(RuntimeRef::ToolExecution {
-        id,
-        batch_item_index,
-        selector,
-    }) = runtime_ref
-    {
-        return generic_tool_execution_output_document(storage, &id, batch_item_index, selector);
-    };
-    Ok(None)
 }
 
 fn tool_execution_record(
@@ -1236,7 +1149,6 @@ impl RebuildSources for RuntimeIndexSources<'_> {
             page.source_kind,
             page.cursor,
             page.document_offset > 0,
-            page.document_offset,
             page.limit,
         )
     }
@@ -1357,9 +1269,14 @@ mod tests_workspace;
 
 #[cfg(holon_lib_test_shard = "c")]
 #[cfg(test)]
+#[path = "index_tool_retirement_tests.rs"]
+mod tool_retirement_tests;
+
+#[cfg(holon_lib_test_shard = "c")]
+#[cfg(test)]
 mod tests {
 
-    use holon_memory_index::MEMORY_INDEX_BACKFILL_CURSOR;
+    use holon_memory_index::{MEMORY_INDEX_BACKFILL_CURSOR, REGISTRY_WORKSPACE_PROFILE_KIND};
 
     use holon_memory_index::test_support::seed_outbox_cursor;
     use tempfile::tempdir;
@@ -3833,68 +3750,6 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_command_record_paging_bounds_document_construction() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_agent_for_test(dir.path(), "default").unwrap();
-        storage
-            .write_agent_for_fixture(&AgentState::new("default"))
-            .unwrap();
-        storage
-            .append_tool_execution(&ToolExecutionRecord {
-                id: "tool-rebuild-page".into(),
-                agent_id: "default".into(),
-                work_item_id: None,
-                turn_index: 0,
-                turn_id: None,
-                tool_name: "ExecCommandBatch".into(),
-                created_at: Utc::now(),
-                completed_at: Some(Utc::now()),
-                duration_ms: 10,
-                authority_class: crate::types::AuthorityClass::OperatorInstruction,
-                status: crate::types::ToolExecutionStatus::Success,
-                input: json!({
-                    "items": [
-                        {"cmd": "echo rebuild-page-1"},
-                        {"cmd": "echo rebuild-page-2"},
-                        {"cmd": "echo rebuild-page-3"}
-                    ]
-                }),
-                output: json!({"completed_count": 3}),
-                summary: "ExecCommandBatch completed 3/3 items".into(),
-                call_binding: None,
-                invocation_surface: None,
-            })
-            .unwrap();
-
-        let first =
-            rebuild_source_records(&storage, "tool_command_receipt", "", false, 0, 1).unwrap();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].documents.len(), 1);
-        assert_eq!(first[0].total_documents, 3);
-        assert_eq!(
-            first[0].documents[0].source_ref,
-            "tool_execution:tool-rebuild-page:batch_item:1:cmd"
-        );
-
-        let second = rebuild_source_records(
-            &storage,
-            "tool_command_receipt",
-            &first[0].cursor,
-            true,
-            1,
-            1,
-        )
-        .unwrap();
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0].document_offset, 1);
-        assert_eq!(second[0].documents.len(), 1);
-        assert_eq!(
-            second[0].documents[0].source_ref,
-            "tool_execution:tool-rebuild-page:batch_item:2:cmd"
-        );
-    }
-
-    #[test]
     fn self_heal_discovery_finds_dirty_and_backfill_missing_agents() {
         let dir = tempdir().unwrap();
         let storage = AppStorage::new_for_agent_for_test(dir.path(), "default").unwrap();
@@ -4191,23 +4046,32 @@ mod tests {
             false,
         )
         .unwrap();
-        let result = results
-            .iter()
-            .find(|result| result.kind == "tool_command_receipt")
-            .expect("command receipt should be indexed");
-        assert_eq!(result.source_ref, "tool_execution:tool-exec-1246:cmd");
+        // Command evidence is not a memory index source: neither the command
+        // text nor the receipt ref is searchable.
+        assert!(
+            results.is_empty(),
+            "command input must not be indexed: {results:?}"
+        );
+
+        // MemoryGet still resolves the receipt ref from the tool execution record.
+        let memory = get_memory(
+            &storage,
+            "tool_execution:tool-exec-1246:cmd",
+            None,
+            Some("ws-holon"),
+        )
+        .unwrap()
+        .expect("command receipt should be retrievable");
+        assert_eq!(memory.kind, "tool_command_receipt");
         assert_eq!(
-            result.metadata["tool_execution_id"].as_str(),
+            memory.metadata["tool_execution_id"].as_str(),
             Some("tool-exec-1246")
         );
         assert_eq!(
-            result.metadata["cmd_preview"].as_str(),
+            memory.metadata["cmd_preview"].as_str(),
             Some("[omitted: command contains heredoc or inline script]")
         );
 
-        let memory = get_memory(&storage, &result.source_ref, None, Some("ws-holon"))
-            .unwrap()
-            .expect("command receipt should be retrievable");
         assert!(memory.content.contains(command));
         assert!(memory.content.contains("sentinel_middle_line_1246"));
         assert!(!memory.truncated);
@@ -4257,18 +4121,21 @@ mod tests {
             false,
         )
         .unwrap();
-        let result = results
-            .iter()
-            .find(|result| result.source_ref == "tool_execution:tool-batch-1246:batch_item:2:cmd")
-            .expect("second batch item receipt should be indexed");
-        assert_eq!(result.metadata["batch_item_index"].as_u64(), Some(2));
-        assert_eq!(
-            result.metadata["cmd_preview"].as_str(),
-            Some("[omitted: command contains heredoc or inline script]")
+        assert!(
+            results.is_empty(),
+            "batch item input must not be indexed: {results:?}"
         );
-        let memory = get_memory(&storage, &result.source_ref, None, Some("ws-holon"))
+
+        let source_ref = "tool_execution:tool-batch-1246:batch_item:2:cmd";
+        let memory = get_memory(&storage, source_ref, None, Some("ws-holon"))
             .unwrap()
             .expect("batch command receipt should be retrievable");
+        assert_eq!(memory.source_ref, source_ref);
+        assert_eq!(memory.metadata["batch_item_index"].as_u64(), Some(2));
+        assert_eq!(
+            memory.metadata["cmd_preview"].as_str(),
+            Some("[omitted: command contains heredoc or inline script]")
+        );
         assert!(memory.content.contains(second_command));
         assert!(!memory.content.contains(first_command));
     }
@@ -4319,13 +4186,25 @@ mod tests {
             .unwrap();
 
         let source_ref = "tool_execution:tool-pending-batch-1246:batch_item:2:cmd";
-        assert!(MemoryIndex::open(&storage)
-            .unwrap()
-            .store
-            .pending_sources_for_agent("default")
-            .unwrap()
+        let pending = || {
+            MemoryIndex::open(&storage)
+                .unwrap()
+                .store
+                .pending_sources_for_agent("default")
+                .unwrap()
+        };
+        // A tool execution reaches neither the pending queue nor the runtime outbox.
+        assert!(pending()
             .iter()
-            .any(|source| source.source_ref == source_ref));
+            .all(|source| source.source_ref != source_ref));
+        let outbox = storage
+            .runtime_db()
+            .unwrap()
+            .unwrap()
+            .runtime_index_outbox()
+            .read_after("default", 0, 10)
+            .unwrap();
+        assert!(outbox.iter().all(|row| row.source_ref != source_ref));
 
         refresh_memory_index_bounded(&storage, Some("ws-holon"), 10).unwrap();
         let results = search_memory(
@@ -4336,22 +4215,14 @@ mod tests {
             false,
         )
         .unwrap();
-        let result = results
-            .iter()
-            .find(|result| result.source_ref == source_ref)
-            .expect("pending batch item receipt should be incrementally indexed");
-        assert_eq!(result.metadata["batch_item_index"].as_u64(), Some(2));
+        assert!(results.iter().all(|result| result.source_ref != source_ref));
+        // MemoryGet resolves the record without an index row.
         let memory = get_memory(&storage, source_ref, None, Some("ws-holon"))
             .unwrap()
             .expect("pending batch command receipt should be retrievable");
         assert!(memory.content.contains(second_command));
         assert!(!memory.content.contains(first_command));
-        assert!(MemoryIndex::open(&storage)
-            .unwrap()
-            .store
-            .pending_sources_for_agent("default")
-            .unwrap()
-            .is_empty());
+        assert!(pending().is_empty());
     }
 
     #[test]
@@ -4545,9 +4416,10 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(receipt_results
-            .iter()
-            .any(|result| result.kind == "tool_command_receipt"));
+        assert!(
+            receipt_results.is_empty(),
+            "command input must not be indexed: {receipt_results:?}"
+        );
     }
 
     #[test]
@@ -4596,74 +4468,5 @@ mod tests {
         assert!(memory
             .content
             .contains("\"availability\": \"output_unavailable\""));
-    }
-
-    #[test]
-    fn generic_tool_output_source_ref_is_indexed_and_retrievable() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_agent_for_test(dir.path(), "default").unwrap();
-        storage
-            .write_agent_for_fixture(&AgentState::new("default"))
-            .unwrap();
-        storage
-            .append_tool_execution(&ToolExecutionRecord {
-                id: "tool-generic-output-1246".into(),
-                agent_id: "default".into(),
-                work_item_id: Some("work-generic-output-1246".into()),
-                turn_index: 7,
-                turn_id: Some("turn-generic-output-1246".into()),
-                tool_name: "ViewImage".into(),
-                created_at: Utc::now(),
-                completed_at: Some(Utc::now()),
-                duration_ms: 42,
-                authority_class: crate::types::AuthorityClass::OperatorInstruction,
-                status: crate::types::ToolExecutionStatus::Success,
-                input: json!({
-                    "path": "fixtures/pixel.png",
-                    "prompt": "inspect generic_tool_output_1246"
-                }),
-                output: json!({
-                    "envelope": {
-                        "result": {
-                            "visual_observation": "generic_tool_output_1246 visual observation",
-                            "metadata": {
-                                "width": 1,
-                                "height": 1
-                            }
-                        }
-                    },
-                    "is_error": false
-                }),
-                summary: "validated image metadata".into(),
-                call_binding: None,
-                invocation_surface: None,
-            })
-            .unwrap();
-
-        let source_ref = "tool_execution:tool-generic-output-1246:output";
-        refresh_memory_index_bounded(&storage, Some("ws-holon"), 10).unwrap();
-        let results = search_memory(
-            &storage,
-            "generic_tool_output_1246",
-            10,
-            Some("ws-holon"),
-            false,
-        )
-        .unwrap();
-        let result = results
-            .iter()
-            .find(|result| result.source_ref == source_ref)
-            .expect("generic tool output should be indexed");
-        assert_eq!(result.kind, "tool_execution_output");
-        assert_eq!(result.metadata["tool_name"].as_str(), Some("ViewImage"));
-
-        let memory = get_memory(&storage, source_ref, None, Some("ws-holon"))
-            .unwrap()
-            .expect("generic tool output should be retrievable");
-        assert!(memory.content.contains("generic_tool_output_1246"));
-        assert!(memory.content.contains("\"tool_name\": \"ViewImage\""));
-        assert!(memory
-            .content
-            .contains("\"source_type\": \"tool_execution_output\""));
     }
 }

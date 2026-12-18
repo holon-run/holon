@@ -2,6 +2,8 @@ use super::*;
 
 use std::{process::Command, sync::Arc};
 
+use holon_memory_index::REGISTRY_WORKSPACE_PROFILE_KIND;
+
 use crate::{
     config::AppConfig,
     host::RuntimeHost,

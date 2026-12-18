@@ -375,12 +375,22 @@ fn delete_turn_removes_exclusive_content_and_is_idempotent() -> Result<()> {
         ),
         1
     );
-    assert!(
+    // The Message and the Brief are memory index sources; the tool execution
+    // row is removed without an index tombstone.
+    assert_eq!(
         count_all(
             &db,
             "SELECT COUNT(*) FROM runtime_index_outbox WHERE operation = 'delete' \
          AND reason = 'turn_content_deleted'",
-        ) >= 3
+        ),
+        2
+    );
+    assert_eq!(
+        count_all(
+            &db,
+            "SELECT COUNT(*) FROM runtime_index_outbox WHERE source_ref LIKE 'tool_execution:%'",
+        ),
+        0
     );
     assert_eq!(
         count_all(

@@ -1,3 +1,6 @@
+#[cfg(holon_lib_test_shard = "a")]
+mod memory_index_outbox;
+
 #[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod agent_and_tools;
 #[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]

@@ -8,7 +8,6 @@ use std::{
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use serde_json::Value;
 use tokio::sync::Notify;
 
 use crate::{
@@ -17,10 +16,8 @@ use crate::{
         transitions::{PostCommitEffects, PostCommitWarning},
         RuntimeIndexChange, RuntimeIndexOperation,
     },
-    tool::helpers::{command_output_source_ref, command_receipt_source_ref},
     types::{
-        BriefKind, BriefRecord, ContextEpisodeRecord, MessageEnvelope, TaskRecord,
-        ToolExecutionRecord, WorkItemRecord,
+        BriefKind, BriefRecord, ContextEpisodeRecord, MessageEnvelope, TaskRecord, WorkItemRecord,
     },
 };
 
@@ -180,58 +177,6 @@ impl RuntimeIndexOutbox {
         )]
     }
 
-    pub(crate) fn changes_for_tool_execution(
-        &self,
-        record: &ToolExecutionRecord,
-    ) -> Vec<RuntimeIndexChange> {
-        let mut changes = Vec::new();
-        match record.tool_name.as_str() {
-            crate::tool::names::EXEC_COMMAND => {
-                if record.input.get("cmd").and_then(Value::as_str).is_some() {
-                    let source_ref = command_receipt_source_ref(&record.id, None);
-                    changes.push(self.upsert(
-                        record.agent_id.clone(),
-                        "tool_command_receipt",
-                        source_ref.clone(),
-                        source_ref,
-                        record.completed_at.or(Some(record.created_at)),
-                        "tool_command_receipt_written",
-                    ));
-                }
-            }
-            crate::tool::names::EXEC_COMMAND_BATCH => {
-                if let Some(items) = record.input.get("items").and_then(Value::as_array) {
-                    for (offset, item) in items.iter().enumerate() {
-                        if item.get("cmd").and_then(Value::as_str).is_some() {
-                            let source_ref =
-                                command_receipt_source_ref(&record.id, Some(offset + 1));
-                            changes.push(self.upsert(
-                                record.agent_id.clone(),
-                                "tool_command_receipt",
-                                source_ref.clone(),
-                                source_ref,
-                                record.completed_at.or(Some(record.created_at)),
-                                "tool_command_receipt_written",
-                            ));
-                        }
-                    }
-                }
-            }
-            _ => {
-                let source_ref = command_output_source_ref(&record.id, None, "output");
-                changes.push(self.upsert(
-                    record.agent_id.clone(),
-                    "tool_execution_output_preview",
-                    source_ref.clone(),
-                    source_ref,
-                    record.completed_at.or(Some(record.created_at)),
-                    "tool_execution_output_preview_written",
-                ));
-            }
-        }
-        changes
-    }
-
     pub(crate) fn enqueue_brief_best_effort(&self, brief: &BriefRecord) -> Result<()> {
         let source_ref = format!("brief:{}", brief.id);
         self.enqueue_best_effort("brief", &brief.id, &source_ref)
@@ -258,44 +203,6 @@ impl RuntimeIndexOutbox {
     ) -> Result<()> {
         let source_ref = format!("episode:{}", record.id);
         self.enqueue_best_effort("context_episode", &record.id, &source_ref)
-    }
-
-    pub(crate) fn enqueue_tool_execution_best_effort(
-        &self,
-        record: &ToolExecutionRecord,
-    ) -> Result<()> {
-        let result = (|| -> Result<()> {
-            match record.tool_name.as_str() {
-                crate::tool::names::EXEC_COMMAND => {
-                    if record.input.get("cmd").and_then(Value::as_str).is_some() {
-                        let source_ref = command_receipt_source_ref(&record.id, None);
-                        self.enqueue_source("tool_command_receipt", &source_ref, &source_ref)?;
-                    }
-                    Ok(())
-                }
-                crate::tool::names::EXEC_COMMAND_BATCH => {
-                    if let Some(items) = record.input.get("items").and_then(Value::as_array) {
-                        for (offset, item) in items.iter().enumerate() {
-                            if item.get("cmd").and_then(Value::as_str).is_some() {
-                                let source_ref =
-                                    command_receipt_source_ref(&record.id, Some(offset + 1));
-                                self.enqueue_source(
-                                    "tool_command_receipt",
-                                    &source_ref,
-                                    &source_ref,
-                                )?;
-                            }
-                        }
-                    }
-                    Ok(())
-                }
-                _ => {
-                    let source_ref = command_output_source_ref(&record.id, None, "output");
-                    self.enqueue_source("tool_execution_output", &source_ref, &source_ref)
-                }
-            }
-        })();
-        self.finish_enqueue(result, &record.tool_name, &record.id, &record.id)
     }
 
     fn enqueue_best_effort(

@@ -3378,6 +3378,15 @@ impl WorkItemContinuationRepository<'_> {
 }
 
 impl ContextEpisodeRepository<'_> {
+    pub fn by_id(
+        &self,
+        agent_id: Option<&str>,
+        episode_id: &str,
+    ) -> Result<Option<ContextEpisodeRecord>> {
+        self.db
+            .with_read(|connection| context_episode_by_id_on(&connection, agent_id, episode_id))
+    }
+
     pub fn upsert(&self, record: &ContextEpisodeRecord) -> Result<()> {
         self.db
             .transaction(|tx| upsert_context_episode_tx(tx, record))
@@ -8881,7 +8890,9 @@ pub(crate) fn decode_work_item_delegation_payload(
     serde_json::from_str(payload).context("decoding work item delegation payload from runtime db")
 }
 
-pub(crate) use holon_storage::episode_continuity::decode_context_episode_payload;
+pub(crate) use holon_storage::episode_continuity::{
+    context_episode_by_id_on, decode_context_episode_payload,
+};
 
 pub(crate) fn decode_operator_notification_payload(
     payload: &str,

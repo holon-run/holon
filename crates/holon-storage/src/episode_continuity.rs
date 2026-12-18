@@ -184,6 +184,41 @@ pub fn load_episode_on(
         .transpose()
 }
 
+/// Single-row lookup of a context episode anchor by its primary key. An
+/// `agent_id` keeps the read inside one owner's rows.
+pub fn context_episode_by_id_on(
+    connection: &Connection,
+    agent_id: Option<&str>,
+    episode_id: &str,
+) -> Result<Option<ContextEpisodeRecord>> {
+    let payload = if let Some(agent_id) = agent_id {
+        connection
+            .query_row(
+                "SELECT payload_json
+                 FROM context_episode_anchors
+                 WHERE agent_id = ?1 AND episode_id = ?2
+                 LIMIT 1",
+                params![agent_id, episode_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+    } else {
+        connection
+            .query_row(
+                "SELECT payload_json
+                 FROM context_episode_anchors
+                 WHERE episode_id = ?1
+                 LIMIT 1",
+                [episode_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+    };
+    payload
+        .map(|payload| decode_context_episode_payload(&payload))
+        .transpose()
+}
+
 /// Insert an immutable Episode after the caller validates the command and its binding.
 pub fn insert_finalized_episode_tx(
     tx: &Transaction<'_>,

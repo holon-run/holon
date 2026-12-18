@@ -342,6 +342,16 @@ workspace does not enqueue index work, and search and exact reads do not
 expose legacy `workspace_profile` projections derived from the registry.
 Workspace IDs still scope runtime records that already use workspace visibility.
 
+Tool executions are not a memory source either. Running any tool, including
+`ExecCommand`, `ExecCommandBatch`, and `MemorySearch` itself, does not enqueue
+index work, so a search result is never re-indexed as its own input. Search and
+exact index reads do not return legacy projections of any kind an older runtime
+indexed for a tool execution (`tool_command_receipt`, `tool_command_output`,
+`tool_execution_output`, and their `*_preview` variants), and a rebuild prunes
+them. `MemoryGet` still resolves every
+`tool_execution:<id>[:batch_item:<n>]:{cmd,stdout,stderr,output}` ref directly
+from the tool execution record.
+
 The derived SQLite index stores both original source text and indexed text.
 Search uses the indexed projection, including CJK bigram expansion. `MemoryGet`
 uses the original source body, so exact expansion does not leak tokenizer helper
@@ -351,6 +361,9 @@ Workspace scoping is source-record owned. Runtime records that can become
 workspace evidence, including briefs, context episodes, and work items, persist
 their `workspace_id` at write time. Indexing reads that field directly rather
 than inferring scope from `workspace_entered` or `workspace_used` events.
+An agent without an active workspace entry writes its briefs with the canonical
+`agent_home:<agent_id>` id, which is also the default search scope of that
+agent.
 
 Normal workspace Markdown such as `README.md`, `docs/`, research notes, issue
 drafts, and arbitrary `*.md` files are not indexed by `MemorySearch`.

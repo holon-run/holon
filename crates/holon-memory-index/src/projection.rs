@@ -677,62 +677,6 @@ fn task_status_label(status: &TaskStatus) -> &'static str {
     }
 }
 
-pub fn command_execution_record_document_count(record: &ToolExecutionRecord) -> usize {
-    match record.tool_name.as_str() {
-        "ExecCommand" => usize::from(record.input.get("cmd").and_then(Value::as_str).is_some()),
-        "ExecCommandBatch" => record
-            .input
-            .get("items")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|item| item.get("cmd").and_then(Value::as_str).is_some())
-            .count(),
-        _ => 0,
-    }
-}
-
-pub fn command_execution_record_documents_slice(
-    record: &ToolExecutionRecord,
-    offset: usize,
-    limit: usize,
-    command_preview: fn(&str) -> String,
-) -> Vec<MemoryDocument> {
-    match record.tool_name.as_str() {
-        "ExecCommand" => record
-            .input
-            .get("cmd")
-            .and_then(Value::as_str)
-            .map(|cmd| command_receipt_document(record, None, None, cmd, command_preview))
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .collect(),
-        "ExecCommandBatch" => record
-            .input
-            .get("items")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .filter_map(|(offset, item)| {
-                item.get("cmd").and_then(Value::as_str).map(|cmd| {
-                    command_receipt_document(
-                        record,
-                        Some(offset + 1),
-                        Some(item),
-                        cmd,
-                        command_preview,
-                    )
-                })
-            })
-            .skip(offset)
-            .take(limit)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// Project the selected command evidence from a resolved tool record.
 pub fn command_tool_execution_document(
     record: &ToolExecutionRecord,
@@ -851,7 +795,7 @@ pub fn command_output_document(
         .unwrap_or("");
     Some(MemoryDocument {
         source_ref,
-        source_kind: "tool_command_output".into(),
+        source_kind: crate::index::TOOL_COMMAND_OUTPUT_KIND.into(),
         scope_kind: "agent".into(),
         workspace_id: None,
         agent_id: record.agent_id.clone(),
