@@ -476,4 +476,139 @@ describe("AgentPage ACP execution driver composer gating", () => {
     expect(thinkingBtn().classList.contains("is-override")).toBe(true);
     expect(thinkingBtn().textContent).toBe("Extra");
   });
+
+  it("shows an error banner with one-click clear when thinking_attempt fails and dismisses on recovery", async () => {
+    const saveThinking = vi.fn(async (_level: string | null) => {});
+    const threeTiers = [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+    ];
+    const failureMessage = 'Thinking level "xhigh" is not offered for model "Gemini 4 Carbon". Available: low, medium, high';
+
+    await render(
+      {
+        ...acpAgent,
+        acpModel: {
+          source: "agent",
+          requested_model: "gemini-4-carbon",
+          current_model: "gemini-4-carbon",
+          choices,
+          thinking_source: "agent",
+          requested_thinking_level: "xhigh",
+          thinking_attempt: "failed",
+          thinking_failure: failureMessage,
+          current_thinking_level: "high",
+          thinking_choices: threeTiers,
+        },
+      },
+      undefined,
+      undefined,
+      saveThinking,
+    );
+
+    const banner = () => host.querySelector<HTMLDivElement>(".acp-model-error");
+    expect(banner()).not.toBeNull();
+    expect(banner()?.querySelector('[role="alert"]')?.textContent).toContain(failureMessage);
+    const clearButton = banner()?.querySelector<HTMLButtonElement>("button");
+    expect(clearButton?.textContent).toBe("Clear agent override");
+    expect(clearButton?.disabled).toBe(false);
+
+    // Dropdown description retains the existing failure hint.
+    await act(async () => host.querySelector<HTMLButtonElement>(".thinking-button")!.click());
+    expect(host.querySelector(".thinking-popover .composer-option-description")?.textContent).toContain(failureMessage);
+
+    // Clicking one-click clear invokes onSetAcpThinkingLevel(null) and removes the banner.
+    await act(async () => clearButton!.click());
+    expect(saveThinking).toHaveBeenCalledExactlyOnceWith(null);
+    expect(banner()).toBeNull();
+    expect(host.querySelector<HTMLButtonElement>(".thinking-button")?.classList.contains("is-override")).toBe(false);
+    expect(host.querySelector<HTMLButtonElement>(".thinking-button")?.textContent).toContain("Default (High)");
+
+    // Fresh projection after recovery keeps the banner hidden.
+    await render(
+      {
+        ...acpAgent,
+        acpModel: {
+          source: "agent",
+          requested_model: "gemini-4-carbon",
+          current_model: "gemini-4-carbon",
+          choices,
+          thinking_source: "harness",
+          current_thinking_level: "high",
+          thinking_choices: threeTiers,
+        },
+      },
+      undefined,
+      undefined,
+      saveThinking,
+    );
+    expect(banner()).toBeNull();
+  });
+
+  it("allows one-click clear even when thinking_choices is empty and lets the user retry after a clear failure", async () => {
+    const saveThinking = vi.fn<(level: string | null) => Promise<void>>()
+      .mockRejectedValueOnce(new Error("network failure"))
+      .mockResolvedValueOnce(undefined);
+    const failureMessage = 'Thinking level "xhigh" is not supported by this model.';
+
+    // Missing thinking_failure does not render the banner.
+    await render(
+      {
+        ...acpAgent,
+        acpModel: {
+          source: "agent",
+          requested_model: "gemini-pro-orchestrator",
+          current_model: "gemini-pro-orchestrator",
+          choices,
+          thinking_source: "agent",
+          requested_thinking_level: "xhigh",
+          thinking_attempt: "failed",
+          thinking_choices: [],
+        },
+      },
+      undefined,
+      undefined,
+      saveThinking,
+    );
+    const banner = () => host.querySelector<HTMLDivElement>(".acp-model-error");
+    expect(banner()).toBeNull();
+
+    await render(
+      {
+        ...acpAgent,
+        acpModel: {
+          source: "agent",
+          requested_model: "gemini-pro-orchestrator",
+          current_model: "gemini-pro-orchestrator",
+          choices,
+          thinking_source: "agent",
+          requested_thinking_level: "xhigh",
+          thinking_attempt: "failed",
+          thinking_failure: failureMessage,
+          thinking_choices: [],
+        },
+      },
+      undefined,
+      undefined,
+      saveThinking,
+    );
+
+    expect(host.querySelector(".thinking-button")).toBeNull();
+    expect(banner()?.querySelector('[role="alert"]')?.textContent).toContain(failureMessage);
+
+    // First clear attempt fails -> banner remains visible with save-error feedback for retry.
+    await act(async () => banner()!.querySelector<HTMLButtonElement>("button")!.click());
+    expect(saveThinking).toHaveBeenCalledTimes(1);
+    expect(saveThinking).toHaveBeenLastCalledWith(null);
+    expect(banner()?.querySelector('[role="alert"]')?.textContent).toContain(failureMessage);
+    expect(banner()?.querySelector('[role="alert"]')?.textContent).toContain("Couldn't save the thinking level");
+    expect(banner()?.querySelector<HTMLButtonElement>("button")?.disabled).toBe(false);
+
+    // Retry succeeds -> banner disappears.
+    await act(async () => banner()!.querySelector<HTMLButtonElement>("button")!.click());
+    expect(saveThinking).toHaveBeenCalledTimes(2);
+    expect(saveThinking).toHaveBeenLastCalledWith(null);
+    expect(banner()).toBeNull();
+  });
 });
