@@ -122,7 +122,6 @@ pub(crate) fn promote_admission_blocker_tx(
 pub(crate) struct ResolvedPromoteBinding {
     pub(crate) incarnation: u64,
     pub(crate) supervision_id: String,
-    pub(crate) already_promoted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -355,7 +354,6 @@ impl RuntimeDb {
                 return Ok(Ok(ResolvedPromoteBinding {
                     incarnation: identity.incarnation,
                     supervision_id: supervision.supervision_id.clone(),
-                    already_promoted: true,
                 }));
             }
             if identity.ownership() != AgentOwnership::ParentSupervised
@@ -380,7 +378,6 @@ impl RuntimeDb {
             Ok(Ok(ResolvedPromoteBinding {
                 incarnation: identity.incarnation,
                 supervision_id: supervision.supervision_id.clone(),
-                already_promoted: false,
             }))
         })
         .map_err(PublicAgentError::Runtime)?

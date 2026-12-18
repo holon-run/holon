@@ -181,6 +181,11 @@ async fn promote_http_peer_control_plane_matrix_and_validation() {
     // 5. Real control authentication gate rejects unauthenticated callers across all 3 declarations
     // (declared caller never grants authorization).
     let auth_home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        auth_home.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )
+    .unwrap();
     let mut auth_config = AppConfig::load_with_home(Some(auth_home.path().to_path_buf())).unwrap();
     auth_config.control_token = Some("secret-control-token".into());
     auth_config.control_auth_mode = ControlAuthMode::Required;

@@ -2032,7 +2032,7 @@ pub(crate) fn agent_access_error(error: PublicAgentError) -> (StatusCode, Json<V
                 "agent_promote_blocked",
                 format!("agent {agent_id} cannot be promoted right now ({blocker}): {reason}"),
             )
-            .hint("Wait for active execution, in-flight invocations, and result settlements to finish, then retry 'holon agent promote' explicitly.")
+            .hint("Wait for active execution, pending wakes or waits, in-flight invocations, and result settlements to finish, then retry 'holon agent promote' explicitly.")
             .extension("agent_id", agent_id)
             .extension("blocker", blocker),
         ),

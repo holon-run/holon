@@ -1292,5 +1292,51 @@ async fn agent_promote_cli_roundtrip_name_caller_matrix_and_replay() -> Result<(
         .await?;
     assert!(!ord_out.status.success());
 
+    // 5. CLI delete routing after promotion (#5534 + #5572):
+    //    - Explicit shared safe cleanup (--expected-incarnation 1) rejects the promoted agent.
+    //    - Plain `holon agent delete <promoted_id> --yes --json` routes to independent
+    //      operator delete (not supervised safe cleanup) and succeeds.
+    let safe_cleanup_out = f
+        .command(
+            None,
+            "operator_instruction",
+            &[
+                "agent",
+                "delete",
+                &child2,
+                "--yes",
+                "--expected-incarnation",
+                "1",
+                "--json",
+            ],
+        )
+        .output()
+        .await?;
+    assert!(
+        !safe_cleanup_out.status.success(),
+        "explicit shared safe cleanup must reject promoted independent agent: stdout={} stderr={}",
+        String::from_utf8_lossy(&safe_cleanup_out.stdout),
+        String::from_utf8_lossy(&safe_cleanup_out.stderr),
+    );
+
+    let delete_out = f
+        .command(
+            None,
+            "operator_instruction",
+            &["agent", "delete", &child2, "--yes", "--json"],
+        )
+        .output()
+        .await?;
+    assert!(
+        delete_out.status.success(),
+        "plain `holon agent delete` on promoted agent must route to independent operator delete: {}",
+        String::from_utf8_lossy(&delete_out.stderr),
+    );
+    let delete_body: Value = serde_json::from_slice(&delete_out.stdout)?;
+    assert_eq!(delete_body["ok"], true);
+    assert_eq!(delete_body["identity"]["agent_id"], child2);
+    assert_eq!(delete_body["identity"]["status"], "deleting");
+    assert_eq!(delete_body["job"]["mode"], "delete");
+
     Ok(())
 }

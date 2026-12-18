@@ -509,7 +509,7 @@ impl LocalClient {
     }
 
     pub async fn agent_detail(&self, agent_id: &str) -> Result<AgentDetail> {
-        self.get_json(&format!("/control/agents/{agent_id}/detail"))
+        self.get_control_json(&format!("/control/agents/{agent_id}/detail"))
             .await
     }
 

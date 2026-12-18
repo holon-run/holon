@@ -26,6 +26,10 @@ use crate::{
 };
 
 fn test_host_at(home: &std::path::Path) -> RuntimeHost {
+    let config_path = home.join("config.json");
+    if !config_path.exists() {
+        std::fs::write(&config_path, r#"{"model":{"default":"openai/gpt-5.4"}}"#).unwrap();
+    }
     let config = AppConfig::load_with_home(Some(home.to_path_buf())).unwrap();
     RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("promoted-ok"))).unwrap()
 }
@@ -1342,20 +1346,33 @@ async fn promote_invalidates_stale_candidates_reminders_and_races_cleanly_with_d
         .unwrap();
     assert_eq!(obs_count, 0);
 
-    // Stale parent deletion and control-plane safe cleanup both fail!
+    // Stale parent deletion and shared safe cleanup (#5534) both reject promoted B.
     assert!(host
         .begin_parent_agent_deletion(&parent_rt, &child.agent_id, stale_incarnation)
         .await
         .is_err());
-    assert!(host
+    let preflight = host
+        .preflight_control_plane_agent_cleanup(&child.agent_id, stale_incarnation)
+        .await
+        .unwrap();
+    assert_eq!(
+        preflight.verdict,
+        crate::types::AgentCleanupPreflightVerdict::NotApplicable
+    );
+    assert!(!preflight.safe_to_submit);
+    let cleanup_err = host
         .begin_control_plane_agent_cleanup(
             &child.agent_id,
             stale_incarnation,
             "operator",
-            Some(&parent_id)
+            Some(&parent_id),
         )
         .await
-        .is_err());
+        .expect_err("shared safe cleanup must reject promoted independent agent");
+    assert!(
+        matches!(cleanup_err, PublicAgentError::DeleteForbidden { .. }),
+        "expected DeleteForbidden from shared safe cleanup, got {cleanup_err:?}"
+    );
 
     // Independent operator delete contract STILL works on promoted B.
     let (del_id, _del_job, created) = host
