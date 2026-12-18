@@ -21,6 +21,69 @@ fn ids(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()
 }
 
+fn choice(id: &str) -> SessionModelChoice {
+    SessionModelChoice {
+        id: id.to_owned(),
+        name: id.to_owned(),
+    }
+}
+
+fn selection_error(
+    requested: &str,
+    current: Option<&str>,
+    choices: &[SessionModelChoice],
+) -> String {
+    confirm_model(requested, current, choices)
+        .err()
+        .expect("mismatch or missing echo fails")
+        .to_string()
+}
+
+#[test]
+fn model_selection_failure_reports_advertised_choices() {
+    let error = selection_error(
+        "claude-opus-5-5-high",
+        Some("claude-opus-5-5"),
+        &[choice("claude-opus-5-5"), choice("gemini-x")],
+    );
+    assert!(
+        error.contains("harness still reports model `claude-opus-5-5`"),
+        "{error}"
+    );
+    assert!(
+        error.contains("requested `claude-opus-5-5-high`"),
+        "{error}"
+    );
+    assert!(error.contains("`claude-opus-5-5`, `gemini-x`"), "{error}");
+}
+
+#[test]
+fn model_selection_failure_without_advertisement_keeps_ids_and_suggests_next_steps() {
+    let error = selection_error("missing", Some("harness-default"), &[]);
+    assert!(
+        error.contains("harness still reports model `harness-default`"),
+        "{error}"
+    );
+    assert!(error.contains("requested `missing`"), "{error}");
+    assert!(error.contains("advertised no model choices"), "{error}");
+    assert!(error.contains("omit `model`"), "{error}");
+
+    let error = selection_error("missing", None, &[]);
+    assert!(
+        error.contains("harness did not confirm the selected model `missing`"),
+        "{error}"
+    );
+    assert!(error.contains("`acp_model` view"), "{error}");
+}
+
+#[test]
+fn matching_echo_confirms_without_error() {
+    let outcome = confirm_model("m", Some("m"), &[])
+        .ok()
+        .expect("matching echo confirms");
+    assert!(matches!(outcome, SessionModelSelection::Confirmed));
+}
+
 #[test]
 fn harness_env_keeps_only_names_that_carry_a_value() {
     let env = HarnessEnv::from_launch_env(

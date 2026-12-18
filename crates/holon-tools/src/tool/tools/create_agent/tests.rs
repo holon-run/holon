@@ -5,6 +5,17 @@ use crate::tool::helpers::parse_tool_args;
 use super::{reject_legacy_agent_creation_input, CreateAgentArgs, NAME};
 
 #[test]
+fn create_agent_description_maps_agy_to_the_antigravity_harness_profile() {
+    let description = super::definition().unwrap().spec.description;
+    assert!(description.contains("`agy`"));
+    assert!(description.contains("`antigravity` harness profile"));
+    assert!(description.contains("`agy acp`"));
+    assert!(description.contains("\"harness_profile\":\"antigravity\""));
+    assert!(description.contains("the harness validates"));
+    assert!(description.contains("fails the turn without"));
+}
+
+#[test]
 fn create_agent_rejects_unknown_top_level_and_nested_fields() {
     for (case, payload, expected_fragment) in [
         (
