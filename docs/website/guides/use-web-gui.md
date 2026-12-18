@@ -140,17 +140,21 @@ The Dashboard provides a runtime overview:
   cron rules and timezones), check upcoming fire times, and pause, resume, or
   edit titles/instructions, or cancel timers in the agent detail panel.
 - **Agent sidebar** — the left sidebar lists root agents with a flattened
-  one-level list of their child agents. Root agents are ordered by running
-  state, then recent activity or attention, then name. A root group ranks by
-  its highest-priority child, so it moves up when a child starts running or
-  needs your attention. A chevron beside each root row shows the total child
-  count; groups with active children start expanded, while idle-only groups
-  start collapsed and load their children when you first expand them. If a
-  child's direct supervisor is not the root, its row shows `via <name>`. The
-  expanded list starts with all active children and fills up to five rows with
-  idle children; **Show more** adds 15 rows at a time. When a group is
-  collapsed, a count badge on the root row shows how many children need your
-  attention.
+  one-level list of their child agents. Stopped agents sort last unless they
+  have outstanding operator attention. Within a tier, rows sort by their newest
+  operator-facing signal (direct operator chat or outstanding operator
+  attention), newest first. Ties, and rows without an operator signal, fall back
+  to routine brief activity in 10-minute buckets (timestamps inside the same
+  bucket do not reorder rows), then display name. A root group also inherits the
+  tier and operator-facing signal of its active children, so it moves up when an
+  active child needs operator attention or has recent direct operator chat. A
+  chevron beside each root row shows the total child count; groups with active
+  children start expanded, while idle-only groups start collapsed and load their
+  children when you first expand them. If a child's direct supervisor is not the
+  root, its row shows `via <name>`. The expanded list starts with all active
+  children and fills up to five rows with idle children; **Show more** adds 15
+  rows at a time. When a group is collapsed, a count badge on the root row shows
+  how many children need your attention.
 
 ### Agent Conversation
 
@@ -262,8 +266,13 @@ and **Source** modes; text files support syntax highlighting.
 - The panel's Back button returns through file navigation to its source. The
   top-right close button closes the side panel.
 
-Files are resolved against registered workspaces and execution roots. Path
-traversal and symlink escapes are blocked. Text previews are capped at 1 MB;
+Files are resolved against registered workspaces and execution roots. Absolute
+paths inside registered roots or an existing linked Git worktree of a registered
+workspace resolve to a complete location; file references also accept `file://`
+URLs for those paths. Path traversal and symlink escapes are blocked. Code
+previews accept GitHub-style line fragments (`#L12`, `#L12-L34`), scroll to and
+highlight the requested range, and still open the file normally when the range
+is inaccurate or out of range. Text previews are capped at 1 MB;
 downloads can retrieve the complete file.
 Workspace files are read only when you open them. If a WorkItem plan file
 changes on disk, the browser asks before reloading it.
@@ -307,8 +316,10 @@ between agents or run navigation commands from the keyboard:
   Model Providers**, **Settings · Language Models**, **Settings · Skills**,
   **Settings · Agent Templates**, and **Keyboard shortcuts**).
 - Results are grouped under **Needs attention & unread**, **Recent**,
-  **Agents**, and **Commands**. Typing plain text also offers **Message
-  search** to search conversations for that query.
+  **Agents**, and **Commands**. Attention results and the previous/next unread
+  or needs-attention shortcuts list agents with operator attention first, then
+  follow the same roster ranking as the sidebar. Typing plain text also offers
+  **Message search** to search conversations for that query.
 - Press `↑` / `↓` to move selection, `Enter` to open, and `Esc` to close.
 
 Global keyboard shortcuts:
