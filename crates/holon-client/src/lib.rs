@@ -22,11 +22,11 @@ use crate::{
         ClearAgentModelRequest, ControlPromptRequest, CreateAgentRequest, CreateTimerRequest,
         CreateWorktreeRequest, DebugPromptRequest, DeleteAgentRequest, DetachWorkspaceRequest,
         ExitWorkspaceRequest, ModelConfigMigrationRequest, PerformanceDiagnosticsSnapshot,
-        RemoveWorktreeRequest, RenameAgentRequest, RepairWorkspaceRequest,
-        ResolveAgentDeletionRequest, RuntimeConfigReadResponse, RuntimeConfigUpdateRequest,
-        RuntimeConfigUpdateResponse, RuntimeShutdownResponse, RuntimeStatusResponse,
-        SetAgentModelRequest, SwitchWorkspaceRequest, TaskInputRequest, TaskStopRequest,
-        WorkspaceRepairResponse, WorktreeSummaryResponse,
+        PromoteAgentRequest, PromoteAgentResponse, RemoveWorktreeRequest, RenameAgentRequest,
+        RepairWorkspaceRequest, ResolveAgentDeletionRequest, RuntimeConfigReadResponse,
+        RuntimeConfigUpdateRequest, RuntimeConfigUpdateResponse, RuntimeShutdownResponse,
+        RuntimeStatusResponse, SetAgentModelRequest, SwitchWorkspaceRequest, TaskInputRequest,
+        TaskStopRequest, WorkspaceRepairResponse, WorktreeSummaryResponse,
     },
 };
 use holon_domain::{
@@ -509,7 +509,7 @@ impl LocalClient {
     }
 
     pub async fn agent_detail(&self, agent_id: &str) -> Result<AgentDetail> {
-        self.get_json(&format!("/control/agents/{agent_id}/detail"))
+        self.get_control_json(&format!("/control/agents/{agent_id}/detail"))
             .await
     }
 
@@ -1230,6 +1230,17 @@ impl LocalClient {
             },
         )
         .await
+    }
+
+    /// Promote a supervised subagent in place to an independent persistent agent.
+    /// Typed errors flow through `decode_or_error`.
+    pub async fn promote_agent(
+        &self,
+        agent_id: &str,
+        request: &PromoteAgentRequest,
+    ) -> Result<PromoteAgentResponse> {
+        self.post_control_json(&format!("/control/agents/{agent_id}/promote"), request)
+            .await
     }
 
     pub async fn list_workspaces(

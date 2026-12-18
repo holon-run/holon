@@ -8552,6 +8552,24 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             let detail = client.rename_agent(&agent_id, &name).await?;
             print_json(&serde_json::to_value(detail)?)
         }
+        Some(AgentCommands::Promote { agent_id, name }) => {
+            // Peer control-plane contract (#5572): explicit target is authoritative;
+            // declared caller context is trace-only and malformed declarations fail closed.
+            let caller_agent_id = control_caller()?;
+            holon::types::ids::validate_agent_id_format(&agent_id)?;
+            let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller_agent_id)?;
+            let response = client
+                .promote_agent(
+                    &agent_id,
+                    &holon::client::wire::PromoteAgentRequest {
+                        name,
+                        expected_incarnation: None,
+                        expected_supervision_id: None,
+                    },
+                )
+                .await?;
+            print_json(&serde_json::to_value(response)?)
+        }
         Some(AgentCommands::Start { agent_id }) => {
             control_agent_lifecycle(config, agent_id, ControlAction::Start).await
         }
@@ -9203,6 +9221,30 @@ async fn handle_agent_delete(
 /// safe cleanup so the server's shared judgment decides eligibility.
 async fn supervised_child_incarnation(client: &LocalClient, agent_id: &str) -> Result<Option<u64>> {
     let detail = client.agent_detail(agent_id).await?;
+    let is_promoted_independent = detail.canonical_relations.resolution
+        == holon::types::AgentCanonicalResolution::Resolved
+        && detail.identity.ownership == holon::types::AgentOwnership::SelfOwned
+        && detail
+            .canonical_relations
+            .durability
+            .as_ref()
+            .is_some_and(|d| d.durability == holon::types::AgentCanonicalDurability::Persistent)
+        && detail
+            .canonical_relations
+            .lifecycle_attachment
+            .as_ref()
+            .is_some_and(|a| a.attachment == holon::types::AgentLifecycleAttachment::Independent)
+        && detail
+            .canonical_relations
+            .supervision
+            .as_ref()
+            .is_some_and(|s| {
+                s.state == holon::types::AgentSupervisionState::Closed
+                    && s.close_reason == Some(holon::types::AgentSupervisionCloseReason::Promoted)
+            });
+    if is_promoted_independent {
+        return Ok(None);
+    }
     let is_safe_cleanup_candidate = detail.identity.kind == holon::types::AgentKind::Child
         || detail.identity.visibility == holon::types::AgentVisibility::Private
         || detail.identity.ownership == holon::types::AgentOwnership::ParentSupervised

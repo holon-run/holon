@@ -3483,6 +3483,28 @@
   },
   {
     "method": "post",
+    "path": "/api/control/agents/{agent_id}/promote",
+    "handler": "promote_agent",
+    "operation_id": "promoteAgent",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "PromoteAgentRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/agents/{agent_id}/prompt",
     "handler": "control_prompt",
     "operation_id": "controlPrompt",

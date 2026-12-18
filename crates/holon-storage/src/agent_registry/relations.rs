@@ -16,7 +16,8 @@ use holon_domain::{
     AgentLineageRecord, AgentMessagePolicyRecord, AgentMessagePolicyRule,
     AgentMessagePrincipalKind, AgentOwnership, AgentPolicyEffect, AgentProfilePreset,
     AgentRegistryStatus, AgentRelationBackfillOutcome, AgentRelationBackfillReport,
-    AgentSupervisionRecord, AgentSupervisionState, TaskKind, TaskRecord,
+    AgentSupervisionCloseReason, AgentSupervisionRecord, AgentSupervisionState, TaskKind,
+    TaskRecord,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -585,10 +586,23 @@ impl AgentRelations {
         connection: &rusqlite::Connection,
         agent_id: &str,
     ) -> Result<Option<AgentSupervisionRecord>> {
+        #[derive(serde::Deserialize, Default)]
+        struct SupervisionPayloadExtras {
+            #[serde(default)]
+            supervisor_incarnation: Option<u64>,
+            #[serde(default)]
+            child_incarnation: Option<u64>,
+            #[serde(default)]
+            closed_at: Option<chrono::DateTime<Utc>>,
+            #[serde(default)]
+            close_reason: Option<AgentSupervisionCloseReason>,
+        }
+
         connection
             .query_row(
                 "SELECT supervision_id, supervisor_agent_id, delegated_from_work_item_id,
-                        delegated_from_task_id, state, revision, created_at, updated_at
+                        delegated_from_task_id, state, revision, created_at, updated_at,
+                        payload_json
                  FROM agent_supervisions
                  WHERE child_agent_id = ?1
                  ORDER BY revision DESC, updated_at DESC, supervision_id DESC
@@ -604,6 +618,7 @@ impl AgentRelations {
                         row.get::<_, i64>(5)?,
                         self.relation_text(row, 6)?,
                         self.relation_text(row, 7)?,
+                        self.relation_optional_text(row, 8)?,
                     ))
                 },
             )
@@ -618,7 +633,12 @@ impl AgentRelations {
                     revision,
                     created_at,
                     updated_at,
+                    payload_json,
                 )| {
+                    let extras = payload_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<SupervisionPayloadExtras>(raw).ok())
+                        .unwrap_or_default();
                     Ok(AgentSupervisionRecord {
                         supervision_id,
                         supervisor_agent_id,
@@ -630,6 +650,10 @@ impl AgentRelations {
                             .context("negative supervision revision")?,
                         created_at: parse_timestamp(&created_at, "supervision created")?,
                         updated_at: parse_timestamp(&updated_at, "supervision updated")?,
+                        supervisor_incarnation: extras.supervisor_incarnation,
+                        child_incarnation: extras.child_incarnation,
+                        closed_at: extras.closed_at,
+                        close_reason: extras.close_reason,
                     })
                 },
             )
@@ -1192,6 +1216,10 @@ impl AgentRelations {
             revision: 0,
             created_at: identity.created_at,
             updated_at: identity.updated_at,
+            supervisor_incarnation: None,
+            child_incarnation: None,
+            closed_at: None,
+            close_reason: None,
         }))
     }
 
@@ -1423,7 +1451,11 @@ impl AgentRelations {
             }
         }
         if let Some(supervision) = supervision {
-            if identity.ownership() == AgentOwnership::SelfOwned
+            let promoted_closed = identity.status == AgentRegistryStatus::Active
+                && identity.ownership() == AgentOwnership::SelfOwned
+                && supervision.state == AgentSupervisionState::Closed
+                && supervision.close_reason == Some(AgentSupervisionCloseReason::Promoted);
+            if (!promoted_closed && identity.ownership() == AgentOwnership::SelfOwned)
                 || identity
                     .parent_agent_id
                     .as_deref()
@@ -1498,10 +1530,24 @@ impl AgentRelations {
                 AgentRegistryStatus::Deleted => AgentSupervisionState::Closed,
             };
             // Active identities can retain unresolved cleanup responsibility after
-            // their supervisor disappears. This posture grants no deletion authority.
+            // their supervisor disappears, or a historical closed supervision edge
+            // after an explicit atomic promotion to SelfOwned + Persistent + Independent.
             let retained_cleanup_debt = identity.status == AgentRegistryStatus::Active
                 && supervision.state == AgentSupervisionState::CleanupRequired;
-            if supervision.state != expected_state && !retained_cleanup_debt {
+            let promoted_independent = identity.status == AgentRegistryStatus::Active
+                && identity.ownership() == AgentOwnership::SelfOwned
+                && supervision.state == AgentSupervisionState::Closed
+                && supervision.close_reason == Some(AgentSupervisionCloseReason::Promoted)
+                && attachment.is_some_and(|record| {
+                    record.attachment == AgentLifecycleAttachment::Independent
+                })
+                && durability.is_some_and(|record| {
+                    record.durability == AgentCanonicalDurability::Persistent
+                });
+            if supervision.state != expected_state
+                && !retained_cleanup_debt
+                && !promoted_independent
+            {
                 self.issue(
                     issues,
                     AgentCanonicalRelationAxis::Supervision,
@@ -1796,6 +1842,10 @@ pub fn supervised_creation_records(
             revision: identity.revision,
             created_at: identity.created_at,
             updated_at: identity.updated_at,
+            supervisor_incarnation: None,
+            child_incarnation: Some(identity.incarnation),
+            closed_at: None,
+            close_reason: None,
         }),
         durability: Some(AgentDurabilityRecord {
             agent_id: identity.agent_id.clone(),

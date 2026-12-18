@@ -335,6 +335,7 @@ fn operator_notification_target(
 ) -> (OperatorNotificationBoundary, Option<String>) {
     if identity.profile_preset == crate::types::AgentProfilePreset::PrivateChild
         && identity.kind == AgentKind::Child
+        && identity.ownership == crate::types::AgentOwnership::ParentSupervised
     {
         return (
             OperatorNotificationBoundary::ParentSupervisor,

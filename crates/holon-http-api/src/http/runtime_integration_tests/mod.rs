@@ -12,6 +12,7 @@ use anyhow::Context;
 use fixture::test_host;
 use std::time::Duration;
 
+mod agent_promote_http_tests;
 mod agent_summary_scheduling_tests;
 mod callback_discovery_tests;
 mod child_summary_ownership_tests;

@@ -1149,6 +1149,14 @@ fn component_schemas() -> Map<String, Value> {
         "RenameAgentRequest".into(),
         component_schema::<holon_client::wire::RenameAgentRequest>(),
     );
+    schemas.insert(
+        "PromoteAgentRequest".into(),
+        component_schema::<holon_client::wire::PromoteAgentRequest>(),
+    );
+    schemas.insert(
+        "PromoteAgentResponse".into(),
+        component_schema::<holon_client::wire::PromoteAgentResponse>(),
+    );
     schemas.insert("ExitWorkspaceRequest".into(), json!({
         "type": "object",
         "properties": {

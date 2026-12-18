@@ -381,6 +381,39 @@ Agent shell, omit `AGENT_ID` or pass `self` to rename the current Agent.
 Outside an Agent shell, pass the target ID. Display names can repeat and
 may contain `/`, `\`, or `:`; renaming never changes the Agent ID.
 
+`holon agent promote <AGENT_ID> [--name <NAME>]` atomically promotes a
+supervised subagent in place to an independent persistent Agent (`SelfOwned +
+Persistent + Independent`) while closing its active supervision edge and
+removing the former supervisor's cleanup responsibility and derived
+supervision-parent send grant. It preserves the original `agent_id`,
+`incarnation`, creation lineage, `AgentHome`, conversation history, memory,
+WorkItems, workspace bindings, capability policy (without expanding tool
+permissions), and any subagents supervised by the target.
+
+```bash
+# Keep the current display name
+holon agent promote subagent_abc123
+
+# Update only the display name while keeping agent_id and incarnation unchanged
+holon agent promote subagent_abc123 --name "Release Reviewer"
+
+# If the target is executing, has an in-flight invocation, or has an unsettled
+# task result, the command rejects with `agent_promote_blocked` and names the
+# blocker without cancelling work, settling results, or queueing auto-promotion.
+# Wait for the blocker to clear, then retry explicitly:
+holon agent status subagent_abc123
+holon agent promote subagent_abc123 --name "Release Reviewer"
+```
+
+Omitting `--name` keeps the existing display name. Retrying the same completed
+promotion returns `already_promoted: true` with no side effects (it will not
+re-close supervision or overwrite a subsequent rename). Promoting an ordinary
+independent Agent or a recreated/mismatched identity is rejected with
+`agent_promote_forbidden`. Like other control commands, `<AGENT_ID>` is
+explicit and any declared caller context (`HOLON_CALLER_AGENT_ID`) is recorded
+for tracing only—it never grants or restricts authorization, and malformed
+caller declarations fail closed.
+
 ### Agent messaging, invocation, and internal enqueue
 
 ```bash

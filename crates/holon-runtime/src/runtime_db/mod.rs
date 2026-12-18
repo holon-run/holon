@@ -55,6 +55,7 @@ mod deferred_write_retry_tests;
 pub mod persistence;
 pub(crate) mod prepared_input_evidence;
 pub(crate) mod projection_recovery;
+pub(crate) mod promote;
 pub mod provider_admission;
 mod queue_dispositions;
 pub(crate) mod queue_source;

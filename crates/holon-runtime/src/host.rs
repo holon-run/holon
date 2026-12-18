@@ -4,6 +4,8 @@ mod agent_creation;
 mod agent_deletion;
 #[cfg(any(test, feature = "http-test-support"))]
 pub use agent_deletion::ParentDeletionAdmissionHook;
+mod agent_promotion;
+pub use agent_promotion::PromoteAgentResult;
 mod agent_ingress;
 mod agent_invocation;
 pub(crate) mod agent_list_queries;
@@ -373,14 +375,42 @@ const RUNTIME_RECOVERY_BACKOFF: &[Duration] = &[
 
 #[derive(Debug)]
 pub enum PublicAgentError {
-    NotFound { agent_id: String },
-    Deleting { agent_id: String },
-    Deleted { agent_id: String },
-    DeleteForbidden { agent_id: String, reason: String },
-    RenameForbidden { agent_id: String, reason: String },
-    InvalidName { agent_id: String, reason: String },
-    Private { agent_id: String },
-    Stopped { agent_id: String },
+    NotFound {
+        agent_id: String,
+    },
+    Deleting {
+        agent_id: String,
+    },
+    Deleted {
+        agent_id: String,
+    },
+    DeleteForbidden {
+        agent_id: String,
+        reason: String,
+    },
+    RenameForbidden {
+        agent_id: String,
+        reason: String,
+    },
+    PromoteForbidden {
+        agent_id: String,
+        reason: String,
+    },
+    PromoteBlocked {
+        agent_id: String,
+        blocker: String,
+        reason: String,
+    },
+    InvalidName {
+        agent_id: String,
+        reason: String,
+    },
+    Private {
+        agent_id: String,
+    },
+    Stopped {
+        agent_id: String,
+    },
     ShuttingDown,
     Runtime(anyhow::Error),
 }
@@ -400,6 +430,18 @@ impl std::fmt::Display for PublicAgentError {
             Self::RenameForbidden { agent_id, reason } => {
                 write!(f, "agent {} cannot be renamed: {}", agent_id, reason)
             }
+            Self::PromoteForbidden { agent_id, reason } => {
+                write!(f, "agent {} cannot be promoted: {}", agent_id, reason)
+            }
+            Self::PromoteBlocked {
+                agent_id,
+                blocker,
+                reason,
+            } => write!(
+                f,
+                "agent {} cannot be promoted right now ({}): {}",
+                agent_id, blocker, reason
+            ),
             Self::InvalidName { agent_id, reason } => {
                 write!(f, "agent {} has an invalid name: {}", agent_id, reason)
             }
@@ -490,6 +532,8 @@ pub(crate) struct HostInner {
     startup_cold_publication_error: AtomicBool,
     #[cfg(any(test, feature = "http-test-support"))]
     parent_deletion_admission_hook: Mutex<Option<Arc<agent_deletion::ParentDeletionAdmissionHook>>>,
+    #[cfg(any(test, feature = "http-test-support"))]
+    promote_before_commit_fault: AtomicBool,
     #[cfg(any(test, feature = "http-test-support"))]
     detail_native_model_summary_fault: Mutex<Option<String>>,
     runtime_recovery_tx: mpsc::UnboundedSender<RuntimeRecoveryNotice>,

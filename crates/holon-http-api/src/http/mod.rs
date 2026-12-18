@@ -695,6 +695,10 @@ pub fn router(state: AppState) -> Router {
             "/control/agents/{agent_id}/name",
             patch(control::rename_agent),
         )
+        .route(
+            "/control/agents/{agent_id}/promote",
+            post(control::promote_agent),
+        )
         .route("/control/agents/{agent_id}", delete(control::delete_agent))
         .route(
             "/control/agents/{agent_id}/cleanup-preflight",
@@ -2012,6 +2016,25 @@ pub(crate) fn agent_access_error(error: PublicAgentError) -> (StatusCode, Json<V
             StatusCode::CONFLICT,
             HttpErrorEnvelope::new("agent_rename_forbidden", reason)
                 .extension("agent_id", agent_id),
+        ),
+        PublicAgentError::PromoteForbidden { agent_id, reason } => http_error(
+            StatusCode::CONFLICT,
+            HttpErrorEnvelope::new("agent_promote_forbidden", reason)
+                .extension("agent_id", agent_id),
+        ),
+        PublicAgentError::PromoteBlocked {
+            agent_id,
+            blocker,
+            reason,
+        } => http_error(
+            StatusCode::CONFLICT,
+            HttpErrorEnvelope::new(
+                "agent_promote_blocked",
+                format!("agent {agent_id} cannot be promoted right now ({blocker}): {reason}"),
+            )
+            .hint("Wait for active execution, pending wakes or waits, in-flight invocations, and result settlements to finish, then retry 'holon agent promote' explicitly.")
+            .extension("agent_id", agent_id)
+            .extension("blocker", blocker),
         ),
         PublicAgentError::InvalidName { agent_id, reason } => http_error(
             StatusCode::BAD_REQUEST,

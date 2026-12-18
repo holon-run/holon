@@ -77,6 +77,36 @@ pub struct RenameAgentRequest {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteAgentRequest {
+    /// Optional new display name: after trimming, 1–64 Unicode scalar values and no control characters.
+    /// Omit to retain the current display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional target incarnation bound at resolution; mismatches are rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_incarnation: Option<u64>,
+    /// Optional supervision edge ID bound at resolution; mismatches are rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_supervision_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct PromoteAgentResponse {
+    pub ok: bool,
+    /// True when this request performed the promotion; false when replaying the
+    /// same completed promotion without side effects.
+    pub promoted: bool,
+    pub already_promoted: bool,
+    pub supervision_id: String,
+    pub supervisor_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_incarnation: Option<u64>,
+    pub closed_at: chrono::DateTime<chrono::Utc>,
+    pub detail: holon_domain::AgentDetail,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteAgentRequest {
