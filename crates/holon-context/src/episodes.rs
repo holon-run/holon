@@ -6,7 +6,7 @@ use holon_domain::{
 use holon_system::utf8::truncate_text;
 
 use crate::budget::estimate_text_tokens;
-use crate::render::{body_preview, enum_label, section};
+use crate::render::{body_preview, enum_label, turn_section};
 use crate::PromptSection;
 
 #[derive(Debug, Clone)]
@@ -125,7 +125,7 @@ pub fn build_relevant_episode_memory_section(
         return None;
     }
 
-    Some(section(
+    Some(turn_section(
         "relevant_episode_memory",
         format!("Archived episode anchors:\n{}", blocks.join("\n")),
     ))

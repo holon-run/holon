@@ -963,7 +963,12 @@ fn build_context_preserves_pinned_truth_at_exact_minimum_and_fails_below_it() {
     };
 
     let initial = build(4096).unwrap();
-    let pinned_ids = ["current_input", "current_work_item", "continuation_anchor"];
+    let pinned_ids = [
+        "event_turn",
+        "current_input",
+        "current_work_item",
+        "continuation_anchor",
+    ];
     let pinned_minimum = initial
         .plan
         .evidence

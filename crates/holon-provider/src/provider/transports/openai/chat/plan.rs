@@ -1,3 +1,4 @@
+use crate::provider::PromptContentBlock;
 #[cfg(any(test, feature = "runtime-tests"))]
 use holon_model_client::chat_completions::RequestBody;
 use holon_model_client::{chat_completions, Role};
@@ -248,11 +249,7 @@ pub fn build_chat_completion_messages(
                 ));
             }
             ConversationMessage::UserBlocks(blocks) => {
-                let content = blocks
-                    .iter()
-                    .map(|block| block.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
+                let content = render_user_blocks_content(blocks);
                 messages.push(message(
                     Role::User,
                     Value::String(content),
@@ -315,4 +312,22 @@ pub fn build_chat_completion_messages(
     }
 
     Ok(messages)
+}
+
+fn render_user_blocks_content(blocks: &[PromptContentBlock]) -> String {
+    let mut content = String::new();
+    for block in blocks {
+        if block.text.is_empty() {
+            continue;
+        }
+        if !content.is_empty() && !content.ends_with("\n\n") && !block.text.starts_with("\n\n") {
+            if content.ends_with('\n') || block.text.starts_with('\n') {
+                content.push('\n');
+            } else {
+                content.push_str("\n\n");
+            }
+        }
+        content.push_str(&block.text);
+    }
+    content
 }

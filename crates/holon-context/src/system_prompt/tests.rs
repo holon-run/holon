@@ -247,7 +247,15 @@ fn shared_contract_bytes_survive_independent_agent_workspace_task_and_source_inp
         assert!(suffix.contains(root.to_str().unwrap()));
         assert!(suffix.contains(&identity.agent_id));
         assert!(suffix.contains("Creation provenance and lineage"));
-        assert!(suffix.contains("This is a constrained repair request"));
+        assert!(!suffix.contains("This is a constrained repair request"));
+        assert!(sections
+            .iter()
+            .all(|section| section.stability != PromptStability::TurnScoped));
+        assert!(
+            constrained_repair_section(&message).is_some_and(|section| section
+                .content
+                .contains("This is a constrained repair request"))
+        );
         for source in [
             loaded.user_global_source.as_ref().unwrap(),
             loaded.agent_source.as_ref().unwrap(),
@@ -515,28 +523,35 @@ fn delegated_task_section_appears_for_subagent_turns() {
 
 #[test]
 fn event_turn_section_gating_for_timer_and_system_origins() {
-    let sections_for = |origin: MessageOrigin| {
+    let message_for = |origin: MessageOrigin| {
         let mut message = sample_message();
         message.origin = origin;
-        build_system_sections(
-            &sample_identity(),
-            &message,
-            Path::new("."),
-            &LoadedAgentsMd::default(),
-            &LoadedAgentMemory::default(),
-            &SkillsRuntimeView::default(),
-            &[],
-            ToolPromptContext::default(),
-        )
+        message
     };
 
-    let timer_sections = sections_for(MessageOrigin::Timer {
+    let timer_message = message_for(MessageOrigin::Timer {
         timer_id: "timer-1".into(),
     });
-    let timer_event = timer_sections
+    let timer_system_sections = build_system_sections(
+        &sample_identity(),
+        &timer_message,
+        Path::new("."),
+        &LoadedAgentsMd::default(),
+        &LoadedAgentMemory::default(),
+        &SkillsRuntimeView::default(),
+        &[],
+        ToolPromptContext::default(),
+    );
+    assert!(timer_system_sections
         .iter()
-        .find(|section| section.name == "event_turn")
-        .expect("event turn section for timer");
+        .all(|section| section.name != "event_turn"
+            && section.stability != PromptStability::TurnScoped));
+
+    let timer_event = event_turn_section(&timer_message).expect("event turn section for timer");
+    assert_eq!(timer_event.stability, PromptStability::TurnScoped);
+    assert!(timer_event
+        .content
+        .contains("overrides broader default guidance for this turn"));
     assert!(timer_event
         .content
         .contains("provenance and authority labels"));
@@ -549,11 +564,11 @@ fn event_turn_section_gating_for_timer_and_system_origins() {
         ("subagent", "subagent", false),
         ("wake_hint", "wake_hint", true),
     ] {
-        let sections = sections_for(MessageOrigin::System {
+        let message = message_for(MessageOrigin::System {
             subsystem: subsystem.into(),
         });
         assert_eq!(
-            sections.iter().any(|section| section.name == "event_turn"),
+            event_turn_section(&message).is_some(),
             expected_present,
             "case={case}"
         );
@@ -1012,20 +1027,11 @@ fn constrained_repair_section_gating_and_verification_contract() {
         actor_id: None,
         actor_display_name: None,
     };
-    let sections_for = |origin: MessageOrigin, text: &str| {
+    let message_for = |origin: MessageOrigin, text: &str| {
         let mut message = sample_message();
         message.origin = origin;
         message.body = MessageBody::Text { text: text.into() };
-        build_system_sections(
-            &sample_identity(),
-            &message,
-            Path::new("."),
-            &LoadedAgentsMd::default(),
-            &LoadedAgentMemory::default(),
-            &SkillsRuntimeView::default(),
-            &[],
-            ToolPromptContext::default(),
-        )
+        message
     };
 
     for text in [
@@ -1035,11 +1041,26 @@ fn constrained_repair_section_gating_and_verification_contract() {
         "Fix only this component. Run exactly: cargo test --lib constrained_repair",
         "Edit only the relevant code. Run exactly this command: cargo fmt --all",
     ] {
-        let sections = sections_for(operator_origin.clone(), text);
-        let section = sections
+        let message = message_for(operator_origin.clone(), text);
+        let system_sections = build_system_sections(
+            &sample_identity(),
+            &message,
+            Path::new("."),
+            &LoadedAgentsMd::default(),
+            &LoadedAgentMemory::default(),
+            &SkillsRuntimeView::default(),
+            &[],
+            ToolPromptContext::default(),
+        );
+        assert!(system_sections
             .iter()
-            .find(|s| s.name == "constrained_repair")
+            .all(|s| s.name != "constrained_repair" && s.stability != PromptStability::TurnScoped));
+        let section = constrained_repair_section(&message)
             .unwrap_or_else(|| panic!("case=narrow_fix: missing section for {text:?}"));
+        assert_eq!(section.stability, PromptStability::TurnScoped);
+        assert!(section
+            .content
+            .contains("overrides broader default guidance for this turn"));
         assert!(section
             .content
             .contains("use the narrowest relevant local verification"));
@@ -1056,9 +1077,9 @@ fn constrained_repair_section_gating_and_verification_contract() {
         "Fix only things",
         "Edit only stuff",
     ] {
-        let sections = sections_for(operator_origin.clone(), text);
+        let message = message_for(operator_origin.clone(), text);
         assert!(
-            !sections.iter().any(|s| s.name == "constrained_repair"),
+            constrained_repair_section(&message).is_none(),
             "case=general_request: unexpected constrained_repair for {text:?}"
         );
     }
@@ -1080,9 +1101,9 @@ fn constrained_repair_section_gating_and_verification_contract() {
             "Edit only src/lib.rs. Run exactly: cargo test",
         ),
     ] {
-        let sections = sections_for(origin, text);
+        let message = message_for(origin, text);
         assert!(
-            !sections.iter().any(|s| s.name == "constrained_repair"),
+            constrained_repair_section(&message).is_none(),
             "case={case}: unexpected constrained_repair for non-operator origin"
         );
     }

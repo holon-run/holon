@@ -82,10 +82,16 @@ impl RenderedPrompt {
             tool_prompt_context,
         );
         if let Some(content) = mcp_usage {
-            system_sections.push(crate::system_prompt::connector_usage_contract_section(
-                content,
-            ));
+            let footer = system_sections
+                .iter()
+                .position(|section| section.name == "response_language")
+                .unwrap_or(system_sections.len());
+            system_sections.insert(
+                footer,
+                crate::system_prompt::connector_usage_contract_section(content),
+            );
         }
+        crate::assert_stability_monotonic(&system_sections, &context_sections);
         let rendered_system_prompt = render_sections(&system_sections);
         let rendered_context_attachment = render_sections(&context_sections);
         let context_fingerprint = prompt_context_fingerprint(
@@ -169,6 +175,7 @@ impl RenderedPrompt {
                 lines.join("\n"),
             ),
         );
+        crate::assert_stability_monotonic(&self.system_sections, &self.context_sections);
         self.rendered_system_prompt = render_sections(&self.system_sections);
         let scope = prompt_cache_scope_fingerprint_for_agent(
             &self.cache_identity.agent_id,
@@ -525,5 +532,7 @@ fn built_context_owner(session: &AgentState) -> ProjectionOwner {
         })
 }
 
+#[cfg(test)]
+mod stability_layering_tests;
 #[cfg(test)]
 mod tests;

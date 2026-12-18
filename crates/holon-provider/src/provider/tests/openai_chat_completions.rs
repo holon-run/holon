@@ -1146,3 +1146,61 @@ async fn chat_stream_http_400_preserves_streaming_metadata_and_auth_errors() {
         assert_eq!(diagnostics.streaming, Some(true));
     }
 }
+
+#[test]
+fn build_chat_completion_messages_avoids_four_newlines_for_section_blocks() {
+    use crate::provider::PromptContentBlock;
+    use holon_domain::PromptStability;
+
+    let blocks = vec![
+        PromptContentBlock {
+            text: "## agent\nAgent id: default\n\n".into(),
+            stability: PromptStability::AgentScoped,
+            cache_breakpoint: false,
+        },
+        PromptContentBlock {
+            text: "## context_contract\nInterpret priority.\n\n".into(),
+            stability: PromptStability::AgentScoped,
+            cache_breakpoint: true,
+        },
+        PromptContentBlock {
+            text: "## current_input\nHello".into(),
+            stability: PromptStability::TurnScoped,
+            cache_breakpoint: false,
+        },
+    ];
+    let messages = build_chat_completion_messages(
+        "## identity\nYou are Holon.",
+        &[ConversationMessage::UserBlocks(blocks)],
+    )
+    .expect("chat completion messages should build");
+    let user_content = messages[1]["content"]
+        .as_str()
+        .expect("user content should be string");
+    assert!(!user_content.contains("\n\n\n\n"));
+    assert_eq!(
+        user_content,
+        "## agent\nAgent id: default\n\n## context_contract\nInterpret priority.\n\n## current_input\nHello"
+    );
+
+    // Raw blocks without trailing separators still receive a double-newline join.
+    let raw_blocks = vec![
+        PromptContentBlock {
+            text: "block one".into(),
+            stability: PromptStability::AgentScoped,
+            cache_breakpoint: false,
+        },
+        PromptContentBlock {
+            text: "block two".into(),
+            stability: PromptStability::TurnScoped,
+            cache_breakpoint: false,
+        },
+    ];
+    let raw_messages =
+        build_chat_completion_messages("sys", &[ConversationMessage::UserBlocks(raw_blocks)])
+            .expect("raw user blocks should build");
+    assert_eq!(
+        raw_messages[1]["content"].as_str(),
+        Some("block one\n\nblock two")
+    );
+}

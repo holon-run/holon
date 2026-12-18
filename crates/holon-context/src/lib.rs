@@ -101,6 +101,50 @@ pub fn shared_prefix_len(sections: &[PromptSection]) -> usize {
         .count()
 }
 
+/// Returns the first non-`TurnScoped` section that appears after a `TurnScoped`
+/// section across `system_sections` followed by `context_sections`.
+pub fn first_stability_monotonicity_violation<'a>(
+    system_sections: &'a [PromptSection],
+    context_sections: &'a [PromptSection],
+) -> Option<(&'a PromptSection, &'a PromptSection)> {
+    let mut first_turn_scoped: Option<&'a PromptSection> = None;
+    for section in system_sections.iter().chain(context_sections.iter()) {
+        if section.stability == PromptStability::TurnScoped {
+            first_turn_scoped.get_or_insert(section);
+        } else if let Some(turn_section) = first_turn_scoped {
+            return Some((turn_section, section));
+        }
+    }
+    None
+}
+
+/// Returns `true` when `system_sections` followed by `context_sections` never
+/// places a non-`TurnScoped` (`Stable` or `AgentScoped`) section after a
+/// `TurnScoped` section.
+pub fn is_stability_monotonic(
+    system_sections: &[PromptSection],
+    context_sections: &[PromptSection],
+) -> bool {
+    first_stability_monotonicity_violation(system_sections, context_sections).is_none()
+}
+
+/// Asserts that `system_sections.iter().chain(context_sections.iter())` is
+/// stability-monotonic: once `TurnScoped` appears, no non-`TurnScoped` section
+/// may follow.
+pub fn assert_stability_monotonic(
+    system_sections: &[PromptSection],
+    context_sections: &[PromptSection],
+) {
+    if let Some((turn_section, later_non_turn)) =
+        first_stability_monotonicity_violation(system_sections, context_sections)
+    {
+        panic!(
+            "prompt stability monotonicity violated: non-TurnScoped section `{}` ({:?}) appeared after TurnScoped section `{}`",
+            later_non_turn.id, later_non_turn.stability, turn_section.id
+        );
+    }
+}
+
 pub fn section(name: &'static str, stability: PromptStability, content: String) -> PromptSection {
     PromptSection {
         name: name.to_string(),
