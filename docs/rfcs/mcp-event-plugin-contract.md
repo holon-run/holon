@@ -350,7 +350,12 @@ subscriptions reuse an MCP server process and event connection through
 - **Transport boundary**: Real multi-stream `events/stream` multiplexing over
   one `McpClient` depends on `holon-run/uxc#517` (which is a merge prerequisite
   for #5582, not a prerequisite for Poll reuse); Holon MUST NOT parse MCP stdio
-  framing itself or implement a second protocol multiplexer in Holon.
+  framing itself or implement a second protocol multiplexer in Holon. Until
+  `holon-run/uxc#517` lands, a second concurrent stdio stream on the same
+  `ServerInstanceKey` stays fail-closed (no hidden second process) in a
+  recoverable degraded waiting state (not `InvalidConfiguration`, not
+  permanently stopped) and automatically resumes on the same instance once the
+  active stream slot is released.
 
 ### 2. Optional Plugin Hints (`_meta` -> Wake Gate & Lifecycle)
 

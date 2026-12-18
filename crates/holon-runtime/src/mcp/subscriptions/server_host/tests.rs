@@ -3236,3 +3236,571 @@ async fn hosted_poll_late_response_after_revocation_and_rotation_fenced_and_cras
         assert_eq!(fake_state.lock().unwrap().close_count, 2);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 9. Real stdio `uxc-mcp` stream lifecycle regressions (B2, B3, B4):
+//    - Terminated/EOF returns primary McpClient (same PID) & dead process restarts (new PID)
+//    - Cancelling a slow `open_stream` never kills the shared stdio process for peers
+//    - Second concurrent stdio stream degrades recoverably (not InvalidConfiguration / Stop)
+//      and immediately takes over on the same PID when the first stream releases.
+// ---------------------------------------------------------------------------
+
+const CONTROLLED_PUSH_STDIO_MCP_PY: &str = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+LOG_PATH = os.environ["HOSTED_PUSH_LOG"]
+MODE = os.environ.get("HOSTED_PUSH_MODE", "normal")
+
+def log_entry(entry):
+    entry["pid"] = os.getpid()
+    with open(LOG_PATH, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def notify(method, sub_id, extra):
+    params = dict(extra)
+    params["_meta"] = {"io.modelcontextprotocol/subscriptionId": sub_id}
+    send({"jsonrpc": "2.0", "method": method, "params": params})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+    if req_id is None:
+        if method == "notifications/cancelled":
+            cancelled_id = params.get("requestId")
+            log_entry({"method": "notifications/cancelled", "requestId": cancelled_id})
+            if cancelled_id is not None:
+                send({"jsonrpc": "2.0", "id": cancelled_id, "result": {}})
+        continue
+    if method == "initialize":
+        log_entry({"method": "initialize"})
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {
+                    "tools": {},
+                    "extensions": {"io.modelcontextprotocol/events": {}}
+                },
+                "serverInfo": {"name": "controlled-push-mcp", "version": "1.0.0"}
+            }
+        })
+    elif method == "server/discover":
+        log_entry({"method": "server/discover"})
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {
+                    "tools": {},
+                    "extensions": {"io.modelcontextprotocol/events": {}}
+                },
+                "serverInfo": {"name": "controlled-push-mcp", "version": "1.0.0"}
+            }
+        })
+    elif method == "events/list":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "events": [{"name": "demo.push", "delivery": ["push"]}],
+                "nextCursor": None
+            }
+        })
+    elif method == "events/stream":
+        cursor = params.get("cursor")
+        args = params.get("arguments") or {}
+        item = args.get("item", 0)
+        log_entry({"method": "events/stream", "cursor": cursor, "item": item, "slow_open": bool(args.get("slow_open"))})
+        # Workaround for upstream bug in pinned uxc-mcp (8c94b2a)
+        # `events_stream.rs:346` (`pop_stream_pending().is_none()` pops & drops
+        # the first notification in a stdio drain batch): emit a valid no-op
+        # SEP-3415 heartbeat (`cursor: null`) ahead of `active` so both pinned
+        # 8c94b2a and fixed uxc#517 deliver `active` and subsequent frames.
+        if MODE == "terminate_then_exit":
+            if cursor is None:
+                notify("notifications/events/heartbeat", req_id, {"cursor": None})
+                notify("notifications/events/active", req_id, {"cursor": None, "truncated": False})
+                time.sleep(0.06)
+                notify("notifications/events/heartbeat", req_id, {"cursor": None})
+                notify("notifications/events/event", req_id, {
+                    "eventId": "ev-1",
+                    "name": "demo.push",
+                    "timestamp": "2026-12-18T18:00:00Z",
+                    "data": {"seq": 1},
+                    "cursor": "c1",
+                })
+                time.sleep(0.12)
+                notify("notifications/events/heartbeat", req_id, {"cursor": None})
+                notify("notifications/events/terminated", req_id, {})
+                send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            elif cursor == "c1":
+                notify("notifications/events/heartbeat", req_id, {"cursor": None})
+                notify("notifications/events/active", req_id, {"cursor": "c1", "truncated": False})
+                time.sleep(0.06)
+                notify("notifications/events/heartbeat", req_id, {"cursor": None})
+                notify("notifications/events/event", req_id, {
+                    "eventId": "ev-2",
+                    "name": "demo.push",
+                    "timestamp": "2026-12-18T18:00:01Z",
+                    "data": {"seq": 2},
+                    "cursor": "c2",
+                })
+                time.sleep(0.12)
+                notify("notifications/events/heartbeat", req_id, {"cursor": None})
+                notify("notifications/events/terminated", req_id, {})
+                send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+                # Exit right after terminating the stream so the next open hits a dead process.
+                sys.exit(0)
+            else:
+                notify("notifications/events/heartbeat", req_id, {"cursor": None})
+                notify("notifications/events/active", req_id, {"cursor": cursor, "truncated": False})
+                time.sleep(0.06)
+                notify("notifications/events/heartbeat", req_id, {"cursor": None})
+                notify("notifications/events/event", req_id, {
+                    "eventId": "ev-3",
+                    "name": "demo.push",
+                    "timestamp": "2026-12-18T18:00:02Z",
+                    "data": {"seq": 3},
+                    "cursor": "c3",
+                })
+        elif MODE == "slow_open":
+            if args.get("slow_open"):
+                time.sleep(0.35)
+            notify("notifications/events/heartbeat", req_id, {"cursor": None})
+            notify("notifications/events/active", req_id, {"cursor": cursor, "truncated": False})
+            notify("notifications/events/event", req_id, {
+                "eventId": f"ev-{item}",
+                "name": "demo.push",
+                "timestamp": "2026-12-18T18:00:00Z",
+                "data": {"item": item},
+                "cursor": f"cur-{item}",
+            })
+        else:
+            notify("notifications/events/heartbeat", req_id, {"cursor": None})
+            notify("notifications/events/active", req_id, {"cursor": cursor, "truncated": False})
+            notify("notifications/events/event", req_id, {
+                "eventId": f"ev-{item}",
+                "name": "demo.push",
+                "timestamp": "2026-12-18T18:00:00Z",
+                "data": {"item": item},
+                "cursor": f"cur-{item}",
+            })
+    else:
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"unsupported {method}"}
+        })
+"#;
+
+#[tokio::test]
+async fn real_stdio_stream_terminated_returns_primary_client_and_restarts_after_exit() {
+    let home = tempdir().unwrap();
+    let script_path = home.path().join("controlled-push-mcp.py");
+    let log_path = home.path().join("push-b2.jsonl");
+    std::fs::write(&script_path, CONTROLLED_PUSH_STDIO_MCP_PY).unwrap();
+    write_config(
+        home.path(),
+        json!({
+            "instances": {
+                "push-srv": {
+                    "enabled": true,
+                    "transport": "stdio",
+                    "program": "python3",
+                    "args": ["-u", script_path.to_string_lossy()],
+                    "request_timeout_ms": 1000,
+                    "env": {
+                        "HOSTED_PUSH_LOG": log_path.to_string_lossy(),
+                        "HOSTED_PUSH_MODE": "terminate_then_exit"
+                    }
+                }
+            },
+            "bindings": [{
+                "agent_id": "default",
+                "connector_id": "push-srv",
+                "events": [{ "event_name": "demo.push", "allowed_delivery": ["push"] }],
+                "tools": []
+            }]
+        }),
+    );
+
+    let host = build_host(home.path());
+    host.inner.mcp_host.server_host.configure_for_test(
+        Arc::new(uxc_adapter::UxcEventServerFactory),
+        fast_tuning(16),
+    );
+
+    let binding = insert_persisted_binding(
+        &host,
+        "default",
+        "push-srv",
+        "demo.push",
+        "push",
+        Map::new(),
+        None,
+    )
+    .await;
+
+    let cancel = CancellationToken::new();
+    let worker = tokio::spawn(super::super::run_subscription_worker(
+        host.clone(),
+        binding.clone(),
+        cancel.clone(),
+    ));
+
+    // Must progress through:
+    //  1) c1 -> Terminated (process stays alive -> primary client returned -> same PID)
+    //  2) c2 -> Terminated + process exit -> next open_stream gets ConnectionLost -> restart (new PID)
+    //  3) c3 committed on new PID!
+    wait_until_async(Duration::from_secs(15), || {
+        let host = host.clone();
+        let bid = binding.spec.binding_id.clone();
+        async move {
+            get_binding(&host, "default", &bid)
+                .await
+                .remote_checkpoint
+                .as_deref()
+                == Some("c3")
+        }
+    })
+    .await;
+
+    assert_eq!(
+        entry_count(&host, "default", &binding.spec.binding_id).await,
+        3
+    );
+
+    let log_raw = std::fs::read_to_string(&log_path).unwrap();
+    let records: Vec<Value> = log_raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    let stream_opens: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["method"] == "events/stream")
+        .collect();
+    assert_eq!(
+        stream_opens.len(),
+        3,
+        "expected 3 stream opens (initial, same-PID reconnect, post-exit restart)"
+    );
+    assert!(stream_opens[0]["cursor"].is_null());
+    assert_eq!(stream_opens[1]["cursor"].as_str(), Some("c1"));
+    assert_eq!(stream_opens[2]["cursor"].as_str(), Some("c2"));
+    assert_eq!(
+        stream_opens[0]["pid"], stream_opens[1]["pid"],
+        "Terminated on a live stdio server must return the primary McpClient and reconnect on the same PID"
+    );
+    assert_ne!(
+        stream_opens[1]["pid"], stream_opens[2]["pid"],
+        "Exited stdio server must trigger unified instance restart onto a fresh PID"
+    );
+
+    cancel.cancel();
+    worker.await.unwrap();
+    let snap = host.inner.mcp_host.server_host.snapshot();
+    assert!(snap.active_instances.is_empty());
+    assert_eq!(snap.total_connects, 2);
+}
+
+#[tokio::test]
+async fn real_stdio_open_stream_cancel_safety_preserves_shared_process_for_peer() {
+    let home = tempdir().unwrap();
+    let script_path = home.path().join("controlled-push-slow.py");
+    let log_path = home.path().join("push-b3.jsonl");
+    std::fs::write(&script_path, CONTROLLED_PUSH_STDIO_MCP_PY).unwrap();
+    write_config(
+        home.path(),
+        json!({
+            "instances": {
+                "push-srv": {
+                    "enabled": true,
+                    "transport": "stdio",
+                    "program": "python3",
+                    "args": ["-u", script_path.to_string_lossy()],
+                    "request_timeout_ms": 5000,
+                    "env": {
+                        "HOSTED_PUSH_LOG": log_path.to_string_lossy(),
+                        "HOSTED_PUSH_MODE": "slow_open"
+                    }
+                }
+            },
+            "bindings": [{
+                "agent_id": "default",
+                "connector_id": "push-srv",
+                "events": [{ "event_name": "demo.push", "allowed_delivery": ["push"] }],
+                "tools": []
+            }]
+        }),
+    );
+
+    let host = build_host(home.path());
+    let mut tuning = fast_tuning(16);
+    tuning.idle_release_delay = Duration::from_secs(2);
+    host.inner
+        .mcp_host
+        .server_host
+        .configure_for_test(Arc::new(uxc_adapter::UxcEventServerFactory), tuning);
+
+    let mut args1 = Map::new();
+    args1.insert("item".to_owned(), json!(1));
+    args1.insert("slow_open".to_owned(), json!(true));
+    let b1 = insert_persisted_binding(
+        &host,
+        "default",
+        "push-srv",
+        "demo.push",
+        "push",
+        args1,
+        None,
+    )
+    .await;
+
+    let mut args2 = Map::new();
+    args2.insert("item".to_owned(), json!(2));
+    args2.insert("slow_open".to_owned(), json!(false));
+    let b2 = insert_persisted_binding(
+        &host,
+        "default",
+        "push-srv",
+        "demo.push",
+        "push",
+        args2,
+        None,
+    )
+    .await;
+
+    let cancel1 = CancellationToken::new();
+    let w1 = tokio::spawn(super::super::run_subscription_worker(
+        host.clone(),
+        b1.clone(),
+        cancel1.clone(),
+    ));
+
+    // Wait until Binding 1's `events/stream` request has reached the child process
+    // and `open_event_stream` is mid-await waiting for `notifications/events/active`.
+    wait_until_async(Duration::from_secs(10), || {
+        let log_path = log_path.clone();
+        async move {
+            let Ok(raw) = std::fs::read_to_string(&log_path) else {
+                return false;
+            };
+            raw.lines().any(|line| line.contains("\"slow_open\": true"))
+        }
+    })
+    .await;
+
+    // Cancel Binding 1 right in the middle of `open_stream`, while also starting Binding 2!
+    let cancel2 = CancellationToken::new();
+    let w2 = tokio::spawn(super::super::run_subscription_worker(
+        host.clone(),
+        b2.clone(),
+        cancel2.clone(),
+    ));
+    cancel1.cancel();
+    w1.await.unwrap();
+
+    // Binding 2 must succeed on the SAME live stdio process once Binding 1's
+    // background open-cleanup finishes returning the primary client.
+    wait_until_async(Duration::from_secs(10), || {
+        let host = host.clone();
+        let bid = b2.spec.binding_id.clone();
+        async move {
+            get_binding(&host, "default", &bid)
+                .await
+                .remote_checkpoint
+                .as_deref()
+                == Some("cur-2")
+        }
+    })
+    .await;
+
+    let log_raw = std::fs::read_to_string(&log_path).unwrap();
+    let records: Vec<Value> = log_raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    let pids: std::collections::BTreeSet<i64> =
+        records.iter().filter_map(|r| r["pid"].as_i64()).collect();
+    assert_eq!(
+        pids.len(),
+        1,
+        "cancelling Binding 1 mid-open_stream must NOT kill the shared stdio child process"
+    );
+    let snap = host.inner.mcp_host.server_host.snapshot();
+    assert_eq!(snap.total_connects, 1);
+
+    cancel2.cancel();
+    w2.await.unwrap();
+}
+
+#[tokio::test]
+async fn real_stdio_second_stream_degrades_recoverably_and_takes_over_when_first_releases() {
+    let home = tempdir().unwrap();
+    let script_path = home.path().join("controlled-push-slot.py");
+    let log_path = home.path().join("push-b4.jsonl");
+    std::fs::write(&script_path, CONTROLLED_PUSH_STDIO_MCP_PY).unwrap();
+    write_config(
+        home.path(),
+        json!({
+            "instances": {
+                "push-srv": {
+                    "enabled": true,
+                    "transport": "stdio",
+                    "program": "python3",
+                    "args": ["-u", script_path.to_string_lossy()],
+                    "request_timeout_ms": 5000,
+                    "env": {
+                        "HOSTED_PUSH_LOG": log_path.to_string_lossy(),
+                        "HOSTED_PUSH_MODE": "normal"
+                    }
+                }
+            },
+            "bindings": [{
+                "agent_id": "default",
+                "connector_id": "push-srv",
+                "events": [{ "event_name": "demo.push", "allowed_delivery": ["push"] }],
+                "tools": []
+            }]
+        }),
+    );
+
+    let host = build_host(home.path());
+    host.inner.mcp_host.server_host.configure_for_test(
+        Arc::new(uxc_adapter::UxcEventServerFactory),
+        fast_tuning(16),
+    );
+
+    let mut args1 = Map::new();
+    args1.insert("item".to_owned(), json!(1));
+    let b1 = insert_persisted_binding(
+        &host,
+        "default",
+        "push-srv",
+        "demo.push",
+        "push",
+        args1,
+        None,
+    )
+    .await;
+
+    let mut args2 = Map::new();
+    args2.insert("item".to_owned(), json!(2));
+    let b2 = insert_persisted_binding(
+        &host,
+        "default",
+        "push-srv",
+        "demo.push",
+        "push",
+        args2,
+        None,
+    )
+    .await;
+
+    let cancel1 = CancellationToken::new();
+    let w1 = tokio::spawn(super::super::run_subscription_worker(
+        host.clone(),
+        b1.clone(),
+        cancel1.clone(),
+    ));
+
+    wait_until_async(Duration::from_secs(10), || {
+        let host = host.clone();
+        let bid = b1.spec.binding_id.clone();
+        async move {
+            let b = get_binding(&host, "default", &bid).await;
+            b.spec.status == BindingStatus::Active
+                && b.remote_checkpoint.as_deref() == Some("cur-1")
+        }
+    })
+    .await;
+
+    // Launch Binding 2 on the same stdio ServerInstanceKey while Binding 1 holds the single uxc-mcp stream slot.
+    let cancel2 = CancellationToken::new();
+    let w2 = tokio::spawn(super::super::run_subscription_worker(
+        host.clone(),
+        b2.clone(),
+        cancel2.clone(),
+    ));
+
+    // Binding 2 must record degraded waiting state (NOT InvalidConfiguration and NOT permanently stopped).
+    wait_until_async(Duration::from_secs(10), || {
+        let host = host.clone();
+        let bid = b2.spec.binding_id.clone();
+        async move {
+            let b = get_binding(&host, "default", &bid).await;
+            b.spec.status == BindingStatus::Degraded
+                && b.last_error
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("uxc#517"))
+        }
+    })
+    .await;
+    let b2_bid = b2.spec.binding_id.clone();
+    let diag_rows = host
+        .with_inbox(move |store| store.mcp_subscription_diagnostic_rows("default", Some(&b2_bid)))
+        .await
+        .unwrap();
+    assert_eq!(diag_rows.len(), 1);
+    assert_eq!(
+        diag_rows[0].failure_kind, None,
+        "single-stream stdio wait must not be misclassified as InvalidConfiguration"
+    );
+    let snap_waiting = host.inner.mcp_host.server_host.snapshot();
+    assert_eq!(snap_waiting.active_instances.len(), 1);
+    assert_eq!(snap_waiting.active_instances[0].ref_count, 2);
+    assert_eq!(snap_waiting.total_connects, 1);
+
+    // Release Binding 1 -> Binding 2 must wake up and take over immediately on the SAME PID!
+    cancel1.cancel();
+    w1.await.unwrap();
+
+    wait_until_async(Duration::from_secs(10), || {
+        let host = host.clone();
+        let bid = b2.spec.binding_id.clone();
+        async move {
+            let b = get_binding(&host, "default", &bid).await;
+            b.spec.status == BindingStatus::Active
+                && b.remote_checkpoint.as_deref() == Some("cur-2")
+        }
+    })
+    .await;
+
+    let log_raw = std::fs::read_to_string(&log_path).unwrap();
+    let records: Vec<Value> = log_raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    let pids: std::collections::BTreeSet<i64> =
+        records.iter().filter_map(|r| r["pid"].as_i64()).collect();
+    assert_eq!(
+        pids.len(),
+        1,
+        "Binding 2 must recover onto the exact same stdio process once Binding 1 releases"
+    );
+    assert_eq!(entry_count(&host, "default", &b2.spec.binding_id).await, 1);
+
+    cancel2.cancel();
+    w2.await.unwrap();
+    let snap_final = host.inner.mcp_host.server_host.snapshot();
+    assert!(snap_final.active_instances.is_empty());
+    assert_eq!(snap_final.total_connects, 1);
+    assert_eq!(snap_final.total_closes, 1);
+}

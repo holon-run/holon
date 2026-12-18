@@ -174,6 +174,12 @@ pub trait MultiplexedEventConnection: Send + Sync {
         &self,
         params: StreamEventsParams,
     ) -> Result<Box<dyn EventStreamReader>, EventTransportError>;
+    /// Optional notification fired when a single-stream transport slot becomes
+    /// available again (or transitions to broken/closed). Defaults to pending
+    /// forever for multiplexed transports.
+    async fn wait_slot_available(&self) {
+        std::future::pending::<()>().await;
+    }
     async fn close(&self) -> Result<(), EventTransportError>;
 }
 
@@ -937,20 +943,29 @@ fn spawn_bounded_stream_pump(
                 item = reader.next() => item,
             };
             match next {
-                Ok(Some(msg)) => match tx.try_send(msg) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        pump_state.set_exit(StreamExitReason::Overflow);
-                        let _ = reader.cancel().await;
-                        return;
+                Ok(Some(msg)) => {
+                    let is_terminated = matches!(msg, EventStreamMessage::Terminated);
+                    match tx.try_send(msg) {
+                        Ok(()) => {
+                            if is_terminated {
+                                let _ = reader.cancel().await;
+                                return;
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            pump_state.set_exit(StreamExitReason::Overflow);
+                            let _ = reader.cancel().await;
+                            return;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            let _ = reader.cancel().await;
+                            return;
+                        }
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        let _ = reader.cancel().await;
-                        return;
-                    }
-                },
+                }
                 Ok(None) => {
                     pump_state.set_exit(StreamExitReason::Eof);
+                    let _ = reader.cancel().await;
                     return;
                 }
                 Err(StreamReadError::StreamOverflow) => {
@@ -975,6 +990,7 @@ fn spawn_bounded_stream_pump(
                 }
                 Err(StreamReadError::ConnectionLost { summary, kind }) => {
                     pump_state.set_exit(StreamExitReason::ConnectionLost { summary, kind });
+                    let _ = reader.cancel().await;
                     return;
                 }
             }
@@ -1270,10 +1286,40 @@ pub(super) async fn run_hosted_stream_worker(
                         &binding_id,
                         generation,
                         &msg,
-                        Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                        None,
                     )
                     .await;
-                    break 'instance_loop HostLoopAction::Stop;
+                    let ttl_sleep = sleep_until_expiry(sub_cfg.expires_at);
+                    tokio::pin!(ttl_sleep);
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            break 'instance_loop HostLoopAction::Stop;
+                        }
+                        _ = connected.epoch_cancel.cancelled() => {
+                            continue 'instance_loop;
+                        }
+                        _ = &mut ttl_sleep => {
+                            retire_subscription(
+                                &host,
+                                &owner_agent_id,
+                                &binding_id,
+                                generation,
+                                Some(BindingStopReason::Expired),
+                                None,
+                            )
+                            .await;
+                            break 'instance_loop HostLoopAction::Stop;
+                        }
+                        _ = connected.conn.wait_slot_available() => {
+                            stream_backoff = tuning.initial_restart_backoff;
+                            continue 'instance_loop;
+                        }
+                        _ = tokio::time::sleep(stream_backoff) => {
+                            stream_backoff = (stream_backoff * 2).min(tuning.max_restart_backoff);
+                            continue 'instance_loop;
+                        }
+                    }
                 }
                 Err(EventTransportError::StreamRejected {
                     summary,

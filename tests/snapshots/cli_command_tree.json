@@ -1201,7 +1201,8 @@
         "default_value": null,
         "possible_values": [
           "poll",
-          "stream"
+          "stream",
+          "push"
         ],
         "required": false
       },

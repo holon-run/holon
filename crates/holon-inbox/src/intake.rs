@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 struct ExpectedBinding<'a> {
     checkpoint: Option<Option<&'a str>>,
     config: &'a serde_json::Value,
+    stale_error: &'static str,
 }
 
 impl InboxStore {
@@ -79,6 +80,7 @@ impl InboxStore {
             Some(ExpectedBinding {
                 checkpoint: None,
                 config: expected_config,
+                stale_error: "stale stream batch",
             }),
             now,
         )
@@ -134,6 +136,7 @@ impl InboxStore {
         let expected = expected.map(|(checkpoint, config)| ExpectedBinding {
             checkpoint: Some(checkpoint),
             config,
+            stale_error: "stale poll request",
         });
         self.ingest_batch_inner(
             scope,
@@ -165,7 +168,7 @@ impl InboxStore {
                 .checkpoint
                 .is_some_and(|cp| binding.remote_checkpoint.as_deref() != cp);
             if checkpoint_mismatch || &binding.spec.config != expected.config {
-                return Err(InboxError::Invalid("stale poll request"));
+                return Err(InboxError::Invalid(expected.stale_error));
             }
         }
         let allowed = match binding.spec.status {

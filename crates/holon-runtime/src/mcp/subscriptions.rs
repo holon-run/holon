@@ -1630,7 +1630,10 @@ async fn commit_mcp_items(
                 | InboxError::Invalid("stream worker cancelled"),
             ) => Err(CommitError::StopWorker),
             Some(InboxError::Invalid(
-                "poll identity changed" | "stream identity changed" | "stale poll request",
+                "poll identity changed"
+                | "stream identity changed"
+                | "stale poll request"
+                | "stale stream batch",
             )) => Err(CommitError::IdentityChanged),
             Some(InboxError::Backpressure(_)) => Err(CommitError::Retryable),
             _ => {
