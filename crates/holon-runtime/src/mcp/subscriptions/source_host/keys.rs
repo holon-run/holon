@@ -170,19 +170,24 @@ pub(crate) fn is_official_github_npm_runner_launch(program: &str, args: &[String
         _ => return false,
     };
     let mut specs: Vec<&str> = Vec::new();
+    let mut has_positional_target = false;
     let mut idx = 0;
     while idx < tail.len() {
         let arg = tail[idx].as_str();
         if arg == "--" {
-            // `npm exec -- @holon-run/agentinbox-plugin-github` passes the package after `--`.
-            if specs.is_empty() {
-                let Some(next) = tail.get(idx + 1) else {
-                    return false;
-                };
-                specs.push(next.as_str());
-            } else if let Some(cmd) = tail.get(idx + 1) {
-                if !is_official_github_runner_command(cmd) {
-                    return false;
+            // Everything after `--` is forwarded to the package binary rather than
+            // parsed as runner flags. When no positional target was seen before `--`,
+            // the first token after `--` is the package spec (or command under `-p`).
+            if !has_positional_target {
+                if specs.is_empty() {
+                    let Some(next) = tail.get(idx + 1) else {
+                        return false;
+                    };
+                    specs.push(next.as_str());
+                } else if let Some(cmd) = tail.get(idx + 1) {
+                    if !is_official_github_runner_command(cmd) {
+                        return false;
+                    }
                 }
             }
             break;
@@ -208,16 +213,19 @@ pub(crate) fn is_official_github_npm_runner_launch(program: &str, args: &[String
             continue;
         }
         if arg.starts_with('-') {
-            // Reject all unallowlisted runner flags (including `-c`/`--call=...`,
-            // `--registry`, `--userconfig`, `--globalconfig`, `--prefix`, `--cache`).
+            // Reject all unallowlisted runner flags before `--`, including after the
+            // positional package/command (for example `npm exec pkg --registry=...`).
             return false;
         }
-        if specs.is_empty() {
-            specs.push(arg);
-        } else if !is_official_github_runner_command(arg) {
-            return false;
+        if !has_positional_target {
+            if specs.is_empty() {
+                specs.push(arg);
+            } else if !is_official_github_runner_command(arg) {
+                return false;
+            }
+            has_positional_target = true;
         }
-        break;
+        idx += 1;
     }
     !specs.is_empty() && specs.iter().all(|spec| is_official_github_npm_spec(spec))
 }

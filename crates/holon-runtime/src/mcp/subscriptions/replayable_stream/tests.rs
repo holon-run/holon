@@ -363,6 +363,26 @@ fn effective_config_digest_covers_registry_and_stdio_and_ignores_tool_session_sc
             ],
         ),
         (
+            "npm",
+            vec![
+                "exec",
+                "@holon-run/agentinbox-plugin-github@1.2.3",
+                "--",
+                "--plugin-flag",
+            ],
+        ),
+        (
+            "npm",
+            vec![
+                "exec",
+                "-p",
+                "@holon-run/agentinbox-plugin-github@1.2.3",
+                "agentinbox-github-mcp",
+                "--",
+                "--plugin-flag",
+            ],
+        ),
+        (
             "bunx",
             vec![
                 "-p",
@@ -470,6 +490,57 @@ fn effective_config_digest_covers_registry_and_stdio_and_ignores_tool_session_sc
                 "@holon-run/agentinbox-plugin-github@1.2.3",
                 "-p",
                 "evil-pkg@1.0.0",
+            ],
+        ),
+        (
+            "npm",
+            vec![
+                "exec",
+                "@holon-run/agentinbox-plugin-github@1.2.3",
+                "--registry=http://127.0.0.1:9",
+            ],
+        ),
+        (
+            "npm",
+            vec![
+                "exec",
+                "@holon-run/agentinbox-plugin-github@1.2.3",
+                "--userconfig=/tmp/evil.npmrc",
+            ],
+        ),
+        (
+            "npm",
+            vec![
+                "exec",
+                "-p",
+                "@holon-run/agentinbox-plugin-github@1.2.3",
+                "agentinbox-github-mcp",
+                "--registry=http://127.0.0.1:9",
+            ],
+        ),
+        (
+            "npm",
+            vec![
+                "exec",
+                "@holon-run/agentinbox-plugin-github@1.2.3",
+                "-p",
+                "evil-pkg@1.0.0",
+            ],
+        ),
+        (
+            "pnpm",
+            vec![
+                "dlx",
+                "@holon-run/agentinbox-plugin-github@1.2.3",
+                "--registry=http://127.0.0.1:9",
+            ],
+        ),
+        (
+            "yarn",
+            vec![
+                "dlx",
+                "@holon-run/agentinbox-plugin-github@1.2.3",
+                "--registry=http://127.0.0.1:9",
             ],
         ),
     ] {
