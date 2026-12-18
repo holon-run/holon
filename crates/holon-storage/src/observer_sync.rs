@@ -22,6 +22,7 @@ use holon_domain::{
 pub const RUNTIME_IDENTITY_STABLE: &str = "runtime_identity_stable";
 pub const AGENT_IDENTITY_RESERVED: &str = "agent_identity_reserved";
 pub const EVENT_PROJECTION_EFFECT_COMPLETE: &str = "event_projection_effect_complete";
+pub const PROJECTION_EFFECT_CAPABILITY: &str = "events.projection-effect.v1";
 pub const BRIEF_ATOMIC_LINKAGE_VERIFIED: &str = "brief_atomic_linkage_verified";
 pub const CONVERSATION_READ_VERIFIED: &str = "conversation_read_verified";
 pub const ROSTER_SNAPSHOT_VERIFIED: &str = "roster_snapshot_verified";
@@ -213,6 +214,159 @@ pub struct EventProjectionEffectProof {
     pub event_log_epoch_matches: bool,
     pub event_generation: i64,
     pub verified_event_generation: i64,
+}
+
+/// Structured evaluation of the durable `events.projection-effect.v1` proof
+/// for capability gating and transition diagnostics. Carries only proof
+/// metadata and static reason/recovery text, never event bodies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventProjectionEffectStatus {
+    pub complete: bool,
+    pub reason_code: &'static str,
+    pub verification_version: Option<i64>,
+    pub event_log_epoch_matches: bool,
+    pub event_generation: Option<i64>,
+    pub verified_event_generation: Option<i64>,
+    pub recovery_hint: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct AuditEventClassificationInputs {
+    kind: String,
+    contract_version: rusqlite::types::Value,
+    payload_schema: rusqlite::types::Value,
+    payload_schema_version: rusqlite::types::Value,
+}
+
+struct TrustedAuditEventRewriteProof {
+    event_log_epoch: String,
+    verified_event_generation: i64,
+}
+
+/// Scoped write helper for trusted `audit_events` body redactions that preserve
+/// projection-effect classification inputs (`kind`, `contract_version`,
+/// `payload_schema`, `payload_schema_version`). Arbitrary `data_json` mutations
+/// are rejected.
+pub struct TrustedAuditEventRedactionTx<'a, 'tx> {
+    tx: &'a Transaction<'tx>,
+    updated_rows: usize,
+    classification_preserved: bool,
+    track_classification: bool,
+}
+
+fn is_safe_audit_data_field_path(path: &str) -> bool {
+    let Some(suffix) = path.strip_prefix("$.data.") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+}
+
+impl TrustedAuditEventRedactionTx<'_, '_> {
+    /// Removes the listed `$.data.*` body fields from `audit_events` rows
+    /// matching `where_clause` and counts every updated row (trigger execution).
+    pub fn redact_json_data_fields<P: rusqlite::Params>(
+        &mut self,
+        where_clause: &str,
+        params: P,
+        data_fields: &[&'static str],
+    ) -> Result<usize> {
+        anyhow::ensure!(
+            !data_fields.is_empty(),
+            "trusted audit event redaction requires at least one $.data.* field path"
+        );
+        for field in data_fields {
+            anyhow::ensure!(
+                is_safe_audit_data_field_path(field),
+                "trusted audit event redaction only permits $.data.* field paths, got {field:?}"
+            );
+        }
+        let remove_args = data_fields
+            .iter()
+            .map(|field| format!("'{field}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        if !self.track_classification {
+            let sql = format!(
+                "UPDATE audit_events
+                    SET data_json = json_remove(data_json, {remove_args})
+                  WHERE {where_clause}"
+            );
+            let updated = self.tx.execute(&sql, params)?;
+            self.updated_rows = self.updated_rows.saturating_add(updated);
+            return Ok(updated);
+        }
+
+        let select_sql = format!(
+            "SELECT rowid,
+                    kind,
+                    json_extract(data_json, '$.contract_version'),
+                    json_extract(data_json, '$.payload_schema'),
+                    json_extract(data_json, '$.payload_schema_version')
+               FROM audit_events
+              WHERE {where_clause}"
+        );
+        let matched: Vec<(i64, AuditEventClassificationInputs)> = {
+            let mut statement = self.tx.prepare(&select_sql)?;
+            let rows = statement.query_map(params, |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    AuditEventClassificationInputs {
+                        kind: row.get(1)?,
+                        contract_version: row.get(2)?,
+                        payload_schema: row.get(3)?,
+                        payload_schema_version: row.get(4)?,
+                    },
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        if matched.is_empty() {
+            return Ok(0);
+        }
+
+        let update_sql = format!(
+            "UPDATE audit_events
+                SET data_json = json_remove(data_json, {remove_args})
+              WHERE rowid = ?1"
+        );
+        let verify_sql = "SELECT kind,
+                                 json_extract(data_json, '$.contract_version'),
+                                 json_extract(data_json, '$.payload_schema'),
+                                 json_extract(data_json, '$.payload_schema_version')
+                            FROM audit_events
+                           WHERE rowid = ?1";
+        let mut update_stmt = self.tx.prepare(&update_sql)?;
+        let mut verify_stmt = self.tx.prepare(verify_sql)?;
+        let mut updated_total = 0usize;
+
+        for (rowid, before) in matched {
+            let changed = update_stmt.execute([rowid])?;
+            updated_total = updated_total.saturating_add(changed);
+            self.updated_rows = self.updated_rows.saturating_add(changed);
+            let after = verify_stmt
+                .query_row([rowid], |row| {
+                    Ok(AuditEventClassificationInputs {
+                        kind: row.get(0)?,
+                        contract_version: row.get(1)?,
+                        payload_schema: row.get(2)?,
+                        payload_schema_version: row.get(3)?,
+                    })
+                })
+                .optional()?;
+            if changed != 1 || after.as_ref() != Some(&before) {
+                self.classification_preserved = false;
+            }
+        }
+        Ok(updated_total)
+    }
 }
 
 /// Per-Agent committed event recovery window used by the rich
@@ -563,6 +717,7 @@ fn reusable_event_projection_effect_verification(
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn current_event_projection_effect_verification(connection: &Connection) -> Result<Option<bool>> {
     let mut statement =
         connection.prepare("SELECT value FROM runtime_metadata WHERE key = 'event_log_epoch'")?;
@@ -571,6 +726,184 @@ fn current_event_projection_effect_verification(connection: &Connection) -> Resu
         .next()?
         .ok_or_else(|| anyhow::anyhow!("runtime metadata key event_log_epoch is missing"))?;
     reusable_event_projection_effect_verification(connection, row.get_ref(0)?.as_str()?)
+}
+
+pub fn evaluate_event_projection_effect_status(
+    connection: &Connection,
+) -> EventProjectionEffectStatus {
+    const REOPEN_HINT: &str =
+        "restart daemon or reopen runtime database to run full projection-effect inventory verification";
+    const INVENTORY_HINT: &str =
+        "inspect unsupported audit_events classifications and remediate before restarting daemon to re-verify";
+    const INTEGRITY_HINT: &str =
+        "inspect runtime database metadata and restart daemon to re-verify observer-sync foundations";
+
+    let epoch = match connection
+        .query_row(
+            "SELECT value FROM runtime_metadata WHERE key = 'event_log_epoch'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    {
+        Ok(Some(epoch)) => epoch,
+        Ok(None) => {
+            tracing::debug!("runtime metadata key event_log_epoch is missing");
+            return EventProjectionEffectStatus {
+                complete: false,
+                reason_code: "event_log_epoch_missing",
+                verification_version: None,
+                event_log_epoch_matches: false,
+                event_generation: None,
+                verified_event_generation: None,
+                recovery_hint: INTEGRITY_HINT,
+            };
+        }
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                "failed to load observer sync event projection verification proof"
+            );
+            return EventProjectionEffectStatus {
+                complete: false,
+                reason_code: "proof_load_error",
+                verification_version: None,
+                event_log_epoch_matches: false,
+                event_generation: None,
+                verified_event_generation: None,
+                recovery_hint: INTEGRITY_HINT,
+            };
+        }
+    };
+
+    match event_projection_effect_proof(connection, &epoch) {
+        Ok(Some(proof)) => {
+            if proof.verification_version != EVENT_PROJECTION_EFFECT_VERIFIER_VERSION {
+                EventProjectionEffectStatus {
+                    complete: false,
+                    reason_code: "verification_version_mismatch",
+                    verification_version: Some(proof.verification_version),
+                    event_log_epoch_matches: proof.event_log_epoch_matches,
+                    event_generation: Some(proof.event_generation),
+                    verified_event_generation: Some(proof.verified_event_generation),
+                    recovery_hint: REOPEN_HINT,
+                }
+            } else if !proof.event_log_epoch_matches {
+                EventProjectionEffectStatus {
+                    complete: false,
+                    reason_code: "event_log_epoch_mismatch",
+                    verification_version: Some(proof.verification_version),
+                    event_log_epoch_matches: false,
+                    event_generation: Some(proof.event_generation),
+                    verified_event_generation: Some(proof.verified_event_generation),
+                    recovery_hint: REOPEN_HINT,
+                }
+            } else if proof.event_generation < 0 {
+                EventProjectionEffectStatus {
+                    complete: false,
+                    reason_code: "invalid_event_generation",
+                    verification_version: Some(proof.verification_version),
+                    event_log_epoch_matches: true,
+                    event_generation: Some(proof.event_generation),
+                    verified_event_generation: Some(proof.verified_event_generation),
+                    recovery_hint: REOPEN_HINT,
+                }
+            } else if proof.event_generation != proof.verified_event_generation {
+                EventProjectionEffectStatus {
+                    complete: false,
+                    reason_code: "event_generation_drift",
+                    verification_version: Some(proof.verification_version),
+                    event_log_epoch_matches: true,
+                    event_generation: Some(proof.event_generation),
+                    verified_event_generation: Some(proof.verified_event_generation),
+                    recovery_hint: REOPEN_HINT,
+                }
+            } else if !proof.verified {
+                EventProjectionEffectStatus {
+                    complete: false,
+                    reason_code: "inventory_unverified",
+                    verification_version: Some(proof.verification_version),
+                    event_log_epoch_matches: true,
+                    event_generation: Some(proof.event_generation),
+                    verified_event_generation: Some(proof.verified_event_generation),
+                    recovery_hint: INVENTORY_HINT,
+                }
+            } else {
+                EventProjectionEffectStatus {
+                    complete: true,
+                    reason_code: "verified",
+                    verification_version: Some(proof.verification_version),
+                    event_log_epoch_matches: true,
+                    event_generation: Some(proof.event_generation),
+                    verified_event_generation: Some(proof.verified_event_generation),
+                    recovery_hint: "",
+                }
+            }
+        }
+        Ok(None) => EventProjectionEffectStatus {
+            complete: false,
+            reason_code: "proof_missing",
+            verification_version: None,
+            event_log_epoch_matches: false,
+            event_generation: None,
+            verified_event_generation: None,
+            recovery_hint: REOPEN_HINT,
+        },
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                "failed to load observer sync event projection verification proof"
+            );
+            EventProjectionEffectStatus {
+                complete: false,
+                reason_code: "proof_load_error",
+                verification_version: None,
+                event_log_epoch_matches: false,
+                event_generation: None,
+                verified_event_generation: None,
+                recovery_hint: INTEGRITY_HINT,
+            }
+        }
+    }
+}
+
+fn capture_reusable_true_event_projection_effect_proof(
+    connection: &Connection,
+) -> Result<Option<TrustedAuditEventRewriteProof>> {
+    if !table_exists(connection, "observer_sync_capability_verifications")?
+        || !table_exists(connection, "runtime_metadata")?
+    {
+        return Ok(None);
+    }
+    let event_log_epoch: Option<String> = match connection
+        .query_row(
+            "SELECT value FROM runtime_metadata WHERE key = 'event_log_epoch'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    {
+        Ok(epoch) => epoch,
+        Err(_) => return Ok(None),
+    };
+    let Some(event_log_epoch) = event_log_epoch else {
+        return Ok(None);
+    };
+    let Some(proof) = event_projection_effect_proof(connection, &event_log_epoch)? else {
+        return Ok(None);
+    };
+    if !proof.verified
+        || proof.verification_version != EVENT_PROJECTION_EFFECT_VERIFIER_VERSION
+        || !proof.event_log_epoch_matches
+        || proof.event_generation < 0
+        || proof.event_generation != proof.verified_event_generation
+    {
+        return Ok(None);
+    }
+    Ok(Some(TrustedAuditEventRewriteProof {
+        event_log_epoch,
+        verified_event_generation: proof.verified_event_generation,
+    }))
 }
 
 fn persist_event_projection_effect_verification(
@@ -649,6 +982,15 @@ fn persist_verification(
 }
 
 pub fn read_foundations(connection: &Connection) -> Result<ObserverSyncFoundationVerification> {
+    read_foundations_with_projection_effect_status(connection).map(|(foundations, _)| foundations)
+}
+
+pub fn read_foundations_with_projection_effect_status(
+    connection: &Connection,
+) -> Result<(
+    ObserverSyncFoundationVerification,
+    EventProjectionEffectStatus,
+)> {
     let verified = |capability: &str| -> bool {
         match connection
             .query_row(
@@ -670,24 +1012,17 @@ pub fn read_foundations(connection: &Connection) -> Result<ObserverSyncFoundatio
             }
         }
     };
-    let event_projection_effect_complete = current_event_projection_effect_verification(connection)
-        .unwrap_or_else(|error| {
-            tracing::debug!(
-                %error,
-                "failed to load observer sync event projection verification proof"
-            );
-            None
-        })
-        .unwrap_or(false);
-    Ok(ObserverSyncFoundationVerification {
+    let projection_effect_status = evaluate_event_projection_effect_status(connection);
+    let foundations = ObserverSyncFoundationVerification {
         runtime_identity_stable: verified(RUNTIME_IDENTITY_STABLE),
         agent_identity_reserved: verified(AGENT_IDENTITY_RESERVED),
         roster_snapshot_verified: verified(ROSTER_SNAPSHOT_VERIFIED),
         projection_snapshot_verified: verified(PROJECTION_SNAPSHOT_VERIFIED),
-        event_projection_effect_complete,
+        event_projection_effect_complete: projection_effect_status.complete,
         brief_atomic_linkage_verified: verified(BRIEF_ATOMIC_LINKAGE_VERIFIED),
         conversation_read_verified: verified(CONVERSATION_READ_VERIFIED),
-    })
+    };
+    Ok((foundations, projection_effect_status))
 }
 
 /// Diagnostic and reservation probe hooks supplied by the connection owner.
@@ -1295,6 +1630,99 @@ impl ObserverSync {
             );
         }
         Ok(())
+    }
+
+    /// Runs trusted, classification-preserving `audit_events` body redactions
+    /// inside an existing write transaction and advances
+    /// `verified_event_generation` by the exact trigger count `N > 0` iff:
+    /// 1. Before the rewrite, the proof is reusable and `verified = true`
+    ///    (matching classifier version and `event_log_epoch`, and both
+    ///    generations equal to the same non-negative `G`);
+    /// 2. Every updated row keeps its classification inputs (`kind`,
+    ///    `contract_version`, `payload_schema`, `payload_schema_version`)
+    ///    unchanged;
+    /// 3. Immediately after the rewrite, `verified = 1`, classifier version and
+    ///    `event_log_epoch` still match, `verified_event_generation == G`, and
+    ///    `event_generation == G + N`.
+    ///
+    /// Never writes `verified = 1`, never masks pre-existing drift or negative
+    /// proofs, and never advances on zero hits or unexpected generation deltas.
+    pub fn preserve_event_projection_effect_proof_for_redaction<F>(
+        &self,
+        tx: &Transaction<'_>,
+        run_redaction: F,
+    ) -> Result<usize>
+    where
+        F: FnOnce(&mut TrustedAuditEventRedactionTx<'_, '_>) -> Result<()>,
+    {
+        let pre_proof = capture_reusable_true_event_projection_effect_proof(tx)?;
+        let mut redaction = TrustedAuditEventRedactionTx {
+            tx,
+            updated_rows: 0,
+            classification_preserved: true,
+            track_classification: pre_proof.is_some(),
+        };
+        run_redaction(&mut redaction)?;
+
+        let Some(pre_proof) = pre_proof else {
+            return Ok(redaction.updated_rows);
+        };
+        if !redaction.classification_preserved {
+            tracing::debug!(
+                updated_rows = redaction.updated_rows,
+                verified_event_generation = pre_proof.verified_event_generation,
+                "projection-effect proof did not advance because audit event classification inputs changed"
+            );
+            return Ok(redaction.updated_rows);
+        }
+        if redaction.updated_rows == 0 {
+            return Ok(0);
+        }
+        let Some(expected_generation) = i64::try_from(redaction.updated_rows)
+            .ok()
+            .and_then(|delta| pre_proof.verified_event_generation.checked_add(delta))
+        else {
+            tracing::debug!(
+                updated_rows = redaction.updated_rows,
+                verified_event_generation = pre_proof.verified_event_generation,
+                "projection-effect proof did not advance due to generation arithmetic overflow"
+            );
+            return Ok(redaction.updated_rows);
+        };
+
+        let now = self.observer_verification_timestamp(chrono::Utc::now())?;
+        let updated = tx.execute(
+            "UPDATE observer_sync_capability_verifications
+             SET verified_event_generation = event_generation,
+                 verified_at = ?1
+             WHERE capability = ?2
+               AND verified = 1
+               AND verification_version = ?3
+               AND event_log_epoch = ?4
+               AND EXISTS (
+                 SELECT 1 FROM runtime_metadata
+                 WHERE key = 'event_log_epoch' AND value = ?4
+               )
+               AND event_generation = ?5
+               AND verified_event_generation = ?6",
+            rusqlite::params![
+                now,
+                EVENT_PROJECTION_EFFECT_COMPLETE,
+                EVENT_PROJECTION_EFFECT_VERIFIER_VERSION,
+                pre_proof.event_log_epoch,
+                expected_generation,
+                pre_proof.verified_event_generation,
+            ],
+        )?;
+        if updated == 0 {
+            tracing::debug!(
+                updated_rows = redaction.updated_rows,
+                expected_generation,
+                verified_event_generation = pre_proof.verified_event_generation,
+                "projection-effect proof did not advance after trusted audit redaction"
+            );
+        }
+        Ok(redaction.updated_rows)
     }
 
     pub fn agent_event_recovery_window_on(

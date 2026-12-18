@@ -6,6 +6,7 @@ mod event_epoch;
 mod foundation_errors;
 mod inventory;
 mod projection_members;
+mod redaction_proof;
 mod state_identity;
 
 use crate::tests::{seed_runtime_metadata, write_identity};

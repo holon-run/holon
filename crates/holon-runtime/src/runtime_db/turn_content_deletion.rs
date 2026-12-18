@@ -706,35 +706,47 @@ fn scrub_retained_payloads(
     )?;
     // Audit projections: strip body-bearing fields for this turn's events so
     // replay cannot leak content; diagnostics keep kind, ids, and timestamps.
-    tx.execute(
-        "UPDATE audit_events
-            SET data_json = json_remove(data_json,
-                  '$.data.input', '$.data.text_preview', '$.data.last_assistant_preview',
-                  '$.data.exec_command_cmd', '$.data.exec_command_display',
-                  '$.data.exec_command_batch_items', '$.data.summary', '$.data.error')
-          WHERE agent_id = ?1
-            AND kind = 'tool_executed'
-            AND (json_extract(data_json, '$.data.turn_id') = ?2
-                 OR json_extract(data_json, '$.turn_id') = ?2)",
-        params![agent_id, target.turn_id],
-    )?;
-    tx.execute(
-        "UPDATE audit_events
-            SET data_json = json_remove(data_json,
-                  '$.data.text_preview', '$.data.last_assistant_preview',
-                  '$.data.operator_message')
-          WHERE agent_id = ?1
-            AND kind IN ('operator_interjection_admitted',
-                         'text_only_round_observed',
-                         'turn_local_checkpoint_recorded',
-                         'lineage_retry_exhausted',
-                         'provider_failed_needs_recovery',
-                         'deferred_to_fallback',
-                         'work_item_completion_report_candidate_promoted')
-            AND (json_extract(data_json, '$.data.turn_id') = ?2
-                 OR json_extract(data_json, '$.turn_id') = ?2)",
-        params![agent_id, target.turn_id],
-    )?;
+    // Both redactions touch only `$.data.*` body fields and preserve every
+    // projection-effect classification input, so advance `verified_event_generation`
+    // in the same transaction when a reusable true proof existed beforehand.
+    super::observer_sync::preserve_event_projection_effect_proof_for_redaction(tx, |redaction| {
+        redaction.redact_json_data_fields(
+            "agent_id = ?1
+               AND kind = 'tool_executed'
+               AND (json_extract(data_json, '$.data.turn_id') = ?2
+                    OR json_extract(data_json, '$.turn_id') = ?2)",
+            params![agent_id, target.turn_id],
+            &[
+                "$.data.input",
+                "$.data.text_preview",
+                "$.data.last_assistant_preview",
+                "$.data.exec_command_cmd",
+                "$.data.exec_command_display",
+                "$.data.exec_command_batch_items",
+                "$.data.summary",
+                "$.data.error",
+            ],
+        )?;
+        redaction.redact_json_data_fields(
+            "agent_id = ?1
+               AND kind IN ('operator_interjection_admitted',
+                            'text_only_round_observed',
+                            'turn_local_checkpoint_recorded',
+                            'lineage_retry_exhausted',
+                            'provider_failed_needs_recovery',
+                            'deferred_to_fallback',
+                            'work_item_completion_report_candidate_promoted')
+               AND (json_extract(data_json, '$.data.turn_id') = ?2
+                    OR json_extract(data_json, '$.turn_id') = ?2)",
+            params![agent_id, target.turn_id],
+            &[
+                "$.data.text_preview",
+                "$.data.last_assistant_preview",
+                "$.data.operator_message",
+            ],
+        )?;
+        Ok(())
+    })?;
     Ok(())
 }
 
