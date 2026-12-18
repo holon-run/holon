@@ -505,6 +505,7 @@ pub(super) fn codex_refresh_error(
         Some(ProviderTransportDiagnostics {
             stage: "oauth_refresh".into(),
             streaming: None,
+            response_stream_started: Some(false),
             provider: Some(provider.into()),
             model_ref: None,
             url: None,

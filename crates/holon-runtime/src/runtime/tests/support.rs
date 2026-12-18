@@ -2259,6 +2259,7 @@ impl AgentProvider for FailingTimelineProvider {
                     transport_diagnostics: Some(ProviderTransportDiagnostics {
                         stage: "request_send".into(),
                         streaming: None,
+                        response_stream_started: Some(false),
                         provider: Some("openai".into()),
                         model_ref: Some("openai/gpt-5.4".into()),
                         url: Some(
@@ -2434,6 +2435,7 @@ impl AgentProvider for RecoveringContextLengthProvider {
             let diagnostics = ProviderTransportDiagnostics {
                 stage: "response_status".into(),
                 streaming: Some(false),
+                response_stream_started: Some(false),
                 provider: Some("test".into()),
                 model_ref: Some("test/model".into()),
                 url: None,

@@ -44,7 +44,7 @@ fn is_pre_output_context_rejection(error: &anyhow::Error) -> bool {
         && provider_transport_diagnostics(error).is_some_and(|diagnostics| {
             diagnostics.stage == "response_status"
                 && diagnostics.status == Some(400)
-                && diagnostics.streaming == Some(false)
+                && diagnostics.response_stream_started == Some(false)
         })
         && provider_error_token_usage(error).is_none_or(|usage| usage.output_tokens == 0)
         && provider_error_normalized_token_usage(error).is_none_or(|usage| {

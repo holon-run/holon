@@ -43,6 +43,7 @@ pub struct TurnRoundRecord {
     pub tool_results: Vec<ToolResultBlock>,
     pub tool_result_envelopes: Vec<ToolResultEnvelope>,
     pub follow_up_user_texts: Vec<String>,
+    pub runtime_control_texts: Vec<String>,
     pub estimated_tokens: usize,
 }
 
@@ -51,10 +52,11 @@ pub fn append_follow_up_user_texts(round: &mut TurnRoundRecord, texts: Vec<Strin
         return;
     }
     round.follow_up_user_texts.extend(texts);
-    round.estimated_tokens = build_round_estimated_tokens(
+    round.estimated_tokens = build_round_estimated_tokens_with_controls(
         &round.assistant_blocks,
         &round.tool_results,
         &round.follow_up_user_texts,
+        &round.runtime_control_texts,
     );
 }
 
@@ -68,8 +70,9 @@ pub fn build_checkpoint_resume_round(
     TurnRoundRecord {
         inference_time: Some(inference_time),
         round,
-        estimated_tokens: build_round_estimated_tokens(
+        estimated_tokens: build_round_estimated_tokens_with_controls(
             &assistant_blocks,
+            &[],
             &[],
             std::slice::from_ref(&continuation_text),
         ),
@@ -78,7 +81,8 @@ pub fn build_checkpoint_resume_round(
         tool_calls: Vec::new(),
         tool_results: Vec::new(),
         tool_result_envelopes: Vec::new(),
-        follow_up_user_texts: vec![continuation_text],
+        follow_up_user_texts: Vec::new(),
+        runtime_control_texts: vec![continuation_text],
     }
 }
 fn tool_result_invalidates_checkpoint_anchor(envelope: &ToolResultEnvelope) -> bool {
@@ -280,6 +284,20 @@ pub fn build_round_estimated_tokens(
     tool_results: &[ToolResultBlock],
     follow_up_user_texts: &[String],
 ) -> usize {
+    build_round_estimated_tokens_with_controls(
+        assistant_blocks,
+        tool_results,
+        follow_up_user_texts,
+        &[],
+    )
+}
+
+pub fn build_round_estimated_tokens_with_controls(
+    assistant_blocks: &[ModelBlock],
+    tool_results: &[ToolResultBlock],
+    follow_up_user_texts: &[String],
+    runtime_control_texts: &[String],
+) -> usize {
     assistant_blocks
         .iter()
         .map(estimate_model_block_tokens)
@@ -292,6 +310,12 @@ pub fn build_round_estimated_tokens(
         )
         .saturating_add(
             follow_up_user_texts
+                .iter()
+                .map(|text| estimate_text_tokens(text))
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            runtime_control_texts
                 .iter()
                 .map(|text| estimate_text_tokens(text))
                 .sum::<usize>(),
@@ -375,6 +399,13 @@ fn exact_round_messages(round: &TurnRoundRecord) -> Vec<ConversationMessage> {
     }
     messages.extend(
         round
+            .runtime_control_texts
+            .iter()
+            .cloned()
+            .map(ConversationMessage::UserText),
+    );
+    messages.extend(
+        round
             .follow_up_user_texts
             .iter()
             .cloned()
@@ -436,7 +467,7 @@ struct RecoverableValueBudget {
     remaining_nodes: usize,
 }
 
-fn truncate_receipt_text(value: &str, max_chars: usize) -> String {
+pub(super) fn truncate_receipt_text(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
         return value.to_string();
     }
@@ -579,11 +610,12 @@ fn count_artifact_refs(value: &Value) -> usize {
     refs.len()
 }
 
-fn find_output_ref(value: &Value) -> Option<&str> {
+pub(super) fn find_output_ref(value: &Value) -> Option<&str> {
     match value {
         Value::Object(map) => map
             .get("output_ref")
             .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
             .or_else(|| map.values().find_map(find_output_ref)),
         Value::Array(values) => values.iter().find_map(find_output_ref),
         _ => None,
@@ -646,6 +678,13 @@ fn compacted_round_messages(
     }
     messages.extend(
         round
+            .runtime_control_texts
+            .iter()
+            .cloned()
+            .map(ConversationMessage::UserText),
+    );
+    messages.extend(
+        round
             .follow_up_user_texts
             .iter()
             .cloned()
@@ -685,6 +724,13 @@ fn degraded_round_messages(
         .saturating_sub(
             round
                 .follow_up_user_texts
+                .iter()
+                .map(|text| estimate_text_tokens(text))
+                .sum::<usize>(),
+        )
+        .saturating_sub(
+            round
+                .runtime_control_texts
                 .iter()
                 .map(|text| estimate_text_tokens(text))
                 .sum::<usize>(),
@@ -760,6 +806,13 @@ fn degraded_round_messages(
         );
     }
 
+    messages.extend(
+        round
+            .runtime_control_texts
+            .iter()
+            .cloned()
+            .map(ConversationMessage::UserText),
+    );
     messages.extend(
         round
             .follow_up_user_texts
@@ -1094,10 +1147,11 @@ pub fn build_turn_local_projection_with_budget(
             .saturating_add(round_stats.preserved_artifact_refs);
         tool_bounded_conversation.extend(messages);
     }
+    let mut tool_bounded_estimated_tokens = None;
     if tool_bounded_projection_available {
         push_inference_time_message(&mut tool_bounded_conversation, current_time);
-        let tool_bounded_estimated_tokens =
-            estimate_projection_tokens(prompt_frame, &tool_bounded_conversation);
+        let bounded_tokens = estimate_projection_tokens(prompt_frame, &tool_bounded_conversation);
+        tool_bounded_estimated_tokens = Some(bounded_tokens);
         let soft_input_estimate = estimate_input(
             ProjectionInputEstimate::new(prompt_frame, &tool_bounded_conversation, available_tools),
             tool_bounded_stats.compacted_tool_results > 0,
@@ -1111,7 +1165,7 @@ pub fn build_turn_local_projection_with_budget(
                     exact_tail_rounds: rounds.len(),
                     degraded_rounds: 0,
                     pre_compaction_estimated_tokens: exact_estimated_tokens,
-                    projected_estimated_tokens: tool_bounded_estimated_tokens,
+                    projected_estimated_tokens: bounded_tokens,
                     prompt_budget_estimated_tokens: request_prompt_budget,
                     compaction_trigger_estimated_tokens: compaction_trigger_budget,
                     keep_recent_estimated_tokens: keep_recent_budget,
@@ -1163,17 +1217,45 @@ pub fn build_turn_local_projection_with_budget(
         return outcome;
     }
 
-    // A round recap cannot reduce a single-round history. When the exact
-    // projection still fits the hard request budget, preserve it rather than
-    // issuing a checkpoint request with no compacted prefix.
-    if rounds.len() < 2
-        && tool_bounded_projection_available
-        && exact_estimated_tokens <= hard_effective_budget_estimated_tokens
-    {
-        return TurnLocalProjectionOutcome::Projection(TurnLocalProjection {
-            conversation: exact_conversation,
-            compaction: None,
-        });
+    // A round recap cannot reduce a single-round history. When the tool-bounded
+    // projection fits the hard request budget, return it so Tier-0 tool output
+    // limits are still enforced rather than bypassing back to exact_conversation.
+    if rounds.len() < 2 && tool_bounded_projection_available {
+        let projected_estimated_tokens =
+            tool_bounded_estimated_tokens.expect("tool-bounded projection tokens were computed");
+        if projected_estimated_tokens <= hard_effective_budget_estimated_tokens {
+            let compaction = (tool_bounded_stats.compacted_tool_results > 0).then_some(
+                TurnLocalCompactionStats {
+                    trigger_reason: "tool_output_budget_exceeded",
+                    compacted_rounds: 0,
+                    exact_tail_rounds: rounds.len(),
+                    degraded_rounds: 0,
+                    pre_compaction_estimated_tokens: exact_estimated_tokens,
+                    projected_estimated_tokens,
+                    prompt_budget_estimated_tokens: request_prompt_budget,
+                    compaction_trigger_estimated_tokens: compaction_trigger_budget,
+                    keep_recent_estimated_tokens: keep_recent_budget,
+                    tool_output_budget_estimated_tokens: tool_output_budget,
+                    effective_budget_estimated_tokens: hard_effective_budget_estimated_tokens,
+                    tool_overhead_estimated_tokens,
+                    compacted_tool_results: tool_bounded_stats.compacted_tool_results,
+                    preserved_artifact_refs: tool_bounded_stats.preserved_artifact_refs,
+                    trigger_budget_fallback_applied,
+                    strict_fallback_applied: false,
+                    checkpoint_request_id: None,
+                    checkpoint_mode: None,
+                    checkpoint_anchor_generation: None,
+                    checkpoint_base_round: None,
+                    previous_checkpoint_round: None,
+                    anchor_changed_since_checkpoint: false,
+                    last_round_degraded: false,
+                },
+            );
+            return TurnLocalProjectionOutcome::Projection(TurnLocalProjection {
+                conversation: tool_bounded_conversation,
+                compaction,
+            });
+        }
     }
 
     let minimum_exact_round_estimated_tokens =
@@ -1361,9 +1443,9 @@ pub fn build_turn_local_projection_with_budget(
                 }
             })
             .sum::<usize>();
-        let can_include_checkpoint = exact_tail
-            .iter()
-            .all(|round| round.follow_up_user_texts.is_empty());
+        let can_include_checkpoint = exact_tail.iter().all(|round| {
+            round.follow_up_user_texts.is_empty() && round.runtime_control_texts.is_empty()
+        });
         let checkpoint_request = checkpoint_state
             .filter(|_| can_include_checkpoint)
             .map(|state| build_turn_local_checkpoint_request(state, checkpoint_request_id.clone()));

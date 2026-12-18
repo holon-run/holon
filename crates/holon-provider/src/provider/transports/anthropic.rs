@@ -445,6 +445,7 @@ fn context_budget_overflow_error(
     let diagnostics = ProviderTransportDiagnostics {
         stage: "request_preflight".to_string(),
         streaming: None,
+        response_stream_started: Some(false),
         provider: Some(route_provider.to_string()),
         model_ref: Some(model_ref.to_string()),
         url: Some(sanitize_transport_url(url)),
@@ -573,25 +574,12 @@ impl AnthropicProvider {
             rolling_cache_marker,
         })
     }
-}
 
-#[async_trait]
-impl AgentProvider for AnthropicProvider {
-    fn transport_id(&self) -> Option<&'static str> {
-        Some("anthropic_messages")
-    }
-
-    fn quota_identity(&self) -> Option<crate::provider::ProviderQuotaIdentity> {
-        self.quota_identity.clone()
-    }
-
-    async fn complete_turn(
+    fn prepare_request_payload_with_optional_image_fallback(
         &self,
-        mut request: ProviderTurnRequest,
-    ) -> Result<ProviderTurnResponse> {
-        self.request_headers
-            .require_session(request.provider_session_id.as_ref())?;
-        let mut prepared = self.prepare_request_payload(&request)?;
+        request: &ProviderTurnRequest,
+    ) -> Result<(PreparedAnthropicRequest, Option<ContextBudget>)> {
+        let mut prepared = self.prepare_request_payload(request)?;
         let mut overflow = estimate_context_budget(
             self.context_window_tokens,
             prepared.effective_output_tokens,
@@ -610,7 +598,8 @@ impl AgentProvider for AnthropicProvider {
                 )
             });
             if let Some(index) = first_optional_image {
-                request.conversation.retain(|message| {
+                let mut trimmed = request.clone();
+                trimmed.conversation.retain(|message| {
                     !matches!(
                         message,
                         ConversationMessage::UserImage {
@@ -621,18 +610,18 @@ impl AgentProvider for AnthropicProvider {
                 });
                 // Replace the first omitted image without moving the dynamic time
                 // tail or introducing a new rolling cache breakpoint.
-                request.conversation.insert(
-                            index,
-                            ConversationMessage::UserBlocks(vec![PromptContentBlock {
-                                text: "Historical original images were omitted to fit the context budget. \
-                                       Use prior textual observations only if present in this context; \
-                                       request ViewImage explicitly if image details need inspection."
-                                    .to_string(),
-                                stability: PromptStability::TurnScoped,
-                                cache_breakpoint: false,
-                            }]),
-                        );
-                prepared = self.prepare_request_payload(&request)?;
+                trimmed.conversation.insert(
+                    index,
+                    ConversationMessage::UserBlocks(vec![PromptContentBlock {
+                        text: "Historical original images were omitted to fit the context budget. \
+                               Use prior textual observations only if present in this context; \
+                               request ViewImage explicitly if image details need inspection."
+                            .to_string(),
+                        stability: PromptStability::TurnScoped,
+                        cache_breakpoint: false,
+                    }]),
+                );
+                prepared = self.prepare_request_payload(&trimmed)?;
                 overflow = estimate_context_budget(
                     self.context_window_tokens,
                     prepared.effective_output_tokens,
@@ -642,6 +631,53 @@ impl AgentProvider for AnthropicProvider {
                 .filter(|budget| budget.overflow_tokens() > 0);
             }
         }
+        Ok((prepared, overflow))
+    }
+}
+
+#[async_trait]
+impl AgentProvider for AnthropicProvider {
+    fn transport_id(&self) -> Option<&'static str> {
+        Some("anthropic_messages")
+    }
+
+    fn quota_identity(&self) -> Option<crate::provider::ProviderQuotaIdentity> {
+        self.quota_identity.clone()
+    }
+
+    fn preview_context_retry(
+        &self,
+        previous: &ProviderTurnRequest,
+        candidate: &ProviderTurnRequest,
+    ) -> Option<crate::provider::ContextRetryPreview> {
+        if self.context_window_tokens.is_none() {
+            return None;
+        }
+        for request in [previous, candidate] {
+            self.request_headers
+                .require_session(request.provider_session_id.as_ref())
+                .ok()?;
+        }
+        let (previous_prepared, _) = self
+            .prepare_request_payload_with_optional_image_fallback(previous)
+            .ok()?;
+        let (candidate_prepared, _) = self
+            .prepare_request_payload_with_optional_image_fallback(candidate)
+            .ok()?;
+        crate::provider::budget::preview_context_retry(
+            self.context_window_tokens,
+            self.max_output_tokens,
+            &previous_prepared.payload,
+            &candidate_prepared.payload,
+            &["max_tokens"],
+        )
+    }
+
+    async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        self.request_headers
+            .require_session(request.provider_session_id.as_ref())?;
+        let (prepared, overflow) =
+            self.prepare_request_payload_with_optional_image_fallback(&request)?;
         // Accept both origin-style bases and version-prefix bases from
         // persisted compatible-provider configurations.
         let url = if self.base_url.ends_with("/v1") {
@@ -755,7 +791,10 @@ impl AgentProvider for AnthropicProvider {
                 url.as_str(),
                 request_trace.as_ref(),
             )
-            .await?
+            .await
+            .map_err(|error| {
+                crate::provider::retry::set_provider_transport_response_stream_started(error, true)
+            })?
         } else {
             read_anthropic_json_response(
                 response,
@@ -764,7 +803,10 @@ impl AgentProvider for AnthropicProvider {
                 url.as_str(),
                 request_trace.as_ref(),
             )
-            .await?
+            .await
+            .map_err(|error| {
+                crate::provider::retry::set_provider_transport_response_stream_started(error, false)
+            })?
         };
         let response_body_completed_at = chrono::Utc::now();
         let mut response = anthropic_messages_response_to_turn_response(
