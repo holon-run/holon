@@ -2078,6 +2078,22 @@ async fn initial_input_delivery_protects_deleting_pruning_canonical_race_and_bou
 #[tokio::test]
 async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_denials(
 ) -> Result<()> {
+    // Construct the multi-case future outside this polling frame: `Box::pin`
+    // executed directly in an async poll still reserves the large future's
+    // stack slot for the whole await, while the deep spawn-worktree and
+    // deletion chains below need that stack on the test thread.
+    boxed_list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_denials_body()
+        .await
+}
+
+#[inline(never)]
+fn boxed_list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_denials_body(
+) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>>>> {
+    Box::pin(list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_denials_body())
+}
+
+async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_denials_body(
+) -> Result<()> {
     use crate::host::SpawnChildFaultForTest;
     use crate::tool::tool_error_from_anyhow;
 
@@ -2176,6 +2192,21 @@ async fn list_subagents_and_delete_agent_authorization_blockers_and_non_leaking_
                 .as_str()
                 .unwrap()
                 .to_string();
+            // This fixture must present the same idle posture as a retained
+            // child. The child runtime may still be finishing its initial
+            // resource capture right after the injected pre-enqueue halt.
+            if let Some(child_runtime) = host.try_get_loaded_runtime(&child_id).await {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if child_runtime.peek_idle_cleanup_blocker().await.is_none() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("fixture child runtime settles to idle");
+            }
             Ok::<(String, String), anyhow::Error>((task_id, child_id))
         }
     };
