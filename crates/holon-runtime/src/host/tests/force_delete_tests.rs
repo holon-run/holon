@@ -922,7 +922,8 @@ async fn force_delete_atomic_audit_rollback_replay_restart_policy_conflict_and_g
     // 4. Restart resumes incomplete job and drives it to completion.
     let config = (*host.config()).clone();
     host.shutdown().await.unwrap();
-    let restarted = RuntimeHost::new(config).unwrap();
+    let restarted =
+        RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     let resumed_job = restarted
         .runtime_db()
         .agent_deletions()
