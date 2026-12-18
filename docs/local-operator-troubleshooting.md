@@ -311,12 +311,25 @@ observable updates into its ledger.
 Never copy or scrape `agy` private session files. Holon passes only allowlisted
 environment variables to the harness process.
 
+`agy acp` does not activate an API key from the environment on its own: the
+client has to call ACP `authenticate` first. When `session/new`,
+`session/resume`, or `session/load` is rejected with `-32000`, Holon sends
+`authenticate` once for the first advertised method that a non-empty
+credential in the harness environment satisfies (`gemini-api-key` for either
+API key variable, `agent-platform` for the ADC variables), then repeats the
+request once. If the harness still rejects the session, the turn settles as
+`auth_error` naming the method that was tried; log in or fix the credential
+instead of retrying in a loop.
+
 ### Manual real-model smoke test
 
-Run this from a clean Holon checkout on a host with `agy` on `PATH`, existing
-Antigravity authentication, network access, and model quota. The probe uses
-the built-in Antigravity profile and may consume quota. It skips by default
-without starting `agy` or checking its login:
+The nightly schedule that used to run this probe is disabled (#5555), so run
+it by hand when upgrading `agy` or changing ACP code. Run this from a clean
+Holon checkout on a host with `agy` on `PATH`, existing Antigravity
+authentication or `GEMINI_API_KEY` / `GOOGLE_API_KEY` in the environment,
+network access, and model quota. The probe uses the built-in Antigravity
+profile and may consume quota. It skips by default without starting `agy` or
+checking its login:
 
 ```sh
 HOLON_ACP_REAL_AGY=1 cargo test --locked \

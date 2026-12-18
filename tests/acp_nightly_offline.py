@@ -735,6 +735,9 @@ def raises(exception):
 
 def workflow_contract(directory):
     workflow = (ROOT / ".github/workflows/acp-nightly.yml").read_text()
+    # #5555 retired the daily run: the manual dispatch is the only trigger left.
+    triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+    assert triggers.strip() == "workflow_dispatch:"
     gate, probe = re.split(r"^  (?:gate|probe):\n", workflow, flags=re.MULTILINE)[1:]
     assert "permissions:\n  contents: read\n" in workflow
     assert "github.repository == 'holon-run/holon' && github.ref == 'refs/heads/main'" in gate

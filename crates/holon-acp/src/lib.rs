@@ -6,8 +6,9 @@
 //!   `stdio` stream. Diagnostics never share that stream.
 //! - [`connection`] multiplexes outbound requests, peer-initiated requests, and
 //!   `session/update` notifications over one stream.
-//! - [`client`] exposes the ACP method lifecycle: `initialize`, `session/new`,
-//!   `session/resume`, `session/load`, `session/prompt`, and `session/cancel`.
+//! - [`client`] exposes the ACP method lifecycle: `initialize`, `authenticate`,
+//!   `session/new`, `session/resume`, `session/load`, `session/prompt`, and
+//!   `session/cancel`.
 //!
 //! [`harness`] holds the declarative [`AcpHarnessSpec`](harness::AcpHarnessSpec)
 //! registry; [`antigravity`] is the first built-in profile (`agy acp`).
@@ -39,8 +40,8 @@ pub use harness::{
 };
 pub use jsonrpc::{Frame, RpcId, JSONRPC_VERSION};
 pub use protocol::{
-    AgentCapabilities, AuthMethod, ClientCapabilities, ContentBlock, InitializeParams,
-    InitializeResult, PromptParams, PromptResult, SessionInfo, SessionLoadParams, SessionNewParams,
-    SessionNotification, SessionResumeParams, SessionUpdate, StopReason, SubagentUpdate, ToolCall,
-    ToolCallStatus, ACP_PROTOCOL_VERSION,
+    AgentCapabilities, AuthMethod, AuthenticateRequest, AuthenticateResponse, ClientCapabilities,
+    ContentBlock, InitializeParams, InitializeResult, PromptParams, PromptResult, SessionInfo,
+    SessionLoadParams, SessionNewParams, SessionNotification, SessionResumeParams, SessionUpdate,
+    StopReason, SubagentUpdate, ToolCall, ToolCallStatus, ACP_PROTOCOL_VERSION,
 };

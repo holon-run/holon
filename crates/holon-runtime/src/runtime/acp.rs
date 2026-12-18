@@ -2470,6 +2470,8 @@ async fn spawn_harness(
         return Ok(harness);
     }
 
+    // The client may only activate a credential the harness process received.
+    let harness_auth_env = env.clone();
     let system = runtime.system();
     let scope = super::resident_input_evidence::InputEvidenceScope {
         agent_id: runtime.inner.mutation_owner.agent_id().to_owned(),
@@ -2530,11 +2532,10 @@ async fn spawn_harness(
         stderr_tail.mark_eof();
     }
     let process = Arc::new(tokio::sync::Mutex::new(process));
-    let client = Arc::new(AcpClient::from_split(
-        stdout,
-        stdin,
-        gate as Arc<dyn AcpClientHandler>,
-    ));
+    let client = Arc::new(
+        AcpClient::from_split(stdout, stdin, gate as Arc<dyn AcpClientHandler>)
+            .with_harness_env(harness_auth_env),
+    );
     Ok(SpawnedHarness {
         client,
         process,
@@ -2606,6 +2607,7 @@ pub(crate) async fn probe_acp_profile_models(
         return Err(anyhow!("ACP model refresh cancelled"));
     }
 
+    let harness_auth_env = env.clone();
     let system = crate::system::LocalSystem::new();
     let mut process = system
         .spawn(
@@ -2662,11 +2664,14 @@ pub(crate) async fn probe_acp_profile_models(
         stderr_tail.mark_eof();
     }
     let process = Arc::new(tokio::sync::Mutex::new(process));
-    let client = Arc::new(AcpClient::from_split(
-        stdout,
-        stdin,
-        Arc::new(AcpProbeClientHandler) as Arc<dyn AcpClientHandler>,
-    ));
+    let client = Arc::new(
+        AcpClient::from_split(
+            stdout,
+            stdin,
+            Arc::new(AcpProbeClientHandler) as Arc<dyn AcpClientHandler>,
+        )
+        .with_harness_env(harness_auth_env),
+    );
 
     let probe_result = tokio::select! {
         biased;
@@ -4684,6 +4689,7 @@ mod acp_driver_tests {
     use tempfile::tempdir;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    mod authenticate_tests;
     mod continuity_tests;
     mod model_tests;
 

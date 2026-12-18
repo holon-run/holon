@@ -1,5 +1,8 @@
-//! ACP wire v1 client: handshake, session lifecycle, prompt streaming, cancel.
+//! ACP wire v1 client: handshake, authentication, session lifecycle, prompt
+//! streaming, cancel.
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,10 +12,11 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use crate::connection::AcpConnection;
 use crate::error::AcpError;
 use crate::handler::{AcpClientHandler, DenyAllHandler};
+use crate::harness::KnownAuthMethod;
 use crate::protocol::{
-    AgentCapabilities, AuthMethod, InitializeParams, InitializeResult, PromptParams, PromptResult,
-    SessionInfo, SessionLoadParams, SessionNewParams, SessionNotification, SessionResumeParams,
-    SessionUpdate, ACP_PROTOCOL_VERSION,
+    AgentCapabilities, AuthMethod, AuthenticateRequest, AuthenticateResponse, InitializeParams,
+    InitializeResult, PromptParams, PromptResult, SessionInfo, SessionLoadParams, SessionNewParams,
+    SessionNotification, SessionResumeParams, SessionUpdate, ACP_PROTOCOL_VERSION,
 };
 
 /// How long a cancelled turn may take to settle in-flight peer updates.
@@ -68,6 +72,8 @@ pub struct AcpClient {
     updates: Mutex<mpsc::UnboundedReceiver<SessionNotification>>,
     cancel_settle_timeout: Duration,
     request_timeout: Option<Duration>,
+    harness_env: HarnessEnv,
+    env_auth_attempted: AtomicBool,
 }
 
 impl AcpClient {
@@ -83,6 +89,8 @@ impl AcpClient {
             updates: Mutex::new(updates),
             cancel_settle_timeout: DEFAULT_CANCEL_SETTLE_TIMEOUT,
             request_timeout: None,
+            harness_env: HarnessEnv::default(),
+            env_auth_attempted: AtomicBool::new(false),
         }
     }
 
@@ -103,6 +111,8 @@ impl AcpClient {
             updates: Mutex::new(updates),
             cancel_settle_timeout: DEFAULT_CANCEL_SETTLE_TIMEOUT,
             request_timeout: None,
+            harness_env: HarnessEnv::default(),
+            env_auth_attempted: AtomicBool::new(false),
         }
     }
 
@@ -121,14 +131,26 @@ impl AcpClient {
 
     /// Apply a deadline to handshake and session lifecycle calls.
     ///
-    /// The bound covers `initialize`, `session/new`, `session/resume`, and
-    /// `session/load`. It deliberately does not cover `prompt`, because a turn
-    /// may legitimately outlive any fixed bound; cancelled turns are bounded by
-    /// [`AcpClient::with_cancel_settle_timeout`] instead.
+    /// The bound covers `initialize`, `authenticate`, `session/new`,
+    /// `session/resume`, and `session/load`. It deliberately does not cover
+    /// `prompt`, because a turn may legitimately outlive any fixed bound;
+    /// cancelled turns are bounded by [`AcpClient::with_cancel_settle_timeout`]
+    /// instead.
     ///
     /// Defaults to no deadline, so callers that need fail-fast handshakes opt in.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
+        self
+    }
+
+    /// Record the environment variables forwarded to the harness process.
+    ///
+    /// This opts the session methods into one automatic
+    /// [`authenticate`](Self::authenticate) call when the peer rejects them
+    /// with `-32000` and advertised a method that a recorded credential can
+    /// satisfy. Only variable names are kept; the values are dropped.
+    pub fn with_harness_env(mut self, env: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.harness_env = HarnessEnv::from_launch_env(env);
         self
     }
 
@@ -168,15 +190,29 @@ impl AcpClient {
         Ok(handshake)
     }
 
+    /// Ask the peer to activate one method it advertised in `initialize`.
+    ///
+    /// The harness supplies the credential itself, for example an API key in
+    /// the environment it was launched with. Nothing is sent over the
+    /// connection and no interactive login flow is started.
+    pub async fn authenticate(&self, method_id: &str) -> Result<(), AcpError> {
+        self.require_handshake().await?;
+        let request = AuthenticateRequest::new(method_id);
+        let value = serde_json::to_value(&request)
+            .map_err(|error| AcpError::protocol(error.to_string()))?;
+        let result = self
+            .connection
+            .request_with_timeout("authenticate", value, None, self.request_timeout)
+            .await?;
+        parse_authenticate_result(result)
+    }
+
     /// Create a new logical session on the harness.
     pub async fn new_session(&self, params: SessionNewParams) -> Result<SessionInfo, AcpError> {
         self.require_handshake().await?;
         let value =
             serde_json::to_value(&params).map_err(|error| AcpError::protocol(error.to_string()))?;
-        let result = self
-            .connection
-            .request_with_timeout("session/new", value, None, self.request_timeout)
-            .await?;
+        let result = self.session_request("session/new", value, None).await?;
         parse_session_info(result)
     }
 
@@ -194,13 +230,7 @@ impl AcpClient {
         let value =
             serde_json::to_value(&params).map_err(|error| AcpError::protocol(error.to_string()))?;
         let result = self
-            .connection
-            .request_with_timeout(
-                "session/resume",
-                value,
-                Some(&params.session_id),
-                self.request_timeout,
-            )
+            .session_request("session/resume", value, Some(&params.session_id))
             .await?;
         parse_continued_session_info(result, params.session_id)
     }
@@ -216,13 +246,7 @@ impl AcpClient {
         let value =
             serde_json::to_value(&params).map_err(|error| AcpError::protocol(error.to_string()))?;
         let result = self
-            .connection
-            .request_with_timeout(
-                "session/load",
-                value,
-                Some(&params.session_id),
-                self.request_timeout,
-            )
+            .session_request("session/load", value, Some(&params.session_id))
             .await?;
         parse_continued_session_info(result, params.session_id)
     }
@@ -413,6 +437,90 @@ impl AcpClient {
         }
     }
 
+    /// Send one session lifecycle request, recovering once from `-32000`.
+    ///
+    /// A peer that rejects the request as unauthenticated gets one
+    /// [`authenticate`](Self::authenticate) call when a credential recorded by
+    /// [`with_harness_env`](Self::with_harness_env) satisfies a method it
+    /// advertised, and the request is then repeated once. There is no loop: the
+    /// attempt happens at most once per connection and any failure of it stays
+    /// an authentication failure, so a rejected harness is never mistaken for
+    /// a working one.
+    async fn session_request(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, AcpError> {
+        let rejected = match self
+            .connection
+            .request_with_timeout(method, params.clone(), session_id, self.request_timeout)
+            .await
+        {
+            Ok(result) => return Ok(result),
+            Err(error) if error.is_authentication_required() => error,
+            Err(error) => return Err(error),
+        };
+        self.authenticate_then_retry(method, params, session_id, rejected)
+            .await
+    }
+
+    async fn authenticate_then_retry(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        session_id: Option<&str>,
+        rejected: AcpError,
+    ) -> Result<serde_json::Value, AcpError> {
+        // The handshake advertised the methods first; a peer may repeat or
+        // narrow them inside the rejection.
+        let mut advertised = self
+            .handshake
+            .read()
+            .await
+            .as_ref()
+            .map(Handshake::auth_method_ids)
+            .unwrap_or_default();
+        if let AcpError::AuthenticationRequired { auth_methods, .. } = &rejected {
+            let repeated: Vec<String> = auth_methods
+                .iter()
+                .filter(|id| !advertised.contains(id))
+                .cloned()
+                .collect();
+            advertised.extend(repeated);
+        }
+        let Some(method_id) = select_env_auth_method(&advertised, &self.harness_env) else {
+            return Err(rejected);
+        };
+        if self.env_auth_attempted.swap(true, Ordering::SeqCst) {
+            return Err(rejected);
+        }
+        if let Err(error) = self.authenticate(method_id).await {
+            return Err(authentication_attempt_failure(
+                method_id,
+                &advertised,
+                error,
+            ));
+        }
+        match self
+            .connection
+            .request_with_timeout(method, params, session_id, self.request_timeout)
+            .await
+        {
+            Ok(result) => Ok(result),
+            Err(AcpError::AuthenticationRequired {
+                message,
+                auth_methods,
+            }) => Err(AcpError::AuthenticationRequired {
+                message: format!(
+                    "still required after `authenticate` with `{method_id}`: {message}"
+                ),
+                auth_methods,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn require_handshake(&self) -> Result<Handshake, AcpError> {
         self.handshake
             .read()
@@ -473,6 +581,102 @@ fn confirm_model(
     }
 }
 
+/// Names of the environment variables a harness process received.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HarnessEnv(BTreeSet<String>);
+
+impl HarnessEnv {
+    /// Keep the names of the variables that carry a non-empty value.
+    fn from_launch_env(env: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self(
+            env.into_iter()
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(name, _)| env_key(&name))
+                .collect(),
+        )
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.0.contains(&env_key(name))
+    }
+}
+
+/// Environment variable names are case-insensitive on Windows, as they are
+/// inside the harness process there.
+fn env_key(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_ascii_uppercase()
+    } else {
+        name.to_string()
+    }
+}
+
+/// First advertised auth method, in the peer's order, that a credential in the
+/// harness environment can satisfy without an interactive login.
+fn select_env_auth_method<'a>(advertised: &'a [String], env: &HarnessEnv) -> Option<&'a str> {
+    advertised
+        .iter()
+        .find(|id| {
+            KnownAuthMethod::from_id(id).is_some_and(|method| {
+                method
+                    .env_credentials()
+                    .iter()
+                    .any(|name| env.contains(name))
+            })
+        })
+        .map(String::as_str)
+}
+
+fn parse_authenticate_result(value: serde_json::Value) -> Result<(), AcpError> {
+    // A bare acknowledgement counts as success: the request repeated by the
+    // caller is what proves that the peer activated the method.
+    let response: AuthenticateResponse = if value.is_null() {
+        AuthenticateResponse::default()
+    } else {
+        serde_json::from_value(value)
+            .map_err(|error| AcpError::protocol(format!("invalid authenticate result: {error}")))?
+    };
+    match response.authenticated {
+        Some(false) => Err(AcpError::AuthenticationRequired {
+            message: "peer did not authenticate the method".to_string(),
+            auth_methods: response
+                .methods
+                .iter()
+                .map(|method| method.id.clone())
+                .collect(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Report a failed `authenticate` exchange as the `-32000` failure the caller
+/// already had, naming the method that was tried.
+fn authentication_attempt_failure(
+    method_id: &str,
+    advertised: &[String],
+    error: AcpError,
+) -> AcpError {
+    match error {
+        AcpError::AuthenticationRequired {
+            message,
+            auth_methods,
+        } => AcpError::AuthenticationRequired {
+            message: format!("`authenticate` with `{method_id}` was rejected: {message}"),
+            auth_methods: if auth_methods.is_empty() {
+                advertised.to_vec()
+            } else {
+                auth_methods
+            },
+        },
+        error @ AcpError::Rpc { .. } => AcpError::AuthenticationRequired {
+            message: format!("`authenticate` with `{method_id}` failed: {error}"),
+            auth_methods: advertised.to_vec(),
+        },
+        // A closed connection or an expired deadline is not an authentication verdict.
+        other => other,
+    }
+}
+
 fn parse_session_info(value: serde_json::Value) -> Result<SessionInfo, AcpError> {
     let session: SessionInfo = serde_json::from_value(value)
         .map_err(|error| AcpError::protocol(format!("invalid session result: {error}")))?;
@@ -507,3 +711,6 @@ fn parse_prompt_result(value: serde_json::Value) -> Result<PromptResult, AcpErro
     serde_json::from_value(value)
         .map_err(|error| AcpError::protocol(format!("invalid prompt result: {error}")))
 }
+
+#[cfg(test)]
+mod tests;
