@@ -93,6 +93,10 @@ include!("bootstrap_inactive_queue_recovery_tests.rs");
 include!("deletion_coordinator_tests.rs");
 include!("retirement_and_reminder_tests.rs");
 #[cfg(holon_lib_test_shard = "d")]
+mod force_delete_tests;
+#[cfg(holon_lib_test_shard = "d")]
+mod workspace_handoff_conflict_tests;
+#[cfg(holon_lib_test_shard = "d")]
 mod workspace_resume_tests;
 include!("parent_cleanup_and_deletion_policy_tests.rs");
 include!("legacy_residue_and_deletion_recovery_tests.rs");

@@ -63,6 +63,8 @@ impl RuntimeHost {
                 let next_step=match status.as_str(){
                     "retained" if retryable=>"resolve the blocker and explicitly retry this version",
                     "retained" if reason.as_deref()==Some("task_retained")=>"use the owning task's review workflow",
+                    "retained" if reason.as_deref()==Some(handoff::REGISTRATION_CONFLICT_RETAINED_REASON)=>
+                        "registration conflict preserved untouched (no Git or disk mutation); inspect registration and checkout read-only before manual cleanup",
                     "retained"=>"inspect independently; do not infer ownership from the path",
                     "pending"|"checking"=>"wait for this attempt",
                     _=>"none",

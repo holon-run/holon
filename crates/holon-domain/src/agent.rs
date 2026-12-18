@@ -780,6 +780,19 @@ pub enum AgentDeletionResolution {
         deletion_id: String,
         execution_root_id: String,
     },
+    /// Explicitly isolate a conflicting root registration as a retained resource
+    /// without rewriting the ambiguous row or modifying Git/disk (#5574).
+    RetainConflictingRoot {
+        incarnation: u64,
+        deletion_id: String,
+        execution_root_id: String,
+    },
+    /// Retry an archive phase failure on the original deletion job without
+    /// changing its sealed archive destination (#5575).
+    RetryArchive {
+        incarnation: u64,
+        deletion_id: String,
+    },
 }
 
 /// Cleanup scope reported when an operator abandons a stopped deletion.
@@ -856,6 +869,206 @@ pub struct WorkspaceResumeDecision {
     pub invalidated_at: Option<DateTime<Utc>>,
 }
 
+/// Content-free structured diagnostic attached when Workspace handoff stops on
+/// a deterministic registration or occupancy conflict (#5574). Never embeds raw
+/// `payload_json`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct WorkspaceConflictDiagnostic {
+    pub conflict_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_execution_root_id: Option<String>,
+    pub next_step: String,
+}
+
+/// Durable receipt for isolating one conflicting registration row as a retained
+/// resource without rewriting the ambiguous registration or touching Git/disk
+/// (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct RetainedConflictRootDecision {
+    pub incarnation: u64,
+    pub execution_root_id: String,
+    pub conflict_type: String,
+    pub stopped_at: DateTime<Utc>,
+    pub decided_at: DateTime<Utc>,
+    pub evidence_sha256: String,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub invalidated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ForceDeleteScopeTarget {
+    pub agent_id: String,
+    pub incarnation: u64,
+}
+
+/// Content-free summary of work and resources covered by a force-delete request
+/// (#5575). Never copies full messages, prompts, or sensitive payloads.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ForceDeleteDispositionSummary {
+    pub archive_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_path: Option<PathBuf>,
+    pub pending_timers: usize,
+    pub pending_timer_wakes: usize,
+    pub active_waits: usize,
+    pub queued_inputs: usize,
+    pub pending_deliveries: usize,
+    pub open_work_items: usize,
+    pub unfinished_inbound_tasks: usize,
+    pub had_pending_wake_hint: bool,
+    #[serde(default)]
+    pub external_root_ids: Vec<String>,
+}
+
+/// Durable content-free audit record for an explicit control-plane force delete
+/// (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+/// removal and runtime-history GC, and queryable by `deletion_id`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentForceDeleteAudit {
+    pub event_kind: String,
+    pub deletion_id: String,
+    /// Trusted control-plane principal derived strictly from control admission.
+    pub control_principal: String,
+    /// Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+    /// `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_caller_agent_id: Option<String>,
+    pub target_agent_id: String,
+    pub target_incarnation: u64,
+    pub reason: String,
+    pub requested_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_sleeping_until: Option<DateTime<Utc>>,
+    pub cascade_supervised_children: bool,
+    #[serde(default)]
+    pub cascade_descendants: Vec<ForceDeleteScopeTarget>,
+    pub disposition_summary: ForceDeleteDispositionSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ForceDeleteRecoveryDecisionSummary {
+    pub decision: String,
+    pub operator: String,
+    pub decided_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_root_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ForceDeleteExecutionBlocker {
+    pub agent_id: String,
+    pub incarnation: u64,
+    /// `live_run`, `live_command_task`, `stale_or_unproven_execution`, or `runtime_exiting`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_status: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub recovery_steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ForceDeletePendingWorkSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeping_until: Option<DateTime<Utc>>,
+    pub sleep_expired: bool,
+    pub had_pending_wake_hint: bool,
+    pub had_inbox_wake: bool,
+    pub active_timers: usize,
+    pub pending_timer_wakes: usize,
+    pub active_waits: usize,
+    pub queued_inputs: usize,
+    pub pending_deliveries: usize,
+    pub open_work_items: usize,
+    pub unfinished_inbound_tasks: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ForceDeleteDescendantScope {
+    pub cascade_supervised_children: bool,
+    #[serde(default)]
+    pub direct_supervised_children: Vec<ForceDeleteScopeTarget>,
+    #[serde(default)]
+    pub affected_descendants: Vec<ForceDeleteScopeTarget>,
+    #[serde(default)]
+    pub blocking_descendants: Vec<ForceDeleteScopeTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ForceDeleteArchiveDisposition {
+    pub enabled: bool,
+    pub archive_root: PathBuf,
+    pub has_agent_home: bool,
+    pub has_user_deliverables: bool,
+    pub retry_hint: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ForceDeleteExternalResourceSummary {
+    #[serde(default)]
+    pub execution_root_ids: Vec<String>,
+    pub dirty_worktree_policy: String,
+    pub query_path: String,
+}
+
+/// Read-only preview returned by `holon agent delete <id> --force --dry-run`
+/// and `DELETE /api/control/agents/{agent_id}` with `force=true, dry_run=true` (#5575).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ForceDeletePreview {
+    pub agent_id: String,
+    pub incarnation: u64,
+    pub identity_status: AgentRegistryStatus,
+    pub eligible: bool,
+    pub verdict: String,
+    pub reason_code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_token: Option<String>,
+    #[serde(default)]
+    pub execution_blockers: Vec<ForceDeleteExecutionBlocker>,
+    pub pending_work: ForceDeletePendingWorkSummary,
+    pub descendants: ForceDeleteDescendantScope,
+    pub archive: ForceDeleteArchiveDisposition,
+    pub external_resources: ForceDeleteExternalResourceSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_job: Option<AgentDeletionJob>,
+    #[serde(default)]
+    pub next_steps: Vec<String>,
+}
+
+/// Durable deletion record view queryable by `deletion_id`, surviving AgentHome
+/// removal, runtime-history GC, and same-ID reincarnation (#5575).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentDeletionRecordView {
+    pub deletion_id: String,
+    pub agent_id: String,
+    pub incarnation: u64,
+    pub status: AgentDeletionStatus,
+    pub phase: AgentDeletionPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<AgentDeletionJob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_delete_audit: Option<AgentForceDeleteAudit>,
+    #[serde(default)]
+    pub recovery_decisions: Vec<ForceDeleteRecoveryDecisionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<DeletionResourceCounts>,
+}
+
 #[derive(Debug, Clone, JsonSchema, PartialEq, Eq)]
 pub struct AgentDeletionJob {
     pub deletion_id: String,
@@ -888,6 +1101,12 @@ pub struct AgentDeletionJob {
     /// getting the marker after one verification pass.
     pub residue_verified_at: Option<DateTime<Utc>>,
     pub workspace_resume: Option<WorkspaceResumeDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_conflict: Option<WorkspaceConflictDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_conflict_resolution: Option<RetainedConflictRootDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_delete_audit: Option<AgentForceDeleteAudit>,
 }
 
 #[derive(Serialize)]
@@ -924,6 +1143,12 @@ struct AgentDeletionJobSer<'a> {
     residue_verified_at: &'a Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_resume: &'a Option<WorkspaceResumeDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_conflict: &'a Option<WorkspaceConflictDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_conflict_resolution: &'a Option<RetainedConflictRootDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    force_delete_audit: &'a Option<AgentForceDeleteAudit>,
 }
 
 #[derive(Deserialize)]
@@ -961,6 +1186,12 @@ struct AgentDeletionJobDe {
     residue_verified_at: Option<DateTime<Utc>>,
     #[serde(default)]
     workspace_resume: Option<WorkspaceResumeDecision>,
+    #[serde(default)]
+    workspace_conflict: Option<WorkspaceConflictDiagnostic>,
+    #[serde(default)]
+    workspace_conflict_resolution: Option<RetainedConflictRootDecision>,
+    #[serde(default)]
+    force_delete_audit: Option<AgentForceDeleteAudit>,
 }
 
 impl Serialize for AgentDeletionJob {
@@ -987,6 +1218,9 @@ impl Serialize for AgentDeletionJob {
             completed_at: &self.completed_at,
             residue_verified_at: &self.residue_verified_at,
             workspace_resume: &self.workspace_resume,
+            workspace_conflict: &self.workspace_conflict,
+            workspace_conflict_resolution: &self.workspace_conflict_resolution,
+            force_delete_audit: &self.force_delete_audit,
         }
         .serialize(serializer)
     }
@@ -1028,6 +1262,9 @@ impl<'de> Deserialize<'de> for AgentDeletionJob {
             completed_at: raw.completed_at,
             residue_verified_at: raw.residue_verified_at,
             workspace_resume: raw.workspace_resume,
+            workspace_conflict: raw.workspace_conflict,
+            workspace_conflict_resolution: raw.workspace_conflict_resolution,
+            force_delete_audit: raw.force_delete_audit,
         })
     }
 }

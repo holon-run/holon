@@ -451,6 +451,11 @@ pub enum DeletionResolveDecision {
     QuarantineWorktree,
     /// Resume one verified Workspace stop without reclaiming the registration.
     ResumeWorkspace,
+    /// Isolate a conflicting root registration untouched without mutating Git/disk
+    /// and release only proven stopped-target references so the original job continues.
+    RetainConflictingRoot,
+    /// Retry a failed Archive phase on the original job without changing its destination.
+    RetryArchive,
 }
 
 /// Status filter for listing agent-deletion jobs (#4711).
@@ -2335,24 +2340,47 @@ pub enum AgentCommands {
     Stop {
         agent_id: Option<String>,
     },
-    /// Permanently delete an agent, or run a read-only safe cleanup preflight (--dry-run)
+    /// Permanently delete an agent, run a read-only safe cleanup preflight (--dry-run),
+    /// or preview/execute explicit control-plane force delete (--force) for a currently
+    /// supervised private ephemeral child
     #[command(name = "delete")]
     Delete {
         agent_id: String,
         /// Skip interactive confirmation (required in non-interactive mode; unnecessary with --dry-run)
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Run a read-only safe cleanup preflight without writing, fencing, or waking the target
+        /// Run a read-only preview without writing, fencing, or waking the target
+        /// (safe cleanup preflight by default; force-delete impact preview with --force)
         #[arg(
             long,
-            conflicts_with_all = ["resolve", "cascade_supervised_children", "archive", "wait", "timeout"]
+            conflicts_with_all = ["resolve", "wait", "timeout"]
         )]
         dry_run: bool,
-        /// Target incarnation for the shared safe cleanup admission (independent of
-        /// supervision); stale incarnations are rejected instead of deleting a
-        /// recreated target. Defaults to the target's current incarnation for
-        /// private parent-supervised child agents (#4845, #5526).
-        #[arg(long, value_name = "N", required_if_eq("resolve", "resume-workspace"))]
+        /// Explicitly force-delete a currently supervised private ephemeral child via
+        /// control-plane admission: cancels unexpired sleep, timers, queued wakes/inputs,
+        /// and waits, archives user deliverables by default, and writes a durable
+        /// agent_force_delete_requested audit record. Refuses active runs/commands.
+        #[arg(long, conflicts_with = "resolve")]
+        force: bool,
+        /// Explicit reason required when executing --force delete
+        #[arg(long, value_name = "REASON", requires = "force")]
+        reason: Option<String>,
+        /// Optional preview-scope binding token from `--force --dry-run`; rejects
+        /// submission if descendants or pending cancellation impact widened since preview
+        #[arg(long, value_name = "TOKEN", requires = "force")]
+        confirmation_token: Option<String>,
+        /// Opt out of default deliverable archival for --force delete
+        #[arg(long, requires = "force", conflicts_with = "archive")]
+        no_archive: bool,
+        /// Target incarnation for safe cleanup, --force delete (required in non-interactive
+        /// mode), or --resolve resume-workspace / retain-conflicting-root / retry-archive
+        #[arg(
+            long,
+            value_name = "N",
+            required_if_eq("resolve", "resume-workspace"),
+            required_if_eq("resolve", "retain-conflicting-root"),
+            required_if_eq("resolve", "retry-archive")
+        )]
         expected_incarnation: Option<u64>,
         /// Also delete actively supervised, supervision-attached direct children
         #[arg(long, alias = "cascade-private-children")]
@@ -2369,37 +2397,43 @@ pub enum AgentCommands {
         /// Explicitly resolve a stopped deletion instead of starting a new one
         #[arg(long, value_enum, value_name = "DECISION")]
         resolve: Option<DeletionResolveDecision>,
-        /// Original deletion job for --resolve resume-workspace.
+        /// Original deletion job for --resolve resume-workspace, retain-conflicting-root, or retry-archive.
         #[arg(
             long,
             requires = "resolve",
-            required_if_eq("resolve", "resume-workspace")
+            required_if_eq("resolve", "resume-workspace"),
+            required_if_eq("resolve", "retain-conflicting-root"),
+            required_if_eq("resolve", "retry-archive")
         )]
         deletion_id: Option<String>,
-        /// Exact registration for quarantine-worktree or resume-workspace.
+        /// Exact registration for quarantine-worktree, resume-workspace, or retain-conflicting-root.
         #[arg(
             long,
             requires = "resolve",
             required_if_eq("resolve", "quarantine-worktree"),
-            required_if_eq("resolve", "resume-workspace")
+            required_if_eq("resolve", "resume-workspace"),
+            required_if_eq("resolve", "retain-conflicting-root")
         )]
         execution_root_id: Option<String>,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
     },
-    /// List stopped identity jobs or inspect external resources after identity deletion
+    /// List stopped identity jobs, inspect a durable deletion record (--deletion-id),
+    /// or inspect external resources after identity deletion (--resources)
     #[command(name = "deletions")]
     Deletions {
         /// List unresolved resources, or select a historical deletion by id and incarnation
         #[arg(long, conflicts_with = "status")]
         resources: bool,
-        #[arg(long,requires_all=["resources","incarnation"])]
+        /// Inspect one durable deletion record (including force-delete audit), or filter
+        /// `--resources` history when combined with `--resources --incarnation`
+        #[arg(long)]
         deletion_id: Option<String>,
-        #[arg(long, requires = "deletion_id")]
+        #[arg(long, requires_all = ["resources", "deletion_id"])]
         incarnation: Option<u64>,
         /// Retry one retained execution root; never forces Git cleanup
-        #[arg(long,requires_all=["deletion_id","expected_version"])]
+        #[arg(long,requires_all=["resources","deletion_id","incarnation","expected_version"])]
         retry_root: Option<String>,
         #[arg(long, requires = "retry_root")]
         expected_version: Option<u64>,

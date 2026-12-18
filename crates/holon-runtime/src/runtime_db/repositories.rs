@@ -2273,6 +2273,9 @@ fn ensure_agent_deletion_inner_tx(
         completed_at: None,
         residue_verified_at: None,
         workspace_resume: None,
+        workspace_conflict: None,
+        workspace_conflict_resolution: None,
+        force_delete_audit: None,
     };
     if identity.status == AgentRegistryStatus::Active {
         identity.status = AgentRegistryStatus::Deleting;
@@ -2619,6 +2622,7 @@ impl AgentDeletionRepository<'_> {
                 "deletion job {} not found for finalization",
                 completed_job.deletion_id
             );
+            sync_force_delete_audit_job_state_tx(tx, &completed_job)?;
             Ok((identity, completed_job))
         })
     }
@@ -2648,6 +2652,7 @@ impl AgentDeletionRepository<'_> {
                     job.deletion_id
                 ));
             }
+            sync_force_delete_audit_job_state_tx(tx, job)?;
             Ok(())
         })
     }
@@ -2759,6 +2764,17 @@ impl AgentDeletionRepository<'_> {
                 "deletion job {} not found for abandonment",
                 job.deletion_id
             );
+            super::agent_deletion_cleanup::conflict_resolution::record_force_delete_recovery_decision_tx(
+                tx,
+                &job.deletion_id,
+                &job,
+                crate::types::ForceDeleteRecoveryDecisionSummary {
+                    decision: "abandon".into(),
+                    operator: requested_by.to_owned(),
+                    decided_at: now,
+                    execution_root_id: None,
+                },
+            )?;
 
             identity.status = AgentRegistryStatus::Active;
             identity.revision = identity.revision.saturating_add(1);
@@ -2821,6 +2837,9 @@ impl AgentDeletionRepository<'_> {
                     expected_payload
                 ],
             )?;
+            if changed == 1 {
+                sync_force_delete_audit_job_state_tx(tx, &retry)?;
+            }
             Ok(changed == 1)
         })
     }
@@ -2866,6 +2885,9 @@ impl AgentDeletionRepository<'_> {
                     expected_payload
                 ],
             )?;
+            if changed == 1 {
+                sync_force_delete_audit_job_state_tx(tx, &parked)?;
+            }
             Ok(changed == 1)
         })
     }
@@ -3006,6 +3028,168 @@ impl AgentDeletionRepository<'_> {
             Ok(recovered)
         })
     }
+
+    /// Read a durable deletion record by `deletion_id` (#5575).
+    ///
+    /// Survives AgentHome removal, runtime-history retention GC, and same-ID
+    /// reincarnation (falls back to `agent_force_delete_audits` even after
+    /// `agent_deletion_jobs` has been replaced by a later incarnation).
+    pub fn record_by_deletion_id(
+        &self,
+        deletion_id: &str,
+    ) -> Result<Option<crate::types::AgentDeletionRecordView>> {
+        self.db.with_read(|connection| {
+            let current_job = connection
+                .query_row(
+                    "SELECT payload_json FROM agent_deletion_jobs WHERE deletion_id = ?1",
+                    [deletion_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .map(|raw| {
+                    serde_json::from_str::<AgentDeletionJob>(&raw)
+                        .context("decoding agent deletion job payload")
+                })
+                .transpose()?;
+            let audit_row: Option<(
+                String,
+                u64,
+                String,
+                String,
+                String,
+                Option<String>,
+                String,
+            )> = connection
+                .query_row(
+                    "SELECT agent_id, incarnation, audit_json, job_status, job_phase, completed_at, recovery_decisions_json
+                     FROM agent_force_delete_audits
+                     WHERE deletion_id = ?1",
+                    [deletion_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            if current_job.is_none() && audit_row.is_none() {
+                return Ok(None);
+            }
+
+            let (
+                agent_id,
+                incarnation,
+                status,
+                phase,
+                completed_at,
+                force_delete_audit,
+                recovery_decisions,
+            ) = if let Some((
+                audit_agent_id,
+                audit_incarnation,
+                audit_json,
+                job_status_str,
+                job_phase_str,
+                audit_completed_at,
+                decisions_json,
+            )) = audit_row
+            {
+                let audit: crate::types::AgentForceDeleteAudit =
+                    serde_json::from_str(&audit_json)
+                        .context("decoding durable force-delete audit")?;
+                let decisions: Vec<crate::types::ForceDeleteRecoveryDecisionSummary> =
+                    serde_json::from_str(&decisions_json)
+                        .context("decoding force-delete recovery decisions")?;
+                if let Some(job) = &current_job {
+                    (
+                        job.agent_id.clone(),
+                        audit_incarnation,
+                        job.status,
+                        job.phase,
+                        job.completed_at,
+                        Some(audit),
+                        decisions,
+                    )
+                } else {
+                    let status: AgentDeletionStatus =
+                        serde_json::from_value(serde_json::Value::String(job_status_str))
+                            .context("decoding force-delete audit job status")?;
+                    let phase: AgentDeletionPhase =
+                        serde_json::from_value(serde_json::Value::String(job_phase_str))
+                            .context("decoding force-delete audit job phase")?;
+                    let completed_at = audit_completed_at
+                        .map(|ts| parse_timestamp(&ts))
+                        .transpose()?;
+                    (
+                        audit_agent_id,
+                        audit_incarnation,
+                        status,
+                        phase,
+                        completed_at,
+                        Some(audit),
+                        decisions,
+                    )
+                }
+            } else {
+                let job = current_job.as_ref().expect("checked non-none");
+                let incarnation: u64 = connection
+                    .query_row(
+                        "SELECT incarnation FROM deletion_handoffs WHERE deletion_id = ?1",
+                        [deletion_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(1);
+                (
+                    job.agent_id.clone(),
+                    incarnation,
+                    job.status,
+                    job.phase,
+                    job.completed_at,
+                    job.force_delete_audit.clone(),
+                    Vec::new(),
+                )
+            };
+
+            Ok(Some(crate::types::AgentDeletionRecordView {
+                deletion_id: deletion_id.to_owned(),
+                agent_id,
+                incarnation,
+                status,
+                phase,
+                completed_at,
+                job: current_job,
+                force_delete_audit,
+                recovery_decisions,
+                resources: None,
+            }))
+        })
+    }
+}
+
+pub(crate) fn sync_force_delete_audit_job_state_tx(
+    tx: &Transaction<'_>,
+    job: &AgentDeletionJob,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE agent_force_delete_audits
+         SET job_status = ?1, job_phase = ?2, completed_at = ?3
+         WHERE deletion_id = ?4",
+        params![
+            enum_string(&job.status)?,
+            enum_string(&job.phase)?,
+            job.completed_at.map(timestamp),
+            job.deletion_id,
+        ],
+    )?;
+    Ok(())
 }
 
 impl WorkItemDelegationRepository<'_> {

@@ -116,14 +116,44 @@ pub struct DeleteAgentRequest {
     pub cascade_supervised_children: bool,
     #[serde(default)]
     pub archive: bool,
-    /// Present selects the shared safe cleanup admission (#4770, #5526):
-    /// the same runtime target validation, independent evidence cross-check,
-    /// persistent job, and idempotency as the `DeleteAgent` tool entry,
-    /// authorized by control-plane authentication without requiring a
-    /// supervision relationship. Absent keeps the existing operator delete
-    /// path.
+    /// Present selects the shared safe cleanup admission (#4770, #5526) when
+    /// `force` is false, or pins the exact target incarnation for explicit
+    /// force delete (#5575) when `force` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_incarnation: Option<u64>,
+    /// Explicitly request control-plane force delete for a currently
+    /// supervised private ephemeral child (#5575).
+    #[serde(default)]
+    pub force: bool,
+    /// When `force` is true, run a read-only preview with zero side effects
+    /// returning `ForceDeletePreviewResponse`.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Required explicit reason when executing `force` delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Explicit confirmation required when executing `force` delete.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Optional preview-scope binding token returned by force `dry_run` preview;
+    /// rejects submission if descendants or pending impact widened since preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_token: Option<String>,
+    /// Force delete archives user deliverables by default; set true to opt out.
+    #[serde(default)]
+    pub no_archive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ForceDeletePreviewResponse {
+    pub ok: bool,
+    pub preview: holon_domain::ForceDeletePreview,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentDeletionRecordResponse {
+    pub ok: bool,
+    pub record: holon_domain::AgentDeletionRecordView,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

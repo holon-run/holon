@@ -1175,6 +1175,7 @@ impl RuntimeHost {
         job.last_error = None;
         job.failure_kind = None;
         job.required_input = None;
+        job.workspace_conflict = None;
         job.next_attempt_at = None;
         let claim_at = Utc::now();
         job.updated_at = claim_at;
@@ -1209,6 +1210,21 @@ impl RuntimeHost {
                         }
                         Err(mark_ownership_unresolved(error))
                     }
+                }
+            } else if *phase == AgentDeletionPhase::Workspace {
+                match self
+                    .deletion_phase_workspace(&job, AgentDeletionPolicy::from(job.mode))
+                    .await
+                {
+                    Ok(Some(consumed_at)) => {
+                        let mut updated = job.clone();
+                        if let Some(receipt) = &mut updated.workspace_conflict_resolution {
+                            receipt.consumed_at = Some(consumed_at);
+                        }
+                        Ok(Some(updated))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(err) => Err(err),
                 }
             } else if *phase == AgentDeletionPhase::Finalize {
                 self.deletion_phase_finalize(&job).await.map(Some)
@@ -1300,6 +1316,17 @@ impl RuntimeHost {
                         error = %error_msg,
                         "deletion phase failed"
                     );
+                    if *phase == AgentDeletionPhase::Workspace {
+                        if let Some(conflict) =
+                            crate::types::deletion_failure::workspace_conflict_diagnostic(&err)
+                        {
+                            if conflict.conflict_type == "conflict_resolution_evidence_changed" {
+                                if let Some(receipt) = &mut job.workspace_conflict_resolution {
+                                    receipt.invalidated_at = Some(Utc::now());
+                                }
+                            }
+                        }
+                    }
                     settle_deletion_failure(&mut job, &err, error_msg, Utc::now())?;
                     self.runtime_db().agent_deletions().update(&job)?;
                     if job.status == AgentDeletionStatus::NeedsAttention {
@@ -1344,7 +1371,9 @@ impl RuntimeHost {
             AgentDeletionPhase::Quiesce => self.deletion_phase_quiesce(agent_id, job, policy).await,
             AgentDeletionPhase::Ingress => self.deletion_phase_ingress(agent_id, job).await,
             AgentDeletionPhase::Scheduler => self.deletion_phase_scheduler(agent_id).await,
-            AgentDeletionPhase::Workspace => self.deletion_phase_workspace(job, policy).await,
+            AgentDeletionPhase::Workspace => {
+                unreachable!("workspace uses the handoff-aware path")
+            }
             AgentDeletionPhase::Archive => self.deletion_phase_archive(agent_id, job).await,
             AgentDeletionPhase::Index => self.deletion_phase_index(agent_id).await,
             AgentDeletionPhase::Home => self.deletion_phase_home(job, policy).await,
@@ -1626,6 +1655,7 @@ impl RuntimeHost {
         state.pending = 0;
         state.sleeping_until = None;
         state.pending_wake_hint = None;
+        state.inbox_wake = None;
         state.current_work_item_id = None;
         state.current_turn_work_item_id = None;
         state.current_execution_binding = None;
@@ -1975,21 +2005,24 @@ impl RuntimeHost {
         &self,
         job: &AgentDeletionJob,
         policy: AgentDeletionPolicy,
-    ) -> Result<()> {
+    ) -> Result<Option<chrono::DateTime<Utc>>> {
         let agent_id = job.agent_id.as_str();
         if self.has_resource_policy(job)? {
             anyhow::ensure!(
                 self.deletion_runtime_absent(agent_id).await,
                 "agent exit not confirmed"
             );
-            anyhow::ensure!(
-                crate::runtime_db::agent_deletion_cleanup::handoff::transfer(
-                    self.runtime_db(),
-                    job
-                )?,
-                "missing deletion handoff"
-            );
-            return Ok(());
+            match crate::runtime_db::agent_deletion_cleanup::handoff::transfer(
+                self.runtime_db(),
+                job,
+            )? {
+                crate::runtime_db::agent_deletion_cleanup::handoff::HandoffOutcome::Completed {
+                    conflict_resolution_consumed_at,
+                } => return Ok(conflict_resolution_consumed_at),
+                crate::runtime_db::agent_deletion_cleanup::handoff::HandoffOutcome::Unversioned => {
+                    anyhow::bail!("missing deletion handoff");
+                }
+            }
         }
         // Capture the relatable roots before releasing occupancies: the
         // occupancy association disappears once this job settles it (#4770
@@ -2030,7 +2063,7 @@ impl RuntimeHost {
             self.process_relatable_worktree(agent_id, root, Some(job))
                 .await?;
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn deletion_phase_archive(&self, agent_id: &str, job: &AgentDeletionJob) -> Result<()> {
@@ -2417,12 +2450,16 @@ fn settle_deletion_failure(
     job.updated_at = now;
     match classify_deletion_failure(error) {
         DeletionFailureClass::NeedsOwnershipResolution => {
+            job.workspace_conflict =
+                crate::types::deletion_failure::workspace_conflict_diagnostic(error).cloned();
             job.park_for_attention(AgentDeletionFailureKind::TerminalInvariant, message, now);
         }
         DeletionFailureClass::Retryable if job.attempts >= DELETION_MAX_ATTEMPTS => {
+            job.workspace_conflict = None;
             job.park_for_attention(AgentDeletionFailureKind::RetryBudgetExhausted, message, now);
         }
         DeletionFailureClass::Retryable => {
+            job.workspace_conflict = None;
             job.status = AgentDeletionStatus::RetryableFailed;
             job.required_input = None;
             job.last_error = Some(message);
@@ -3567,6 +3604,9 @@ mod tests {
             completed_at: None,
             residue_verified_at: None,
             workspace_resume: None,
+            workspace_conflict: None,
+            workspace_conflict_resolution: None,
+            force_delete_audit: None,
         }
     }
 

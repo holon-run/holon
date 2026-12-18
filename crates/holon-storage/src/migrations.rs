@@ -5203,12 +5203,18 @@ ALTER TABLE acp_model_requests ADD COLUMN thinking_revision INTEGER NOT NULL DEF
 ALTER TABLE acp_profile_model_choices ADD COLUMN thinking_choices_json TEXT;
 "#,
     },
+    Migration {
+        version: AGENT_FORCE_DELETE_AUDITS_VERSION,
+        name: "agent_force_delete_audits",
+        sql: include_str!("agent_force_delete_audits.sql"),
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
 pub const TRANSCRIPT_TOOL_RESULT_REFS_VERSION: i64 = 144;
 pub const RETIRED_REDUNDANT_RECEIPTS_CLEANUP_VERSION: i64 = 145;
 pub const ACP_THINKING_LEVEL_SUPPORT_VERSION: i64 = 146;
+pub const AGENT_FORCE_DELETE_AUDITS_VERSION: i64 = 147;
 
 pub const RETIRED_DEAD_LEGACY_TABLES: &[&str] = &[
     "input_evidence_ownership_audit",

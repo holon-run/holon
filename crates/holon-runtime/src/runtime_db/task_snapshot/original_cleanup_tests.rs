@@ -562,6 +562,9 @@ fn original_task_cleanup_cannot_bypass_parent_cleanup_admission_fence() -> Resul
                 completed_at: None,
                 residue_verified_at: None,
                 workspace_resume: None,
+                workspace_conflict: None,
+                workspace_conflict_resolution: None,
+                force_delete_audit: None,
             },
         )?;
         Ok(())

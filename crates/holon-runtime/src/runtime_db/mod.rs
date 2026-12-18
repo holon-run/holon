@@ -35,6 +35,7 @@ pub(crate) mod episode_memory;
 pub(crate) mod episode_snapshot;
 pub mod evidence;
 mod external_command_attempts;
+pub(crate) mod force_delete;
 pub(crate) mod initial_input_delivery;
 pub(crate) mod input_evidence_snapshot;
 pub(crate) mod input_evidence_writes;

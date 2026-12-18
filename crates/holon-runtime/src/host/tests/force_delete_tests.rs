@@ -1,0 +1,1335 @@
+//! Deterministic acceptance tests for #5575 (explicit control-plane force
+//! delete for currently supervised private ephemeral children) and joint
+//! #5575 + #5574 Workspace handoff conflict & recovery scenarios.
+
+use super::*;
+use crate::host::ForceDeleteSubmitOptions;
+use crate::types::{
+    AgentDeletionFailureKind, AgentDeletionMode, AgentDeletionPhase, AgentDeletionRequiredInput,
+    AgentDeletionResolution, AgentDeletionStatus, AgentDurability, ExecutionRootEntry,
+    WorktreeArtifactMetadata, WorktreeProvenance,
+};
+
+fn git(path: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .current_dir(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn force_opts(
+    incarnation: u64,
+    reason: &str,
+    cascade: bool,
+    token: Option<String>,
+) -> ForceDeleteSubmitOptions {
+    ForceDeleteSubmitOptions {
+        expected_incarnation: incarnation,
+        reason: reason.into(),
+        confirm: true,
+        cascade_supervised_children: cascade,
+        archive: true,
+        confirmation_token: token,
+        control_principal: "trusted_local_operator".into(),
+        declared_caller_agent_id: Some("operator-peer".into()),
+    }
+}
+
+fn seed_supervised_child(
+    host: &RuntimeHost,
+    parent_id: &str,
+    child_id: &str,
+) -> AgentIdentityRecord {
+    let now = Utc::now();
+    let mut identity = AgentIdentityRecord::new(
+        child_id,
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(parent_id.into()),
+        Some(format!("task:spawn:{child_id}")),
+    );
+    identity.durability = Some(AgentDurability::Ephemeral);
+    identity.created_at = now - chrono::Duration::seconds(30);
+    identity.updated_at = identity.created_at;
+    let task_id = format!("task:spawn:{child_id}");
+    let records = supervised_creation_records(&identity, parent_id, &task_id, None);
+    host.runtime_db()
+        .transaction(|tx| {
+            crate::runtime_db::evidence::upsert_agent_identity_tx(tx, &identity)?;
+            crate::runtime_db::agent_relations::upsert_canonical_record_set_tx(tx, &records)?;
+            let mut state = AgentState::new(child_id);
+            state.status = AgentStatus::AwakeIdle;
+            crate::runtime_db::evidence::upsert_agent_state_tx(tx, &state)?;
+            Ok(())
+        })
+        .unwrap();
+    host.cache_agent_identity(&identity).unwrap();
+    identity
+}
+
+#[tokio::test]
+async fn force_delete_recovers_expired_sleep_internal_followup_while_ordinary_paths_stay_strict() {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "expired-sleep-followup");
+    let db = host.runtime_db();
+
+    // Construct the exact #5575 regression shape:
+    // internal_followup last turn, NO SystemTick message, expired sleeping_until.
+    let expired_deadline = Utc::now() - chrono::Duration::days(60);
+    let mut state = db.agent_states().latest(&child.agent_id).unwrap().unwrap();
+    state.status = AgentStatus::Asleep;
+    state.sleeping_until = Some(expired_deadline);
+    state.last_turn_terminal = Some(TurnTerminalRecord {
+        turn_id: "turn-followup-1".into(),
+        turn_index: 1,
+        kind: TurnTerminalKind::Completed,
+        reason: Some("internal_followup".into()),
+        last_assistant_message: Some("done".into()),
+        no_brief_reason: None,
+        checkpoint: None,
+        completed_at: Utc::now() - chrono::Duration::days(59),
+        duration_ms: 10,
+    });
+    db.agent_states().upsert_for_fixture(&state).unwrap();
+
+    // 1. Ordinary safe cleanup preflight & submit MUST STILL reject (fail-closed not relaxed).
+    let preflight = host
+        .preflight_control_plane_agent_cleanup(&child.agent_id, child.incarnation)
+        .await
+        .unwrap();
+    assert!(!preflight.safe_to_submit);
+    assert_eq!(
+        preflight.blocker.as_deref(),
+        Some("runtime_execution_or_wake")
+    );
+    assert!(host
+        .begin_control_plane_agent_cleanup(
+            &child.agent_id,
+            child.incarnation,
+            "authenticated_operator_control",
+            None,
+        )
+        .await
+        .is_err());
+
+    // 2. Bootstrap recovery MUST NOT wrongly clear sleeping_until (no matching SystemTick).
+    let loaded = host.get_operator_agent(&child.agent_id).await.unwrap();
+    loaded.wait_for_bootstrap().await.unwrap();
+    assert_eq!(
+        loaded.agent_state().await.unwrap().sleeping_until,
+        Some(expired_deadline),
+        "bootstrap must not clear sleeping_until without matching SystemTick evidence"
+    );
+
+    // 3. Force delete preview is read-only and eligible; force delete completes cleanly.
+    let preview = host
+        .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), false, true)
+        .await
+        .unwrap();
+    assert!(preview.eligible, "{preview:?}");
+    assert_eq!(preview.pending_work.sleeping_until, Some(expired_deadline));
+    assert!(preview.pending_work.sleep_expired);
+    assert!(preview.confirmation_token.is_some());
+
+    let (deleting, job, created) = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(
+                child.incarnation,
+                "recover expired sleep without SystemTick",
+                false,
+                preview.confirmation_token,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(created);
+    assert_eq!(deleting.status, AgentRegistryStatus::Deleting);
+    assert_eq!(job.mode, AgentDeletionMode::Delete);
+
+    host.execute_deletion_job(job.clone()).await.unwrap();
+    let (final_id, final_job) = host
+        .operator_agent_deletion_status(&child.agent_id)
+        .unwrap();
+    assert_eq!(final_id.status, AgentRegistryStatus::Deleted);
+    assert_eq!(final_job.unwrap().status, AgentDeletionStatus::Completed);
+
+    // Durable audit survives and records original_sleeping_until.
+    let record = host
+        .operator_agent_deletion_record(&job.deletion_id)
+        .unwrap()
+        .expect("durable force-delete audit record");
+    let audit = record.force_delete_audit.expect("force delete audit");
+    assert_eq!(audit.event_kind, "agent_force_delete_requested");
+    assert_eq!(audit.original_sleeping_until, Some(expired_deadline));
+    assert_eq!(record.status, AgentDeletionStatus::Completed);
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_cancels_unexpired_sleep_timers_wakes_waits_queues_and_settles_parent_once() {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "busy-sleeping-child");
+    let parent_id = host.config().default_agent_id.clone();
+    let db = host.runtime_db();
+    let now = Utc::now();
+
+    // Seed unexpired sleep + pending wake hint.
+    let future_sleep = now + chrono::Duration::hours(6);
+    let mut state = db.agent_states().latest(&child.agent_id).unwrap().unwrap();
+    state.status = AgentStatus::Asleep;
+    state.sleeping_until = Some(future_sleep);
+    state.pending_wake_hint = Some(crate::types::PendingWakeHint {
+        reason: "scheduled_followup".into(),
+        description: Some("sensitive user prompt should not leak".into()),
+        source: None,
+        scope: None,
+        external_trigger_id: None,
+        resource: None,
+        body: Some(MessageBody::Text {
+            text: "SECRET_MESSAGE_BODY_DO_NOT_COPY".into(),
+        }),
+        content_type: None,
+        correlation_id: None,
+        causation_id: None,
+        created_at: now,
+    });
+    db.agent_states().upsert_for_fixture(&state).unwrap();
+
+    // Seed active timer, active wait, queued input, and open work item on the child.
+    let timer = TimerRecord {
+        id: "timer-child-1".into(),
+        agent_id: child.agent_id.clone(),
+        created_at: now,
+        duration_ms: 7_200_000,
+        interval_ms: None,
+        repeat: false,
+        status: TimerStatus::Active,
+        content: crate::types::TimerContent {
+            title: Some("future reminder".into()),
+            instruction: Some("check later".into()),
+        },
+        next_fire_at: Some(now + chrono::Duration::hours(2)),
+        last_fired_at: None,
+        fire_count: 0,
+        paused_remaining_ms: None,
+        schedule_generation: 0,
+        calendar: None,
+    };
+    db.timers().upsert(&timer).unwrap();
+    db.wait_conditions()
+        .upsert(&WaitConditionRecord {
+            id: "wait-child-1".into(),
+            agent_id: child.agent_id.clone(),
+            work_item_id: None,
+            status: WaitConditionStatus::Active,
+            kind: WaitConditionKind::Task,
+            source: None,
+            subject_ref: Some("ext-dep".into()),
+            waiting_for: "external dependency".into(),
+            wake_sources: vec![WakeSource::TaskResult {
+                task_id: "ext-dep".into(),
+            }],
+            continuation: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: None,
+            resolved_at: None,
+            cancelled_at: None,
+            turn_id: None,
+            trigger_message_id: None,
+            triggered_at: None,
+        })
+        .unwrap();
+    db.queue_entries()
+        .upsert(&QueueEntryRecord {
+            message_id: "msg-queued-child-1".into(),
+            agent_id: child.agent_id.clone(),
+            priority: Priority::Normal,
+            status: QueueEntryStatus::Queued,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+    db.work_items()
+        .insert_new(&WorkItemRecord::new(
+            &child.agent_id,
+            "pending child work",
+            WorkItemState::Open,
+        ))
+        .unwrap();
+
+    // Seed BOTH an unfinished parent task AND an already-terminal parent task referencing this child.
+    let unfinished_task = TaskRecord {
+        id: "task-parent-unfinished".into(),
+        agent_id: parent_id.clone(),
+        kind: TaskKind::ChildAgentTask,
+        status: TaskStatus::Running,
+        created_at: now,
+        updated_at: now,
+        parent_message_id: None,
+        work_item_id: None,
+        summary: Some("waiting on child".into()),
+        detail: Some(serde_json::json!({
+            "child_agent_id": child.agent_id,
+            "target": { "kind": "child_agent", "agent_id": child.agent_id, "incarnation": child.incarnation }
+        })),
+        recovery: Some(TaskRecoverySpec::ChildAgentTask {
+            summary: "waiting on child".into(),
+            prompt: "do not resend".into(),
+            authority_class: AuthorityClass::OperatorInstruction,
+            workspace_mode: ChildAgentWorkspaceMode::Inherit,
+            lifecycle_disposition: AgentLifecycleDisposition::Retain,
+        }),
+    };
+    let terminal_task = TaskRecord {
+        id: "task-parent-completed".into(),
+        agent_id: parent_id.clone(),
+        kind: TaskKind::ChildAgentTask,
+        status: TaskStatus::Completed,
+        created_at: now - chrono::Duration::seconds(10),
+        updated_at: now - chrono::Duration::seconds(5),
+        parent_message_id: None,
+        work_item_id: None,
+        summary: Some("already done".into()),
+        detail: Some(serde_json::json!({
+            "child_agent_id": child.agent_id,
+            "target": { "kind": "child_agent", "agent_id": child.agent_id, "incarnation": child.incarnation }
+        })),
+        recovery: None,
+    };
+    db.tasks().upsert(&unfinished_task).unwrap();
+    db.tasks().upsert(&terminal_task).unwrap();
+
+    let preview = host
+        .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), false, true)
+        .await
+        .unwrap();
+    assert!(preview.eligible);
+    assert!(!preview.pending_work.sleep_expired);
+    assert_eq!(preview.pending_work.active_timers, 1);
+    assert_eq!(preview.pending_work.active_waits, 1);
+    assert_eq!(preview.pending_work.queued_inputs, 1);
+    assert_eq!(preview.pending_work.open_work_items, 1);
+    assert_eq!(preview.pending_work.unfinished_inbound_tasks, 1);
+
+    let (_, job, _) = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(
+                child.incarnation,
+                "cancel unexpired sleep and pending work",
+                false,
+                preview.confirmation_token,
+            ),
+        )
+        .await
+        .unwrap();
+    host.execute_deletion_job(job.clone()).await.unwrap();
+
+    // Zero orphan timers, waits, queues, work items, or active state remain for child.
+    let orphans: (i64, i64, i64, i64) = db
+        .with_read(|conn| {
+            Ok((
+                conn.query_row(
+                    "SELECT COUNT(*) FROM timers WHERE agent_id = ?1",
+                    [&child.agent_id],
+                    |r| r.get(0),
+                )?,
+                conn.query_row(
+                    "SELECT COUNT(*) FROM wait_conditions WHERE agent_id = ?1",
+                    [&child.agent_id],
+                    |r| r.get(0),
+                )?,
+                conn.query_row(
+                    "SELECT COUNT(*) FROM queue_entries WHERE agent_id = ?1",
+                    [&child.agent_id],
+                    |r| r.get(0),
+                )?,
+                conn.query_row(
+                    "SELECT COUNT(*) FROM work_items WHERE agent_id = ?1",
+                    [&child.agent_id],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(orphans, (0, 0, 0, 0));
+
+    // Unfinished parent task resolves via durable fence to Cancelled (agent_deleted),
+    // and already-terminal parent task is NEVER overwritten.
+    let cancelled = host
+        .deleted_target_result(&child.agent_id, Some(child.incarnation))
+        .unwrap()
+        .expect("fenced child produces cancellation result for waiting parent");
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
+    assert_eq!(
+        cancelled.task_detail.as_ref().unwrap()["cancellation_reason"],
+        "agent_deleted"
+    );
+    assert_eq!(
+        db.tasks()
+            .latest(&terminal_task.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Completed
+    );
+
+    // Durable audit must NOT copy sensitive message bodies!
+    let record = host
+        .operator_agent_deletion_record(&job.deletion_id)
+        .unwrap()
+        .unwrap();
+    let json_text = serde_json::to_string(&record).unwrap();
+    assert!(!json_text.contains("SECRET_MESSAGE_BODY_DO_NOT_COPY"));
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_cascade_scope_binding_and_promoted_isolation() {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "parent-child");
+    let grandchild = seed_supervised_child(&host, &child.agent_id, "grandchild-supervised");
+
+    // Also create a promoted/independent agent that retains creation lineage to `child`
+    // (must NOT block non-cascade and must NOT be deleted by cascade!).
+    let mut promoted = AgentIdentityRecord::new(
+        "promoted-independent",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    promoted.lineage_parent_agent_id = Some(child.agent_id.clone());
+    host.runtime_db()
+        .transaction(|tx| {
+            crate::runtime_db::evidence::upsert_agent_identity_tx(tx, &promoted)?;
+            let mut state = AgentState::new(&promoted.agent_id);
+            state.status = AgentStatus::AwakeIdle;
+            crate::runtime_db::evidence::upsert_agent_state_tx(tx, &state)?;
+            Ok(())
+        })
+        .unwrap();
+    host.cache_agent_identity(&promoted).unwrap();
+
+    // 1. Without --cascade-supervised-children: blocked by supervised grandchild (not promoted).
+    let preview_no_cascade = host
+        .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), false, true)
+        .await
+        .unwrap();
+    assert!(!preview_no_cascade.eligible);
+    assert_eq!(preview_no_cascade.verdict, "blocked_descendants");
+    assert_eq!(preview_no_cascade.descendants.blocking_descendants.len(), 1);
+    assert_eq!(
+        preview_no_cascade.descendants.blocking_descendants[0].agent_id,
+        grandchild.agent_id
+    );
+    assert!(host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(child.incarnation, "no cascade", false, None),
+        )
+        .await
+        .is_err());
+
+    // 2. Preview WITH cascade -> gets confirmation_token bound to [grandchild].
+    let preview_cascade = host
+        .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), true, true)
+        .await
+        .unwrap();
+    assert!(preview_cascade.eligible);
+    assert_eq!(preview_cascade.descendants.affected_descendants.len(), 1);
+    let old_token = preview_cascade
+        .confirmation_token
+        .clone()
+        .expect("scope token");
+
+    // 3. Add a second supervised descendant AFTER preview -> old confirmation_token MUST reject!
+    let grandchild_2 = seed_supervised_child(&host, &child.agent_id, "grandchild-new");
+    let scope_err = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(child.incarnation, "stale scope", true, Some(old_token)),
+        )
+        .await
+        .expect_err("newly added descendant must invalidate preview confirmation_token");
+    assert!(
+        scope_err.to_string().contains("force_delete_scope_changed"),
+        "{scope_err}"
+    );
+    // Zero partial fencing on scope rejection.
+    assert_eq!(
+        host.agent_identity_record(&child.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Active
+    );
+
+    // 4. Re-preview & submit with updated token -> deletes child + both supervised grandchildren,
+    //    leaves promoted independent agent Active and untouched!
+    let fresh_preview = host
+        .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), true, true)
+        .await
+        .unwrap();
+    assert!(fresh_preview.eligible);
+    assert_eq!(fresh_preview.descendants.affected_descendants.len(), 2);
+
+    let (_, job, _) = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(
+                child.incarnation,
+                "confirmed cascade",
+                true,
+                fresh_preview.confirmation_token,
+            ),
+        )
+        .await
+        .unwrap();
+    host.execute_deletion_job(job.clone()).await.unwrap();
+
+    assert_eq!(
+        host.agent_identity_record(&child.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
+    );
+    assert_eq!(
+        host.agent_identity_record(&grandchild.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
+    );
+    assert_eq!(
+        host.agent_identity_record(&grandchild_2.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
+    );
+    assert_eq!(
+        host.agent_identity_record(&promoted.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Active,
+        "promoted independent agent with creation lineage must never be cascaded"
+    );
+
+    // Also verify force-delete rejects promoted/independent agent directly.
+    let promoted_preview = host
+        .preview_force_delete_agent(&promoted.agent_id, Some(promoted.incarnation), false, true)
+        .await
+        .unwrap();
+    assert!(!promoted_preview.eligible);
+    assert_eq!(promoted_preview.verdict, "not_applicable");
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_default_archive_failure_recovery_and_dirty_worktree_preservation() {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "deliverable-and-dirty");
+
+    // 1. Place a user deliverable inside AgentHome/work/.
+    let deliverable = host.agent_data_dir(&child.agent_id).join("work/report.md");
+    fs::create_dir_all(deliverable.parent().unwrap()).unwrap();
+    fs::write(&deliverable, "important user deliverable\n").unwrap();
+
+    // 2. Attach a real dirty Git worktree owned by child.
+    let git_dir = tempdir().unwrap();
+    let repo = git_dir.path().join("repo");
+    let checkout = git_dir.path().join("dirty-wt");
+    git(git_dir.path(), &["init", "-q", "repo"]);
+    git(&repo, &["commit", "--allow-empty", "-q", "-m", "init"]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "dirty-branch",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    fs::write(checkout.join("uncommitted.txt"), "do not lose me").unwrap();
+    let root = register_deletion_worktree_fixture(&host, &child, &repo, &checkout);
+    host.runtime_db()
+        .execution_root_entries()
+        .upsert(&root)
+        .unwrap();
+
+    let preview = host
+        .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), false, true)
+        .await
+        .unwrap();
+    assert!(preview.eligible);
+    assert!(preview.archive.enabled);
+    assert!(preview.archive.has_user_deliverables);
+    assert!(preview
+        .external_resources
+        .execution_root_ids
+        .contains(&root.execution_root_id));
+
+    let (_, job, _) = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(
+                child.incarnation,
+                "archive deliverables and preserve dirty worktree",
+                false,
+                preview.confirmation_token,
+            ),
+        )
+        .await
+        .unwrap();
+    let archive_path = job.archive_path.clone().expect("default archive enabled");
+
+    // Simulate an archive failure by placing a corrupt file at archive_path first.
+    fs::create_dir_all(archive_path.parent().unwrap()).unwrap();
+    fs::write(&archive_path, b"corrupt-partial-archive").unwrap();
+    assert!(
+        host.execute_deletion_job(job.clone()).await.is_err(),
+        "corrupt archive must fail Archive phase before destructive Index/Home"
+    );
+    // Source deliverable MUST still exist untouched!
+    assert_eq!(
+        fs::read_to_string(&deliverable).unwrap(),
+        "important user deliverable\n"
+    );
+    let stopped = host
+        .operator_agent_deletion_status(&child.agent_id)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(stopped.phase, AgentDeletionPhase::Archive);
+
+    // Fix the corrupt target and retry via explicit `--resolve retry-archive`.
+    fs::remove_file(&archive_path).unwrap();
+    let (_, retried, _) = host
+        .resolve_agent_deletion(
+            &child.agent_id,
+            AgentDeletionResolution::RetryArchive {
+                incarnation: child.incarnation,
+                deletion_id: job.deletion_id.clone(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried.status, AgentDeletionStatus::Pending);
+    host.execute_deletion_job(retried).await.unwrap();
+
+    // Sealed archive now exists and AgentHome is removed; dirty worktree stays on disk!
+    assert!(archive_path.is_file());
+    assert!(!deliverable.exists());
+    assert!(
+        checkout.join("uncommitted.txt").is_file(),
+        "dirty worktree must remain on disk and never be deleted with private home"
+    );
+
+    // Wait briefly for the one-shot resource worker to settle the dirty root as retained.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let settled_root = loop {
+        let rows = host
+            .operator_deletion_resources(Some((&job.deletion_id, child.incarnation)))
+            .unwrap();
+        if let Some(entry) = rows
+            .into_iter()
+            .find(|r| r.execution_root_id == root.execution_root_id && r.status == "retained")
+        {
+            break entry;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for dirty root settlement"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(settled_root.reason.as_deref(), Some("dirty"));
+    assert!(settled_root.retryable);
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_refuses_active_command_and_stale_run_without_partial_deletion_and_retries_after_exit(
+) {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "active-exec-child");
+    let descendant = seed_supervised_child(&host, &child.agent_id, "active-exec-grandchild");
+    let db = host.runtime_db();
+    let now = Utc::now();
+
+    // 1. Active CommandTask on descendant: cascading force delete MUST refuse BOTH without partial fencing,
+    //    returning task_id and `holon task stop` (NEVER `holon agent stop`).
+    let cmd_task = TaskRecord {
+        id: "cmd-running-1".into(),
+        agent_id: descendant.agent_id.clone(),
+        kind: TaskKind::CommandTask,
+        status: TaskStatus::Running,
+        created_at: now,
+        updated_at: now,
+        parent_message_id: None,
+        work_item_id: None,
+        summary: Some("long shell command".into()),
+        detail: None,
+        recovery: None,
+    };
+    db.tasks().upsert(&cmd_task).unwrap();
+
+    let preview_cmd = host
+        .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), true, true)
+        .await
+        .unwrap();
+    assert!(!preview_cmd.eligible);
+    assert_eq!(preview_cmd.verdict, "blocked_active_execution");
+    assert_eq!(preview_cmd.execution_blockers.len(), 1);
+    assert_eq!(
+        preview_cmd.execution_blockers[0].task_id.as_deref(),
+        Some("cmd-running-1")
+    );
+    let steps = preview_cmd.execution_blockers[0].recovery_steps.join("\n");
+    assert!(
+        steps.contains("holon task stop cmd-running-1 --agent active-exec-grandchild"),
+        "{steps}"
+    );
+    assert!(
+        !steps.contains("holon agent stop"),
+        "must never recommend 403-returning agent stop: {steps}"
+    );
+
+    let err = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(child.incarnation, "try while cmd running", true, None),
+        )
+        .await
+        .expect_err("must refuse when cascaded descendant has running command");
+    assert!(
+        err.to_string().contains("force_delete_active_execution"),
+        "{err}"
+    );
+    assert_eq!(
+        host.agent_identity_record(&child.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Active,
+        "zero partial deletion on parent child"
+    );
+    assert_eq!(
+        host.agent_identity_record(&descendant.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Active,
+        "zero partial deletion on descendant"
+    );
+
+    // Finish the command task; now seed stale persisted running state on child (unloaded!).
+    let mut done_cmd = cmd_task.clone();
+    done_cmd.status = TaskStatus::Completed;
+    db.tasks().upsert(&done_cmd).unwrap();
+
+    let mut stale_state = db.agent_states().latest(&child.agent_id).unwrap().unwrap();
+    stale_state.status = AgentStatus::AwakeRunning;
+    stale_state.current_run_id = Some("run-stale-42".into());
+    db.agent_states().upsert_for_fixture(&stale_state).unwrap();
+
+    let preview_stale = host
+        .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), true, true)
+        .await
+        .unwrap();
+    assert!(!preview_stale.eligible);
+    assert_eq!(preview_stale.verdict, "blocked_stale_or_unproven_execution");
+    assert_eq!(
+        preview_stale.execution_blockers[0].run_id.as_deref(),
+        Some("run-stale-42")
+    );
+    let stale_steps = preview_stale.execution_blockers[0]
+        .recovery_steps
+        .join("\n");
+    assert!(
+        stale_steps.contains("holon debug scheduler-recovery"),
+        "{stale_steps}"
+    );
+    assert!(!stale_steps.contains("holon agent stop"), "{stale_steps}");
+
+    assert!(host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(child.incarnation, "try while stale running", true, None),
+        )
+        .await
+        .is_err());
+
+    // After reconciling exit evidence, retry succeeds cleanly!
+    stale_state.status = AgentStatus::Stopped;
+    stale_state.current_run_id = None;
+    db.agent_states().upsert_for_fixture(&stale_state).unwrap();
+
+    let preview_ready = host
+        .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), true, true)
+        .await
+        .unwrap();
+    assert!(preview_ready.eligible);
+    let (_, job, _) = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(
+                child.incarnation,
+                "retry after exit settled",
+                true,
+                preview_ready.confirmation_token,
+            ),
+        )
+        .await
+        .unwrap();
+    host.execute_deletion_job(job).await.unwrap();
+    assert_eq!(
+        host.agent_identity_record(&child.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_atomic_audit_rollback_replay_restart_policy_conflict_and_gc_independent_audit(
+) {
+    let (home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "atomic-audit-child");
+    let db = host.runtime_db();
+
+    // 1. Inject audit persistence failure -> entire transaction rolls back atomically!
+    host.fail_next_force_delete_audit_for_test();
+    let err = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(
+                child.incarnation,
+                "audit failure rollback test",
+                false,
+                None,
+            ),
+        )
+        .await
+        .expect_err("injected audit failure must fail admission");
+    assert!(
+        err.to_string()
+            .contains("injected_force_delete_audit_failure"),
+        "{err}"
+    );
+    assert_eq!(
+        host.agent_identity_record(&child.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Active,
+        "identity must roll back to Active"
+    );
+    assert!(db
+        .agent_deletions()
+        .latest_for_agent(&child.agent_id)
+        .unwrap()
+        .is_none());
+    let audit_count: i64 = db
+        .with_read(|c| {
+            Ok(
+                c.query_row("SELECT COUNT(*) FROM agent_force_delete_audits", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(audit_count, 0);
+
+    // 2. Existing different-policy job (ParentCleanup) must NOT be upgraded or duplicated by force delete.
+    let other_child = retained_cleanup_fixture(&host, "different-policy-child");
+    let (_, safe_job, _, _) = host
+        .begin_control_plane_agent_cleanup(
+            &other_child.agent_id,
+            other_child.incarnation,
+            "authenticated_operator_control",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(safe_job.mode, AgentDeletionMode::ParentCleanup);
+    let conflict_err = host
+        .begin_force_delete_agent(
+            &other_child.agent_id,
+            force_opts(
+                other_child.incarnation,
+                "do not upgrade safe job",
+                false,
+                None,
+            ),
+        )
+        .await
+        .expect_err("must not upgrade ParentCleanup job to force delete");
+    assert!(
+        conflict_err
+            .to_string()
+            .contains("force_delete_existing_job_conflict"),
+        "{conflict_err}"
+    );
+    assert_eq!(
+        db.agent_deletions()
+            .latest_for_agent(&other_child.agent_id)
+            .unwrap()
+            .unwrap()
+            .deletion_id,
+        safe_job.deletion_id
+    );
+
+    // 3. Normal force delete succeeds, and identical replay returns the SAME job idempotently.
+    let (_, job_1, created_1) = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(child.incarnation, "legit force delete", false, None),
+        )
+        .await
+        .unwrap();
+    assert!(created_1);
+    let (_, job_2, created_2) = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(child.incarnation, "legit force delete", false, None),
+        )
+        .await
+        .unwrap();
+    assert!(!created_2);
+    assert_eq!(job_2.deletion_id, job_1.deletion_id);
+
+    // 4. Restart resumes incomplete job and drives it to completion.
+    let config = (*host.config()).clone();
+    host.shutdown().await.unwrap();
+    let restarted = RuntimeHost::new(config).unwrap();
+    let resumed_job = restarted
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&child.agent_id)
+        .unwrap()
+        .unwrap();
+    restarted.execute_deletion_job(resumed_job).await.unwrap();
+    assert_eq!(
+        restarted
+            .agent_identity_record(&child.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
+    );
+
+    // 5. Purge ALL audit_events (simulating runtime-history retention GC) and verify
+    //    durable force-delete audit is STILL queryable by deletion_id!
+    restarted
+        .runtime_db()
+        .transaction(|tx| {
+            tx.execute("DELETE FROM audit_events", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let record = restarted
+        .operator_agent_deletion_record(&job_1.deletion_id)
+        .unwrap()
+        .expect("force-delete audit must survive AgentHome removal and audit_events GC");
+    assert_eq!(record.status, AgentDeletionStatus::Completed);
+    let audit = record.force_delete_audit.unwrap();
+    assert_eq!(audit.control_principal, "trusted_local_operator");
+    assert_eq!(
+        audit.declared_caller_agent_id.as_deref(),
+        Some("operator-peer")
+    );
+    assert_eq!(audit.target_agent_id, child.agent_id);
+    assert_eq!(audit.target_incarnation, child.incarnation);
+    assert_eq!(audit.reason, "legit force delete");
+
+    // 6. Recreating same agent ID (incarnation 2) must reject old incarnation 1 confirmation!
+    restarted
+        .runtime_db()
+        .agent_identities()
+        .reincarnate_with_bootstrap_and_relations(
+            &child.agent_id,
+            "recreate-test",
+            &restarted.inner.input_evidence_budget,
+            |old| {
+                let mut fresh = old.clone();
+                fresh.incarnation = old.incarnation + 1;
+                fresh.revision = old.revision + 1;
+                fresh.status = AgentRegistryStatus::Active;
+                fresh.deleted_at = None;
+                fresh.created_at = Utc::now();
+                fresh.updated_at = fresh.created_at;
+                let bootstrap = crate::types::AgentBootstrapRecord::new(
+                    &child.agent_id,
+                    crate::types::AgentBootstrapDesiredState {
+                        execution_driver: None,
+                        acp_model: None,
+                        template: None,
+                        catalog_agent_home: None,
+                        workspace: None,
+                        model_resolution: None,
+                        initial_message: None,
+                        default_initial_message: false,
+                        initial_response_language: None,
+                    },
+                );
+                let relations = supervised_creation_records(
+                    &fresh,
+                    &restarted.config().default_agent_id,
+                    "task:recreated",
+                    None,
+                );
+                (fresh, bootstrap, relations)
+            },
+        )
+        .unwrap();
+    let stale_err = restarted
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(1, "stale confirmation from incarnation 1", false, None),
+        )
+        .await
+        .expect_err("recreated incarnation 2 must reject incarnation 1 confirmation");
+    assert!(
+        stale_err
+            .to_string()
+            .contains("force_delete_stale_incarnation"),
+        "{stale_err}"
+    );
+    restarted.shutdown().await.unwrap();
+    drop(home);
+}
+
+#[tokio::test]
+async fn force_delete_joint_workspace_handoff_5574_unrelated_and_conflict_recovery() {
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let now_ts = Utc::now().to_rfc3339();
+
+    // Case 1: Force delete enters Workspace with an UNRELATED anomalous row -> skips untouched & completes!
+    let clean_child = retained_cleanup_fixture(&host, "force-joint-unrelated");
+    let unrelated_entry = ExecutionRootEntry {
+        execution_root_id: "unrelated-force-root".into(),
+        workspace_id: "ws-other".into(),
+        filesystem_path: PathBuf::from("/tmp/unrelated-force-wt"),
+        root_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+        created_at: Utc::now() - chrono::Duration::seconds(10),
+        removed_at: None,
+        worktree: Some(WorktreeArtifactMetadata {
+            git_common_dir: None,
+            git_dir: None,
+            branch: None,
+            branch_ref: None,
+            head_commit: None,
+            detached: false,
+            requested_base_ref: None,
+            resolved_base_commit: None,
+            registered_by_agent_id: Some("other-agent".into()),
+            registered_by_incarnation: Some(1),
+            provenance: WorktreeProvenance::RuntimeCreated,
+            authorized_agent_ids: vec!["other-agent".into()],
+            generation: None,
+            removal_intent: None,
+            last_cleanup: None,
+        }),
+    };
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO execution_root_entries
+             (execution_root_id, workspace_id, filesystem_path, root_kind, created_at, removed_at, payload_json)
+             VALUES (?1, ?2, ?3, 'git_worktree_root', ?4, ?5, ?6)",
+            rusqlite::params![
+                "unrelated-force-root",
+                "ws-other",
+                "/tmp/unrelated-force-wt",
+                unrelated_entry.created_at.to_rfc3339(),
+                &now_ts,
+                serde_json::to_string(&unrelated_entry)?,
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let (_, clean_job, _) = host
+        .begin_force_delete_agent(
+            &clean_child.agent_id,
+            force_opts(
+                clean_child.incarnation,
+                "force with unrelated anomaly",
+                false,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    host.execute_deletion_job(clean_job).await.unwrap();
+    assert_eq!(
+        host.agent_identity_record(&clean_child.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Deleted
+    );
+
+    // Case 2: Force delete enters Workspace with an ASSOCIATED conflict -> parks on 1st attempt per #5574,
+    //         re-running force delete CANNOT bypass, and `retain_conflicting_root` safely recovers & records decision!
+    let conflict_child = retained_cleanup_fixture(&host, "force-joint-conflict");
+    let conflict_entry = ExecutionRootEntry {
+        execution_root_id: "assoc-force-conflict-root".into(),
+        workspace_id: "ws-assoc".into(),
+        filesystem_path: PathBuf::from("/tmp/assoc-force-wt"),
+        root_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+        created_at: Utc::now() - chrono::Duration::seconds(10),
+        removed_at: None,
+        worktree: Some(WorktreeArtifactMetadata {
+            git_common_dir: None,
+            git_dir: None,
+            branch: None,
+            branch_ref: None,
+            head_commit: None,
+            detached: false,
+            requested_base_ref: None,
+            resolved_base_commit: None,
+            registered_by_agent_id: Some(conflict_child.agent_id.clone()),
+            registered_by_incarnation: Some(conflict_child.incarnation),
+            provenance: WorktreeProvenance::RuntimeCreated,
+            authorized_agent_ids: vec![conflict_child.agent_id.clone()],
+            generation: None,
+            removal_intent: None,
+            last_cleanup: None,
+        }),
+    };
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO execution_root_entries
+             (execution_root_id, workspace_id, filesystem_path, root_kind, created_at, removed_at, payload_json)
+             VALUES (?1, ?2, ?3, 'git_worktree_root', ?4, ?5, ?6)",
+            rusqlite::params![
+                "assoc-force-conflict-root",
+                "ws-assoc",
+                "/tmp/assoc-force-wt",
+                conflict_entry.created_at.to_rfc3339(),
+                &now_ts,
+                serde_json::to_string(&conflict_entry)?,
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let (_, conflict_job, _) = host
+        .begin_force_delete_agent(
+            &conflict_child.agent_id,
+            force_opts(
+                conflict_child.incarnation,
+                "force hitting 5574 conflict",
+                false,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(host
+        .execute_deletion_job(conflict_job.clone())
+        .await
+        .is_err());
+
+    let parked = host
+        .operator_agent_deletion_status(&conflict_child.agent_id)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(parked.status, AgentDeletionStatus::NeedsAttention);
+    assert_eq!(
+        parked.failure_kind,
+        Some(AgentDeletionFailureKind::TerminalInvariant)
+    );
+    assert_eq!(
+        parked.required_input,
+        Some(AgentDeletionRequiredInput::OwnershipResolution)
+    );
+    assert_eq!(parked.attempts, 1);
+
+    // Re-running force delete MUST NOT bypass the parked #5574 stop!
+    let bypass_err = host
+        .begin_force_delete_agent(
+            &conflict_child.agent_id,
+            force_opts(conflict_child.incarnation, "attempt bypass", false, None),
+        )
+        .await
+        .expect_err("force delete must never bypass parked #5574 job");
+    assert!(
+        bypass_err
+            .to_string()
+            .contains("force_delete_existing_job_conflict"),
+        "{bypass_err}"
+    );
+
+    // Recover via audited `retain_conflicting_root` -> completes original job & logs recovery decision on audit!
+    let (_, resumed, _) = host
+        .resolve_agent_deletion(
+            &conflict_child.agent_id,
+            AgentDeletionResolution::RetainConflictingRoot {
+                incarnation: conflict_child.incarnation,
+                deletion_id: parked.deletion_id.clone(),
+                execution_root_id: "assoc-force-conflict-root".into(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .unwrap();
+    host.execute_deletion_job(resumed).await.unwrap();
+
+    let record = host
+        .operator_agent_deletion_record(&parked.deletion_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, AgentDeletionStatus::Completed);
+    assert_eq!(record.recovery_decisions.len(), 1);
+    assert_eq!(
+        record.recovery_decisions[0].decision,
+        "retain_conflicting_root"
+    );
+    assert_eq!(
+        record.recovery_decisions[0].execution_root_id.as_deref(),
+        Some("assoc-force-conflict-root")
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_and_concurrent_wake_race_allows_only_one_winner() {
+    let (_home, host) = test_host();
+    let child = retained_cleanup_fixture(&host, "race-wake-child");
+    let loaded = host.get_operator_agent(&child.agent_id).await.unwrap();
+    loaded.wait_for_bootstrap().await.unwrap();
+
+    // Hold a barrier so wake/activation and force delete race concurrently.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let host_del = host.clone();
+    let id_del = child.agent_id.clone();
+    let b_del = barrier.clone();
+    let del_task = tokio::spawn(async move {
+        b_del.wait().await;
+        host_del
+            .begin_force_delete_agent(
+                &id_del,
+                force_opts(child.incarnation, "concurrent wake race", false, None),
+            )
+            .await
+    });
+
+    let host_wake = host.clone();
+    let id_wake = child.agent_id.clone();
+    let b_wake = barrier.clone();
+    let wake_task = tokio::spawn(async move {
+        b_wake.wait().await;
+        // Attempt to admit a new message/wake directly into the runtime DB for the child.
+        let msg = MessageEnvelope::new(
+            &id_wake,
+            MessageKind::InternalFollowup,
+            MessageOrigin::System {
+                subsystem: "race_fixture".into(),
+            },
+            AuthorityClass::RuntimeInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "concurrent wake".into(),
+            },
+        );
+        host_wake.runtime_db().transaction(|tx| {
+            crate::runtime_db::reclamation::ensure_work_admission_tx(tx, &id_wake)?;
+            crate::runtime_db::repositories::upsert_queue_entry_tx(
+                tx,
+                &QueueEntryRecord {
+                    message_id: msg.id.clone(),
+                    agent_id: id_wake.clone(),
+                    priority: Priority::Normal,
+                    status: QueueEntryStatus::Queued,
+                    created_at: Utc::now(),
+                    updated_at: Utc::now(),
+                },
+            )?;
+            Ok(())
+        })
+    });
+
+    let (del_res, wake_res) = tokio::join!(del_task, wake_task);
+    let del_res = del_res.unwrap();
+    let wake_res = wake_res.unwrap();
+
+    // If force delete succeeded first, either wake was fenced (`Err`) OR wake landed
+    // BEFORE force delete committed, in which case force delete cleanly queued/aborted it
+    // without leaving any runnable runtime or orphan queue entry.
+    match (del_res, wake_res) {
+        (Ok((_, job, _)), Err(_)) => {
+            // Force delete won the fence; wake was rejected!
+            host.execute_deletion_job(job).await.unwrap();
+            assert_eq!(
+                host.agent_identity_record(&child.agent_id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                AgentRegistryStatus::Deleted
+            );
+        }
+        (Ok((_, job, _)), Ok(())) => {
+            // Wake committed before force delete fenced; force delete then fenced &
+            // cancelled the queued input cleanly with zero resurrection.
+            host.execute_deletion_job(job).await.unwrap();
+            assert_eq!(
+                host.agent_identity_record(&child.agent_id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                AgentRegistryStatus::Deleted
+            );
+            let remaining_queues: i64 = host
+                .runtime_db()
+                .with_read(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM queue_entries WHERE agent_id = ?1",
+                        [&child.agent_id],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(remaining_queues, 0);
+        }
+        (Err(_), Ok(())) => {
+            // Wake won; force delete refused with zero partial fencing.
+            assert_eq!(
+                host.agent_identity_record(&child.agent_id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                AgentRegistryStatus::Active
+            );
+        }
+        (Err(e1), Err(e2)) => {
+            panic!("both sides failed unexpectedly: del={e1}, wake={e2}");
+        }
+    }
+    host.shutdown().await.unwrap();
+}
