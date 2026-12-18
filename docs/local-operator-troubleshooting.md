@@ -323,9 +323,9 @@ instead of retrying in a loop.
 
 ### Manual real-model smoke test
 
-The nightly schedule that used to run this probe is disabled (#5555), so run
-it by hand when upgrading `agy` or changing ACP code. Run this from a clean
-Holon checkout on a host with `agy` on `PATH`, existing Antigravity
+The nightly schedule that used to run this probe is disabled (issue #5555),
+so run it by hand when upgrading `agy` or changing ACP code. Run this from a
+clean Holon checkout on a host with `agy` on `PATH`, existing Antigravity
 authentication or `GEMINI_API_KEY` / `GOOGLE_API_KEY` in the environment,
 network access, and model quota. The probe uses the built-in Antigravity
 profile and may consume quota. It skips by default without starting `agy` or

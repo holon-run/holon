@@ -1,13 +1,13 @@
 # agy ACP nightly
 
-**Scheduling is disabled (#5555).** The
+**Scheduling is disabled (issue #5555).** The
 [independent workflow](../.github/workflows/acp-nightly.yml) has no
 `schedule` trigger any more. Each night it spent about 13 minutes on
 preparation and online API quota, `agy` stayed locked at 1.5.21, and the
 `authentication` failures of #4891 and #5066 came from the `holon-acp` client
-skipping the ACP `authenticate` step (fixed in #5555), not from the nightly
-credential. The existing `real_agy_acp_smoke` is a local or on-demand run
-instead: run it by hand when upgrading `agy` or changing ACP code, following
+skipping the ACP `authenticate` step (fixed in issue #5555), not from the
+nightly credential. The existing `real_agy_acp_smoke` is a local or on-demand
+run instead: run it by hand when upgrading `agy` or changing ACP code, following
 [the manual smoke test](local-operator-troubleshooting.md#manual-real-model-smoke-test).
 
 The workflow keeps `workflow_dispatch` and is not a PR, release, or required

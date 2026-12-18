@@ -1,9 +1,9 @@
 name: agy ACP nightly
 
-# The daily `schedule` trigger was removed in #5555. Every run spent about 13
-# minutes on preparation and online API quota, `agy` stayed locked at 1.5.21,
-# and the failures it kept reporting (#4891, #5066) traced back to the client
-# missing the ACP `authenticate` handshake, not to this workflow.
+# The daily `schedule` trigger was removed in issue #5555. Every run spent
+# about 13 minutes on preparation and online API quota, `agy` stayed locked at
+# 1.5.21, and the failures it kept reporting (#4891, #5066) traced back to the
+# client missing the ACP `authenticate` handshake, not to this workflow.
 #
 # The real `agy` smoke test (`real_agy_acp_smoke`) is now a local or on-demand
 # run for `agy` upgrades and ACP code changes. The command is in
