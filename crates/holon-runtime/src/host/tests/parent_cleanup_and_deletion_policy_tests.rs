@@ -842,8 +842,12 @@ async fn subagent_reminder_reports_retention_state_and_defers_busy_parent() {
         .unwrap();
 
     let now = Utc::now();
+    let day7 = now + chrono::Duration::days(7);
     host.runtime_db()
-        .scan_subagent_cleanup(None, 16, now, chrono::Duration::zero(), true)
+        .scan_subagent_reminder_round(16, now, true)
+        .unwrap();
+    host.runtime_db()
+        .scan_subagent_reminder_round(16, day7, true)
         .unwrap();
     let message = host
         .runtime_db()
@@ -866,7 +870,7 @@ async fn subagent_reminder_reports_retention_state_and_defers_busy_parent() {
         .unwrap();
     assert!(!host
         .runtime_db()
-        .subagent_reminder_is_current(&message)
+        .subagent_reminder_is_current(&message, day7)
         .unwrap());
     assert_eq!(
         host.runtime_db()
@@ -884,7 +888,7 @@ async fn subagent_reminder_reports_retention_state_and_defers_busy_parent() {
         .unwrap();
     assert!(host
         .runtime_db()
-        .subagent_reminder_is_current(&message)
+        .subagent_reminder_is_current(&message, day7)
         .unwrap());
     host.shutdown().await.unwrap();
 }

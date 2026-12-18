@@ -264,17 +264,36 @@ pub(crate) fn idle_evidence_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<S
             |row| row.get(0),
         )
         .optional()?;
+    let transcript_sequence: Option<u64> = tx
+        .query_row(
+            "SELECT last_value FROM runtime_sequences WHERE domain=?1 AND scope_key=?2",
+            rusqlite::params![
+                holon_storage::evidence::TRANSCRIPT_SEQUENCE_DOMAIN,
+                super::evidence::agent_sequence_scope(agent_id),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
     let latest_task: Option<String> = tx.query_row(
         "SELECT MAX(updated_at) FROM tasks WHERE owner_agent_id = ?1 OR child_agent_id = ?1",
         [agent_id],
         |row| row.get(0),
     )?;
+    let latest_brief: Option<(String, String)> = tx
+        .query_row(
+            "SELECT created_at, evidence_id FROM briefs WHERE agent_id = ?1 ORDER BY created_at DESC, evidence_id DESC LIMIT 1",
+            [agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
     Ok(serde_json::to_string(&(
         incarnation,
         state.turn_index,
         message_sequence,
         state.last_turn_terminal,
         latest_task,
+        transcript_sequence,
+        latest_brief,
     ))?)
 }
 

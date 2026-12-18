@@ -39,7 +39,7 @@ catalog; read/decoding failures must not overwrite the old catalog.
 | `runtime_db/index_outbox.rs` | `RuntimeIndexOutboxRepository<'_>` | `high_watermark`, `agent_ids_with_pending`, `agent_ids_with_pending_async`, `agent_ids_with_watermarks`, `agent_ids_with_watermarks_async`, `high_watermark_for_agent`, `produced_watermark_for_agent`, `pending_count_for_agent`, `oldest_pending_created_at_for_agent`, `read_after`, `delete_acknowledged_through` |
 | `runtime_db/mod.rs` | `RuntimeDb` | `provider_quota_incident`, `storage_domain`, `storage_domains`, `storage_domain_is_complete`, `event_log_epoch`, `runtime_id`, `visibility_policy_generation` |
 | `runtime_db/observer_sync.rs` | `crate::runtime_db::RuntimeDb` | `observer_sync_foundations`, `agent_roster_snapshot_rows`, `agent_projection_snapshot_rows`, `agent_event_recovery_window` |
-| `runtime_db/reclamation_reminders.rs` | `RuntimeDb` | `pending_subagent_reminders`, `subagent_cleanup_candidates` |
+| `runtime_db/reclamation_reminders.rs` | `RuntimeDb` | `subagent_reminder_scan_is_due`, `subagent_reminder_scan_state`, `pending_subagent_reminders`, `subagent_cleanup_candidates` |
 | `runtime_db/repositories.rs` | `WorkItemRepository<'_>` | `latest`, `latest_for_agent`, `open_for_agent`, `latest_non_open_for_agent`, `latest_many`, `latest_all` |
 | `runtime_db/repositories.rs` | `AgentStateRepository<'_>` | `latest`, `latest_all` |
 | `runtime_db/repositories.rs` | `WorkspaceEntryRepository<'_>` | `latest_all` |

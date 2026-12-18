@@ -950,14 +950,34 @@ supervised children without activating them. Cleanup diagnostics are optional
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `runtime.reclamation.reminders_enabled` | boolean | `true` | Deliver durable, deduplicated internal reminders; at most one batch of 16 children per parent per day |
+| `runtime.reclamation.reminders_enabled` | boolean | `true` | Deliver durable, deduplicated internal reminders for supervised children continuously idle for at least 7×24h: candidate discovery runs once every 24h across all pages, each child repeats at most once every 7×24h after successful delivery, and each parent receives at most one batch (up to 16 children) per 24h |
 | `runtime.reclamation.idle_retirement_enabled` | boolean | `false` | Cooperatively exit fully idle child runtime instances, preserving identity, history and files |
-| `runtime.reclamation.idle_grace_seconds` | positive_integer | `600` | Observation grace before a reminder or idle instance retirement; does not expire identities |
+| `runtime.reclamation.idle_grace_seconds` | positive_integer | `600` | Observation grace (seconds) for cooperative idle runtime instance retirement only; decoupled from reminder discovery and 7-day reminder thresholds, and never expires identities |
 
-Reminders are enabled by default; idle retirement is opt-in. Both actions use runtime config reload. Stopped or
-budget-exhausted parents are deferred. Missing supervision and repeatedly failed
-parent cleanup produce deduplicated operator attention without an extra model
-call. Disabling an action stops new admissions; accepted deletion jobs continue.
+Reminders are enabled by default; idle retirement is opt-in. Both actions use
+runtime config reload. The timing controls are distinct:
+
+- **Daily reminder discovery scan (24h)**: Bounded full-sweep pagination for
+  ordinary parent reminder candidates with durable cursor/next-due state across
+  restarts.
+- **Per-subagent idle threshold and repeat interval (7×24h)**: A supervised
+  ephemeral child enters candidate status only after 7×24h of continuous
+  inactivity, no output, and no active execution under its current supervisor
+  (reset on activity, output, active execution, supervision transfer, or
+  incarnation change), and repeats at most once every 7×24h after actual
+  successful delivery. Undelivered or invalidated batches do not consume quota.
+- **Parent delivery rate limit (1 batch / 24h)**: Up to 16 due children are
+  batched per supervisor, at most once per 24h after actual delivery. Stopped,
+  budget-exhausted, or transiently busy parents are deferred; candidates are
+  revalidated before delivery. Reminders explicitly note that needed subagents
+  may continue to be kept and never trigger automatic deletion.
+- **Idle runtime retirement grace (`idle_grace_seconds`, default `600`)**:
+  Governs only `idle_retirement_enabled`. Deletion jobs, crash recovery,
+  orphaned supervision detection, and repeatedly failed parent cleanup notices
+  to the operator stay on the coordinator's 60-second sweep cadence and are not
+  gated by the daily reminder schedule or by `reminders_enabled = false`.
+
+Disabling an action stops new admissions; accepted deletion jobs continue.
 Idle retirement rejects active work, waits, timers and pending wake obligations.
 The durable default callback endpoint survives and reloads the agent through
 host ingress. Validate residency and reload latency on the deployment before
