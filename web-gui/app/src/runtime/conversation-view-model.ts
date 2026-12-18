@@ -215,6 +215,7 @@ export function turnResultPresentation(
 
 /** Execution state is independent of Brief arrival and loading. */
 export function turnExecutionPresentation(turn: ConversationTurnGroup) {
+  if (turn.contentDeleted === true || turn.result.kind === "deleted") return "completed";
   if (turn.execution.kind === "active") return "running";
   if (
     turn.execution.outcome === "aborted"
