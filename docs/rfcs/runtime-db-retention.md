@@ -177,9 +177,10 @@ bounded retention slices before `tool_executions` pruning unlocks, preserving
 exact reference protection across arbitrary timestamps, turns, and agents.
 
 Tool executions are not memory index sources, so deleting one writes no
-memory-index delete intent. Legacy `tool_command_receipt` and
-`tool_execution_output` index rows left by older runtimes are hidden from
-search and pruned by the next index rebuild, not by retention.
+memory-index delete intent. Legacy index rows of any kind an older runtime
+wrote for a tool execution (`tool_command_receipt`, `tool_command_output`,
+`tool_execution_output`, and their `*_preview` variants) are hidden from search
+and pruned by the next index rebuild, not by retention.
 
 ### Operational ledgers and projection revisions
 

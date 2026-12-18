@@ -77,7 +77,8 @@ Holon 会把各精选记忆文件的一个有界紧凑切片自动注入上下�
 
 工具执行记录不是记忆来源。运行命令或其他工具（包括 `MemorySearch` 自身）都不会排入
 索引任务，搜索结果也不会被当作新输入再次索引。即使旧索引尚未重建，`MemorySearch`
-也不会返回旧的 `tool_command_receipt` 或 `tool_execution_output` 行；`MemoryGet`
+也不会返回旧版本为工具执行写入的任何类型的行（`tool_command_receipt`、
+`tool_command_output`、`tool_execution_output` 及其 `*_preview` 变体）；`MemoryGet`
 仍可通过 `tool_execution:<id>` 引用直接读取执行记录。未激活工作区的 Agent 产出的简报
 归属于其 Agent Home（`agent_home:<agent_id>`），这也是该 Agent 的默认搜索范围。
 

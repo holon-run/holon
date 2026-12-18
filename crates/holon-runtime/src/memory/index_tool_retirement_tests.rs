@@ -45,17 +45,25 @@ fn drain_incremental(storage: &AppStorage) {
 }
 
 /// Index rows an older runtime wrote for tool executions.
-fn legacy_rows() -> [(&'static str, &'static str); 2] {
-    [
-        (
-            TOOL_COMMAND_RECEIPT_KIND,
-            "tool_execution:legacy-tool:batch_item:1:cmd",
-        ),
-        (
-            TOOL_EXECUTION_OUTPUT_KIND,
-            "tool_execution:legacy-tool:output",
-        ),
-    ]
+/// The list comes from the contract, not from the store's filter, so a kind
+/// missing from a filter fails instead of being skipped. The
+/// `tool_execution_output` row keeps the document key the deliveries queued
+/// later in the test target.
+fn legacy_rows() -> Vec<(&'static str, String)> {
+    TOOL_EXECUTION_SOURCE_KINDS
+        .iter()
+        .enumerate()
+        .map(|(offset, kind)| {
+            let source_ref = match *kind {
+                TOOL_COMMAND_RECEIPT_KIND => {
+                    "tool_execution:legacy-receipt:batch_item:1:cmd".to_string()
+                }
+                TOOL_EXECUTION_OUTPUT_KIND => "tool_execution:legacy-tool:output".to_string(),
+                _ => format!("tool_execution:legacy-tool-{offset}:output"),
+            };
+            (*kind, source_ref)
+        })
+        .collect()
 }
 
 fn index_row_count(index: &MemoryIndex, table: &str, document_key: &str) -> i64 {
@@ -238,6 +246,7 @@ fn legacy_tool_rows_are_hidden_then_pruned_by_rebuild() {
     let index = MemoryIndex::open(storage).unwrap();
     let mut keys = Vec::new();
     for (kind, source_ref) in legacy_rows() {
+        let source_ref = source_ref.as_str();
         let document = MemoryDocument {
             source_ref: source_ref.into(),
             source_kind: kind.into(),
@@ -320,7 +329,7 @@ fn legacy_tool_rows_are_hidden_then_pruned_by_rebuild() {
                 .is_empty());
         }
         for (_, source_ref) in legacy_rows() {
-            assert!(get_memory(storage, source_ref, None, None)
+            assert!(get_memory(storage, &source_ref, None, None)
                 .unwrap()
                 .is_none());
         }
@@ -333,6 +342,28 @@ fn legacy_tool_rows_are_hidden_then_pruned_by_rebuild() {
         .pending_sources_for_agent(&agent_id)
         .unwrap()
         .is_empty());
+    // Legacy rows keep the projection version the older runtime wrote, yet
+    // count as neither stale projection nor stale refresh work.
+    for (_, key) in &keys {
+        assert_eq!(
+            index
+                .store
+                .test_connection()
+                .query_row(
+                    "SELECT projection_version FROM memory_index_source_state
+                     WHERE document_key = ?1",
+                    [key.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            -1,
+            "{key} was rewritten"
+        );
+    }
+    assert!(!index
+        .store
+        .has_stale_source_states_for_agent(&agent_id)
+        .unwrap());
     for (_, key) in &keys {
         assert_eq!(
             index_row_count(&index, "memory_documents", key),

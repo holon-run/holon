@@ -118,12 +118,13 @@ messages, briefs, and work items is unchanged.
 
 Tool executions are not memory sources. Running a command or any other tool,
 including `MemorySearch` itself, does not enqueue index work, so search results
-are not indexed as new input. `MemorySearch` does not return legacy
-`tool_command_receipt` or `tool_execution_output` rows, even before an older
-index has been rebuilt. `MemoryGet` still resolves `tool_execution:<id>` refs
-directly from the execution record. A brief from an agent without an active
-workspace is scoped to its Agent Home (`agent_home:<agent_id>`), which is the
-default search scope for that agent.
+are not indexed as new input. `MemorySearch` does not return legacy rows of any
+kind an older runtime wrote for tool executions (`tool_command_receipt`,
+`tool_command_output`, `tool_execution_output`, and their `*_preview` variants),
+even before an older index has been rebuilt. `MemoryGet` still resolves
+`tool_execution:<id>` refs directly from the execution record. A brief from an
+agent without an active workspace is scoped to its Agent Home
+(`agent_home:<agent_id>`), which is the default search scope for that agent.
 
 ## Memory and work items
 

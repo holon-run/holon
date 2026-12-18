@@ -21,21 +21,21 @@ fn document(kind: &str, source_ref: &str) -> MemoryDocument {
 }
 
 /// Rows an older runtime wrote for registry entries and tool executions.
-fn legacy_rows() -> [(&'static str, &'static str); 3] {
-    [
-        (
-            REGISTRY_WORKSPACE_PROFILE_KIND,
-            "workspace_profile:ws-legacy",
-        ),
-        (
-            TOOL_COMMAND_RECEIPT_KIND,
-            "tool_execution:legacy-receipt:batch_item:2:cmd",
-        ),
-        (
-            TOOL_EXECUTION_OUTPUT_KIND,
-            "tool_execution:legacy-output:output",
-        ),
-    ]
+/// The list comes from the contract, not from `NON_MEMORY_SOURCE_KINDS`, so
+/// a kind missing from any filter fails instead of being skipped.
+fn legacy_rows() -> Vec<(&'static str, String)> {
+    non_memory_kinds()
+        .into_iter()
+        .map(|kind| (kind, format!("tool_execution:legacy-{kind}:output")))
+        .collect()
+}
+
+/// The kinds the contract calls non-memory: the registry entry kind and every
+/// kind an older runtime enqueued for a tool execution.
+fn non_memory_kinds() -> Vec<&'static str> {
+    std::iter::once(REGISTRY_WORKSPACE_PROFILE_KIND)
+        .chain(TOOL_EXECUTION_SOURCE_KINDS)
+        .collect()
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn non_memory_rows_are_never_searched_or_read() -> Result<()> {
     let index = IndexStore::open_in(directory.path(), WriterMetrics::default())?;
     index.upsert_document(&document("message", "message:kept"))?;
     for (kind, source_ref) in legacy_rows() {
-        index.upsert_document(&document(kind, source_ref))?;
+        index.upsert_document(&document(kind, &source_ref))?;
     }
     let agents = ["default".to_string()];
 
@@ -66,7 +66,7 @@ fn non_memory_rows_are_never_searched_or_read() -> Result<()> {
             "{source_ref} must not be searchable"
         );
         assert!(
-            index.get(source_ref, 100, "default", None)?.is_none(),
+            index.get(&source_ref, 100, "default", None)?.is_none(),
             "{source_ref} must not be readable through the index"
         );
     }
@@ -78,7 +78,7 @@ fn non_memory_source_states_are_never_refreshed_or_required() -> Result<()> {
     let directory = tempdir()?;
     let index = IndexStore::open_in(directory.path(), WriterMetrics::default())?;
     for (kind, source_ref) in legacy_rows() {
-        index.upsert_document(&document(kind, source_ref))?;
+        index.upsert_document(&document(kind, &source_ref))?;
     }
     // Legacy rows keep whatever projection version the older runtime wrote.
     index.connection.execute(
@@ -129,11 +129,44 @@ fn non_memory_source_states_are_never_refreshed_or_required() -> Result<()> {
 }
 
 #[test]
+fn stale_non_memory_rows_do_not_starve_the_stale_refresh_window() -> Result<()> {
+    let directory = tempdir()?;
+    let index = IndexStore::open_in(directory.path(), WriterMetrics::default())?;
+    for (kind, source_ref) in legacy_rows() {
+        index.upsert_document(&document(kind, &source_ref))?;
+    }
+    // Stale refresh walks oldest first, so the legacy rows lead the walk.
+    index.connection.execute(
+        "UPDATE memory_index_source_state
+         SET projection_version = -1, indexed_at = '2000-01-01T00:00:00+00:00'",
+        [],
+    )?;
+    let message = document("message", "message:stale");
+    index.upsert_document(&message)?;
+    index.connection.execute(
+        "UPDATE memory_index_source_state SET projection_version = -1 WHERE document_key = ?1",
+        [&document_key(&message).as_str()],
+    )?;
+
+    // A window narrower than the legacy rows still reaches the memory row.
+    let stale = index.stale_source_states_for_agent_with_limit("default", 1)?;
+    assert_eq!(
+        stale
+            .iter()
+            .map(|source| source.document_key.as_str())
+            .collect::<Vec<_>>(),
+        [document_key(&message).as_str()]
+    );
+    Ok(())
+}
+
+#[test]
 fn only_registry_and_tool_execution_kinds_are_non_memory() -> Result<()> {
-    assert!(is_non_memory_source_kind(REGISTRY_WORKSPACE_PROFILE_KIND));
-    for kind in TOOL_EXECUTION_SOURCE_KINDS {
+    for kind in non_memory_kinds() {
         assert!(is_non_memory_source_kind(kind), "{kind}");
     }
+    // The SQL filters and the predicate exclude the same kinds.
+    assert_eq!(NON_MEMORY_SOURCE_KINDS, non_memory_kinds().as_slice());
     for kind in [
         "agent_memory_markdown",
         "message",
@@ -154,7 +187,7 @@ fn rebuild_prune_removes_non_memory_rows_and_their_source_state() -> Result<()> 
     let kept = maintenance_test_documents(&index, "default", 2)?;
     let mut pruned = Vec::new();
     for (kind, source_ref) in legacy_rows() {
-        let document = document(kind, source_ref);
+        let document = document(kind, &source_ref);
         index.upsert_document(&document)?;
         pruned.push(document_key(&document));
     }

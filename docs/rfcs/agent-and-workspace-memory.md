@@ -345,9 +345,10 @@ Workspace IDs still scope runtime records that already use workspace visibility.
 Tool executions are not a memory source either. Running any tool, including
 `ExecCommand`, `ExecCommandBatch`, and `MemorySearch` itself, does not enqueue
 index work, so a search result is never re-indexed as its own input. Search and
-exact index reads do not return legacy `tool_command_receipt` or
-`tool_execution_output` projections, and a rebuild prunes them. `MemoryGet`
-still resolves every
+exact index reads do not return legacy projections of any kind an older runtime
+indexed for a tool execution (`tool_command_receipt`, `tool_command_output`,
+`tool_execution_output`, and their `*_preview` variants), and a rebuild prunes
+them. `MemoryGet` still resolves every
 `tool_execution:<id>[:batch_item:<n>]:{cmd,stdout,stderr,output}` ref directly
 from the tool execution record.
 

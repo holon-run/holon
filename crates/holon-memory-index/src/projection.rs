@@ -795,7 +795,7 @@ pub fn command_output_document(
         .unwrap_or("");
     Some(MemoryDocument {
         source_ref,
-        source_kind: "tool_command_output".into(),
+        source_kind: crate::index::TOOL_COMMAND_OUTPUT_KIND.into(),
         scope_kind: "agent".into(),
         workspace_id: None,
         agent_id: record.agent_id.clone(),
