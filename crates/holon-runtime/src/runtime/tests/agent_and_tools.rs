@@ -861,6 +861,11 @@ async fn shell_hidden_compat_executes_allowed_hidden_tool_and_denies_disallowed_
     }
 
     let home = tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )
+    .unwrap();
     let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
     config.user_home_dir = None;
     let host = RuntimeHost::new_with_provider(

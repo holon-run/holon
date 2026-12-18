@@ -1385,7 +1385,18 @@ async fn spawn_unix_host_with_provider(
     std::fs::write(workspace_a.join("target.txt"), "alpha-initial\n")?;
     init_git_repo(&workspace_a)?;
     git(&workspace_a, &["add", "target.txt"])?;
-    git(&workspace_a, &["commit", "-m", "add target.txt"])?;
+    git(
+        &workspace_a,
+        &[
+            "-c",
+            "user.name=Holon Test",
+            "-c",
+            "user.email=holon@example.com",
+            "commit",
+            "-m",
+            "add target.txt",
+        ],
+    )?;
     if let Some(parent) = config.socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
