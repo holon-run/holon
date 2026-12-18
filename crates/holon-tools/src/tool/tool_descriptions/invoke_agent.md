@@ -5,8 +5,12 @@ created it, and a `TaskHandle`. `target` is a strict discriminated union: use
 required.
 
 For `new_subagent`, optional `target.execution_driver` replaces the template's
-`[execution]` (default: native). Use `{"kind":"native"}` or `{"kind":"acp"}`
-with optional ACP-only `harness_profile`, `role`, and `model` strings. For ACP,
+`[execution]` (default: native). Use `{"kind":"native"}` or
+`{"kind":"acp","harness_profile":"antigravity","role":"reviewer","model":"harness-model-x"}`.
+Only `kind` is required; the other driver fields are ACP-only. `agy` is the common
+name of the built-in `antigravity` harness profile (Holon runs `agy acp`); do not
+start the `agy` CLI yourself. An ACP `model` is a harness-defined session model ID
+that the harness validates: a rejected ID fails the turn without fallback. For ACP,
 including via a template, omit the provider `target.model`; use
 `target.execution_driver.model` or `/acp-model`.
 

@@ -28,6 +28,12 @@ When a parent needs current child progress and `ExecCommand` is available, inspe
 
 `holon tail` is read-only agent-scoped observation: it does not claim or consume task results, wake the target, satisfy reply obligations, or prove task completion, and it may include other work by that agent. Use `TaskStatus` for exact task lifecycle state and `WaitFor` (`wake=task_result`, `resource=<task_id>`) for ordinary task settlement without polling.
 
+## ACP / External Harness Subagents
+
+- **`agy` is a harness profile, not a CLI to run yourself.** In Holon, "use `agy` to start a subagent" means an ACP subagent whose `execution_driver` is `{"kind":"acp","harness_profile":"antigravity",...}`: `target.execution_driver` in `InvokeAgent` (`kind=new_subagent`) or `execution_driver` in `CreateAgent`. The built-in `antigravity` profile runs the `agy acp` process under Holon supervision. Never start `agy` yourself as an unmanaged process: that creates no Holon agent, task, or result handle.
+- **ACP `model` is a harness session model ID.** It is defined and strictly validated by the harness, and it is unrelated to the top-level provider `model` route (`provider@endpoint/model`), which must be omitted for ACP agents. The harness may normalize an ID (for example `claude-opus-5-5-high` is reported back as `claude-opus-5-5`). A requested ID the harness does not confirm fails that turn instead of falling back to another model; the failure error lists the models the harness advertised.
+- **Confirming accepted model IDs.** Read the existing `acp_model` view (`choices`, `current_model`, `source`) in the agent list/overview response, or the Model control in the Web GUI. A `--acp-model` or `execution_driver.model` change is confirmed by the harness on the next turn, which reports the resulting `current_model`; omit `model` to use the harness default.
+
 ## Child Visibility & Safe Deletion
 
 - **Authoritative child roster**: the runtime exposes direct children—including private supervised children—in `AgentSummary.active_children` (`GetAgent` / `ListSubagents`). Use `GetAgent` first rather than maintaining a manual child list.

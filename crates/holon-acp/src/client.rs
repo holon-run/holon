@@ -15,8 +15,9 @@ use crate::handler::{AcpClientHandler, DenyAllHandler};
 use crate::harness::KnownAuthMethod;
 use crate::protocol::{
     AgentCapabilities, AuthMethod, AuthenticateRequest, AuthenticateResponse, InitializeParams,
-    InitializeResult, PromptParams, PromptResult, SessionInfo, SessionLoadParams, SessionNewParams,
-    SessionNotification, SessionResumeParams, SessionUpdate, ACP_PROTOCOL_VERSION,
+    InitializeResult, PromptParams, PromptResult, SessionInfo, SessionLoadParams,
+    SessionModelChoice, SessionNewParams, SessionNotification, SessionResumeParams, SessionUpdate,
+    ACP_PROTOCOL_VERSION,
 };
 
 /// How long a cancelled turn may take to settle in-flight peer updates.
@@ -308,7 +309,8 @@ impl AcpClient {
                 }
                 session.apply_config_options(options);
             }
-            return confirm_model(requested, current);
+            let choices = session.model_choices();
+            return confirm_model(requested, current, &choices);
         }
 
         // Legacy peers (including agy) acknowledge `session/set_model` with an
@@ -333,6 +335,7 @@ impl AcpClient {
                 .and_then(|models| models.get("currentModelId"))
                 .or_else(|| result.get("currentModelId"))
                 .and_then(serde_json::Value::as_str),
+            &session.model_choices(),
         )
     }
 
@@ -566,19 +569,39 @@ pub enum SessionModelSelection {
     Accepted,
 }
 
-fn confirm_model(
+/// Resolve the harness echo after a model selection. `choices` are the models
+/// the harness advertised in this session, reported on failure so the caller
+/// can pick a valid ID instead of guessing.
+pub(crate) fn confirm_model(
     requested: &str,
     current: Option<&str>,
+    choices: &[SessionModelChoice],
 ) -> Result<SessionModelSelection, AcpError> {
-    match current {
-        Some(current) if current == requested => Ok(SessionModelSelection::Confirmed),
-        Some(current) => Err(AcpError::protocol(format!(
-            "harness still reports model `{current}` after selection"
-        ))),
-        None => Err(AcpError::protocol(
-            "harness did not confirm the selected model",
-        )),
-    }
+    let advertised = if choices.is_empty() {
+        "The harness advertised no model choices: omit `model` to use the harness default, \
+         or read the `acp_model` view in the agent overview."
+            .to_owned()
+    } else {
+        format!(
+            "Harness-advertised models: {}.",
+            choices
+                .iter()
+                .map(|choice| format!("`{}`", choice.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let outcome = match current {
+        Some(current) if current == requested => return Ok(SessionModelSelection::Confirmed),
+        Some(current) => {
+            format!(
+                "harness still reports model `{current}` after selection (requested \
+                 `{requested}`; the harness may normalize model IDs)"
+            )
+        }
+        None => format!("harness did not confirm the selected model `{requested}`"),
+    };
+    Err(AcpError::protocol(format!("{outcome}. {advertised}")))
 }
 
 /// Names of the environment variables a harness process received.

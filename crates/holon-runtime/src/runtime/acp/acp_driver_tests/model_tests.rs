@@ -300,6 +300,127 @@ async fn rejected_or_unsupported_model_never_prompts_the_harness() {
     }
 }
 
+#[tokio::test]
+async fn model_selection_failure_lists_advertised_choices_without_retrying() {
+    use holon_domain::AcpModelAttempt;
+
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    runtime.set_acp_config_for_test(config(Some("mismatch-model")));
+    let peer = install_test_peer(&runtime, peer_config(TestPeerModelBehavior::Modern)).await;
+    let metadata = AcpTurnMetadata::resolve(
+        Some("turn-acp-test"),
+        0,
+        None,
+        None,
+        None,
+        crate::types::AuthorityClass::OperatorInstruction,
+    )
+    .unwrap();
+    let error = runtime
+        .run_acp_turn(
+            "default",
+            "list the models I could have used",
+            &[],
+            &execution(workspace.path(), true),
+            &antigravity_binding(),
+            &metadata,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("unconfirmed model fails")
+        .to_string();
+
+    assert!(error.contains("ACP model selection failed"), "{error}");
+    assert!(
+        error.contains("could not establish model `mismatch-model`"),
+        "{error}"
+    );
+    assert!(
+        error.contains("harness still reports model `harness-default`"),
+        "{error}"
+    );
+    assert!(
+        error.contains("`harness-default`, `selected-model`"),
+        "{error}"
+    );
+    // Fail fast: one selection attempt, no prompt, no switch to a candidate.
+    assert_eq!(peer.method_count("session/set_config_option"), 1);
+    assert_eq!(peer.method_count("session/set_model"), 0);
+    assert_eq!(peer.method_count("session/prompt"), 0);
+    assert_eq!(
+        model_view(&runtime).await.attempt,
+        Some(AcpModelAttempt::Failed)
+    );
+}
+
+#[tokio::test]
+async fn model_selection_failure_without_advertisement_reports_cached_choices() {
+    use holon_domain::AcpModelChoice;
+
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    runtime.set_acp_config_for_test(config(Some("unknown-model")));
+    let peer = install_test_peer(&runtime, peer_config(TestPeerModelBehavior::Legacy)).await;
+    let mut state = runtime.agent_state().await.unwrap();
+    state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+    state.execution_driver.harness_profile = Some(holon_acp::antigravity::NAME.into());
+    let cache_key = runtime
+        .acp_model_cache_key_for_state(&state)
+        .expect("cache key");
+    runtime
+        .runtime_db()
+        .save_acp_profile_model_choices(
+            cache_key,
+            vec![AcpModelChoice {
+                id: "cached-legacy-model".into(),
+                name: "Cached Legacy Model".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let metadata = AcpTurnMetadata::resolve(
+        Some("turn-acp-test"),
+        0,
+        None,
+        None,
+        None,
+        crate::types::AuthorityClass::OperatorInstruction,
+    )
+    .unwrap();
+    let error = runtime
+        .run_acp_turn(
+            "default",
+            "must not prompt",
+            &[],
+            &execution(workspace.path(), true),
+            &antigravity_binding(),
+            &metadata,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("unknown model fails");
+    let error = format!("{error:#}");
+
+    assert!(
+        error.contains("could not establish model `unknown-model`"),
+        "{error}"
+    );
+    assert!(error.contains("`cached-legacy-model`"), "{error}");
+    assert_eq!(peer.method_count("session/set_model"), 1);
+    assert_eq!(peer.method_count("session/prompt"), 0);
+    let failure = model_view(&runtime)
+        .await
+        .failure
+        .expect("failure is recorded in the model view");
+    assert!(
+        failure.contains("could not establish model `unknown-model`"),
+        "{failure}"
+    );
+    assert!(failure.contains("`cached-legacy-model`"), "{failure}");
+    assert!(!failure.contains('\n'), "{failure}");
+}
+
 #[test]
 fn profile_model_cache_fingerprint_isolates_config_auth_and_sandbox_boundaries() {
     use crate::runtime::acp_model::compute_acp_model_cache_key_with_env;

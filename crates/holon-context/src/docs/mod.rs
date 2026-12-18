@@ -36,7 +36,7 @@ pub const DOCS_TOPICS: &[DocTopic] = &[
     DocTopic {
         slug: "agents",
         title: "Multi-Agent Delegation, Observation, and Cleanup",
-        summary: "Delegation patterns, `active_children` vs public roster, bounded `holon tail`, and deletion safety.",
+        summary: "Delegation patterns, `active_children` vs public roster, bounded `holon tail`, ACP/`agy` harness subagents, and deletion safety.",
         content: include_str!("topics/agents.md"),
     },
     DocTopic {
@@ -68,6 +68,9 @@ pub fn get_doc_topic(slug: &str) -> Option<&'static DocTopic> {
     DOCS_TOPICS.iter().find(|topic| topic.slug == canonical)
 }
 
+#[cfg(test)]
+mod tests;
+
 pub fn render_docs_index_markdown() -> String {
     let mut lines = vec![
         "# Holon Embedded Manuals (`holon docs`)".to_string(),
@@ -83,37 +86,4 @@ pub fn render_docs_index_markdown() -> String {
         ));
     }
     lines.join("\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_all_embedded_doc_topics_resolve_and_are_non_empty() {
-        let expected = [
-            "cli",
-            "skills",
-            "apps",
-            "agents",
-            "workspace",
-            "agent-home",
-            "models",
-        ];
-        assert_eq!(
-            DOCS_TOPICS.iter().map(|t| t.slug).collect::<Vec<_>>(),
-            expected
-        );
-        for slug in expected {
-            let topic = get_doc_topic(slug).unwrap_or_else(|| panic!("missing {slug}"));
-            assert!(!topic.title.trim().is_empty());
-            assert!(!topic.summary.trim().is_empty());
-            assert!(!topic.content.trim().is_empty());
-        }
-        assert_eq!(
-            get_doc_topic("agent_home").map(|t| t.slug),
-            Some("agent-home")
-        );
-        assert!(get_doc_topic("unknown-topic").is_none());
-    }
 }

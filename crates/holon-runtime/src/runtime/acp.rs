@@ -3812,11 +3812,53 @@ impl super::RuntimeHandle {
                 ),
             }
         };
-        session.model_attempt = Some((request, attempt, failure.as_ref().map(ToString::to_string)));
+        let failure = match failure {
+            Some(error) => Some(
+                self.acp_model_failure_with_cached_choices(session, error)
+                    .await,
+            ),
+            None => None,
+        };
+        session.model_attempt =
+            Some((request, attempt, failure.as_ref().map(|e| format!("{e:#}"))));
         self.record_live_acp_model(session).await?;
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
+        }
+    }
+
+    /// A harness that advertises no models leaves the selection error without
+    /// candidates; fall back to the choices cached for this profile.
+    async fn acp_model_failure_with_cached_choices(
+        &self,
+        session: &AcpResidentSession,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        if !session.model_info.model_choices().is_empty() {
+            return error;
+        }
+        let Some(cache_key) = session.bound_cache_key.clone() else {
+            return error;
+        };
+        let cached = self
+            .runtime_db()
+            .acp_profile_model_choices(&cache_key)
+            .await;
+        match cached {
+            Ok(Some(choices)) if !choices.is_empty() => {
+                let choices = choices
+                    .iter()
+                    .map(|choice| format!("`{}`", choice.id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let error_text = format!("{error:#}");
+                let message = format!(
+                    "{error_text}; harness advertised no models in this session; models previously advertised for this profile: {choices}"
+                );
+                error.context(message)
+            }
+            _ => error,
         }
     }
 

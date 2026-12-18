@@ -5,6 +5,17 @@ use crate::tool::helpers::parse_tool_args;
 use super::{reject_legacy_agent_invocation_input, InvokeAgentArgs, NAME};
 
 #[test]
+fn invoke_agent_description_maps_agy_to_the_antigravity_harness_profile() {
+    let description = super::definition().unwrap().spec.description;
+    assert!(description.contains("`agy`"));
+    assert!(description.contains("`antigravity` harness profile"));
+    assert!(description.contains("`agy acp`"));
+    assert!(description.contains("\"harness_profile\":\"antigravity\""));
+    assert!(description.contains("the harness validates"));
+    assert!(description.contains("fails the turn without"));
+}
+
+#[test]
 fn invoke_agent_reply_timeout_is_optional_zero_or_positive_only() {
     for timeout in [None, Some(0_u64), Some(3_600_000)] {
         let mut input = json!({
