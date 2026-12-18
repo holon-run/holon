@@ -39,9 +39,28 @@ there can drop the event but never inverts visibility.
 ## Preserved boundary
 
 The linkage is immutable: relinking to a different sequence is a hard
-conflict and rolls back the whole publication transaction. Retention may
-prune Brief records independently of events, so the
-`briefs.atomic-created-event.v1` verification proves linkage soundness
-(every linkage resolves to exactly one matching event, no shared
-sequences) rather than event-to-record existence, and unlinked historical
-events remain acceptable.
+conflict and rolls back the whole publication transaction. Audit-event
+retention prunes continuous event prefixes and advances
+`audit_event_retention_watermarks.oldest_retained_seq` in the same delete
+transaction without clearing or mutating `briefs.created_event_seq`.
+
+Accordingly, `briefs.atomic-created-event.v1` verification
+(`verify_brief_atomic_linkage`) checks linkage soundness across the retained
+boundary rather than assuming pruned `brief_created` events remain forever:
+
+- `created_event_seq IS NULL` remains acceptable for legacy or uncertain
+  historical Briefs, and unlinked historical events remain acceptable.
+- Full-range uniqueness of `(agent_id, created_event_seq)` across non-null
+  Briefs is enforced unconditionally, including below a retention watermark.
+- Verification distinguishes **missing events** from **present-but-mismatched
+  events**: whenever any `audit_events` row still exists in the Brief's Agent
+  scope at `created_event_seq` (even below the watermark), it must be unique
+  and match `kind = 'brief_created'`, Agent identity, and Brief identity.
+- A missing event is exempt from `unmatched` only when no event exists for
+  that Agent at `created_event_seq` and
+  `0 < created_event_seq < audit_event_retention_watermarks.oldest_retained_seq`
+  for the same `agent:<agent_id>` scope. The watermark marks only a prefix no
+  longer guaranteed replayable—not proof that an event once existed—and is
+  never inferred from an empty table, `MIN(event_seq)`, schema versions, or
+  another scope's watermark. Absent or zero watermarks and sequences at or
+  above `oldest_retained_seq` never exempt missing events.

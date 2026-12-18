@@ -929,6 +929,51 @@ describe("createRuntimeClient", () => {
     expect(seen).toEqual(["http://example.test:7878/api/handshake"]);
   });
 
+  it("disconnects when briefs.atomic-created-event.v1 is absent and connects once handshake restores it", async () => {
+    let handshakeCapabilities: readonly string[] = REQUIRED_OBSERVER_SYNC_CAPABILITIES.filter(
+      (capability) => capability !== "briefs.atomic-created-event.v1",
+    );
+    const fetchImpl = async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/handshake")) {
+        return Response.json({
+          auth: { mode: "local", required: false },
+          capabilities: handshakeCapabilities,
+        });
+      }
+      if (url.endsWith("/agents/list")) {
+        return Response.json([]);
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const client = createRuntimeClient({
+      mode: "local",
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+
+    const disconnected = await client.getBootstrap();
+    expect(disconnected.connection).toEqual(
+      expect.objectContaining({
+        mode: "local",
+        source: "fixture",
+        error: expect.stringContaining("briefs.atomic-created-event.v1"),
+      }),
+    );
+
+    handshakeCapabilities = REQUIRED_OBSERVER_SYNC_CAPABILITIES;
+    const recovered = await client.getBootstrap();
+    expect(recovered.connection).toEqual(
+      expect.objectContaining({
+        mode: "local",
+        source: "http",
+        baseUrl: "/api",
+      }),
+    );
+    expect(recovered.connection.error).toBeUndefined();
+    expect(recovered.capabilities).toContain("briefs.atomic-created-event.v1");
+  });
+
   it("fetches workspace file blobs with bearer token headers", async () => {
     const seen: Array<{ url: string; authorization: string | null; accept: string | null }> = [];
     const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
