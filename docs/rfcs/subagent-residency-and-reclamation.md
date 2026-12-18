@@ -164,19 +164,63 @@ or recovered before removing its admission fence.
 ## Forgotten And Orphaned Children
 
 Supervision persists the cleanup responsibility independently of parent model
-memory. Settled work, long inactivity, or resource growth may prompt a compact
-reminder. The reminder itself grants no deletion authority.
+memory. Ordinary parent reminders remain enabled by default
+(`runtime.reclamation.reminders_enabled = true`) and are decoupled from both
+the deletion coordinator's 60-second safety sweep and the idle instance
+retirement grace period (`runtime.reclamation.idle_grace_seconds`, default
+`600` seconds). The reminder asks the current supervisor to evaluate whether
+the child's context is still needed; it explicitly notes that retained children
+may continue to be kept, does not urge deletion, and grants no deletion
+authority.
+
+### Reminder Cadence, Thresholds, And Rate Limits
+
+- **Candidate discovery scan interval (24 hours)**: Ordinary parent reminder
+  candidate discovery runs on a durable 24-hour schedule. Each round covers all
+  supervised ephemeral children using bounded pagination rather than stopping
+  after one page. Round progress (in-progress cursor and next-due timestamp) is
+  persisted so restarts resume mid-round, completed rounds do not re-run early,
+  frequent restarts do not postpone the due time, and multi-day downtime
+  collapses into a single catch-up round.
+- **Continuous idle threshold (7×24 hours)**: Eligibility is evaluated against
+  the current effective supervision relationship (not creation lineage) using
+  reusable activity evidence (message sequence, turn index and terminal record,
+  related task updates, transcript sequence, and emitted briefs) plus live
+  execution blockers. A child enters candidate status only after 7×24 hours of
+  continuous inactivity, no output, and no active execution. When prior
+  evidence is insufficient, timing begins at the first reliable idle
+  observation and is never inferred from identity age. Any resumed activity,
+  output, active execution, supervision change/transfer, or same-ID incarnation
+  change resets the 7×24-hour clock.
+- **Per-subagent repeat interval (7×24 hours after delivery)**: While a child
+  remains continuously idle, at least 7×24 hours must elapse after the last
+  successful reminder delivery before it may be reminded again. Deferred,
+  invalidated, or otherwise undelivered reminders do not consume the weekly
+  quota.
+- **Parent batching and daily rate limit**: Due children are batched per
+  supervisor (up to 16 children per batch) at most once per 24 hours per parent
+  after actual delivery, deduplicated while pending, and revalidated immediately
+  before delivery (including upgrading/rejecting stale or legacy short-window
+  pending records) so invalidated candidates are never delivered to a former
+  supervisor. Open WorkItems and timers remain informational hints only.
+- **Idle instance retirement grace (`idle_grace_seconds`, default 600s)**:
+  Applies exclusively to cooperative idle runtime instance retirement
+  (`runtime.reclamation.idle_retirement_enabled`, default `false`). Adjusting
+  `idle_grace_seconds` does not change reminder thresholds or discovery cadence.
 
 Reminders use ordinary authorized scheduling, preserve their internal origin,
-respect stopped posture and budgets, and are deduplicated and rate-limited.
-They do not reopen completed parent work or require a standardized answer.
-Only an authorized lifecycle operation requests deletion.
+respect stopped posture, turn budgets, `AgentCreation` capability, and busy
+deferral. They do not reopen completed parent work or require a standardized
+answer. Only an authorized lifecycle operation requests deletion.
 
 No answer leaves the child retained; safely idle instances may still retire.
-Parent crash/restart preserves supervision. Parent deletion with unresolved
-children exposes an explicit cleanup obligation for authorized recovery or
-operator handling. Persistent failures and significant accumulation become
-visible without repeated unchanged notifications.
+Parent crash/restart preserves supervision. Deletion execution, crash recovery,
+legacy residue repair, orphan supervision detection, and operator notices for
+orphaned children or repeatedly blocked parent cleanup remain on the
+coordinator's regular 60-second cadence and are never blocked by the 24-hour
+ordinary reminder gate or by disabling `reminders_enabled`. Persistent failures
+and significant accumulation become visible without repeated unchanged
+notifications.
 
 ## Scope And Related Documents
 

@@ -732,12 +732,12 @@ pub fn config_schema() -> Vec<ConfigSchemaEntry> {
         },
         ConfigSchemaEntry {
             key: "runtime.reclamation.idle_grace_seconds", kind: "positive_integer",
-            description: "Observed idle grace before cleanup reminders and runtime retirement. Does not expire identities.",
+            description: "Observed idle grace in seconds before safe idle runtime retirement (independent of subagent cleanup reminders). Does not expire identities.",
             default: json!(600), allowed_values: Vec::new(),
         },
         ConfigSchemaEntry {
             key: "runtime.reclamation.reminders_enabled", kind: "boolean",
-            description: "Enable bounded internal reminders for retained supervised children. Enabled by default; set false to opt out.",
+            description: "Enable bounded daily-scanned internal reminders for supervised children continuously idle for at least 7 days (weekly repeat per child, at most one batch per parent per day). Enabled by default; set false to opt out.",
             default: json!(true), allowed_values: vec!["true", "false"],
         },
         ConfigSchemaEntry {

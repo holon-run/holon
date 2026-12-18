@@ -388,10 +388,9 @@ async fn subagent_reminder_observation_is_durable_bounded_and_read_only() {
     let child = retained_cleanup_fixture(&host, "reminder-child");
     let db = host.runtime_db();
     let now = Utc::now();
-    let grace = chrono::Duration::minutes(10);
-    let first = db
-        .scan_subagent_cleanup(None, 16, now, grace, true)
-        .unwrap();
+    let seven_days = chrono::Duration::days(7);
+    let first = db.scan_subagent_reminder_round(16, now, true).unwrap();
+    assert!(first.ran);
     assert_eq!(first.changed, 1);
     assert!(
         db.pending_subagent_reminders(None, 16).unwrap().is_empty(),
@@ -422,9 +421,22 @@ async fn subagent_reminder_observation_is_durable_bounded_and_read_only() {
         json!(candidates.subagents)
     );
     assert!(host.try_get_loaded_runtime(&child.agent_id).await.is_none());
-    let again = db
-        .scan_subagent_cleanup(None, 16, now + grace, grace, true)
+    // 600 seconds and 6 days are both below the 7×24h continuous idle threshold.
+    assert!(
+        !db.scan_subagent_reminder_round(16, now + chrono::Duration::seconds(600), true)
+            .unwrap()
+            .ran
+    );
+    let day6 = db
+        .scan_subagent_reminder_round(16, now + chrono::Duration::days(6), true)
         .unwrap();
+    assert!(day6.ran);
+    assert_eq!(day6.changed, 0);
+    assert!(db.pending_subagent_reminders(None, 16).unwrap().is_empty());
+
+    let day7 = now + seven_days;
+    let again = db.scan_subagent_reminder_round(16, day7, true).unwrap();
+    assert!(again.ran);
     assert_eq!(
         again.changed, 0,
         "scanning must not refresh activity or rewrite unchanged observations"
@@ -438,24 +450,18 @@ async fn subagent_reminder_observation_is_durable_bounded_and_read_only() {
         message.admission_context,
         Some(AdmissionContext::RuntimeOwned)
     );
-    assert!(db.subagent_reminder_is_current(message).unwrap());
+    assert!(db.subagent_reminder_is_current(message, day7).unwrap());
     // Simulate a crash after enqueue and before the outbox acknowledgement.
     parent.enqueue(message.clone()).await.unwrap();
     parent.enqueue(message.clone()).await.unwrap();
     assert!(db.queue_entries().latest(&message.id).unwrap().is_some());
-    db.acknowledge_subagent_reminder(&message.id).unwrap();
+    db.acknowledge_subagent_reminder(&message.id, day7).unwrap();
     assert!(db.pending_subagent_reminders(None, 16).unwrap().is_empty());
-    db.scan_subagent_cleanup(
-        None,
-        16,
-        now + grace + chrono::Duration::hours(1),
-        grace,
-        true,
-    )
-    .unwrap();
+    db.scan_subagent_reminder_round(16, day7 + chrono::Duration::days(1), true)
+        .unwrap();
     assert!(
         db.pending_subagent_reminders(None, 16).unwrap().is_empty(),
-        "one standalone batch per parent per day"
+        "same subagent must not repeat before 7 days after successful delivery"
     );
     assert!(db
         .agent_deletions()
@@ -490,8 +496,12 @@ async fn subagent_reminder_defers_stopped_and_exhausted_parent_without_losing_ou
     let parent = host.default_runtime().await.unwrap();
     let child = retained_cleanup_fixture(&host, "reminder-stopped");
     let now = Utc::now();
+    let day7 = now + chrono::Duration::days(7);
     host.runtime_db()
-        .scan_subagent_cleanup(None, 16, now, chrono::Duration::zero(), true)
+        .scan_subagent_reminder_round(16, now, true)
+        .unwrap();
+    host.runtime_db()
+        .scan_subagent_reminder_round(16, day7, true)
         .unwrap();
     let message = host
         .runtime_db()
@@ -505,7 +515,7 @@ async fn subagent_reminder_defers_stopped_and_exhausted_parent_without_losing_ou
         .unwrap();
     assert!(!host
         .runtime_db()
-        .subagent_reminder_is_current(&message)
+        .subagent_reminder_is_current(&message, day7)
         .unwrap());
     assert!(parent
         .enqueue(message.clone())
@@ -538,7 +548,7 @@ async fn subagent_reminder_defers_stopped_and_exhausted_parent_without_losing_ou
         .unwrap();
     assert!(!host
         .runtime_db()
-        .subagent_reminder_is_current(&message)
+        .subagent_reminder_is_current(&message, day7)
         .unwrap());
     assert!(host
         .runtime_db()
@@ -560,21 +570,27 @@ async fn subagent_reminder_revalidates_activity_and_scans_beyond_first_batch() {
     let now = Utc::now();
     let first = host
         .runtime_db()
-        .scan_subagent_cleanup(None, 16, now, chrono::Duration::zero(), true)
+        .scan_subagent_reminder_page(16, now, true)
         .unwrap();
+    assert!(first.ran);
     assert_eq!(first.observed, 16);
+    assert!(first.has_more);
     let last = host
         .runtime_db()
-        .scan_subagent_cleanup(
-            first.cursor.as_deref(),
-            16,
-            now,
-            chrono::Duration::zero(),
-            true,
-        )
+        .scan_subagent_reminder_page(16, now, true)
         .unwrap();
+    assert!(last.ran);
     assert_eq!(last.observed, 3);
+    assert!(!last.has_more);
     assert!(last.cursor.is_none());
+
+    let day7 = now + chrono::Duration::days(7);
+    let due_round = host
+        .runtime_db()
+        .scan_subagent_reminder_round(16, day7, true)
+        .unwrap();
+    assert!(due_round.ran);
+    assert_eq!(due_round.observed, 19);
     let message = host
         .runtime_db()
         .pending_subagent_reminders(None, 16)
@@ -600,7 +616,7 @@ async fn subagent_reminder_revalidates_activity_and_scans_beyond_first_batch() {
     assert!(
         !host
             .runtime_db()
-            .subagent_reminder_is_current(&message)
+            .subagent_reminder_is_current(&message, day7)
             .unwrap(),
         "fresh activity invalidates stale idle evidence"
     );
@@ -612,7 +628,7 @@ async fn subagent_reminder_revalidates_activity_and_scans_beyond_first_batch() {
     assert!(host
         .runtime_db()
         .agent_deletions()
-        .due_jobs(now, 32)
+        .due_jobs(day7, 32)
         .unwrap()
         .is_empty());
     host.shutdown().await.unwrap();
@@ -635,8 +651,9 @@ async fn subagent_reminder_orphan_notice_retries_same_brief_without_activation()
         .agent_identities()
         .upsert(&parent_identity)
         .unwrap();
+    let now = Utc::now();
     host.runtime_db()
-        .scan_subagent_cleanup(None, 16, Utc::now(), chrono::Duration::zero(), false)
+        .scan_orphaned_subagent_supervisions(None, 16, now)
         .unwrap();
     assert_eq!(
         host.runtime_db()
@@ -669,7 +686,7 @@ async fn subagent_reminder_orphan_notice_retries_same_brief_without_activation()
         .append_brief_with_created_event(&brief, &event)
         .unwrap();
     host.runtime_db()
-        .acknowledge_subagent_reminder(&brief.id)
+        .acknowledge_subagent_reminder(&brief.id, now)
         .unwrap();
     assert!(host
         .runtime_db()
@@ -1271,7 +1288,7 @@ async fn subagent_reminder_repeated_cleanup_failure_notifies_only_changed_reason
         .unwrap();
     assert!(brief.text.contains(&child.agent_id));
     host.runtime_db()
-        .acknowledge_subagent_reminder(&brief.id)
+        .acknowledge_subagent_reminder(&brief.id, Utc::now())
         .unwrap();
     job.attempts += 1;
     host.runtime_db().agent_deletions().update(&job).unwrap();
@@ -1289,6 +1306,220 @@ async fn subagent_reminder_repeated_cleanup_failure_notifies_only_changed_reason
             .unwrap()
             .id,
         brief.id
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn daily_reminder_gate_does_not_block_deletion_orphan_notices_or_failure_notices() {
+    let (_home, host) = test_host();
+    let parent = host.default_runtime().await.unwrap();
+    let now = Utc::now();
+
+    // Complete today's daily reminder round so ordinary reminder discovery is NOT due for 24h.
+    let round = host
+        .run_due_subagent_reminder_scan_round_at(16, now)
+        .await
+        .unwrap();
+    assert!(round.ran);
+    let one_minute_later = now + chrono::Duration::minutes(1);
+    assert!(!host
+        .runtime_db()
+        .subagent_reminder_scan_is_due(one_minute_later)
+        .unwrap());
+
+    // 1. Deletion job still executes promptly while daily reminder gate is closed.
+    let deleting_child = retained_cleanup_fixture(&host, "fast-delete-child");
+    let job = host
+        .begin_parent_agent_deletion(&parent, &deleting_child.agent_id, deleting_child.incarnation)
+        .await
+        .unwrap();
+    host.execute_deletion_job(job).await.unwrap();
+    assert_eq!(
+        host.runtime_db()
+            .agent_deletions()
+            .latest_for_agent(&deleting_child.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentDeletionStatus::Completed
+    );
+
+    // 2. Repeated parent cleanup failure still publishes an operator notice even while
+    //    daily reminder scan is not due AND even if ordinary reminders are explicitly disabled.
+    let failing_child = retained_cleanup_fixture(&host, "fast-failure-notice-child");
+    let mut failing_job = host
+        .begin_parent_agent_deletion(&parent, &failing_child.agent_id, failing_child.incarnation)
+        .await
+        .unwrap();
+    failing_job.status = AgentDeletionStatus::RetryableFailed;
+    failing_job.attempts = 3;
+    failing_job.last_error = Some("persistent cleanup failure".into());
+    host.runtime_db()
+        .agent_deletions()
+        .update(&failing_job)
+        .unwrap();
+
+    // 3. Seed an orphaned supervised child while daily gate is closed.
+    let orphan_parent = AgentIdentityRecord::new(
+        "deleted-supervisor",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    let orphan_parent_rels = crate::runtime_db::agent_relations::independent_creation_records(
+        &orphan_parent,
+        None,
+        AgentCanonicalDurability::Persistent,
+    );
+    host.runtime_db()
+        .agent_identities()
+        .create_with_relations(&orphan_parent, &orphan_parent_rels)
+        .unwrap();
+    let orphan_child = AgentIdentityRecord::new(
+        "fast-orphan-child",
+        AgentKind::Child,
+        AgentVisibility::Private,
+        AgentOwnership::ParentSupervised,
+        AgentProfilePreset::PrivateChild,
+        Some(orphan_parent.agent_id.clone()),
+        Some("task-fast-orphan".into()),
+    );
+    let orphan_child_rels = supervised_creation_records(
+        &orphan_child,
+        &orphan_parent.agent_id,
+        "task-fast-orphan",
+        None,
+    );
+    host.runtime_db()
+        .agent_identities()
+        .create_with_relations(&orphan_child, &orphan_child_rels)
+        .unwrap();
+    let mut orphan_child_state = AgentState::new(&orphan_child.agent_id);
+    orphan_child_state.status = AgentStatus::AwakeIdle;
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&orphan_child_state)
+        .unwrap();
+    let mut dead_parent = orphan_parent;
+    dead_parent.status = AgentRegistryStatus::Deleted;
+    host.runtime_db()
+        .agent_identities()
+        .upsert(&dead_parent)
+        .unwrap();
+
+    // Reopen host with `reminders_enabled = false` to prove operator notices still run
+    // immediately while ordinary parent reminders are disabled and daily gate is closed.
+    let mut disabled_config = host.config().as_ref().clone();
+    disabled_config.stored_config.runtime.reclamation.reminders_enabled = Some(false);
+    host.shutdown().await.unwrap();
+    let host = RuntimeHost::new_with_provider(disabled_config, Arc::new(StubProvider::new("done")))
+        .unwrap();
+
+    let orphan_scan = host
+        .runtime_db()
+        .scan_orphaned_subagent_supervisions(None, 16, one_minute_later)
+        .unwrap();
+    assert_eq!(orphan_scan.observed, 1);
+    assert_eq!(orphan_scan.changed, 1);
+    host.process_subagent_reminder_batch_at(None, one_minute_later)
+        .await
+        .unwrap();
+    let operator_briefs = host
+        .runtime_db()
+        .evidence()
+        .recent_briefs(&host.config().default_agent_id, 16)
+        .unwrap();
+    assert!(
+        operator_briefs
+            .iter()
+            .any(|b| b.text.contains("fast-failure-notice-child")),
+        "repeated cleanup failure notice must not be blocked by daily gate or reminders_enabled=false"
+    );
+    assert!(
+        operator_briefs
+            .iter()
+            .any(|b| b.text.contains("fast-orphan-child")),
+        "orphan supervision notice must not be blocked by daily gate or reminders_enabled=false"
+    );
+
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn idle_grace_seconds_is_decoupled_from_seven_day_reminder_threshold_and_never_auto_deletes()
+{
+    let (_home, host) = test_host();
+    let _parent = host.default_runtime().await.unwrap();
+    let child = retained_cleanup_fixture(&host, "decoupled-grace-child");
+    assert_eq!(
+        host.config()
+            .stored_config
+            .runtime
+            .reclamation
+            .idle_retirement_enabled
+            .unwrap_or(false),
+        false,
+        "idle instance retirement must stay disabled by default"
+    );
+
+    // Setting a tiny idle_grace_seconds (5s) must NOT lower the 7-day reminder threshold.
+    let mut short_grace = host.config().as_ref().clone();
+    short_grace.stored_config.runtime.reclamation.idle_grace_seconds = Some(5);
+    host.shutdown().await.unwrap();
+    let host =
+        RuntimeHost::new_with_provider(short_grace, Arc::new(StubProvider::new("done"))).unwrap();
+
+    let now = Utc::now();
+    host.run_due_subagent_reminder_scan_round_at(16, now)
+        .await
+        .unwrap();
+    host.run_due_subagent_reminder_scan_round_at(16, now + chrono::Duration::days(1))
+        .await
+        .unwrap();
+    assert!(
+        host.runtime_db()
+            .pending_subagent_reminders(None, 16)
+            .unwrap()
+            .is_empty(),
+        "short idle_grace_seconds must not trigger reminders before 7 days"
+    );
+
+    // Setting a huge idle_grace_seconds (30 days) must NOT delay the 7-day reminder threshold.
+    let mut long_grace = host.config().as_ref().clone();
+    long_grace.stored_config.runtime.reclamation.idle_grace_seconds = Some(30 * 86_400);
+    host.shutdown().await.unwrap();
+    let host =
+        RuntimeHost::new_with_provider(long_grace, Arc::new(StubProvider::new("done"))).unwrap();
+
+    let day7 = now + chrono::Duration::days(7);
+    let round7 = host
+        .run_due_subagent_reminder_scan_round_at(16, day7)
+        .await
+        .unwrap();
+    assert_eq!(round7.staged_outbox, 1);
+    host.process_subagent_reminder_batch_at(None, day7)
+        .await
+        .unwrap();
+    assert!(
+        host.runtime_db()
+            .pending_subagent_reminders(None, 16)
+            .unwrap()
+            .is_empty(),
+        "staged reminder should be delivered into parent queue at day 7"
+    );
+    assert!(
+        host.runtime_db()
+            .agent_deletions()
+            .latest_for_agent(&child.agent_id)
+            .unwrap()
+            .is_none(),
+        "reminders must never trigger automatic deletion"
     );
     host.shutdown().await.unwrap();
 }

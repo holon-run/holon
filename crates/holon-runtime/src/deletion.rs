@@ -287,9 +287,12 @@ impl RuntimeHost {
         let mut deletion: Option<JoinOnce<Result<()>>> = None;
         let mut retirement: Option<JoinOnce<Result<()>>> = None;
         let mut idle_cursor = None;
-        let mut cleanup_cursor = None;
+        let mut orphan_cursor = None;
         let mut reminder_cursor = None;
         let mut residue_drain_at: Option<tokio::time::Instant> = None;
+        let mut reminder_scan: Option<
+            JoinOnce<Result<crate::runtime_db::reclamation_reminders::ReminderScan>>,
+        > = None;
         let mut reminders: Option<JoinOnce<Result<Option<String>>>> = None;
         let mut trash_sweep: Option<JoinOnce<()>> = None;
         loop {
@@ -326,16 +329,42 @@ impl RuntimeHost {
                             }
                         })));
                     }
+                    let now = Utc::now();
+                    // Orphan supervision detection stays on the 60s coordinator sweep,
+                    // independent of the 24h ordinary parent reminder schedule and
+                    // independent of `reminders_enabled`.
+                    match self.runtime_db().scan_orphaned_subagent_supervisions(orphan_cursor.as_deref(), DELETION_BATCH_LIMIT, now) {
+                        Ok(outcome) => {
+                            orphan_cursor = outcome.cursor;
+                            if outcome.changed > 0 {
+                                debug!(observed=outcome.observed, changed=outcome.changed, "orphaned subagent supervisions updated");
+                            }
+                        }
+                        Err(error) => warn!(%error, "orphaned subagent supervision scan failed"),
+                    }
                     let config = self.config();
                     let enabled = config.stored_config.runtime.reclamation.reminders_enabled.unwrap_or(true);
-                    let grace = chrono::Duration::from_std(Duration::from_secs(config.stored_config.runtime.reclamation.idle_grace_seconds.unwrap_or(600).max(1))).unwrap_or(chrono::Duration::MAX);
-                    match self.runtime_db().scan_subagent_cleanup(cleanup_cursor.as_deref(), DELETION_BATCH_LIMIT, Utc::now(), grace, enabled) {
-                        Ok(outcome) => { cleanup_cursor = outcome.cursor; if outcome.changed > 0 { debug!(observed=outcome.observed, changed=outcome.changed, "subagent responsibility observations changed"); } }
-                        Err(error) => warn!(%error, "subagent responsibility scan failed"),
+                    if enabled && reminder_scan.is_none() {
+                        match self.runtime_db().subagent_reminder_scan_is_due(now) {
+                            Ok(true) => {
+                                let host = self.clone();
+                                reminder_scan = Some(JoinOnce::new(tokio::spawn(async move {
+                                    host.run_due_subagent_reminder_scan_round_at(DELETION_BATCH_LIMIT, now).await
+                                })));
+                            }
+                            Ok(false) => {}
+                            Err(error) => warn!(%error, "subagent reminder daily schedule check failed"),
+                        }
                     }
-                    if enabled && reminders.is_none() {
-                        let host=self.clone(); let cursor=reminder_cursor.take();
-                        reminders=Some(JoinOnce::new(tokio::spawn(async move { host.process_subagent_reminder_batch(cursor).await })));
+                    // Operator abnormal notices (orphaned supervisions and repeated
+                    // parent cleanup failures) always run on the 60s sweep; ordinary
+                    // parent reminders inside this batch check `reminders_enabled`.
+                    if reminders.is_none() {
+                        let host = self.clone();
+                        let cursor = reminder_cursor.take();
+                        reminders = Some(JoinOnce::new(tokio::spawn(async move {
+                            host.process_subagent_reminder_batch_at(cursor, now).await
+                        })));
                     }
                     if retirement.is_none() {
                         let grace = Duration::from_secs(config.stored_config.runtime.reclamation.idle_grace_seconds.unwrap_or(600).max(1));
@@ -365,9 +394,33 @@ impl RuntimeHost {
                     if !matches!(result, Ok(Ok(()))) { warn!(?result, "deletion batch failed"); }
                     if self.runtime_db().agent_deletions().due_jobs(Utc::now(), 1).is_ok_and(|jobs| !jobs.is_empty()) { deletion = Some(JoinOnce::new(self.spawn_deletion_batch())); }
                 }
+                result = async { reminder_scan.as_mut().unwrap().await }, if reminder_scan.is_some() => {
+                    reminder_scan = None;
+                    match result {
+                        Ok(Ok(outcome)) => {
+                            if outcome.changed > 0 || outcome.staged_outbox > 0 {
+                                debug!(
+                                    observed = outcome.observed,
+                                    changed = outcome.changed,
+                                    staged_outbox = outcome.staged_outbox,
+                                    "daily subagent reminder scan round completed"
+                                );
+                            }
+                            if outcome.staged_outbox > 0 && reminders.is_none() {
+                                let host = self.clone();
+                                let cursor = reminder_cursor.take();
+                                let now = Utc::now();
+                                reminders = Some(JoinOnce::new(tokio::spawn(async move {
+                                    host.process_subagent_reminder_batch_at(cursor, now).await
+                                })));
+                            }
+                        }
+                        other => warn!(?other, "daily subagent reminder scan round failed"),
+                    }
+                }
                 result = async { reminders.as_mut().unwrap().await }, if reminders.is_some() => {
-                    reminders=None;
-                    match result { Ok(Ok(cursor)) => reminder_cursor=cursor, other => warn!(?other, "subagent reminder batch deferred") }
+                    reminders = None;
+                    match result { Ok(Ok(cursor)) => reminder_cursor = cursor, other => warn!(?other, "subagent reminder batch deferred") }
                 }
                 result = async { retirement.as_mut().unwrap().await }, if retirement.is_some() => {
                     retirement = None;
@@ -382,6 +435,9 @@ impl RuntimeHost {
         if let Some(job) = deletion {
             let _ = job.await;
         }
+        if let Some(job) = reminder_scan {
+            let _ = job.await;
+        }
         if let Some(job) = reminders {
             let _ = job.await;
         }
@@ -393,10 +449,62 @@ impl RuntimeHost {
         }
     }
 
-    async fn process_subagent_reminder_batch(
+    pub(crate) async fn run_due_subagent_reminder_scan_round_at(
+        &self,
+        page_limit: usize,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<crate::runtime_db::reclamation_reminders::ReminderScan> {
+        let mut total = crate::runtime_db::reclamation_reminders::ReminderScan::default();
+        loop {
+            if self.inner.daemon_deletion_token.is_cancelled() {
+                break;
+            }
+            let enabled = self
+                .config()
+                .stored_config
+                .runtime
+                .reclamation
+                .reminders_enabled
+                .unwrap_or(true);
+            let page = self
+                .runtime_db()
+                .scan_subagent_reminder_page(page_limit, now, enabled)?;
+            if !page.ran {
+                total.next_due_at = page.next_due_at;
+                break;
+            }
+            total.ran = true;
+            total.observed += page.observed;
+            total.changed += page.changed;
+            total.staged_outbox += page.staged_outbox;
+            total.has_more = page.has_more;
+            total.cursor = page.cursor;
+            total.next_due_at = page.next_due_at;
+            if !page.has_more {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(total)
+    }
+
+    pub(crate) async fn process_subagent_reminder_batch_at(
         &self,
         cursor: Option<String>,
+        now: chrono::DateTime<Utc>,
     ) -> Result<Option<String>> {
+        // Orphaned supervision and repeatedly blocked cleanup notices target the
+        // operator and remain active even when ordinary parent reminders are
+        // disabled or between daily discovery rounds.
+        let operator = self.config().default_agent_id.clone();
+        if let Some(brief) = self
+            .runtime_db()
+            .orphan_cleanup_notice(&operator, DELETION_BATCH_LIMIT)?
+        {
+            self.persist_cold_brief_evidence(brief.clone()).await?;
+            self.runtime_db()
+                .acknowledge_subagent_reminder(&brief.id, now)?;
+        }
         if !self
             .config()
             .stored_config
@@ -406,14 +514,6 @@ impl RuntimeHost {
             .unwrap_or(true)
         {
             return Ok(cursor);
-        }
-        let operator = self.config().default_agent_id.clone();
-        if let Some(brief) = self
-            .runtime_db()
-            .orphan_cleanup_notice(&operator, DELETION_BATCH_LIMIT)?
-        {
-            self.persist_cold_brief_evidence(brief.clone()).await?;
-            self.runtime_db().acknowledge_subagent_reminder(&brief.id)?;
         }
         let messages = self
             .runtime_db()
@@ -435,7 +535,10 @@ impl RuntimeHost {
             {
                 break;
             }
-            if !self.runtime_db().subagent_reminder_is_current(&message)? {
+            if !self
+                .runtime_db()
+                .subagent_reminder_is_current(&message, now)?
+            {
                 continue;
             }
             // Reuse the durable ID when activation/enqueue crosses idle retirement.
@@ -444,7 +547,7 @@ impl RuntimeHost {
                 match runtime.enqueue(message.clone()).await {
                     Ok(_) => {
                         self.runtime_db()
-                            .acknowledge_subagent_reminder(&message.id)?;
+                            .acknowledge_subagent_reminder(&message.id, now)?;
                         break;
                     }
                     Err(error)
