@@ -1442,7 +1442,7 @@ pub async fn mid_turn_cli_workspace_switch_updates_apply_patch_and_exec_command_
     let holon_bin = env!("CARGO_BIN_EXE_holon");
     provider
         .set_switch_cmd(format!(
-            "HOLON_SOCKET_PATH='{}' '{holon_bin}' workspace switch --workspace-id '{ws_b_id}'",
+            "HOLON_SOCKET_PATH='{}' HOLON_MODEL='openai/gpt-5.4' '{holon_bin}' workspace switch --workspace-id '{ws_b_id}'",
             socket_path.display()
         ))
         .await;
@@ -1554,7 +1554,7 @@ pub async fn mid_turn_cli_worktree_create_updates_apply_patch_and_exec_command_r
     let branch = "feat/mid-turn-cli-worktree";
     provider
         .set_switch_cmd(format!(
-            "HOLON_SOCKET_PATH='{}' '{holon_bin}' workspace worktree create --workspace-id '{active_ws_id}' --branch '{branch}' --base-ref HEAD",
+            "HOLON_SOCKET_PATH='{}' HOLON_MODEL='openai/gpt-5.4' '{holon_bin}' workspace worktree create --workspace-id '{active_ws_id}' --branch '{branch}' --base-ref HEAD",
             socket_path.display()
         ))
         .await;
