@@ -19,12 +19,16 @@ use holon_context::prompt_topology::{
 };
 
 use crate::{
-    tool::{names as tn, ApplyPatchSurface, ToolRegistry, ToolSpec},
+    tool::{
+        dispatch::filter_model_tool_specs_for_policy, names as tn, ApplyPatchSurface, ToolRegistry,
+        ToolSpec,
+    },
     types::{
         AgentIdentityView, AgentKind, AgentMemorySource, AgentOwnership, AgentProfilePreset,
         AgentRegistryStatus, AgentVisibility, AgentsMdKind, AgentsMdScope, AgentsMdSource,
         AuthorityClass, LoadedAgentMemory, LoadedAgentsMd, MessageBody, MessageEnvelope,
         MessageKind, MessageOrigin, Priority, SkillCatalogEntry, SkillScope, SkillsRuntimeView,
+        ToolCapabilityFamily,
     },
 };
 
@@ -125,11 +129,16 @@ fn sample_skills(workspace_root: &Path) -> SkillsRuntimeView {
 
 pub fn prompt_topology_inventory() -> Result<Value> {
     let registry = ToolRegistry::new(PathBuf::from("."));
-    let all_tools = registry.tool_specs()?;
+    let specs_with_families = registry.tool_specs_with_families()?;
+    let no_shell_tools =
+        filter_model_tool_specs_for_policy(specs_with_families.clone(), |family| {
+            family != ToolCapabilityFamily::LocalEnvironment
+        });
+    let full_surface_tools = filter_model_tool_specs_for_policy(specs_with_families, |_| true);
     let workspace_root = PathBuf::from("/workspace/project");
 
     let steward_tools = select_tools(
-        &all_tools,
+        &no_shell_tools,
         &[
             tn::WAIT_FOR,
             tn::CREATE_WORK_ITEM,
@@ -153,7 +162,7 @@ pub fn prompt_topology_inventory() -> Result<Value> {
     );
 
     let coding_tools = select_tools(
-        &all_tools,
+        &full_surface_tools,
         &[
             tn::EXEC_COMMAND,
             tn::EXEC_COMMAND_BATCH,
@@ -166,14 +175,11 @@ pub fn prompt_topology_inventory() -> Result<Value> {
             tn::LIST_WORK_ITEMS,
             tn::TASK_STATUS,
             tn::TASK_STOP,
-            tn::GET_WORKSPACE_STATE,
-            tn::SWITCH_WORKSPACE,
-            tn::CREATE_WORKTREE,
         ],
     );
 
     let delegated_tools = select_tools(
-        &all_tools,
+        &full_surface_tools,
         &[
             tn::EXEC_COMMAND,
             tn::APPLY_PATCH,
@@ -298,7 +304,7 @@ pub fn prompt_topology_inventory() -> Result<Value> {
                 ..LoadedAgentMemory::default()
             },
             skills: sample_skills(&workspace_root),
-            tools: all_tools,
+            tools: full_surface_tools,
             apply_patch_surface: Some(ApplyPatchSurface::UnifiedDiffJson),
         }),
     ];

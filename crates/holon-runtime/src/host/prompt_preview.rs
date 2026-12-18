@@ -165,16 +165,14 @@ impl RuntimeHost {
             .agent_canonical_relations()
             .latest(&identity.agent_id)?
             .and_then(|relations| relations.capability_policy);
-        let available_tools = registry
-            .tool_specs_with_families_for_apply_patch_surface(apply_patch_surface)?
-            .into_iter()
-            .filter(|(family, _)| {
+        let available_tools = crate::tool::dispatch::filter_model_tool_specs_for_policy(
+            registry.tool_specs_with_families_for_apply_patch_surface(apply_patch_surface)?,
+            |family| {
                 capability_policy
                     .as_ref()
-                    .is_none_or(|policy| policy.allows(*family))
-            })
-            .map(|(_, tool)| tool)
-            .collect::<Vec<_>>();
+                    .is_none_or(|policy| policy.allows(family))
+            },
+        );
         let prompt_tools = provider.prompt_tool_specs(&available_tools);
         let mut context_config = self.runtime_context_config();
         if let Some(budget) = budget_override {

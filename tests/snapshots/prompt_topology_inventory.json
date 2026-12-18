@@ -15,8 +15,8 @@
   },
   "embedded_docs": [
     {
-      "chars": 22636,
-      "estimated_tokens": 5659,
+      "chars": 22833,
+      "estimated_tokens": 5709,
       "slug": "cli",
       "title": "Holon CLI Control-Plane Contract"
     },
@@ -33,14 +33,14 @@
       "title": "Holon Local Apps & SDK Boundary"
     },
     {
-      "chars": 5972,
-      "estimated_tokens": 1493,
+      "chars": 6616,
+      "estimated_tokens": 1654,
       "slug": "agents",
       "title": "Multi-Agent Delegation, Observation, and Cleanup"
     },
     {
-      "chars": 3591,
-      "estimated_tokens": 898,
+      "chars": 3562,
+      "estimated_tokens": 891,
       "slug": "workspace",
       "title": "Workspace & Worktree Lifecycle"
     },
@@ -61,7 +61,7 @@
     {
       "apply_patch_surface": null,
       "profile": "zero-tools",
-      "rendered_system_chars": 13628,
+      "rendered_system_chars": 13626,
       "rendered_system_estimated_tokens": 3407,
       "shared_prefix_chars": 10997,
       "shared_prefix_estimated_tokens": 2750,
@@ -125,8 +125,8 @@
           "stability": "stable"
         },
         {
-          "chars": 445,
-          "estimated_tokens": 112,
+          "chars": 443,
+          "estimated_tokens": 111,
           "id": "workspace_context",
           "layout": "scoped_suffix",
           "name": "workspace_context",
@@ -157,7 +157,7 @@
     {
       "apply_patch_surface": null,
       "profile": "no-shell-steward",
-      "rendered_system_chars": 22847,
+      "rendered_system_chars": 22845,
       "rendered_system_estimated_tokens": 5712,
       "shared_prefix_chars": 19040,
       "shared_prefix_estimated_tokens": 4760,
@@ -277,8 +277,8 @@
           "stability": "stable"
         },
         {
-          "chars": 442,
-          "estimated_tokens": 111,
+          "chars": 440,
+          "estimated_tokens": 110,
           "id": "workspace_context",
           "layout": "scoped_suffix",
           "name": "workspace_context",
@@ -352,12 +352,12 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "coding-shell-patch-json",
-      "rendered_system_chars": 25823,
-      "rendered_system_estimated_tokens": 6456,
-      "shared_prefix_chars": 22354,
-      "shared_prefix_estimated_tokens": 5589,
-      "shared_prefix_fingerprint": "88ca98555831f82d40a2eec4ff8d006944fcaa8a080790b9fe1627f75efae9c1",
-      "shared_prefix_sections": 17,
+      "rendered_system_chars": 25297,
+      "rendered_system_estimated_tokens": 6325,
+      "shared_prefix_chars": 21830,
+      "shared_prefix_estimated_tokens": 5458,
+      "shared_prefix_fingerprint": "b5b3562ff73c4e0bdd569ba9dedb986972edc7d07db89d6606d5a4f0169e4c45",
+      "shared_prefix_sections": 16,
       "system_sections": [
         {
           "chars": 180,
@@ -464,8 +464,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1569,
-          "estimated_tokens": 393,
+          "chars": 2123,
+          "estimated_tokens": 531,
           "id": "holon_cli_contract",
           "layout": "shared_prefix",
           "name": "holon_cli_contract",
@@ -488,16 +488,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1058,
-          "estimated_tokens": 265,
-          "id": "tool_workspace",
-          "layout": "shared_prefix",
-          "name": "tool_workspace",
-          "stability": "stable"
-        },
-        {
-          "chars": 445,
-          "estimated_tokens": 112,
+          "chars": 443,
+          "estimated_tokens": 111,
           "id": "workspace_context",
           "layout": "scoped_suffix",
           "name": "workspace_context",
@@ -536,9 +528,9 @@
           "stability": "stable"
         }
       ],
-      "tool_count": 14,
-      "tool_description_chars": 6882,
-      "tool_description_estimated_tokens": 1727,
+      "tool_count": 11,
+      "tool_description_chars": 5409,
+      "tool_description_estimated_tokens": 1357,
       "tool_names": [
         "ExecCommand",
         "ExecCommandBatch",
@@ -550,21 +542,18 @@
         "GetWorkItem",
         "ListWorkItems",
         "TaskStatus",
-        "TaskStop",
-        "GetWorkspaceState",
-        "SwitchWorkspace",
-        "CreateWorktree"
+        "TaskStop"
       ]
     },
     {
       "apply_patch_surface": "codex_dsl_freeform",
       "profile": "coding-shell-patch-dsl",
-      "rendered_system_chars": 25662,
-      "rendered_system_estimated_tokens": 6416,
-      "shared_prefix_chars": 22193,
-      "shared_prefix_estimated_tokens": 5549,
-      "shared_prefix_fingerprint": "fb2fcfe4a78c0d2fa9fe6b1b665b8d3d6a6710c2f8e480fece83482c63891aa7",
-      "shared_prefix_sections": 17,
+      "rendered_system_chars": 25136,
+      "rendered_system_estimated_tokens": 6284,
+      "shared_prefix_chars": 21669,
+      "shared_prefix_estimated_tokens": 5418,
+      "shared_prefix_fingerprint": "a25007449a888e00ad9c0d647f1142880187c7b83fcfded0368ec345d91d3f60",
+      "shared_prefix_sections": 16,
       "system_sections": [
         {
           "chars": 180,
@@ -671,8 +660,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1569,
-          "estimated_tokens": 393,
+          "chars": 2123,
+          "estimated_tokens": 531,
           "id": "holon_cli_contract",
           "layout": "shared_prefix",
           "name": "holon_cli_contract",
@@ -695,16 +684,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1058,
-          "estimated_tokens": 265,
-          "id": "tool_workspace",
-          "layout": "shared_prefix",
-          "name": "tool_workspace",
-          "stability": "stable"
-        },
-        {
-          "chars": 445,
-          "estimated_tokens": 112,
+          "chars": 443,
+          "estimated_tokens": 111,
           "id": "workspace_context",
           "layout": "scoped_suffix",
           "name": "workspace_context",
@@ -743,9 +724,9 @@
           "stability": "stable"
         }
       ],
-      "tool_count": 14,
-      "tool_description_chars": 6882,
-      "tool_description_estimated_tokens": 1727,
+      "tool_count": 11,
+      "tool_description_chars": 5409,
+      "tool_description_estimated_tokens": 1357,
       "tool_names": [
         "ExecCommand",
         "ExecCommandBatch",
@@ -757,20 +738,17 @@
         "GetWorkItem",
         "ListWorkItems",
         "TaskStatus",
-        "TaskStop",
-        "GetWorkspaceState",
-        "SwitchWorkspace",
-        "CreateWorktree"
+        "TaskStop"
       ]
     },
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "delegated-child",
-      "rendered_system_chars": 22396,
-      "rendered_system_estimated_tokens": 5599,
-      "shared_prefix_chars": 18705,
-      "shared_prefix_estimated_tokens": 4677,
-      "shared_prefix_fingerprint": "2cd2ff3637d59650ca221d7d99cce101cc1a5615865d4d6f51f7e3f52af07bd3",
+      "rendered_system_chars": 22948,
+      "rendered_system_estimated_tokens": 5737,
+      "shared_prefix_chars": 19259,
+      "shared_prefix_estimated_tokens": 4815,
+      "shared_prefix_fingerprint": "749fb9d4d4100d8c552bfff49aab345a8944ffe28149b8b3ddfb55edbb0301a7",
       "shared_prefix_sections": 12,
       "system_sections": [
         {
@@ -854,8 +832,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1569,
-          "estimated_tokens": 393,
+          "chars": 2123,
+          "estimated_tokens": 531,
           "id": "holon_cli_contract",
           "layout": "shared_prefix",
           "name": "holon_cli_contract",
@@ -870,8 +848,8 @@
           "stability": "stable"
         },
         {
-          "chars": 445,
-          "estimated_tokens": 112,
+          "chars": 443,
+          "estimated_tokens": 111,
           "id": "workspace_context",
           "layout": "scoped_suffix",
           "name": "workspace_context",
@@ -915,12 +893,12 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "full-surface",
-      "rendered_system_chars": 32388,
-      "rendered_system_estimated_tokens": 8097,
-      "shared_prefix_chars": 27768,
-      "shared_prefix_estimated_tokens": 6942,
-      "shared_prefix_fingerprint": "21ebbcd48b097969cffc8fbcb3d8d25ab24e3842fbf1c47689dd6b9ca08d18a2",
-      "shared_prefix_sections": 21,
+      "rendered_system_chars": 30371,
+      "rendered_system_estimated_tokens": 7593,
+      "shared_prefix_chars": 25753,
+      "shared_prefix_estimated_tokens": 6439,
+      "shared_prefix_fingerprint": "8f99b73533012fd8578572e9588342cd4cdc5a7f77520c841efa7d6525bfce08",
+      "shared_prefix_sections": 18,
       "system_sections": [
         {
           "chars": 180,
@@ -987,27 +965,11 @@
           "stability": "stable"
         },
         {
-          "chars": 943,
-          "estimated_tokens": 236,
-          "id": "tool_timer",
-          "layout": "shared_prefix",
-          "name": "tool_timer",
-          "stability": "stable"
-        },
-        {
-          "chars": 3238,
-          "estimated_tokens": 810,
+          "chars": 3037,
+          "estimated_tokens": 760,
           "id": "tool_agent_invocation",
           "layout": "shared_prefix",
           "name": "tool_agent_invocation",
-          "stability": "stable"
-        },
-        {
-          "chars": 311,
-          "estimated_tokens": 78,
-          "id": "tool_get_agent",
-          "layout": "shared_prefix",
-          "name": "tool_get_agent",
           "stability": "stable"
         },
         {
@@ -1059,8 +1021,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1569,
-          "estimated_tokens": 393,
+          "chars": 2123,
+          "estimated_tokens": 531,
           "id": "holon_cli_contract",
           "layout": "shared_prefix",
           "name": "holon_cli_contract",
@@ -1083,16 +1045,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1058,
-          "estimated_tokens": 265,
-          "id": "tool_workspace",
-          "layout": "shared_prefix",
-          "name": "tool_workspace",
-          "stability": "stable"
-        },
-        {
-          "chars": 445,
-          "estimated_tokens": 112,
+          "chars": 443,
+          "estimated_tokens": 111,
           "id": "workspace_context",
           "layout": "scoped_suffix",
           "name": "workspace_context",
@@ -1163,22 +1117,13 @@
           "stability": "stable"
         }
       ],
-      "tool_count": 40,
-      "tool_description_chars": 27567,
-      "tool_description_estimated_tokens": 6906,
+      "tool_count": 25,
+      "tool_description_chars": 17192,
+      "tool_description_estimated_tokens": 4307,
       "tool_names": [
         "AdvisoryDecision",
         "WaitFor",
-        "CreateTimer",
-        "ListTimers",
-        "GetTimer",
-        "EditTimerContent",
-        "CancelTimer",
-        "GetAgent",
-        "DeleteAgent",
-        "ListSubagents",
         "Enqueue",
-        "CreateAgent",
         "SendAgentMessage",
         "InvokeAgent",
         "ListTasks",
@@ -1194,12 +1139,6 @@
         "CompleteWorkItem",
         "MemorySearch",
         "MemoryGet",
-        "GetWorkspaceState",
-        "AttachWorkspace",
-        "DetachWorkspace",
-        "SwitchWorkspace",
-        "CreateWorktree",
-        "RemoveWorktree",
         "ApplyPatch",
         "ExecCommand",
         "ExecCommandBatch",

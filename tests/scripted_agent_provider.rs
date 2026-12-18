@@ -544,7 +544,7 @@ async fn scripted_provider_receives_all_queue_identities_without_plan_previews()
 #[tokio::test]
 async fn scripted_agent_provider_drives_tool_loop_and_captures_requests() -> Result<()> {
     let provider = ScriptedAgentProvider::new([
-        ScriptedProviderStep::tool_use("agent-get-1", "GetAgent", json!({}))
+        ScriptedProviderStep::tool_use("work-items-list-1", "ListWorkItems", json!({}))
             .with_token_usage(10, 5),
         ScriptedProviderStep::text("finished after scripted tool result").with_token_usage(7, 3),
     ]);
@@ -563,7 +563,7 @@ async fn scripted_agent_provider_drives_tool_loop_and_captures_requests() -> Res
             AuthorityClass::OperatorInstruction,
             Priority::Normal,
             MessageBody::Text {
-                text: "inspect agent state".into(),
+                text: "inspect work items".into(),
             },
         ))
         .await?;
@@ -587,10 +587,15 @@ async fn scripted_agent_provider_drives_tool_loop_and_captures_requests() -> Res
         .iter()
         .map(|tool| tool.name.as_str())
         .collect::<Vec<_>>();
-    assert!(first_tool_names.contains(&"GetAgent"));
+    assert!(first_tool_names.contains(&"ListWorkItems"));
+    assert!(!first_tool_names.contains(&"GetAgent"));
     assert!(
-        first.prompt_frame.system_prompt.contains("Use GetAgent"),
-        "prompt should include GetAgent guidance when GetAgent is exposed"
+        first.prompt_frame.system_prompt.contains("ListWorkItems"),
+        "prompt should include ListWorkItems guidance when ListWorkItems is exposed"
+    );
+    assert!(
+        !first.prompt_frame.system_prompt.contains("Use GetAgent"),
+        "prompt should omit GetAgent guidance when shell hides GetAgent"
     );
 
     let second = &requests[1];
@@ -602,24 +607,24 @@ async fn scripted_agent_provider_drives_tool_loop_and_captures_requests() -> Res
             _ => None,
         });
     let tool_results = tool_results.expect("second request should include tool results");
-    let get_agent_result = tool_results
+    let list_result = tool_results
         .iter()
-        .find(|result| result.tool_use_id == "agent-get-1")
-        .expect("GetAgent result should be returned to the provider");
-    assert!(!get_agent_result.is_error);
-    let get_agent_content: serde_json::Value = serde_json::from_str(&get_agent_result.content)?;
+        .find(|result| result.tool_use_id == "work-items-list-1")
+        .expect("ListWorkItems result should be returned to the provider");
+    assert!(!list_result.is_error);
+    let list_content: serde_json::Value = serde_json::from_str(&list_result.content)?;
     assert!(
-        get_agent_content
-            .pointer("/result/agent")
-            .is_some_and(|value| value.is_object())
-            || (get_agent_content
+        list_content
+            .pointer("/result/work_items")
+            .is_some_and(|value| value.is_array())
+            || (list_content
                 .get("provider_projection_truncated")
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
-                && get_agent_content
+                && list_content
                     .get("output_ref")
                     .is_some_and(|value| value.is_string())),
-        "GetAgent tool result should preserve either the compact result or its canonical truncation receipt"
+        "ListWorkItems tool result should preserve either the compact result or its canonical truncation receipt"
     );
 
     let state = runtime.agent_state().await?;

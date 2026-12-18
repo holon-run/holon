@@ -41,7 +41,7 @@ impl AgentProvider for FilteredPromptProvider {
         self.projections.fetch_add(1, Ordering::SeqCst);
         tools
             .iter()
-            .filter(|tool| tool.name == "GetAgent")
+            .filter(|tool| tool.name == "WaitFor")
             .cloned()
             .collect()
     }
@@ -67,7 +67,7 @@ async fn provider_tool_selection_projects_once_for_prompt_capture_and_continuati
 
     let (_, tools, _, _, _) = runtime.provider_tool_selection().await.unwrap();
     assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].name, "GetAgent");
+    assert_eq!(tools[0].name, "WaitFor");
     assert_eq!(provider.projections.load(Ordering::SeqCst), 1);
 
     runtime
@@ -479,8 +479,23 @@ async fn filtered_tool_specs_without_host_keep_agent_and_command_tools_but_hide_
     assert_tool_visibility(
         &runtime,
         "no_host",
-        &["CreateAgent", "InvokeAgent", "SendAgentMessage"],
-        &["SpawnAgent", "CreateTask", "NotifyOperator"],
+        &[
+            "InvokeAgent",
+            "SendAgentMessage",
+            "ExecCommand",
+            "ApplyPatch",
+        ],
+        &[
+            "CreateAgent",
+            "GetAgent",
+            "ListSubagents",
+            "DeleteAgent",
+            "CreateTimer",
+            "SwitchWorkspace",
+            "SpawnAgent",
+            "CreateTask",
+            "NotifyOperator",
+        ],
     )
     .await;
     let baseline = runtime.agent_state().await.unwrap().execution_profile;
@@ -537,13 +552,28 @@ async fn filtered_tool_specs_follow_canonical_policy_for_public_named_agent() {
         &runtime,
         "public_named",
         &[
-            "CreateAgent",
             "InvokeAgent",
             "SendAgentMessage",
-            "SwitchWorkspace",
-            "AttachWorkspace",
+            "ExecCommand",
+            "ApplyPatch",
+            "WaitFor",
         ],
         &[
+            "CreateTimer",
+            "ListTimers",
+            "GetTimer",
+            "EditTimerContent",
+            "CancelTimer",
+            "GetWorkspaceState",
+            "AttachWorkspace",
+            "DetachWorkspace",
+            "SwitchWorkspace",
+            "CreateWorktree",
+            "RemoveWorktree",
+            "GetAgent",
+            "ListSubagents",
+            "CreateAgent",
+            "DeleteAgent",
             "SpawnAgent",
             "UseWorkspace",
             "EnterWorkspace",
@@ -556,7 +586,7 @@ async fn filtered_tool_specs_follow_canonical_policy_for_public_named_agent() {
     assert_tool_visibility(
         &runtime,
         "deny_agent_creation",
-        &["SendAgentMessage"],
+        &["SendAgentMessage", "ExecCommand"],
         &["CreateAgent", "InvokeAgent", "SpawnAgent"],
     )
     .await;
@@ -565,10 +595,374 @@ async fn filtered_tool_specs_follow_canonical_policy_for_public_named_agent() {
     assert_tool_visibility(
         &runtime,
         "deny_authority_expanding",
-        &["SwitchWorkspace", "CreateWorktree", "RemoveWorktree"],
-        &["UseWorkspace", "EnterWorkspace", "ExitWorkspace"],
+        &["ExecCommand", "ApplyPatch"],
+        &[
+            "AttachWorkspace",
+            "DetachWorkspace",
+            "SwitchWorkspace",
+            "CreateWorktree",
+            "RemoveWorktree",
+            "UseWorkspace",
+            "EnterWorkspace",
+            "ExitWorkspace",
+        ],
     )
     .await;
+
+    deny(AgentCapabilityFamily::LocalEnvironment, 3);
+    assert_tool_visibility(
+        &runtime,
+        "no_shell_steward_keeps_core_and_agent_tools",
+        &[
+            "CreateTimer",
+            "ListTimers",
+            "GetTimer",
+            "EditTimerContent",
+            "CancelTimer",
+            "GetAgent",
+            "ListSubagents",
+            "CreateAgent",
+            "DeleteAgent",
+            "AttachWorkspace",
+            "DetachWorkspace",
+            "SendAgentMessage",
+            "WaitFor",
+        ],
+        &[
+            "ExecCommand",
+            "ExecCommandBatch",
+            "ApplyPatch",
+            "GetWorkspaceState",
+            "SwitchWorkspace",
+            "CreateWorktree",
+            "RemoveWorktree",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn has_shell_hides_15_cli_backed_tools_and_sections_while_preserving_replay_and_no_shell() {
+    use crate::types::{AgentCapabilityFamily, AgentCapabilityPolicyRule, AgentPolicyEffect};
+
+    let (_home, host, runtime) = host_backed_test_runtime().await;
+    let agent_id = runtime.agent_id().await.unwrap();
+
+    // Shell-enabled default agent: 15 fewer model-visible tools than ToolRegistry::tool_specs()
+    // (accounting for XSearch/AdvisoryDecision opt-in config gates).
+    let raw_count = runtime
+        .inner
+        .tools
+        .tool_specs()
+        .unwrap()
+        .into_iter()
+        .filter(|tool| {
+            tool.name != crate::tool::names::X_SEARCH
+                && tool.name != crate::tool::names::ADVISORY_DECISION
+        })
+        .count();
+    let (_, shell_tools, _, _, _) = runtime.provider_tool_selection().await.unwrap();
+    assert_eq!(
+        raw_count - shell_tools.len(),
+        crate::tool::names::SHELL_HIDDEN_MODEL_TOOLS.len(),
+        "shell-enabled default agent must hide exactly the 15 CLI-backed tools"
+    );
+    for &hidden in crate::tool::names::SHELL_HIDDEN_MODEL_TOOLS {
+        assert!(
+            !shell_tools.iter().any(|tool| tool.name == hidden),
+            "shell-enabled agent must hide {hidden}"
+        );
+    }
+
+    // Both runtime.preview_prompt and host.preview_agent_prompt omit the retired sections
+    // and the CreateAgent paragraph while keeping InvokeAgent/SendAgentMessage guidance.
+    for preview in [
+        runtime
+            .preview_prompt("inspect tools".into(), AuthorityClass::OperatorInstruction)
+            .await
+            .unwrap(),
+        host.preview_agent_prompt(
+            &agent_id,
+            "inspect tools".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await
+        .unwrap(),
+    ] {
+        for omitted in ["tool_timer", "tool_workspace", "tool_get_agent"] {
+            assert!(
+                !preview.system_sections.iter().any(|s| s.name == omitted),
+                "shell-enabled prompt must omit {omitted}"
+            );
+        }
+        let invocation = preview
+            .system_sections
+            .iter()
+            .find(|s| s.name == "tool_agent_invocation")
+            .expect("tool_agent_invocation should remain present");
+        assert!(!invocation.content.contains("CreateAgent"));
+        assert!(invocation.content.contains("InvokeAgent"));
+        let cli_contract = preview
+            .system_sections
+            .iter()
+            .find(|s| s.name == "holon_cli_contract")
+            .expect("holon_cli_contract should be present");
+        assert!(cli_contract.content.contains("holon timer create"));
+        assert!(cli_contract.content.contains("holon workspace status"));
+        assert!(cli_contract.content.contains("holon agent get"));
+    }
+
+    // Underlying ToolRegistry stays dispatchable for replay compatibility.
+    let (result, _) = runtime
+        .inner
+        .tools
+        .execute(
+            &runtime,
+            &agent_id,
+            &AuthorityClass::OperatorInstruction,
+            &crate::tool::ToolCall {
+                id: "replay-get-agent".into(),
+                name: crate::tool::names::GET_AGENT.into(),
+                input: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error(), "hidden tool must remain dispatchable");
+
+    // No-shell steward profile (CoreAgent + Web, LocalEnvironment denied) retains timers & GetAgent.
+    let mut policy = runtime.agent_capability_policy().await.unwrap().unwrap();
+    policy.revision += 1;
+    policy.rules = vec![
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::CoreAgent,
+            effect: AgentPolicyEffect::Allow,
+        },
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::Web,
+            effect: AgentPolicyEffect::Allow,
+        },
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::LocalEnvironment,
+            effect: AgentPolicyEffect::Deny,
+        },
+    ];
+    host.runtime_db()
+        .agent_canonical_relations()
+        .upsert_capability_policy(&policy)
+        .unwrap();
+
+    let (_, no_shell_tools, _, _, _) = runtime.provider_tool_selection().await.unwrap();
+    for retained in [
+        "CreateTimer",
+        "ListTimers",
+        "GetTimer",
+        "EditTimerContent",
+        "CancelTimer",
+        "GetAgent",
+    ] {
+        assert!(
+            no_shell_tools.iter().any(|tool| tool.name == retained),
+            "no-shell-steward profile must retain {retained}"
+        );
+    }
+    for preview in [
+        runtime
+            .preview_prompt(
+                "inspect no-shell".into(),
+                AuthorityClass::OperatorInstruction,
+            )
+            .await
+            .unwrap(),
+        host.preview_agent_prompt(
+            &agent_id,
+            "inspect no-shell".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await
+        .unwrap(),
+    ] {
+        assert!(preview
+            .system_sections
+            .iter()
+            .any(|s| s.name == "tool_timer"));
+        assert!(preview
+            .system_sections
+            .iter()
+            .any(|s| s.name == "tool_get_agent"));
+        assert!(!preview
+            .system_sections
+            .iter()
+            .any(|s| s.name == "holon_cli_contract"));
+    }
+}
+
+#[tokio::test]
+async fn shell_hidden_compat_executes_allowed_hidden_tool_and_denies_disallowed_family_in_turn() {
+    use crate::types::{AgentCapabilityFamily, AgentCapabilityPolicyRule, AgentPolicyEffect};
+
+    struct ShellHiddenCompatProvider {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl AgentProvider for ShellHiddenCompatProvider {
+        async fn complete_turn(
+            &self,
+            request: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse> {
+            let mut calls = self.calls.lock().await;
+            *calls += 1;
+            if *calls == 1 {
+                assert!(request.tools.iter().any(|t| t.name == "ExecCommand"));
+                assert!(!request.tools.iter().any(|t| t.name == "GetAgent"));
+                assert!(!request.tools.iter().any(|t| t.name == "CreateAgent"));
+                return Ok(ProviderTurnResponse {
+                    normalized_token_usage: None,
+                    blocks: vec![
+                        ModelBlock::ToolUse {
+                            id: "compat-get-agent".into(),
+                            name: "GetAgent".into(),
+                            input: serde_json::json!({}),
+                            kind: crate::provider::ModelToolCallKind::Function,
+                            provider_data: None,
+                        },
+                        ModelBlock::ToolUse {
+                            id: "compat-create-agent-denied".into(),
+                            name: "CreateAgent".into(),
+                            input: serde_json::json!({ "agent_id": "denied-child" }),
+                            kind: crate::provider::ModelToolCallKind::Function,
+                            provider_data: None,
+                        },
+                    ],
+                    stop_reason: Some("tool_use".into()),
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cache_usage: None,
+                    provider_message_id: None,
+                    provider_request_id: None,
+                    request_diagnostics: None,
+                });
+            }
+            Ok(ProviderTurnResponse {
+                normalized_token_usage: None,
+                blocks: vec![ModelBlock::Text {
+                    text: "compat check complete".into(),
+                }],
+                stop_reason: Some("end_turn".into()),
+                input_tokens: 100,
+                output_tokens: 50,
+                cache_usage: None,
+                provider_message_id: None,
+                provider_request_id: None,
+                request_diagnostics: None,
+            })
+        }
+    }
+
+    let home = tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )
+    .unwrap();
+    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    config.user_home_dir = None;
+    let host = RuntimeHost::new_with_provider(
+        config,
+        Arc::new(ShellHiddenCompatProvider {
+            calls: Mutex::new(0),
+        }),
+    )
+    .unwrap();
+    let runtime = host.default_runtime().await.unwrap();
+    let agent_id = runtime.agent_id().await.unwrap();
+
+    // Allow CoreAgent + LocalEnvironment (has_shell == true), but explicitly deny AgentCreation.
+    let mut policy = runtime.agent_capability_policy().await.unwrap().unwrap();
+    policy.revision += 1;
+    policy.rules = vec![
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::CoreAgent,
+            effect: AgentPolicyEffect::Allow,
+        },
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::LocalEnvironment,
+            effect: AgentPolicyEffect::Allow,
+        },
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::AgentCreation,
+            effect: AgentPolicyEffect::Deny,
+        },
+    ];
+    host.runtime_db()
+        .agent_canonical_relations()
+        .upsert_capability_policy(&policy)
+        .unwrap();
+
+    let message = MessageEnvelope::new(
+        agent_id.clone(),
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: Some("operator".into()),
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "exercise shell hidden compat in turn".into(),
+        },
+    )
+    .with_admission(
+        MessageDeliverySurface::CliPrompt,
+        AdmissionContext::LocalProcess,
+    );
+    runtime
+        .process_interactive_message(
+            &message,
+            LoopControlOptions {
+                max_tool_rounds: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let executions = runtime.storage().read_recent_tool_executions(10).unwrap();
+    let get_agent = executions
+        .iter()
+        .find(|record| record.tool_name == "GetAgent")
+        .expect("GetAgent execution should be recorded");
+    assert_eq!(
+        get_agent.status,
+        crate::types::ToolExecutionStatus::Success,
+        "allowed shell-hidden tool must succeed via shell_hidden_compat: {get_agent:?}"
+    );
+
+    let create_agent = executions
+        .iter()
+        .find(|record| record.tool_name == "CreateAgent")
+        .expect("CreateAgent execution should be recorded");
+    assert_eq!(
+        create_agent.status,
+        crate::types::ToolExecutionStatus::Error
+    );
+    let error_kind = create_agent
+        .output
+        .get("error")
+        .and_then(|value| value.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            create_agent
+                .output
+                .get("tool_error")
+                .and_then(|value| value.get("kind"))
+                .and_then(serde_json::Value::as_str)
+        });
+    assert_eq!(
+        error_kind,
+        Some("agent_capability_not_allowed"),
+        "denied family must fail capability policy rather than tool_not_exposed_for_round: {create_agent:?}"
+    );
 }
 
 #[tokio::test]

@@ -696,21 +696,22 @@ impl RuntimeHandle {
         apply_patch_surface: ApplyPatchSurface,
         allows: impl Fn(AgentCapabilityFamily) -> bool,
     ) -> Result<Vec<ToolSpec>> {
-        Ok(self
+        let specs_with_families = self
             .inner
             .tools
-            .tool_specs_with_families_for_apply_patch_surface(apply_patch_surface)?
-            .into_iter()
-            .filter(|(family, _)| allows(*family))
-            .filter(|(_, tool)| {
-                tool.name != crate::tool::names::X_SEARCH || self.x_search_config().is_some()
-            })
-            .filter(|(_, tool)| {
-                tool.name != crate::tool::names::ADVISORY_DECISION
-                    || self.advisory_decision_tool_config().0
-            })
-            .map(|(_, tool)| tool)
-            .collect())
+            .tool_specs_with_families_for_apply_patch_surface(apply_patch_surface)?;
+        Ok(
+            crate::tool::dispatch::filter_model_tool_specs_for_policy(specs_with_families, allows)
+                .into_iter()
+                .filter(|tool| {
+                    tool.name != crate::tool::names::X_SEARCH || self.x_search_config().is_some()
+                })
+                .filter(|tool| {
+                    tool.name != crate::tool::names::ADVISORY_DECISION
+                        || self.advisory_decision_tool_config().0
+                })
+                .collect(),
+        )
     }
 
     pub async fn preview_prompt(

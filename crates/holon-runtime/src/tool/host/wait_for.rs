@@ -358,7 +358,7 @@ fn timer_wait_error_result(error: Error) -> Result<ToolResult> {
 
     let recovery_hint = match code {
         "timer_not_found" | "timer_agent_mismatch" | "timer_cancelled" => {
-            "call CreateTimer or ListTimers, then wait using an active timer_id owned by this agent"
+            "create or list timers (via `holon timer create`/`list`, or `CreateTimer`/`ListTimers` when exposed), then wait using an active timer_id owned by this agent"
         }
         "timer_wake_unavailable" => {
             "create a new timer or use a timer_id whose completed wake has not been consumed"

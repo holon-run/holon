@@ -84,6 +84,38 @@ pub const HIDDEN_FROM_MODEL_TOOLS: &[&str] = &[
     USE_WORKSPACE,
 ];
 
+/// Low-frequency management tools hidden from model-visible `ToolSpec`s when
+/// the agent has shell access (`ToolCapabilityFamily::LocalEnvironment` /
+/// `ExecCommand`) and can use the equivalent `holon` CLI subcommands instead.
+///
+/// No-shell profiles (such as `no-shell-steward`) keep seeing any of these
+/// tools allowed by their capability policy, and `ToolRegistry` keeps all of
+/// them executable for historical replay compatibility.
+pub const SHELL_HIDDEN_MODEL_TOOLS: &[&str] = &[
+    // Timer (5)
+    CREATE_TIMER,
+    LIST_TIMERS,
+    GET_TIMER,
+    EDIT_TIMER_CONTENT,
+    CANCEL_TIMER,
+    // Workspace & Worktree (6)
+    GET_WORKSPACE_STATE,
+    ATTACH_WORKSPACE,
+    DETACH_WORKSPACE,
+    SWITCH_WORKSPACE,
+    CREATE_WORKTREE,
+    REMOVE_WORKTREE,
+    // Agent introspection & low-frequency identity lifecycle (4)
+    GET_AGENT,
+    LIST_SUBAGENTS,
+    CREATE_AGENT,
+    DELETE_AGENT,
+];
+
+pub fn is_hidden_when_shell_available(name: &str) -> bool {
+    SHELL_HIDDEN_MODEL_TOOLS.contains(&name)
+}
+
 /// Tools considered "sleep-like" for the `only_sleep_tools` aggregation.
 pub const SLEEP_LIKE_TOOLS: &[&str] = &[SLEEP, WAIT_FOR];
 

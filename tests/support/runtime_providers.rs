@@ -952,7 +952,7 @@ impl AgentProvider for UseWorkspaceProvider {
         let mut calls = self.calls.lock().await;
         *calls += 1;
         if *calls == 1 {
-            assert!(request
+            assert!(!request
                 .tools
                 .iter()
                 .any(|tool| tool.name == "CreateWorktree"));
@@ -1046,7 +1046,7 @@ impl AgentProvider for WorktreeLifecycleProvider {
 
         match *calls {
             1 => {
-                assert!(request
+                assert!(!request
                     .tools
                     .iter()
                     .any(|tool| tool.name == "CreateWorktree"));
@@ -1086,7 +1086,7 @@ impl AgentProvider for WorktreeLifecycleProvider {
                 request_diagnostics: None,
             }),
             3 => {
-                assert!(request
+                assert!(!request
                     .tools
                     .iter()
                     .any(|tool| tool.name == "SwitchWorkspace"));

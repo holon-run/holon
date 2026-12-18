@@ -1194,7 +1194,8 @@ impl AgentProvider for TwoRoundProvider {
         let mut calls = self.calls.lock().await;
         *calls += 1;
         if *calls == 1 {
-            assert!(request.tools.iter().any(|tool| tool.name == "GetAgent"));
+            assert!(request.tools.iter().any(|tool| tool.name == "WaitFor"));
+            assert!(!request.tools.iter().any(|tool| tool.name == "GetAgent"));
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
                 blocks: vec![ModelBlock::ToolUse {
