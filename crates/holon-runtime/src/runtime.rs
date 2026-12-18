@@ -69,6 +69,7 @@ pub(crate) mod ended_dispatch;
 pub(crate) mod episode_recovery;
 pub(crate) mod execution_admission;
 mod failure;
+pub(crate) mod force_delete_gate;
 pub(crate) mod input_consumption;
 pub mod input_evidence_budget;
 mod input_preparation;

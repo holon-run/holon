@@ -382,6 +382,9 @@ pub(crate) fn settle_execution(
             if state.current_run_id.is_some()
                 || state.current_turn_id.is_some()
                 || state.current_execution_binding.is_some()
+                || state.sleeping_until.is_some()
+                || state.pending_wake_hint.is_some()
+                || state.inbox_wake.is_some()
             {
                 state.current_run_id = None;
                 state.current_turn_id = None;
@@ -389,6 +392,9 @@ pub(crate) fn settle_execution(
                 state.current_execution_binding = None;
                 state.current_turn_operator_binding_id = None;
                 state.current_turn_operator_reply_route_id = None;
+                state.sleeping_until = None;
+                state.pending_wake_hint = None;
+                state.inbox_wake = None;
                 state.status = AgentStatus::Stopped;
                 upsert_agent_state_tx(tx, &state)?;
             }
@@ -780,6 +786,8 @@ fn detach_workspace_projection_tx(
     upsert_agent_state_tx(tx, &state)
 }
 
+#[path = "agent_deletion_cleanup/conflict_resolution.rs"]
+pub(crate) mod conflict_resolution;
 pub(crate) mod handoff;
 #[path = "agent_deletion_cleanup/workspace_resume.rs"]
 mod workspace_resume;
@@ -975,6 +983,7 @@ const RETAINED_TABLES: &[&str] = &[
     "agent_identities",
     "agent_identity_reservations",
     "agent_deletion_jobs",
+    "agent_force_delete_audits",
     "deletion_handoffs",
     "agent_lineages",
     "agent_supervisions",

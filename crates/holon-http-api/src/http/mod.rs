@@ -713,6 +713,10 @@ pub fn router(state: AppState) -> Router {
             get(control::deletion_resources).post(control::retry_deletion_resource),
         )
         .route(
+            "/control/agent-deletions/{deletion_id}",
+            get(control::agent_deletion_record),
+        )
+        .route(
             "/control/agents/{agent_id}/delete-status",
             get(control::agent_deletion_status),
         )

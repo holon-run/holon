@@ -310,6 +310,17 @@ impl RuntimeHost {
                 "registration_created_at":evidence.root.created_at, "occupancies":evidence.released,
                 "path_absent":true, "git_absent":true, "disposition":"retain_registration"
             })))?;
+            super::conflict_resolution::record_force_delete_recovery_decision_tx(
+                tx,
+                deletion,
+                &next,
+                holon_domain::ForceDeleteRecoveryDecisionSummary {
+                    decision: "resume_workspace".into(),
+                    operator: operator.to_owned(),
+                    decided_at: now,
+                    execution_root_id: Some(id.to_owned()),
+                },
+            )?;
             Ok((next, cleanup(tx, &job)?))
         })
     }

@@ -1,14 +1,15 @@
 pub use holon_client::wire::{
     AbortCurrentRunRequest, AgentCleanupPreflightResponse, AgentDeletionListResponse,
-    AgentDeletionResolveResponse, AgentDeletionResponse, AgentDeletionStatusResponse,
-    AttachWorkspaceRequest, BatchGetBriefsRequest, BatchGetBriefsResponse, BatchGetMessagesRequest,
-    BatchGetMessagesResponse, BatchGetTranscriptEntriesRequest, BatchGetTranscriptEntriesResponse,
-    CancelTimerRequest, ClearAgentModelRequest, ClearAgentTimezoneRequest, ControlPromptAttachment,
+    AgentDeletionRecordResponse, AgentDeletionResolveResponse, AgentDeletionResponse,
+    AgentDeletionStatusResponse, AttachWorkspaceRequest, BatchGetBriefsRequest,
+    BatchGetBriefsResponse, BatchGetMessagesRequest, BatchGetMessagesResponse,
+    BatchGetTranscriptEntriesRequest, BatchGetTranscriptEntriesResponse, CancelTimerRequest,
+    ClearAgentModelRequest, ClearAgentTimezoneRequest, ControlPromptAttachment,
     ControlPromptFileAttachment, ControlPromptImageAttachment, ControlPromptRequest,
     ControlRequest, CreateAgentRequest, CreateTimerRequest, DebugPromptRequest, DeleteAgentRequest,
-    DetachWorkspaceRequest, ExitWorkspaceRequest, PromoteAgentRequest, PromoteAgentResponse,
-    RenameAgentRequest, RepairWorkspaceRequest, ResolveAgentDeletionRequest, SetAgentModelRequest,
-    SetAgentTimezoneRequest, TaskInputRequest, TaskStopRequest,
+    DetachWorkspaceRequest, ExitWorkspaceRequest, ForceDeletePreviewResponse, PromoteAgentRequest,
+    PromoteAgentResponse, RenameAgentRequest, RepairWorkspaceRequest, ResolveAgentDeletionRequest,
+    SetAgentModelRequest, SetAgentTimezoneRequest, TaskInputRequest, TaskStopRequest,
 };
 
 use super::*;

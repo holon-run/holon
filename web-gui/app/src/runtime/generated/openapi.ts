@@ -1110,7 +1110,7 @@ export interface paths {
         };
         /**
          * List agent deletions needing attention
-         * @description List deletion jobs parked in needs_attention with full diagnostics (deletion_id, agent_id, phase, attempts, failure_kind, last_error) for operator triage. The status filter currently accepts only needs_attention; resolving a job stays on the per-agent resolve endpoint.
+         * @description List deletion jobs parked in needs_attention with full diagnostics (deletion_id, agent_id, phase, attempts, failure_kind, last_error, workspace_conflict) for operator triage. The status filter currently accepts only needs_attention; resolving a job stays on the per-agent resolve endpoint.
          */
         get: operations["listAgentDeletions"];
         put?: never;
@@ -1139,6 +1139,26 @@ export interface paths {
          * @description Authenticated operator only. Accept one versioned retry for a retryable retained root. Never forces removal or reopens identity deletion.
          */
         post: operations["retryDeletionResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agent-deletions/{deletion_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get durable agent deletion record
+         * @description Read a durable deletion record by deletion_id, including its agent_force_delete_requested audit, linked terminal status, recovery decisions, and resource counts. Survives AgentHome removal, runtime-history GC, and same-ID reincarnation.
+         */
+        get: operations["getAgentDeletionRecord"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1177,7 +1197,7 @@ export interface paths {
         post?: never;
         /**
          * Delete agent
-         * @description Fence an agent and create or return its durable deletion job. Supplying expected_incarnation selects the shared safe cleanup admission for ephemeral supervision-attached children without requiring a supervision relationship.
+         * @description Fence an agent and create or return its durable deletion job. Supplying expected_incarnation without force selects the shared safe cleanup admission for ephemeral supervision-attached children. Supplying force=true previews (dry_run=true) or executes (confirm=true, expected_incarnation, reason) explicit control-plane force delete for a currently supervised private ephemeral child, archiving user deliverables by default and recording a durable agent_force_delete_requested audit.
          */
         delete: operations["deleteAgent"];
         options?: never;
@@ -1520,7 +1540,7 @@ export interface paths {
         put?: never;
         /**
          * Resolve stopped agent deletion
-         * @description Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Operator control only; no agent tool.
+         * @description Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Retry-archive retries a failed archive phase without changing the archive destination.
          */
         post: operations["resolveAgentDeletion"];
         delete?: never;
@@ -4337,6 +4357,62 @@ export interface components {
                     /** Format: uint64 */
                     expected_identity_revision: number;
                     failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /**
+                     * @description Durable content-free audit record for an explicit control-plane force delete
+                     *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                     *      removal and runtime-history GC, and queryable by `deletion_id`.
+                     */
+                    force_delete_audit?: {
+                        /** @default [] */
+                        cascade_descendants: {
+                            agent_id: string;
+                            /** Format: uint64 */
+                            incarnation: number;
+                        }[];
+                        cascade_supervised_children: boolean;
+                        /** @description Trusted control-plane principal derived strictly from control admission. */
+                        control_principal: string;
+                        /**
+                         * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                         *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                         */
+                        declared_caller_agent_id?: string | null;
+                        deletion_id: string;
+                        /**
+                         * @description Content-free summary of work and resources covered by a force-delete request
+                         *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                         */
+                        disposition_summary: {
+                            /** Format: uint */
+                            active_waits: number;
+                            archive_enabled: boolean;
+                            archive_path?: string | null;
+                            /** @default [] */
+                            external_root_ids: string[];
+                            had_pending_wake_hint: boolean;
+                            /** Format: uint */
+                            open_work_items: number;
+                            /** Format: uint */
+                            pending_deliveries: number;
+                            /** Format: uint */
+                            pending_timer_wakes: number;
+                            /** Format: uint */
+                            pending_timers: number;
+                            /** Format: uint */
+                            queued_inputs: number;
+                            /** Format: uint */
+                            unfinished_inbound_tasks: number;
+                        };
+                        event_kind: string;
+                        /** Format: date-time */
+                        original_sleeping_until?: string | null;
+                        reason: string;
+                        /** Format: date-time */
+                        requested_at: string;
+                        target_agent_id: string;
+                        /** Format: uint64 */
+                        target_incarnation: number;
+                    } | null;
                     last_error?: string | null;
                     /** @default delete */
                     mode: ("delete" | "cleanup_repair") | "parent_cleanup";
@@ -4359,6 +4435,37 @@ export interface components {
                     status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
                     /** Format: date-time */
                     updated_at: string;
+                    /**
+                     * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                     *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                     *      `payload_json`.
+                     */
+                    workspace_conflict?: {
+                        conflict_type: string;
+                        execution_root_id?: string | null;
+                        next_step: string;
+                        payload_execution_root_id?: string | null;
+                    } | null;
+                    /**
+                     * @description Durable receipt for isolating one conflicting registration row as a retained
+                     *      resource without rewriting the ambiguous registration or touching Git/disk
+                     *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                     */
+                    workspace_conflict_resolution?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
                     /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                     workspace_resume?: {
                         /** Format: date-time */
@@ -4445,6 +4552,62 @@ export interface components {
                 /** Format: uint64 */
                 expected_identity_revision: number;
                 failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                /**
+                 * @description Durable content-free audit record for an explicit control-plane force delete
+                 *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                 *      removal and runtime-history GC, and queryable by `deletion_id`.
+                 */
+                force_delete_audit?: {
+                    /** @default [] */
+                    cascade_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @description Trusted control-plane principal derived strictly from control admission. */
+                    control_principal: string;
+                    /**
+                     * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                     *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                     */
+                    declared_caller_agent_id?: string | null;
+                    deletion_id: string;
+                    /**
+                     * @description Content-free summary of work and resources covered by a force-delete request
+                     *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                     */
+                    disposition_summary: {
+                        /** Format: uint */
+                        active_waits: number;
+                        archive_enabled: boolean;
+                        archive_path?: string | null;
+                        /** @default [] */
+                        external_root_ids: string[];
+                        had_pending_wake_hint: boolean;
+                        /** Format: uint */
+                        open_work_items: number;
+                        /** Format: uint */
+                        pending_deliveries: number;
+                        /** Format: uint */
+                        pending_timer_wakes: number;
+                        /** Format: uint */
+                        pending_timers: number;
+                        /** Format: uint */
+                        queued_inputs: number;
+                        /** Format: uint */
+                        unfinished_inbound_tasks: number;
+                    };
+                    event_kind: string;
+                    /** Format: date-time */
+                    original_sleeping_until?: string | null;
+                    reason: string;
+                    /** Format: date-time */
+                    requested_at: string;
+                    target_agent_id: string;
+                    /** Format: uint64 */
+                    target_incarnation: number;
+                } | null;
                 last_error?: string | null;
                 /** @default delete */
                 mode: ("delete" | "cleanup_repair") | "parent_cleanup";
@@ -4467,6 +4630,37 @@ export interface components {
                 status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /**
+                 * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                 *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                 *      `payload_json`.
+                 */
+                workspace_conflict?: {
+                    conflict_type: string;
+                    execution_root_id?: string | null;
+                    next_step: string;
+                    payload_execution_root_id?: string | null;
+                } | null;
+                /**
+                 * @description Durable receipt for isolating one conflicting registration row as a retained
+                 *      resource without rewriting the ambiguous registration or touching Git/disk
+                 *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                 */
+                workspace_conflict_resolution?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
                 /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                 workspace_resume?: {
                     /** Format: date-time */
@@ -4484,6 +4678,262 @@ export interface components {
                 } | null;
             }[];
             ok: boolean;
+        };
+        /** AgentDeletionRecordResponse */
+        AgentDeletionRecordResponse: {
+            ok: boolean;
+            /**
+             * @description Durable deletion record view queryable by `deletion_id`, surviving AgentHome
+             *      removal, runtime-history GC, and same-ID reincarnation (#5575).
+             */
+            record: {
+                agent_id: string;
+                /** Format: date-time */
+                completed_at?: string | null;
+                deletion_id: string;
+                /**
+                 * @description Durable content-free audit record for an explicit control-plane force delete
+                 *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                 *      removal and runtime-history GC, and queryable by `deletion_id`.
+                 */
+                force_delete_audit?: {
+                    /** @default [] */
+                    cascade_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @description Trusted control-plane principal derived strictly from control admission. */
+                    control_principal: string;
+                    /**
+                     * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                     *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                     */
+                    declared_caller_agent_id?: string | null;
+                    deletion_id: string;
+                    /**
+                     * @description Content-free summary of work and resources covered by a force-delete request
+                     *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                     */
+                    disposition_summary: {
+                        /** Format: uint */
+                        active_waits: number;
+                        archive_enabled: boolean;
+                        archive_path?: string | null;
+                        /** @default [] */
+                        external_root_ids: string[];
+                        had_pending_wake_hint: boolean;
+                        /** Format: uint */
+                        open_work_items: number;
+                        /** Format: uint */
+                        pending_deliveries: number;
+                        /** Format: uint */
+                        pending_timer_wakes: number;
+                        /** Format: uint */
+                        pending_timers: number;
+                        /** Format: uint */
+                        queued_inputs: number;
+                        /** Format: uint */
+                        unfinished_inbound_tasks: number;
+                    };
+                    event_kind: string;
+                    /** Format: date-time */
+                    original_sleeping_until?: string | null;
+                    reason: string;
+                    /** Format: date-time */
+                    requested_at: string;
+                    target_agent_id: string;
+                    /** Format: uint64 */
+                    target_incarnation: number;
+                } | null;
+                /** Format: uint64 */
+                incarnation: number;
+                job?: {
+                    /** @description Cleanup scope recorded when an operator abandoned the job. */
+                    abandon_cleanup?: {
+                        /** @description Phases that had already completed when the job stopped. */
+                        completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                        /**
+                         * @description True when the private-history purge proof is current and no residue
+                         *      was found at abandonment time.
+                         */
+                        private_history_cleared: boolean;
+                        /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                        residual_artifacts: boolean;
+                        /**
+                         * Format: uint64
+                         * @description Number of canonical lineage child records still attached at
+                         *      abandonment time.
+                         */
+                        retained_lineage_children: number;
+                    } | null;
+                    agent_id: string;
+                    /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                    archive_path?: string | null;
+                    /** Format: uint32 */
+                    attempts: number;
+                    /** @default false */
+                    cascade_supervised_children: boolean;
+                    /** Format: date-time */
+                    completed_at?: string | null;
+                    /** Format: date-time */
+                    created_at: string;
+                    deletion_id: string;
+                    /** Format: uint64 */
+                    expected_identity_revision: number;
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /**
+                     * @description Durable content-free audit record for an explicit control-plane force delete
+                     *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                     *      removal and runtime-history GC, and queryable by `deletion_id`.
+                     */
+                    force_delete_audit?: {
+                        /** @default [] */
+                        cascade_descendants: {
+                            agent_id: string;
+                            /** Format: uint64 */
+                            incarnation: number;
+                        }[];
+                        cascade_supervised_children: boolean;
+                        /** @description Trusted control-plane principal derived strictly from control admission. */
+                        control_principal: string;
+                        /**
+                         * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                         *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                         */
+                        declared_caller_agent_id?: string | null;
+                        deletion_id: string;
+                        /**
+                         * @description Content-free summary of work and resources covered by a force-delete request
+                         *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                         */
+                        disposition_summary: {
+                            /** Format: uint */
+                            active_waits: number;
+                            archive_enabled: boolean;
+                            archive_path?: string | null;
+                            /** @default [] */
+                            external_root_ids: string[];
+                            had_pending_wake_hint: boolean;
+                            /** Format: uint */
+                            open_work_items: number;
+                            /** Format: uint */
+                            pending_deliveries: number;
+                            /** Format: uint */
+                            pending_timer_wakes: number;
+                            /** Format: uint */
+                            pending_timers: number;
+                            /** Format: uint */
+                            queued_inputs: number;
+                            /** Format: uint */
+                            unfinished_inbound_tasks: number;
+                        };
+                        event_kind: string;
+                        /** Format: date-time */
+                        original_sleeping_until?: string | null;
+                        reason: string;
+                        /** Format: date-time */
+                        requested_at: string;
+                        target_agent_id: string;
+                        /** Format: uint64 */
+                        target_incarnation: number;
+                    } | null;
+                    last_error?: string | null;
+                    /** @default delete */
+                    mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                    /** Format: date-time */
+                    next_attempt_at?: string | null;
+                    /** @enum {string} */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    requested_by: string;
+                    /** @description Explicit operator input required to continue a stopped job. */
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    /**
+                     * Format: date-time
+                     * @description When the residue scanner last verified the private-history purge for
+                     *      a Completed job (or the pipeline itself completed it under the current
+                     *      deletion flow). Completed jobs carrying this marker are skipped by the
+                     *      legacy residue scan; marker-less historical Completed jobs converge by
+                     *      getting the marker after one verification pass.
+                     */
+                    residue_verified_at?: string | null;
+                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                    /** Format: date-time */
+                    updated_at: string;
+                    /**
+                     * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                     *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                     *      `payload_json`.
+                     */
+                    workspace_conflict?: {
+                        conflict_type: string;
+                        execution_root_id?: string | null;
+                        next_step: string;
+                        payload_execution_root_id?: string | null;
+                    } | null;
+                    /**
+                     * @description Durable receipt for isolating one conflicting registration row as a retained
+                     *      resource without rewriting the ambiguous registration or touching Git/disk
+                     *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                     */
+                    workspace_conflict_resolution?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                    /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                    workspace_resume?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                } | null;
+                /** @enum {string} */
+                phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /** @default [] */
+                recovery_decisions: {
+                    /** Format: date-time */
+                    decided_at: string;
+                    decision: string;
+                    execution_root_id?: string | null;
+                    operator: string;
+                }[];
+                /** @description Content-free summary for an already authorized deletion receipt. */
+                resources?: {
+                    /** Format: uint64 */
+                    checking: number;
+                    operator_required: boolean;
+                    /** Format: uint64 */
+                    pending: number;
+                    /** Format: uint64 */
+                    removed: number;
+                    /** Format: uint64 */
+                    resolved_elsewhere: number;
+                    /** Format: uint64 */
+                    retained: number;
+                } | null;
+                status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+            };
         };
         /** AgentDeletionResolveResponse */
         AgentDeletionResolveResponse: {
@@ -4562,6 +5012,62 @@ export interface components {
                 /** Format: uint64 */
                 expected_identity_revision: number;
                 failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                /**
+                 * @description Durable content-free audit record for an explicit control-plane force delete
+                 *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                 *      removal and runtime-history GC, and queryable by `deletion_id`.
+                 */
+                force_delete_audit?: {
+                    /** @default [] */
+                    cascade_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @description Trusted control-plane principal derived strictly from control admission. */
+                    control_principal: string;
+                    /**
+                     * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                     *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                     */
+                    declared_caller_agent_id?: string | null;
+                    deletion_id: string;
+                    /**
+                     * @description Content-free summary of work and resources covered by a force-delete request
+                     *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                     */
+                    disposition_summary: {
+                        /** Format: uint */
+                        active_waits: number;
+                        archive_enabled: boolean;
+                        archive_path?: string | null;
+                        /** @default [] */
+                        external_root_ids: string[];
+                        had_pending_wake_hint: boolean;
+                        /** Format: uint */
+                        open_work_items: number;
+                        /** Format: uint */
+                        pending_deliveries: number;
+                        /** Format: uint */
+                        pending_timer_wakes: number;
+                        /** Format: uint */
+                        pending_timers: number;
+                        /** Format: uint */
+                        queued_inputs: number;
+                        /** Format: uint */
+                        unfinished_inbound_tasks: number;
+                    };
+                    event_kind: string;
+                    /** Format: date-time */
+                    original_sleeping_until?: string | null;
+                    reason: string;
+                    /** Format: date-time */
+                    requested_at: string;
+                    target_agent_id: string;
+                    /** Format: uint64 */
+                    target_incarnation: number;
+                } | null;
                 last_error?: string | null;
                 /** @default delete */
                 mode: ("delete" | "cleanup_repair") | "parent_cleanup";
@@ -4584,6 +5090,37 @@ export interface components {
                 status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /**
+                 * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                 *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                 *      `payload_json`.
+                 */
+                workspace_conflict?: {
+                    conflict_type: string;
+                    execution_root_id?: string | null;
+                    next_step: string;
+                    payload_execution_root_id?: string | null;
+                } | null;
+                /**
+                 * @description Durable receipt for isolating one conflicting registration row as a retained
+                 *      resource without rewriting the ambiguous registration or touching Git/disk
+                 *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                 */
+                workspace_conflict_resolution?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
                 /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                 workspace_resume?: {
                     /** Format: date-time */
@@ -4667,6 +5204,62 @@ export interface components {
                 /** Format: uint64 */
                 expected_identity_revision: number;
                 failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                /**
+                 * @description Durable content-free audit record for an explicit control-plane force delete
+                 *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                 *      removal and runtime-history GC, and queryable by `deletion_id`.
+                 */
+                force_delete_audit?: {
+                    /** @default [] */
+                    cascade_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @description Trusted control-plane principal derived strictly from control admission. */
+                    control_principal: string;
+                    /**
+                     * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                     *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                     */
+                    declared_caller_agent_id?: string | null;
+                    deletion_id: string;
+                    /**
+                     * @description Content-free summary of work and resources covered by a force-delete request
+                     *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                     */
+                    disposition_summary: {
+                        /** Format: uint */
+                        active_waits: number;
+                        archive_enabled: boolean;
+                        archive_path?: string | null;
+                        /** @default [] */
+                        external_root_ids: string[];
+                        had_pending_wake_hint: boolean;
+                        /** Format: uint */
+                        open_work_items: number;
+                        /** Format: uint */
+                        pending_deliveries: number;
+                        /** Format: uint */
+                        pending_timer_wakes: number;
+                        /** Format: uint */
+                        pending_timers: number;
+                        /** Format: uint */
+                        queued_inputs: number;
+                        /** Format: uint */
+                        unfinished_inbound_tasks: number;
+                    };
+                    event_kind: string;
+                    /** Format: date-time */
+                    original_sleeping_until?: string | null;
+                    reason: string;
+                    /** Format: date-time */
+                    requested_at: string;
+                    target_agent_id: string;
+                    /** Format: uint64 */
+                    target_incarnation: number;
+                } | null;
                 last_error?: string | null;
                 /** @default delete */
                 mode: ("delete" | "cleanup_repair") | "parent_cleanup";
@@ -4689,6 +5282,37 @@ export interface components {
                 status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /**
+                 * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                 *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                 *      `payload_json`.
+                 */
+                workspace_conflict?: {
+                    conflict_type: string;
+                    execution_root_id?: string | null;
+                    next_step: string;
+                    payload_execution_root_id?: string | null;
+                } | null;
+                /**
+                 * @description Durable receipt for isolating one conflicting registration row as a retained
+                 *      resource without rewriting the ambiguous registration or touching Git/disk
+                 *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                 */
+                workspace_conflict_resolution?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
                 /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                 workspace_resume?: {
                     /** Format: date-time */
@@ -4780,6 +5404,62 @@ export interface components {
                 /** Format: uint64 */
                 expected_identity_revision: number;
                 failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                /**
+                 * @description Durable content-free audit record for an explicit control-plane force delete
+                 *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                 *      removal and runtime-history GC, and queryable by `deletion_id`.
+                 */
+                force_delete_audit?: {
+                    /** @default [] */
+                    cascade_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @description Trusted control-plane principal derived strictly from control admission. */
+                    control_principal: string;
+                    /**
+                     * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                     *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                     */
+                    declared_caller_agent_id?: string | null;
+                    deletion_id: string;
+                    /**
+                     * @description Content-free summary of work and resources covered by a force-delete request
+                     *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                     */
+                    disposition_summary: {
+                        /** Format: uint */
+                        active_waits: number;
+                        archive_enabled: boolean;
+                        archive_path?: string | null;
+                        /** @default [] */
+                        external_root_ids: string[];
+                        had_pending_wake_hint: boolean;
+                        /** Format: uint */
+                        open_work_items: number;
+                        /** Format: uint */
+                        pending_deliveries: number;
+                        /** Format: uint */
+                        pending_timer_wakes: number;
+                        /** Format: uint */
+                        pending_timers: number;
+                        /** Format: uint */
+                        queued_inputs: number;
+                        /** Format: uint */
+                        unfinished_inbound_tasks: number;
+                    };
+                    event_kind: string;
+                    /** Format: date-time */
+                    original_sleeping_until?: string | null;
+                    reason: string;
+                    /** Format: date-time */
+                    requested_at: string;
+                    target_agent_id: string;
+                    /** Format: uint64 */
+                    target_incarnation: number;
+                } | null;
                 last_error?: string | null;
                 /** @default delete */
                 mode: ("delete" | "cleanup_repair") | "parent_cleanup";
@@ -4802,6 +5482,37 @@ export interface components {
                 status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /**
+                 * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                 *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                 *      `payload_json`.
+                 */
+                workspace_conflict?: {
+                    conflict_type: string;
+                    execution_root_id?: string | null;
+                    next_step: string;
+                    payload_execution_root_id?: string | null;
+                } | null;
+                /**
+                 * @description Durable receipt for isolating one conflicting registration row as a retained
+                 *      resource without rewriting the ambiguous registration or touching Git/disk
+                 *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                 */
+                workspace_conflict_resolution?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
                 /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                 workspace_resume?: {
                     /** Format: date-time */
@@ -5046,6 +5757,62 @@ export interface components {
                 /** Format: uint64 */
                 expected_identity_revision: number;
                 failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                /**
+                 * @description Durable content-free audit record for an explicit control-plane force delete
+                 *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                 *      removal and runtime-history GC, and queryable by `deletion_id`.
+                 */
+                force_delete_audit?: {
+                    /** @default [] */
+                    cascade_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @description Trusted control-plane principal derived strictly from control admission. */
+                    control_principal: string;
+                    /**
+                     * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                     *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                     */
+                    declared_caller_agent_id?: string | null;
+                    deletion_id: string;
+                    /**
+                     * @description Content-free summary of work and resources covered by a force-delete request
+                     *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                     */
+                    disposition_summary: {
+                        /** Format: uint */
+                        active_waits: number;
+                        archive_enabled: boolean;
+                        archive_path?: string | null;
+                        /** @default [] */
+                        external_root_ids: string[];
+                        had_pending_wake_hint: boolean;
+                        /** Format: uint */
+                        open_work_items: number;
+                        /** Format: uint */
+                        pending_deliveries: number;
+                        /** Format: uint */
+                        pending_timer_wakes: number;
+                        /** Format: uint */
+                        pending_timers: number;
+                        /** Format: uint */
+                        queued_inputs: number;
+                        /** Format: uint */
+                        unfinished_inbound_tasks: number;
+                    };
+                    event_kind: string;
+                    /** Format: date-time */
+                    original_sleeping_until?: string | null;
+                    reason: string;
+                    /** Format: date-time */
+                    requested_at: string;
+                    target_agent_id: string;
+                    /** Format: uint64 */
+                    target_incarnation: number;
+                } | null;
                 last_error?: string | null;
                 /** @default delete */
                 mode: ("delete" | "cleanup_repair") | "parent_cleanup";
@@ -5068,6 +5835,37 @@ export interface components {
                 status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
                 /** Format: date-time */
                 updated_at: string;
+                /**
+                 * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                 *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                 *      `payload_json`.
+                 */
+                workspace_conflict?: {
+                    conflict_type: string;
+                    execution_root_id?: string | null;
+                    next_step: string;
+                    payload_execution_root_id?: string | null;
+                } | null;
+                /**
+                 * @description Durable receipt for isolating one conflicting registration row as a retained
+                 *      resource without rewriting the ambiguous registration or touching Git/disk
+                 *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                 */
+                workspace_conflict_resolution?: {
+                    conflict_type: string;
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
                 /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                 workspace_resume?: {
                     /** Format: date-time */
@@ -9670,15 +10468,41 @@ export interface components {
              */
             cascade_supervised_children: boolean;
             /**
+             * @description Explicit confirmation required when executing `force` delete.
+             * @default false
+             */
+            confirm: boolean;
+            /**
+             * @description Optional preview-scope binding token returned by force `dry_run` preview;
+             *      rejects submission if descendants or pending impact widened since preview.
+             */
+            confirmation_token?: string | null;
+            /**
+             * @description When `force` is true, run a read-only preview with zero side effects
+             *      returning `ForceDeletePreviewResponse`.
+             * @default false
+             */
+            dry_run: boolean;
+            /**
              * Format: uint64
-             * @description Present selects the shared safe cleanup admission (#4770, #5526):
-             *      the same runtime target validation, independent evidence cross-check,
-             *      persistent job, and idempotency as the `DeleteAgent` tool entry,
-             *      authorized by control-plane authentication without requiring a
-             *      supervision relationship. Absent keeps the existing operator delete
-             *      path.
+             * @description Present selects the shared safe cleanup admission (#4770, #5526) when
+             *      `force` is false, or pins the exact target incarnation for explicit
+             *      force delete (#5575) when `force` is true.
              */
             expected_incarnation?: number | null;
+            /**
+             * @description Explicitly request control-plane force delete for a currently
+             *      supervised private ephemeral child (#5575).
+             * @default false
+             */
+            force: boolean;
+            /**
+             * @description Force delete archives user deliverables by default; set true to opt out.
+             * @default false
+             */
+            no_archive: boolean;
+            /** @description Required explicit reason when executing `force` delete. */
+            reason?: string | null;
         };
         /** Array_of_DeletionResource */
         DeletionResources: {
@@ -9859,6 +10683,259 @@ export interface components {
                 status: "active" | "revoked";
                 token_fingerprint: string;
             } | null;
+        };
+        /** ForceDeletePreviewResponse */
+        ForceDeletePreviewResponse: {
+            ok: boolean;
+            /**
+             * @description Read-only preview returned by `holon agent delete <id> --force --dry-run`
+             *      and `DELETE /api/control/agents/{agent_id}` with `force=true, dry_run=true` (#5575).
+             */
+            preview: {
+                agent_id: string;
+                archive: {
+                    archive_root: string;
+                    enabled: boolean;
+                    has_agent_home: boolean;
+                    has_user_deliverables: boolean;
+                    retry_hint: string;
+                };
+                confirmation_token?: string | null;
+                descendants: {
+                    /** @default [] */
+                    affected_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    /** @default [] */
+                    blocking_descendants: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    cascade_supervised_children: boolean;
+                    /** @default [] */
+                    direct_supervised_children: {
+                        agent_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                    }[];
+                    next_step?: string | null;
+                };
+                eligible: boolean;
+                /** @default [] */
+                execution_blockers: {
+                    agent_id: string;
+                    attempt_id?: string | null;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** @description `live_run`, `live_command_task`, `stale_or_unproven_execution`, or `runtime_exiting`. */
+                    kind: string;
+                    message: string;
+                    /** @default [] */
+                    recovery_steps: string[];
+                    run_id?: string | null;
+                    task_id?: string | null;
+                    task_status?: string | null;
+                    turn_id?: string | null;
+                }[];
+                existing_job?: {
+                    /** @description Cleanup scope recorded when an operator abandoned the job. */
+                    abandon_cleanup?: {
+                        /** @description Phases that had already completed when the job stopped. */
+                        completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                        /**
+                         * @description True when the private-history purge proof is current and no residue
+                         *      was found at abandonment time.
+                         */
+                        private_history_cleared: boolean;
+                        /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                        residual_artifacts: boolean;
+                        /**
+                         * Format: uint64
+                         * @description Number of canonical lineage child records still attached at
+                         *      abandonment time.
+                         */
+                        retained_lineage_children: number;
+                    } | null;
+                    agent_id: string;
+                    /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                    archive_path?: string | null;
+                    /** Format: uint32 */
+                    attempts: number;
+                    /** @default false */
+                    cascade_supervised_children: boolean;
+                    /** Format: date-time */
+                    completed_at?: string | null;
+                    /** Format: date-time */
+                    created_at: string;
+                    deletion_id: string;
+                    /** Format: uint64 */
+                    expected_identity_revision: number;
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /**
+                     * @description Durable content-free audit record for an explicit control-plane force delete
+                     *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                     *      removal and runtime-history GC, and queryable by `deletion_id`.
+                     */
+                    force_delete_audit?: {
+                        /** @default [] */
+                        cascade_descendants: {
+                            agent_id: string;
+                            /** Format: uint64 */
+                            incarnation: number;
+                        }[];
+                        cascade_supervised_children: boolean;
+                        /** @description Trusted control-plane principal derived strictly from control admission. */
+                        control_principal: string;
+                        /**
+                         * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                         *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                         */
+                        declared_caller_agent_id?: string | null;
+                        deletion_id: string;
+                        /**
+                         * @description Content-free summary of work and resources covered by a force-delete request
+                         *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                         */
+                        disposition_summary: {
+                            /** Format: uint */
+                            active_waits: number;
+                            archive_enabled: boolean;
+                            archive_path?: string | null;
+                            /** @default [] */
+                            external_root_ids: string[];
+                            had_pending_wake_hint: boolean;
+                            /** Format: uint */
+                            open_work_items: number;
+                            /** Format: uint */
+                            pending_deliveries: number;
+                            /** Format: uint */
+                            pending_timer_wakes: number;
+                            /** Format: uint */
+                            pending_timers: number;
+                            /** Format: uint */
+                            queued_inputs: number;
+                            /** Format: uint */
+                            unfinished_inbound_tasks: number;
+                        };
+                        event_kind: string;
+                        /** Format: date-time */
+                        original_sleeping_until?: string | null;
+                        reason: string;
+                        /** Format: date-time */
+                        requested_at: string;
+                        target_agent_id: string;
+                        /** Format: uint64 */
+                        target_incarnation: number;
+                    } | null;
+                    last_error?: string | null;
+                    /** @default delete */
+                    mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                    /** Format: date-time */
+                    next_attempt_at?: string | null;
+                    /** @enum {string} */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    requested_by: string;
+                    /** @description Explicit operator input required to continue a stopped job. */
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    /**
+                     * Format: date-time
+                     * @description When the residue scanner last verified the private-history purge for
+                     *      a Completed job (or the pipeline itself completed it under the current
+                     *      deletion flow). Completed jobs carrying this marker are skipped by the
+                     *      legacy residue scan; marker-less historical Completed jobs converge by
+                     *      getting the marker after one verification pass.
+                     */
+                    residue_verified_at?: string | null;
+                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                    /** Format: date-time */
+                    updated_at: string;
+                    /**
+                     * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                     *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                     *      `payload_json`.
+                     */
+                    workspace_conflict?: {
+                        conflict_type: string;
+                        execution_root_id?: string | null;
+                        next_step: string;
+                        payload_execution_root_id?: string | null;
+                    } | null;
+                    /**
+                     * @description Durable receipt for isolating one conflicting registration row as a retained
+                     *      resource without rewriting the ambiguous registration or touching Git/disk
+                     *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                     */
+                    workspace_conflict_resolution?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                    /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                    workspace_resume?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                } | null;
+                external_resources: {
+                    dirty_worktree_policy: string;
+                    /** @default [] */
+                    execution_root_ids: string[];
+                    query_path: string;
+                };
+                /** @enum {string} */
+                identity_status: "active" | "deleting" | "deleted";
+                /** Format: uint64 */
+                incarnation: number;
+                message: string;
+                /** @default [] */
+                next_steps: string[];
+                pending_work: {
+                    /** Format: uint */
+                    active_timers: number;
+                    /** Format: uint */
+                    active_waits: number;
+                    had_inbox_wake: boolean;
+                    had_pending_wake_hint: boolean;
+                    /** Format: uint */
+                    open_work_items: number;
+                    /** Format: uint */
+                    pending_deliveries: number;
+                    /** Format: uint */
+                    pending_timer_wakes: number;
+                    /** Format: uint */
+                    queued_inputs: number;
+                    sleep_expired: boolean;
+                    /** Format: date-time */
+                    sleeping_until?: string | null;
+                    /** Format: uint */
+                    unfinished_inbound_tasks: number;
+                };
+                reason_code: string;
+                verdict: string;
+            };
         };
         GenericJsonPayload: components["schemas"]["JsonValue"];
         HandshakeAuth: {
@@ -12050,6 +13127,62 @@ export interface components {
                     /** Format: uint64 */
                     expected_identity_revision: number;
                     failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    /**
+                     * @description Durable content-free audit record for an explicit control-plane force delete
+                     *      (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome
+                     *      removal and runtime-history GC, and queryable by `deletion_id`.
+                     */
+                    force_delete_audit?: {
+                        /** @default [] */
+                        cascade_descendants: {
+                            agent_id: string;
+                            /** Format: uint64 */
+                            incarnation: number;
+                        }[];
+                        cascade_supervised_children: boolean;
+                        /** @description Trusted control-plane principal derived strictly from control admission. */
+                        control_principal: string;
+                        /**
+                         * @description Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /
+                         *      `X-Holon-Caller-Agent-Id`), never used as an authorization credential.
+                         */
+                        declared_caller_agent_id?: string | null;
+                        deletion_id: string;
+                        /**
+                         * @description Content-free summary of work and resources covered by a force-delete request
+                         *      (#5575). Never copies full messages, prompts, or sensitive payloads.
+                         */
+                        disposition_summary: {
+                            /** Format: uint */
+                            active_waits: number;
+                            archive_enabled: boolean;
+                            archive_path?: string | null;
+                            /** @default [] */
+                            external_root_ids: string[];
+                            had_pending_wake_hint: boolean;
+                            /** Format: uint */
+                            open_work_items: number;
+                            /** Format: uint */
+                            pending_deliveries: number;
+                            /** Format: uint */
+                            pending_timer_wakes: number;
+                            /** Format: uint */
+                            pending_timers: number;
+                            /** Format: uint */
+                            queued_inputs: number;
+                            /** Format: uint */
+                            unfinished_inbound_tasks: number;
+                        };
+                        event_kind: string;
+                        /** Format: date-time */
+                        original_sleeping_until?: string | null;
+                        reason: string;
+                        /** Format: date-time */
+                        requested_at: string;
+                        target_agent_id: string;
+                        /** Format: uint64 */
+                        target_incarnation: number;
+                    } | null;
                     last_error?: string | null;
                     /** @default delete */
                     mode: ("delete" | "cleanup_repair") | "parent_cleanup";
@@ -12072,6 +13205,37 @@ export interface components {
                     status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
                     /** Format: date-time */
                     updated_at: string;
+                    /**
+                     * @description Content-free structured diagnostic attached when Workspace handoff stops on
+                     *      a deterministic registration or occupancy conflict (#5574). Never embeds raw
+                     *      `payload_json`.
+                     */
+                    workspace_conflict?: {
+                        conflict_type: string;
+                        execution_root_id?: string | null;
+                        next_step: string;
+                        payload_execution_root_id?: string | null;
+                    } | null;
+                    /**
+                     * @description Durable receipt for isolating one conflicting registration row as a retained
+                     *      resource without rewriting the ambiguous registration or touching Git/disk
+                     *      (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.
+                     */
+                    workspace_conflict_resolution?: {
+                        conflict_type: string;
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
                     /** @description Durable receipt, not authority to skip a root on any other job or stop. */
                     workspace_resume?: {
                         /** Format: date-time */
@@ -12461,6 +13625,19 @@ export interface components {
                 resume_workspace: {
                     deletion_id: string;
                     execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                };
+            } | {
+                retain_conflicting_root: {
+                    deletion_id: string;
+                    execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                };
+            } | {
+                retry_archive: {
+                    deletion_id: string;
                     /** Format: uint64 */
                     incarnation: number;
                 };
@@ -17205,6 +18382,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getAgentDeletionRecord: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentDeletionRecordResponse"];
                 };
             };
             /** @description Client error JSON response. */

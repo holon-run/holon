@@ -1991,14 +1991,111 @@ pub async fn delete_agent(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     ApiJson(request): ApiJson<DeleteAgentRequest>,
-) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    let admission =
+        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
+    let declared_caller = declared_control_caller(&headers)?;
+
+    if request.force {
+        if request.archive && request.no_archive {
+            return Err(bad_request(
+                "cannot specify both archive=true and no_archive=true",
+            ));
+        }
+        let archive_enabled = !request.no_archive;
+        if request.dry_run {
+            let preview = state
+                .host
+                .preview_force_delete_agent(
+                    &agent_id,
+                    request.expected_incarnation,
+                    request.cascade_supervised_children,
+                    archive_enabled,
+                )
+                .await
+                .map_err(agent_access_error)?;
+            return Ok(Json(ForceDeletePreviewResponse { ok: true, preview }).into_response());
+        }
+        if !request.confirm {
+            return Err(http_error(
+                StatusCode::BAD_REQUEST,
+                HttpErrorEnvelope::new(
+                    "force_delete_confirmation_required",
+                    "force delete requires confirm=true; run dry_run=true first to preview target, incarnation, and impact",
+                ),
+            ));
+        }
+        let Some(expected_incarnation) = request.expected_incarnation else {
+            return Err(http_error(
+                StatusCode::BAD_REQUEST,
+                HttpErrorEnvelope::new(
+                    "force_delete_incarnation_required",
+                    "force delete requires expected_incarnation; run dry_run=true to read the current incarnation",
+                ),
+            ));
+        };
+        let reason = request.reason.as_deref().unwrap_or("").trim().to_owned();
+        if reason.is_empty() {
+            return Err(http_error(
+                StatusCode::BAD_REQUEST,
+                HttpErrorEnvelope::new(
+                    "force_delete_reason_required",
+                    "force delete requires a non-empty reason",
+                ),
+            ));
+        }
+        let (identity, job, created) = state
+            .host
+            .begin_force_delete_agent(
+                &agent_id,
+                holon_runtime::host::ForceDeleteSubmitOptions {
+                    expected_incarnation,
+                    reason,
+                    confirm: true,
+                    cascade_supervised_children: request.cascade_supervised_children,
+                    archive: archive_enabled,
+                    confirmation_token: request.confirmation_token,
+                    control_principal: operator_principal(admission),
+                    declared_caller_agent_id: declared_caller.map(str::to_owned),
+                },
+            )
+            .await
+            .map_err(agent_access_error)?;
+        return Ok(Json(AgentDeletionResponse {
+            resources: state
+                .host
+                .runtime_db()
+                .deletion_resource_counts(&job.deletion_id)
+                .map_err(error_response)?,
+            ok: true,
+            created,
+            identity: crate::types::AgentIdentityView::from_record(
+                &identity,
+                &state.host.config().default_agent_id,
+            ),
+            job,
+            caller_supervision_warning: None,
+        })
+        .into_response());
+    }
+
+    if request.dry_run
+        || request.confirm
+        || request.reason.is_some()
+        || request.confirmation_token.is_some()
+        || request.no_archive
+    {
+        return Err(bad_request(
+            "dry_run, confirm, reason, confirmation_token, and no_archive require force=true; \
+             for non-force safe cleanup preflight use GET /control/agents/{agent_id}/cleanup-preflight",
+        ));
+    }
+
     if let Some(expected_incarnation) = request.expected_incarnation {
         // Shared safe cleanup admission (#4770 rule 1): same admission,
         // persistent job, and idempotency as the `DeleteAgent` tool entry.
         // Control-plane authentication authorizes the request; the declared
         // caller context only feeds the advisory mismatch warning.
-        let declared_caller = declared_control_caller(&headers)?;
         let (identity, job, created, caller_supervision_warning) = state
             .host
             .begin_control_plane_agent_cleanup(
@@ -2023,7 +2120,8 @@ pub async fn delete_agent(
             ),
             job,
             caller_supervision_warning,
-        }));
+        })
+        .into_response());
     }
     let (identity, job, created) = state
         .host
@@ -2049,7 +2147,30 @@ pub async fn delete_agent(
         ),
         job,
         caller_supervision_warning: None,
-    }))
+    })
+    .into_response())
+}
+
+/// Read a durable deletion record by `deletion_id`, including its
+/// `agent_force_delete_requested` audit, linked terminal status, recovery
+/// decisions, and resource counts (#5575).
+pub async fn agent_deletion_record(
+    Path(deletion_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
+    let Some(record) = state
+        .host
+        .operator_agent_deletion_record(&deletion_id)
+        .map_err(agent_access_error)?
+    else {
+        return Err(not_found(format!(
+            "deletion record `{deletion_id}` not found"
+        )));
+    };
+    Ok(Json(AgentDeletionRecordResponse { ok: true, record }))
 }
 
 pub async fn agent_deletion_status(

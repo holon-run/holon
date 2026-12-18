@@ -2,10 +2,12 @@ mod agent_activation;
 mod agent_bootstrap;
 mod agent_creation;
 mod agent_deletion;
+mod force_delete;
 #[cfg(any(test, feature = "http-test-support"))]
 pub use agent_deletion::ParentDeletionAdmissionHook;
 mod agent_promotion;
 pub use agent_promotion::PromoteAgentResult;
+pub use force_delete::ForceDeleteSubmitOptions;
 mod agent_ingress;
 mod agent_invocation;
 pub(crate) mod agent_list_queries;
@@ -534,6 +536,8 @@ pub(crate) struct HostInner {
     parent_deletion_admission_hook: Mutex<Option<Arc<agent_deletion::ParentDeletionAdmissionHook>>>,
     #[cfg(any(test, feature = "http-test-support"))]
     promote_before_commit_fault: AtomicBool,
+    #[cfg(any(test, feature = "http-test-support"))]
+    force_delete_fail_audit_once: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "http-test-support"))]
     detail_native_model_summary_fault: Mutex<Option<String>>,
     runtime_recovery_tx: mpsc::UnboundedSender<RuntimeRecoveryNotice>,

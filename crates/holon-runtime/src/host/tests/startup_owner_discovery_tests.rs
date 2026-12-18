@@ -2200,6 +2200,9 @@ fn seed_legally_deleted_historical_identities(
                 completed_at: Some(at),
                 residue_verified_at: Some(at),
                 workspace_resume: None,
+                workspace_conflict: None,
+                workspace_conflict_resolution: None,
+                force_delete_audit: None,
             };
             let payload = serde_json::to_string(&job).unwrap();
             let ts = at.to_rfc3339();

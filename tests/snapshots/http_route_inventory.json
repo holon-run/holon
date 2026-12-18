@@ -1223,6 +1223,22 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agent-deletions/{deletion_id}",
+    "handler": "agent_deletion_record",
+    "operation_id": "getAgentDeletionRecord",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/tree",
     "handler": "agent_tree",
     "operation_id": "agentTree",

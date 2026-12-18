@@ -54,12 +54,34 @@ pub fn ensure_work_admission_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<
     Ok(())
 }
 
-pub(crate) fn ensure_tree_admission_tx(
+pub(crate) fn ensure_tree_admission_for_root_tx(
     tx: &Transaction<'_>,
+    root_id: Option<&str>,
     tree: &holon_domain::WorktreeArtifactMetadata,
 ) -> Result<()> {
     for agent_id in &tree.authorized_agent_ids {
-        ensure_work_admission_tx(tx, agent_id)?;
+        let isolated_for_root = if let Some(root_id) = root_id {
+            tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM agent_deletion_jobs j
+                    JOIN deletion_handoffs h ON h.deletion_id = j.deletion_id
+                    JOIN deletion_resources r USING(deletion_id, incarnation)
+                    WHERE j.agent_id = ?1
+                      AND h.agent_id = ?1
+                      AND h.handed_off_at IS NOT NULL
+                      AND r.execution_root_id = ?2
+                      AND r.status = 'retained'
+                      AND r.reason = 'registration_conflict_retained'
+                )",
+                rusqlite::params![agent_id, root_id],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
+        if !isolated_for_root {
+            ensure_work_admission_tx(tx, agent_id)?;
+        }
     }
     if let Some(registrar) = &tree.registered_by_agent_id {
         // Historical provenance is not a user. Preserve the legacy fence
@@ -98,7 +120,7 @@ pub fn ensure_root_admission_tx(tx: &Transaction<'_>, root_id: &str) -> Result<(
     if let Some(payload) = payload {
         let root: holon_domain::ExecutionRootEntry = serde_json::from_str(&payload)?;
         if let Some(worktree) = root.worktree {
-            ensure_tree_admission_tx(tx, &worktree)?;
+            ensure_tree_admission_for_root_tx(tx, Some(root_id), &worktree)?;
         }
     }
     Ok(())

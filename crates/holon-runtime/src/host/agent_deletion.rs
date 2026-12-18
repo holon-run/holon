@@ -961,24 +961,56 @@ impl RuntimeHost {
             let host = self.clone();
             let operator = requested_by.to_owned();
             let agent = agent_id.to_owned();
-            if matches!(resolution, AgentDeletionResolution::ResumeWorkspace { .. })
-                && !self.deletion_runtime_absent(agent_id).await
+            if matches!(
+                resolution,
+                AgentDeletionResolution::ResumeWorkspace { .. }
+                    | AgentDeletionResolution::RetainConflictingRoot { .. }
+            ) && !self.deletion_runtime_absent(agent_id).await
             {
                 return Err(PublicAgentError::DeleteForbidden {
                     agent_id: agent,
-                    reason: "workspace_resume: runtime not stopped; inspect agent activity".into(),
+                    reason: "workspace_resolution: runtime not stopped; inspect agent activity"
+                        .into(),
                 });
             }
             let result = tokio::task::spawn_blocking(move || {
                 let result = match resolution {
-                    AgentDeletionResolution::QuarantineWorktree { execution_root_id } =>
-                        host.resolve_deletion_worktree(&identity, &execution_root_id, &operator),
-                    AgentDeletionResolution::ResumeWorkspace { incarnation, deletion_id, execution_root_id } =>
-                        host.resume_workspace(&identity, incarnation, &deletion_id, &execution_root_id, &operator)
-                            .map_err(|error| anyhow::anyhow!(
+                    AgentDeletionResolution::QuarantineWorktree { execution_root_id } => {
+                        host.resolve_deletion_worktree(&identity, &execution_root_id, &operator)
+                    }
+                    AgentDeletionResolution::ResumeWorkspace {
+                        incarnation,
+                        deletion_id,
+                        execution_root_id,
+                    } => host
+                        .resume_workspace(
+                            &identity,
+                            incarnation,
+                            &deletion_id,
+                            &execution_root_id,
+                            &operator,
+                        )
+                        .map_err(|error| {
+                            anyhow::anyhow!(
                                 "workspace_resume: {error:#}; inspect deletion status, registered roots, \
                                  occupancies and `git worktree list --porcelain` read-only"
-                            )),
+                            )
+                        }),
+                    AgentDeletionResolution::RetainConflictingRoot {
+                        incarnation,
+                        deletion_id,
+                        execution_root_id,
+                    } => host.retain_conflicting_root(
+                        &identity,
+                        incarnation,
+                        &deletion_id,
+                        &execution_root_id,
+                        &operator,
+                    ),
+                    AgentDeletionResolution::RetryArchive {
+                        incarnation,
+                        deletion_id,
+                    } => host.retry_deletion_archive(&identity, incarnation, &deletion_id, &operator),
                     AgentDeletionResolution::Abandon => unreachable!(),
                 };
                 result.map(|(job, cleanup)| (identity, job, cleanup))

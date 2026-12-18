@@ -1007,6 +1007,7 @@ impl LocalClient {
                 cascade_supervised_children,
                 archive,
                 expected_incarnation: None,
+                ..Default::default()
             },
         )
         .await
@@ -1027,9 +1028,76 @@ impl LocalClient {
                 cascade_supervised_children: false,
                 archive: false,
                 expected_incarnation: Some(expected_incarnation),
+                ..Default::default()
             },
         )
         .await
+    }
+
+    /// Read-only preview for explicit control-plane force delete (#5575).
+    /// Never writes, fences, or wakes the target runtime.
+    pub async fn preview_force_delete_agent(
+        &self,
+        agent_id: &str,
+        expected_incarnation: Option<u64>,
+        cascade_supervised_children: bool,
+        no_archive: bool,
+    ) -> Result<wire::ForceDeletePreviewResponse> {
+        self.delete_control_json(
+            &format!("/control/agents/{agent_id}"),
+            &DeleteAgentRequest {
+                cascade_supervised_children,
+                expected_incarnation,
+                force: true,
+                dry_run: true,
+                no_archive,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Execute explicit control-plane force delete for a currently supervised
+    /// private ephemeral child (#5575).
+    pub async fn force_delete_agent(
+        &self,
+        agent_id: &str,
+        expected_incarnation: u64,
+        reason: String,
+        cascade_supervised_children: bool,
+        no_archive: bool,
+        confirmation_token: Option<String>,
+    ) -> Result<AgentDeletionResponse> {
+        self.delete_control_json(
+            &format!("/control/agents/{agent_id}"),
+            &DeleteAgentRequest {
+                cascade_supervised_children,
+                expected_incarnation: Some(expected_incarnation),
+                force: true,
+                dry_run: false,
+                reason: Some(reason),
+                confirm: true,
+                confirmation_token,
+                no_archive,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Read a durable deletion record by `deletion_id` (including force-delete
+    /// audit, terminal status, recovery decisions, and resource counts) (#5575).
+    pub async fn get_agent_deletion_record(
+        &self,
+        deletion_id: &str,
+    ) -> Result<wire::AgentDeletionRecordResponse> {
+        anyhow::ensure!(!deletion_id.is_empty(), "invalid deletion id");
+        let mut url = reqwest::Url::parse("http://localhost")
+            .context("building agent deletion record request path")?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("base URL cannot be a base"))?
+            .extend(["control", "agent-deletions", deletion_id]);
+        self.get_control_json(url.path()).await
     }
 
     /// Read-only safe cleanup preflight for an explicit target and incarnation

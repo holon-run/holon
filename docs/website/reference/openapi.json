@@ -514,6 +514,160 @@
                       }
                     ]
                   },
+                  "force_delete_audit": {
+                    "description": "Durable content-free audit record for an explicit control-plane force delete\n (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome\n removal and runtime-history GC, and queryable by `deletion_id`.",
+                    "properties": {
+                      "cascade_descendants": {
+                        "default": [],
+                        "items": {
+                          "properties": {
+                            "agent_id": {
+                              "type": "string"
+                            },
+                            "incarnation": {
+                              "format": "uint64",
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "agent_id",
+                            "incarnation"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "cascade_supervised_children": {
+                        "type": "boolean"
+                      },
+                      "control_principal": {
+                        "description": "Trusted control-plane principal derived strictly from control admission.",
+                        "type": "string"
+                      },
+                      "declared_caller_agent_id": {
+                        "description": "Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /\n `X-Holon-Caller-Agent-Id`), never used as an authorization credential.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "deletion_id": {
+                        "type": "string"
+                      },
+                      "disposition_summary": {
+                        "description": "Content-free summary of work and resources covered by a force-delete request\n (#5575). Never copies full messages, prompts, or sensitive payloads.",
+                        "properties": {
+                          "active_waits": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "archive_enabled": {
+                            "type": "boolean"
+                          },
+                          "archive_path": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "external_root_ids": {
+                            "default": [],
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "had_pending_wake_hint": {
+                            "type": "boolean"
+                          },
+                          "open_work_items": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "pending_deliveries": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "pending_timer_wakes": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "pending_timers": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "queued_inputs": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "unfinished_inbound_tasks": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "archive_enabled",
+                          "pending_timers",
+                          "pending_timer_wakes",
+                          "active_waits",
+                          "queued_inputs",
+                          "pending_deliveries",
+                          "open_work_items",
+                          "unfinished_inbound_tasks",
+                          "had_pending_wake_hint"
+                        ],
+                        "type": "object"
+                      },
+                      "event_kind": {
+                        "type": "string"
+                      },
+                      "original_sleeping_until": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "reason": {
+                        "type": "string"
+                      },
+                      "requested_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "target_agent_id": {
+                        "type": "string"
+                      },
+                      "target_incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "event_kind",
+                      "deletion_id",
+                      "control_principal",
+                      "target_agent_id",
+                      "target_incarnation",
+                      "reason",
+                      "requested_at",
+                      "cascade_supervised_children",
+                      "disposition_summary"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "last_error": {
                     "type": [
                       "string",
@@ -623,6 +777,90 @@
                   "updated_at": {
                     "format": "date-time",
                     "type": "string"
+                  },
+                  "workspace_conflict": {
+                    "description": "Content-free structured diagnostic attached when Workspace handoff stops on\n a deterministic registration or occupancy conflict (#5574). Never embeds raw\n `payload_json`.",
+                    "properties": {
+                      "conflict_type": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "next_step": {
+                        "type": "string"
+                      },
+                      "payload_execution_root_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "conflict_type",
+                      "next_step"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "workspace_conflict_resolution": {
+                    "description": "Durable receipt for isolating one conflicting registration row as a retained\n resource without rewriting the ambiguous registration or touching Git/disk\n (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.",
+                    "properties": {
+                      "conflict_type": {
+                        "type": "string"
+                      },
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "execution_root_id",
+                      "conflict_type",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
                   },
                   "workspace_resume": {
                     "description": "Durable receipt, not authority to skip a root on any other job or stop.",
@@ -934,6 +1172,160 @@
                     }
                   ]
                 },
+                "force_delete_audit": {
+                  "description": "Durable content-free audit record for an explicit control-plane force delete\n (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome\n removal and runtime-history GC, and queryable by `deletion_id`.",
+                  "properties": {
+                    "cascade_descendants": {
+                      "default": [],
+                      "items": {
+                        "properties": {
+                          "agent_id": {
+                            "type": "string"
+                          },
+                          "incarnation": {
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "agent_id",
+                          "incarnation"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "cascade_supervised_children": {
+                      "type": "boolean"
+                    },
+                    "control_principal": {
+                      "description": "Trusted control-plane principal derived strictly from control admission.",
+                      "type": "string"
+                    },
+                    "declared_caller_agent_id": {
+                      "description": "Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /\n `X-Holon-Caller-Agent-Id`), never used as an authorization credential.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "deletion_id": {
+                      "type": "string"
+                    },
+                    "disposition_summary": {
+                      "description": "Content-free summary of work and resources covered by a force-delete request\n (#5575). Never copies full messages, prompts, or sensitive payloads.",
+                      "properties": {
+                        "active_waits": {
+                          "format": "uint",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "archive_enabled": {
+                          "type": "boolean"
+                        },
+                        "archive_path": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "external_root_ids": {
+                          "default": [],
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "had_pending_wake_hint": {
+                          "type": "boolean"
+                        },
+                        "open_work_items": {
+                          "format": "uint",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "pending_deliveries": {
+                          "format": "uint",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "pending_timer_wakes": {
+                          "format": "uint",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "pending_timers": {
+                          "format": "uint",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "queued_inputs": {
+                          "format": "uint",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "unfinished_inbound_tasks": {
+                          "format": "uint",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "archive_enabled",
+                        "pending_timers",
+                        "pending_timer_wakes",
+                        "active_waits",
+                        "queued_inputs",
+                        "pending_deliveries",
+                        "open_work_items",
+                        "unfinished_inbound_tasks",
+                        "had_pending_wake_hint"
+                      ],
+                      "type": "object"
+                    },
+                    "event_kind": {
+                      "type": "string"
+                    },
+                    "original_sleeping_until": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "requested_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "target_agent_id": {
+                      "type": "string"
+                    },
+                    "target_incarnation": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "event_kind",
+                    "deletion_id",
+                    "control_principal",
+                    "target_agent_id",
+                    "target_incarnation",
+                    "reason",
+                    "requested_at",
+                    "cascade_supervised_children",
+                    "disposition_summary"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "last_error": {
                   "type": [
                     "string",
@@ -1044,6 +1436,90 @@
                   "format": "date-time",
                   "type": "string"
                 },
+                "workspace_conflict": {
+                  "description": "Content-free structured diagnostic attached when Workspace handoff stops on\n a deterministic registration or occupancy conflict (#5574). Never embeds raw\n `payload_json`.",
+                  "properties": {
+                    "conflict_type": {
+                      "type": "string"
+                    },
+                    "execution_root_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "next_step": {
+                      "type": "string"
+                    },
+                    "payload_execution_root_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "conflict_type",
+                    "next_step"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "workspace_conflict_resolution": {
+                  "description": "Durable receipt for isolating one conflicting registration row as a retained\n resource without rewriting the ambiguous registration or touching Git/disk\n (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.",
+                  "properties": {
+                    "conflict_type": {
+                      "type": "string"
+                    },
+                    "consumed_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "decided_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "evidence_sha256": {
+                      "type": "string"
+                    },
+                    "execution_root_id": {
+                      "type": "string"
+                    },
+                    "incarnation": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "invalidated_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "stopped_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "incarnation",
+                    "execution_root_id",
+                    "conflict_type",
+                    "stopped_at",
+                    "decided_at",
+                    "evidence_sha256"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "workspace_resume": {
                   "description": "Durable receipt, not authority to skip a root on any other job or stop.",
                   "properties": {
@@ -1118,6 +1594,839 @@
           "deletions"
         ],
         "title": "AgentDeletionListResponse",
+        "type": "object"
+      },
+      "AgentDeletionRecordResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "record": {
+            "description": "Durable deletion record view queryable by `deletion_id`, surviving AgentHome\n removal, runtime-history GC, and same-ID reincarnation (#5575).",
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "completed_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "deletion_id": {
+                "type": "string"
+              },
+              "force_delete_audit": {
+                "description": "Durable content-free audit record for an explicit control-plane force delete\n (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome\n removal and runtime-history GC, and queryable by `deletion_id`.",
+                "properties": {
+                  "cascade_descendants": {
+                    "default": [],
+                    "items": {
+                      "properties": {
+                        "agent_id": {
+                          "type": "string"
+                        },
+                        "incarnation": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "agent_id",
+                        "incarnation"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "cascade_supervised_children": {
+                    "type": "boolean"
+                  },
+                  "control_principal": {
+                    "description": "Trusted control-plane principal derived strictly from control admission.",
+                    "type": "string"
+                  },
+                  "declared_caller_agent_id": {
+                    "description": "Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /\n `X-Holon-Caller-Agent-Id`), never used as an authorization credential.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_id": {
+                    "type": "string"
+                  },
+                  "disposition_summary": {
+                    "description": "Content-free summary of work and resources covered by a force-delete request\n (#5575). Never copies full messages, prompts, or sensitive payloads.",
+                    "properties": {
+                      "active_waits": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "archive_enabled": {
+                        "type": "boolean"
+                      },
+                      "archive_path": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "external_root_ids": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "had_pending_wake_hint": {
+                        "type": "boolean"
+                      },
+                      "open_work_items": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_deliveries": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_timer_wakes": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_timers": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "queued_inputs": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "unfinished_inbound_tasks": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "archive_enabled",
+                      "pending_timers",
+                      "pending_timer_wakes",
+                      "active_waits",
+                      "queued_inputs",
+                      "pending_deliveries",
+                      "open_work_items",
+                      "unfinished_inbound_tasks",
+                      "had_pending_wake_hint"
+                    ],
+                    "type": "object"
+                  },
+                  "event_kind": {
+                    "type": "string"
+                  },
+                  "original_sleeping_until": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "requested_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "target_agent_id": {
+                    "type": "string"
+                  },
+                  "target_incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "event_kind",
+                  "deletion_id",
+                  "control_principal",
+                  "target_agent_id",
+                  "target_incarnation",
+                  "reason",
+                  "requested_at",
+                  "cascade_supervised_children",
+                  "disposition_summary"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "incarnation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "job": {
+                "properties": {
+                  "abandon_cleanup": {
+                    "description": "Cleanup scope recorded when an operator abandoned the job.",
+                    "properties": {
+                      "completed_phases": {
+                        "description": "Phases that had already completed when the job stopped.",
+                        "items": {
+                          "enum": [
+                            "fence",
+                            "quiesce",
+                            "ingress",
+                            "scheduler",
+                            "workspace",
+                            "archive",
+                            "index",
+                            "home",
+                            "finalize"
+                          ],
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "private_history_cleared": {
+                        "description": "True when the private-history purge proof is current and no residue\n was found at abandonment time.",
+                        "type": "boolean"
+                      },
+                      "residual_artifacts": {
+                        "description": "True when deletion phases or private-history/lineage artifacts remain.",
+                        "type": "boolean"
+                      },
+                      "retained_lineage_children": {
+                        "description": "Number of canonical lineage child records still attached at\n abandonment time.",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "completed_phases",
+                      "private_history_cleared",
+                      "retained_lineage_children",
+                      "residual_artifacts"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "archive_path": {
+                    "description": "Explicit user-retained export, outside the deleted AgentHome.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "attempts": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "cascade_supervised_children": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "completed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "created_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "deletion_id": {
+                    "type": "string"
+                  },
+                  "expected_identity_revision": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "failure_kind": {
+                    "anyOf": [
+                      {
+                        "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                        "oneOf": [
+                          {
+                            "const": "terminal_invariant",
+                            "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_budget_exhausted",
+                            "description": "The retry budget was exhausted while the failure stayed retryable.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "force_delete_audit": {
+                    "description": "Durable content-free audit record for an explicit control-plane force delete\n (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome\n removal and runtime-history GC, and queryable by `deletion_id`.",
+                    "properties": {
+                      "cascade_descendants": {
+                        "default": [],
+                        "items": {
+                          "properties": {
+                            "agent_id": {
+                              "type": "string"
+                            },
+                            "incarnation": {
+                              "format": "uint64",
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "agent_id",
+                            "incarnation"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "cascade_supervised_children": {
+                        "type": "boolean"
+                      },
+                      "control_principal": {
+                        "description": "Trusted control-plane principal derived strictly from control admission.",
+                        "type": "string"
+                      },
+                      "declared_caller_agent_id": {
+                        "description": "Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /\n `X-Holon-Caller-Agent-Id`), never used as an authorization credential.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "deletion_id": {
+                        "type": "string"
+                      },
+                      "disposition_summary": {
+                        "description": "Content-free summary of work and resources covered by a force-delete request\n (#5575). Never copies full messages, prompts, or sensitive payloads.",
+                        "properties": {
+                          "active_waits": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "archive_enabled": {
+                            "type": "boolean"
+                          },
+                          "archive_path": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "external_root_ids": {
+                            "default": [],
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "had_pending_wake_hint": {
+                            "type": "boolean"
+                          },
+                          "open_work_items": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "pending_deliveries": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "pending_timer_wakes": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "pending_timers": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "queued_inputs": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "unfinished_inbound_tasks": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "archive_enabled",
+                          "pending_timers",
+                          "pending_timer_wakes",
+                          "active_waits",
+                          "queued_inputs",
+                          "pending_deliveries",
+                          "open_work_items",
+                          "unfinished_inbound_tasks",
+                          "had_pending_wake_hint"
+                        ],
+                        "type": "object"
+                      },
+                      "event_kind": {
+                        "type": "string"
+                      },
+                      "original_sleeping_until": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "reason": {
+                        "type": "string"
+                      },
+                      "requested_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "target_agent_id": {
+                        "type": "string"
+                      },
+                      "target_incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "event_kind",
+                      "deletion_id",
+                      "control_principal",
+                      "target_agent_id",
+                      "target_incarnation",
+                      "reason",
+                      "requested_at",
+                      "cascade_supervised_children",
+                      "disposition_summary"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "last_error": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "mode": {
+                    "default": "delete",
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "delete",
+                          "cleanup_repair"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "parent_cleanup",
+                        "description": "Supervision-authorized deletion that must preserve accepted work.",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "next_attempt_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "phase": {
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize"
+                    ],
+                    "type": "string"
+                  },
+                  "requested_by": {
+                    "type": "string"
+                  },
+                  "required_input": {
+                    "anyOf": [
+                      {
+                        "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                        "oneOf": [
+                          {
+                            "const": "ownership_resolution",
+                            "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandon_decision",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "unclassified",
+                            "description": "The job stopped without a classifiable required input.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Explicit operator input required to continue a stopped job."
+                  },
+                  "residue_verified_at": {
+                    "description": "When the residue scanner last verified the private-history purge for\n a Completed job (or the pipeline itself completed it under the current\n deletion flow). Completed jobs carrying this marker are skipped by the\n legacy residue scan; marker-less historical Completed jobs converge by\n getting the marker after one verification pass.",
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "status": {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "pending",
+                          "running",
+                          "retryable_failed",
+                          "completed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "needs_attention",
+                        "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "abandoned",
+                        "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "updated_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "workspace_conflict": {
+                    "description": "Content-free structured diagnostic attached when Workspace handoff stops on\n a deterministic registration or occupancy conflict (#5574). Never embeds raw\n `payload_json`.",
+                    "properties": {
+                      "conflict_type": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "next_step": {
+                        "type": "string"
+                      },
+                      "payload_execution_root_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "conflict_type",
+                      "next_step"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "workspace_conflict_resolution": {
+                    "description": "Durable receipt for isolating one conflicting registration row as a retained\n resource without rewriting the ambiguous registration or touching Git/disk\n (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.",
+                    "properties": {
+                      "conflict_type": {
+                        "type": "string"
+                      },
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "execution_root_id",
+                      "conflict_type",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "workspace_resume": {
+                    "description": "Durable receipt, not authority to skip a root on any other job or stop.",
+                    "properties": {
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "execution_root_id",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "deletion_id",
+                  "agent_id",
+                  "status",
+                  "phase",
+                  "requested_by",
+                  "expected_identity_revision",
+                  "attempts",
+                  "created_at",
+                  "updated_at"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "phase": {
+                "enum": [
+                  "fence",
+                  "quiesce",
+                  "ingress",
+                  "scheduler",
+                  "workspace",
+                  "archive",
+                  "index",
+                  "home",
+                  "finalize"
+                ],
+                "type": "string"
+              },
+              "recovery_decisions": {
+                "default": [],
+                "items": {
+                  "properties": {
+                    "decided_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "decision": {
+                      "type": "string"
+                    },
+                    "execution_root_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "operator": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "decision",
+                    "operator",
+                    "decided_at"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "resources": {
+                "description": "Content-free summary for an already authorized deletion receipt.",
+                "properties": {
+                  "checking": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "operator_required": {
+                    "type": "boolean"
+                  },
+                  "pending": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "removed": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "resolved_elsewhere": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "retained": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "pending",
+                  "checking",
+                  "removed",
+                  "retained",
+                  "resolved_elsewhere",
+                  "operator_required"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "status": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "pending",
+                      "running",
+                      "retryable_failed",
+                      "completed"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "const": "needs_attention",
+                    "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "abandoned",
+                    "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "deletion_id",
+              "agent_id",
+              "incarnation",
+              "status",
+              "phase"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "ok",
+          "record"
+        ],
+        "title": "AgentDeletionRecordResponse",
         "type": "object"
       },
       "AgentDeletionResolveResponse": {
@@ -1335,6 +2644,160 @@
                   }
                 ]
               },
+              "force_delete_audit": {
+                "description": "Durable content-free audit record for an explicit control-plane force delete\n (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome\n removal and runtime-history GC, and queryable by `deletion_id`.",
+                "properties": {
+                  "cascade_descendants": {
+                    "default": [],
+                    "items": {
+                      "properties": {
+                        "agent_id": {
+                          "type": "string"
+                        },
+                        "incarnation": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "agent_id",
+                        "incarnation"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "cascade_supervised_children": {
+                    "type": "boolean"
+                  },
+                  "control_principal": {
+                    "description": "Trusted control-plane principal derived strictly from control admission.",
+                    "type": "string"
+                  },
+                  "declared_caller_agent_id": {
+                    "description": "Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /\n `X-Holon-Caller-Agent-Id`), never used as an authorization credential.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_id": {
+                    "type": "string"
+                  },
+                  "disposition_summary": {
+                    "description": "Content-free summary of work and resources covered by a force-delete request\n (#5575). Never copies full messages, prompts, or sensitive payloads.",
+                    "properties": {
+                      "active_waits": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "archive_enabled": {
+                        "type": "boolean"
+                      },
+                      "archive_path": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "external_root_ids": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "had_pending_wake_hint": {
+                        "type": "boolean"
+                      },
+                      "open_work_items": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_deliveries": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_timer_wakes": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_timers": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "queued_inputs": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "unfinished_inbound_tasks": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "archive_enabled",
+                      "pending_timers",
+                      "pending_timer_wakes",
+                      "active_waits",
+                      "queued_inputs",
+                      "pending_deliveries",
+                      "open_work_items",
+                      "unfinished_inbound_tasks",
+                      "had_pending_wake_hint"
+                    ],
+                    "type": "object"
+                  },
+                  "event_kind": {
+                    "type": "string"
+                  },
+                  "original_sleeping_until": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "requested_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "target_agent_id": {
+                    "type": "string"
+                  },
+                  "target_incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "event_kind",
+                  "deletion_id",
+                  "control_principal",
+                  "target_agent_id",
+                  "target_incarnation",
+                  "reason",
+                  "requested_at",
+                  "cascade_supervised_children",
+                  "disposition_summary"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "last_error": {
                 "type": [
                   "string",
@@ -1444,6 +2907,90 @@
               "updated_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "workspace_conflict": {
+                "description": "Content-free structured diagnostic attached when Workspace handoff stops on\n a deterministic registration or occupancy conflict (#5574). Never embeds raw\n `payload_json`.",
+                "properties": {
+                  "conflict_type": {
+                    "type": "string"
+                  },
+                  "execution_root_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "next_step": {
+                    "type": "string"
+                  },
+                  "payload_execution_root_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "conflict_type",
+                  "next_step"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "workspace_conflict_resolution": {
+                "description": "Durable receipt for isolating one conflicting registration row as a retained\n resource without rewriting the ambiguous registration or touching Git/disk\n (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.",
+                "properties": {
+                  "conflict_type": {
+                    "type": "string"
+                  },
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "execution_root_id": {
+                    "type": "string"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "execution_root_id",
+                  "conflict_type",
+                  "stopped_at",
+                  "decided_at",
+                  "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "workspace_resume": {
                 "description": "Durable receipt, not authority to skip a root on any other job or stop.",
@@ -1702,6 +3249,160 @@
                   }
                 ]
               },
+              "force_delete_audit": {
+                "description": "Durable content-free audit record for an explicit control-plane force delete\n (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome\n removal and runtime-history GC, and queryable by `deletion_id`.",
+                "properties": {
+                  "cascade_descendants": {
+                    "default": [],
+                    "items": {
+                      "properties": {
+                        "agent_id": {
+                          "type": "string"
+                        },
+                        "incarnation": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "agent_id",
+                        "incarnation"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "cascade_supervised_children": {
+                    "type": "boolean"
+                  },
+                  "control_principal": {
+                    "description": "Trusted control-plane principal derived strictly from control admission.",
+                    "type": "string"
+                  },
+                  "declared_caller_agent_id": {
+                    "description": "Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /\n `X-Holon-Caller-Agent-Id`), never used as an authorization credential.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_id": {
+                    "type": "string"
+                  },
+                  "disposition_summary": {
+                    "description": "Content-free summary of work and resources covered by a force-delete request\n (#5575). Never copies full messages, prompts, or sensitive payloads.",
+                    "properties": {
+                      "active_waits": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "archive_enabled": {
+                        "type": "boolean"
+                      },
+                      "archive_path": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "external_root_ids": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "had_pending_wake_hint": {
+                        "type": "boolean"
+                      },
+                      "open_work_items": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_deliveries": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_timer_wakes": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_timers": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "queued_inputs": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "unfinished_inbound_tasks": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "archive_enabled",
+                      "pending_timers",
+                      "pending_timer_wakes",
+                      "active_waits",
+                      "queued_inputs",
+                      "pending_deliveries",
+                      "open_work_items",
+                      "unfinished_inbound_tasks",
+                      "had_pending_wake_hint"
+                    ],
+                    "type": "object"
+                  },
+                  "event_kind": {
+                    "type": "string"
+                  },
+                  "original_sleeping_until": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "requested_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "target_agent_id": {
+                    "type": "string"
+                  },
+                  "target_incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "event_kind",
+                  "deletion_id",
+                  "control_principal",
+                  "target_agent_id",
+                  "target_incarnation",
+                  "reason",
+                  "requested_at",
+                  "cascade_supervised_children",
+                  "disposition_summary"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "last_error": {
                 "type": [
                   "string",
@@ -1811,6 +3512,90 @@
               "updated_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "workspace_conflict": {
+                "description": "Content-free structured diagnostic attached when Workspace handoff stops on\n a deterministic registration or occupancy conflict (#5574). Never embeds raw\n `payload_json`.",
+                "properties": {
+                  "conflict_type": {
+                    "type": "string"
+                  },
+                  "execution_root_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "next_step": {
+                    "type": "string"
+                  },
+                  "payload_execution_root_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "conflict_type",
+                  "next_step"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "workspace_conflict_resolution": {
+                "description": "Durable receipt for isolating one conflicting registration row as a retained\n resource without rewriting the ambiguous registration or touching Git/disk\n (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.",
+                "properties": {
+                  "conflict_type": {
+                    "type": "string"
+                  },
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "execution_root_id": {
+                    "type": "string"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "execution_root_id",
+                  "conflict_type",
+                  "stopped_at",
+                  "decided_at",
+                  "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "workspace_resume": {
                 "description": "Durable receipt, not authority to skip a root on any other job or stop.",
@@ -2104,6 +3889,160 @@
                   }
                 ]
               },
+              "force_delete_audit": {
+                "description": "Durable content-free audit record for an explicit control-plane force delete\n (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome\n removal and runtime-history GC, and queryable by `deletion_id`.",
+                "properties": {
+                  "cascade_descendants": {
+                    "default": [],
+                    "items": {
+                      "properties": {
+                        "agent_id": {
+                          "type": "string"
+                        },
+                        "incarnation": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "agent_id",
+                        "incarnation"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "cascade_supervised_children": {
+                    "type": "boolean"
+                  },
+                  "control_principal": {
+                    "description": "Trusted control-plane principal derived strictly from control admission.",
+                    "type": "string"
+                  },
+                  "declared_caller_agent_id": {
+                    "description": "Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /\n `X-Holon-Caller-Agent-Id`), never used as an authorization credential.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_id": {
+                    "type": "string"
+                  },
+                  "disposition_summary": {
+                    "description": "Content-free summary of work and resources covered by a force-delete request\n (#5575). Never copies full messages, prompts, or sensitive payloads.",
+                    "properties": {
+                      "active_waits": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "archive_enabled": {
+                        "type": "boolean"
+                      },
+                      "archive_path": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "external_root_ids": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "had_pending_wake_hint": {
+                        "type": "boolean"
+                      },
+                      "open_work_items": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_deliveries": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_timer_wakes": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_timers": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "queued_inputs": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "unfinished_inbound_tasks": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "archive_enabled",
+                      "pending_timers",
+                      "pending_timer_wakes",
+                      "active_waits",
+                      "queued_inputs",
+                      "pending_deliveries",
+                      "open_work_items",
+                      "unfinished_inbound_tasks",
+                      "had_pending_wake_hint"
+                    ],
+                    "type": "object"
+                  },
+                  "event_kind": {
+                    "type": "string"
+                  },
+                  "original_sleeping_until": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "requested_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "target_agent_id": {
+                    "type": "string"
+                  },
+                  "target_incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "event_kind",
+                  "deletion_id",
+                  "control_principal",
+                  "target_agent_id",
+                  "target_incarnation",
+                  "reason",
+                  "requested_at",
+                  "cascade_supervised_children",
+                  "disposition_summary"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "last_error": {
                 "type": [
                   "string",
@@ -2213,6 +4152,90 @@
               "updated_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "workspace_conflict": {
+                "description": "Content-free structured diagnostic attached when Workspace handoff stops on\n a deterministic registration or occupancy conflict (#5574). Never embeds raw\n `payload_json`.",
+                "properties": {
+                  "conflict_type": {
+                    "type": "string"
+                  },
+                  "execution_root_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "next_step": {
+                    "type": "string"
+                  },
+                  "payload_execution_root_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "conflict_type",
+                  "next_step"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "workspace_conflict_resolution": {
+                "description": "Durable receipt for isolating one conflicting registration row as a retained\n resource without rewriting the ambiguous registration or touching Git/disk\n (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.",
+                "properties": {
+                  "conflict_type": {
+                    "type": "string"
+                  },
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "execution_root_id": {
+                    "type": "string"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "execution_root_id",
+                  "conflict_type",
+                  "stopped_at",
+                  "decided_at",
+                  "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "workspace_resume": {
                 "description": "Durable receipt, not authority to skip a root on any other job or stop.",
@@ -3110,6 +5133,160 @@
                   }
                 ]
               },
+              "force_delete_audit": {
+                "description": "Durable content-free audit record for an explicit control-plane force delete\n (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome\n removal and runtime-history GC, and queryable by `deletion_id`.",
+                "properties": {
+                  "cascade_descendants": {
+                    "default": [],
+                    "items": {
+                      "properties": {
+                        "agent_id": {
+                          "type": "string"
+                        },
+                        "incarnation": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "agent_id",
+                        "incarnation"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "cascade_supervised_children": {
+                    "type": "boolean"
+                  },
+                  "control_principal": {
+                    "description": "Trusted control-plane principal derived strictly from control admission.",
+                    "type": "string"
+                  },
+                  "declared_caller_agent_id": {
+                    "description": "Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /\n `X-Holon-Caller-Agent-Id`), never used as an authorization credential.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_id": {
+                    "type": "string"
+                  },
+                  "disposition_summary": {
+                    "description": "Content-free summary of work and resources covered by a force-delete request\n (#5575). Never copies full messages, prompts, or sensitive payloads.",
+                    "properties": {
+                      "active_waits": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "archive_enabled": {
+                        "type": "boolean"
+                      },
+                      "archive_path": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "external_root_ids": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "had_pending_wake_hint": {
+                        "type": "boolean"
+                      },
+                      "open_work_items": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_deliveries": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_timer_wakes": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "pending_timers": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "queued_inputs": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "unfinished_inbound_tasks": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "archive_enabled",
+                      "pending_timers",
+                      "pending_timer_wakes",
+                      "active_waits",
+                      "queued_inputs",
+                      "pending_deliveries",
+                      "open_work_items",
+                      "unfinished_inbound_tasks",
+                      "had_pending_wake_hint"
+                    ],
+                    "type": "object"
+                  },
+                  "event_kind": {
+                    "type": "string"
+                  },
+                  "original_sleeping_until": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "requested_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "target_agent_id": {
+                    "type": "string"
+                  },
+                  "target_incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "event_kind",
+                  "deletion_id",
+                  "control_principal",
+                  "target_agent_id",
+                  "target_incarnation",
+                  "reason",
+                  "requested_at",
+                  "cascade_supervised_children",
+                  "disposition_summary"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "last_error": {
                 "type": [
                   "string",
@@ -3219,6 +5396,90 @@
               "updated_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "workspace_conflict": {
+                "description": "Content-free structured diagnostic attached when Workspace handoff stops on\n a deterministic registration or occupancy conflict (#5574). Never embeds raw\n `payload_json`.",
+                "properties": {
+                  "conflict_type": {
+                    "type": "string"
+                  },
+                  "execution_root_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "next_step": {
+                    "type": "string"
+                  },
+                  "payload_execution_root_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "conflict_type",
+                  "next_step"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "workspace_conflict_resolution": {
+                "description": "Durable receipt for isolating one conflicting registration row as a retained\n resource without rewriting the ambiguous registration or touching Git/disk\n (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.",
+                "properties": {
+                  "conflict_type": {
+                    "type": "string"
+                  },
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "execution_root_id": {
+                    "type": "string"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "execution_root_id",
+                  "conflict_type",
+                  "stopped_at",
+                  "decided_at",
+                  "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "workspace_resume": {
                 "description": "Durable receipt, not authority to skip a root on any other job or stop.",
@@ -19776,12 +22037,46 @@
             "description": "Also delete actively supervised, supervision-attached direct children.\n Accepts legacy `cascade_private_children` as a serde alias.",
             "type": "boolean"
           },
+          "confirm": {
+            "default": false,
+            "description": "Explicit confirmation required when executing `force` delete.",
+            "type": "boolean"
+          },
+          "confirmation_token": {
+            "description": "Optional preview-scope binding token returned by force `dry_run` preview;\n rejects submission if descendants or pending impact widened since preview.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dry_run": {
+            "default": false,
+            "description": "When `force` is true, run a read-only preview with zero side effects\n returning `ForceDeletePreviewResponse`.",
+            "type": "boolean"
+          },
           "expected_incarnation": {
-            "description": "Present selects the shared safe cleanup admission (#4770, #5526):\n the same runtime target validation, independent evidence cross-check,\n persistent job, and idempotency as the `DeleteAgent` tool entry,\n authorized by control-plane authentication without requiring a\n supervision relationship. Absent keeps the existing operator delete\n path.",
+            "description": "Present selects the shared safe cleanup admission (#4770, #5526) when\n `force` is false, or pins the exact target incarnation for explicit\n force delete (#5575) when `force` is true.",
             "format": "uint64",
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "force": {
+            "default": false,
+            "description": "Explicitly request control-plane force delete for a currently\n supervised private ephemeral child (#5575).",
+            "type": "boolean"
+          },
+          "no_archive": {
+            "default": false,
+            "description": "Force delete archives user deliverables by default; set true to opt out.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Required explicit reason when executing `force` delete.",
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -20361,6 +22656,866 @@
           "agent_id"
         ],
         "title": "ExternalTriggerRevokeResponse",
+        "type": "object"
+      },
+      "ForceDeletePreviewResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "preview": {
+            "description": "Read-only preview returned by `holon agent delete <id> --force --dry-run`\n and `DELETE /api/control/agents/{agent_id}` with `force=true, dry_run=true` (#5575).",
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "archive": {
+                "properties": {
+                  "archive_root": {
+                    "type": "string"
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "has_agent_home": {
+                    "type": "boolean"
+                  },
+                  "has_user_deliverables": {
+                    "type": "boolean"
+                  },
+                  "retry_hint": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "enabled",
+                  "archive_root",
+                  "has_agent_home",
+                  "has_user_deliverables",
+                  "retry_hint"
+                ],
+                "type": "object"
+              },
+              "confirmation_token": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "descendants": {
+                "properties": {
+                  "affected_descendants": {
+                    "default": [],
+                    "items": {
+                      "properties": {
+                        "agent_id": {
+                          "type": "string"
+                        },
+                        "incarnation": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "agent_id",
+                        "incarnation"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "blocking_descendants": {
+                    "default": [],
+                    "items": {
+                      "properties": {
+                        "agent_id": {
+                          "type": "string"
+                        },
+                        "incarnation": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "agent_id",
+                        "incarnation"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "cascade_supervised_children": {
+                    "type": "boolean"
+                  },
+                  "direct_supervised_children": {
+                    "default": [],
+                    "items": {
+                      "properties": {
+                        "agent_id": {
+                          "type": "string"
+                        },
+                        "incarnation": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "agent_id",
+                        "incarnation"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "next_step": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cascade_supervised_children"
+                ],
+                "type": "object"
+              },
+              "eligible": {
+                "type": "boolean"
+              },
+              "execution_blockers": {
+                "default": [],
+                "items": {
+                  "properties": {
+                    "agent_id": {
+                      "type": "string"
+                    },
+                    "attempt_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "incarnation": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "kind": {
+                      "description": "`live_run`, `live_command_task`, `stale_or_unproven_execution`, or `runtime_exiting`.",
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "recovery_steps": {
+                      "default": [],
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "run_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "task_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "task_status": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "turn_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "agent_id",
+                    "incarnation",
+                    "kind",
+                    "message"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "existing_job": {
+                "properties": {
+                  "abandon_cleanup": {
+                    "description": "Cleanup scope recorded when an operator abandoned the job.",
+                    "properties": {
+                      "completed_phases": {
+                        "description": "Phases that had already completed when the job stopped.",
+                        "items": {
+                          "enum": [
+                            "fence",
+                            "quiesce",
+                            "ingress",
+                            "scheduler",
+                            "workspace",
+                            "archive",
+                            "index",
+                            "home",
+                            "finalize"
+                          ],
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "private_history_cleared": {
+                        "description": "True when the private-history purge proof is current and no residue\n was found at abandonment time.",
+                        "type": "boolean"
+                      },
+                      "residual_artifacts": {
+                        "description": "True when deletion phases or private-history/lineage artifacts remain.",
+                        "type": "boolean"
+                      },
+                      "retained_lineage_children": {
+                        "description": "Number of canonical lineage child records still attached at\n abandonment time.",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "completed_phases",
+                      "private_history_cleared",
+                      "retained_lineage_children",
+                      "residual_artifacts"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "archive_path": {
+                    "description": "Explicit user-retained export, outside the deleted AgentHome.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "attempts": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "cascade_supervised_children": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "completed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "created_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "deletion_id": {
+                    "type": "string"
+                  },
+                  "expected_identity_revision": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "failure_kind": {
+                    "anyOf": [
+                      {
+                        "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                        "oneOf": [
+                          {
+                            "const": "terminal_invariant",
+                            "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_budget_exhausted",
+                            "description": "The retry budget was exhausted while the failure stayed retryable.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "force_delete_audit": {
+                    "description": "Durable content-free audit record for an explicit control-plane force delete\n (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome\n removal and runtime-history GC, and queryable by `deletion_id`.",
+                    "properties": {
+                      "cascade_descendants": {
+                        "default": [],
+                        "items": {
+                          "properties": {
+                            "agent_id": {
+                              "type": "string"
+                            },
+                            "incarnation": {
+                              "format": "uint64",
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "agent_id",
+                            "incarnation"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "cascade_supervised_children": {
+                        "type": "boolean"
+                      },
+                      "control_principal": {
+                        "description": "Trusted control-plane principal derived strictly from control admission.",
+                        "type": "string"
+                      },
+                      "declared_caller_agent_id": {
+                        "description": "Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /\n `X-Holon-Caller-Agent-Id`), never used as an authorization credential.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "deletion_id": {
+                        "type": "string"
+                      },
+                      "disposition_summary": {
+                        "description": "Content-free summary of work and resources covered by a force-delete request\n (#5575). Never copies full messages, prompts, or sensitive payloads.",
+                        "properties": {
+                          "active_waits": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "archive_enabled": {
+                            "type": "boolean"
+                          },
+                          "archive_path": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "external_root_ids": {
+                            "default": [],
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "had_pending_wake_hint": {
+                            "type": "boolean"
+                          },
+                          "open_work_items": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "pending_deliveries": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "pending_timer_wakes": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "pending_timers": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "queued_inputs": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "unfinished_inbound_tasks": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "archive_enabled",
+                          "pending_timers",
+                          "pending_timer_wakes",
+                          "active_waits",
+                          "queued_inputs",
+                          "pending_deliveries",
+                          "open_work_items",
+                          "unfinished_inbound_tasks",
+                          "had_pending_wake_hint"
+                        ],
+                        "type": "object"
+                      },
+                      "event_kind": {
+                        "type": "string"
+                      },
+                      "original_sleeping_until": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "reason": {
+                        "type": "string"
+                      },
+                      "requested_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "target_agent_id": {
+                        "type": "string"
+                      },
+                      "target_incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "event_kind",
+                      "deletion_id",
+                      "control_principal",
+                      "target_agent_id",
+                      "target_incarnation",
+                      "reason",
+                      "requested_at",
+                      "cascade_supervised_children",
+                      "disposition_summary"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "last_error": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "mode": {
+                    "default": "delete",
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "delete",
+                          "cleanup_repair"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "parent_cleanup",
+                        "description": "Supervision-authorized deletion that must preserve accepted work.",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "next_attempt_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "phase": {
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize"
+                    ],
+                    "type": "string"
+                  },
+                  "requested_by": {
+                    "type": "string"
+                  },
+                  "required_input": {
+                    "anyOf": [
+                      {
+                        "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                        "oneOf": [
+                          {
+                            "const": "ownership_resolution",
+                            "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandon_decision",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "unclassified",
+                            "description": "The job stopped without a classifiable required input.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Explicit operator input required to continue a stopped job."
+                  },
+                  "residue_verified_at": {
+                    "description": "When the residue scanner last verified the private-history purge for\n a Completed job (or the pipeline itself completed it under the current\n deletion flow). Completed jobs carrying this marker are skipped by the\n legacy residue scan; marker-less historical Completed jobs converge by\n getting the marker after one verification pass.",
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "status": {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "pending",
+                          "running",
+                          "retryable_failed",
+                          "completed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "needs_attention",
+                        "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "abandoned",
+                        "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "updated_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "workspace_conflict": {
+                    "description": "Content-free structured diagnostic attached when Workspace handoff stops on\n a deterministic registration or occupancy conflict (#5574). Never embeds raw\n `payload_json`.",
+                    "properties": {
+                      "conflict_type": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "next_step": {
+                        "type": "string"
+                      },
+                      "payload_execution_root_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "conflict_type",
+                      "next_step"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "workspace_conflict_resolution": {
+                    "description": "Durable receipt for isolating one conflicting registration row as a retained\n resource without rewriting the ambiguous registration or touching Git/disk\n (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.",
+                    "properties": {
+                      "conflict_type": {
+                        "type": "string"
+                      },
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "execution_root_id",
+                      "conflict_type",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "workspace_resume": {
+                    "description": "Durable receipt, not authority to skip a root on any other job or stop.",
+                    "properties": {
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "execution_root_id",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "deletion_id",
+                  "agent_id",
+                  "status",
+                  "phase",
+                  "requested_by",
+                  "expected_identity_revision",
+                  "attempts",
+                  "created_at",
+                  "updated_at"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "external_resources": {
+                "properties": {
+                  "dirty_worktree_policy": {
+                    "type": "string"
+                  },
+                  "execution_root_ids": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "query_path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "dirty_worktree_policy",
+                  "query_path"
+                ],
+                "type": "object"
+              },
+              "identity_status": {
+                "enum": [
+                  "active",
+                  "deleting",
+                  "deleted"
+                ],
+                "type": "string"
+              },
+              "incarnation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "message": {
+                "type": "string"
+              },
+              "next_steps": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "pending_work": {
+                "properties": {
+                  "active_timers": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "active_waits": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "had_inbox_wake": {
+                    "type": "boolean"
+                  },
+                  "had_pending_wake_hint": {
+                    "type": "boolean"
+                  },
+                  "open_work_items": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "pending_deliveries": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "pending_timer_wakes": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "queued_inputs": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "sleep_expired": {
+                    "type": "boolean"
+                  },
+                  "sleeping_until": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "unfinished_inbound_tasks": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "sleep_expired",
+                  "had_pending_wake_hint",
+                  "had_inbox_wake",
+                  "active_timers",
+                  "pending_timer_wakes",
+                  "active_waits",
+                  "queued_inputs",
+                  "pending_deliveries",
+                  "open_work_items",
+                  "unfinished_inbound_tasks"
+                ],
+                "type": "object"
+              },
+              "reason_code": {
+                "type": "string"
+              },
+              "verdict": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "agent_id",
+              "incarnation",
+              "identity_status",
+              "eligible",
+              "verdict",
+              "reason_code",
+              "message",
+              "pending_work",
+              "descendants",
+              "archive",
+              "external_resources"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "ok",
+          "preview"
+        ],
+        "title": "ForceDeletePreviewResponse",
         "type": "object"
       },
       "GenericJsonPayload": {
@@ -27464,6 +30619,160 @@
                       }
                     ]
                   },
+                  "force_delete_audit": {
+                    "description": "Durable content-free audit record for an explicit control-plane force delete\n (`agent_force_delete_requested`) (#5575). Retained independently of AgentHome\n removal and runtime-history GC, and queryable by `deletion_id`.",
+                    "properties": {
+                      "cascade_descendants": {
+                        "default": [],
+                        "items": {
+                          "properties": {
+                            "agent_id": {
+                              "type": "string"
+                            },
+                            "incarnation": {
+                              "format": "uint64",
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "agent_id",
+                            "incarnation"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "cascade_supervised_children": {
+                        "type": "boolean"
+                      },
+                      "control_principal": {
+                        "description": "Trusted control-plane principal derived strictly from control admission.",
+                        "type": "string"
+                      },
+                      "declared_caller_agent_id": {
+                        "description": "Separately labeled declared caller provenance (`HOLON_CALLER_AGENT_ID` /\n `X-Holon-Caller-Agent-Id`), never used as an authorization credential.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "deletion_id": {
+                        "type": "string"
+                      },
+                      "disposition_summary": {
+                        "description": "Content-free summary of work and resources covered by a force-delete request\n (#5575). Never copies full messages, prompts, or sensitive payloads.",
+                        "properties": {
+                          "active_waits": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "archive_enabled": {
+                            "type": "boolean"
+                          },
+                          "archive_path": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "external_root_ids": {
+                            "default": [],
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "had_pending_wake_hint": {
+                            "type": "boolean"
+                          },
+                          "open_work_items": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "pending_deliveries": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "pending_timer_wakes": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "pending_timers": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "queued_inputs": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "unfinished_inbound_tasks": {
+                            "format": "uint",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "archive_enabled",
+                          "pending_timers",
+                          "pending_timer_wakes",
+                          "active_waits",
+                          "queued_inputs",
+                          "pending_deliveries",
+                          "open_work_items",
+                          "unfinished_inbound_tasks",
+                          "had_pending_wake_hint"
+                        ],
+                        "type": "object"
+                      },
+                      "event_kind": {
+                        "type": "string"
+                      },
+                      "original_sleeping_until": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "reason": {
+                        "type": "string"
+                      },
+                      "requested_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "target_agent_id": {
+                        "type": "string"
+                      },
+                      "target_incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "event_kind",
+                      "deletion_id",
+                      "control_principal",
+                      "target_agent_id",
+                      "target_incarnation",
+                      "reason",
+                      "requested_at",
+                      "cascade_supervised_children",
+                      "disposition_summary"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "last_error": {
                     "type": [
                       "string",
@@ -27573,6 +30882,90 @@
                   "updated_at": {
                     "format": "date-time",
                     "type": "string"
+                  },
+                  "workspace_conflict": {
+                    "description": "Content-free structured diagnostic attached when Workspace handoff stops on\n a deterministic registration or occupancy conflict (#5574). Never embeds raw\n `payload_json`.",
+                    "properties": {
+                      "conflict_type": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "next_step": {
+                        "type": "string"
+                      },
+                      "payload_execution_root_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "conflict_type",
+                      "next_step"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "workspace_conflict_resolution": {
+                    "description": "Durable receipt for isolating one conflicting registration row as a retained\n resource without rewriting the ambiguous registration or touching Git/disk\n (#5574). Scoped strictly to this job, incarnation, root, and snapshot digest.",
+                    "properties": {
+                      "conflict_type": {
+                        "type": "string"
+                      },
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "execution_root_id",
+                      "conflict_type",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
                   },
                   "workspace_resume": {
                     "description": "Durable receipt, not authority to skip a root on any other job or stop.",
@@ -28840,6 +32233,64 @@
                 },
                 "required": [
                   "resume_workspace"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Explicitly isolate a conflicting root registration as a retained resource\n without rewriting the ambiguous row or modifying Git/disk (#5574).",
+                "properties": {
+                  "retain_conflicting_root": {
+                    "properties": {
+                      "deletion_id": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "deletion_id",
+                      "execution_root_id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "retain_conflicting_root"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Retry an archive phase failure on the original deletion job without\n changing its sealed archive destination (#5575).",
+                "properties": {
+                  "retry_archive": {
+                    "properties": {
+                      "deletion_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "deletion_id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "retry_archive"
                 ],
                 "type": "object"
               }
@@ -40942,7 +44393,7 @@
     },
     "/api/control/agent-deletions": {
       "get": {
-        "description": "List deletion jobs parked in needs_attention with full diagnostics (deletion_id, agent_id, phase, attempts, failure_kind, last_error) for operator triage. The status filter currently accepts only needs_attention; resolving a job stays on the per-agent resolve endpoint.",
+        "description": "List deletion jobs parked in needs_attention with full diagnostics (deletion_id, agent_id, phase, attempts, failure_kind, last_error, workspace_conflict) for operator triage. The status filter currently accepts only needs_attention; resolving a job stays on the per-agent resolve endpoint.",
         "operationId": "listAgentDeletions",
         "parameters": [],
         "responses": {
@@ -41126,6 +44577,54 @@
         ]
       }
     },
+    "/api/control/agent-deletions/{deletion_id}": {
+      "get": {
+        "description": "Read a durable deletion record by deletion_id, including its agent_force_delete_requested audit, linked terminal status, recovery decisions, and resource counts. Survives AgentHome removal, runtime-history GC, and same-ID reincarnation.",
+        "operationId": "getAgentDeletionRecord",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentDeletionRecordResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get durable agent deletion record",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/control/agents/tree": {
       "get": {
         "description": "Return the authenticated operator Agent tree built from canonical lineage.",
@@ -41176,7 +44675,7 @@
     },
     "/api/control/agents/{agent_id}": {
       "delete": {
-        "description": "Fence an agent and create or return its durable deletion job. Supplying expected_incarnation selects the shared safe cleanup admission for ephemeral supervision-attached children without requiring a supervision relationship.",
+        "description": "Fence an agent and create or return its durable deletion job. Supplying expected_incarnation without force selects the shared safe cleanup admission for ephemeral supervision-attached children. Supplying force=true previews (dry_run=true) or executes (confirm=true, expected_incarnation, reason) explicit control-plane force delete for a currently supervised private ephemeral child, archiving user deliverables by default and recording a durable agent_force_delete_requested audit.",
         "operationId": "deleteAgent",
         "parameters": [
           {
@@ -42376,7 +45875,7 @@
     },
     "/api/control/agents/{agent_id}/deletion/resolve": {
       "post": {
-        "description": "Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Operator control only; no agent tool.",
+        "description": "Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Retry-archive retries a failed archive phase without changing the archive destination.",
         "operationId": "resolveAgentDeletion",
         "parameters": [
           {

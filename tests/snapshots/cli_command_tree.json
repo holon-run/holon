@@ -187,6 +187,13 @@
         "required": false
       },
       {
+        "long": "confirmation-token",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "deletion-id",
         "short": null,
         "default_value": null,
@@ -218,6 +225,16 @@
         "required": false
       },
       {
+        "long": "force",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
         "long": "json",
         "short": null,
         "default_value": null,
@@ -228,13 +245,32 @@
         "required": false
       },
       {
+        "long": "no-archive",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "reason",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "resolve",
         "short": null,
         "default_value": null,
         "possible_values": [
           "abandon",
           "quarantine-worktree",
-          "resume-workspace"
+          "resume-workspace",
+          "retain-conflicting-root",
+          "retry-archive"
         ],
         "required": false
       },

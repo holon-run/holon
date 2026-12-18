@@ -242,6 +242,174 @@ Later phases and retention policy still apply. Read status to confirm the
 outcome. No automatic retry of historical stops or workspace reconcile is
 triggered; completed deletions and cleanup repairs cannot take new decisions.
 
+### Workspace Root Registration Conflicts and Retained-Resource Recovery (#5574)
+
+Shared Workspace handoff (`handoff::transfer`) applies to every deletion mode
+(normal operator delete, `parent_cleanup`, terminal child delete, and explicit
+force delete) without requiring callers to switch to force delete:
+
+1. **Option A evidence-first evaluation**: keep candidate discovery complete
+   across all `execution_root_entries` and `workspace_occupancies` rows before
+   deciding whether to block. Evaluate association across column ID and payload
+   ID (including transitive cross-references), registrar and incarnation,
+   `authorized_agent_ids`, active workspace projections, occupancies, worktree
+   session paths, and the candidate set.
+2. **Proven unrelated vs associated/unclear**:
+   - An inconsistent row (`removed_at` column/payload presence mismatch in
+     either direction, or `execution_root_id` column/payload mismatch) that is
+     decodable and positively proven to belong to another owner or retired
+     earlier incarnation is skipped and left untouched in the database.
+   - Any inconsistent row that is associated with the deleting target, cannot
+     be proven unrelated (including unowned anomalous rows), or has undecodable
+     JSON payload rolls back the entire handoff transaction with zero partial
+     transfer. It is never guessed-fixed or downgraded to `registration_missing`;
+     genuinely absent registrations keep the existing `registration_missing`
+     contract.
+3. **Structured terminal-invariant parking**: deterministic registration and
+   occupancy invariants in `handoff.rs` are marked with
+   `mark_ownership_unresolved` / `mark_workspace_conflict`, keeping storage
+   write callbacks and the deletion state machine aligned. The job parks on the
+   first attempt in `needs_attention / terminal_invariant / ownership_resolution`
+   with `next_attempt_at = None` so restarts never auto-retry it. Transient DB
+   and I/O failures keep normal exponential backoff. Pre-upgrade retrying jobs
+   re-evaluate on their next scheduled run; already-parked jobs are never
+   reopened automatically.
+4. **Consistent triage & diagnostics**: `holon daemon status` reports
+   `deletions needing attention` from `needs_attention` jobs only, matching
+   `GET /api/control/agent-deletions?status=needs_attention` and per-agent
+   `delete-status`. Parked conflict jobs expose `workspace_conflict`
+   (`conflict_type`, obtainable `execution_root_id`, optional
+   `payload_execution_root_id`, and `next_step`) without raw payload bytes.
+5. **Audited retained-resource recovery (`retain_conflicting_root`)**:
+   existing `quarantine_worktree` and `resume_workspace` ownership checks are
+   never relaxed. For decodable registration conflicts where all remaining
+   resources can be safely handed off, the operator can isolate the conflicting
+   row untouched (no rewrite to `execution_root_entries`, no Git or disk
+   mutation) and release only proven stopped-target references:
+
+```sh
+# 1. Inspect the parked job and workspace registrations read-only
+holon agent deletions
+holon agent status <agent>
+holon workspace reconcile
+
+# 2. Isolate the conflicting registration as a retained resource and resume the original job
+holon agent delete <agent> --resolve retain-conflicting-root \
+  --expected-incarnation <n> --deletion-id <job> --execution-root-id <root>
+
+# 3. Inspect retained external resources after completion
+holon agent deletions --resources --deletion-id <job> --incarnation <n>
+```
+
+   The decision records an audited `workspace_conflict_resolution` digest
+   receipt and `agent_deletion_conflict_root_retained` audit event, marks the
+   isolated root `status = 'retained'`, `reason = 'registration_conflict_retained'`
+   (non-retryable) in `deletion_resources`, leaves other holders unaffected, and
+   is idempotent on identical replays. When separation cannot be proven safe
+   (for example undecodable payloads, unproven occupancy incarnations, or
+   additional unresolved conflicts), `retain_conflicting_root` returns `409`
+   keeping the job parked with explicit missing evidence, read-only checks, and
+   re-verification steps for the original job—never suggesting direct DB edits,
+   abandoning as a fix, or force-deleting to bypass.
+
+## Explicit Control-Plane Force Delete for Supervised Children (#5575)
+
+Explicit force delete provides a control-plane escape hatch for currently
+supervised private ephemeral child agents blocked by non-executing durable state
+(such as expired or unexpired `sleeping_until`, active timers, queued wakes or
+inputs, open waits, or unfinished delegated work), while reusing the existing
+`AgentDeletionMode::Delete` deletion engine and `deletion_handoffs` pipeline.
+
+- **Narrow scope & non-relaxation**: applies only to currently supervised
+  private ephemeral child agents (`Child + Private + ParentSupervised`,
+  resolved canonical relations, `Ephemeral`, `SupervisionAttached`, supervision
+  `Active | CleanupRequired`). Promoted, independent, persistent, default, or
+  supervision-closed agents are rejected. Ordinary `DeleteAgent`,
+  `parent_cleanup`, non-force CLI/HTTP (including `--archive`), and bootstrap
+  recovery criteria remain unchanged; no new model tool or batch/scheduled
+  cleanup is added.
+- **Peer control-plane admission (#5203)**: uses ordinary control-plane
+  authentication before inspecting target existence or state. Any principal or
+  agent with valid control-plane access may invoke preview or force delete;
+  supervision alone grants no control-plane authority, and `HOLON_CALLER_*`,
+  TTY, or `--yes` never authorize requests. Unauthorized requests fail before
+  reading target metadata.
+- **Read-only preview & scope-bound confirmation**:
+  - Preview: `holon agent delete <id> --force --dry-run` (or HTTP `DELETE` with
+    `force=true, dry_run=true`) performs zero writes, wakes, or runtime loads
+    and reports incarnation, execution blockers and supported next steps,
+    pending work to cancel, descendant scope, archive disposition, external
+    resources, and a stateless `confirmation_token`.
+  - Submit: interactive CLI runs preview, displays target/incarnation/impact,
+    and binds confirmation to `confirmation_token`; non-interactive CLI
+    requires `--force --expected-incarnation <n> --yes --reason <reason>` (and
+    accepts `--confirmation-token <token>`). HTTP requires `force=true`,
+    `confirm=true`, `expected_incarnation`, and non-empty `reason` (plus
+    optional `confirmation_token`, `cascade_supervised_children`, `no_archive`).
+  - Newly added descendants or widened pending impact invalidate a preview
+    `confirmation_token` (`409 force_delete_scope_changed`) and require
+    re-preview and re-confirmation. Supervised descendants block unless
+    `--cascade-supervised-children` is explicit; cascade reuses existing
+    supervision-attached eligibility and never expands by creation history.
+- **Live execution & stale-state refusal (private-child-safe recovery)**:
+  commit re-verifies target, incarnation, supervision, scope, and live+durable
+  execution facts across every affected agent before fencing any identity. If
+  any affected agent has a live run, active command task, or unproven/stale
+  running state, commit refuses with zero partial deletion and returns
+  execution IDs plus supported private-child recovery commands (never
+  `holon agent stop`, which returns `403` on private children):
+
+```sh
+# Active run on a private child: abort -> wait for exit -> re-preview -> force delete
+holon agent abort <child_id>
+holon agent status <child_id>
+holon agent delete <child_id> --force --dry-run
+holon agent delete <child_id> --force --expected-incarnation <n> --yes --reason "cleanup after abort"
+
+# Active command task on a private child: stop task -> wait for exit -> re-preview
+holon task stop <task_id> --agent <child_id>
+holon task status <task_id> --agent <child_id>
+holon agent delete <child_id> --force --dry-run
+
+# Stale persisted running state without proven exit (never cleared by time alone):
+holon agent status <child_id>
+holon debug scheduler-recovery --agent <child_id>
+# After confirming exit evidence, apply evidence-based recovery and re-preview:
+holon debug scheduler-recovery --agent <child_id> --apply
+holon agent delete <child_id> --force --dry-run
+```
+
+- **Atomic barrier, idempotency, and policy conflict**:
+  the deletion fence (`Active -> Deleting`), job(s), `deletion_handoffs`, and
+  durable `agent_force_delete_requested` audit commit in one SQLite
+  transaction under bootstrap, mutation, and runtime admission locks (rolling
+  back completely if audit persistence fails; racing wake/start lets only one
+  side win). Subsequent phases idempotently cancel sleep (including unexpired),
+  timers, pending wakes, waits, and queued inputs, and settle unfinished
+  inbound tasks notifying waiters once without overwriting terminal results or
+  re-activating work. Replaying the exact same force-delete request returns
+  the existing job; recreated same-ID incarnations never inherit old
+  confirmations; an existing job with a different policy (such as
+  `parent_cleanup`, non-force `delete`, or a parked #5574 job) is never
+  upgraded or duplicated (`409` with original job status and recovery steps).
+- **Default deliverable archival & external resources**:
+  force delete enables `Archive` by default (`--no-archive` opts out), sealing
+  private history and AgentHome before `Index`/`Home` remove private data. If
+  archival fails, sources stay intact and can be retried on the original job
+  via `holon agent delete <id> --resolve retry-archive --expected-incarnation <n> --deletion-id <job>`.
+  Dirty worktrees remain on disk and are tracked via `deletion_resources`
+  (`holon agent deletions --resources`); registration conflicts follow #5574.
+- **Durable audit independent of runtime-history GC**:
+  `agent_force_delete_audits` (and host-scoped `audit_events`) record
+  `agent_force_delete_requested` with the trusted `control_principal`,
+  separately labeled `declared_caller_agent_id`, target ID and incarnation,
+  reason, timestamp, `original_sleeping_until`, cascade scope, content-free
+  disposition summary (no full messages or sensitive payloads), and
+  `deletion_id`, linked to job terminal state and recovery decisions. It
+  survives AgentHome removal, runtime-history GC, and same-ID reincarnation,
+  and is queryable via `GET /api/control/agent-deletions/{deletion_id}` and
+  `holon agent deletions --deletion-id <job>`.
+
 A future multi-process runtime sharing one
 database would require explicit owner leases and fenced updates; that contract
 is not implied by the current single-daemon model.
@@ -250,11 +418,20 @@ is not implied by the current single-daemon model.
 
 The authenticated operator control plane exposes:
 
-- `DELETE /api/control/agents/{agent_id}` to create or return the deletion job;
+- `DELETE /api/control/agents/{agent_id}` to create or return the deletion job
+  (or preview/execute explicit force delete via `force`, `dry_run`, `reason`,
+  `expected_incarnation`, `confirm`, `confirmation_token`, `no_archive`, and
+  `cascade_supervised_children`);
 - `POST /api/control/agents/{agent_id}/deletion/resolve` for an explicit
-  decision, e.g. `{"decision":{"resume_workspace":{"incarnation":1,"deletion_id":"job","execution_root_id":"root"}}}`;
+  decision: `abandon`, `quarantine_worktree`, `resume_workspace`,
+  `retain_conflicting_root` (`{"decision":{"retain_conflicting_root":{"incarnation":1,"deletion_id":"job","execution_root_id":"root"}}}`),
+  or `retry_archive` (`{"decision":{"retry_archive":{"incarnation":1,"deletion_id":"job"}}}`);
 - `GET /api/control/agents/{agent_id}/delete-status` to read identity and job;
 - `GET /api/control/agent-deletions?status=needs_attention` to list parked jobs;
+- `GET /api/control/agent-deletions/{deletion_id}` to read a durable deletion
+  record (including `agent_force_delete_requested` audit, terminal state,
+  recovery decisions, and resource counts) even after AgentHome deletion,
+  runtime-history GC, or same-ID reincarnation;
 - `GET /api/control/agent-deletions/resources` to list unresolved resources
   after identity completion, or supply both `deletion_id` and `incarnation`
   to include settled roots for that deletion. Treat the ID as an opaque query

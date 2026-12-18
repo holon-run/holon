@@ -7,22 +7,46 @@
 //! text, so a failure that needs an operator decision can never be retried
 //! forever by one layer while the other reports it as non-retryable.
 
+use crate::WorkspaceConflictDiagnostic;
 use anyhow::Error;
 
 /// A deletion failure that retrying cannot resolve: the persisted data needs an
 /// explicit ownership or cleanup decision.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct DeletionOwnershipUnresolved(String);
+#[error("{message}")]
+pub struct DeletionOwnershipUnresolved {
+    message: String,
+    workspace_conflict: Option<WorkspaceConflictDiagnostic>,
+}
 
 impl DeletionOwnershipUnresolved {
     pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            workspace_conflict: None,
+        }
+    }
+
+    pub fn with_workspace_conflict(
+        message: impl Into<String>,
+        conflict: WorkspaceConflictDiagnostic,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            workspace_conflict: Some(conflict),
+        }
     }
 
     /// Mark a source error, keeping its deduplicated chain as the message.
     pub fn from_error(error: &Error) -> Self {
-        Self(deletion_failure_message(error))
+        Self {
+            message: deletion_failure_message(error),
+            workspace_conflict: workspace_conflict_diagnostic(error).cloned(),
+        }
+    }
+
+    pub fn workspace_conflict(&self) -> Option<&WorkspaceConflictDiagnostic> {
+        self.workspace_conflict.as_ref()
     }
 }
 
@@ -60,6 +84,27 @@ pub fn mark_ownership_unresolved(error: Error) -> Error {
         return error;
     }
     Error::new(DeletionOwnershipUnresolved::from_error(&error))
+}
+
+/// Mark a deterministic Workspace handoff conflict with structured,
+/// payload-free diagnostics so the job state machine settles it immediately in
+/// `needs_attention / terminal_invariant / ownership_resolution` (#5574).
+pub fn mark_workspace_conflict(
+    message: impl Into<String>,
+    conflict: WorkspaceConflictDiagnostic,
+) -> Error {
+    Error::new(DeletionOwnershipUnresolved::with_workspace_conflict(
+        message, conflict,
+    ))
+}
+
+/// Extract structured Workspace conflict diagnostics from an error chain, if any.
+pub fn workspace_conflict_diagnostic(error: &Error) -> Option<&WorkspaceConflictDiagnostic> {
+    error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<DeletionOwnershipUnresolved>()
+            .and_then(DeletionOwnershipUnresolved::workspace_conflict)
+    })
 }
 
 /// Whether any link of the chain carries the ownership-resolution marker.

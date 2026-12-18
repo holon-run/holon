@@ -559,6 +559,9 @@ async fn parked_deletion_needs_attention_enters_roster_without_loading_or_foldin
             completed_at: (status == AgentDeletionStatus::Completed).then_some(parked_at),
             residue_verified_at: None,
             workspace_resume: None,
+            workspace_conflict: None,
+            workspace_conflict_resolution: None,
+            force_delete_audit: None,
         }
     };
 

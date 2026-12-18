@@ -180,6 +180,17 @@ impl RuntimeHost {
                 "checkout":mismatch, "checkout_unavailable":unavailable, "path_absent":absent, "released_occupancy_ids":released,
                 "disposition":if quarantine {"quarantined"} else {"occupancy_released"}
             })))?;
+            super::conflict_resolution::record_force_delete_recovery_decision_tx(
+                tx,
+                &job.deletion_id,
+                &next,
+                holon_domain::ForceDeleteRecoveryDecisionSummary {
+                    decision: "quarantine_worktree".into(),
+                    operator: operator.to_owned(),
+                    decided_at: now,
+                    execution_root_id: Some(id.to_owned()),
+                },
+            )?;
             let cleanup = AgentDeletionAbandonCleanup {
                 completed_phases: AgentDeletionPhase::ALL.into_iter().filter(|p| completed || *p < job.phase).collect(),
                 private_history_cleared: assert_private_history_cleared_tx(tx, agent).is_ok(),

@@ -245,6 +245,9 @@ fn deleting(f: &Fixture, parent: bool) -> Result<()> {
                     completed_at: None,
                     residue_verified_at: None,
                     workspace_resume: None,
+                    workspace_conflict: None,
+                    workspace_conflict_resolution: None,
+                    force_delete_audit: None,
                 },
             )?;
         }

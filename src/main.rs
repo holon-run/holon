@@ -8444,6 +8444,10 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             agent_id,
             yes,
             dry_run,
+            force,
+            reason,
+            confirmation_token,
+            no_archive,
             expected_incarnation,
             cascade_supervised_children,
             archive,
@@ -8459,6 +8463,10 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                 &agent_id,
                 yes,
                 dry_run,
+                force,
+                reason,
+                confirmation_token,
+                no_archive,
                 expected_incarnation,
                 cascade_supervised_children,
                 archive,
@@ -8481,6 +8489,9 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             expected_version,
         }) => {
             if !resources {
+                if let Some(deletion_id) = deletion_id {
+                    return handle_agent_deletion_record(config, &deletion_id, json).await;
+                }
                 return handle_agent_deletions(config, status, json).await;
             }
             let client = LocalClient::new(config.clone())?;
@@ -8493,6 +8504,11 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                         .context("missing expected resource version")?,
                 };
                 return print_json(&client.retry_deletion_resource(&request).await?);
+            }
+            if deletion_id.is_some() != incarnation.is_some() {
+                anyhow::bail!(
+                    "--resources history lookup requires both --deletion-id and --incarnation"
+                );
             }
             let resources = client
                 .deletion_resources(deletion_id.as_deref().zip(incarnation))
@@ -9097,11 +9113,16 @@ async fn control_agent_lifecycle(
     print_json(&client.control_agent(&agent, action).await?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_agent_delete(
     config: &AppConfig,
     agent_id: &str,
     yes: bool,
     dry_run: bool,
+    force: bool,
+    reason: Option<String>,
+    confirmation_token: Option<String>,
+    no_archive: bool,
     expected_incarnation: Option<u64>,
     cascade_supervised_children: bool,
     archive: bool,
@@ -9134,7 +9155,137 @@ async fn handle_agent_delete(
             .map(|context| context.caller_agent_id.clone()),
     )?;
 
+    if force {
+        if dry_run {
+            let response = client
+                .preview_force_delete_agent(
+                    agent_id,
+                    expected_incarnation,
+                    cascade_supervised_children,
+                    no_archive,
+                )
+                .await?;
+            if json {
+                return print_json(&serde_json::to_value(&response)?);
+            }
+            print_force_delete_preview(&response.preview);
+            return Ok(());
+        }
+
+        let trimmed_reason = reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--force delete requires a non-empty --reason <REASON>.\n  \
+                     Preview first: holon agent delete {agent_id} --force --dry-run"
+                )
+            })?
+            .to_owned();
+
+        let (commit_incarnation, commit_token) = if !yes {
+            if !std::io::stdin().is_terminal() {
+                anyhow::bail!(
+                    "interactive confirmation unavailable in non-interactive mode.\n\
+                     Non-interactive force delete requires --expected-incarnation <n>, --yes, and --reason <reason>:\n  \
+                     holon agent delete {agent_id} --force --dry-run\n  \
+                     holon agent delete {agent_id} --force --expected-incarnation <n> --yes --reason \"{trimmed_reason}\""
+                );
+            }
+            let preview_response = client
+                .preview_force_delete_agent(
+                    agent_id,
+                    expected_incarnation,
+                    cascade_supervised_children,
+                    no_archive,
+                )
+                .await?;
+            let preview = &preview_response.preview;
+            print_force_delete_preview(preview);
+            if !preview.eligible {
+                anyhow::bail!(
+                    "force delete cannot proceed ({}): {}",
+                    preview.reason_code,
+                    preview.message
+                );
+            }
+            eprintln!();
+            eprintln!(
+                "⚠  Force-delete supervised child \"{}\" (incarnation {})?",
+                preview.agent_id, preview.incarnation
+            );
+            eprintln!("   Reason: {trimmed_reason}");
+            eprintln!(
+                "   Archive user deliverables first: {}",
+                if preview.archive.enabled {
+                    "yes"
+                } else {
+                    "no (--no-archive)"
+                }
+            );
+            eprint!("\n   Proceed with this exact preview scope? [y/N]: ");
+            std::io::stderr().flush()?;
+            let mut input = String::new();
+            std::io::stdin().read_line(&mut input)?;
+            if !input.trim().eq_ignore_ascii_case("y") {
+                eprintln!("Cancelled.");
+                return Ok(());
+            }
+            (
+                preview.incarnation,
+                confirmation_token.or_else(|| preview.confirmation_token.clone()),
+            )
+        } else {
+            let incarnation = expected_incarnation.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "non-interactive --force --yes requires --expected-incarnation <n> and --reason <reason>.\n  \
+                     Preview first: holon agent delete {agent_id} --force --dry-run"
+                )
+            })?;
+            (incarnation, confirmation_token)
+        };
+
+        let response = client
+            .force_delete_agent(
+                agent_id,
+                commit_incarnation,
+                trimmed_reason,
+                cascade_supervised_children,
+                no_archive,
+                commit_token,
+            )
+            .await?;
+        if json {
+            return print_json(&serde_json::to_value(&response)?);
+        }
+        eprintln!(
+            "Force-deleting agent \"{agent_id}\" (job: {}, phase: {}, created: {})",
+            response.job.deletion_id,
+            format_deletion_phase(&response.job.phase),
+            response.created
+        );
+        if let Some(path) = &response.job.archive_path {
+            eprintln!("Archive destination on the server: {}", path.display());
+        }
+        eprintln!(
+            "Inspect durable record after deletion: holon agent deletions --deletion-id {}",
+            response.job.deletion_id
+        );
+        if wait {
+            let timeout_secs = timeout.unwrap_or(300);
+            wait_for_deletion(&client, agent_id, &response.job.deletion_id, timeout_secs).await?;
+        }
+        return Ok(());
+    }
+
     if dry_run {
+        if cascade_supervised_children || archive {
+            anyhow::bail!(
+                "--dry-run without --force runs safe cleanup preflight and cannot be combined \
+                 with --cascade-supervised-children or --archive"
+            );
+        }
         let incarnation = match expected_incarnation {
             Some(incarnation) => incarnation,
             None => client.agent_detail(agent_id).await?.identity.incarnation,
@@ -9333,13 +9484,23 @@ async fn handle_agent_deletion_resolution(
 ) -> Result<()> {
     let client = LocalClient::new(config.clone())?
         .with_caller_agent_id(cli_invocation_context()?.map(|context| context.caller_agent_id))?;
-    if decision != DeletionResolveDecision::ResumeWorkspace && deletion_id.is_some() {
-        anyhow::bail!("--deletion-id requires --resolve resume-workspace");
+    if !matches!(
+        decision,
+        DeletionResolveDecision::ResumeWorkspace
+            | DeletionResolveDecision::RetainConflictingRoot
+            | DeletionResolveDecision::RetryArchive
+    ) && deletion_id.is_some()
+    {
+        anyhow::bail!(
+            "--deletion-id requires --resolve resume-workspace, retain-conflicting-root, or retry-archive"
+        );
     }
     let decision = match decision {
-        DeletionResolveDecision::Abandon if execution_root_id.is_some() => {
+        DeletionResolveDecision::Abandon | DeletionResolveDecision::RetryArchive
+            if execution_root_id.is_some() =>
+        {
             anyhow::bail!(
-                "--execution-root-id requires --resolve quarantine-worktree or resume-workspace"
+                "--execution-root-id requires --resolve quarantine-worktree, resume-workspace, or retain-conflicting-root"
             )
         }
         DeletionResolveDecision::Abandon => AgentDeletionResolution::Abandon,
@@ -9353,11 +9514,41 @@ async fn handle_agent_deletion_resolution(
                 execution_root_id: execution_root_id.context("missing --execution-root-id")?,
             }
         }
+        DeletionResolveDecision::RetainConflictingRoot => {
+            AgentDeletionResolution::RetainConflictingRoot {
+                incarnation: expected_incarnation.context("missing --expected-incarnation")?,
+                deletion_id: deletion_id.context("missing --deletion-id")?,
+                execution_root_id: execution_root_id.context("missing --execution-root-id")?,
+            }
+        }
+        DeletionResolveDecision::RetryArchive => AgentDeletionResolution::RetryArchive {
+            incarnation: expected_incarnation.context("missing --expected-incarnation")?,
+            deletion_id: deletion_id.context("missing --deletion-id")?,
+        },
     };
     let abandon = decision == AgentDeletionResolution::Abandon;
+    let is_retry_archive = matches!(decision, AgentDeletionResolution::RetryArchive { .. });
+    let is_retain_conflict = matches!(
+        decision,
+        AgentDeletionResolution::RetainConflictingRoot { .. }
+    );
     let response = client.resolve_agent_deletion(agent_id, decision).await?;
     if json {
         return print_json(&serde_json::to_value(&response)?);
+    }
+    if is_retry_archive {
+        eprintln!(
+            "Archive retry scheduled for {} ({:?}).",
+            response.job.deletion_id, response.job.status
+        );
+        return Ok(());
+    }
+    if is_retain_conflict {
+        eprintln!(
+            "Retained-conflict resolution recorded for {} ({:?}); ambiguous registration, Git, and disk left untouched.",
+            response.job.deletion_id, response.job.status
+        );
+        return Ok(());
     }
     if !abandon {
         eprintln!(
@@ -9429,9 +9620,181 @@ async fn handle_agent_deletions(
             "  required input: {required_input}; cancel a pending deletion with: holon agent delete {} --resolve abandon",
             job.agent_id
         );
-        if job.phase == AgentDeletionPhase::Workspace {
+        if let Some(conflict) = &job.workspace_conflict {
+            eprintln!(
+                "  workspace conflict: type={}, root={}{}",
+                conflict.conflict_type,
+                conflict.execution_root_id.as_deref().unwrap_or("unknown"),
+                conflict
+                    .payload_execution_root_id
+                    .as_deref()
+                    .map(|id| format!(" (payload_root={id})"))
+                    .unwrap_or_default()
+            );
+            eprintln!("  next step: {}", conflict.next_step);
+        } else if job.phase == AgentDeletionPhase::Workspace {
             eprintln!("  preserve an unowned checkout and continue: holon agent delete {} --resolve quarantine-worktree --execution-root-id <id>", job.agent_id);
+        } else if job.phase == AgentDeletionPhase::Archive && job.archive_path.is_some() {
+            eprintln!(
+                "  retry archive: holon agent delete {} --resolve retry-archive --expected-incarnation <n> --deletion-id {}",
+                job.agent_id, job.deletion_id
+            );
         }
+    }
+    Ok(())
+}
+
+fn print_force_delete_preview(preview: &holon::types::ForceDeletePreview) {
+    eprintln!(
+        "Force delete preview for \"{}\" (incarnation {}, status={:?}): {} (eligible={})",
+        preview.agent_id,
+        preview.incarnation,
+        preview.identity_status,
+        preview.verdict,
+        preview.eligible
+    );
+    eprintln!("  reason: {} — {}", preview.reason_code, preview.message);
+    if !preview.execution_blockers.is_empty() {
+        eprintln!("  execution blockers:");
+        for blocker in &preview.execution_blockers {
+            eprintln!(
+                "    - {}@{} [{}]: {}",
+                blocker.agent_id, blocker.incarnation, blocker.kind, blocker.message
+            );
+            for step in &blocker.recovery_steps {
+                eprintln!("      step: {step}");
+            }
+        }
+    }
+    let pw = &preview.pending_work;
+    eprintln!(
+        "  pending work to cancel: sleep={} (expired={}), wake_hint={}, inbox_wake={}, timers={}, timer_wakes={}, waits={}, queued_inputs={}, pending_deliveries={}, open_work_items={}, unfinished_inbound_tasks={}",
+        pw.sleeping_until
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_else(|| "none".into()),
+        pw.sleep_expired,
+        pw.had_pending_wake_hint,
+        pw.had_inbox_wake,
+        pw.active_timers,
+        pw.pending_timer_wakes,
+        pw.active_waits,
+        pw.queued_inputs,
+        pw.pending_deliveries,
+        pw.open_work_items,
+        pw.unfinished_inbound_tasks
+    );
+    eprintln!(
+        "  descendants (cascade={}): direct={}, affected={}, blocking={}",
+        preview.descendants.cascade_supervised_children,
+        preview.descendants.direct_supervised_children.len(),
+        preview.descendants.affected_descendants.len(),
+        preview.descendants.blocking_descendants.len()
+    );
+    if !preview.descendants.blocking_descendants.is_empty() {
+        let names: Vec<String> = preview
+            .descendants
+            .blocking_descendants
+            .iter()
+            .map(|d| format!("{}@{}", d.agent_id, d.incarnation))
+            .collect();
+        eprintln!("    blocking children: {}", names.join(", "));
+    }
+    eprintln!(
+        "  archive: enabled={}, has_home={}, has_user_deliverables={}, archive_root={}",
+        preview.archive.enabled,
+        preview.archive.has_agent_home,
+        preview.archive.has_user_deliverables,
+        preview.archive.archive_root.display()
+    );
+    eprintln!(
+        "  external resources: roots=[{}], query={}",
+        preview.external_resources.execution_root_ids.join(", "),
+        preview.external_resources.query_path
+    );
+    if let Some(job) = &preview.existing_job {
+        eprintln!(
+            "  existing job: {} (mode={:?}, status={:?}, phase={:?})",
+            job.deletion_id, job.mode, job.status, job.phase
+        );
+    }
+    if let Some(token) = &preview.confirmation_token {
+        eprintln!("  confirmation_token: {token}");
+    }
+    for step in &preview.next_steps {
+        eprintln!("  next: {step}");
+    }
+}
+
+async fn handle_agent_deletion_record(
+    config: &AppConfig,
+    deletion_id: &str,
+    json: bool,
+) -> Result<()> {
+    let client = LocalClient::new(config.clone())?
+        .with_caller_agent_id(cli_invocation_context()?.map(|context| context.caller_agent_id))?;
+    let response = client.get_agent_deletion_record(deletion_id).await?;
+    if json {
+        return print_json(&serde_json::to_value(&response)?);
+    }
+    let record = &response.record;
+    eprintln!(
+        "Deletion record \"{}\" (agent \"{}\", incarnation {}): status={:?}, phase={:?}",
+        record.deletion_id, record.agent_id, record.incarnation, record.status, record.phase
+    );
+    if let Some(completed_at) = record.completed_at {
+        eprintln!("  completed_at: {}", completed_at.to_rfc3339());
+    }
+    if let Some(audit) = &record.force_delete_audit {
+        eprintln!(
+            "  audit ({}): principal={}, declared_caller={}, requested_at={}, reason={}",
+            audit.event_kind,
+            audit.control_principal,
+            audit.declared_caller_agent_id.as_deref().unwrap_or("none"),
+            audit.requested_at.to_rfc3339(),
+            audit.reason
+        );
+        if let Some(sleep) = audit.original_sleeping_until {
+            eprintln!("  original_sleeping_until: {}", sleep.to_rfc3339());
+        }
+        eprintln!(
+            "  cascade: enabled={}, descendants={}",
+            audit.cascade_supervised_children,
+            audit.cascade_descendants.len()
+        );
+        eprintln!(
+            "  disposition: archive_enabled={}, timers={}, waits={}, queued_inputs={}, external_roots={}",
+            audit.disposition_summary.archive_enabled,
+            audit.disposition_summary.pending_timers,
+            audit.disposition_summary.active_waits,
+            audit.disposition_summary.queued_inputs,
+            audit.disposition_summary.external_root_ids.len()
+        );
+    }
+    if !record.recovery_decisions.is_empty() {
+        eprintln!("  recovery decisions:");
+        for decision in &record.recovery_decisions {
+            eprintln!(
+                "    - {} by {} at {}{}",
+                decision.decision,
+                decision.operator,
+                decision.decided_at.to_rfc3339(),
+                decision
+                    .execution_root_id
+                    .as_deref()
+                    .map(|id| format!(" (root={id})"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    if let Some(counts) = &record.resources {
+        eprintln!(
+            "  external roots: pending={}, checking={}, removed={}, retained={}, resolved_elsewhere={}",
+            counts.pending,
+            counts.checking,
+            counts.removed,
+            counts.retained,
+            counts.resolved_elsewhere
+        );
     }
     Ok(())
 }
