@@ -230,14 +230,16 @@ fn has_stale_source_states_for_agent_tx(connection: &Connection, agent_id: &str)
     connection
         .query_row(
             "SELECT 1 FROM memory_index_source_state
-             WHERE agent_id = ?1 AND source_kind <> ?4
+             WHERE agent_id = ?1 AND source_kind NOT IN (?4, ?5, ?6)
                AND (index_schema_version != ?2 OR projection_version != ?3)
              LIMIT 1",
             params![
                 agent_id,
                 MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION,
                 MEMORY_INDEX_DOCUMENT_PROJECTION_VERSION,
-                REGISTRY_WORKSPACE_PROFILE_KIND
+                NON_MEMORY_SOURCE_KINDS[0],
+                NON_MEMORY_SOURCE_KINDS[1],
+                NON_MEMORY_SOURCE_KINDS[2]
             ],
             |_| Ok(true),
         )
@@ -646,18 +648,57 @@ fn rebuild_intent_source_ref(agent_id: &str) -> String {
 /// Legacy index rows of this kind describe a registry entry, not memory.
 pub const REGISTRY_WORKSPACE_PROFILE_KIND: &str = "workspace_profile";
 
+/// Legacy index rows of this kind duplicate command evidence that `MemoryGet`
+/// resolves directly from the tool execution record.
+pub const TOOL_COMMAND_RECEIPT_KIND: &str = "tool_command_receipt";
+
+/// Legacy index rows of this kind are ad-hoc tool output previews that were
+/// only ever enqueued, never rebuilt.
+pub const TOOL_EXECUTION_OUTPUT_KIND: &str = "tool_execution_output";
+
+/// Source kinds older runtimes enqueued for tool executions: the transactional
+/// outbox used the receipt and `*_preview` names, the direct enqueue path the
+/// document kinds.
+pub const TOOL_EXECUTION_SOURCE_KINDS: [&str; 5] = [
+    TOOL_COMMAND_RECEIPT_KIND,
+    "tool_command_output",
+    "tool_command_output_preview",
+    TOOL_EXECUTION_OUTPUT_KIND,
+    "tool_execution_output_preview",
+];
+
+/// Rows of these kinds are not memory: search and point reads never return
+/// them, maintenance never refreshes them, and a rebuild prunes them.
+pub const NON_MEMORY_SOURCE_KINDS: [&str; 3] = [
+    REGISTRY_WORKSPACE_PROFILE_KIND,
+    TOOL_COMMAND_RECEIPT_KIND,
+    TOOL_EXECUTION_OUTPUT_KIND,
+];
+
+/// Registry entries and tool executions are not memory. Index rows of the
+/// kinds in `NON_MEMORY_SOURCE_KINDS` are never returned or refreshed, and a
+/// pending delivery of any kind listed here is dropped without reading its
+/// source.
+pub fn is_non_memory_source_kind(source_kind: &str) -> bool {
+    source_kind == REGISTRY_WORKSPACE_PROFILE_KIND
+        || TOOL_EXECUTION_SOURCE_KINDS.contains(&source_kind)
+}
+
+/// Existing rebuild jobs persist an ordinal into `all_backfill_source_kinds`.
+/// Keep each retired slot, but never scan it or require a checkpoint for it.
+pub const RETIRED_BACKFILL_SOURCE_KINDS: [&str; 2] =
+    [REGISTRY_WORKSPACE_PROFILE_KIND, TOOL_COMMAND_RECEIPT_KIND];
+
 pub fn all_backfill_source_kinds() -> &'static [&'static str] {
     &[
         "agent_memory_markdown",
-        // Existing rebuild jobs persist an ordinal into this list. Keep the
-        // retired slot, but don't scan it or require a checkpoint for it.
         REGISTRY_WORKSPACE_PROFILE_KIND,
         "message",
         "brief",
         "context_episode",
         "work_item",
         "task",
-        "tool_command_receipt",
+        TOOL_COMMAND_RECEIPT_KIND,
     ]
 }
 
@@ -665,7 +706,7 @@ fn active_backfill_source_kinds() -> impl Iterator<Item = &'static str> {
     all_backfill_source_kinds()
         .iter()
         .copied()
-        .filter(|&kind| kind != REGISTRY_WORKSPACE_PROFILE_KIND)
+        .filter(|&kind| !RETIRED_BACKFILL_SOURCE_KINDS.contains(&kind))
 }
 
 fn source_id_from_ref(source_ref: &str) -> &str {
@@ -1949,7 +1990,7 @@ impl IndexStore {
         let mut statement = self.connection.prepare(
             "SELECT document_key, source_ref, source_kind, source_id
              FROM memory_index_source_state
-             WHERE agent_id = ?1 AND source_kind <> ?5
+             WHERE agent_id = ?1 AND source_kind NOT IN (?5, ?6, ?7)
                AND (index_schema_version != ?2 OR projection_version != ?3)
              ORDER BY indexed_at ASC, document_key ASC
              LIMIT ?4",
@@ -1961,7 +2002,9 @@ impl IndexStore {
                 MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION,
                 MEMORY_INDEX_DOCUMENT_PROJECTION_VERSION,
                 limit,
-                REGISTRY_WORKSPACE_PROFILE_KIND
+                NON_MEMORY_SOURCE_KINDS[0],
+                NON_MEMORY_SOURCE_KINDS[1],
+                NON_MEMORY_SOURCE_KINDS[2]
             ],
             |row| {
                 Ok(PendingSource {
@@ -2103,7 +2146,7 @@ impl IndexStore {
                 JOIN memory_documents d ON d.document_key = memory_documents_fts.document_key
                 WHERE memory_documents_fts MATCH ?1
                   AND d.agent_id IN ({agent_filter})
-                  AND d.source_kind <> ?
+                  AND d.source_kind NOT IN (?, ?, ?)
                   {source_kind_clause}
                   AND (? OR d.scope_kind = 'agent' OR (? IS NOT NULL AND d.workspace_id = ?))
                 ORDER BY score ASC, d.updated_at DESC
@@ -2121,10 +2164,14 @@ impl IndexStore {
             .as_ref()
             .map(|value| SqlValue::Text(value.clone()))
             .unwrap_or(SqlValue::Null);
-        let mut sql_params = Vec::with_capacity(agent_ids.len() + source_kinds.len() + 6);
+        let mut sql_params = Vec::with_capacity(agent_ids.len() + source_kinds.len() + 8);
         sql_params.push(SqlValue::Text(query));
         sql_params.extend(agent_ids.iter().cloned().map(SqlValue::Text));
-        sql_params.push(SqlValue::Text(REGISTRY_WORKSPACE_PROFILE_KIND.into()));
+        sql_params.extend(
+            NON_MEMORY_SOURCE_KINDS
+                .iter()
+                .map(|kind| SqlValue::Text((*kind).into())),
+        );
         sql_params.extend(source_kinds.iter().cloned().map(SqlValue::Text));
         sql_params.push(SqlValue::Integer(include_all_workspaces));
         sql_params.push(workspace_value.clone());
@@ -2170,9 +2217,16 @@ impl IndexStore {
                 SELECT source_ref, source_kind, scope_kind, workspace_id, agent_id, source_path,
                        title, body, metadata_json, updated_at
                 FROM memory_documents
-                WHERE source_ref = ?1 AND agent_id = ?2 AND source_kind <> ?3
+                WHERE source_ref = ?1 AND agent_id = ?2
+                  AND source_kind NOT IN (?3, ?4, ?5)
                 "#,
-                params![source_ref, agent_id, REGISTRY_WORKSPACE_PROFILE_KIND],
+                params![
+                    source_ref,
+                    agent_id,
+                    NON_MEMORY_SOURCE_KINDS[0],
+                    NON_MEMORY_SOURCE_KINDS[1],
+                    NON_MEMORY_SOURCE_KINDS[2]
+                ],
                 |row| {
                     let content: String = row.get(7)?;
                     let metadata_json: String = row.get(8)?;

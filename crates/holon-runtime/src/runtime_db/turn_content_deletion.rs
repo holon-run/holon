@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use holon_domain::conversation::ConversationSourceKind;
-use holon_domain::{command_receipt_source_ref, TurnRecord};
+use holon_domain::TurnRecord;
 use holon_storage::index_outbox::{
     insert_runtime_index_changes_tx, RuntimeIndexChange, RuntimeIndexOperation,
 };
@@ -270,8 +270,7 @@ pub fn delete_turn_content(
             .collect();
 
         mark_input_evidence_pruned(tx, agent_id, &target)?;
-        let removed_evidence =
-            remove_exclusive_evidence(tx, agent_id, &target, &evidence, &tool_payloads, now)?;
+        let removed_evidence = remove_exclusive_evidence(tx, agent_id, &target, &evidence, now)?;
         scrub_retained_payloads(tx, agent_id, &target)?;
         let invalidated_episodes = invalidate_episodes(tx, agent_id, &target, now)?;
         update_agent_working_memory(tx, agent_id, &target)?;
@@ -593,7 +592,6 @@ fn remove_exclusive_evidence(
     agent_id: &str,
     target: &TargetTurn,
     evidence: &TurnEvidence,
-    tool_payloads: &[Value],
     now: DateTime<Utc>,
 ) -> Result<usize> {
     let mut removed = 0usize;
@@ -619,8 +617,7 @@ fn remove_exclusive_evidence(
             "transcript_entries" => ("transcript", format!("transcript:{id}")),
             "briefs" => ("brief", format!("brief:{id}")),
             _ => {
-                // Tool/model/delivery rows are indexed through command
-                // receipt refs, not raw evidence ids; skip them here.
+                // Tool, model and delivery rows are not memory index sources.
                 continue;
             }
         };
@@ -634,50 +631,8 @@ fn remove_exclusive_evidence(
             reason: "turn_content_deleted".to_owned(),
         });
     }
-    // Command receipts are indexed per tool execution with a derived source
-    // ref; emit matching deletes so FTS documents disappear.
-    for payload in tool_payloads {
-        let Some(id) = payload.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let tool_name = payload.get("tool_name").and_then(Value::as_str);
-        let input = payload.get("input");
-        match tool_name {
-            Some("exec_command") if input.is_some_and(has_cmd_value) => {
-                let source_ref = command_receipt_source_ref(id, None);
-                changes.push(receipt_delete(agent_id, source_ref, now));
-            }
-            Some("exec_command_batch") => {
-                if let Some(items) = input.and_then(Value::as_array) {
-                    for (offset, item) in items.iter().enumerate() {
-                        if has_cmd_value(item) {
-                            let source_ref = command_receipt_source_ref(id, Some(offset + 1));
-                            changes.push(receipt_delete(agent_id, source_ref, now));
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
     insert_runtime_index_changes_tx(tx, &changes)?;
     Ok(removed)
-}
-
-fn has_cmd_value(input: &Value) -> bool {
-    input.get("cmd").and_then(Value::as_str).is_some()
-}
-
-fn receipt_delete(agent_id: &str, source_ref: String, now: DateTime<Utc>) -> RuntimeIndexChange {
-    RuntimeIndexChange {
-        agent_id: agent_id.to_owned(),
-        source_kind: "tool_command_receipt".to_owned(),
-        source_id: source_ref.clone(),
-        source_ref,
-        operation: RuntimeIndexOperation::Delete,
-        source_updated_at: Some(now),
-        reason: "turn_content_deleted".to_owned(),
-    }
 }
 
 /// Erase body copies held in retained rows: settled execution attempts,

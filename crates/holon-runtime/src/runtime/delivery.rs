@@ -7,6 +7,11 @@ use crate::types::{
     OperatorMessageStatus, WorkItemRecord,
 };
 
+#[cfg(holon_lib_test_shard = "a")]
+#[cfg(test)]
+#[path = "delivery_workspace_tests.rs"]
+mod workspace_tests;
+
 #[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 #[path = "delivery_image_tests.rs"]
@@ -110,7 +115,9 @@ impl RuntimeHandle {
                         .active_workspace_entry
                         .as_ref()
                         .map(|entry| entry.workspace_id.clone())
-                        .unwrap_or_else(|| crate::types::AGENT_HOME_WORKSPACE_ID.to_string()),
+                        // Same canonical id as `BriefRecord::new`, so a Brief
+                        // from a detached agent stays in the default search scope.
+                        .unwrap_or_else(|| crate::types::agent_home_workspace_id(&agent.state.id)),
                     agent.state.current_turn_id.clone(),
                     agent.state.current_turn_work_item_id.clone(),
                 )

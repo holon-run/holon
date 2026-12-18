@@ -254,11 +254,7 @@ impl<'a> RuntimeObjectResolver<'a> {
     }
 
     pub fn resolve_turn(&self, turn_id: &str) -> Result<Option<TurnRecord>> {
-        Ok(self
-            .storage
-            .read_recent_turns(usize::MAX)?
-            .into_iter()
-            .find(|record| record.turn_id == turn_id))
+        self.storage.read_turn_by_id(turn_id)
     }
 
     pub fn resolve_tool_execution_ref(&self, value: &str) -> Result<Option<ResolvedToolExecution>> {

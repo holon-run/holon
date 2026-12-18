@@ -26,13 +26,13 @@ fn source_kind_filter_is_applied_before_search_limit() {
     for offset in 0..limit {
         index
             .upsert_document(&MemoryDocument {
-                source_ref: format!("tool_execution:tool-{offset}:output"),
-                source_kind: "tool_execution_output".into(),
+                source_ref: format!("task:crowd-{offset}"),
+                source_kind: "task".into(),
                 scope_kind: "agent".into(),
                 workspace_id: None,
                 agent_id: "default".into(),
                 source_path: None,
-                title: format!("{query} tool output {offset}"),
+                title: format!("{query} crowd task {offset}"),
                 body: query.into(),
                 sanitized_excerpt: query.into(),
                 metadata: Value::Null,
@@ -47,6 +47,10 @@ fn source_kind_filter_is_applied_before_search_limit() {
     assert!(!unfiltered
         .iter()
         .any(|result| result.source_ref == message.source_ref));
+
+    // The crowd stays searchable: only the caller's kind filter hides it.
+    assert_eq!(unfiltered.len(), limit);
+    assert!(unfiltered.iter().all(|result| result.kind == "task"));
 
     let filtered = index
         .search(

@@ -75,6 +75,12 @@ Holon 会把各精选记忆文件的一个有界紧凑切片自动注入上下�
 `MemoryGet` 不再解析其旧引用。请使用 `holon workspace list` 查看登记。
 消息、简报和工作项原有的工作区筛选规则不变。
 
+工具执行记录不是记忆来源。运行命令或其他工具（包括 `MemorySearch` 自身）都不会排入
+索引任务，搜索结果也不会被当作新输入再次索引。即使旧索引尚未重建，`MemorySearch`
+也不会返回旧的 `tool_command_receipt` 或 `tool_execution_output` 行；`MemoryGet`
+仍可通过 `tool_execution:<id>` 引用直接读取执行记录。未激活工作区的 Agent 产出的简报
+归属于其 Agent Home（`agent_home:<agent_id>`），这也是该 Agent 的默认搜索范围。
+
 ## 记忆与工作项的关系
 
 工作项保存恢复目标所需的状态；完成报告使已交付的成果在日后更容易被检索到。单纯记住“明天应该检查一下”或把这句话写进笔记，并不会在系统中安排未来的检查；要实现定时调度，必须使用已登记的等待记录或定时器。

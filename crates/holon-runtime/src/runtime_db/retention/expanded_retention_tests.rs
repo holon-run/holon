@@ -1198,3 +1198,55 @@ fn brief_linkage_survives_partial_and_full_audit_prefix_pruning_and_new_atomic_w
     );
     Ok(())
 }
+
+#[test]
+fn retention_deletes_tool_rows_without_index_tombstones() -> Result<()> {
+    let (_dir, db) = test_db()?;
+    let now = Utc::now();
+    let old = now - Duration::days(60);
+    let mut active_turn = TurnRecord::new("agent-a", "turn-active", 1);
+    active_turn.created_at = old;
+    db.turn_records().upsert(&active_turn)?;
+    for (id, turn_id) in [
+        ("tool-protected", Some("turn-active")),
+        ("tool-deleted", None),
+    ] {
+        db.evidence().append_tool_execution(&ToolExecutionRecord {
+            id: id.into(),
+            agent_id: "agent-a".into(),
+            work_item_id: None,
+            turn_index: 1,
+            turn_id: turn_id.map(ToString::to_string),
+            tool_name: "ExecCommand".into(),
+            created_at: old,
+            completed_at: Some(old),
+            duration_ms: 1,
+            authority_class: AuthorityClass::RuntimeInstruction,
+            status: ToolExecutionStatus::Success,
+            input: serde_json::json!({"cmd": "echo retired"}),
+            output: serde_json::json!({"exit_code": 0}),
+            summary: id.into(),
+            call_binding: None,
+            invocation_surface: None,
+        })?;
+    }
+
+    let report = db.run_retention_pass(aggressive_policy(), now)?;
+    assert_eq!(report.tool_executions.protected_rows, 1);
+    assert_eq!(report.tool_executions.deleted_rows, 1);
+    assert!(db
+        .evidence()
+        .tool_execution_by_id("agent-a", "tool-protected")?
+        .is_some());
+    assert!(db
+        .evidence()
+        .tool_execution_by_id("agent-a", "tool-deleted")?
+        .is_none());
+    // Tool executions are not memory index sources: deleting one writes no
+    // index tombstone.
+    assert!(db
+        .runtime_index_outbox()
+        .read_after("agent-a", 0, 10)?
+        .is_empty());
+    Ok(())
+}

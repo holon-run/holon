@@ -947,6 +947,15 @@ impl AppStorage {
         return runtime_db.context_episodes().recent(limit);
     }
 
+    pub fn read_context_episode_by_id(
+        &self,
+        episode_id: &str,
+    ) -> Result<Option<ContextEpisodeRecord>> {
+        self.runtime_db
+            .context_episodes()
+            .by_id(self.current_agent_id()?.as_deref(), episode_id)
+    }
+
     pub fn read_recent_workspace_entries(&self, limit: usize) -> Result<Vec<WorkspaceEntry>> {
         let runtime_db = self.runtime_db.clone();
         return Ok(take_recent(
@@ -1442,6 +1451,10 @@ pub(crate) fn test_system_work_wait(
         triggered_at: None,
     }
 }
+
+#[cfg(holon_lib_test_shard = "d")]
+#[cfg(test)]
+mod tool_execution_index_tests;
 
 #[cfg(holon_lib_test_shard = "d")]
 #[cfg(test)]
@@ -2736,9 +2749,10 @@ mod tests {
             .runtime_index_outbox()
             .read_after("default", 0, 10)
             .unwrap();
-        assert!(changes
-            .iter()
-            .any(|change| change.source_kind == "tool_command_receipt"));
+        assert!(
+            changes.is_empty(),
+            "tool executions are not memory index sources: {changes:?}"
+        );
         assert!(
             !storage
                 .shared_indexes_dir()

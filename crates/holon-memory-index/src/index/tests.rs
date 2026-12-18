@@ -4,6 +4,8 @@ use std::fs;
 use std::sync::{mpsc, Barrier};
 use tempfile::tempdir;
 
+mod non_memory_kinds;
+
 #[test]
 fn outbox_cursor_failure_rolls_back_the_document_and_source_state() -> Result<()> {
     let directory = tempdir()?;

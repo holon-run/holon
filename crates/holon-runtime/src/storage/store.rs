@@ -221,20 +221,19 @@ impl RuntimeStore {
         self.runtime_db.timers().upsert(timer)
     }
 
+    /// Tool executions are not memory index sources: `MemoryGet` resolves
+    /// `tool_execution:` refs directly from the canonical record.
     pub fn commit_tool_execution_evidence(
         &self,
         record: &ToolExecutionRecord,
     ) -> Result<ToolExecutionRecord> {
-        let changes = self.index_outbox.changes_for_tool_execution(record);
         self.runtime_db
             .evidence()
-            .append_tool_execution_with_index_changes_committed(record, &changes)
+            .append_tool_execution_committed(record)
     }
 
     pub fn append_tool_execution(&self, record: &ToolExecutionRecord) -> Result<()> {
-        let record = self.commit_tool_execution_evidence(record)?;
-        self.index_outbox
-            .enqueue_tool_execution_best_effort(&record)
+        self.commit_tool_execution_evidence(record).map(|_| ())
     }
 
     pub fn commit_turn_record(
@@ -393,22 +392,12 @@ impl RuntimeStore {
         );
         match write {
             Write::Transcript(record) => Prepared::transcript(scope, nonce, at, record),
-            Write::Tool(record) => {
-                let changes = if record.status == crate::types::ToolExecutionStatus::Pending {
-                    Vec::new()
-                } else {
-                    self.index_outbox.changes_for_tool_execution(&record)
-                };
-                Prepared::tool(scope, nonce, at, record, changes)
-            }
+            Write::Tool(record) => Prepared::tool(scope, nonce, at, record, Vec::new()),
             Write::ToolResult {
                 record,
                 event,
                 barrier,
-            } => {
-                let changes = self.index_outbox.changes_for_tool_execution(&record);
-                Prepared::tool_result(scope, nonce, at, record, changes, event, barrier)
-            }
+            } => Prepared::tool_result(scope, nonce, at, record, Vec::new(), event, barrier),
             Write::BriefCreated { brief, event } => {
                 anyhow::ensure!(
                     self.agent_id.as_deref() == Some(scope.agent_id.as_str()),
