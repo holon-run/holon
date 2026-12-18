@@ -2811,6 +2811,8 @@ pub(crate) struct AcpResidentSession {
     model_info: holon_acp::SessionInfo,
     accepted_model: Option<String>,
     model_attempt: Option<super::acp_model::ModelAttempt>,
+    harness_default_thinking_level: Option<String>,
+    session_thinking_modified: bool,
     thinking_attempt: Option<super::acp_model::ThinkingAttempt>,
     pub(crate) last_used: tokio::time::Instant,
 }
@@ -3316,6 +3318,7 @@ impl super::RuntimeHandle {
         gate: Arc<AcpPermissionGate>,
         control_env: &AcpControlEnv,
         cache_key: Option<super::acp_model::AcpModelCacheKey>,
+        has_thinking_request: bool,
     ) -> Result<AcpSessionAcquire> {
         let (bound_execution_root, bound_additional_dirs) = execution_binding(execution);
         if let Some(resident) = self.inner.acp_session.lock().await.take() {
@@ -3332,8 +3335,16 @@ impl super::RuntimeHandle {
                 && resident.bound_disable_telemetry == profile.disable_telemetry
                 && resident.bound_dangerously_skip_permissions
                     == profile.dangerously_skip_permissions
-                && (resident.model_info.has_thinking_level_advertisement()
-                    || resident.bound_thinking_level == profile.session_options.thinking_level)
+                && if resident.model_info.has_thinking_level_advertisement() {
+                    // Modern configOptions harnesses hot-switch thinking_level
+                    // in place and reset to the advertised default on clear;
+                    // only rebuild if a previous override cannot be reset.
+                    has_thinking_request
+                        || !resident.session_thinking_modified
+                        || resident.harness_default_thinking_level.is_some()
+                } else {
+                    resident.bound_thinking_level == profile.session_options.thinking_level
+                }
                 && resident.bound_mode == profile.session_options.mode
                 && resident.bound_sandbox == profile.sandbox
                 && resident.bound_log_file == profile.log_file
@@ -3741,6 +3752,8 @@ impl super::RuntimeHandle {
                 bound_control_env,
                 bound_cache_key,
                 stderr_tail,
+                harness_default_thinking_level: session.current_thinking_level().map(str::to_owned),
+                session_thinking_modified: false,
                 model_info: session,
                 accepted_model: None,
                 model_attempt: None,
@@ -3782,6 +3795,7 @@ impl super::RuntimeHandle {
                 .collect(),
             current_model: session.model_info.current_model_id().map(str::to_owned),
             attempt: session.model_attempt.clone(),
+            has_thinking_advertisement: session.model_info.has_thinking_level_advertisement(),
             thinking_choices: session
                 .model_info
                 .thinking_level_choices()
@@ -3828,6 +3842,7 @@ impl super::RuntimeHandle {
 
         // Step 1: Select model FIRST so `session/set_config_option` refreshes
         // `configOptions` with the active model's actual `thought_level` options.
+        let previous_model = session.model_info.current_model_id().map(str::to_owned);
         if let Some(model) = model_request.model.as_deref() {
             let (attempt, failure) = if session.accepted_model.as_deref() == Some(model)
                 && session.model_info.current_model_id().is_none()
@@ -3872,48 +3887,110 @@ impl super::RuntimeHandle {
                 self.record_live_acp_model(session).await?;
                 return Err(error);
             }
+            if session.model_info.current_model_id().map(str::to_owned) != previous_model {
+                session.harness_default_thinking_level = session
+                    .model_info
+                    .current_thinking_level()
+                    .map(str::to_owned);
+                session.session_thinking_modified = false;
+            }
         } else {
             session.model_attempt = None;
         }
 
         // Step 2: Apply thinking level SECOND against the refreshed `configOptions`.
-        let thinking_failure =
-            if let Some(requested_thinking) = thinking_request.thinking_level.as_deref() {
-                if session.model_info.has_thinking_level_advertisement() {
-                    let (attempt, failure) = match session
+        let thinking_failure = if let Some(requested_thinking) =
+            thinking_request.thinking_level.as_deref()
+        {
+            if session.model_info.has_thinking_level_advertisement() {
+                let before_thinking = session
+                    .model_info
+                    .current_thinking_level()
+                    .map(str::to_owned);
+                let (attempt, failure) = match session
+                    .client
+                    .select_session_thinking_level(&mut session.model_info, requested_thinking)
+                    .await
+                {
+                    Ok(SessionModelSelection::Confirmed) => {
+                        let after_thinking = session
+                            .model_info
+                            .current_thinking_level()
+                            .map(str::to_owned);
+                        if after_thinking != before_thinking
+                            || after_thinking != session.harness_default_thinking_level
+                        {
+                            session.session_thinking_modified = true;
+                        }
+                        (AcpModelAttempt::Confirmed, None)
+                    }
+                    Ok(SessionModelSelection::Accepted) => {
+                        session.session_thinking_modified = true;
+                        (AcpModelAttempt::Accepted, None)
+                    }
+                    Err(error) => (
+                        AcpModelAttempt::Failed,
+                        Some(acp_session_error(
+                            profile,
+                            "ACP thinking level selection failed",
+                            error,
+                            session.stderr_tail.snapshot(),
+                        )),
+                    ),
+                };
+                session.thinking_attempt = Some((
+                    thinking_request,
+                    attempt,
+                    failure.as_ref().map(|e| format!("{e:#}")),
+                ));
+                failure
+            } else if holon_acp::ThinkingLevel::parse_wire_or_config(requested_thinking).is_some() {
+                // Legacy harness without `configOptions`: thinking level was
+                // sent via `session/new` / `session/resume` `_meta.thinkingLevel`.
+                session.thinking_attempt =
+                    Some((thinking_request, AcpModelAttempt::Accepted, None));
+                None
+            } else {
+                let error = anyhow!(
+                        "unknown ACP thinking_level `{requested_thinking}` for legacy harness `{}`; supported values: `low`, `medium`, `high`, `extra`, `max`",
+                        profile.spec.name
+                    );
+                session.thinking_attempt = Some((
+                    thinking_request,
+                    AcpModelAttempt::Failed,
+                    Some(format!("{error:#}")),
+                ));
+                Some(error)
+            }
+        } else {
+            session.thinking_attempt = None;
+            if session.model_info.has_thinking_level_advertisement()
+                && session.session_thinking_modified
+            {
+                if let Some(default_level) = session.harness_default_thinking_level.clone() {
+                    match session
                         .client
-                        .select_session_thinking_level(&mut session.model_info, requested_thinking)
+                        .select_session_thinking_level(&mut session.model_info, &default_level)
                         .await
                     {
-                        Ok(SessionModelSelection::Confirmed) => (AcpModelAttempt::Confirmed, None),
-                        Ok(SessionModelSelection::Accepted) => (AcpModelAttempt::Accepted, None),
-                        Err(error) => (
-                            AcpModelAttempt::Failed,
-                            Some(acp_session_error(
-                                profile,
-                                "ACP thinking level selection failed",
-                                error,
-                                session.stderr_tail.snapshot(),
-                            )),
-                        ),
-                    };
-                    session.thinking_attempt = Some((
-                        thinking_request,
-                        attempt,
-                        failure.as_ref().map(|e| format!("{e:#}")),
-                    ));
-                    failure
+                        Ok(_) => {
+                            session.session_thinking_modified = false;
+                            None
+                        }
+                        Err(error) => Some(acp_session_error(
+                            profile,
+                            "ACP thinking level reset failed",
+                            error,
+                            session.stderr_tail.snapshot(),
+                        )),
+                    }
                 } else {
-                    // Legacy harness without `configOptions`: thinking level was
-                    // sent via `session/new` / `session/resume` `_meta.thinkingLevel`.
-                    session.thinking_attempt =
-                        Some((thinking_request, AcpModelAttempt::Accepted, None));
                     None
                 }
             } else {
-                session.thinking_attempt = None;
                 None
-            };
+            }
+        };
 
         self.record_live_acp_model(session).await?;
         match thinking_failure {
@@ -4151,7 +4228,8 @@ impl super::RuntimeHandle {
             .profile(&binding.profile)
             .and_then(|profile| profile.thinking_level.clone());
         let request = raw_request.resolve_model(profile.session_options.model.take());
-        let thinking_request = raw_request.resolve_thinking(profile_thinking);
+        let thinking_request =
+            raw_request.resolve_thinking(profile_thinking, request.model.clone());
         profile.session_options.model.clone_from(&request.model);
         profile.session_options.thinking_level = thinking_request
             .thinking_level
@@ -4192,6 +4270,7 @@ impl super::RuntimeHandle {
             gate,
             &control_env,
             cache_key,
+            thinking_request.thinking_level.is_some(),
         ))
         .await?;
         let AcpSessionAcquire {

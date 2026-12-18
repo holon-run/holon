@@ -1918,6 +1918,108 @@ done
     assert_eq!(switched_orch["requested_model"], "gemini-pro-orchestrator");
     assert!(switched_orch.get("thinking_choices").is_none());
 
+    // 5. Refresh preserves previously learned per-model choices for models still advertised.
+    let refresh_again = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/control/agents/{target_b}/acp-model/refresh"))
+                .header(AUTHORIZATION, "Bearer secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refresh_again.status(), StatusCode::OK);
+    let orch_after_refresh = read_view(target_b).await;
+    assert!(
+        orch_after_refresh.get("thinking_choices").is_none(),
+        "refresh must preserve learned empty thinking_choices for Orchestrator"
+    );
+
+    // 6. Bare `{"action": "clear"}` clears only model (preserving backward-compat with origin/main),
+    //    while explicit `{"action": "clear", "target": "all"}` clears both.
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "set", "model_id": "gemini-4-neon", "thinking_level": "xhigh"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_acp(target_b, json!({"action": "clear"}), true, None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let after_bare_clear = read_view(target_b).await;
+    assert_eq!(after_bare_clear["requested_model"], Value::Null);
+    assert_eq!(after_bare_clear["requested_thinking_level"], "xhigh");
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "clear", "target": "all"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let after_clear_all = read_view(target_b).await;
+    assert_eq!(after_clear_all["requested_model"], Value::Null);
+    assert!(after_clear_all.get("requested_thinking_level").is_none());
+
+    // 7. Legacy harness (loaded runtime without thinking advertisement) re-selecting its
+    //    current model must NOT silently clear the user's saved thinking_level.
+    let legacy_agent = "acp-legacy-thinking-preserve";
+    host.append_agent_identity(&named_identity(legacy_agent))?;
+    let mut legacy_state = override_fixture_state(legacy_agent);
+    legacy_state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+    legacy_state.execution_driver.harness_profile = Some("antigravity".into());
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&legacy_state)?;
+    let legacy_runtime = host.get_operator_agent(legacy_agent).await?;
+    legacy_runtime.set_acp_live_model_for_test(
+        Some("legacy-model".into()),
+        vec![holon_domain::AcpModelChoice {
+            id: "legacy-model".into(),
+            name: "Legacy Model".into(),
+        }],
+    );
+    assert_eq!(
+        post_acp(
+            legacy_agent,
+            json!({"action": "set", "thinking_level": "high"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_acp(
+            legacy_agent,
+            json!({"action": "set", "model_id": "legacy-model"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let legacy_view = read_view(legacy_agent).await;
+    assert_eq!(legacy_view["requested_model"], "legacy-model");
+    assert_eq!(
+        legacy_view["requested_thinking_level"], "high",
+        "re-selecting current model on a legacy harness without configOptions must keep thinking_level"
+    );
+
     host.shutdown().await?;
     Ok(())
 }

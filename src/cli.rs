@@ -2700,7 +2700,7 @@ pub enum AgentAcpModelCommands {
     /// Clear ACP model and/or thinking level overrides for an agent
     Clear {
         agent_id: Option<String>,
-        /// Which ACP override to clear (defaults to `all`)
+        /// Which ACP override to clear (defaults to `model`)
         #[arg(long, value_enum)]
         target: Option<AcpModelClearTargetArg>,
     },

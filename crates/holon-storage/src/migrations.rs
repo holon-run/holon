@@ -941,6 +941,53 @@ CREATE UNIQUE INDEX idx_scheduler_activations_recovery_admission_fence
     result
 }
 
+fn migrate_acp_thinking_level_support(
+    connection: &mut Connection,
+    migration: &Migration,
+) -> Result<()> {
+    let transaction = begin_migration_transaction(connection)?;
+    apply_acp_thinking_level_support_transaction(&transaction, migration)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn apply_acp_thinking_level_support_transaction(
+    transaction: &Transaction<'_>,
+    migration: &Migration,
+) -> Result<()> {
+    if table_exists_internal(transaction, "acp_model_requests")? {
+        let columns = transaction
+            .prepare("PRAGMA table_info(acp_model_requests)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !columns.iter().any(|column| column == "thinking_level") {
+            transaction
+                .execute_batch("ALTER TABLE acp_model_requests ADD COLUMN thinking_level TEXT;")?;
+        }
+        if !columns.iter().any(|column| column == "thinking_revision") {
+            transaction.execute_batch(
+                "ALTER TABLE acp_model_requests ADD COLUMN thinking_revision INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+    }
+    if table_exists_internal(transaction, "acp_profile_model_choices")? {
+        let columns = transaction
+            .prepare("PRAGMA table_info(acp_profile_model_choices)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !columns
+            .iter()
+            .any(|column| column == "thinking_choices_json")
+        {
+            transaction.execute_batch(
+                "ALTER TABLE acp_profile_model_choices ADD COLUMN thinking_choices_json TEXT;",
+            )?;
+        }
+    }
+    record_migration(transaction, migration)?;
+    Ok(())
+}
+
 fn migrate_wait_trigger_identity(connection: &mut Connection, migration: &Migration) -> Result<()> {
     let transaction = begin_migration_transaction(connection)?;
     apply_wait_trigger_identity_transaction(&transaction, migration)?;
@@ -5826,6 +5873,9 @@ fn apply_migration_observed(
         }
         if migration.name == "agent_template_remote_source_retry_deadline" {
             return migrate_agent_template_remote_source_retry_deadline(connection, migration);
+        }
+        if migration.name == "acp_thinking_level_support" {
+            return migrate_acp_thinking_level_support(connection, migration);
         }
 
         let transaction = begin_migration_transaction(connection)?;

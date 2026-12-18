@@ -12155,11 +12155,23 @@ export interface components {
                         /** @enum {string|null} */
                         choices_source?: "live" | "cached" | null;
                         current_model?: string | null;
+                        current_thinking_level?: string | null;
                         failure?: string | null;
                         last_confirmed_model?: string | null;
+                        last_confirmed_thinking_level?: string | null;
                         requested_model?: string | null;
+                        requested_thinking_level?: string | null;
                         /** @enum {string} */
                         source: "agent" | "profile" | "harness";
+                        /** @enum {string|null} */
+                        thinking_attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        thinking_choices?: {
+                            name: string;
+                            value: string;
+                        }[];
+                        thinking_failure?: string | null;
+                        /** @enum {string|null} */
+                        thinking_source?: "agent" | "profile" | "harness" | null;
                     } | null;
                     kind: string;
                     native?: {
@@ -13308,12 +13320,12 @@ export interface components {
             ok: boolean;
             user_id: string;
         };
-        SetAgentAcpModelRequest: {
+        SetAgentAcpModelRequest: ({
             /** @enum {string} */
             action: "set";
             model_id?: string;
             thinking_level?: string;
-        } | {
+        } | unknown | unknown) | {
             /** @enum {string} */
             action: "clear";
             /** @enum {string} */

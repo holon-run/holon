@@ -972,26 +972,14 @@ impl RuntimeHost {
                 .await?
                 {
                     crate::runtime::acp_model::AcpModelProbeObservation::Advertised(probe) => {
-                        let mut thinking =
-                            crate::runtime::acp_model::CachedAcpThinkingChoices::default();
-                        if probe.has_thinking_advertisement {
-                            thinking.default_choices = probe.thinking_choices.clone();
-                            if let Some(model_id) = probe.current_model.as_deref() {
-                                thinking
-                                    .by_model
-                                    .insert(model_id.to_owned(), probe.thinking_choices.clone());
-                            }
-                        }
+                        let models = probe.models.clone();
+                        let thinking_choices = probe.thinking_choices.clone();
                         runtime_db
-                            .save_acp_profile_choices_replace(
-                                probe_key,
-                                probe.models.clone(),
-                                thinking,
-                            )
+                            .save_acp_profile_choices_refresh(probe_key, probe)
                             .await?;
                         Ok(crate::runtime::acp_model::RefreshFlightChoices {
-                            models: probe.models,
-                            thinking_choices: probe.thinking_choices,
+                            models,
+                            thinking_choices,
                         })
                     }
                     crate::runtime::acp_model::AcpModelProbeObservation::NotAdvertised => {

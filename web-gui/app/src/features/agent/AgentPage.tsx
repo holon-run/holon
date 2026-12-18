@@ -963,7 +963,7 @@ export function AgentPage({
   }
 
   async function handleSelectAcpModel(id: string | null) {
-    if (!onSetAcpModel || acpModelSaving) return;
+    if (!onSetAcpModel || acpModelSaving || acpThinkingSaving) return;
     if (id !== null && !acpModel?.choices.some((choice) => choice.id === id)) return;
     if (acpOverride && id !== null && id === acpSelectedId) {
       closeModelPickerAndFocusTrigger();
@@ -984,7 +984,7 @@ export function AgentPage({
   }
 
   async function handleSelectAcpThinkingLevel(nextValue: string) {
-    if (!onSetAcpThinkingLevel || acpThinkingSaving) return;
+    if (!onSetAcpThinkingLevel || acpThinkingSaving || acpModelSaving) return;
     const value = nextValue === ACP_THINKING_DEFAULT_VALUE ? null : nextValue;
     if (value !== null && !acpThinkingChoices.some((choice) => choice.value === value)) return;
     if (!acpThinkingOverride && value === null) return;
@@ -1388,7 +1388,7 @@ export function AgentPage({
                           selectedId={acpSelectedId}
                           defaultModelLabel={acpDefaultLabel}
                           running={Boolean(activeAgent.currentRunId)}
-                          disabled={!onSetAcpModel || acpModelSaving}
+                          disabled={!onSetAcpModel || acpModelSaving || acpThinkingSaving}
                           saveError={acpModelSaveError}
                           canRefresh={Boolean(acpModel?.can_refresh_choices && onRefreshAcpModels)}
                           refreshing={acpModelRefreshing}

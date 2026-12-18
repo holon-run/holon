@@ -432,29 +432,44 @@ async fn select_session_thinking_level_sends_set_config_option_and_verifies_echo
 
     let mut session: SessionInfo = serde_json::from_value(json!({
         "sessionId": "s-think",
-        "configOptions": [{
-            "id": "thought_level",
-            "name": "Thinking Level",
-            "category": "thought_level",
-            "type": "select",
-            "currentValue": "high",
-            "options": [
-                {"value": "low", "name": "Low"},
-                {"value": "medium", "name": "Medium"},
-                {"value": "high", "name": "High"},
-                {"value": "xhigh", "name": "Extra"}
-            ]
-        }]
+        "configOptions": [
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"}
+                ]
+            },
+            {
+                "id": "thought_level",
+                "name": "Thinking Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                    {"value": "xhigh", "name": "Extra"}
+                ]
+            }
+        ]
     }))
     .unwrap();
 
-    // Profile value "extra" maps to wire "xhigh" and confirms echo.
+    // Profile value "extra" maps to wire "xhigh" and confirms echo while preserving model choices
+    // even if the peer echoed only the updated `thought_level` option.
     let outcome = client
         .select_session_thinking_level(&mut session, "extra")
         .await
         .unwrap();
     assert_eq!(outcome, SessionModelSelection::Confirmed);
     assert_eq!(session.current_thinking_level(), Some("xhigh"));
+    assert_eq!(session.current_model_id(), Some("gemini-4-neon"));
+    assert_eq!(session.model_choices().len(), 1);
     assert_eq!(observed.lock().unwrap().len(), 1);
     assert_eq!(
         observed.lock().unwrap()[0],

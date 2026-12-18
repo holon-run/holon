@@ -602,7 +602,9 @@ impl SessionInfo {
             .and_then(Value::as_array_mut)
         {
             for option in options {
-                if option.get("category").and_then(Value::as_str) == Some("thought_level") {
+                if option.get("category").and_then(Value::as_str) == Some("thought_level")
+                    && option.get("type").and_then(Value::as_str) == Some("select")
+                {
                     if let Some(option) = option.as_object_mut() {
                         option.remove("currentValue");
                     }

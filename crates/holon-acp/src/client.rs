@@ -400,6 +400,7 @@ impl AcpClient {
             })
             .and_then(|option| option.get("currentValue")?.as_str())
             .map(str::to_owned);
+        let previous_model_option = crate::protocol::model_config_option(&session.extra).cloned();
         if let Some(options) = result
             .get("configOptions")
             .and_then(serde_json::Value::as_array)
@@ -417,6 +418,17 @@ impl AcpClient {
                             .entry("type")
                             .or_insert_with(|| serde_json::Value::String("select".into()));
                     }
+                }
+            }
+            // If a peer echoed only the updated `thought_level` option without
+            // re-sending the `model` option, preserve the existing model option.
+            let has_model_option = options.iter().any(|option| {
+                option.get("category").and_then(serde_json::Value::as_str) == Some("model")
+                    && option.get("type").and_then(serde_json::Value::as_str) == Some("select")
+            });
+            if !has_model_option {
+                if let Some(model_option) = previous_model_option {
+                    options.insert(0, model_option);
                 }
             }
             session.apply_config_options(options);

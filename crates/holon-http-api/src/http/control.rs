@@ -2775,6 +2775,7 @@ pub(super) async fn set_agent_acp_model(
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     use holon_runtime::runtime::{AcpModelFieldUpdate, AcpModelRequestPatch};
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let patch = match request {
         SetAgentAcpModelRequest::Set {
             model_id,
@@ -2817,7 +2818,7 @@ pub(super) async fn set_agent_acp_model(
             }
         }
         SetAgentAcpModelRequest::Clear { target } => {
-            match target.unwrap_or(AcpModelClearTarget::All) {
+            match target.unwrap_or(AcpModelClearTarget::Model) {
                 AcpModelClearTarget::All => AcpModelRequestPatch {
                     model: AcpModelFieldUpdate::Clear,
                     thinking_level: AcpModelFieldUpdate::Clear,
@@ -2853,6 +2854,7 @@ pub(super) async fn refresh_agent_acp_models(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let outcome = state
         .host
         .refresh_operator_acp_model_choices(&agent_id)

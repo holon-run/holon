@@ -579,6 +579,7 @@ async fn profile_model_cache_survives_idle_retirement_and_respects_live_empty_li
         choices: Vec::new(),
         current_model: None,
         attempt: None,
+        has_thinking_advertisement: false,
         thinking_choices: Vec::new(),
         current_thinking_level: None,
         thinking_attempt: None,
@@ -878,4 +879,113 @@ async fn run_acp_turn_selects_model_before_thinking_and_reports_cross_model_fail
     );
     assert_eq!(orch_view.current_thinking_level, None);
     assert_eq!(orch_view.last_confirmed_thinking_level, None);
+}
+
+#[tokio::test]
+async fn clearing_thinking_level_restores_harness_default_on_next_turn() {
+    use holon_domain::{AcpModelAttempt, AcpModelSource};
+
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    let exec = execution(workspace.path(), true);
+    let peer = install_test_peer(
+        &runtime,
+        peer_config(TestPeerModelBehavior::ModernWithThinking),
+    )
+    .await;
+
+    // Turn 1: Override thinking_level to "low" (harness default is "high").
+    save_model_and_thinking(&runtime, None, Some("low"));
+    turn(&runtime, &exec, "override low").await;
+    let view = model_view(&runtime).await;
+    assert_eq!(view.thinking_source, Some(AcpModelSource::Agent));
+    assert_eq!(view.current_thinking_level.as_deref(), Some("low"));
+    assert_eq!(view.thinking_attempt, Some(AcpModelAttempt::Confirmed));
+
+    // Turn 2: Clear thinking_level override -> next turn must actively restore
+    // harness default ("high") via session/set_config_option instead of keeping "low".
+    save_model_and_thinking(&runtime, None, None);
+    turn(&runtime, &exec, "clear back to harness default").await;
+    assert_eq!(
+        peer.handshakes(),
+        1,
+        "resetting to known harness default should happen in-place without process restart"
+    );
+    assert_eq!(
+        peer.config_option_calls(),
+        vec![
+            ("thought_level".into(), "low".into()),
+            ("thought_level".into(), "high".into()),
+        ]
+    );
+    let cleared = model_view(&runtime).await;
+    assert_eq!(cleared.requested_thinking_level, None);
+    assert_eq!(cleared.thinking_source, Some(AcpModelSource::Harness));
+    assert_eq!(cleared.thinking_attempt, None);
+    assert_eq!(cleared.current_thinking_level.as_deref(), Some("high"));
+    assert_eq!(
+        cleared.last_confirmed_thinking_level.as_deref(),
+        Some("high")
+    );
+}
+
+#[tokio::test]
+async fn model_switch_invalidates_prior_thinking_attempt_and_legacy_rejects_invalid_thinking() {
+    use holon_domain::AcpModelAttempt;
+
+    // 1. Switching model invalidates prior model's confirmed thinking_attempt until next turn.
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    let exec = execution(workspace.path(), true);
+    let _peer = install_test_peer(
+        &runtime,
+        peer_config(TestPeerModelBehavior::ModernWithThinking),
+    )
+    .await;
+    save_model_and_thinking(&runtime, Some("gemini-4-neon"), Some("high"));
+    turn(&runtime, &exec, "confirm high on neon").await;
+    assert_eq!(
+        model_view(&runtime).await.thinking_attempt,
+        Some(AcpModelAttempt::Confirmed)
+    );
+    save_model_and_thinking(&runtime, Some("claude-opus-5-5"), Some("high"));
+    assert_eq!(
+        model_view(&runtime).await.thinking_attempt,
+        Some(AcpModelAttempt::Pending),
+        "switching model must invalidate prior model's thinking_attempt before next turn"
+    );
+
+    // 2. Legacy harness without configOptions must fail unknown thinking_level instead of
+    //    silently reporting Accepted.
+    let (_home2, workspace2, runtime2) = acp_continuity_runtime();
+    let exec2 = execution(workspace2.path(), true);
+    let _legacy_peer =
+        install_test_peer(&runtime2, peer_config(TestPeerModelBehavior::Legacy)).await;
+    save_model_and_thinking(&runtime2, None, Some("bogus-tier"));
+    let metadata = AcpTurnMetadata::resolve(
+        Some("turn-legacy-invalid-thinking"),
+        0,
+        None,
+        None,
+        None,
+        crate::types::AuthorityClass::OperatorInstruction,
+    )
+    .unwrap();
+    let err = runtime2
+        .run_acp_turn(
+            "default",
+            "must fail invalid legacy thinking",
+            &[],
+            &exec2,
+            &antigravity_binding(),
+            &metadata,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("unknown thinking_level on legacy harness must fail")
+        .to_string();
+    assert!(err.contains("bogus-tier"), "{err}");
+    assert_eq!(
+        model_view(&runtime2).await.thinking_attempt,
+        Some(AcpModelAttempt::Failed)
+    );
 }

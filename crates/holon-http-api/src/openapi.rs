@@ -1185,6 +1185,10 @@ fn component_schemas() -> Map<String, Value> {
                         "thinking_level": {"type": "string", "minLength": 1}
                     },
                     "required": ["action"],
+                    "anyOf": [
+                        {"required": ["model_id"]},
+                        {"required": ["thinking_level"]}
+                    ],
                     "additionalProperties": false
                 },
                 {

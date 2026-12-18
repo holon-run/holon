@@ -27835,6 +27835,12 @@
                           "null"
                         ]
                       },
+                      "current_thinking_level": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "failure": {
                         "type": [
                           "string",
@@ -27847,7 +27853,19 @@
                           "null"
                         ]
                       },
+                      "last_confirmed_thinking_level": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "requested_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "requested_thinking_level": {
                         "type": [
                           "string",
                           "null"
@@ -27860,6 +27878,55 @@
                           "harness"
                         ],
                         "type": "string"
+                      },
+                      "thinking_attempt": {
+                        "enum": [
+                          "pending",
+                          "accepted",
+                          "confirmed",
+                          "failed",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "thinking_choices": {
+                        "items": {
+                          "properties": {
+                            "name": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "value",
+                            "name"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "thinking_failure": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "thinking_source": {
+                        "enum": [
+                          "agent",
+                          "profile",
+                          "harness",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       }
                     },
                     "required": [
@@ -31593,6 +31660,18 @@
         "oneOf": [
           {
             "additionalProperties": false,
+            "anyOf": [
+              {
+                "required": [
+                  "model_id"
+                ]
+              },
+              {
+                "required": [
+                  "thinking_level"
+                ]
+              }
+            ],
             "properties": {
               "action": {
                 "enum": [

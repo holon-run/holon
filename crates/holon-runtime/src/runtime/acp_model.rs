@@ -576,6 +576,78 @@ impl RuntimeDb {
             .await
     }
 
+    pub(crate) async fn save_acp_profile_choices_refresh(
+        &self,
+        key: AcpModelCacheKey,
+        probe: AcpProbeChoices,
+    ) -> Result<()> {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || {
+            db.transaction(|tx| {
+                let existing = read_cached_choices(tx, &key)?;
+                let mut thinking = existing
+                    .as_ref()
+                    .map(|c| c.thinking.clone())
+                    .unwrap_or_default();
+                if probe.has_thinking_advertisement {
+                    thinking.default_choices = probe.thinking_choices.clone();
+                    if let Some(model_id) = probe.current_model.as_deref() {
+                        thinking
+                            .by_model
+                            .insert(model_id.to_owned(), probe.thinking_choices.clone());
+                    }
+                    // Retain learned per-model thinking choices for models still
+                    // advertised by the refreshed harness; drop removed models.
+                    if probe.models.is_empty() {
+                        thinking.by_model.clear();
+                    } else {
+                        thinking
+                            .by_model
+                            .retain(|model_id, _| probe.models.iter().any(|m| m.id == *model_id));
+                    }
+                } else {
+                    thinking = CachedAcpThinkingChoices::default();
+                }
+
+                if probe.models.is_empty() && thinking.is_empty() {
+                    tx.execute(
+                        "DELETE FROM acp_profile_model_choices
+                         WHERE profile_name = ?1 AND config_fingerprint = ?2",
+                        params![key.profile_name, key.config_fingerprint],
+                    )?;
+                } else {
+                    let choices_json = serde_json::to_string(&probe.models)?;
+                    let thinking_json = if thinking.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::to_string(&thinking)?)
+                    };
+                    let observed_at =
+                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    tx.execute(
+                        "INSERT INTO acp_profile_model_choices
+                            (profile_name, config_fingerprint, choices_json, thinking_choices_json, observed_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(profile_name, config_fingerprint) DO UPDATE SET
+                            choices_json = excluded.choices_json,
+                            thinking_choices_json = excluded.thinking_choices_json,
+                            observed_at = excluded.observed_at",
+                        params![
+                            key.profile_name,
+                            key.config_fingerprint,
+                            choices_json,
+                            thinking_json,
+                            observed_at
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .context("join ACP profile refresh choices write")?
+    }
+
     pub(crate) async fn save_acp_profile_choices_replace(
         &self,
         key: AcpModelCacheKey,
@@ -840,6 +912,7 @@ pub(crate) struct EffectiveModelRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EffectiveThinkingRequest {
     revision: i64,
+    model: Option<String>,
     pub(crate) thinking_level: Option<String>,
     pub(crate) source: AcpModelSource,
 }
@@ -864,7 +937,11 @@ impl ModelRequest {
         }
     }
 
-    pub(crate) fn resolve_thinking(&self, profile: Option<String>) -> EffectiveThinkingRequest {
+    pub(crate) fn resolve_thinking(
+        &self,
+        profile: Option<String>,
+        effective_model: Option<String>,
+    ) -> EffectiveThinkingRequest {
         let source = if self.thinking_level.is_some() {
             AcpModelSource::Agent
         } else if profile.is_some() {
@@ -874,6 +951,7 @@ impl ModelRequest {
         };
         EffectiveThinkingRequest {
             revision: self.thinking_revision,
+            model: effective_model,
             thinking_level: self.thinking_level.clone().or(profile),
             source,
         }
@@ -884,6 +962,7 @@ pub(crate) struct LiveAcpModel {
     pub(crate) choices: Vec<AcpModelChoice>,
     pub(crate) current_model: Option<String>,
     pub(crate) attempt: Option<ModelAttempt>,
+    pub(crate) has_thinking_advertisement: bool,
     pub(crate) thinking_choices: Vec<AcpThinkingChoice>,
     pub(crate) current_thinking_level: Option<String>,
     pub(crate) thinking_attempt: Option<ThinkingAttempt>,
@@ -908,7 +987,7 @@ pub(crate) fn build_model_view(
     let profile_model = profile_cfg.and_then(|profile| profile.model.clone());
     let profile_thinking = profile_cfg.and_then(|profile| profile.thinking_level.clone());
     let model_request = request.resolve_model(profile_model);
-    let thinking_request = request.resolve_thinking(profile_thinking);
+    let thinking_request = request.resolve_thinking(profile_thinking, model_request.model.clone());
     let matching_attempt = live
         .and_then(|live| live.attempt.as_ref())
         .filter(|(attempted, _, _)| attempted == &model_request);
@@ -1010,7 +1089,20 @@ impl RuntimeHandle {
         current_model: Option<String>,
         choices: Vec<AcpModelChoice>,
     ) {
-        self.set_acp_live_model_and_thinking_for_test(current_model, choices, None, Vec::new());
+        let mut live = self
+            .inner
+            .acp_model_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *live = Some(LiveAcpModel {
+            current_model,
+            choices,
+            attempt: None,
+            has_thinking_advertisement: false,
+            thinking_choices: Vec::new(),
+            current_thinking_level: None,
+            thinking_attempt: None,
+        });
     }
 
     #[cfg(any(test, feature = "http-test-support"))]
@@ -1030,6 +1122,7 @@ impl RuntimeHandle {
             current_model,
             choices,
             attempt: None,
+            has_thinking_advertisement: true,
             thinking_choices,
             current_thinking_level,
             thinking_attempt: None,
@@ -1046,7 +1139,9 @@ impl RuntimeHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         live.as_ref()
-            .filter(|live| live.current_model.as_deref() == Some(model_id))
+            .filter(|live| {
+                live.has_thinking_advertisement && live.current_model.as_deref() == Some(model_id)
+            })
             .map(|live| live.thinking_choices.clone())
     }
 

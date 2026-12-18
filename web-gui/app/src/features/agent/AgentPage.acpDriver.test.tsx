@@ -415,4 +415,65 @@ describe("AgentPage ACP execution driver composer gating", () => {
     );
     expect(thinkingBtn()).toBeNull();
   });
+
+  it("shows thinking save failure feedback and disables thinking button while saving", async () => {
+    let resolveSave!: () => void;
+    let rejectFirst = true;
+    const saveThinking = vi.fn((_level: string | null) => {
+      if (rejectFirst) {
+        rejectFirst = false;
+        return Promise.reject(new Error("network down"));
+      }
+      return new Promise<void>((resolve) => {
+        resolveSave = resolve;
+      });
+    });
+    const fourTiers = [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+      { value: "xhigh", name: "Extra" },
+    ];
+    await render(
+      {
+        ...acpAgent,
+        acpModel: {
+          source: "harness",
+          choices,
+          current_model: "alpha",
+          thinking_source: "harness",
+          current_thinking_level: "high",
+          thinking_choices: fourTiers,
+        },
+      },
+      vi.fn(async () => {}),
+      undefined,
+      saveThinking,
+    );
+
+    const thinkingBtn = () => host.querySelector<HTMLButtonElement>(".thinking-button")!;
+    const openThinking = () => act(async () => thinkingBtn().click());
+
+    // First click fails -> displays failure message inside popover and keeps default state.
+    await openThinking();
+    await act(async () => {
+      host.querySelectorAll<HTMLButtonElement>(".thinking-popover .reasoning-options button")[1].click();
+    });
+    expect(thinkingBtn().classList.contains("is-override")).toBe(false);
+    await openThinking();
+    expect(host.querySelector(".thinking-popover .composer-option-description")?.textContent)
+      .toContain("Couldn't save the thinking level");
+
+    // Second click stays in-flight -> button is disabled until promise resolves.
+    await act(async () => {
+      host.querySelectorAll<HTMLButtonElement>(".thinking-popover .reasoning-options button")[4].click();
+    });
+    expect(thinkingBtn().disabled).toBe(true);
+    await act(async () => {
+      resolveSave();
+    });
+    expect(thinkingBtn().disabled).toBe(false);
+    expect(thinkingBtn().classList.contains("is-override")).toBe(true);
+    expect(thinkingBtn().textContent).toBe("Extra");
+  });
 });
