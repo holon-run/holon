@@ -254,7 +254,12 @@ impl RuntimeHost {
                     identity.incarnation,
                     cache_key.as_ref(),
                 )?;
-                let last_confirmed = projection.acp_last_confirmed_model().map(str::to_owned);
+                let last_confirmed = crate::runtime::acp_model::LastConfirmedAcpState {
+                    model: projection.acp_last_confirmed_model().map(str::to_owned),
+                    thinking_level: projection
+                        .acp_last_confirmed_thinking_level()
+                        .map(str::to_owned),
+                };
                 Some(if let Some(runtime) = runtime.as_ref() {
                     runtime.live_acp_model_view(
                         projection.execution_driver(),

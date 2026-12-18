@@ -16,8 +16,8 @@ use crate::harness::KnownAuthMethod;
 use crate::protocol::{
     AgentCapabilities, AuthMethod, AuthenticateRequest, AuthenticateResponse, InitializeParams,
     InitializeResult, PromptParams, PromptResult, SessionInfo, SessionLoadParams,
-    SessionModelChoice, SessionNewParams, SessionNotification, SessionResumeParams, SessionUpdate,
-    ACP_PROTOCOL_VERSION,
+    SessionModelChoice, SessionNewParams, SessionNotification, SessionResumeParams,
+    SessionThinkingChoice, SessionUpdate, ACP_PROTOCOL_VERSION,
 };
 
 /// How long a cancelled turn may take to settle in-flight peer updates.
@@ -339,6 +339,92 @@ impl AcpClient {
         )
     }
 
+    /// Confirm a requested thinking level from the session's `configOptions`
+    /// advertisement, or select it in-place via `session/set_config_option`.
+    ///
+    /// Maps profile config value `"extra"` to ACP wire `"xhigh"` (and vice
+    /// versa if a harness advertises `"extra"`). Only applies when the session
+    /// advertises a `category == "thought_level"` config option; legacy
+    /// harnesses without `configOptions` continue to use `session/new` `_meta`.
+    pub async fn select_session_thinking_level(
+        &self,
+        session: &mut SessionInfo,
+        requested: &str,
+    ) -> Result<SessionModelSelection, AcpError> {
+        let Some(config_id) = session.thought_level_config_id().map(str::to_owned) else {
+            return Err(AcpError::protocol(
+                if session.has_thinking_level_advertisement() {
+                    format!(
+                        "harness does not expose a `thought_level` config option for the current model (requested `{requested}`)"
+                    )
+                } else {
+                    format!(
+                        "harness does not advertise `configOptions` for thinking level selection (requested `{requested}`)"
+                    )
+                },
+            ));
+        };
+        let advertised_before = session.thinking_level_choices();
+        let wire_value = resolve_thinking_level_wire_value(requested, &advertised_before);
+        if session.current_thinking_level() == Some(wire_value.as_str()) {
+            return Ok(SessionModelSelection::Confirmed);
+        }
+        self.require_handshake().await?;
+        let session_id = session.session_id.clone();
+        let timeout = Some(
+            self.request_timeout
+                .unwrap_or(DEFAULT_MODEL_SELECTION_TIMEOUT),
+        );
+        // A timeout or missing echo is not evidence that the peer kept the old selection.
+        session.forget_current_thinking_level();
+        let result = self
+            .connection
+            .request_with_timeout(
+                "session/set_config_option",
+                serde_json::json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": wire_value,
+                }),
+                Some(&session_id),
+                timeout,
+            )
+            .await?;
+        let current = result
+            .get("configOptions")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|options| {
+                options.iter().find(|option| {
+                    option.get("id").and_then(serde_json::Value::as_str) == Some(config_id.as_str())
+                })
+            })
+            .and_then(|option| option.get("currentValue")?.as_str())
+            .map(str::to_owned);
+        if let Some(options) = result
+            .get("configOptions")
+            .and_then(serde_json::Value::as_array)
+        {
+            let mut options = options.clone();
+            for option in &mut options {
+                if let Some(fields) = option.as_object_mut() {
+                    if fields.get("id").and_then(serde_json::Value::as_str)
+                        == Some(config_id.as_str())
+                    {
+                        fields
+                            .entry("category")
+                            .or_insert_with(|| serde_json::Value::String("thought_level".into()));
+                        fields
+                            .entry("type")
+                            .or_insert_with(|| serde_json::Value::String("select".into()));
+                    }
+                }
+            }
+            session.apply_config_options(options);
+        }
+        let choices = session.thinking_level_choices();
+        confirm_thinking_level(requested, &wire_value, current.as_deref(), &choices)
+    }
+
     /// Drain replayed `session/update` notifications produced by
     /// `session/load` before the next live prompt begins.
     pub async fn drain_session_updates(&self, session_id: &str) -> usize {
@@ -600,6 +686,79 @@ pub(crate) fn confirm_model(
             )
         }
         None => format!("harness did not confirm the selected model `{requested}`"),
+    };
+    Err(AcpError::protocol(format!("{outcome}. {advertised}")))
+}
+
+/// Map a requested thinking level (from profile config or operator override)
+/// to the wire value expected by the harness's `thought_level` config option.
+///
+/// Adapts between Holon profile config's `"extra"` and ACP wire's `"xhigh"`.
+pub fn resolve_thinking_level_wire_value(
+    requested: &str,
+    choices: &[SessionThinkingChoice],
+) -> String {
+    if let Some(exact) = choices.iter().find(|choice| choice.value == requested) {
+        return exact.value.clone();
+    }
+    if requested.eq_ignore_ascii_case("extra") {
+        if let Some(xhigh) = choices
+            .iter()
+            .find(|choice| choice.value.eq_ignore_ascii_case("xhigh"))
+        {
+            return xhigh.value.clone();
+        }
+    }
+    if requested.eq_ignore_ascii_case("xhigh") {
+        if let Some(extra) = choices
+            .iter()
+            .find(|choice| choice.value.eq_ignore_ascii_case("extra"))
+        {
+            return extra.value.clone();
+        }
+    }
+    if let Some(ci) = choices
+        .iter()
+        .find(|choice| choice.value.eq_ignore_ascii_case(requested))
+    {
+        return ci.value.clone();
+    }
+    if requested.eq_ignore_ascii_case("extra") {
+        return "xhigh".to_owned();
+    }
+    requested.to_owned()
+}
+
+/// Resolve the harness echo after a thinking-level selection.
+pub(crate) fn confirm_thinking_level(
+    requested: &str,
+    wire_value: &str,
+    current: Option<&str>,
+    choices: &[SessionThinkingChoice],
+) -> Result<SessionModelSelection, AcpError> {
+    let advertised = if choices.is_empty() {
+        "The harness advertised no thinking level choices for the current model.".to_owned()
+    } else {
+        format!(
+            "Harness-advertised thinking levels: {}.",
+            choices
+                .iter()
+                .map(|choice| format!("`{}`", choice.value))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let requested_label = if requested == wire_value {
+        format!("`{requested}`")
+    } else {
+        format!("`{requested}` (wire `{wire_value}`)")
+    };
+    let outcome = match current {
+        Some(current) if current == wire_value => return Ok(SessionModelSelection::Confirmed),
+        Some(current) => format!(
+            "harness still reports thinking level `{current}` after selection (requested {requested_label})"
+        ),
+        None => format!("harness did not confirm the selected thinking level {requested_label}"),
     };
     Err(AcpError::protocol(format!("{outcome}. {advertised}")))
 }

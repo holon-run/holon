@@ -11,13 +11,14 @@ interface ComposerOptionPickerProps {
   value: string;
   options: { value: string; label: string }[];
   description?: string;
+  isOverride?: boolean;
   disabled: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onChange: (value: string) => void;
 }
 
-export function ComposerOptionPicker({ kind, title, label, triggerLabel, icon, value, options, description, disabled, open, onOpenChange, onChange }: ComposerOptionPickerProps) {
+export function ComposerOptionPicker({ kind, title, label, triggerLabel, icon, value, options, description, isOverride = false, disabled, open, onOpenChange, onChange }: ComposerOptionPickerProps) {
   const pickerRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
 
@@ -51,7 +52,7 @@ export function ComposerOptionPicker({ kind, title, label, triggerLabel, icon, v
       }}
     >
       <Button
-        className={`composer-option-button ${kind}-button`}
+        className={`composer-option-button ${kind}-button${isOverride ? " is-override" : ""}`}
         type="button"
         variant="ghost"
         aria-haspopup="dialog"
@@ -61,6 +62,7 @@ export function ComposerOptionPicker({ kind, title, label, triggerLabel, icon, v
         disabled={disabled}
         onClick={() => onOpenChange(!open)}
       >
+        {isOverride ? <span className="model-override-dot" aria-hidden="true" /> : null}
         {icon}
         <small>{label}</small>
       </Button>

@@ -270,3 +270,242 @@ fn failed_authenticate_stays_an_authentication_failure() {
         AcpError::Timeout { .. }
     ));
 }
+
+fn thinking_choice(value: &str, name: &str) -> SessionThinkingChoice {
+    SessionThinkingChoice {
+        value: value.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+#[test]
+fn resolves_extra_and_xhigh_thinking_level_aliases() {
+    let agy_choices = vec![
+        thinking_choice("low", "Low"),
+        thinking_choice("medium", "Medium"),
+        thinking_choice("high", "High"),
+        thinking_choice("xhigh", "Extra"),
+    ];
+    assert_eq!(
+        resolve_thinking_level_wire_value("extra", &agy_choices),
+        "xhigh"
+    );
+    assert_eq!(
+        resolve_thinking_level_wire_value("Extra", &agy_choices),
+        "xhigh"
+    );
+    assert_eq!(
+        resolve_thinking_level_wire_value("xhigh", &agy_choices),
+        "xhigh"
+    );
+    assert_eq!(
+        resolve_thinking_level_wire_value("High", &agy_choices),
+        "high"
+    );
+
+    let extra_choices = vec![
+        thinking_choice("low", "Low"),
+        thinking_choice("extra", "Extra"),
+    ];
+    assert_eq!(
+        resolve_thinking_level_wire_value("xhigh", &extra_choices),
+        "extra"
+    );
+
+    // Three-tier model without xhigh still canonicalizes profile "extra" to wire "xhigh".
+    let three_tier = vec![
+        thinking_choice("low", "Low"),
+        thinking_choice("medium", "Medium"),
+        thinking_choice("high", "High"),
+    ];
+    assert_eq!(
+        resolve_thinking_level_wire_value("extra", &three_tier),
+        "xhigh"
+    );
+}
+
+#[test]
+fn thinking_level_confirmation_reports_advertised_choices_on_mismatch() {
+    let choices = vec![
+        thinking_choice("low", "Low"),
+        thinking_choice("medium", "Medium"),
+        thinking_choice("high", "High"),
+    ];
+    assert_eq!(
+        confirm_thinking_level("high", "high", Some("high"), &choices).unwrap(),
+        SessionModelSelection::Confirmed
+    );
+    let err = confirm_thinking_level("extra", "xhigh", Some("high"), &choices)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("thinking level `high`"), "{err}");
+    assert!(err.contains("requested `extra` (wire `xhigh`)"), "{err}");
+    assert!(err.contains("`low`, `medium`, `high`"), "{err}");
+
+    let missing = confirm_thinking_level("xhigh", "xhigh", None, &[])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing.contains("did not confirm the selected thinking level `xhigh`"),
+        "{missing}"
+    );
+    assert!(
+        missing.contains("advertised no thinking level choices"),
+        "{missing}"
+    );
+}
+
+#[tokio::test]
+async fn select_session_thinking_level_sends_set_config_option_and_verifies_echo() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (server_read, mut server_write) = tokio::io::split(server_io);
+    let observed = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let observed_server = Arc::clone(&observed);
+
+    let server = tokio::spawn(async move {
+        let mut lines = BufReader::new(server_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let id = req["id"].clone();
+            let method = req["method"].as_str().unwrap_or("");
+            let result = match method {
+                "initialize" => json!({
+                    "protocolVersion": 1,
+                    "agentCapabilities": {}
+                }),
+                "session/set_config_option" => {
+                    observed_server.lock().unwrap().push(req["params"].clone());
+                    let requested_value = req["params"]["value"].as_str().unwrap_or("");
+                    if requested_value == "unsupported" {
+                        json!({
+                            "configOptions": [{
+                                "id": "thought_level",
+                                "name": "Thinking Level",
+                                "category": "thought_level",
+                                "type": "select",
+                                "currentValue": "xhigh",
+                                "options": [
+                                    {"value": "low", "name": "Low"},
+                                    {"value": "medium", "name": "Medium"},
+                                    {"value": "high", "name": "High"},
+                                    {"value": "xhigh", "name": "Extra"}
+                                ]
+                            }]
+                        })
+                    } else {
+                        json!({
+                            "configOptions": [{
+                                "id": "thought_level",
+                                "name": "Thinking Level",
+                                "type": "select",
+                                "currentValue": requested_value,
+                                "options": [
+                                    {"value": "low", "name": "Low"},
+                                    {"value": "medium", "name": "Medium"},
+                                    {"value": "high", "name": "High"},
+                                    {"value": "xhigh", "name": "Extra"}
+                                ]
+                            }]
+                        })
+                    }
+                }
+                _ => json!({}),
+            };
+            let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+            server_write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            server_write.flush().await.unwrap();
+        }
+    });
+
+    let client = AcpClient::from_split(client_read, client_write, Arc::new(DenyAllHandler));
+    client
+        .initialize(InitializeParams::new(Default::default()))
+        .await
+        .unwrap();
+
+    let mut session: SessionInfo = serde_json::from_value(json!({
+        "sessionId": "s-think",
+        "configOptions": [{
+            "id": "thought_level",
+            "name": "Thinking Level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "high",
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+                {"value": "xhigh", "name": "Extra"}
+            ]
+        }]
+    }))
+    .unwrap();
+
+    // Profile value "extra" maps to wire "xhigh" and confirms echo.
+    let outcome = client
+        .select_session_thinking_level(&mut session, "extra")
+        .await
+        .unwrap();
+    assert_eq!(outcome, SessionModelSelection::Confirmed);
+    assert_eq!(session.current_thinking_level(), Some("xhigh"));
+    assert_eq!(observed.lock().unwrap().len(), 1);
+    assert_eq!(
+        observed.lock().unwrap()[0],
+        json!({"sessionId": "s-think", "configId": "thought_level", "value": "xhigh"})
+    );
+
+    // Re-requesting the current level (via either wire value or alias) is an idempotent no-op.
+    assert_eq!(
+        client
+            .select_session_thinking_level(&mut session, "xhigh")
+            .await
+            .unwrap(),
+        SessionModelSelection::Confirmed
+    );
+    assert_eq!(
+        client
+            .select_session_thinking_level(&mut session, "extra")
+            .await
+            .unwrap(),
+        SessionModelSelection::Confirmed
+    );
+    assert_eq!(observed.lock().unwrap().len(), 1);
+
+    // Mismatched echo fails and reports advertised thinking levels.
+    let err = client
+        .select_session_thinking_level(&mut session, "unsupported")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("thinking level `xhigh`"), "{err}");
+    assert!(err.contains("`low`, `medium`, `high`, `xhigh`"), "{err}");
+
+    // Removing thought_level from configOptions rejects explicit selection cleanly.
+    session.apply_config_options(vec![json!({
+        "id": "model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "gemini-pro-orchestrator",
+        "options": [{"value": "gemini-pro-orchestrator", "name": "Orchestrator"}]
+    })]);
+    let missing_err = client
+        .select_session_thinking_level(&mut session, "high")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing_err.contains("does not expose a `thought_level` config option"),
+        "{missing_err}"
+    );
+
+    drop(client);
+    server.abort();
+    let _ = server.await;
+}

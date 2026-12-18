@@ -5143,11 +5143,25 @@ WHERE (
   );
 "#,
     },
+    Migration {
+        version: ACP_THINKING_LEVEL_SUPPORT_VERSION,
+        name: "acp_thinking_level_support",
+        // Extend existing deletion-tracked `acp_model_requests` with nullable
+        // `thinking_level` + `thinking_revision`, and extend
+        // `acp_profile_model_choices` to cache probed default and per-model
+        // thinking-level choices (#5577).
+        sql: r#"
+ALTER TABLE acp_model_requests ADD COLUMN thinking_level TEXT;
+ALTER TABLE acp_model_requests ADD COLUMN thinking_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE acp_profile_model_choices ADD COLUMN thinking_choices_json TEXT;
+"#,
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
 pub const TRANSCRIPT_TOOL_RESULT_REFS_VERSION: i64 = 144;
 pub const RETIRED_REDUNDANT_RECEIPTS_CLEANUP_VERSION: i64 = 145;
+pub const ACP_THINKING_LEVEL_SUPPORT_VERSION: i64 = 146;
 
 pub const RETIRED_DEAD_LEGACY_TABLES: &[&str] = &[
     "input_evidence_ownership_audit",

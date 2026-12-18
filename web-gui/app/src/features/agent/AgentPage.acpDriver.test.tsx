@@ -70,6 +70,7 @@ async function render(
   agent: AgentSummary,
   onSetAcpModel?: (model: string | null) => Promise<void>,
   onRefreshAcpModels?: () => Promise<void>,
+  onSetAcpThinkingLevel?: (level: string | null) => Promise<void>,
 ) {
   await act(async () => root.render(<AgentPage
     agent={agent}
@@ -80,6 +81,7 @@ async function render(
     conversationReady
     onRefreshModels={vi.fn(async () => {})}
     onSetAcpModel={onSetAcpModel}
+    onSetAcpThinkingLevel={onSetAcpThinkingLevel}
     onRefreshAcpModels={onRefreshAcpModels}
     onSetModel={vi.fn(async () => {})}
     onClearModel={vi.fn(async () => {})}
@@ -320,5 +322,97 @@ describe("AgentPage ACP execution driver composer gating", () => {
     expect(choiceButtons()).toHaveLength(2);
     await act(async () => choiceOption("Alpha Model").click());
     expect(save).toHaveBeenCalledExactlyOnceWith("alpha");
+  });
+
+  it("shows ACP thinking level picker when thinking_choices exist, distinguishes default vs override, switches/clears, and hides when model removes thought_level", async () => {
+    const saveThinking = vi.fn(async (_level: string | null) => {});
+    const fourTiers = [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+      { value: "xhigh", name: "Extra" },
+    ];
+
+    // 1. Harness default state: shows "Default (High)" without override indicator.
+    await render(
+      {
+        ...acpAgent,
+        acpModel: {
+          source: "harness",
+          choices,
+          current_model: "alpha",
+          thinking_source: "harness",
+          current_thinking_level: "high",
+          thinking_choices: fourTiers,
+        },
+      },
+      undefined,
+      undefined,
+      saveThinking,
+    );
+    const thinkingBtn = () => host.querySelector<HTMLButtonElement>(".thinking-button");
+    expect(thinkingBtn()).not.toBeNull();
+    expect(thinkingBtn()?.classList.contains("is-override")).toBe(false);
+    expect(thinkingBtn()?.textContent).toContain("Default (High)");
+
+    // Open popover, inspect all 4 choices + Default, and pick "Extra" (value: "xhigh").
+    await act(async () => thinkingBtn()!.click());
+    const popover = () => host.querySelector<HTMLDivElement>(".thinking-popover");
+    const optionButtons = () => Array.from(popover()!.querySelectorAll<HTMLButtonElement>(".reasoning-options button"));
+    expect(optionButtons().map((btn) => btn.textContent)).toEqual([
+      "Default (High)",
+      "Low",
+      "Medium",
+      "High",
+      "Extra",
+    ]);
+    await act(async () => optionButtons()[4].click());
+    expect(saveThinking).toHaveBeenCalledWith("xhigh");
+    expect(thinkingBtn()?.classList.contains("is-override")).toBe(true);
+    expect(thinkingBtn()?.textContent).toBe("Extra");
+
+    // 2. Server confirms Agent override state, then user clears back to Default.
+    await render(
+      {
+        ...acpAgent,
+        acpModel: {
+          source: "harness",
+          choices,
+          current_model: "alpha",
+          thinking_source: "agent",
+          requested_thinking_level: "xhigh",
+          thinking_attempt: "confirmed",
+          current_thinking_level: "xhigh",
+          thinking_choices: fourTiers,
+        },
+      },
+      undefined,
+      undefined,
+      saveThinking,
+    );
+    expect(thinkingBtn()?.classList.contains("is-override")).toBe(true);
+    expect(thinkingBtn()?.textContent).toBe("Extra");
+    await act(async () => thinkingBtn()!.click());
+    await act(async () => optionButtons()[0].click());
+    expect(saveThinking).toHaveBeenLastCalledWith(null);
+    expect(thinkingBtn()?.classList.contains("is-override")).toBe(false);
+
+    // 3. Switching to a model without thought_level (e.g. Orchestrator) hides the picker completely.
+    await render(
+      {
+        ...acpAgent,
+        acpModel: {
+          source: "agent",
+          requested_model: "gemini-pro-orchestrator",
+          choices,
+          current_model: "gemini-pro-orchestrator",
+          thinking_choices: [],
+        },
+      },
+      undefined,
+      undefined,
+      saveThinking,
+    );
+    expect(thinkingBtn()).toBeNull();
   });
 });

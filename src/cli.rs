@@ -2417,6 +2417,12 @@ pub enum AgentCommands {
         #[command(subcommand)]
         command: AgentModelCommands,
     },
+    /// Inspect or configure an ACP agent's harness model and thinking level
+    #[command(name = "acp-model")]
+    AcpModel {
+        #[command(subcommand)]
+        command: AgentAcpModelCommands,
+    },
     /// Manage an agent's timezone override (defaults to caller, then configured agent)
     Timezone {
         #[command(subcommand)]
@@ -2667,6 +2673,39 @@ pub enum AgentModelCommands {
     Clear {
         agent_id: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum AcpModelClearTargetArg {
+    All,
+    Model,
+    #[value(name = "thinking-level")]
+    ThinkingLevel,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentAcpModelCommands {
+    /// Inspect an ACP agent's current model, thinking level, and choices
+    Get { agent_id: Option<String> },
+    /// Set the ACP harness model and/or thinking level override for an agent
+    Set {
+        agent_id: Option<String>,
+        /// ACP harness model ID to request
+        #[arg(long)]
+        model: Option<String>,
+        /// ACP thinking level value to request (e.g. `low`, `medium`, `high`, `xhigh`)
+        #[arg(long)]
+        thinking_level: Option<String>,
+    },
+    /// Clear ACP model and/or thinking level overrides for an agent
+    Clear {
+        agent_id: Option<String>,
+        /// Which ACP override to clear (defaults to `all`)
+        #[arg(long, value_enum)]
+        target: Option<AcpModelClearTargetArg>,
+    },
+    /// Probe the agent's ACP harness profile to refresh cached model and thinking choices
+    Refresh { agent_id: Option<String> },
 }
 
 #[derive(Debug, Subcommand)]

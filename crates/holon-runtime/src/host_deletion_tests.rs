@@ -89,8 +89,9 @@ async fn agent_deletion_purges_only_owned_acp_model_requests() -> Result<()> {
     let other = host.active_agent_identity(&host.config().default_agent_id)?;
     db.transaction(|tx| {
         tx.execute(
-            "INSERT INTO acp_model_requests (agent_id, incarnation, revision, model_id)
-             VALUES (?1, ?2, 1, 'other-model')",
+            "INSERT INTO acp_model_requests
+                (agent_id, incarnation, revision, model_id, thinking_revision, thinking_level)
+             VALUES (?1, ?2, 1, 'other-model', 1, 'high')",
             params![other.agent_id, other.incarnation],
         )?;
         Ok(())
@@ -98,8 +99,13 @@ async fn agent_deletion_purges_only_owned_acp_model_requests() -> Result<()> {
 
     // The table holds at most one request per agent.
     for (agent_id, request) in [
-        ("delete-model-unset", Some(None)),
-        ("delete-model-set", Some(Some("selected-model"))),
+        ("delete-model-unset", Some((None, None))),
+        ("delete-model-set", Some((Some("selected-model"), None))),
+        ("delete-thinking-only", Some((None, Some("xhigh")))),
+        (
+            "delete-model-and-thinking",
+            Some((Some("selected-model"), Some("high"))),
+        ),
         ("delete-no-model-request", None),
     ] {
         let agent = AgentIdentityRecord::new(
@@ -113,12 +119,13 @@ async fn agent_deletion_purges_only_owned_acp_model_requests() -> Result<()> {
         );
         host.append_agent_identity(&agent)?;
         db.agent_identities().upsert(&agent)?;
-        if let Some(model_id) = request {
+        if let Some((model_id, thinking_level)) = request {
             db.transaction(|tx| {
                 tx.execute(
-                    "INSERT INTO acp_model_requests (agent_id, incarnation, revision, model_id)
-                     VALUES (?1, ?2, 1, ?3)",
-                    params![agent_id, agent.incarnation, model_id],
+                    "INSERT INTO acp_model_requests
+                        (agent_id, incarnation, revision, model_id, thinking_revision, thinking_level)
+                     VALUES (?1, ?2, 1, ?3, 1, ?4)",
+                    params![agent_id, agent.incarnation, model_id, thinking_level],
                 )?;
                 Ok(())
             })?;
@@ -137,14 +144,26 @@ async fn agent_deletion_purges_only_owned_acp_model_requests() -> Result<()> {
         crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(db, agent_id)?;
 
         db.transaction(|tx| {
-            let mut stmt =
-                tx.prepare("SELECT agent_id, model_id FROM acp_model_requests")?;
+            let mut stmt = tx.prepare(
+                "SELECT agent_id, model_id, thinking_level FROM acp_model_requests",
+            )?;
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            assert_eq!(rows, [(other.agent_id.clone(), Some("other-model".into()))]);
+            assert_eq!(
+                rows,
+                [(
+                    other.agent_id.clone(),
+                    Some("other-model".into()),
+                    Some("high".into()),
+                )]
+            );
             Ok(())
         })?;
     }

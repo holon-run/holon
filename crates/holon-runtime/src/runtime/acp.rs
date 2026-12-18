@@ -2698,7 +2698,7 @@ pub(crate) async fn probe_acp_profile_models(
                     stderr_tail.snapshot(),
                 )
             })?;
-            let choices: Vec<holon_domain::AcpModelChoice> = session
+            let models: Vec<holon_domain::AcpModelChoice> = session
                 .model_choices()
                 .into_iter()
                 .map(|choice| holon_domain::AcpModelChoice {
@@ -2706,8 +2706,28 @@ pub(crate) async fn probe_acp_profile_models(
                     name: choice.name,
                 })
                 .collect();
-            let observation = if !choices.is_empty() || session.has_model_advertisement() {
-                super::acp_model::AcpModelProbeObservation::Advertised(choices)
+            let thinking_choices: Vec<holon_domain::AcpThinkingChoice> = session
+                .thinking_level_choices()
+                .into_iter()
+                .map(|choice| holon_domain::AcpThinkingChoice {
+                    value: choice.value,
+                    name: choice.name,
+                })
+                .collect();
+            let has_thinking_advertisement = session.has_thinking_level_advertisement();
+            let observation = if !models.is_empty()
+                || session.has_model_advertisement()
+                || !thinking_choices.is_empty()
+                || has_thinking_advertisement
+            {
+                super::acp_model::AcpModelProbeObservation::Advertised(
+                    super::acp_model::AcpProbeChoices {
+                        models,
+                        current_model: session.current_model_id().map(str::to_owned),
+                        thinking_choices,
+                        has_thinking_advertisement,
+                    },
+                )
             } else {
                 super::acp_model::AcpModelProbeObservation::NotAdvertised
             };
@@ -2791,6 +2811,7 @@ pub(crate) struct AcpResidentSession {
     model_info: holon_acp::SessionInfo,
     accepted_model: Option<String>,
     model_attempt: Option<super::acp_model::ModelAttempt>,
+    thinking_attempt: Option<super::acp_model::ThinkingAttempt>,
     pub(crate) last_used: tokio::time::Instant,
 }
 
@@ -3196,6 +3217,7 @@ impl super::RuntimeHandle {
         bound_execution_root: &str,
         bound_additional_dirs: &[String],
         current_model: Option<String>,
+        current_thinking_level: Option<String>,
     ) -> Result<()> {
         let profile = profile.to_string();
         let session_id = session_id.to_string();
@@ -3213,10 +3235,13 @@ impl super::RuntimeHandle {
                 .unwrap_or_default();
             let current_model = current_model
                 .or_else(|| existing.and_then(|session| session.current_model.clone()));
+            let current_thinking_level = current_thinking_level
+                .or_else(|| existing.and_then(|session| session.current_thinking_level.clone()));
             state.acp_session_state = Some(Box::new(crate::types::AcpSessionState {
                 acp_profile: profile,
                 resume_session_id: session_id,
                 current_model,
+                current_thinking_level,
                 bound_execution_root,
                 bound_additional_dirs,
                 session_grants,
@@ -3307,7 +3332,8 @@ impl super::RuntimeHandle {
                 && resident.bound_disable_telemetry == profile.disable_telemetry
                 && resident.bound_dangerously_skip_permissions
                     == profile.dangerously_skip_permissions
-                && resident.bound_thinking_level == profile.session_options.thinking_level
+                && (resident.model_info.has_thinking_level_advertisement()
+                    || resident.bound_thinking_level == profile.session_options.thinking_level)
                 && resident.bound_mode == profile.session_options.mode
                 && resident.bound_sandbox == profile.sandbox
                 && resident.bound_log_file == profile.log_file
@@ -3649,6 +3675,7 @@ impl super::RuntimeHandle {
         };
 
         let current_model = session.current_model_id().map(str::to_owned);
+        let current_thinking_level = session.current_thinking_level().map(str::to_owned);
         if let Err(error) = self
             .persist_acp_session_state(
                 &binding.profile,
@@ -3656,6 +3683,7 @@ impl super::RuntimeHandle {
                 &bound_execution_root,
                 &bound_additional_dirs,
                 current_model,
+                current_thinking_level,
             )
             .await
         {
@@ -3716,6 +3744,7 @@ impl super::RuntimeHandle {
                 model_info: session,
                 accepted_model: None,
                 model_attempt: None,
+                thinking_attempt: None,
                 last_used: tokio::time::Instant::now(),
             },
             new_session,
@@ -3753,6 +3782,20 @@ impl super::RuntimeHandle {
                 .collect(),
             current_model: session.model_info.current_model_id().map(str::to_owned),
             attempt: session.model_attempt.clone(),
+            thinking_choices: session
+                .model_info
+                .thinking_level_choices()
+                .into_iter()
+                .map(|choice| holon_domain::AcpThinkingChoice {
+                    value: choice.value,
+                    name: choice.name,
+                })
+                .collect(),
+            current_thinking_level: session
+                .model_info
+                .current_thinking_level()
+                .map(str::to_owned),
+            thinking_attempt: session.thinking_attempt.clone(),
         });
     }
 
@@ -3767,7 +3810,8 @@ impl super::RuntimeHandle {
     async fn prepare_acp_model(
         &self,
         session: &mut AcpResidentSession,
-        request: super::acp_model::EffectiveModelRequest,
+        model_request: super::acp_model::EffectiveModelRequest,
+        thinking_request: super::acp_model::EffectiveThinkingRequest,
         profile: &ResolvedProfile,
     ) -> Result<()> {
         use holon_acp::SessionModelSelection;
@@ -3781,48 +3825,98 @@ impl super::RuntimeHandle {
                 }
             })
             .await;
-        let Some(model) = request.model.as_deref() else {
-            session.model_attempt = None;
-            return self.record_live_acp_model(session).await;
-        };
-        let (attempt, failure) = if session.accepted_model.as_deref() == Some(model)
-            && session.model_info.current_model_id().is_none()
-        {
-            (AcpModelAttempt::Accepted, None)
-        } else {
-            session.accepted_model = None;
-            match session
-                .client
-                .select_session_model(&mut session.model_info, model)
-                .await
+
+        // Step 1: Select model FIRST so `session/set_config_option` refreshes
+        // `configOptions` with the active model's actual `thought_level` options.
+        if let Some(model) = model_request.model.as_deref() {
+            let (attempt, failure) = if session.accepted_model.as_deref() == Some(model)
+                && session.model_info.current_model_id().is_none()
             {
-                Ok(SessionModelSelection::Accepted) => {
-                    session.accepted_model = Some(model.to_owned());
-                    (AcpModelAttempt::Accepted, None)
+                (AcpModelAttempt::Accepted, None)
+            } else {
+                session.accepted_model = None;
+                match session
+                    .client
+                    .select_session_model(&mut session.model_info, model)
+                    .await
+                {
+                    Ok(SessionModelSelection::Accepted) => {
+                        session.accepted_model = Some(model.to_owned());
+                        (AcpModelAttempt::Accepted, None)
+                    }
+                    Ok(SessionModelSelection::Confirmed) => (AcpModelAttempt::Confirmed, None),
+                    Err(error) => (
+                        AcpModelAttempt::Failed,
+                        Some(acp_session_error(
+                            profile,
+                            "ACP model selection failed",
+                            error,
+                            session.stderr_tail.snapshot(),
+                        )),
+                    ),
                 }
-                Ok(SessionModelSelection::Confirmed) => (AcpModelAttempt::Confirmed, None),
-                Err(error) => (
-                    AcpModelAttempt::Failed,
-                    Some(acp_session_error(
-                        profile,
-                        "ACP model selection failed",
-                        error,
-                        session.stderr_tail.snapshot(),
-                    )),
+            };
+            let failure = match failure {
+                Some(error) => Some(
+                    self.acp_model_failure_with_cached_choices(session, error)
+                        .await,
                 ),
+                None => None,
+            };
+            session.model_attempt = Some((
+                model_request,
+                attempt,
+                failure.as_ref().map(|e| format!("{e:#}")),
+            ));
+            if let Some(error) = failure {
+                self.record_live_acp_model(session).await?;
+                return Err(error);
             }
-        };
-        let failure = match failure {
-            Some(error) => Some(
-                self.acp_model_failure_with_cached_choices(session, error)
-                    .await,
-            ),
-            None => None,
-        };
-        session.model_attempt =
-            Some((request, attempt, failure.as_ref().map(|e| format!("{e:#}"))));
+        } else {
+            session.model_attempt = None;
+        }
+
+        // Step 2: Apply thinking level SECOND against the refreshed `configOptions`.
+        let thinking_failure =
+            if let Some(requested_thinking) = thinking_request.thinking_level.as_deref() {
+                if session.model_info.has_thinking_level_advertisement() {
+                    let (attempt, failure) = match session
+                        .client
+                        .select_session_thinking_level(&mut session.model_info, requested_thinking)
+                        .await
+                    {
+                        Ok(SessionModelSelection::Confirmed) => (AcpModelAttempt::Confirmed, None),
+                        Ok(SessionModelSelection::Accepted) => (AcpModelAttempt::Accepted, None),
+                        Err(error) => (
+                            AcpModelAttempt::Failed,
+                            Some(acp_session_error(
+                                profile,
+                                "ACP thinking level selection failed",
+                                error,
+                                session.stderr_tail.snapshot(),
+                            )),
+                        ),
+                    };
+                    session.thinking_attempt = Some((
+                        thinking_request,
+                        attempt,
+                        failure.as_ref().map(|e| format!("{e:#}")),
+                    ));
+                    failure
+                } else {
+                    // Legacy harness without `configOptions`: thinking level was
+                    // sent via `session/new` / `session/resume` `_meta.thinkingLevel`.
+                    session.thinking_attempt =
+                        Some((thinking_request, AcpModelAttempt::Accepted, None));
+                    None
+                }
+            } else {
+                session.thinking_attempt = None;
+                None
+            };
+
         self.record_live_acp_model(session).await?;
-        match failure {
+        match thinking_failure {
             Some(error) => Err(error),
             None => Ok(()),
         }
@@ -3846,8 +3940,9 @@ impl super::RuntimeHandle {
             .acp_profile_model_choices(&cache_key)
             .await;
         match cached {
-            Ok(Some(choices)) if !choices.is_empty() => {
-                let choices = choices
+            Ok(Some(cached)) if !cached.models.is_empty() => {
+                let choices = cached
+                    .models
                     .iter()
                     .map(|choice| format!("`{}`", choice.id))
                     .collect::<Vec<_>>()
@@ -3864,8 +3959,15 @@ impl super::RuntimeHandle {
 
     async fn record_live_acp_model(&self, session: &AcpResidentSession) -> Result<()> {
         self.publish_live_acp_model(session);
+        let current_model = session.model_info.current_model_id().map(str::to_owned);
+        let current_thinking_level = session
+            .model_info
+            .current_thinking_level()
+            .map(str::to_owned);
+        let has_model_adv = session.model_info.has_model_advertisement();
+        let has_thinking_adv = session.model_info.has_thinking_level_advertisement();
         if let Some(cache_key) = session.bound_cache_key.clone() {
-            let choices: Vec<holon_domain::AcpModelChoice> = session
+            let models: Vec<holon_domain::AcpModelChoice> = session
                 .model_info
                 .model_choices()
                 .into_iter()
@@ -3874,10 +3976,30 @@ impl super::RuntimeHandle {
                     name: choice.name,
                 })
                 .collect();
-            if !choices.is_empty() || session.model_info.has_model_advertisement() {
+            let thinking_choices: Vec<holon_domain::AcpThinkingChoice> = session
+                .model_info
+                .thinking_level_choices()
+                .into_iter()
+                .map(|choice| holon_domain::AcpThinkingChoice {
+                    value: choice.value,
+                    name: choice.name,
+                })
+                .collect();
+            if !models.is_empty()
+                || has_model_adv
+                || !thinking_choices.is_empty()
+                || has_thinking_adv
+            {
                 if let Err(error) = self
                     .runtime_db()
-                    .save_acp_profile_model_choices(cache_key, choices)
+                    .save_acp_profile_live_choices(
+                        cache_key,
+                        models,
+                        has_model_adv,
+                        current_model.clone(),
+                        thinking_choices,
+                        has_thinking_adv,
+                    )
                     .await
                 {
                     tracing::warn!(
@@ -3888,7 +4010,7 @@ impl super::RuntimeHandle {
                 }
             }
         }
-        if let Some(model) = session.model_info.current_model_id().map(str::to_owned) {
+        if current_model.is_some() || has_thinking_adv {
             let session_id = &session.session_id;
             self.update_agent_state(|state| {
                 if let Some(current) = state
@@ -3896,7 +4018,12 @@ impl super::RuntimeHandle {
                     .as_mut()
                     .filter(|s| &s.resume_session_id == session_id)
                 {
-                    current.current_model = Some(model);
+                    if let Some(model) = current_model {
+                        current.current_model = Some(model);
+                    }
+                    if has_thinking_adv {
+                        current.current_thinking_level = current_thinking_level;
+                    }
                 }
                 Ok(())
             })
@@ -4016,12 +4143,20 @@ impl super::RuntimeHandle {
         let config = self.inner.config_snapshot.load().acp.clone();
         let acp_config = &config;
         let mut profile = resolve_profile(acp_config, binding, execution)?;
-        let request = self
+        let raw_request = self
             .runtime_db()
             .acp_model_request(agent_id, self.instance_incarnation())
-            .await?
-            .resolve(profile.session_options.model.take());
+            .await?;
+        let profile_thinking = acp_config
+            .profile(&binding.profile)
+            .and_then(|profile| profile.thinking_level.clone());
+        let request = raw_request.resolve_model(profile.session_options.model.take());
+        let thinking_request = raw_request.resolve_thinking(profile_thinking);
         profile.session_options.model.clone_from(&request.model);
+        profile.session_options.thinking_level = thinking_request
+            .thinking_level
+            .as_deref()
+            .and_then(holon_acp::ThinkingLevel::parse_wire_or_config);
         self.record_acp_launch_decision(agent_id, binding, &profile, turn)
             .await?;
         let interaction: Option<Arc<dyn AcpInteractionChannel>> =
@@ -4066,7 +4201,7 @@ impl super::RuntimeHandle {
             ..
         } = acquired;
         if let Err(error) = self
-            .prepare_acp_model(&mut session, request, &profile)
+            .prepare_acp_model(&mut session, request, thinking_request, &profile)
             .await
         {
             self.store_acp_session(session).await;
@@ -4760,9 +4895,58 @@ mod acp_driver_tests {
         Legacy,
         ModelTimeout,
         Modern,
+        ModernWithThinking,
     }
 
     impl TestPeerModelBehavior {
+        fn modern_with_thinking_options(model: &str, thinking: Option<&str>) -> Value {
+            let model_opt = json!({
+                "category": "model",
+                "type": "select",
+                "id": "model",
+                "currentValue": model,
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+                    {"value": "gemini-pro-orchestrator", "name": "Orchestrator"}
+                ]
+            });
+            match model {
+                "gemini-pro-orchestrator" => json!([model_opt]),
+                "claude-opus-5-5" => json!([
+                    model_opt,
+                    {
+                        "category": "thought_level",
+                        "type": "select",
+                        "id": "thought_level",
+                        "name": "Thinking Level",
+                        "currentValue": thinking.unwrap_or("high"),
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                            {"value": "high", "name": "High"}
+                        ]
+                    }
+                ]),
+                _ => json!([
+                    model_opt,
+                    {
+                        "category": "thought_level",
+                        "type": "select",
+                        "id": "thought_level",
+                        "name": "Thinking Level",
+                        "currentValue": thinking.unwrap_or("high"),
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                            {"value": "high", "name": "High"},
+                            {"value": "xhigh", "name": "Extra"}
+                        ]
+                    }
+                ]),
+            }
+        }
+
         fn session_info(self, session_id: &str, params: &Option<Value>) -> Value {
             let mut response = json!({ "sessionId": session_id });
             match self {
@@ -4789,6 +4973,10 @@ mod acp_driver_tests {
                         ]
                     }]);
                 }
+                Self::ModernWithThinking => {
+                    response["configOptions"] =
+                        Self::modern_with_thinking_options("gemini-4-neon", Some("high"));
+                }
             }
             response
         }
@@ -4808,6 +4996,7 @@ mod acp_driver_tests {
         new_session_system_prompts: Vec<Option<String>>,
         resumed_sessions: Vec<String>,
         session_meta: Vec<(String, Value)>,
+        config_option_calls: Vec<(String, String)>,
         spawn_envs: Vec<std::collections::BTreeMap<String, String>>,
     }
 
@@ -4856,6 +5045,10 @@ mod acp_driver_tests {
 
         fn session_meta(&self) -> Vec<(String, Value)> {
             self.state.lock().unwrap().session_meta.clone()
+        }
+
+        fn config_option_calls(&self) -> Vec<(String, String)> {
+            self.state.lock().unwrap().config_option_calls.clone()
         }
 
         fn new_session_system_prompts(&self) -> Vec<Option<String>> {
@@ -5280,11 +5473,74 @@ mod acp_driver_tests {
                     // Keep the connection alive without replying to this request.
                 }
                 "session/set_config_option"
-                    if matches!(config.model_behavior, TestPeerModelBehavior::Modern) =>
+                    if matches!(
+                        config.model_behavior,
+                        TestPeerModelBehavior::Modern | TestPeerModelBehavior::ModernWithThinking
+                    ) =>
                 {
                     assert!(!param_session_id(&params).is_empty());
                     let params = params.unwrap();
-                    assert_eq!(params["configId"], "test-model-option");
+                    let config_id = params["configId"].as_str().unwrap_or("").to_owned();
+                    let value = params["value"].as_str().unwrap_or("").to_owned();
+                    log.state
+                        .lock()
+                        .unwrap()
+                        .config_option_calls
+                        .push((config_id.clone(), value.clone()));
+                    if matches!(
+                        config.model_behavior,
+                        TestPeerModelBehavior::ModernWithThinking
+                    ) {
+                        let (next_model, next_thinking) = {
+                            let mut state = log.state.lock().unwrap();
+                            // Track the peer's active model/thinking pair in spawn_envs
+                            // sentinel or derive from prior config_option_calls.
+                            let mut current_model = "gemini-4-neon".to_string();
+                            let mut current_thinking = "high".to_string();
+                            for (cid, val) in &state.config_option_calls {
+                                if cid == "model"
+                                    && matches!(
+                                        val.as_str(),
+                                        "gemini-4-neon"
+                                            | "claude-opus-5-5"
+                                            | "gemini-pro-orchestrator"
+                                    )
+                                {
+                                    current_model = val.clone();
+                                    if current_model == "claude-opus-5-5"
+                                        && current_thinking == "xhigh"
+                                    {
+                                        current_thinking = "high".to_string();
+                                    }
+                                } else if cid == "thought_level" {
+                                    let allowed: &[&str] = match current_model.as_str() {
+                                        "gemini-pro-orchestrator" => &[],
+                                        "claude-opus-5-5" => &["low", "medium", "high"],
+                                        _ => &["low", "medium", "high", "xhigh"],
+                                    };
+                                    if allowed.contains(&val.as_str()) {
+                                        current_thinking = val.clone();
+                                    }
+                                }
+                            }
+                            let _ = &mut state;
+                            (current_model, current_thinking)
+                        };
+                        let options = TestPeerModelBehavior::modern_with_thinking_options(
+                            &next_model,
+                            Some(&next_thinking),
+                        );
+                        write_peer_frame(
+                            &mut write_half,
+                            Frame::Response {
+                                id,
+                                result: json!({"configOptions": options}),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+                    assert_eq!(config_id, "test-model-option");
                     let mut option = json!({
                         "type": "select", "id": "test-model-option",
                         "options": [
@@ -5292,10 +5548,10 @@ mod acp_driver_tests {
                             {"value": "selected-model", "name": "Selected model"}
                         ]
                     });
-                    match params["value"].as_str() {
-                        Some("selected-model") => option["currentValue"] = json!("selected-model"),
-                        Some("mismatch-model") => option["currentValue"] = json!("harness-default"),
-                        Some("no-echo-model") => {}
+                    match value.as_str() {
+                        "selected-model" => option["currentValue"] = json!("selected-model"),
+                        "mismatch-model" => option["currentValue"] = json!("harness-default"),
+                        "no-echo-model" => {}
                         other => panic!("unexpected model fixture: {other:?}"),
                     }
                     write_peer_frame(
@@ -7447,7 +7703,7 @@ mod acp_driver_tests {
             trust_domain: "/root".into(),
         };
         runtime
-            .persist_acp_session_state("antigravity", "sess-1", "/root", &[], None)
+            .persist_acp_session_state("antigravity", "sess-1", "/root", &[], None, None)
             .await
             .expect("seed session state");
         runtime
@@ -7465,7 +7721,7 @@ mod acp_driver_tests {
 
         // Resuming the same logical session keeps its grants.
         runtime
-            .persist_acp_session_state("antigravity", "sess-1", "/root", &[], None)
+            .persist_acp_session_state("antigravity", "sess-1", "/root", &[], None, None)
             .await
             .unwrap();
         let resumed = runtime
@@ -7479,7 +7735,7 @@ mod acp_driver_tests {
 
         // A different session id starts empty and rejects stale writes.
         runtime
-            .persist_acp_session_state("antigravity", "sess-2", "/root", &[], None)
+            .persist_acp_session_state("antigravity", "sess-2", "/root", &[], None, None)
             .await
             .unwrap();
         runtime

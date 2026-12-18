@@ -429,6 +429,12 @@ pub struct SessionModelChoice {
     pub name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionThinkingChoice {
+    pub value: String,
+    pub name: String,
+}
+
 impl SessionInfo {
     /// Apply a full replacement advertisement from this logical session.
     pub fn apply_config_options(&mut self, options: Vec<Value>) {
@@ -451,6 +457,21 @@ impl SessionInfo {
         model_config_option(&self.extra)?.get("id")?.as_str()
     }
 
+    /// The harness's advertised thinking level config option ID, if present.
+    pub fn thought_level_config_id(&self) -> Option<&str> {
+        thought_level_config_option(&self.extra)?
+            .get("id")?
+            .as_str()
+            .filter(|id| !id.is_empty())
+    }
+
+    /// The harness's advertised thinking level value, never inferred from request metadata.
+    pub fn current_thinking_level(&self) -> Option<&str> {
+        thought_level_config_option(&self.extra)
+            .and_then(|option| option.get("currentValue")?.as_str())
+            .filter(|value| !value.is_empty())
+    }
+
     /// True when the harness explicitly included a `configOptions` array
     /// (including an empty or model-free replacement from `ConfigOptionUpdate`)
     /// or a legacy `models.availableModels` array.
@@ -461,6 +482,51 @@ impl SessionInfo {
                 .get("models")
                 .and_then(|state| state.get("availableModels"))
                 .is_some_and(Value::is_array)
+    }
+
+    /// True when the harness explicitly included a `configOptions` array
+    /// (including a replacement that removes `thought_level` for models without
+    /// tunable thinking levels).
+    pub fn has_thinking_level_advertisement(&self) -> bool {
+        self.extra.get("configOptions").is_some_and(Value::is_array)
+    }
+
+    pub fn thinking_level_choices(&self) -> Vec<SessionThinkingChoice> {
+        fn push(choices: &mut Vec<SessionThinkingChoice>, item: &Value) {
+            let Some(value) = item
+                .get("value")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            else {
+                return;
+            };
+            if !choices.iter().any(|choice| choice.value == value) {
+                choices.push(SessionThinkingChoice {
+                    value: value.to_owned(),
+                    name: item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(value)
+                        .to_owned(),
+                });
+            }
+        }
+
+        let mut choices = Vec::new();
+        if let Some(config) = thought_level_config_option(&self.extra) {
+            if let Some(options) = config.get("options").and_then(Value::as_array) {
+                for option in options {
+                    if let Some(group) = option.get("options").and_then(Value::as_array) {
+                        for item in group {
+                            push(&mut choices, item);
+                        }
+                    } else {
+                        push(&mut choices, option);
+                    }
+                }
+            }
+        }
+        choices
     }
 
     pub fn model_choices(&self) -> Vec<SessionModelChoice> {
@@ -529,6 +595,22 @@ impl SessionInfo {
         }
     }
 
+    pub(crate) fn forget_current_thinking_level(&mut self) {
+        if let Some(options) = self
+            .extra
+            .get_mut("configOptions")
+            .and_then(Value::as_array_mut)
+        {
+            for option in options {
+                if option.get("category").and_then(Value::as_str) == Some("thought_level") {
+                    if let Some(option) = option.as_object_mut() {
+                        option.remove("currentValue");
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn apply_legacy_model_state(&mut self, value: &Value) {
         let state = value.get("models").unwrap_or(value);
         for field in ["currentModelId", "availableModels"] {
@@ -552,6 +634,17 @@ pub(crate) fn model_config_option(extra: &Map<String, Value>) -> Option<&Value> 
         .iter()
         .find(|option| {
             option.get("category").and_then(Value::as_str) == Some("model")
+                && option.get("type").and_then(Value::as_str) == Some("select")
+        })
+}
+
+pub(crate) fn thought_level_config_option(extra: &Map<String, Value>) -> Option<&Value> {
+    extra
+        .get("configOptions")?
+        .as_array()?
+        .iter()
+        .find(|option| {
+            option.get("category").and_then(Value::as_str) == Some("thought_level")
                 && option.get("type").and_then(Value::as_str) == Some("select")
         })
 }
@@ -860,273 +953,4 @@ impl SessionNotification {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn trimmed_capabilities_omit_fs_and_terminal() {
-        let value = serde_json::to_value(ClientCapabilities::trimmed()).unwrap();
-        assert_eq!(value, json!({}));
-        let capabilities = ClientCapabilities::trimmed();
-        assert!(!capabilities.advertises_fs());
-        assert!(!capabilities.advertises_terminal());
-    }
-
-    #[test]
-    fn explicit_capabilities_are_serialized() {
-        let mut capabilities = ClientCapabilities::trimmed().with_terminal();
-        capabilities.fs = Some(FsCapabilities {
-            read_text_file: true,
-            write_text_file: false,
-        });
-        let value = serde_json::to_value(capabilities).unwrap();
-        assert_eq!(
-            value,
-            json!({
-                "terminal": true,
-                "fs": {"readTextFile": true, "writeTextFile": false},
-            })
-        );
-    }
-
-    #[test]
-    fn optional_observation_capabilities_use_wire_object_markers() {
-        let capabilities = ClientCapabilities::trimmed()
-            .with_plan_observation()
-            .with_subagent_observation()
-            .with_elicitation_form();
-        assert!(capabilities.advertises_subagents());
-        assert!(capabilities.advertises_elicitation_form());
-        assert_eq!(
-            serde_json::to_value(capabilities).unwrap(),
-            json!({
-                "plan": true,
-                "subagents": {},
-                "elicitation": {"form": {}},
-            })
-        );
-    }
-
-    #[test]
-    fn parses_subagent_update_without_granting_supervision() {
-        let notification = SessionNotification::from_params(Some(&json!({
-            "sessionId": "parent",
-            "update": {
-                "sessionUpdate": "subagent_update",
-                "sessionId": "child-1",
-                "title": "Research",
-                "description": "Read-only child",
-                "state": {"status": "working"},
-            },
-        })))
-        .unwrap()
-        .expect("subagent notification");
-        let SessionUpdate::SubagentUpdate {
-            session_id,
-            title,
-            state,
-            ..
-        } = notification.update
-        else {
-            panic!("expected subagent update");
-        };
-        assert_eq!(session_id, "child-1");
-        assert_eq!(title.as_deref(), Some("Research"));
-        assert_eq!(state, Some(json!({"status": "working"})));
-    }
-
-    #[test]
-    fn initialize_result_reads_session_capabilities_from_agent_capabilities() {
-        let result: InitializeResult = serde_json::from_value(json!({
-            "protocolVersion": 1,
-            "agentCapabilities": {
-                "loadSession": true,
-                "sessionCapabilities": {"resume": {}, "list": {}},
-            },
-            "authMethods": [{"id": "oauth-personal", "name": "Personal OAuth"}],
-        }))
-        .unwrap();
-        assert!(result.supports_resume());
-        assert!(result.supports_load());
-        assert!(result
-            .agent_capabilities
-            .session_capabilities
-            .supports_list());
-        assert_eq!(result.auth_methods[0].id, "oauth-personal");
-    }
-
-    #[test]
-    fn absent_or_null_session_capabilities_mean_unsupported() {
-        let result: InitializeResult = serde_json::from_value(json!({
-            "protocolVersion": 1,
-            "agentCapabilities": {
-                "loadSession": false,
-                "sessionCapabilities": {"resume": null},
-            },
-        }))
-        .unwrap();
-        assert!(!result.supports_resume());
-        assert!(!result.supports_load());
-    }
-
-    #[test]
-    fn legacy_top_level_session_capabilities_never_grant_support() {
-        // A top-level block is not part of ACP wire v1: tolerate it, but never
-        // read resume/load support from it.
-        let result: InitializeResult = serde_json::from_value(json!({
-            "protocolVersion": 1,
-            "agentCapabilities": {"loadSession": false},
-            "sessionCapabilities": {"resume": true, "load": true},
-        }))
-        .unwrap();
-        assert!(!result.supports_resume());
-        assert!(!result.supports_load());
-        assert_eq!(result.extra["sessionCapabilities"]["resume"], json!(true));
-    }
-
-    #[test]
-    fn projects_known_and_unknown_session_updates() {
-        let params = json!({
-            "sessionId": "s1",
-            "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking"}},
-        });
-        let notification = SessionNotification::from_params(Some(&params))
-            .unwrap()
-            .unwrap();
-        assert_eq!(notification.session_id, "s1");
-        assert!(matches!(
-            notification.update,
-            SessionUpdate::AgentThoughtChunk { .. }
-        ));
-
-        let params = json!({
-            "sessionId": "s1",
-            "update": {"sessionUpdate": "future_variant", "payload": {"x": 1}},
-        });
-        let notification = SessionNotification::from_params(Some(&params))
-            .unwrap()
-            .unwrap();
-        assert_eq!(notification.update, SessionUpdate::Unknown);
-        assert_eq!(notification.raw["payload"], json!({"x": 1}));
-    }
-
-    #[test]
-    fn maps_flat_tool_updates_without_rewriting_raw_evidence() {
-        let start = json!({
-            "sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "execute",
-            "status": "in_progress", "rawInput": {"secret": "input"}
-        });
-        let end = json!({
-            "sessionUpdate": "tool_call_update", "toolCallId": "t1",
-            "status": "completed", "rawOutput": {"secret": "output"}
-        });
-        let parse = |raw: &Value| {
-            let params = json!({"sessionId": "s1", "update": raw});
-            let notification = SessionNotification::from_params(Some(&params))
-                .unwrap()
-                .unwrap();
-            assert_eq!(&notification.raw, raw);
-            notification.update
-        };
-        assert!(
-            matches!(parse(&start), SessionUpdate::ToolCall { tool_call }
-            if tool_call.tool_call_id == "t1" && tool_call.kind.as_deref() == Some("execute")
-                && tool_call.status == Some(ToolCallStatus::InProgress)
-                && tool_call.raw_input == Some(json!({"secret": "input"})))
-        );
-        assert!(
-            matches!(parse(&end), SessionUpdate::ToolCallUpdate { tool_call_update }
-            if tool_call_update.tool_call_id == "t1"
-                && tool_call_update.status == Some(ToolCallStatus::Completed)
-                && tool_call_update.raw_output == Some(json!({"secret": "output"})))
-        );
-    }
-
-    #[test]
-    fn maps_tool_call_and_usage_updates() {
-        let params = json!({
-            "sessionId": "s1",
-            "update": {"sessionUpdate": "tool_call", "toolCall": {"toolCallId": "t1", "status": "in_progress"}},
-        });
-        let notification = SessionNotification::from_params(Some(&params))
-            .unwrap()
-            .unwrap();
-        match notification.update {
-            SessionUpdate::ToolCall { tool_call } => {
-                assert_eq!(tool_call.tool_call_id, "t1");
-                assert_eq!(tool_call.status, Some(ToolCallStatus::InProgress));
-            }
-            other => panic!("unexpected update: {other:?}"),
-        }
-
-        let params = json!({
-            "sessionId": "s1",
-            "update": {"sessionUpdate": "usage_update", "used": 10, "size": 100},
-        });
-        let notification = SessionNotification::from_params(Some(&params))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            notification.update,
-            SessionUpdate::UsageUpdate {
-                used: 10,
-                size: 100,
-                cost: None,
-            }
-        );
-
-        let params = json!({
-            "sessionId": "s1",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 10,
-                "size": 100,
-                "cost": {"amount": 0.25, "currency": "USD"},
-            },
-        });
-        let notification = SessionNotification::from_params(Some(&params))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            notification.update,
-            SessionUpdate::UsageUpdate {
-                used: 10,
-                size: 100,
-                cost: Some(UsageCost {
-                    amount: 0.25,
-                    currency: "USD".to_string(),
-                }),
-            }
-        );
-    }
-
-    #[test]
-    fn parses_prompt_result_stop_reason() {
-        let result: PromptResult =
-            serde_json::from_value(json!({"stopReason": "cancelled"})).unwrap();
-        assert_eq!(result.stop_reason, StopReason::Cancelled);
-        let unknown: PromptResult =
-            serde_json::from_value(json!({"stopReason": "future"})).unwrap();
-        assert_eq!(unknown.stop_reason, StopReason::Unknown);
-    }
-
-    #[test]
-    fn system_prompt_capability_requires_explicit_append_semantics() {
-        let caps_with = |val: Option<Value>| SessionCapabilities {
-            system_prompt: val,
-            ..Default::default()
-        };
-        assert!(!caps_with(None).supports_system_prompt_append());
-        assert!(!caps_with(Some(Value::Null)).supports_system_prompt_append());
-        assert!(!caps_with(Some(json!(false))).supports_system_prompt_append());
-        assert!(!caps_with(Some(json!(true))).supports_system_prompt_append());
-        assert!(!caps_with(Some(json!({}))).supports_system_prompt_append());
-        assert!(!caps_with(Some(json!({"append": false}))).supports_system_prompt_append());
-        assert!(!caps_with(Some(json!({"mode": "replace"}))).supports_system_prompt_append());
-        assert!(!caps_with(Some(json!({"append": false, "mode": "append"})))
-            .supports_system_prompt_append());
-        assert!(caps_with(Some(json!({"append": true}))).supports_system_prompt_append());
-        assert!(caps_with(Some(json!({"mode": "append"}))).supports_system_prompt_append());
-    }
-}
+mod tests;

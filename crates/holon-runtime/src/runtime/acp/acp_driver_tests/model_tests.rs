@@ -49,14 +49,18 @@ async fn newer_request_stays_pending_when_the_snapshotted_turn_confirms() {
 
 fn save_request(runtime: &RuntimeHandle, model: Option<&str>) {
     let incarnation = runtime.instance_incarnation();
-    runtime.runtime_db().transaction(|tx| {
-        tx.execute(
-            "INSERT INTO acp_model_requests VALUES ('default', ?1, 1, ?2)
-             ON CONFLICT(agent_id) DO UPDATE SET revision = revision + 1, model_id = excluded.model_id",
-            rusqlite::params![incarnation, model],
-        )?;
-        Ok(())
-    }).unwrap();
+    runtime
+        .runtime_db()
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO acp_model_requests (agent_id, incarnation, revision, model_id)
+                 VALUES ('default', ?1, 1, ?2)
+                 ON CONFLICT(agent_id) DO UPDATE SET revision = revision + 1, model_id = excluded.model_id",
+                rusqlite::params![incarnation, model],
+            )?;
+            Ok(())
+        })
+        .unwrap();
 }
 
 async fn model_view(runtime: &RuntimeHandle) -> holon_domain::AcpModelView {
@@ -575,6 +579,9 @@ async fn profile_model_cache_survives_idle_retirement_and_respects_live_empty_li
         choices: Vec::new(),
         current_model: None,
         attempt: None,
+        thinking_choices: Vec::new(),
+        current_thinking_level: None,
+        thinking_attempt: None,
     });
     let live_empty_view = model_view(&runtime).await;
     assert!(live_empty_view.choices.is_empty());
@@ -679,4 +686,196 @@ async fn stale_cached_model_request_is_rejected_authoritatively_on_turn() {
         model_view(&runtime).await.attempt,
         Some(AcpModelAttempt::Failed)
     );
+}
+
+fn save_model_and_thinking(
+    runtime: &RuntimeHandle,
+    model: Option<&str>,
+    thinking_level: Option<&str>,
+) {
+    let incarnation = runtime.instance_incarnation();
+    runtime
+        .runtime_db()
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO acp_model_requests
+                    (agent_id, incarnation, revision, model_id, thinking_revision, thinking_level)
+                 VALUES ('default', ?1, 1, ?2, 1, ?3)
+                 ON CONFLICT(agent_id) DO UPDATE SET
+                    revision = CASE WHEN model_id IS NOT excluded.model_id THEN revision + 1 ELSE revision END,
+                    model_id = excluded.model_id,
+                    thinking_revision = CASE WHEN thinking_level IS NOT excluded.thinking_level THEN thinking_revision + 1 ELSE thinking_revision END,
+                    thinking_level = excluded.thinking_level",
+                rusqlite::params![incarnation, model, thinking_level],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn config_with_thinking(
+    model: Option<&str>,
+    thinking_level: Option<&str>,
+) -> crate::config::AcpConfigFile {
+    let mut cfg = crate::config::AcpConfigFile::default();
+    if model.is_some() || thinking_level.is_some() {
+        cfg.profiles.insert(
+            holon_acp::antigravity::NAME.into(),
+            crate::config::AcpHarnessProfileConfigFile {
+                model: model.map(str::to_owned),
+                thinking_level: thinking_level.map(str::to_owned),
+                ..Default::default()
+            },
+        );
+    }
+    cfg
+}
+
+#[tokio::test]
+async fn thinking_level_hot_switches_in_place_and_maps_profile_extra_to_xhigh() {
+    use holon_domain::{AcpModelAttempt, AcpModelSource};
+
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    let exec = execution(workspace.path(), true);
+    runtime.set_acp_config_for_test(config_with_thinking(None, Some("extra")));
+    let peer = install_test_peer(
+        &runtime,
+        peer_config(TestPeerModelBehavior::ModernWithThinking),
+    )
+    .await;
+
+    // Turn 1: Profile thinking_level = "extra" maps to wire "xhigh" via session/set_config_option.
+    turn(&runtime, &exec, "profile extra").await;
+    assert_eq!(peer.handshakes(), 1);
+    assert_eq!(peer.method_count("session/new"), 1);
+    assert_eq!(
+        peer.config_option_calls(),
+        vec![("thought_level".into(), "xhigh".into())]
+    );
+    let view = model_view(&runtime).await;
+    assert_eq!(view.thinking_source, Some(AcpModelSource::Profile));
+    assert_eq!(view.requested_thinking_level.as_deref(), Some("extra"));
+    assert_eq!(view.thinking_attempt, Some(AcpModelAttempt::Confirmed));
+    assert_eq!(view.current_thinking_level.as_deref(), Some("xhigh"));
+    assert_eq!(view.last_confirmed_thinking_level.as_deref(), Some("xhigh"));
+    assert_eq!(view.thinking_choices.len(), 4);
+
+    // Turn 2: Hot-reload Profile thinking_level to "low" — must NOT kill/rebuild resident!
+    runtime.set_acp_config_for_test(config_with_thinking(None, Some("low")));
+    turn(&runtime, &exec, "profile hot reload").await;
+    assert_eq!(
+        peer.handshakes(),
+        1,
+        "changing thinking_level on a configOptions harness must not rebuild resident"
+    );
+    assert_eq!(peer.method_count("session/new"), 1);
+    assert_eq!(
+        peer.config_option_calls(),
+        vec![
+            ("thought_level".into(), "xhigh".into()),
+            ("thought_level".into(), "low".into()),
+        ]
+    );
+    let view = model_view(&runtime).await;
+    assert_eq!(view.current_thinking_level.as_deref(), Some("low"));
+    assert_eq!(view.thinking_attempt, Some(AcpModelAttempt::Confirmed));
+
+    // Turn 3: Agent override beats Profile and hot-switches in-place without rebuilding resident.
+    save_model_and_thinking(&runtime, None, Some("medium"));
+    turn(&runtime, &exec, "agent override").await;
+    assert_eq!(peer.handshakes(), 1);
+    let view = model_view(&runtime).await;
+    assert_eq!(view.thinking_source, Some(AcpModelSource::Agent));
+    assert_eq!(view.requested_thinking_level.as_deref(), Some("medium"));
+    assert_eq!(view.current_thinking_level.as_deref(), Some("medium"));
+    assert_eq!(view.thinking_attempt, Some(AcpModelAttempt::Confirmed));
+}
+
+#[tokio::test]
+async fn run_acp_turn_selects_model_before_thinking_and_reports_cross_model_failures() {
+    use holon_domain::{AcpModelAttempt, AcpModelSource};
+
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    let exec = execution(workspace.path(), true);
+    let peer = install_test_peer(
+        &runtime,
+        peer_config(TestPeerModelBehavior::ModernWithThinking),
+    )
+    .await;
+
+    // Turn 1: Explicitly switch to claude-opus-5-5 (3 tiers: low/medium/high) AND set thinking = medium.
+    save_model_and_thinking(&runtime, Some("claude-opus-5-5"), Some("medium"));
+    turn(&runtime, &exec, "model then thinking").await;
+    assert_eq!(
+        peer.config_option_calls(),
+        vec![
+            ("model".into(), "claude-opus-5-5".into()),
+            ("thought_level".into(), "medium".into()),
+        ],
+        "select_session_model must execute before select_session_thinking_level"
+    );
+    let view = model_view(&runtime).await;
+    assert_eq!(view.current_model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(view.current_thinking_level.as_deref(), Some("medium"));
+    assert_eq!(view.thinking_choices.len(), 3);
+
+    // Turn 2: Request unsupported "xhigh" on 3-tier claude-opus-5-5 -> must report thinking_attempt: Failed
+    // with valid choices instead of silently succeeding.
+    save_model_and_thinking(&runtime, Some("claude-opus-5-5"), Some("xhigh"));
+    let metadata = AcpTurnMetadata::resolve(
+        Some("turn-acp-invalid-thinking"),
+        0,
+        None,
+        None,
+        None,
+        crate::types::AuthorityClass::OperatorInstruction,
+    )
+    .unwrap();
+    let err = runtime
+        .run_acp_turn(
+            "default",
+            "should fail invalid thinking",
+            &[],
+            &exec,
+            &antigravity_binding(),
+            &metadata,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("unsupported thinking level must fail")
+        .to_string();
+    assert!(err.contains("`low`, `medium`, `high`"), "{err}");
+    let failed_view = model_view(&runtime).await;
+    assert_eq!(failed_view.thinking_source, Some(AcpModelSource::Agent));
+    assert_eq!(failed_view.thinking_attempt, Some(AcpModelAttempt::Failed));
+    assert!(
+        failed_view
+            .thinking_failure
+            .as_deref()
+            .is_some_and(|msg| msg.contains("`low`, `medium`, `high`")),
+        "{failed_view:?}"
+    );
+    assert_eq!(failed_view.thinking_choices.len(), 3);
+    assert_eq!(
+        peer.handshakes(),
+        1,
+        "resident must stay alive on thinking failure"
+    );
+
+    // Turn 3: Switch to Orchestrator (no thought_level) with no thinking override ->
+    // live view must return empty thinking_choices (must NOT fall back to cached 4-tier choices).
+    save_model_and_thinking(&runtime, Some("gemini-pro-orchestrator"), None);
+    turn(&runtime, &exec, "switch to orchestrator").await;
+    let orch_view = model_view(&runtime).await;
+    assert_eq!(
+        orch_view.current_model.as_deref(),
+        Some("gemini-pro-orchestrator")
+    );
+    assert!(
+        orch_view.thinking_choices.is_empty(),
+        "live Orchestrator must expose empty thinking_choices without falling back to cache"
+    );
+    assert_eq!(orch_view.current_thinking_level, None);
+    assert_eq!(orch_view.last_confirmed_thinking_level, None);
 }

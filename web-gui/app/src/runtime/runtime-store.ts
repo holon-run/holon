@@ -547,6 +547,7 @@ export interface RuntimeStoreState {
   pruneOperatorPrompts: (agentId: string, confirmedMessageIds: readonly string[]) => void;
   abortCurrentRun: (agentId: string | undefined, runId: string | null | undefined) => Promise<void>;
   setAgentAcpModel: (agentId: string, modelId: string | null) => Promise<void>;
+  setAgentAcpThinkingLevel: (agentId: string, thinkingLevel: string | null) => Promise<void>;
   refreshAgentAcpModels: (agentId: string) => Promise<void>;
   setAgentModel: (agentId: string | undefined, model: string, reasoningEffort?: string, serviceTier?: string) => Promise<void>;
   clearAgentModel: (agentId: string | undefined) => Promise<void>;
@@ -3818,6 +3819,14 @@ export const useRuntimeStore = create<RuntimeStoreState>((set, get) => {
   setAgentAcpModel: async (agentId, modelId) => {
     const request = captureClientRequest();
     await request.client.setAgentAcpModel(agentId, modelId);
+    if (isCurrentClientRequest(request)) {
+      if (!refreshSelectedAgentResources(agentId)) await get().refreshAgentState(agentId);
+    }
+  },
+
+  setAgentAcpThinkingLevel: async (agentId, thinkingLevel) => {
+    const request = captureClientRequest();
+    await request.client.setAgentAcpThinkingLevel(agentId, thinkingLevel);
     if (isCurrentClientRequest(request)) {
       if (!refreshSelectedAgentResources(agentId)) await get().refreshAgentState(agentId);
     }

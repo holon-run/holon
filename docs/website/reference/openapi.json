@@ -97,6 +97,12 @@
               "null"
             ]
           },
+          "current_thinking_level": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "failure": {
             "type": [
               "string",
@@ -109,7 +115,19 @@
               "null"
             ]
           },
+          "last_confirmed_thinking_level": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requested_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_thinking_level": {
             "type": [
               "string",
               "null"
@@ -117,11 +135,58 @@
           },
           "source": {
             "$ref": "#/components/schemas/AcpModelSource"
+          },
+          "thinking_attempt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AcpModelAttempt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "thinking_choices": {
+            "items": {
+              "$ref": "#/components/schemas/AcpThinkingChoice"
+            },
+            "type": "array"
+          },
+          "thinking_failure": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thinking_source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AcpModelSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
           "source",
           "choices"
+        ],
+        "type": "object"
+      },
+      "AcpThinkingChoice": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "name"
         ],
         "type": "object"
       },
@@ -3416,6 +3481,12 @@
                       "null"
                     ]
                   },
+                  "current_thinking_level": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "failure": {
                     "type": [
                       "string",
@@ -3428,7 +3499,19 @@
                       "null"
                     ]
                   },
+                  "last_confirmed_thinking_level": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "requested_model": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "requested_thinking_level": {
                     "type": [
                       "string",
                       "null"
@@ -3441,6 +3524,55 @@
                       "harness"
                     ],
                     "type": "string"
+                  },
+                  "thinking_attempt": {
+                    "enum": [
+                      "pending",
+                      "accepted",
+                      "confirmed",
+                      "failed",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "thinking_choices": {
+                    "items": {
+                      "properties": {
+                        "name": {
+                          "type": "string"
+                        },
+                        "value": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "value",
+                        "name"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "thinking_failure": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "thinking_source": {
+                    "enum": [
+                      "agent",
+                      "profile",
+                      "harness",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -4782,6 +4914,12 @@
                           "null"
                         ]
                       },
+                      "current_thinking_level": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "failure": {
                         "type": [
                           "string",
@@ -4794,7 +4932,19 @@
                           "null"
                         ]
                       },
+                      "last_confirmed_thinking_level": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "requested_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "requested_thinking_level": {
                         "type": [
                           "string",
                           "null"
@@ -4807,6 +4957,55 @@
                           "harness"
                         ],
                         "type": "string"
+                      },
+                      "thinking_attempt": {
+                        "enum": [
+                          "pending",
+                          "accepted",
+                          "confirmed",
+                          "failed",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "thinking_choices": {
+                        "items": {
+                          "properties": {
+                            "name": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "value",
+                            "name"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "thinking_failure": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "thinking_source": {
+                        "enum": [
+                          "agent",
+                          "profile",
+                          "harness",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       }
                     },
                     "required": [
@@ -5744,6 +5943,12 @@
                           "null"
                         ]
                       },
+                      "current_thinking_level": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "failure": {
                         "type": [
                           "string",
@@ -5756,7 +5961,19 @@
                           "null"
                         ]
                       },
+                      "last_confirmed_thinking_level": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "requested_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "requested_thinking_level": {
                         "type": [
                           "string",
                           "null"
@@ -5769,6 +5986,55 @@
                           "harness"
                         ],
                         "type": "string"
+                      },
+                      "thinking_attempt": {
+                        "enum": [
+                          "pending",
+                          "accepted",
+                          "confirmed",
+                          "failed",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "thinking_choices": {
+                        "items": {
+                          "properties": {
+                            "name": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "value",
+                            "name"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "thinking_failure": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "thinking_source": {
+                        "enum": [
+                          "agent",
+                          "profile",
+                          "harness",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       }
                     },
                     "required": [
@@ -7346,6 +7612,12 @@
                           "null"
                         ]
                       },
+                      "current_thinking_level": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "failure": {
                         "type": [
                           "string",
@@ -7358,7 +7630,19 @@
                           "null"
                         ]
                       },
+                      "last_confirmed_thinking_level": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "requested_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "requested_thinking_level": {
                         "type": [
                           "string",
                           "null"
@@ -7371,6 +7655,55 @@
                           "harness"
                         ],
                         "type": "string"
+                      },
+                      "thinking_attempt": {
+                        "enum": [
+                          "pending",
+                          "accepted",
+                          "confirmed",
+                          "failed",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "thinking_choices": {
+                        "items": {
+                          "properties": {
+                            "name": {
+                              "type": "string"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "value",
+                            "name"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "thinking_failure": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "thinking_source": {
+                        "enum": [
+                          "agent",
+                          "profile",
+                          "harness",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       }
                     },
                     "required": [
@@ -8549,6 +8882,12 @@
                                 "null"
                               ]
                             },
+                            "current_thinking_level": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
                             "failure": {
                               "type": [
                                 "string",
@@ -8561,7 +8900,19 @@
                                 "null"
                               ]
                             },
+                            "last_confirmed_thinking_level": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
                             "requested_model": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "requested_thinking_level": {
                               "type": [
                                 "string",
                                 "null"
@@ -8574,6 +8925,55 @@
                                 "harness"
                               ],
                               "type": "string"
+                            },
+                            "thinking_attempt": {
+                              "enum": [
+                                "pending",
+                                "accepted",
+                                "confirmed",
+                                "failed",
+                                null
+                              ],
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "thinking_choices": {
+                              "items": {
+                                "properties": {
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "value": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "value",
+                                  "name"
+                                ],
+                                "type": "object"
+                              },
+                              "type": "array"
+                            },
+                            "thinking_failure": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "thinking_source": {
+                              "enum": [
+                                "agent",
+                                "profile",
+                                "harness",
+                                null
+                              ],
+                              "type": [
+                                "string",
+                                "null"
+                              ]
                             }
                           },
                           "required": [
@@ -31203,11 +31603,14 @@
               "model_id": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "thinking_level": {
+                "minLength": 1,
+                "type": "string"
               }
             },
             "required": [
-              "action",
-              "model_id"
+              "action"
             ],
             "type": "object"
           },
@@ -31217,6 +31620,14 @@
               "action": {
                 "enum": [
                   "clear"
+                ],
+                "type": "string"
+              },
+              "target": {
+                "enum": [
+                  "all",
+                  "model",
+                  "thinking_level"
                 ],
                 "type": "string"
               }
@@ -40870,7 +41281,7 @@
     },
     "/api/control/agents/{agent_id}/acp-model": {
       "post": {
-        "description": "Set or clear the ACP model request for the current agent incarnation, without starting an agent or contacting the harness. A successful response acknowledges storage only.",
+        "description": "Set or clear the ACP model and/or thinking_level request for the current agent incarnation, without starting an agent or contacting the harness. A successful response acknowledges storage only.",
         "operationId": "setAgentAcpModel",
         "parameters": [
           {
@@ -40930,7 +41341,7 @@
             "BearerAuth": []
           }
         ],
-        "summary": "Save an ACP model request",
+        "summary": "Save an ACP model or thinking-level request",
         "tags": [
           "control"
         ]
@@ -40938,7 +41349,7 @@
     },
     "/api/control/agents/{agent_id}/acp-model/refresh": {
       "post": {
-        "description": "Probe the agent's configured ACP harness profile in an isolated, read-only process to refresh cached selectable model choices without activating the agent or mutating its session state.",
+        "description": "Probe the agent's configured ACP harness profile in an isolated, read-only process to refresh cached selectable model and thinking-level choices without activating the agent or mutating its session state.",
         "operationId": "refreshAgentAcpModels",
         "parameters": [
           {
@@ -40988,7 +41399,7 @@
             "BearerAuth": []
           }
         ],
-        "summary": "Refresh ACP model choices",
+        "summary": "Refresh ACP model and thinking-level choices",
         "tags": [
           "control"
         ]

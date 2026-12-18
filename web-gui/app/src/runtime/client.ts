@@ -2663,8 +2663,16 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
     async setAgentAcpModel(agentId: string, modelId: string | null): Promise<void> {
       if (!baseUrl) throw new Error("Holon API base URL is not configured.");
       const request: components["schemas"]["SetAgentAcpModelRequest"] = modelId === null
-        ? { action: "clear" }
+        ? { action: "clear", target: "model" }
         : { action: "set", model_id: modelId };
+      await postJson<unknown>(fetchImpl, baseUrl, `/control/agents/${encodeURIComponent(agentId)}/acp-model`,
+        request, requestHeaders, { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS });
+    },
+    async setAgentAcpThinkingLevel(agentId: string, thinkingLevel: string | null): Promise<void> {
+      if (!baseUrl) throw new Error("Holon API base URL is not configured.");
+      const request: components["schemas"]["SetAgentAcpModelRequest"] = thinkingLevel === null
+        ? { action: "clear", target: "thinking_level" }
+        : { action: "set", thinking_level: thinkingLevel };
       await postJson<unknown>(fetchImpl, baseUrl, `/control/agents/${encodeURIComponent(agentId)}/acp-model`,
         request, requestHeaders, { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS });
     },

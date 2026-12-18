@@ -345,6 +345,7 @@ export function App() {
   const sendOperatorPrompt = useRuntimeStore((state) => state.sendOperatorPrompt);
   const abortCurrentRun = useRuntimeStore((state) => state.abortCurrentRun);
   const setAgentAcpModel = useRuntimeStore((state) => state.setAgentAcpModel);
+  const setAgentAcpThinkingLevel = useRuntimeStore((state) => state.setAgentAcpThinkingLevel);
   const refreshAgentAcpModels = useRuntimeStore((state) => state.refreshAgentAcpModels);
   const setAgentModel = useRuntimeStore((state) => state.setAgentModel);
   const clearAgentModel = useRuntimeStore((state) => state.clearAgentModel);
@@ -1907,6 +1908,7 @@ export function App() {
             navigationPending={agentNavigation?.agentId === activeAgent.id && conversationSession.location?.kind !== "ready"}
             onRefreshModels={refreshModelCatalog}
             onSetAcpModel={(modelId) => setAgentAcpModel(activeAgent.id, modelId)}
+            onSetAcpThinkingLevel={(level) => setAgentAcpThinkingLevel(activeAgent.id, level)}
             onRefreshAcpModels={() => refreshAgentAcpModels(activeAgent.id)}
             onSetModel={(model, reasoningEffort, serviceTier) => setAgentModel(activeAgent.id, model, reasoningEffort, serviceTier)}
             onClearModel={() => clearAgentModel(activeAgent.id)}

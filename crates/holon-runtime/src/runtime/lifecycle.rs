@@ -1105,10 +1105,9 @@ impl RuntimeHandle {
                 .runtime_db()
                 .acp_model_request_and_cache(&agent.id, self.instance_incarnation(), cache_key)
                 .await?;
-            let last_confirmed = agent
-                .acp_session_state
-                .as_ref()
-                .and_then(|session| session.current_model.clone());
+            let last_confirmed = super::acp_model::LastConfirmedAcpState::from_session(
+                agent.acp_session_state.as_deref(),
+            );
             Some(self.live_acp_model_view(
                 &agent.execution_driver,
                 last_confirmed,

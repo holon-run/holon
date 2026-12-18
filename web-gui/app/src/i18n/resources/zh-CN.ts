@@ -205,7 +205,13 @@ const zh: Record<string, any> = {
     "acpModelPending": "{{model}}（待生效）",
     "acpModelFailed": "{{model}}（切换失败）",
     "acpModelWithPendingSwitch": "{{current}}（下轮：{{requested}}）",
-    "acpModelWithFailedSwitch": "{{current}}（切换失败：{{requested}}）"
+    "acpModelWithFailedSwitch": "{{current}}（切换失败：{{requested}}）",
+    "acpThinkingDefault": "默认",
+    "acpThinkingDefaultWithValue": "默认（{{level}}）",
+    "acpThinkingDefaultHint": "当前使用 harness 默认档位（{{level}}），选择具体档位可为该智能体单独覆盖。",
+    "acpThinkingDefaultHintUnknown": "当前使用 harness 默认思考级别。",
+    "acpThinkingOverrideHint": "已设置当前智能体覆盖，选择「默认」可恢复 harness 默认档位。",
+    "acpThinkingSaveFailed": "未能保存思考级别，请重试。"
 },
   badge: {
     ready: "就绪",

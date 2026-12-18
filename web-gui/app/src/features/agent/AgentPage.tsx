@@ -66,7 +66,9 @@ export interface ConversationTimelineBundle extends ConversationTimelineActions 
   onRetryLocation?: () => void;
 }
 
-import { AcpModelOptions, acpModelName } from "./AcpModelOptions";
+import { AcpModelOptions, acpModelName, acpThinkingChoiceMatch, acpThinkingName } from "./AcpModelOptions";
+
+const ACP_THINKING_DEFAULT_VALUE = "__acp_default__";
 
 interface AgentPageProps {
   agent: AgentSummary;
@@ -94,6 +96,7 @@ interface AgentPageProps {
   navigationPending?: boolean;
   onRefreshModels: () => Promise<void>;
   onSetAcpModel?: (modelId: string | null) => Promise<void>;
+  onSetAcpThinkingLevel?: (thinkingLevel: string | null) => Promise<void>;
   onRefreshAcpModels?: () => Promise<void>;
   onSetModel: (model: string, reasoningEffort?: string, serviceTier?: string) => Promise<void>;
   onClearModel: () => Promise<void>;
@@ -250,6 +253,7 @@ export function AgentPage({
   navigationPending = false,
   onRefreshModels,
   onSetAcpModel,
+  onSetAcpThinkingLevel,
   onRefreshAcpModels,
   onSetModel,
   onClearModel,
@@ -274,6 +278,9 @@ export function AgentPage({
   const [acpModelRefreshing, setAcpModelRefreshing] = useState(false);
   const [acpModelRefreshError, setAcpModelRefreshError] = useState<string | null>(null);
   const [acpSavedSelection, setAcpSavedSelection] = useState<{ previous: string; id: string | null }>();
+  const [acpThinkingSaving, setAcpThinkingSaving] = useState(false);
+  const [acpThinkingSaveError, setAcpThinkingSaveError] = useState(false);
+  const [acpSavedThinkingSelection, setAcpSavedThinkingSelection] = useState<{ previous: string; value: string | null }>();
   const [selectedReasoningEffort, setSelectedReasoningEffort] = useState("auto");
   const [optionPopover, setOptionPopover] = useState<"speed" | "thinking" | null>(null);
   const [modelMenuStyle, setModelMenuStyle] = useState<CSSProperties | null>(null);
@@ -381,6 +388,43 @@ export function AgentPage({
     ? acpModelName(acpModel, acpModel?.source === "profile" ? acpModel.requested_model : acpModel?.current_model)
     : undefined;
   const acpMenuVisible = isAcpDriver && modelPickerOpen && modelMenuStyle !== null;
+  const acpThinkingChoices = acpModel?.thinking_choices ?? [];
+  const acpThinkingRequestKey = JSON.stringify([
+    activeAgent.id,
+    acpModel?.thinking_source,
+    acpModel?.requested_thinking_level,
+  ]);
+  const acpThinkingLocalSelection = acpSavedThinkingSelection?.previous === acpThinkingRequestKey
+    ? acpSavedThinkingSelection
+    : undefined;
+  const acpThinkingOverride = acpThinkingLocalSelection
+    ? acpThinkingLocalSelection.value !== null
+    : acpModel?.thinking_source === "agent";
+  const acpThinkingSelectedValue = acpThinkingLocalSelection
+    ? acpThinkingLocalSelection.value
+    : (acpModel?.requested_thinking_level ?? null);
+  const acpThinkingCurrentValue = acpModel?.current_thinking_level ?? acpModel?.last_confirmed_thinking_level ?? null;
+  const acpThinkingDefaultSourceValue = acpModel?.thinking_source === "profile"
+    ? acpModel.requested_thinking_level
+    : acpThinkingCurrentValue;
+  const acpThinkingDefaultDisplay = acpThinkingName(acpModel, acpThinkingDefaultSourceValue);
+  const acpThinkingLabel = acpThinkingOverride
+    ? (acpThinkingName(acpModel, acpThinkingSelectedValue) ?? t("modelUi.acpThinkingDefault"))
+    : (acpThinkingDefaultDisplay
+      ? t("modelUi.acpThinkingDefaultWithValue", { level: acpThinkingDefaultDisplay })
+      : t("modelUi.acpThinkingDefault"));
+  const acpThinkingPickerValue = acpThinkingOverride && acpThinkingSelectedValue
+    ? (acpThinkingChoiceMatch(acpModel, acpThinkingSelectedValue)?.value ?? acpThinkingSelectedValue)
+    : ACP_THINKING_DEFAULT_VALUE;
+  const acpThinkingDescription = acpThinkingSaveError
+    ? t("modelUi.acpThinkingSaveFailed")
+    : (!acpThinkingLocalSelection && acpModel?.thinking_attempt === "failed" && acpModel.thinking_failure)
+      ? acpModel.thinking_failure
+      : acpThinkingOverride
+        ? t("modelUi.acpThinkingOverrideHint")
+        : acpThinkingDefaultDisplay
+          ? t("modelUi.acpThinkingDefaultHint", { level: acpThinkingDefaultDisplay })
+          : t("modelUi.acpThinkingDefaultHintUnknown");
 
   useLayoutEffect(() => {
     if (!acpMenuVisible) return;
@@ -395,6 +439,16 @@ export function AgentPage({
   useEffect(() => {
     setAcpSavedSelection((selection) => selection?.previous === acpRequestKey ? selection : undefined);
   }, [acpRequestKey]);
+
+  useEffect(() => {
+    setAcpSavedThinkingSelection((selection) => (selection?.previous === acpThinkingRequestKey ? selection : undefined));
+  }, [acpThinkingRequestKey]);
+
+  useEffect(() => {
+    if (isAcpDriver && acpThinkingChoices.length === 0) {
+      setOptionPopover((current) => (current === "thinking" ? null : current));
+    }
+  }, [isAcpDriver, acpThinkingChoices.length]);
   const trimmedPrompt = prompt.trim();
   const composerHasDraft = trimmedPrompt.length > 0 || attachments.length > 0;
   const composerAction = composerPrimaryAction({
@@ -403,7 +457,7 @@ export function AgentPage({
     sendingPrompt,
   });
   const canStopCurrentRun = composerAction === "stop-run" && Boolean(activeAgent.currentRunId) && !abortingRun;
-  const canSendPrompt = composerHasDraft && !sendingPrompt && !sendDisabledReason && !acpModelSaving;
+  const canSendPrompt = composerHasDraft && !sendingPrompt && !sendDisabledReason && !acpModelSaving && !acpThinkingSaving;
   const selectedModelRoute = activeAgent.modelSelection ?? activeAgent.model;
   const selectedModelOption = modelCatalog.options.find((option) => option.routeRef === selectedModelRoute);
   const serviceTierValues = selectedModelOption?.serviceTierOptions ?? [];
@@ -426,6 +480,7 @@ export function AgentPage({
     setModelPickerOpen(false);
     setOptionPopover(null);
     setAcpModelRefreshError(null);
+    setAcpThinkingSaveError(false);
     setSelectedReasoningEffort(activeAgent.modelReasoningEffort ?? "auto");
   }, [activeAgent.id, activeAgent.modelReasoningEffort]);
 
@@ -928,6 +983,24 @@ export function AgentPage({
     }
   }
 
+  async function handleSelectAcpThinkingLevel(nextValue: string) {
+    if (!onSetAcpThinkingLevel || acpThinkingSaving) return;
+    const value = nextValue === ACP_THINKING_DEFAULT_VALUE ? null : nextValue;
+    if (value !== null && !acpThinkingChoices.some((choice) => choice.value === value)) return;
+    if (!acpThinkingOverride && value === null) return;
+    if (acpThinkingOverride && value !== null && value === acpThinkingPickerValue) return;
+    setAcpThinkingSaveError(false);
+    setAcpThinkingSaving(true);
+    try {
+      await onSetAcpThinkingLevel(value);
+      setAcpSavedThinkingSelection({ previous: acpThinkingRequestKey, value });
+    } catch {
+      setAcpThinkingSaveError(true);
+    } finally {
+      setAcpThinkingSaving(false);
+    }
+  }
+
   async function handleSelectModel(option: RuntimeModelOption, reasoningEffort = selectedReasoningEffort) {
     if (!option.available || changingModel) return;
 
@@ -1273,6 +1346,35 @@ export function AgentPage({
                       open={optionPopover === "thinking"}
                       onOpenChange={(open) => { if (open) setModelPickerOpen(false); setOptionPopover(open ? "thinking" : null); }}
                       onChange={(effort) => void handleReasoningChange(effort)}
+                    />
+                  ) : null}
+                  {isAcpDriver && acpThinkingChoices.length > 0 ? (
+                    <ComposerOptionPicker
+                      kind="thinking"
+                      title={t("agent.thinkingLevel")}
+                      label={acpThinkingLabel}
+                      triggerLabel={t("agent.thinkingAria", { level: acpThinkingLabel })}
+                      icon={(
+                        <svg className="composer-option-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path d="M8 1.5L6 6H2.5L5.5 8.5L4 13L8 10L12 13L10.5 8.5L13.5 6H10L8 1.5Z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" fill="none" />
+                        </svg>
+                      )}
+                      value={acpThinkingPickerValue}
+                      options={[
+                        {
+                          value: ACP_THINKING_DEFAULT_VALUE,
+                          label: acpThinkingDefaultDisplay
+                            ? t("modelUi.acpThinkingDefaultWithValue", { level: acpThinkingDefaultDisplay })
+                            : t("modelUi.acpThinkingDefault"),
+                        },
+                        ...acpThinkingChoices.map((choice) => ({ value: choice.value, label: choice.name })),
+                      ]}
+                      description={acpThinkingDescription}
+                      isOverride={acpThinkingOverride}
+                      disabled={!onSetAcpThinkingLevel || acpThinkingSaving || acpModelSaving}
+                      open={optionPopover === "thinking"}
+                      onOpenChange={(open) => { if (open) setModelPickerOpen(false); setOptionPopover(open ? "thinking" : null); }}
+                      onChange={(level) => void handleSelectAcpThinkingLevel(level)}
                     />
                   ) : null}
                   {modelPickerOpen && modelMenuStyle ? (

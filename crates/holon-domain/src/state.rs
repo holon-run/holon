@@ -234,6 +234,9 @@ pub struct AcpSessionState {
     /// Last model advertised or acknowledged by the harness for this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_model: Option<String>,
+    /// Last thinking level advertised or acknowledged by the harness for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_thinking_level: Option<String>,
     pub bound_execution_root: String,
     #[serde(default)]
     pub bound_additional_dirs: Vec<String>,

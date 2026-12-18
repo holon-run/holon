@@ -1472,6 +1472,42 @@ impl LocalClient {
         .await
     }
 
+    pub async fn set_agent_acp_model(
+        &self,
+        agent_id: &str,
+        model_id: Option<String>,
+        thinking_level: Option<String>,
+    ) -> Result<Value> {
+        self.post_control_json(
+            &format!("/control/agents/{agent_id}/acp-model"),
+            &crate::wire::SetAgentAcpModelRequest::Set {
+                model_id,
+                thinking_level,
+            },
+        )
+        .await
+    }
+
+    pub async fn clear_agent_acp_model(
+        &self,
+        agent_id: &str,
+        target: Option<crate::wire::AcpModelClearTarget>,
+    ) -> Result<Value> {
+        self.post_control_json(
+            &format!("/control/agents/{agent_id}/acp-model"),
+            &crate::wire::SetAgentAcpModelRequest::Clear { target },
+        )
+        .await
+    }
+
+    pub async fn refresh_agent_acp_models(&self, agent_id: &str) -> Result<Value> {
+        self.post_control_json(
+            &format!("/control/agents/{agent_id}/acp-model/refresh"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
     pub async fn list_skills(&self, agent_id: &str) -> Result<Value> {
         let path = api_path(&format!("/agents/{}/skills", agent_id));
         let body = self.send(RequestSpec::get(&path), false).await?;

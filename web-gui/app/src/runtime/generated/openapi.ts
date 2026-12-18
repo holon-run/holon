@@ -1235,8 +1235,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Save an ACP model request
-         * @description Set or clear the ACP model request for the current agent incarnation, without starting an agent or contacting the harness. A successful response acknowledges storage only.
+         * Save an ACP model or thinking-level request
+         * @description Set or clear the ACP model and/or thinking_level request for the current agent incarnation, without starting an agent or contacting the harness. A successful response acknowledges storage only.
          */
         post: operations["setAgentAcpModel"];
         delete?: never;
@@ -1255,8 +1255,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Refresh ACP model choices
-         * @description Probe the agent's configured ACP harness profile in an isolated, read-only process to refresh cached selectable model choices without activating the agent or mutating its session state.
+         * Refresh ACP model and thinking-level choices
+         * @description Probe the agent's configured ACP harness profile in an isolated, read-only process to refresh cached selectable model and thinking-level choices without activating the agent or mutating its session state.
          */
         post: operations["refreshAgentAcpModels"];
         delete?: never;
@@ -4222,10 +4222,21 @@ export interface components {
             choices: components["schemas"]["AcpModelChoice"][];
             choices_source?: components["schemas"]["AcpModelChoicesSource"] | null;
             current_model?: string | null;
+            current_thinking_level?: string | null;
             failure?: string | null;
             last_confirmed_model?: string | null;
+            last_confirmed_thinking_level?: string | null;
             requested_model?: string | null;
+            requested_thinking_level?: string | null;
             source: components["schemas"]["AcpModelSource"];
+            thinking_attempt?: components["schemas"]["AcpModelAttempt"] | null;
+            thinking_choices?: components["schemas"]["AcpThinkingChoice"][];
+            thinking_failure?: string | null;
+            thinking_source?: components["schemas"]["AcpModelSource"] | null;
+        };
+        AcpThinkingChoice: {
+            name: string;
+            value: string;
         };
         ActiveWorkspaceEntry: {
             access_mode: components["schemas"]["WorkspaceAccessMode"];
@@ -5140,11 +5151,23 @@ export interface components {
                     /** @enum {string|null} */
                     choices_source?: "live" | "cached" | null;
                     current_model?: string | null;
+                    current_thinking_level?: string | null;
                     failure?: string | null;
                     last_confirmed_model?: string | null;
+                    last_confirmed_thinking_level?: string | null;
                     requested_model?: string | null;
+                    requested_thinking_level?: string | null;
                     /** @enum {string} */
                     source: "agent" | "profile" | "harness";
+                    /** @enum {string|null} */
+                    thinking_attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                    thinking_choices?: {
+                        name: string;
+                        value: string;
+                    }[];
+                    thinking_failure?: string | null;
+                    /** @enum {string|null} */
+                    thinking_source?: "agent" | "profile" | "harness" | null;
                 } | null;
                 kind: string;
                 native?: {
@@ -5525,11 +5548,23 @@ export interface components {
                         /** @enum {string|null} */
                         choices_source?: "live" | "cached" | null;
                         current_model?: string | null;
+                        current_thinking_level?: string | null;
                         failure?: string | null;
                         last_confirmed_model?: string | null;
+                        last_confirmed_thinking_level?: string | null;
                         requested_model?: string | null;
+                        requested_thinking_level?: string | null;
                         /** @enum {string} */
                         source: "agent" | "profile" | "harness";
+                        /** @enum {string|null} */
+                        thinking_attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        thinking_choices?: {
+                            name: string;
+                            value: string;
+                        }[];
+                        thinking_failure?: string | null;
+                        /** @enum {string|null} */
+                        thinking_source?: "agent" | "profile" | "harness" | null;
                     } | null;
                     active_workspace_entry?: {
                         /** @enum {string} */
@@ -5794,11 +5829,23 @@ export interface components {
                         /** @enum {string|null} */
                         choices_source?: "live" | "cached" | null;
                         current_model?: string | null;
+                        current_thinking_level?: string | null;
                         failure?: string | null;
                         last_confirmed_model?: string | null;
+                        last_confirmed_thinking_level?: string | null;
                         requested_model?: string | null;
+                        requested_thinking_level?: string | null;
                         /** @enum {string} */
                         source: "agent" | "profile" | "harness";
+                        /** @enum {string|null} */
+                        thinking_attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        thinking_choices?: {
+                            name: string;
+                            value: string;
+                        }[];
+                        thinking_failure?: string | null;
+                        /** @enum {string|null} */
+                        thinking_source?: "agent" | "profile" | "harness" | null;
                     } | null;
                     kind: string;
                     native?: {
@@ -6232,11 +6279,23 @@ export interface components {
                         /** @enum {string|null} */
                         choices_source?: "live" | "cached" | null;
                         current_model?: string | null;
+                        current_thinking_level?: string | null;
                         failure?: string | null;
                         last_confirmed_model?: string | null;
+                        last_confirmed_thinking_level?: string | null;
                         requested_model?: string | null;
+                        requested_thinking_level?: string | null;
                         /** @enum {string} */
                         source: "agent" | "profile" | "harness";
+                        /** @enum {string|null} */
+                        thinking_attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        thinking_choices?: {
+                            name: string;
+                            value: string;
+                        }[];
+                        thinking_failure?: string | null;
+                        /** @enum {string|null} */
+                        thinking_source?: "agent" | "profile" | "harness" | null;
                     } | null;
                     kind: string;
                     native?: {
@@ -6550,11 +6609,23 @@ export interface components {
                             /** @enum {string|null} */
                             choices_source?: "live" | "cached" | null;
                             current_model?: string | null;
+                            current_thinking_level?: string | null;
                             failure?: string | null;
                             last_confirmed_model?: string | null;
+                            last_confirmed_thinking_level?: string | null;
                             requested_model?: string | null;
+                            requested_thinking_level?: string | null;
                             /** @enum {string} */
                             source: "agent" | "profile" | "harness";
+                            /** @enum {string|null} */
+                            thinking_attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                            thinking_choices?: {
+                                name: string;
+                                value: string;
+                            }[];
+                            thinking_failure?: string | null;
+                            /** @enum {string|null} */
+                            thinking_source?: "agent" | "profile" | "harness" | null;
                         } | null;
                         kind: string;
                         native?: {
@@ -13240,10 +13311,13 @@ export interface components {
         SetAgentAcpModelRequest: {
             /** @enum {string} */
             action: "set";
-            model_id: string;
+            model_id?: string;
+            thinking_level?: string;
         } | {
             /** @enum {string} */
             action: "clear";
+            /** @enum {string} */
+            target?: "all" | "model" | "thinking_level";
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         SetAgentModelRequest: {
