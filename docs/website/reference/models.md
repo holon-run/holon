@@ -7,7 +7,7 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **401 static models**.
+across **54 endpoints** and **405 static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -247,6 +247,7 @@ and capabilities.
 | `gemini` | `gemini-4-neon` | `gemini/gemini-4-neon` | 1048576 | 65536 | ✅ | ✅ |
 | `gemini` | `gemini-flash-latest` | `gemini/gemini-flash-latest` | 1048576 | 65536 | ✅ | ✅ |
 | `gemini` | `gemini-flash-lite-latest` | `gemini/gemini-flash-lite-latest` | 1048576 | 65536 | ✅ | ✅ |
+| `gemini` | `gemini-helium` | `gemini/gemini-helium` | 1048576 | 65536 | ✅ | ✅ |
 | `huggingface` | `openai/gpt-oss-120b` | `huggingface/openai/gpt-oss-120b` | 131072 | — | ✅ | — |
 | `kilocode` | `kilo-auto/balanced` | `kilocode/kilo-auto/balanced` | 1000000 | — | ✅ | ✅ |
 | `kilocode` | `kilo-auto/efficient` | `kilocode/kilo-auto/efficient` | 1000000 | — | ✅ | ✅ |
@@ -266,6 +267,8 @@ and capabilities.
 | `minimax-cn` | `MiniMax-M4` | `minimax-cn/MiniMax-M4` | 1000000 | 131072 | ✅ | ✅ |
 | `minimax-cn` | `MiniMax-M4-Highspeed` | `minimax-cn/MiniMax-M4-Highspeed` | 1000000 | 131072 | ✅ | ✅ |
 | `mistral` | `codestral-latest` | `mistral/codestral-latest` | 128000 | 4096 | — | — |
+| `mistral` | `mistral-5-flash` | `mistral/mistral-5-flash` | 1048576 | 256000 | ✅ | ✅ |
+| `mistral` | `mistral-5-nano` | `mistral/mistral-5-nano` | 1048576 | 256000 | ✅ | ✅ |
 | `mistral` | `mistral-large-4` | `mistral/mistral-large-4` | 1048576 | 262144 | ✅ | ✅ |
 | `mistral` | `mistral-large-latest` | `mistral/mistral-large-latest` | 256000 | 16384 | — | ✅ |
 | `mistral` | `mistral-medium-latest` | `mistral/mistral-medium-latest` | 256000 | 8192 | ✅ | ✅ |
@@ -424,6 +427,7 @@ and capabilities.
 | `vercel-ai-gateway` | `openai/gpt-5.4-pro` | `vercel-ai-gateway/openai/gpt-5.4-pro` | 1050000 | 128000 | ✅ | ✅ |
 | `volcengine` | `MiniMax-M3` | `volcengine/MiniMax-M3` | 1000000 | 8192 | ✅ | — |
 | `volcengine` | `ark-code-latest` | `volcengine/ark-code-latest` | 256000 | 65536 | ✅ | — |
+| `volcengine` | `coze-2-2-turbo-261215` | `volcengine/coze-2-2-turbo-261215` | — | 262144 | ✅ | ✅ |
 | `volcengine` | `deepseek-latest` | `volcengine/deepseek-latest` | — | — | — | — |
 | `volcengine` | `deepseek-v3-2-251201` | `volcengine/deepseek-v3-2-251201` | 128000 | 4096 | — | — |
 | `volcengine` | `deepseek-v4-1-flash-260910` | `volcengine/deepseek-v4-1-flash-260910` | — | 131072 | ✅ | ✅ |
