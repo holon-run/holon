@@ -1277,9 +1277,13 @@ async fn daemon_coordinator_paces_legacy_residue_drain() {
             |row| row.get(0),
         )
         .unwrap();
+    // The first coordinator sweep starts one due daily reminder discovery
+    // round, which paginates through every supervised child (3 pages of 16)
+    // and records exactly one observation per child. The paced legacy residue
+    // continuation must not add repeat observation work on top of that round.
     assert_eq!(
-        observed, 16,
-        "residue continuation must not repeat responsibility observations"
+        observed, 48,
+        "one daily reminder round must observe every supervised child once; residue continuation must not repeat responsibility observations"
     );
 
     // Check progress with a generous deadline, independently of 1s throughput.

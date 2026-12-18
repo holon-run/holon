@@ -943,14 +943,10 @@ impl RuntimeDb {
         now: DateTime<Utc>,
     ) -> Result<bool> {
         self.transaction(|tx| {
-            if !parent_can_receive_tx(tx, &message.agent_id)? {
-                return Ok(false);
-            }
-            if parent_busy_blocker_tx(tx, &message.agent_id)?.is_some() {
-                // Defer, do not settle: the outbox is retried when the parent is idle.
-                return Ok(false);
-            }
             // An already durable queue admission is authoritative on replay.
+            // Check it before live parent checks: the admitted reminder itself
+            // may be what makes the parent busy or stopped, and an idempotent
+            // replay must not fail as stale.
             let queued: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM queue_entries WHERE message_id = ?1)",
                 [&message.id],
@@ -958,6 +954,13 @@ impl RuntimeDb {
             )?;
             if queued {
                 return Ok(true);
+            }
+            if !parent_can_receive_tx(tx, &message.agent_id)? {
+                return Ok(false);
+            }
+            if parent_busy_blocker_tx(tx, &message.agent_id)?.is_some() {
+                // Defer, do not settle: the outbox is retried when the parent is idle.
+                return Ok(false);
             }
             if !validate_pending_outbox_candidates_tx(tx, &message.agent_id, &message.id, now)? {
                 tx.execute(

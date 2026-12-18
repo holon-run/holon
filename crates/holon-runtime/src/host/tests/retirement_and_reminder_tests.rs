@@ -387,7 +387,11 @@ async fn subagent_reminder_observation_is_durable_bounded_and_read_only() {
     let parent = host.default_runtime().await.unwrap();
     let child = retained_cleanup_fixture(&host, "reminder-child");
     let db = host.runtime_db();
-    let now = Utc::now();
+    // Keep the simulated 7-day due point before the runtime wall clock so
+    // admission-time revalidation (`RuntimeHandle::enqueue`) accepts the staged
+    // reminder. A future-dated scan fixture would look stale against `self.now()`
+    // even though no candidate fact changed.
+    let now = Utc::now() - chrono::Duration::days(8);
     let seven_days = chrono::Duration::days(7);
     let first = db.scan_subagent_reminder_round(16, now, true).unwrap();
     assert!(first.ran);
