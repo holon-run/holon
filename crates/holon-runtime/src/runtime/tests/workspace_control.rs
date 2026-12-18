@@ -143,7 +143,8 @@ struct WorktreeLifecycleProvider {
 #[async_trait]
 impl AgentProvider for WorktreeLifecycleProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-        assert!(request
+        assert!(request.tools.iter().any(|tool| tool.name == "ExecCommand"));
+        assert!(!request
             .tools
             .iter()
             .any(|tool| tool.name == "RemoveWorktree"));
@@ -278,12 +279,9 @@ async fn supervised_child_worktree_cleanup_survives_task_completion_and_reload()
     let child = host.get_operator_agent(&invoked.agent_id).await.unwrap();
     let identity = child.agent_identity_view().await.unwrap();
     assert_eq!(identity.profile_preset, AgentProfilePreset::PrivateChild);
-    assert!(child
-        .filtered_tool_specs()
-        .await
-        .unwrap()
-        .iter()
-        .any(|tool| tool.name == "RemoveWorktree"));
+    let child_tools = child.filtered_tool_specs().await.unwrap();
+    assert!(child_tools.iter().any(|tool| tool.name == "ExecCommand"));
+    assert!(!child_tools.iter().any(|tool| tool.name == "RemoveWorktree"));
     // The reloaded creator and its parent use exactly the same cleanup service.
     git(
         repo.path(),

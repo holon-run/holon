@@ -44,6 +44,8 @@ runtime_async_tests!(
     exit_worktree_keep_restores_workspace_and_persists_state,
     exit_worktree_does_not_remove_clean_worktree,
     exit_worktree_does_not_remove_dirty_worktree,
+    mid_turn_cli_workspace_switch_updates_apply_patch_and_exec_command_root,
+    mid_turn_cli_worktree_create_updates_apply_patch_and_exec_command_root,
 );
 
 serial_worktree_child_agent_tests!(

@@ -1231,3 +1231,406 @@ pub async fn worktree_subagent_task_retains_worktree_when_changes_detected_wt105
 
     Ok(())
 }
+
+struct MidTurnCliWorkspaceProvider {
+    switch_cmd: Mutex<Option<String>>,
+    patch_text: String,
+    probe_cmd: String,
+    observed_tool_names: Mutex<Vec<String>>,
+    observed_results: Mutex<Vec<String>>,
+}
+
+impl MidTurnCliWorkspaceProvider {
+    fn new(patch_text: String, probe_cmd: String) -> Self {
+        Self {
+            switch_cmd: Mutex::new(None),
+            patch_text,
+            probe_cmd,
+            observed_tool_names: Mutex::new(Vec::new()),
+            observed_results: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn set_switch_cmd(&self, cmd: String) {
+        *self.switch_cmd.lock().await = Some(cmd);
+    }
+
+    async fn observed_results(&self) -> Vec<String> {
+        self.observed_results.lock().await.clone()
+    }
+
+    async fn observed_tool_names(&self) -> Vec<String> {
+        self.observed_tool_names.lock().await.clone()
+    }
+}
+
+struct AbortServerOnDrop(tokio::task::JoinHandle<Result<()>>);
+
+impl Drop for AbortServerOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[async_trait]
+impl AgentProvider for MidTurnCliWorkspaceProvider {
+    async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        let tool_results = request
+            .conversation
+            .iter()
+            .filter_map(|message| match message {
+                ConversationMessage::UserToolResults(blocks) => Some(blocks),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+
+        let (blocks, stop_reason) = match tool_results.len() {
+            0 => {
+                *self.observed_tool_names.lock().await =
+                    request.tools.iter().map(|tool| tool.name.clone()).collect();
+                let cmd = self
+                    .switch_cmd
+                    .lock()
+                    .await
+                    .clone()
+                    .expect("switch_cmd must be configured before enqueuing turn");
+                (
+                    vec![ModelBlock::ToolUse {
+                        id: "cli-switch-1".into(),
+                        name: "ExecCommand".into(),
+                        input: json!({
+                            "cmd": cmd,
+                            "yield_time_ms": 15_000,
+                        }),
+                        kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
+                    }],
+                    Some("tool_use".into()),
+                )
+            }
+            1 => {
+                self.observed_results
+                    .lock()
+                    .await
+                    .push(tool_results[0].content.clone());
+                (
+                    vec![ModelBlock::ToolUse {
+                        id: "relative-patch-2".into(),
+                        name: "ApplyPatch".into(),
+                        input: json!({
+                            "patch": self.patch_text,
+                        }),
+                        kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
+                    }],
+                    Some("tool_use".into()),
+                )
+            }
+            2 => {
+                self.observed_results
+                    .lock()
+                    .await
+                    .push(tool_results[1].content.clone());
+                (
+                    vec![ModelBlock::ToolUse {
+                        id: "default-cwd-probe-3".into(),
+                        name: "ExecCommand".into(),
+                        input: json!({
+                            "cmd": self.probe_cmd,
+                            "yield_time_ms": 10_000,
+                        }),
+                        kind: holon::provider::ModelToolCallKind::Function,
+                        provider_data: None,
+                    }],
+                    Some("tool_use".into()),
+                )
+            }
+            _ => {
+                if let Some(last) = tool_results.last() {
+                    self.observed_results
+                        .lock()
+                        .await
+                        .push(last.content.clone());
+                }
+                (
+                    vec![ModelBlock::Text {
+                        text: "mid-turn workspace switch verified".into(),
+                    }],
+                    Some("end_turn".into()),
+                )
+            }
+        };
+
+        Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
+            blocks,
+            stop_reason,
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_usage: None,
+            provider_message_id: None,
+            provider_request_id: None,
+            request_diagnostics: None,
+        })
+    }
+}
+
+async fn spawn_unix_host_with_provider(
+    provider: Arc<dyn AgentProvider>,
+) -> Result<(RuntimeHost, AbortServerOnDrop, PathBuf, PathBuf)> {
+    let config = test_config();
+    let workspace_a = config.workspace_dir.clone();
+    std::fs::create_dir_all(&workspace_a)?;
+    std::fs::write(workspace_a.join("target.txt"), "alpha-initial\n")?;
+    init_git_repo(&workspace_a)?;
+    git(&workspace_a, &["add", "target.txt"])?;
+    git(&workspace_a, &["commit", "-m", "add target.txt"])?;
+    if let Some(parent) = config.socket_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let socket_path = config.socket_path.clone();
+    let host = RuntimeHost::new_with_provider(config, provider)?;
+    attach_default_workspace(&host).await?;
+    let router = holon::http::router(holon::http::AppState::for_unix(host.clone()));
+    let listener = tokio::net::UnixListener::bind(&socket_path)?;
+    let server = tokio::spawn(async move {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        holon::http::serve_unix(listener, router, rx).await?;
+        Ok(())
+    });
+    Ok((host, AbortServerOnDrop(server), workspace_a, socket_path))
+}
+
+pub async fn mid_turn_cli_workspace_switch_updates_apply_patch_and_exec_command_root() -> Result<()>
+{
+    let patch = "\
+--- a/target.txt
++++ b/target.txt
+@@ -1,1 +1,1 @@
+-beta-initial
++beta-patched-mid-turn
+";
+    let provider = Arc::new(MidTurnCliWorkspaceProvider::new(
+        patch.into(),
+        "pwd && cat target.txt".into(),
+    ));
+    let (host, _server, workspace_a, socket_path) =
+        spawn_unix_host_with_provider(provider.clone()).await?;
+    let runtime = host.default_runtime().await?;
+
+    let workspace_b_dir = tempfile::tempdir()?;
+    let workspace_b = std::fs::canonicalize(workspace_b_dir.path())?;
+    std::fs::write(workspace_b.join("target.txt"), "beta-initial\n")?;
+    init_git_repo(&workspace_b)?;
+    let workspace_b_entry = host.ensure_workspace_entry(workspace_b.clone())?;
+    runtime.attach_workspace(&workspace_b_entry).await?;
+    let ws_b_id = workspace_b_entry.workspace_id.clone();
+
+    let holon_bin = env!("CARGO_BIN_EXE_holon");
+    provider
+        .set_switch_cmd(format!(
+            "HOLON_SOCKET_PATH='{}' '{holon_bin}' workspace switch --workspace-id '{ws_b_id}'",
+            socket_path.display()
+        ))
+        .await;
+
+    let initial_turn_index = runtime.agent_state().await?.turn_index;
+    runtime
+        .enqueue(MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "switch workspace via holon cli then patch and probe in same turn".into(),
+            },
+        ))
+        .await?;
+
+    wait_until_async_for(Duration::from_secs(20), || {
+        let runtime = runtime.clone();
+        async move {
+            let state = runtime.agent_state().await?;
+            Ok(state.turn_index > initial_turn_index && state.status == AgentStatus::Asleep)
+        }
+    })
+    .await?;
+
+    let observed_tools = provider.observed_tool_names().await;
+    assert!(observed_tools.iter().any(|name| name == "ExecCommand"));
+    assert!(observed_tools.iter().any(|name| name == "ApplyPatch"));
+    for &hidden in holon::tool::names::SHELL_HIDDEN_MODEL_TOOLS {
+        assert!(
+            !observed_tools.iter().any(|name| name == hidden),
+            "active shell turn must not expose {hidden}"
+        );
+    }
+
+    let results = provider.observed_results().await;
+    assert_eq!(
+        results.len(),
+        3,
+        "expected 3 tool rounds in the same turn: {results:?}"
+    );
+    assert!(
+        results[0].contains("Process exited with code 0")
+            && results[0].contains("\"disposition\": \"switched\""),
+        "CLI workspace switch must succeed: {}",
+        results[0]
+    );
+    assert!(
+        results[1].contains("target.txt"),
+        "relative ApplyPatch must succeed: {}",
+        results[1]
+    );
+    assert!(
+        results[2].contains("Process exited with code 0")
+            && results[2].contains(&workspace_b.display().to_string())
+            && results[2].contains("beta-patched-mid-turn"),
+        "subsequent ExecCommand without workdir must run in workspace_b: {}",
+        results[2]
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(workspace_a.join("target.txt"))?,
+        "alpha-initial\n",
+        "original workspace_a must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace_b.join("target.txt"))?,
+        "beta-patched-mid-turn\n",
+        "relative ApplyPatch must modify the newly switched workspace_b"
+    );
+    assert_eq!(
+        runtime.agent_state().await?.turn_index,
+        initial_turn_index + 1,
+        "all three rounds must complete within a single turn"
+    );
+
+    Ok(())
+}
+
+pub async fn mid_turn_cli_worktree_create_updates_apply_patch_and_exec_command_root() -> Result<()>
+{
+    let patch = "\
+--- a/target.txt
++++ b/target.txt
+@@ -1,1 +1,1 @@
+-alpha-initial
++worktree-patched-mid-turn
+";
+    let provider = Arc::new(MidTurnCliWorkspaceProvider::new(
+        patch.into(),
+        "pwd && git rev-parse --abbrev-ref HEAD && cat target.txt".into(),
+    ));
+    let (host, _server, workspace_a, socket_path) =
+        spawn_unix_host_with_provider(provider.clone()).await?;
+    let runtime = host.default_runtime().await?;
+    let active_ws_id = runtime
+        .agent_state()
+        .await?
+        .active_workspace_entry
+        .expect("default workspace must be active")
+        .workspace_id;
+
+    let holon_bin = env!("CARGO_BIN_EXE_holon");
+    let branch = "feat/mid-turn-cli-worktree";
+    provider
+        .set_switch_cmd(format!(
+            "HOLON_SOCKET_PATH='{}' '{holon_bin}' workspace worktree create --workspace-id '{active_ws_id}' --branch '{branch}' --base-ref HEAD",
+            socket_path.display()
+        ))
+        .await;
+
+    let initial_turn_index = runtime.agent_state().await?.turn_index;
+    runtime
+        .enqueue(MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "create worktree via holon cli then patch and probe in same turn".into(),
+            },
+        ))
+        .await?;
+
+    wait_until_async_for(Duration::from_secs(20), || {
+        let runtime = runtime.clone();
+        async move {
+            let state = runtime.agent_state().await?;
+            Ok(state.turn_index > initial_turn_index && state.status == AgentStatus::Asleep)
+        }
+    })
+    .await?;
+
+    let active = runtime
+        .agent_state()
+        .await?
+        .active_workspace_entry
+        .expect("active workspace entry after worktree create");
+    assert_eq!(
+        active.projection_kind,
+        WorkspaceProjectionKind::GitWorktreeRoot
+    );
+    let worktree_root = std::fs::canonicalize(&active.execution_root)?;
+    let canonical_a = std::fs::canonicalize(&workspace_a)?;
+    assert_ne!(
+        worktree_root, canonical_a,
+        "worktree root must differ from canonical workspace_a"
+    );
+
+    let results = provider.observed_results().await;
+    assert_eq!(
+        results.len(),
+        3,
+        "expected 3 tool rounds in the same turn: {results:?}"
+    );
+    assert!(
+        results[0].contains("Process exited with code 0")
+            && results[0].contains("\"disposition\": \"created\""),
+        "CLI worktree create must succeed: {}",
+        results[0]
+    );
+    assert!(
+        results[1].contains("target.txt"),
+        "relative ApplyPatch must succeed: {}",
+        results[1]
+    );
+    assert!(
+        results[2].contains("Process exited with code 0")
+            && results[2].contains(&worktree_root.display().to_string())
+            && results[2].contains(branch)
+            && results[2].contains("worktree-patched-mid-turn"),
+        "subsequent ExecCommand without workdir must run in newly created worktree: {}",
+        results[2]
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(workspace_a.join("target.txt"))?,
+        "alpha-initial\n",
+        "canonical workspace_a must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree_root.join("target.txt"))?,
+        "worktree-patched-mid-turn\n",
+        "relative ApplyPatch must modify the newly created worktree"
+    );
+    assert_eq!(
+        runtime.agent_state().await?.turn_index,
+        initial_turn_index + 1,
+        "all three rounds must complete within a single turn"
+    );
+
+    Ok(())
+}

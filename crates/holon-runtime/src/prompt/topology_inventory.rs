@@ -107,6 +107,17 @@ fn select_tools(all_tools: &[ToolSpec], wanted: &[&str]) -> Vec<ToolSpec> {
         .collect()
 }
 
+fn filter_tools_for_shell_surface(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    let has_shell = tools.iter().any(|spec| spec.name == tn::EXEC_COMMAND);
+    if !has_shell {
+        return tools;
+    }
+    tools
+        .into_iter()
+        .filter(|spec| !tn::is_hidden_when_shell_available(&spec.name))
+        .collect()
+}
+
 fn sample_skills(workspace_root: &Path) -> SkillsRuntimeView {
     SkillsRuntimeView {
         discoverable_skills: vec![SkillCatalogEntry {
@@ -128,7 +139,7 @@ pub fn prompt_topology_inventory() -> Result<Value> {
     let all_tools = registry.tool_specs()?;
     let workspace_root = PathBuf::from("/workspace/project");
 
-    let steward_tools = select_tools(
+    let steward_tools = filter_tools_for_shell_surface(select_tools(
         &all_tools,
         &[
             tn::WAIT_FOR,
@@ -150,9 +161,9 @@ pub fn prompt_topology_inventory() -> Result<Value> {
             tn::SEND_AGENT_MESSAGE,
             tn::ENQUEUE,
         ],
-    );
+    ));
 
-    let coding_tools = select_tools(
+    let coding_tools = filter_tools_for_shell_surface(select_tools(
         &all_tools,
         &[
             tn::EXEC_COMMAND,
@@ -166,13 +177,10 @@ pub fn prompt_topology_inventory() -> Result<Value> {
             tn::LIST_WORK_ITEMS,
             tn::TASK_STATUS,
             tn::TASK_STOP,
-            tn::GET_WORKSPACE_STATE,
-            tn::SWITCH_WORKSPACE,
-            tn::CREATE_WORKTREE,
         ],
-    );
+    ));
 
-    let delegated_tools = select_tools(
+    let delegated_tools = filter_tools_for_shell_surface(select_tools(
         &all_tools,
         &[
             tn::EXEC_COMMAND,
@@ -180,7 +188,9 @@ pub fn prompt_topology_inventory() -> Result<Value> {
             tn::WAIT_FOR,
             tn::SEND_AGENT_MESSAGE,
         ],
-    );
+    ));
+
+    let full_surface_tools = filter_tools_for_shell_surface(all_tools);
 
     let workspace_agents_md = LoadedAgentsMd {
         workspace_source: Some(AgentsMdSource {
@@ -298,7 +308,7 @@ pub fn prompt_topology_inventory() -> Result<Value> {
                 ..LoadedAgentMemory::default()
             },
             skills: sample_skills(&workspace_root),
-            tools: all_tools,
+            tools: full_surface_tools,
             apply_patch_surface: Some(ApplyPatchSurface::UnifiedDiffJson),
         }),
     ];

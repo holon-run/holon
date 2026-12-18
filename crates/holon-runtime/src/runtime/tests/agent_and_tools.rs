@@ -41,7 +41,7 @@ impl AgentProvider for FilteredPromptProvider {
         self.projections.fetch_add(1, Ordering::SeqCst);
         tools
             .iter()
-            .filter(|tool| tool.name == "GetAgent")
+            .filter(|tool| tool.name == "WaitFor")
             .cloned()
             .collect()
     }
@@ -67,7 +67,7 @@ async fn provider_tool_selection_projects_once_for_prompt_capture_and_continuati
 
     let (_, tools, _, _, _) = runtime.provider_tool_selection().await.unwrap();
     assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].name, "GetAgent");
+    assert_eq!(tools[0].name, "WaitFor");
     assert_eq!(provider.projections.load(Ordering::SeqCst), 1);
 
     runtime
@@ -479,8 +479,23 @@ async fn filtered_tool_specs_without_host_keep_agent_and_command_tools_but_hide_
     assert_tool_visibility(
         &runtime,
         "no_host",
-        &["CreateAgent", "InvokeAgent", "SendAgentMessage"],
-        &["SpawnAgent", "CreateTask", "NotifyOperator"],
+        &[
+            "InvokeAgent",
+            "SendAgentMessage",
+            "ExecCommand",
+            "ApplyPatch",
+        ],
+        &[
+            "CreateAgent",
+            "GetAgent",
+            "ListSubagents",
+            "DeleteAgent",
+            "CreateTimer",
+            "SwitchWorkspace",
+            "SpawnAgent",
+            "CreateTask",
+            "NotifyOperator",
+        ],
     )
     .await;
     let baseline = runtime.agent_state().await.unwrap().execution_profile;
@@ -537,13 +552,28 @@ async fn filtered_tool_specs_follow_canonical_policy_for_public_named_agent() {
         &runtime,
         "public_named",
         &[
-            "CreateAgent",
             "InvokeAgent",
             "SendAgentMessage",
-            "SwitchWorkspace",
-            "AttachWorkspace",
+            "ExecCommand",
+            "ApplyPatch",
+            "WaitFor",
         ],
         &[
+            "CreateTimer",
+            "ListTimers",
+            "GetTimer",
+            "EditTimerContent",
+            "CancelTimer",
+            "GetWorkspaceState",
+            "AttachWorkspace",
+            "DetachWorkspace",
+            "SwitchWorkspace",
+            "CreateWorktree",
+            "RemoveWorktree",
+            "GetAgent",
+            "ListSubagents",
+            "CreateAgent",
+            "DeleteAgent",
             "SpawnAgent",
             "UseWorkspace",
             "EnterWorkspace",
@@ -556,7 +586,7 @@ async fn filtered_tool_specs_follow_canonical_policy_for_public_named_agent() {
     assert_tool_visibility(
         &runtime,
         "deny_agent_creation",
-        &["SendAgentMessage"],
+        &["SendAgentMessage", "ExecCommand"],
         &["CreateAgent", "InvokeAgent", "SpawnAgent"],
     )
     .await;
@@ -565,10 +595,206 @@ async fn filtered_tool_specs_follow_canonical_policy_for_public_named_agent() {
     assert_tool_visibility(
         &runtime,
         "deny_authority_expanding",
-        &["SwitchWorkspace", "CreateWorktree", "RemoveWorktree"],
-        &["UseWorkspace", "EnterWorkspace", "ExitWorkspace"],
+        &["ExecCommand", "ApplyPatch"],
+        &[
+            "AttachWorkspace",
+            "DetachWorkspace",
+            "SwitchWorkspace",
+            "CreateWorktree",
+            "RemoveWorktree",
+            "UseWorkspace",
+            "EnterWorkspace",
+            "ExitWorkspace",
+        ],
     )
     .await;
+
+    deny(AgentCapabilityFamily::LocalEnvironment, 3);
+    assert_tool_visibility(
+        &runtime,
+        "no_shell_steward_keeps_core_and_agent_tools",
+        &[
+            "CreateTimer",
+            "ListTimers",
+            "GetTimer",
+            "EditTimerContent",
+            "CancelTimer",
+            "GetAgent",
+            "ListSubagents",
+            "CreateAgent",
+            "DeleteAgent",
+            "AttachWorkspace",
+            "DetachWorkspace",
+            "SendAgentMessage",
+            "WaitFor",
+        ],
+        &[
+            "ExecCommand",
+            "ExecCommandBatch",
+            "ApplyPatch",
+            "GetWorkspaceState",
+            "SwitchWorkspace",
+            "CreateWorktree",
+            "RemoveWorktree",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn has_shell_hides_15_cli_backed_tools_and_sections_while_preserving_replay_and_no_shell() {
+    use crate::types::{AgentCapabilityFamily, AgentCapabilityPolicyRule, AgentPolicyEffect};
+
+    let (_home, host, runtime) = host_backed_test_runtime().await;
+    let agent_id = runtime.agent_id().await.unwrap();
+
+    // Shell-enabled default agent: 15 fewer model-visible tools than ToolRegistry::tool_specs()
+    // (accounting for XSearch/AdvisoryDecision opt-in config gates).
+    let raw_count = runtime
+        .inner
+        .tools
+        .tool_specs()
+        .unwrap()
+        .into_iter()
+        .filter(|tool| {
+            tool.name != crate::tool::names::X_SEARCH
+                && tool.name != crate::tool::names::ADVISORY_DECISION
+        })
+        .count();
+    let (_, shell_tools, _, _, _) = runtime.provider_tool_selection().await.unwrap();
+    assert_eq!(
+        raw_count - shell_tools.len(),
+        crate::tool::names::SHELL_HIDDEN_MODEL_TOOLS.len(),
+        "shell-enabled default agent must hide exactly the 15 CLI-backed tools"
+    );
+    for &hidden in crate::tool::names::SHELL_HIDDEN_MODEL_TOOLS {
+        assert!(
+            !shell_tools.iter().any(|tool| tool.name == hidden),
+            "shell-enabled agent must hide {hidden}"
+        );
+    }
+
+    // Both runtime.preview_prompt and host.preview_agent_prompt omit the retired sections
+    // and the CreateAgent paragraph while keeping InvokeAgent/SendAgentMessage guidance.
+    for preview in [
+        runtime
+            .preview_prompt("inspect tools".into(), AuthorityClass::OperatorInstruction)
+            .await
+            .unwrap(),
+        host.preview_agent_prompt(
+            &agent_id,
+            "inspect tools".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await
+        .unwrap(),
+    ] {
+        for omitted in ["tool_timer", "tool_workspace", "tool_get_agent"] {
+            assert!(
+                !preview.system_sections.iter().any(|s| s.name == omitted),
+                "shell-enabled prompt must omit {omitted}"
+            );
+        }
+        let invocation = preview
+            .system_sections
+            .iter()
+            .find(|s| s.name == "tool_agent_invocation")
+            .expect("tool_agent_invocation should remain present");
+        assert!(!invocation.content.contains("CreateAgent"));
+        assert!(invocation.content.contains("InvokeAgent"));
+        let cli_contract = preview
+            .system_sections
+            .iter()
+            .find(|s| s.name == "holon_cli_contract")
+            .expect("holon_cli_contract should be present");
+        assert!(cli_contract.content.contains("holon timer create"));
+        assert!(cli_contract.content.contains("holon workspace status"));
+        assert!(cli_contract.content.contains("holon agent get"));
+    }
+
+    // Underlying ToolRegistry stays dispatchable for replay compatibility.
+    let (result, _) = runtime
+        .inner
+        .tools
+        .execute(
+            &runtime,
+            &agent_id,
+            &AuthorityClass::OperatorInstruction,
+            &crate::tool::ToolCall {
+                id: "replay-get-agent".into(),
+                name: crate::tool::names::GET_AGENT.into(),
+                input: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error(), "hidden tool must remain dispatchable");
+
+    // No-shell steward profile (CoreAgent + Web, LocalEnvironment denied) retains timers & GetAgent.
+    let mut policy = runtime.agent_capability_policy().await.unwrap().unwrap();
+    policy.revision += 1;
+    policy.rules = vec![
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::CoreAgent,
+            effect: AgentPolicyEffect::Allow,
+        },
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::Web,
+            effect: AgentPolicyEffect::Allow,
+        },
+        AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::LocalEnvironment,
+            effect: AgentPolicyEffect::Deny,
+        },
+    ];
+    host.runtime_db()
+        .agent_canonical_relations()
+        .upsert_capability_policy(&policy)
+        .unwrap();
+
+    let (_, no_shell_tools, _, _, _) = runtime.provider_tool_selection().await.unwrap();
+    for retained in [
+        "CreateTimer",
+        "ListTimers",
+        "GetTimer",
+        "EditTimerContent",
+        "CancelTimer",
+        "GetAgent",
+    ] {
+        assert!(
+            no_shell_tools.iter().any(|tool| tool.name == retained),
+            "no-shell-steward profile must retain {retained}"
+        );
+    }
+    for preview in [
+        runtime
+            .preview_prompt(
+                "inspect no-shell".into(),
+                AuthorityClass::OperatorInstruction,
+            )
+            .await
+            .unwrap(),
+        host.preview_agent_prompt(
+            &agent_id,
+            "inspect no-shell".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await
+        .unwrap(),
+    ] {
+        assert!(preview
+            .system_sections
+            .iter()
+            .any(|s| s.name == "tool_timer"));
+        assert!(preview
+            .system_sections
+            .iter()
+            .any(|s| s.name == "tool_get_agent"));
+        assert!(!preview
+            .system_sections
+            .iter()
+            .any(|s| s.name == "holon_cli_contract"));
+    }
 }
 
 #[tokio::test]

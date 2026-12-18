@@ -162,8 +162,21 @@ fn test_exec_command_and_holon_cli_invariants() {
     assert!(cli.content.contains("holon commands"));
     assert!(cli.content.contains("holon context"));
     assert!(cli.content.contains("holon docs"));
+    assert!(cli
+        .content
+        .contains("holon timer create | list | get | edit | cancel"));
+    assert!(cli
+        .content
+        .contains("holon workspace status | attach | detach | switch"));
+    assert!(cli
+        .content
+        .contains("holon workspace worktree create | remove"));
+    assert!(cli
+        .content
+        .contains("holon agent get | list --parent self | create | delete"));
+    assert!(cli.content.contains("--expected-incarnation"));
     assert!(cli.content.contains("recursive `holon run`"));
-    assert!(cli.content.contains("DeleteAgent(agent_id, incarnation)"));
+    assert!(!cli.content.contains("DeleteAgent(agent_id, incarnation)"));
     assert!(!cli.content.contains("remove only that owned child"));
 }
 
@@ -335,6 +348,36 @@ fn test_all_registered_tool_families_emit_non_empty_sections() {
         );
     }
     assert!(tool_sections(&[]).is_empty());
+}
+
+#[test]
+fn test_shell_surface_hides_cli_replaced_sections_and_trims_create_agent_guidance() {
+    let shell_tools = [
+        tn::EXEC_COMMAND,
+        tn::APPLY_PATCH,
+        tn::WAIT_FOR,
+        tn::INVOKE_AGENT,
+        tn::SEND_AGENT_MESSAGE,
+        tn::ENQUEUE,
+    ]
+    .into_iter()
+    .map(spec)
+    .collect::<Vec<_>>();
+    let sections = tool_sections(&shell_tools);
+    for omitted in ["tool_timer", "tool_workspace", "tool_get_agent"] {
+        assert!(
+            !sections.iter().any(|s| s.name == omitted),
+            "shell surface must omit {omitted}"
+        );
+    }
+    let agent_invocation = sections
+        .iter()
+        .find(|s| s.name == "tool_agent_invocation")
+        .expect("tool_agent_invocation should remain for InvokeAgent/SendAgentMessage");
+    assert!(!agent_invocation.content.contains("CreateAgent"));
+    assert!(agent_invocation.content.contains("InvokeAgent"));
+    assert!(agent_invocation.content.contains("SendAgentMessage"));
+    assert!(agent_invocation.content.contains("holon docs agents"));
 }
 
 #[test]

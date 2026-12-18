@@ -696,12 +696,16 @@ impl RuntimeHandle {
         apply_patch_surface: ApplyPatchSurface,
         allows: impl Fn(AgentCapabilityFamily) -> bool,
     ) -> Result<Vec<ToolSpec>> {
+        let has_shell = allows(AgentCapabilityFamily::LocalEnvironment);
         Ok(self
             .inner
             .tools
             .tool_specs_with_families_for_apply_patch_surface(apply_patch_surface)?
             .into_iter()
             .filter(|(family, _)| allows(*family))
+            .filter(|(_, tool)| {
+                !has_shell || !crate::tool::names::is_hidden_when_shell_available(&tool.name)
+            })
             .filter(|(_, tool)| {
                 tool.name != crate::tool::names::X_SEARCH || self.x_search_config().is_some()
             })

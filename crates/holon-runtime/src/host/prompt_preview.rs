@@ -165,13 +165,18 @@ impl RuntimeHost {
             .agent_canonical_relations()
             .latest(&identity.agent_id)?
             .and_then(|relations| relations.capability_policy);
+        let allows = |family| {
+            capability_policy
+                .as_ref()
+                .is_none_or(|policy| policy.allows(family))
+        };
+        let has_shell = allows(crate::types::AgentCapabilityFamily::LocalEnvironment);
         let available_tools = registry
             .tool_specs_with_families_for_apply_patch_surface(apply_patch_surface)?
             .into_iter()
-            .filter(|(family, _)| {
-                capability_policy
-                    .as_ref()
-                    .is_none_or(|policy| policy.allows(*family))
+            .filter(|(family, _)| allows(*family))
+            .filter(|(_, tool)| {
+                !has_shell || !crate::tool::names::is_hidden_when_shell_available(&tool.name)
             })
             .map(|(_, tool)| tool)
             .collect::<Vec<_>>();

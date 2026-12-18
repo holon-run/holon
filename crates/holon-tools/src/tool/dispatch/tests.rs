@@ -453,3 +453,51 @@ fn memory_get_schema_bounds_max_chars_in_final_emitted_shape() {
     assert_eq!(max_chars["minimum"], Value::from(1.0));
     assert_eq!(max_chars["maximum"], Value::from(50000.0));
 }
+
+#[test]
+fn shell_hidden_model_tools_catalog_matches_first_batch_and_remains_dispatchable() {
+    use crate::tool::names::{
+        is_hidden_when_shell_available, HIDDEN_FROM_MODEL_TOOLS, SHELL_HIDDEN_MODEL_TOOLS,
+    };
+
+    assert_eq!(
+        SHELL_HIDDEN_MODEL_TOOLS.len(),
+        15,
+        "first batch hides exactly 15 low-frequency management tools"
+    );
+    let registry = ToolRegistry::new(PathBuf::from("."));
+    let specs = registry.tool_specs().unwrap();
+    let spec_names = specs
+        .iter()
+        .map(|spec| spec.name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let unique_hidden = SHELL_HIDDEN_MODEL_TOOLS
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        unique_hidden.len(),
+        SHELL_HIDDEN_MODEL_TOOLS.len(),
+        "SHELL_HIDDEN_MODEL_TOOLS must not contain duplicates"
+    );
+
+    for &name in SHELL_HIDDEN_MODEL_TOOLS {
+        assert!(is_hidden_when_shell_available(name));
+        assert!(
+            !HIDDEN_FROM_MODEL_TOOLS.contains(&name),
+            "{name} should be shell-conditionally hidden, not unconditionally hidden from no-shell profiles"
+        );
+        assert!(
+            spec_names.contains(name),
+            "{name} must stay in ToolRegistry::tool_specs() for no-shell profiles"
+        );
+        assert!(
+            crate::builtins::BuiltinTool::from_name(name).is_some(),
+            "{name} must remain dispatchable for historical replay"
+        );
+    }
+    assert!(!is_hidden_when_shell_available("ExecCommand"));
+    assert!(!is_hidden_when_shell_available("InvokeAgent"));
+    assert!(!is_hidden_when_shell_available("SendAgentMessage"));
+    assert!(!is_hidden_when_shell_available("WaitFor"));
+}

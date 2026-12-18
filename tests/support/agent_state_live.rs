@@ -646,6 +646,27 @@ impl Fixture {
         });
         let host = RuntimeHost::new_with_provider(config.clone(), provider.clone())?;
         let runtime = host.default_runtime().await?;
+        if let Some(mut policy) = host
+            .runtime_db()
+            .agent_canonical_relations()
+            .latest(AGENT)?
+            .and_then(|relations| relations.capability_policy)
+        {
+            policy.revision += 1;
+            policy.rules = vec![
+                holon::types::AgentCapabilityPolicyRule {
+                    family: holon::types::AgentCapabilityFamily::CoreAgent,
+                    effect: holon::types::AgentPolicyEffect::Allow,
+                },
+                holon::types::AgentCapabilityPolicyRule {
+                    family: holon::types::AgentCapabilityFamily::LocalEnvironment,
+                    effect: holon::types::AgentPolicyEffect::Deny,
+                },
+            ];
+            host.runtime_db()
+                .agent_canonical_relations()
+                .upsert_capability_policy(&policy)?;
+        }
         Ok(Self {
             root,
             config,

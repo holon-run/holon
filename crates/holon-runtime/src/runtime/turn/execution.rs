@@ -4862,8 +4862,12 @@ impl RuntimeHandle {
                 if wait_report_error_tool_call_id.as_deref() == Some(tool_call_id.as_str()) {
                     continue;
                 }
+                let shell_hidden_compat =
+                    crate::tool::names::is_hidden_when_shell_available(&call.name)
+                        && allowed_tool_names.contains(crate::tool::names::EXEC_COMMAND);
                 if !allowed_tool_names.contains(&call.name)
                     && call.name != crate::tool::names::SLEEP
+                    && !shell_hidden_compat
                 {
                     let error = ToolError::new(
                         "tool_not_exposed_for_round",
