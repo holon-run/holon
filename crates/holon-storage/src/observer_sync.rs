@@ -194,9 +194,11 @@ pub struct ObserverSyncFoundationVerification {
     /// declared payload schema, and unknown kinds carry legacy markers.
     pub event_projection_effect_complete: bool,
     /// Every Brief publication path commits the Brief record and its unique
-    /// `brief_created` event in one runtime DB transition, and every stored
-    /// linkage resolves to exactly one matching event. Retention-pruned
-    /// history with no linkage stays acceptable.
+    /// `brief_created` event in one runtime DB transition, every surviving
+    /// linkage event resolves uniquely with matching identity, no two Briefs
+    /// share an Agent-scoped sequence, and any missing event is strictly below
+    /// that Agent's explicit retention watermark (`0 < seq < oldest_retained_seq`).
+    /// Unlinked (`NULL`) historical Briefs remain acceptable.
     pub brief_atomic_linkage_verified: bool,
     /// Every source required by the conversation read model has canonical
     /// ownership, a durable monotonic revision, and atomic source-event
@@ -250,6 +252,9 @@ pub enum VerificationSuccessDetail<'a> {
         source: &'a str,
     },
     BriefLinkage {
+        mismatched_linkages: u64,
+        missing_linkages: u64,
+        pruned_exempt_linkages: u64,
         shared_sequences: u64,
         unmatched_linkages: u64,
         verified: bool,
@@ -354,15 +359,40 @@ fn chrono_datetime(value: &str) -> Result<chrono::DateTime<chrono::Utc>> {
         .with_context(|| format!("invalid RFC 3339 timestamp {value}"))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BriefAtomicLinkageReport {
+    verified: bool,
+    mismatched_linkages: u64,
+    missing_linkages: u64,
+    pruned_exempt_linkages: u64,
+    shared_sequences: u64,
+}
+
+impl BriefAtomicLinkageReport {
+    fn unmatched_linkages(&self) -> u64 {
+        self.missing_linkages
+            .saturating_add(self.mismatched_linkages)
+    }
+}
+
 /// Proves the stored Brief linkage is sound for the atomic created-event
-/// contract: every `created_event_seq` resolves to exactly one
-/// `brief_created` audit event of the same Agent referencing that Brief,
-/// and no Agent-scoped sequence is claimed by two Briefs. Events whose
-/// records were pruned by retention carry no linkage and therefore stay
-/// acceptable.
-fn verify_brief_atomic_linkage(connection: &Connection) -> Result<bool> {
+/// contract:
+/// - `created_event_seq IS NULL` remains acceptable (legacy/uncertain history).
+/// - No two Briefs in the same Agent scope share a non-null `created_event_seq`
+///   anywhere in the table, including below a retention watermark.
+/// - Whenever any `audit_events` row exists in the Brief's Agent scope at
+///   `created_event_seq` (even below the retention watermark), it must be
+///   unique and match `kind = 'brief_created'`, Agent identity, and Brief
+///   identity.
+/// - Only when no `audit_events` row exists for that Agent at
+///   `created_event_seq` AND `0 < created_event_seq < oldest_retained_seq`
+///   from that Agent's explicit `audit_event_retention_watermarks` row is the
+///   absence exempt from `unmatched`. Absent/zero watermarks, other scopes'
+///   watermarks, and sequences at or above the boundary are never exempt, and
+///   watermarks are never inferred from empty tables or `MIN(event_seq)`.
+fn verify_brief_atomic_linkage(connection: &Connection) -> Result<BriefAtomicLinkageReport> {
     if !table_exists(connection, "briefs")? || !table_exists(connection, "audit_events")? {
-        return Ok(false);
+        return Ok(BriefAtomicLinkageReport::default());
     }
     let linkage_column: i64 = connection.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('briefs')
@@ -371,20 +401,78 @@ fn verify_brief_atomic_linkage(connection: &Connection) -> Result<bool> {
         |row| row.get(0),
     )?;
     if linkage_column == 0 {
-        return Ok(false);
+        return Ok(BriefAtomicLinkageReport::default());
     }
-    let unmatched: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM briefs b
-         WHERE b.created_event_seq IS NOT NULL AND (
-           SELECT COUNT(*) FROM audit_events e
-           WHERE e.kind = 'brief_created'
-             AND e.event_seq = b.created_event_seq
-             AND COALESCE(e.agent_id, json_extract(e.data_json, '$.data.agent_id')) = b.agent_id
-             AND json_extract(e.data_json, '$.data.brief_id') = b.evidence_id
-         ) != 1",
-        [],
-        |row| row.get(0),
-    )?;
+    let has_watermarks = table_exists(connection, "audit_event_retention_watermarks")?;
+    let linkage_sql = if has_watermarks {
+        "WITH evaluated AS (
+           SELECT
+             b.created_event_seq AS seq,
+             COALESCE(w.oldest_retained_seq, 0) AS oldest_retained_seq,
+             (
+               SELECT COUNT(*) FROM audit_events e
+               WHERE e.event_seq = b.created_event_seq
+                 AND COALESCE(e.agent_id, json_extract(e.data_json, '$.data.agent_id')) = b.agent_id
+             ) AS scope_events,
+             (
+               SELECT COUNT(*) FROM audit_events e
+               WHERE e.event_seq = b.created_event_seq
+                 AND e.kind = 'brief_created'
+                 AND COALESCE(e.agent_id, json_extract(e.data_json, '$.data.agent_id')) = b.agent_id
+                 AND COALESCE(json_extract(e.data_json, '$.data.agent_id'), e.agent_id) = b.agent_id
+                 AND json_extract(e.data_json, '$.data.brief_id') = b.evidence_id
+             ) AS matching_events
+           FROM briefs b
+           LEFT JOIN audit_event_retention_watermarks w
+             ON w.scope_key = 'agent:' || b.agent_id
+           WHERE b.created_event_seq IS NOT NULL
+         )
+         SELECT
+           COALESCE(SUM(CASE
+             WHEN scope_events = 0 AND seq > 0 AND seq < oldest_retained_seq THEN 1
+             ELSE 0
+           END), 0),
+           COALESCE(SUM(CASE
+             WHEN scope_events = 0 AND NOT (seq > 0 AND seq < oldest_retained_seq) THEN 1
+             ELSE 0
+           END), 0),
+           COALESCE(SUM(CASE
+             WHEN scope_events > 0 AND NOT (scope_events = 1 AND matching_events = 1) THEN 1
+             ELSE 0
+           END), 0)
+         FROM evaluated"
+    } else {
+        "WITH evaluated AS (
+           SELECT
+             (
+               SELECT COUNT(*) FROM audit_events e
+               WHERE e.event_seq = b.created_event_seq
+                 AND COALESCE(e.agent_id, json_extract(e.data_json, '$.data.agent_id')) = b.agent_id
+             ) AS scope_events,
+             (
+               SELECT COUNT(*) FROM audit_events e
+               WHERE e.event_seq = b.created_event_seq
+                 AND e.kind = 'brief_created'
+                 AND COALESCE(e.agent_id, json_extract(e.data_json, '$.data.agent_id')) = b.agent_id
+                 AND COALESCE(json_extract(e.data_json, '$.data.agent_id'), e.agent_id) = b.agent_id
+                 AND json_extract(e.data_json, '$.data.brief_id') = b.evidence_id
+             ) AS matching_events
+           FROM briefs b
+           WHERE b.created_event_seq IS NOT NULL
+         )
+         SELECT
+           0,
+           COALESCE(SUM(CASE WHEN scope_events = 0 THEN 1 ELSE 0 END), 0),
+           COALESCE(SUM(CASE
+             WHEN scope_events > 0 AND NOT (scope_events = 1 AND matching_events = 1) THEN 1
+             ELSE 0
+           END), 0)
+         FROM evaluated"
+    };
+    let (pruned_exempt, missing_unexempt, mismatched_present): (i64, i64, i64) = connection
+        .query_row(linkage_sql, [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
     let shared_sequences: i64 = connection.query_row(
         "SELECT COUNT(*) FROM (
            SELECT agent_id, created_event_seq FROM briefs
@@ -394,15 +482,24 @@ fn verify_brief_atomic_linkage(connection: &Connection) -> Result<bool> {
         [],
         |row| row.get(0),
     )?;
-    if unmatched > 0 || shared_sequences > 0 {
+    let report = BriefAtomicLinkageReport {
+        verified: missing_unexempt == 0 && mismatched_present == 0 && shared_sequences == 0,
+        mismatched_linkages: mismatched_present.max(0) as u64,
+        missing_linkages: missing_unexempt.max(0) as u64,
+        pruned_exempt_linkages: pruned_exempt.max(0) as u64,
+        shared_sequences: shared_sequences.max(0) as u64,
+    };
+    if !report.verified {
         tracing::warn!(
-            unmatched,
-            shared_sequences,
+            unmatched = report.unmatched_linkages(),
+            missing_unexempt = report.missing_linkages,
+            mismatched_present = report.mismatched_linkages,
+            pruned_exempt = report.pruned_exempt_linkages,
+            shared_sequences = report.shared_sequences,
             "brief created_event_seq linkage verification failed"
         );
-        return Ok(false);
     }
-    Ok(true)
+    Ok(report)
 }
 
 struct InventoryDiagnostics<'a>(&'a [String]);
@@ -774,11 +871,14 @@ impl ObserverSync {
         }
         let linkage = verify_brief_atomic_linkage(connection);
         let linkage_detail = match &linkage {
-            Ok(verified) => {
+            Ok(report) => {
                 self.verification_success_detail(&VerificationSuccessDetail::BriefLinkage {
-                    shared_sequences: 0,
-                    unmatched_linkages: 0,
-                    verified: *verified,
+                    mismatched_linkages: report.mismatched_linkages,
+                    missing_linkages: report.missing_linkages,
+                    pruned_exempt_linkages: report.pruned_exempt_linkages,
+                    shared_sequences: report.shared_sequences,
+                    unmatched_linkages: report.unmatched_linkages(),
+                    verified: report.verified,
                 })?
             }
             Err(error) => self.verification_error_detail(error, None)?,
@@ -786,7 +886,7 @@ impl ObserverSync {
         persist_verification(
             connection,
             BRIEF_ATOMIC_LINKAGE_VERIFIED,
-            linkage.unwrap_or(false),
+            linkage.as_ref().is_ok_and(|report| report.verified),
             &now,
             &linkage_detail,
         )?;

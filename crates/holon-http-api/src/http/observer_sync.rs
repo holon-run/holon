@@ -168,6 +168,10 @@ pub async fn subagents(
 #[path = "observer_sync/projection_decode_tests.rs"]
 mod projection_decode_tests;
 
+#[cfg(test)]
+#[path = "observer_sync/brief_linkage_recovery_tests.rs"]
+mod brief_linkage_recovery_tests;
+
 pub(crate) const ROSTER_SNAPSHOT_CAPABILITY: &str = "agents.roster-snapshot.v1";
 pub(crate) const PROJECTION_SNAPSHOT_CAPABILITY: &str = "agents.projection-snapshot.v1";
 pub(crate) const CONVERSATION_READ_CAPABILITY: &str = "agents.conversation-read.v1";

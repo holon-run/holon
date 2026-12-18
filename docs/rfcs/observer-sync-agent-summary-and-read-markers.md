@@ -731,6 +731,24 @@ Existing Briefs may be backfilled from a unique historical `brief_created`
 event. If no unique event can be proved, `created_event_seq` remains absent and
 the Agent stays in legacy or uncertain unread mode for that history.
 
+Audit-event retention does not clear or rewrite `briefs.created_event_seq` when
+a continuous prefix of `audit_events` ages out and advances the Agent's durable
+`audit_event_retention_watermarks.oldest_retained_seq`. Capability verification
+for `briefs.atomic-created-event.v1` therefore scopes event-existence checks to
+the explicit per-Agent retention boundary:
+
+- a missing event is exempt only when no `audit_events` row exists for that
+  Agent at `created_event_seq` and `0 < created_event_seq < oldest_retained_seq`
+  for the same `agent:<agent_id>` scope;
+- absent or zero watermarks, watermarks from another scope, and sequences at or
+  above `oldest_retained_seq` never exempt a missing event, and watermarks are
+  never inferred from an empty table or `MIN(event_seq)`;
+- any surviving `audit_events` row at that Agent scope and sequence—even below
+  `oldest_retained_seq`—must remain unique and match `kind = 'brief_created'`,
+  Agent identity, and Brief identity; and
+- full-range `(agent_id, created_event_seq)` uniqueness across non-null Briefs
+  and existing `NULL` linkage semantics remain enforced.
+
 ## Discovery State Machine
 
 The browser uses the following startup and reconnect sequence:

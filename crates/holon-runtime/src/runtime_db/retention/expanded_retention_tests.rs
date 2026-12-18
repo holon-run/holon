@@ -1012,3 +1012,189 @@ fn rowid_cursors_advance_past_newer_prefix_when_timestamps_diverge_from_rowid_or
     }
     Ok(())
 }
+
+#[test]
+fn brief_linkage_survives_partial_and_full_audit_prefix_pruning_and_new_atomic_writes() -> Result<()>
+{
+    let (dir, db) = test_db()?;
+    let db_path = dir.path().join("state/runtime.sqlite");
+    let lock_path = dir.path().join("state/runtime.lock");
+    let now = Utc::now();
+    let old = now - Duration::days(60);
+
+    // 1. Create linked Briefs atomically with old timestamps so retention can prune them.
+    let mut old_briefs = Vec::new();
+    for idx in 0..3_usize {
+        let mut brief = BriefRecord::new(
+            "agent-a",
+            crate::types::BriefKind::Result,
+            format!("old brief {idx}"),
+            None,
+            None,
+        );
+        brief.created_at = old + Duration::seconds(idx as i64);
+        let event = crate::types::brief_created_event_for(&brief)?;
+        let commit =
+            db.evidence()
+                .append_brief_with_created_event(Some("agent-a"), &brief, &event, &[])?;
+        assert!(commit.event_inserted);
+        assert_eq!(commit.brief.created_event_seq, Some(commit.event.event_seq));
+        old_briefs.push((commit.brief.id, commit.event.event_seq));
+    }
+
+    // 2. Append enough newer audit events to exceed `audit_events_min_rows_per_scope`,
+    //    then run real retention to perform partial prefix pruning covering old `brief_created` rows.
+    let floor = holon_domain::MAX_EVENT_STREAM_WINDOW;
+    for idx in 0..floor {
+        let mut event =
+            crate::types::AuditEvent::legacy("agent_heartbeat", serde_json::json!({ "idx": idx }));
+        event.created_at = now - Duration::minutes(5) + Duration::milliseconds(idx as i64);
+        db.audit_events().append(Some("agent-a"), &event)?;
+    }
+
+    let report = db.run_retention_pass(aggressive_policy(), now)?;
+    assert_eq!(report.audit_events.deleted_rows, old_briefs.len() as u64);
+
+    let window_after_partial = db.agent_event_recovery_window(Some("agent-a"))?;
+    let expected_partial_watermark = old_briefs.last().unwrap().1 + 1;
+    assert_eq!(
+        window_after_partial.oldest_retained_seq,
+        expected_partial_watermark
+    );
+    // Original `briefs.created_event_seq` references are preserved untouched.
+    for (brief_id, expected_seq) in &old_briefs {
+        let stored = db
+            .evidence()
+            .brief_by_id("agent-a", brief_id)?
+            .expect("brief preserved across retention");
+        assert_eq!(stored.created_event_seq, Some(*expected_seq));
+    }
+    drop(db);
+
+    // Reopen runs startup verification and confirms linkage remains verified.
+    let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
+    assert!(
+        db.observer_sync_foundations()?
+            .brief_atomic_linkage_verified
+    );
+    {
+        let connection = db.connection()?;
+        let detail: String = connection.query_row(
+            "SELECT detail FROM observer_sync_capability_verifications WHERE capability = ?1",
+            [holon_storage::observer_sync::BRIEF_ATOMIC_LINKAGE_VERIFIED],
+            |row| row.get(0),
+        )?;
+        let detail: serde_json::Value = serde_json::from_str(&detail)?;
+        assert_eq!(detail["verified"], true);
+        assert_eq!(detail["pruned_exempt_linkages"], old_briefs.len() as u64);
+        assert_eq!(detail["unmatched_linkages"], 0);
+        assert_eq!(detail["shared_sequences"], 0);
+    }
+
+    // Publishing a new Brief after partial pruning still commits atomically.
+    let mid_brief = BriefRecord::new(
+        "agent-a",
+        crate::types::BriefKind::Result,
+        "mid brief after partial retention",
+        None,
+        None,
+    );
+    let mid_event = crate::types::brief_created_event_for(&mid_brief)?;
+    let mid_commit = db.evidence().append_brief_with_created_event(
+        Some("agent-a"),
+        &mid_brief,
+        &mid_event,
+        &[],
+    )?;
+    assert!(mid_commit.event_inserted);
+    assert_eq!(
+        mid_commit.brief.created_event_seq,
+        Some(mid_commit.event.event_seq)
+    );
+    assert!(mid_commit.event.event_seq >= window_after_partial.oldest_retained_seq);
+
+    // 3. Perform full prefix pruning via `delete_audit_prefix` so 0 events survive
+    //    and watermark advances to `head + 1`.
+    let head_before_full = db
+        .agent_event_recovery_window(Some("agent-a"))?
+        .event_head_seq;
+    let first_retained_after_full = i64::try_from(head_before_full + 1)?;
+    let deleted_full = db.transaction(|tx| {
+        delete_audit_prefix(tx, Some("agent-a"), first_retained_after_full, u64::MAX)
+    })?;
+    assert!(deleted_full > 0);
+    {
+        let connection = db.connection()?;
+        let remaining: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM audit_events WHERE agent_id = 'agent-a'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(remaining, 0);
+    }
+    let window_after_full = db.agent_event_recovery_window(Some("agent-a"))?;
+    assert_eq!(window_after_full.event_head_seq, head_before_full);
+    assert_eq!(window_after_full.oldest_retained_seq, head_before_full + 1);
+    for (brief_id, expected_seq) in old_briefs.iter().chain(std::iter::once(&(
+        mid_commit.brief.id.clone(),
+        mid_commit.event.event_seq,
+    ))) {
+        let stored = db
+            .evidence()
+            .brief_by_id("agent-a", brief_id)?
+            .expect("brief preserved after full prefix pruning");
+        assert_eq!(stored.created_event_seq, Some(*expected_seq));
+    }
+    drop(db);
+
+    // Reopen after full prefix pruning verifies with all 4 old briefs retention-exempt.
+    let db = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
+    assert!(
+        db.observer_sync_foundations()?
+            .brief_atomic_linkage_verified
+    );
+    {
+        let connection = db.connection()?;
+        let detail: String = connection.query_row(
+            "SELECT detail FROM observer_sync_capability_verifications WHERE capability = ?1",
+            [holon_storage::observer_sync::BRIEF_ATOMIC_LINKAGE_VERIFIED],
+            |row| row.get(0),
+        )?;
+        let detail: serde_json::Value = serde_json::from_str(&detail)?;
+        assert_eq!(detail["verified"], true);
+        assert_eq!(detail["pruned_exempt_linkages"], 4);
+        assert_eq!(detail["unmatched_linkages"], 0);
+    }
+
+    // 4. Publishing a brand-new Brief after full prefix pruning commits atomically at
+    //    `event_seq == head + 1 == oldest_retained_seq` and passes re-verification.
+    let post_brief = BriefRecord::new(
+        "agent-a",
+        crate::types::BriefKind::Result,
+        "post full-prune brief",
+        None,
+        None,
+    );
+    let post_event = crate::types::brief_created_event_for(&post_brief)?;
+    let post_commit = db.evidence().append_brief_with_created_event(
+        Some("agent-a"),
+        &post_brief,
+        &post_event,
+        &[],
+    )?;
+    assert!(post_commit.event_inserted);
+    assert_eq!(post_commit.event.event_seq, head_before_full + 1);
+    assert_eq!(
+        post_commit.brief.created_event_seq,
+        Some(head_before_full + 1)
+    );
+    drop(db);
+
+    let reopened = RuntimeDb::open_and_migrate(&db_path, &lock_path)?;
+    assert!(
+        reopened
+            .observer_sync_foundations()?
+            .brief_atomic_linkage_verified
+    );
+    Ok(())
+}
