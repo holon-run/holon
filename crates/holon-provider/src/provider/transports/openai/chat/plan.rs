@@ -320,11 +320,12 @@ fn render_user_blocks_content(blocks: &[PromptContentBlock]) -> String {
         if block.text.is_empty() {
             continue;
         }
-        if !content.is_empty() && !content.ends_with("\n\n") && !block.text.starts_with("\n\n") {
-            if content.ends_with('\n') || block.text.starts_with('\n') {
+        if !content.is_empty() {
+            let trailing_newlines = content.chars().rev().take_while(|&ch| ch == '\n').count();
+            let leading_newlines = block.text.chars().take_while(|&ch| ch == '\n').count();
+            let missing = 2usize.saturating_sub(trailing_newlines + leading_newlines);
+            for _ in 0..missing {
                 content.push('\n');
-            } else {
-                content.push_str("\n\n");
             }
         }
         content.push_str(&block.text);

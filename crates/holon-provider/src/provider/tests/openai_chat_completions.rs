@@ -1183,24 +1183,34 @@ fn build_chat_completion_messages_avoids_four_newlines_for_section_blocks() {
         "## agent\nAgent id: default\n\n## context_contract\nInterpret priority.\n\n## current_input\nHello"
     );
 
-    // Raw blocks without trailing separators still receive a double-newline join.
-    let raw_blocks = vec![
-        PromptContentBlock {
-            text: "block one".into(),
-            stability: PromptStability::AgentScoped,
-            cache_breakpoint: false,
-        },
-        PromptContentBlock {
-            text: "block two".into(),
-            stability: PromptStability::TurnScoped,
-            cache_breakpoint: false,
-        },
-    ];
-    let raw_messages =
-        build_chat_completion_messages("sys", &[ConversationMessage::UserBlocks(raw_blocks)])
-            .expect("raw user blocks should build");
-    assert_eq!(
-        raw_messages[1]["content"].as_str(),
-        Some("block one\n\nblock two")
-    );
+    // Raw blocks without full double-newline separators normalize symmetrically
+    // to a double-newline boundary without producing triple or quadruple newlines.
+    for (case, first, second) in [
+        ("plain_plain", "block one", "block two"),
+        ("trailing_single_nl", "block one\n", "block two"),
+        ("leading_single_nl", "block one", "\nblock two"),
+        ("both_single_nl", "block one\n", "\nblock two"),
+        ("trailing_double_nl", "block one\n\n", "block two"),
+    ] {
+        let raw_blocks = vec![
+            PromptContentBlock {
+                text: first.into(),
+                stability: PromptStability::AgentScoped,
+                cache_breakpoint: false,
+            },
+            PromptContentBlock {
+                text: second.into(),
+                stability: PromptStability::TurnScoped,
+                cache_breakpoint: false,
+            },
+        ];
+        let raw_messages =
+            build_chat_completion_messages("sys", &[ConversationMessage::UserBlocks(raw_blocks)])
+                .expect("raw user blocks should build");
+        assert_eq!(
+            raw_messages[1]["content"].as_str(),
+            Some("block one\n\nblock two"),
+            "case={case}"
+        );
+    }
 }

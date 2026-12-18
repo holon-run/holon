@@ -103,6 +103,12 @@ pub fn shared_prefix_len(sections: &[PromptSection]) -> usize {
 
 /// Returns the first non-`TurnScoped` section that appears after a `TurnScoped`
 /// section across `system_sections` followed by `context_sections`.
+///
+/// This enforces cacheability monotonicity: a contiguous cacheable prefix
+/// (`Stable` / `AgentScoped`) followed by a contiguous `TurnScoped` suffix.
+/// Within `system_sections`, `response_language` intentionally stays as the
+/// fixed `Stable` footer after `AgentScoped` guidance per
+/// `docs/rfcs/shared-system-prompt-prefix.md`.
 pub fn first_stability_monotonicity_violation<'a>(
     system_sections: &'a [PromptSection],
     context_sections: &'a [PromptSection],
@@ -118,9 +124,9 @@ pub fn first_stability_monotonicity_violation<'a>(
     None
 }
 
-/// Returns `true` when `system_sections` followed by `context_sections` never
-/// places a non-`TurnScoped` (`Stable` or `AgentScoped`) section after a
-/// `TurnScoped` section.
+/// Returns `true` when `system_sections` followed by `context_sections` keeps
+/// cacheability monotonic (no `Stable` or `AgentScoped` section after any
+/// `TurnScoped` section).
 pub fn is_stability_monotonic(
     system_sections: &[PromptSection],
     context_sections: &[PromptSection],
@@ -128,9 +134,9 @@ pub fn is_stability_monotonic(
     first_stability_monotonicity_violation(system_sections, context_sections).is_none()
 }
 
-/// Asserts that `system_sections.iter().chain(context_sections.iter())` is
-/// stability-monotonic: once `TurnScoped` appears, no non-`TurnScoped` section
-/// may follow.
+/// Asserts cacheability monotonicity across
+/// `system_sections.iter().chain(context_sections.iter())`: once `TurnScoped`
+/// appears, no non-`TurnScoped` (`Stable` or `AgentScoped`) section may follow.
 pub fn assert_stability_monotonic(
     system_sections: &[PromptSection],
     context_sections: &[PromptSection],

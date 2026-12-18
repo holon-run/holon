@@ -61,11 +61,11 @@
     {
       "apply_patch_surface": null,
       "profile": "zero-tools",
-      "rendered_system_chars": 13624,
-      "rendered_system_estimated_tokens": 3406,
-      "shared_prefix_chars": 10993,
-      "shared_prefix_estimated_tokens": 2749,
-      "shared_prefix_fingerprint": "8481d4d3f613b7570c91185f51e526a053268229dc23bd48560b294b0716e89f",
+      "rendered_system_chars": 13628,
+      "rendered_system_estimated_tokens": 3407,
+      "shared_prefix_chars": 10997,
+      "shared_prefix_estimated_tokens": 2750,
+      "shared_prefix_fingerprint": "97828052c8229000deba5c3cc9fb4c410b85450c2bdbbb4bd2081a10c947070b",
       "shared_prefix_sections": 7,
       "system_sections": [
         {
@@ -77,8 +77,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1479,
-          "estimated_tokens": 370,
+          "chars": 1483,
+          "estimated_tokens": 371,
           "id": "authority_and_trust",
           "layout": "shared_prefix",
           "name": "authority_and_trust",
@@ -157,11 +157,11 @@
     {
       "apply_patch_surface": null,
       "profile": "no-shell-steward",
-      "rendered_system_chars": 22843,
-      "rendered_system_estimated_tokens": 5711,
-      "shared_prefix_chars": 19036,
-      "shared_prefix_estimated_tokens": 4759,
-      "shared_prefix_fingerprint": "b39d2d4f0352d83e3e92de7ab1184e00981f820fdb259849fa5d8f9250dccef7",
+      "rendered_system_chars": 22847,
+      "rendered_system_estimated_tokens": 5712,
+      "shared_prefix_chars": 19040,
+      "shared_prefix_estimated_tokens": 4760,
+      "shared_prefix_fingerprint": "b35d5a753fa70b6e0f8f28565b50f59edaa53e88323c3e0f24a58809a6edbb59",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -173,8 +173,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1479,
-          "estimated_tokens": 370,
+          "chars": 1483,
+          "estimated_tokens": 371,
           "id": "authority_and_trust",
           "layout": "shared_prefix",
           "name": "authority_and_trust",
@@ -352,11 +352,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "coding-shell-patch-json",
-      "rendered_system_chars": 25819,
-      "rendered_system_estimated_tokens": 6455,
-      "shared_prefix_chars": 22350,
-      "shared_prefix_estimated_tokens": 5588,
-      "shared_prefix_fingerprint": "d86df52eb5bc1c3321d2cafbf32fc3a081d6a9b96fd2cd9e2808eca1667e0a1c",
+      "rendered_system_chars": 25823,
+      "rendered_system_estimated_tokens": 6456,
+      "shared_prefix_chars": 22354,
+      "shared_prefix_estimated_tokens": 5589,
+      "shared_prefix_fingerprint": "88ca98555831f82d40a2eec4ff8d006944fcaa8a080790b9fe1627f75efae9c1",
       "shared_prefix_sections": 17,
       "system_sections": [
         {
@@ -368,8 +368,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1479,
-          "estimated_tokens": 370,
+          "chars": 1483,
+          "estimated_tokens": 371,
           "id": "authority_and_trust",
           "layout": "shared_prefix",
           "name": "authority_and_trust",
@@ -559,11 +559,11 @@
     {
       "apply_patch_surface": "codex_dsl_freeform",
       "profile": "coding-shell-patch-dsl",
-      "rendered_system_chars": 25658,
-      "rendered_system_estimated_tokens": 6415,
-      "shared_prefix_chars": 22189,
-      "shared_prefix_estimated_tokens": 5548,
-      "shared_prefix_fingerprint": "6d57818357eeac6461a73218bcf0608307986d9c4f280dcf634ec82574e2cdb5",
+      "rendered_system_chars": 25662,
+      "rendered_system_estimated_tokens": 6416,
+      "shared_prefix_chars": 22193,
+      "shared_prefix_estimated_tokens": 5549,
+      "shared_prefix_fingerprint": "fb2fcfe4a78c0d2fa9fe6b1b665b8d3d6a6710c2f8e480fece83482c63891aa7",
       "shared_prefix_sections": 17,
       "system_sections": [
         {
@@ -575,8 +575,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1479,
-          "estimated_tokens": 370,
+          "chars": 1483,
+          "estimated_tokens": 371,
           "id": "authority_and_trust",
           "layout": "shared_prefix",
           "name": "authority_and_trust",
@@ -766,11 +766,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "delegated-child",
-      "rendered_system_chars": 22392,
-      "rendered_system_estimated_tokens": 5598,
-      "shared_prefix_chars": 18701,
-      "shared_prefix_estimated_tokens": 4676,
-      "shared_prefix_fingerprint": "50d88a7bdc0c96a6ddd52f54d1c42266ac5842b212e88acc09a2336f1f6cf402",
+      "rendered_system_chars": 22396,
+      "rendered_system_estimated_tokens": 5599,
+      "shared_prefix_chars": 18705,
+      "shared_prefix_estimated_tokens": 4677,
+      "shared_prefix_fingerprint": "2cd2ff3637d59650ca221d7d99cce101cc1a5615865d4d6f51f7e3f52af07bd3",
       "shared_prefix_sections": 12,
       "system_sections": [
         {
@@ -782,8 +782,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1479,
-          "estimated_tokens": 370,
+          "chars": 1483,
+          "estimated_tokens": 371,
           "id": "authority_and_trust",
           "layout": "shared_prefix",
           "name": "authority_and_trust",
@@ -915,11 +915,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "full-surface",
-      "rendered_system_chars": 32384,
-      "rendered_system_estimated_tokens": 8096,
-      "shared_prefix_chars": 27764,
-      "shared_prefix_estimated_tokens": 6941,
-      "shared_prefix_fingerprint": "c7f74d4364e5dff212d2dd013ba599d09b885dd10dd599474770ea5de044be4a",
+      "rendered_system_chars": 32388,
+      "rendered_system_estimated_tokens": 8097,
+      "shared_prefix_chars": 27768,
+      "shared_prefix_estimated_tokens": 6942,
+      "shared_prefix_fingerprint": "21ebbcd48b097969cffc8fbcb3d8d25ab24e3842fbf1c47689dd6b9ca08d18a2",
       "shared_prefix_sections": 21,
       "system_sections": [
         {
@@ -931,8 +931,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1479,
-          "estimated_tokens": 370,
+          "chars": 1483,
+          "estimated_tokens": 371,
           "id": "authority_and_trust",
           "layout": "shared_prefix",
           "name": "authority_and_trust",

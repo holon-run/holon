@@ -680,36 +680,147 @@ fn context_candidate(
     ContextCandidate::new(full, compact, policy)
 }
 
+pub(crate) const KNOWN_CONTEXT_CANDIDATE_POLICIES: &[(&str, RetentionPriority, DropTier, u16)] = &[
+    // AgentScoped prefix (10..=40): stable across turns for cache reuse.
+    ("agent", RetentionPriority::High, DropTier::Last, 10),
+    (
+        "execution_environment",
+        RetentionPriority::High,
+        DropTier::Last,
+        20,
+    ),
+    (
+        "worktree_session",
+        RetentionPriority::Normal,
+        DropTier::Late,
+        25,
+    ),
+    (
+        "skills_catalog",
+        RetentionPriority::Low,
+        DropTier::Early,
+        30,
+    ),
+    (
+        "agent_home_notes_catalog",
+        RetentionPriority::Low,
+        DropTier::Early,
+        35,
+    ),
+    (
+        "context_contract",
+        RetentionPriority::High,
+        DropTier::Last,
+        40,
+    ),
+    // TurnScoped suffix (45..=195): per-turn directives, work state, and inputs.
+    (
+        "workspace_recovery",
+        RetentionPriority::Critical,
+        DropTier::Last,
+        45,
+    ),
+    (
+        "event_turn",
+        RetentionPriority::Critical,
+        DropTier::Last,
+        46,
+    ),
+    (
+        "constrained_repair",
+        RetentionPriority::Critical,
+        DropTier::Last,
+        47,
+    ),
+    ("active_tasks", RetentionPriority::High, DropTier::Late, 48),
+    (
+        "current_work_item",
+        RetentionPriority::Critical,
+        DropTier::Last,
+        50,
+    ),
+    (
+        "current_work_refs",
+        RetentionPriority::High,
+        DropTier::Late,
+        60,
+    ),
+    (
+        "relevant_episode_memory",
+        RetentionPriority::Normal,
+        DropTier::Normal,
+        70,
+    ),
+    (
+        "current_work_item_process_trace",
+        RetentionPriority::Normal,
+        DropTier::Normal,
+        80,
+    ),
+    (
+        "queued_blocked_work_items",
+        RetentionPriority::Normal,
+        DropTier::Normal,
+        90,
+    ),
+    (
+        "active_skills",
+        RetentionPriority::Normal,
+        DropTier::Normal,
+        130,
+    ),
+    (
+        "continuation_anchor",
+        RetentionPriority::Critical,
+        DropTier::Last,
+        160,
+    ),
+    ("recent_turns", RetentionPriority::High, DropTier::Late, 170),
+    (
+        "continuation_context",
+        RetentionPriority::High,
+        DropTier::Last,
+        180,
+    ),
+    (
+        "pending_task_results",
+        RetentionPriority::Critical,
+        DropTier::Last,
+        185,
+    ),
+    (
+        "current_input",
+        RetentionPriority::Critical,
+        DropTier::Last,
+        190,
+    ),
+    (
+        "recovery_input_batches",
+        RetentionPriority::Critical,
+        DropTier::Last,
+        192,
+    ),
+    (
+        "recovered_operator_inputs",
+        RetentionPriority::Critical,
+        DropTier::Last,
+        194,
+    ),
+    (
+        "current_live_input_batches",
+        RetentionPriority::Critical,
+        DropTier::Last,
+        195,
+    ),
+];
+
 fn context_candidate_policy(id: &str, pinned: bool) -> ContextCandidatePolicy {
-    let (priority, drop_tier, render_order) = match id {
-        // AgentScoped prefix (10..=40): stable across turns for cache reuse.
-        "agent" => (RetentionPriority::High, DropTier::Last, 10),
-        "execution_environment" => (RetentionPriority::High, DropTier::Last, 20),
-        "worktree_session" => (RetentionPriority::Normal, DropTier::Late, 25),
-        "skills_catalog" => (RetentionPriority::Low, DropTier::Early, 30),
-        "agent_home_notes_catalog" => (RetentionPriority::Low, DropTier::Early, 35),
-        "context_contract" => (RetentionPriority::High, DropTier::Last, 40),
-        // TurnScoped suffix (45..=195): per-turn directives, work state, and inputs.
-        "workspace_recovery" => (RetentionPriority::Critical, DropTier::Last, 45),
-        "event_turn" => (RetentionPriority::Critical, DropTier::Last, 46),
-        "constrained_repair" => (RetentionPriority::Critical, DropTier::Last, 47),
-        "active_tasks" => (RetentionPriority::High, DropTier::Late, 48),
-        "current_work_item" => (RetentionPriority::Critical, DropTier::Last, 50),
-        "current_work_refs" => (RetentionPriority::High, DropTier::Late, 60),
-        "relevant_episode_memory" => (RetentionPriority::Normal, DropTier::Normal, 70),
-        "current_work_item_process_trace" => (RetentionPriority::Normal, DropTier::Normal, 80),
-        "queued_blocked_work_items" => (RetentionPriority::Normal, DropTier::Normal, 90),
-        "active_skills" => (RetentionPriority::Normal, DropTier::Normal, 130),
-        "continuation_anchor" => (RetentionPriority::Critical, DropTier::Last, 160),
-        "recent_turns" => (RetentionPriority::High, DropTier::Late, 170),
-        "continuation_context" => (RetentionPriority::High, DropTier::Last, 180),
-        "pending_task_results" => (RetentionPriority::Critical, DropTier::Last, 185),
-        "current_input" => (RetentionPriority::Critical, DropTier::Last, 190),
-        "recovery_input_batches" => (RetentionPriority::Critical, DropTier::Last, 192),
-        "recovered_operator_inputs" => (RetentionPriority::Critical, DropTier::Last, 194),
-        "current_live_input_batches" => (RetentionPriority::Critical, DropTier::Last, 195),
-        _ => (RetentionPriority::Normal, DropTier::Normal, u16::MAX),
-    };
+    let (priority, drop_tier, render_order) = KNOWN_CONTEXT_CANDIDATE_POLICIES
+        .iter()
+        .find_map(|&(known_id, priority, drop_tier, render_order)| {
+            (known_id == id).then_some((priority, drop_tier, render_order))
+        })
+        .unwrap_or((RetentionPriority::Normal, DropTier::Normal, u16::MAX));
     ContextCandidatePolicy {
         pinned,
         priority,

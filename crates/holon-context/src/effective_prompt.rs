@@ -91,7 +91,15 @@ impl RenderedPrompt {
                 crate::system_prompt::connector_usage_contract_section(content),
             );
         }
-        crate::assert_stability_monotonic(&system_sections, &context_sections);
+        debug_assert!(
+            crate::is_stability_monotonic(&system_sections, &context_sections),
+            "{:?}",
+            crate::first_stability_monotonicity_violation(&system_sections, &context_sections)
+                .map(|(turn_sec, non_turn)| format!(
+                    "prompt stability monotonicity violated: non-TurnScoped `{}` ({:?}) after TurnScoped `{}`",
+                    non_turn.id, non_turn.stability, turn_sec.id
+                ))
+        );
         let rendered_system_prompt = render_sections(&system_sections);
         let rendered_context_attachment = render_sections(&context_sections);
         let context_fingerprint = prompt_context_fingerprint(
@@ -175,7 +183,18 @@ impl RenderedPrompt {
                 lines.join("\n"),
             ),
         );
-        crate::assert_stability_monotonic(&self.system_sections, &self.context_sections);
+        debug_assert!(
+            crate::is_stability_monotonic(&self.system_sections, &self.context_sections),
+            "{:?}",
+            crate::first_stability_monotonicity_violation(
+                &self.system_sections,
+                &self.context_sections,
+            )
+            .map(|(turn_sec, non_turn)| format!(
+                "prompt stability monotonicity violated: non-TurnScoped `{}` ({:?}) after TurnScoped `{}`",
+                non_turn.id, non_turn.stability, turn_sec.id
+            ))
+        );
         self.rendered_system_prompt = render_sections(&self.system_sections);
         let scope = prompt_cache_scope_fingerprint_for_agent(
             &self.cache_identity.agent_id,

@@ -473,6 +473,25 @@ fn stability_monotonicity_helper_detects_violations() {
 }
 
 #[test]
+fn known_context_candidate_policies_have_unique_ids_and_non_overlapping_render_orders() {
+    use std::collections::BTreeSet;
+
+    let mut ids = BTreeSet::new();
+    let mut orders = BTreeSet::new();
+    for &(id, _, _, render_order) in crate::assembly::KNOWN_CONTEXT_CANDIDATE_POLICIES {
+        assert!(ids.insert(id), "duplicate candidate policy id `{id}`");
+        assert!(
+            orders.insert(render_order),
+            "duplicate render_order {render_order} for candidate `{id}`"
+        );
+        assert!(
+            (10..=40).contains(&render_order) || (45..=195).contains(&render_order),
+            "candidate `{id}` render_order {render_order} falls outside documented 10..=40 / 45..=195 zones"
+        );
+    }
+}
+
+#[test]
 fn arbitrary_input_combinations_are_stability_monotonic_with_response_language_last() {
     let execution = sample_execution();
     let episodes = sample_episodes();
@@ -629,8 +648,18 @@ fn arbitrary_input_combinations_are_stability_monotonic_with_response_language_l
                 );
             }
 
-            // 2. Full system_sections + context_sections is strictly stability-monotonic.
+            // 2. Full system_sections + context_sections is strictly stability-monotonic,
+            // and every emitted context section is explicitly registered (no u16::MAX fallback).
             assert_stability_monotonic(&prompt.system_sections, &prompt.context_sections);
+            for sec in &prompt.context_sections {
+                assert!(
+                    crate::assembly::KNOWN_CONTEXT_CANDIDATE_POLICIES
+                        .iter()
+                        .any(|&(known_id, _, _, _)| known_id == sec.id),
+                    "case={case_name}: context section `{}` is missing an explicit policy entry",
+                    sec.id
+                );
+            }
 
             // 3. Check exact section placements and stabilities in context_sections.
             let ctx_names: Vec<&str> = prompt
