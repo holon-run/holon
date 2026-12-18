@@ -761,7 +761,6 @@ export type ConnectorDefinitionConfig = (
   close_timeout_ms?: number | null;
   idle_ttl_secs?: number | null;
   session_scope?: ConnectorSessionScope | null;
-  poll_scope?: ConnectorSessionScope | null;
   exclusive_keys?: string[];
 };
 

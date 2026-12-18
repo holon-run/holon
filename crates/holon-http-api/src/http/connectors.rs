@@ -809,6 +809,17 @@ fn definition_put_blocking(
         }
         // An overwrite cannot undo a disable already committed by another writer.
         definition.enabled &= existing.is_none_or(|installation| installation.enabled);
+        // Converge legacy `poll_scope`: omit redundant `shared`, and preserve an
+        // existing explicit `per_agent` isolation override across unrelated edits
+        // so round-trips never silently relax isolation.
+        if definition.poll_scope == Some(crate::config::McpSessionScope::Shared) {
+            definition.poll_scope = None;
+        } else if definition.poll_scope.is_none()
+            && definition.transport.supports_mcp()
+            && existing.is_some_and(|installation| installation.forces_isolated_polling())
+        {
+            definition.poll_scope = Some(crate::config::McpSessionScope::PerAgent);
+        }
         let evict_sessions = is_mcp_package
             && existing.is_some()
             && (!definition.transport.launch_permitted() || !definition.enabled);

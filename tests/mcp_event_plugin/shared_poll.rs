@@ -1,9 +1,20 @@
-//! `poll_scope: shared` (#5364): one direct fetch connection per eligible
-//! identical source, with per-binding authorization, delivery, and rollback.
+//! Replayable Source Stream (#5554): automatic coalesced fetching for verified
+//! GitHub replayable event sources (official Registry packages and audited
+//! stdio launches) with explicit sharing boundaries, independent per-binding
+//! progress/delivery/recovery, and backward-compatible legacy `poll_scope`.
 use super::*;
 use anyhow::{ensure, Context, Result};
-use holon::{host::RuntimeHost, provider::StubProvider};
-use holon_inbox::BindingStatus;
+use holon::{
+    config::{ConnectorPackageProtocol, ConnectorPackageSource},
+    host::RuntimeHost,
+    mcp::packages::{
+        LockFileEntry, McpConfigFieldSpec, McpConfigFieldType, McpPackageSpec, PackageLock,
+        PACKAGE_LOCK_FILE, PACKAGE_STORE_DIR,
+    },
+    provider::StubProvider,
+};
+use holon_inbox::{BindingFilters, BindingStatus, EventFilter, EventMatch, ReadQuery};
+use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, time::Duration};
 
 const AGENT_A: &str = "default";
@@ -13,18 +24,41 @@ const REPO_A: &str = "holon-run/holon";
 const REPO_B: &str = "other/repo";
 const EVENT: &str = "github.pr.activity";
 
-// The shared-poll eligibility gate matches the program file name, so the
-// fixture must be an executable script named exactly like the audited plugin.
 const SHARED_POLL_FIXTURE_PY: &str = r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
 
 LOG = pathlib.Path(os.environ["SHARED_POLL_LOG"])
 PAGES = pathlib.Path(os.environ["SHARED_POLL_PAGES"])
+SERVER_NAME = os.environ.get("MOCK_SERVER_NAME", "agentinbox-github-mcp")
+CONSUMPTION_MODE = os.environ.get("MOCK_CONSUMPTION_MODE", "verified")
 PID = os.getpid()
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
+
+def descriptor():
+    desc = {
+        "name": "github.pr.activity",
+        "inputSchema": {"type": "object"},
+        "delivery": ["poll"],
+    }
+    if CONSUMPTION_MODE == "verified":
+        desc["_meta"] = {
+            "io.holon.consumption": {
+                "schemaVersion": 1,
+                "mode": "replayable",
+                "recovery": "cursor_replay",
+            }
+        }
+    elif CONSUMPTION_MODE == "no_recovery":
+        desc["_meta"] = {
+            "io.holon.consumption": {
+                "schemaVersion": 1,
+                "mode": "replayable",
+            }
+        }
+    return desc
 
 for raw in sys.stdin:
     line = raw.strip()
@@ -34,31 +68,17 @@ for raw in sys.stdin:
     req_id = msg.get("id")
     method = msg.get("method")
     if method in ("server/discover", "initialize"):
-        send({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "protocolVersion": "2026-07-28" if method == "server/discover" else "2025-11-25",
-                "capabilities": {"extensions": {"io.modelcontextprotocol/events": {}}},
-                "serverInfo": {"name": "agentinbox-github-mcp", "version": "1.0.0"},
-            },
-        })
+        result = {
+            "protocolVersion": "2026-07-28" if method == "server/discover" else "2025-11-25",
+            "capabilities": {"extensions": {"io.modelcontextprotocol/events": {}}},
+        }
+        if SERVER_NAME:
+            result["serverInfo"] = {"name": SERVER_NAME, "version": "1.0.0"}
+        send({"jsonrpc": "2.0", "id": req_id, "result": result})
     elif method in ("notifications/initialized", "notifications/cancelled"):
         continue
     elif method == "events/list":
-        send({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "events": [
-                    {
-                        "name": "github.pr.activity",
-                        "inputSchema": {"type": "object"},
-                        "delivery": ["poll"],
-                    }
-                ]
-            },
-        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"events": [descriptor()]}})
     elif method == "events/poll":
         params = msg.get("params") or {}
         cursor = params.get("cursor")
@@ -77,7 +97,9 @@ for raw in sys.stdin:
                         "pid": PID,
                         "cursor": key,
                         "repo": (params.get("arguments") or {}).get("repo"),
+                        "arguments": params.get("arguments") or {},
                         "served": len(page.get("events") or []),
+                        "hasToken": bool(os.environ.get("GITHUB_TOKEN")),
                     }
                 )
                 + "\n"
@@ -97,8 +119,8 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unexpected method"}})
 "#;
 
-fn write_shared_poll_fixture(scratch: &Path) -> Result<PathBuf> {
-    let program = scratch.join("agentinbox-github-mcp");
+fn write_named_fixture(scratch: &Path, filename: &str) -> Result<PathBuf> {
+    let program = scratch.join(filename);
     fs::write(&program, SHARED_POLL_FIXTURE_PY)?;
     #[cfg(unix)]
     {
@@ -106,6 +128,10 @@ fn write_shared_poll_fixture(scratch: &Path) -> Result<PathBuf> {
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
     }
     Ok(program)
+}
+
+fn write_shared_poll_fixture(scratch: &Path) -> Result<PathBuf> {
+    write_named_fixture(scratch, "agentinbox-github-mcp")
 }
 
 fn shared_poll_connector(
@@ -140,10 +166,113 @@ fn shared_poll_connector(
     }
 }
 
-fn github_grant(agent: &str, repo: &str) -> ConnectorBindingConfigFile {
+fn install_github_registry_package(
+    home_dir: &Path,
+    source: ConnectorPackageSource,
+    package_id: &str,
+    version: &str,
+    program: &Path,
+    log: &Path,
+    pages: &Path,
+    session_scope: Option<McpSessionScope>,
+    poll_scope: Option<McpSessionScope>,
+) -> Result<ConnectorInstanceConfigFile> {
+    let dir = home_dir
+        .join(PACKAGE_STORE_DIR)
+        .join(source.as_str())
+        .join(package_id)
+        .join(version);
+    fs::create_dir_all(&dir)?;
+    let command_str = program.to_string_lossy().into_owned();
+    let manifest_text = format!(
+        "formatVersion: 1\nid: {package_id}\nversion: {version}\nname: GitHub MCP\nsummary: Official GitHub MCP event plugin\nprotocol: mcp\ntransport: stdio\ncommand: {}\nargs: []\nconfig:\n  - name: log_path\n    type: string\n    env: SHARED_POLL_LOG\n    required: true\n  - name: pages_path\n    type: string\n    env: SHARED_POLL_PAGES\n    required: true\nrequires:\n  capabilities:\n    - mcp\n    - mcp-stdio\n",
+        serde_json::to_string(&command_str)?,
+    );
+    let manifest_bytes = manifest_text.as_bytes();
+    fs::write(dir.join("connector.yaml"), manifest_bytes)?;
+    let sha = format!("{:x}", Sha256::digest(manifest_bytes));
+    let lock = PackageLock {
+        schema: 1,
+        source,
+        origin: "https://holon.run".to_owned(),
+        id: package_id.to_owned(),
+        version: version.to_owned(),
+        name: "GitHub MCP".to_owned(),
+        summary: "Official GitHub MCP event plugin".to_owned(),
+        protocol: "mcp".to_owned(),
+        base_url: String::new(),
+        auth_type: String::new(),
+        auth: None,
+        mcp: Some(McpPackageSpec {
+            transport: "stdio".to_owned(),
+            command: program.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            config: vec![
+                McpConfigFieldSpec {
+                    name: "log_path".to_owned(),
+                    field_type: McpConfigFieldType::String,
+                    env: "SHARED_POLL_LOG".to_owned(),
+                    required: true,
+                    values: Vec::new(),
+                    default: None,
+                },
+                McpConfigFieldSpec {
+                    name: "pages_path".to_owned(),
+                    field_type: McpConfigFieldType::String,
+                    env: "SHARED_POLL_PAGES".to_owned(),
+                    required: true,
+                    values: Vec::new(),
+                    default: None,
+                },
+            ],
+            credentials: Vec::new(),
+            permissions: Vec::new(),
+        }),
+        capabilities: vec!["mcp".to_owned(), "mcp-stdio".to_owned()],
+        description: None,
+        files: vec![LockFileEntry {
+            path: format!("{package_id}/{version}/connector.yaml"),
+            bytes: manifest_bytes.len() as u64,
+            sha256: sha,
+        }],
+        installed_at: chrono::Utc::now(),
+    };
+    fs::write(
+        dir.join(PACKAGE_LOCK_FILE),
+        serde_json::to_vec_pretty(&lock)?,
+    )?;
+
+    Ok(ConnectorInstanceConfigFile {
+        enabled: true,
+        description: Some("Official GitHub Registry package".to_owned()),
+        transport: ConnectorTransportConfigFile::Package {
+            source,
+            id: package_id.to_owned(),
+            version: version.to_owned(),
+            protocol: Some(ConnectorPackageProtocol::Mcp),
+            config: BTreeMap::from([
+                ("log_path".into(), log.to_string_lossy().into_owned()),
+                ("pages_path".into(), pages.to_string_lossy().into_owned()),
+            ]),
+            allow_launch: true,
+        },
+        credential_profile: None,
+        env: BTreeMap::new(),
+        min_poll_interval_ms: Some(40),
+        connect_timeout_ms: Some(5_000),
+        request_timeout_ms: Some(5_000),
+        close_timeout_ms: Some(2_000),
+        idle_ttl_secs: None,
+        session_scope,
+        poll_scope,
+        exclusive_keys: Vec::new(),
+    })
+}
+
+fn github_grant_for(agent: &str, connector_id: &str, repo: &str) -> ConnectorBindingConfigFile {
     ConnectorBindingConfigFile {
         agent_id: agent.into(),
-        connector_id: "github".into(),
+        connector_id: connector_id.into(),
         events: vec![McpEventBindingConfigFile {
             event_name: EVENT.into(),
             allowed_arguments: BTreeMap::from([("repo".into(), json!(repo))]),
@@ -153,12 +282,31 @@ fn github_grant(agent: &str, repo: &str) -> ConnectorBindingConfigFile {
     }
 }
 
+fn github_grant(agent: &str, repo: &str) -> ConnectorBindingConfigFile {
+    github_grant_for(agent, "github", repo)
+}
+
 fn event(id: u64) -> Value {
     json!({
         "eventId": format!("ev-{id}"),
         "name": EVENT,
         "timestamp": format!("2026-12-14T{:02}:{:02}:00Z", 16 + id / 60, id % 60),
         "data": {"seq": id},
+    })
+}
+
+fn event_with_group_key(id: u64, group_key: &str) -> Value {
+    json!({
+        "eventId": format!("ev-{id}"),
+        "name": EVENT,
+        "timestamp": format!("2026-12-14T{:02}:{:02}:00Z", 16 + id / 60, id % 60),
+        "data": {"seq": id},
+        "_meta": {
+            "io.holon.inbox": {
+                "groupKey": group_key,
+                "wakeClass": "immediate"
+            }
+        }
     })
 }
 
@@ -265,24 +413,30 @@ async fn wait_for_subscription_status(
     }
 }
 
-async fn add_github_subscription(
+async fn add_github_subscription_with(
     client: &Client,
     base: &str,
     agent: &str,
-    repo: &str,
+    connector_id: &str,
+    arguments: Value,
+    filters: Option<BindingFilters>,
 ) -> Result<String> {
+    let mut body = json!({
+        "connector_id": connector_id,
+        "event_name": EVENT,
+        "delivery": "poll",
+        "arguments": arguments,
+    });
+    if let Some(filters) = filters {
+        body["filters"] = serde_json::to_value(filters)?;
+    }
     let added = expect_json(
         client
             .post(format!(
                 "{base}/api/control/agents/{agent}/inbox/subscriptions"
             ))
             .bearer_auth(CONTROL_TOKEN)
-            .json(&json!({
-                "connector_id": "github",
-                "event_name": EVENT,
-                "delivery": "poll",
-                "arguments": {"repo": repo},
-            }))
+            .json(&body)
             .send()
             .await?,
         StatusCode::OK,
@@ -294,6 +448,15 @@ async fn add_github_subscription(
         .map(str::to_string)
 }
 
+async fn add_github_subscription(
+    client: &Client,
+    base: &str,
+    agent: &str,
+    repo: &str,
+) -> Result<String> {
+    add_github_subscription_with(client, base, agent, "github", json!({"repo": repo}), None).await
+}
+
 async fn head_position(host: &RuntimeHost, agent: &str) -> Result<u64> {
     let owner = agent.to_string();
     Ok(host
@@ -302,14 +465,23 @@ async fn head_position(host: &RuntimeHost, agent: &str) -> Result<u64> {
         .head_position)
 }
 
+#[derive(Clone, Copy)]
+enum LaunchShape {
+    OfficialRegistryPackage,
+    OfficialNpxRunner,
+    DirectStdioBinary,
+}
+
 // Seed the persisted set before starting the supervisor, so the first poll
 // sees all N members rather than racing N independent add requests.
-async fn run_two_pages(n: usize, scope: Option<McpSessionScope>) -> Result<Vec<Value>> {
-    use holon_inbox::{
-        mcp_subscription_binding_id, McpSubscriptionOptions, NotifyPolicy, ReadQuery,
-    };
+async fn run_two_pages(
+    n: usize,
+    shape: LaunchShape,
+    session_scope: Option<McpSessionScope>,
+    poll_scope: Option<McpSessionScope>,
+) -> Result<Vec<Value>> {
+    use holon_inbox::{mcp_subscription_binding_id, McpSubscriptionOptions, NotifyPolicy};
     let scratch = tempfile::tempdir()?;
-    let program = write_shared_poll_fixture(scratch.path())?;
     let log = scratch.path().join("polls.jsonl");
     let pages = scratch.path().join("pages.json");
     let mut last = page(vec![event(1), event(2)], "head", false);
@@ -323,11 +495,43 @@ async fn run_two_pages(n: usize, scope: Option<McpSessionScope>) -> Result<Vec<V
         }),
     )?;
     let mut config = TestConfigBuilder::new().build_retained();
+    let instance = match shape {
+        LaunchShape::OfficialRegistryPackage => {
+            let program = write_named_fixture(scratch.path(), "mock-registry-github-bin")?;
+            install_github_registry_package(
+                &config.home_dir,
+                ConnectorPackageSource::Official,
+                "github-mcp",
+                "1.0.0",
+                &program,
+                &log,
+                &pages,
+                session_scope,
+                poll_scope,
+            )?
+        }
+        LaunchShape::OfficialNpxRunner => {
+            let npx = write_named_fixture(scratch.path(), "npx")?;
+            let mut inst = shared_poll_connector(&npx, &log, &pages, poll_scope);
+            inst.transport = ConnectorTransportConfigFile::Stdio {
+                program: npx.to_string_lossy().into_owned(),
+                args: vec![
+                    "-y".to_owned(),
+                    "@holon-run/agentinbox-plugin-github@1.0.0".to_owned(),
+                ],
+            };
+            inst.session_scope = session_scope;
+            inst
+        }
+        LaunchShape::DirectStdioBinary => {
+            let program = write_shared_poll_fixture(scratch.path())?;
+            let mut inst = shared_poll_connector(&program, &log, &pages, poll_scope);
+            inst.session_scope = session_scope;
+            inst
+        }
+    };
     let connectors = &mut config.stored_config.connectors;
-    connectors.instances.insert(
-        "github".into(),
-        shared_poll_connector(&program, &log, &pages, scope),
-    );
+    connectors.instances.insert("github".into(), instance);
     let owners: Vec<_> = (0..n).map(|i| format!("subscriber-{i}")).collect();
     connectors
         .bindings
@@ -345,8 +549,12 @@ async fn run_two_pages(n: usize, scope: Option<McpSessionScope>) -> Result<Vec<V
                     notify_policy: NotifyPolicy::Coalesced,
                     quiet_window_ms: 0,
                     max_hold_ms: 0,
-                    config: json!({"connector_id": "github", "event_name": EVENT,
-                    "delivery_mode": "poll", "arguments": args}),
+                    config: json!({
+                        "connector_id": "github",
+                        "event_name": EVENT,
+                        "delivery_mode": "poll",
+                        "arguments": args
+                    }),
                 },
                 chrono::Utc::now(),
             )?;
@@ -391,7 +599,11 @@ async fn run_two_pages(n: usize, scope: Option<McpSessionScope>) -> Result<Vec<V
         .await?;
     host.shutdown().await?;
     let polls = poll_entries(&log)?;
-    let copies = if scope.is_some() { 1 } else { n };
+    let copies = if poll_scope == Some(McpSessionScope::PerAgent) {
+        n
+    } else {
+        1
+    };
     assert_eq!(polls.len(), 2 * copies);
     for cursor in ["null", "opaque"] {
         assert_eq!(
@@ -403,13 +615,334 @@ async fn run_two_pages(n: usize, scope: Option<McpSessionScope>) -> Result<Vec<V
 }
 
 #[tokio::test]
-async fn shared_poll_two_pages_match_independent_delivery_for_one_ten_and_hundred() -> Result<()> {
+async fn replayable_stream_official_registry_two_pages_match_isolated_for_one_ten_and_hundred(
+) -> Result<()> {
     for n in [1, 10, 100] {
-        let independent = run_two_pages(n, None).await?;
+        // Explicit legacy `per_agent` stays isolated (2 * n fetches) as ground truth.
+        let isolated = run_two_pages(
+            n,
+            LaunchShape::OfficialRegistryPackage,
+            None,
+            Some(McpSessionScope::PerAgent),
+        )
+        .await?;
+        // No `poll_scope` on Official Registry package automatically coalesces to exactly 2 pages.
+        let coalesced = run_two_pages(n, LaunchShape::OfficialRegistryPackage, None, None).await?;
+        assert_eq!(coalesced, isolated);
+    }
+
+    // Switching tool `session_scope` does not alter fetch count (2 pages) or delivery results.
+    let expected = run_two_pages(
+        10,
+        LaunchShape::OfficialRegistryPackage,
+        Some(McpSessionScope::PerAgent),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        run_two_pages(
+            10,
+            LaunchShape::OfficialRegistryPackage,
+            Some(McpSessionScope::Shared),
+            None,
+        )
+        .await?,
+        expected
+    );
+
+    // Official `npx -y @holon-run/agentinbox-plugin-github@1.0.0` preset launch and direct
+    // `agentinbox-github-mcp` binary also coalesce without `poll_scope`.
+    assert_eq!(
+        run_two_pages(10, LaunchShape::OfficialNpxRunner, None, None).await?,
+        expected
+    );
+    assert_eq!(
+        run_two_pages(10, LaunchShape::DirectStdioBinary, None, None).await?,
+        expected
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replayable_stream_boundaries_separate_instances_queries_auth_and_share_local_filters(
+) -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let program = write_shared_poll_fixture(scratch.path())?;
+    let log = scratch.path().join("polls.jsonl");
+    let pages = scratch.path().join("pages.json");
+    write_pages(
+        &pages,
+        json!({
+            "null": page(
+                vec![
+                    event_with_group_key(1, "alpha"),
+                    event_with_group_key(2, "beta"),
+                ],
+                "C1",
+                false,
+            ),
+            "C1": page(Vec::new(), "C1", false),
+        }),
+    )?;
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    let connectors = &mut config.stored_config.connectors;
+    connectors.instances.insert(
+        "github-a".into(),
+        shared_poll_connector(&program, &log, &pages, None),
+    );
+    connectors.instances.insert(
+        "github-b".into(),
+        shared_poll_connector(&program, &log, &pages, None),
+    );
+    connectors
+        .bindings
+        .push(github_grant_for(AGENT_A, "github-a", REPO_A));
+    connectors
+        .bindings
+        .push(github_grant_for(AGENT_B, "github-a", REPO_A));
+    connectors
+        .bindings
+        .push(github_grant_for(AGENT_C, "github-b", REPO_A));
+
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    host.create_named_agent(AGENT_B, None).await?;
+    host.create_named_agent(AGENT_C, None).await?;
+    host.create_named_agent("ungranted", None).await?;
+    let client = Client::new();
+
+    // Unauthorized agent is rejected and never joins any Stream.
+    let denied = client
+        .post(format!(
+            "{base}/api/control/agents/ungranted/inbox/subscriptions"
+        ))
+        .bearer_auth(CONTROL_TOKEN)
+        .json(&json!({
+            "connector_id": "github-a",
+            "event_name": EVENT,
+            "delivery": "poll",
+            "arguments": {"repo": REPO_A},
+        }))
+        .send()
+        .await?;
+    assert!(!denied.status().is_success());
+
+    // Local delivery filters differ, upstream arguments match (ignoring key order):
+    // A and B must share ONE Stream while receiving only their own filtered events.
+    let filter_alpha = BindingFilters {
+        receive: Some(EventFilter {
+            include: Some(EventMatch {
+                group_key: Some(vec!["alpha".to_owned()]),
+                ..Default::default()
+            }),
+            exclude: None,
+        }),
+        wake: None,
+    };
+    let filter_beta = BindingFilters {
+        receive: Some(EventFilter {
+            include: Some(EventMatch {
+                group_key: Some(vec!["beta".to_owned()]),
+                ..Default::default()
+            }),
+            exclude: None,
+        }),
+        wake: None,
+    };
+
+    let _id_a = add_github_subscription_with(
+        &client,
+        &base,
+        AGENT_A,
+        "github-a",
+        json!({"repo": REPO_A, "state": "open"}),
+        Some(filter_alpha),
+    )
+    .await?;
+    let _id_b = add_github_subscription_with(
+        &client,
+        &base,
+        AGENT_B,
+        "github-a",
+        json!({"state": "open", "repo": REPO_A}),
+        Some(filter_beta),
+    )
+    .await?;
+    // Different upstream filter (`state: "all"`) on the same instance must NOT merge.
+    let _id_a_all = add_github_subscription_with(
+        &client,
+        &base,
+        AGENT_A,
+        "github-a",
+        json!({"repo": REPO_A, "state": "all"}),
+        None,
+    )
+    .await?;
+    // Different connector instance (`github-b`) with identical upstream args must NOT merge.
+    let _id_c = add_github_subscription_with(
+        &client,
+        &base,
+        AGENT_C,
+        "github-b",
+        json!({"repo": REPO_A, "state": "open"}),
+        None,
+    )
+    .await?;
+
+    // Wait for A (1 filtered + 2 from `state:all` = 3), B (1 filtered), C (2 unfiltered).
+    wait_for_heads(&host, &[AGENT_A], 3).await?;
+    wait_for_heads(&host, &[AGENT_B], 1).await?;
+    wait_for_heads(&host, &[AGENT_C], 2).await?;
+
+    // Push a second page once A and B are both aligned at C1 so we can observe coalescing.
+    write_pages(
+        &pages,
+        json!({
+            "C1": page(
+                vec![
+                    event_with_group_key(3, "alpha"),
+                    event_with_group_key(4, "beta"),
+                ],
+                "C2",
+                false,
+            ),
+            "C2": page(Vec::new(), "C2", false),
+        }),
+    )?;
+    wait_for_heads(&host, &[AGENT_A], 6).await?;
+    wait_for_heads(&host, &[AGENT_B], 2).await?;
+    wait_for_heads(&host, &[AGENT_C], 4).await?;
+
+    // Verify local filter isolation for B (received ONLY beta events ev-2 and ev-4).
+    let b_events = host
+        .with_inbox(|store| {
+            let page = store.read_entries(AGENT_B, ReadQuery::default(), chrono::Utc::now())?;
+            Ok(page
+                .entries
+                .into_iter()
+                .filter_map(|e| e.latest.external_event_id)
+                .collect::<Vec<_>>())
+        })
+        .await?;
+    assert_eq!(b_events, vec!["ev-2", "ev-4"]);
+    assert_eq!(head_position(&host, "ungranted").await?, 0);
+
+    let entries = poll_entries(&log)?;
+    let state_open: Vec<Value> = entries
+        .iter()
+        .filter(|e| e["arguments"]["state"] == "open")
+        .cloned()
+        .collect();
+    let state_all: Vec<Value> = entries
+        .iter()
+        .filter(|e| e["arguments"]["state"] == "all")
+        .cloned()
+        .collect();
+    // 2 PIDs for `state:open` (github-a shared by A+B, plus github-b for C) and 1 distinct PID for `state:all`.
+    assert_eq!(distinct_pids(&state_open).len(), 2);
+    assert_eq!(distinct_pids(&state_all).len(), 1);
+    assert_eq!(distinct_pids(&entries).len(), 3);
+    // On cursor C1 for `state:open`, exactly 2 fetches (1 for github-a shared by A+B, 1 for github-b), never 3.
+    let c1_open_fetches = state_open
+        .iter()
+        .filter(|e| e["cursor"] == "C1" && e["served"] == 2)
+        .count();
+    assert_eq!(c1_open_fetches, 2);
+
+    host.shutdown().await?;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_source_other_package_and_disguised_same_name_binary_stay_isolated() -> Result<()> {
+    enum Case {
+        DisguisedMissingMeta,
+        DisguisedMissingRecovery,
+        DisguisedWrongServerName,
+        UnknownThirdPartyBinary,
+        OfficialNonGitHubPackage,
+    }
+    for case in [
+        Case::DisguisedMissingMeta,
+        Case::DisguisedMissingRecovery,
+        Case::DisguisedWrongServerName,
+        Case::UnknownThirdPartyBinary,
+        Case::OfficialNonGitHubPackage,
+    ] {
+        let scratch = tempfile::tempdir()?;
+        let log = scratch.path().join("polls.jsonl");
+        let pages = scratch.path().join("pages.json");
+        write_pages(&pages, initial_pages())?;
+
+        let mut config = TestConfigBuilder::new()
+            .with_control_token(CONTROL_TOKEN)
+            .build_retained();
+        let instance = match case {
+            Case::DisguisedMissingMeta => {
+                let program = write_shared_poll_fixture(scratch.path())?;
+                let mut inst = shared_poll_connector(&program, &log, &pages, None);
+                inst.env
+                    .insert("MOCK_CONSUMPTION_MODE".into(), "omitted".into());
+                inst
+            }
+            Case::DisguisedMissingRecovery => {
+                let program = write_shared_poll_fixture(scratch.path())?;
+                let mut inst = shared_poll_connector(&program, &log, &pages, None);
+                inst.env
+                    .insert("MOCK_CONSUMPTION_MODE".into(), "no_recovery".into());
+                inst
+            }
+            Case::DisguisedWrongServerName => {
+                let program = write_shared_poll_fixture(scratch.path())?;
+                let mut inst = shared_poll_connector(&program, &log, &pages, None);
+                inst.env
+                    .insert("MOCK_SERVER_NAME".into(), "impostor-mcp".into());
+                inst
+            }
+            Case::UnknownThirdPartyBinary => {
+                let program = write_named_fixture(scratch.path(), "third-party-github-mcp")?;
+                shared_poll_connector(&program, &log, &pages, None)
+            }
+            Case::OfficialNonGitHubPackage => {
+                let program = write_named_fixture(scratch.path(), "other-official-mcp-bin")?;
+                install_github_registry_package(
+                    &config.home_dir,
+                    ConnectorPackageSource::Official,
+                    "other-mcp",
+                    "1.0.0",
+                    &program,
+                    &log,
+                    &pages,
+                    None,
+                    None,
+                )?
+            }
+        };
+        let connectors = &mut config.stored_config.connectors;
+        connectors.instances.insert("github".into(), instance);
+        connectors.bindings.push(github_grant(AGENT_A, REPO_A));
+        connectors.bindings.push(github_grant(AGENT_B, REPO_A));
+
+        let (host, base, server) = spawn_server_with_config(config).await?;
+        host.create_named_agent(AGENT_B, None).await?;
+        let client = Client::new();
+        let _id_a = add_github_subscription(&client, &base, AGENT_A, REPO_A).await?;
+        let _id_b = add_github_subscription(&client, &base, AGENT_B, REPO_A).await?;
+        wait_for_heads(&host, &[AGENT_A, AGENT_B], 11).await?;
+
+        let entries = poll_entries(&log)?;
+        let pids = distinct_pids(&entries_for(&entries, REPO_A));
         assert_eq!(
-            run_two_pages(n, Some(McpSessionScope::Shared)).await?,
-            independent
+            pids.len(),
+            2,
+            "unverified/disguised/unknown/custom source must stay isolated per subscription"
         );
+
+        host.shutdown().await?;
+        server.abort();
     }
     Ok(())
 }
@@ -428,7 +961,7 @@ async fn shared_poll_fetches_identical_sources_from_one_connection() -> Result<(
     let connectors = &mut config.stored_config.connectors;
     connectors.instances.insert(
         "github".into(),
-        shared_poll_connector(&program, &log, &pages, Some(McpSessionScope::Shared)),
+        shared_poll_connector(&program, &log, &pages, None),
     );
     connectors.bindings.push(github_grant(AGENT_A, REPO_A));
     connectors.bindings.push(github_grant(AGENT_B, REPO_A));
@@ -446,7 +979,6 @@ async fn shared_poll_fetches_identical_sources_from_one_connection() -> Result<(
     write_pages(&pages, big_page_pages())?;
     wait_for_heads(&host, &[AGENT_A, AGENT_B, AGENT_C], 111).await?;
 
-    // Per-binding delivery: each inbox independently holds the full set.
     for (agent, id) in [(AGENT_A, &id_a), (AGENT_B, &id_b), (AGENT_C, &id_c)] {
         let summary = host.mcp_subscription_status(agent, id).await?;
         assert_eq!(summary.status, BindingStatus::Active);
@@ -468,11 +1000,8 @@ async fn shared_poll_fetches_identical_sources_from_one_connection() -> Result<(
         "late joins must coalesce after catching up"
     );
 
-    // Identical installation, event, and arguments share exactly one
-    // fetch connection for both members.
     let pids_a = distinct_pids(&repo_a_entries);
     assert_eq!(pids_a.len(), 1, "repo A polls must share one process");
-    // Divergent arguments never join the same group.
     let pids_b = distinct_pids(&repo_b_entries);
     assert_eq!(pids_b.len(), 1, "repo B polls must share one process");
     assert_ne!(
@@ -486,52 +1015,84 @@ async fn shared_poll_fetches_identical_sources_from_one_connection() -> Result<(
 }
 
 #[tokio::test]
-async fn per_agent_poll_scope_keeps_independent_workers() -> Result<()> {
-    let scratch = tempfile::tempdir()?;
-    let program = write_shared_poll_fixture(scratch.path())?;
-    let log = scratch.path().join("polls.jsonl");
-    let pages = scratch.path().join("pages.json");
-    write_pages(&pages, initial_pages())?;
+async fn legacy_poll_scope_configs_round_trip_and_restart_preserve_per_agent_isolation(
+) -> Result<()> {
+    for (legacy_scope, expected_pids, expect_persisted_field) in [
+        (None, 1usize, false),
+        (Some(McpSessionScope::Shared), 1usize, false),
+        (Some(McpSessionScope::PerAgent), 2usize, true),
+    ] {
+        let scratch = tempfile::tempdir()?;
+        let program = write_shared_poll_fixture(scratch.path())?;
+        let log = scratch.path().join("polls.jsonl");
+        let pages = scratch.path().join("pages.json");
+        write_pages(&pages, initial_pages())?;
 
-    let mut config = TestConfigBuilder::new()
-        .with_control_token(CONTROL_TOKEN)
-        .build_retained();
-    let connectors = &mut config.stored_config.connectors;
-    connectors.instances.insert(
-        "github".into(),
-        shared_poll_connector(&program, &log, &pages, None),
-    );
-    connectors.bindings.push(github_grant(AGENT_A, REPO_A));
-    connectors.bindings.push(github_grant(AGENT_B, REPO_A));
-    let (host, base, server) = spawn_server_with_config(config).await?;
-    host.create_named_agent(AGENT_B, None).await?;
-    host.create_named_agent(AGENT_C, None).await?;
-    let client = Client::new();
+        let mut config = TestConfigBuilder::new()
+            .with_control_token(CONTROL_TOKEN)
+            .build_retained();
+        let path = persisted_config_path(&config.home_dir);
+        let connectors = &mut config.stored_config.connectors;
+        connectors.instances.insert(
+            "github".into(),
+            shared_poll_connector(&program, &log, &pages, legacy_scope),
+        );
+        connectors.bindings.push(github_grant(AGENT_A, REPO_A));
+        connectors.bindings.push(github_grant(AGENT_B, REPO_A));
+        save_persisted_config_at(&path, &config.stored_config)?;
 
-    let id_a = add_github_subscription(&client, &base, AGENT_A, REPO_A).await?;
-    let id_b = add_github_subscription(&client, &base, AGENT_B, REPO_A).await?;
+        // Round-trip save after an unrelated edit and verify persisted JSON.
+        let mut reloaded = load_persisted_config_at(&path)?;
+        reloaded
+            .connectors
+            .instances
+            .get_mut("github")
+            .unwrap()
+            .description = Some("round-tripped".into());
+        save_persisted_config_at(&path, &reloaded)?;
+        let raw_json: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+        let saved_poll_scope = raw_json["connectors"]["instances"]["github"].get("poll_scope");
+        if expect_persisted_field {
+            assert_eq!(saved_poll_scope, Some(&json!("per_agent")));
+        } else {
+            assert!(saved_poll_scope.is_none());
+        }
 
-    wait_for_heads(&host, &[AGENT_A, AGENT_B], 11).await?;
-    write_pages(&pages, big_page_pages())?;
-    wait_for_heads(&host, &[AGENT_A, AGENT_B], 111).await?;
+        // First boot + subscribe.
+        config.stored_config = load_persisted_config_at(&path)?;
+        let (host, base, server) = spawn_server_with_config(config.clone()).await?;
+        host.create_named_agent(AGENT_B, None).await?;
+        let client = Client::new();
+        let id_a = add_github_subscription(&client, &base, AGENT_A, REPO_A).await?;
+        let id_b = add_github_subscription(&client, &base, AGENT_B, REPO_A).await?;
+        wait_for_heads(&host, &[AGENT_A, AGENT_B], 11).await?;
+        let before_restart = poll_entries(&log)?.len();
+        server.abort();
+        host.shutdown().await?;
+        drop(host);
 
-    for (agent, id) in [(AGENT_A, &id_a), (AGENT_B, &id_b)] {
-        let summary = host.mcp_subscription_status(agent, id).await?;
-        assert_eq!(summary.status, BindingStatus::Active);
-        assert_eq!(summary.remote_checkpoint.as_deref(), Some("C3"));
+        // Daemon restart must preserve exact isolation/coalescing behavior.
+        write_pages(&pages, big_page_pages())?;
+        config.stored_config = load_persisted_config_at(&path)?;
+        let restarted =
+            RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
+        restarted.spawn_mcp_subscriptions();
+        wait_for_heads(&restarted, &[AGENT_A, AGENT_B], 111).await?;
+        for (agent, id) in [(AGENT_A, &id_a), (AGENT_B, &id_b)] {
+            let summary = restarted.mcp_subscription_status(agent, id).await?;
+            assert_eq!(summary.status, BindingStatus::Active);
+            assert_eq!(summary.remote_checkpoint.as_deref(), Some("C3"));
+        }
+        restarted.shutdown().await?;
+
+        let entries = poll_entries(&log)?;
+        let after = entries_for(&entries[before_restart..], REPO_A);
+        assert_eq!(
+            distinct_pids(&after).len(),
+            expected_pids,
+            "restart must preserve legacy poll_scope={legacy_scope:?} behavior"
+        );
     }
-
-    let entries = poll_entries(&log)?;
-    let repo_a_entries = entries_for(&entries, REPO_A);
-    let pids = distinct_pids(&repo_a_entries);
-    assert_eq!(
-        pids.len(),
-        2,
-        "default per-agent poll scope must keep one worker process per binding"
-    );
-
-    host.shutdown().await?;
-    server.abort();
     Ok(())
 }
 
@@ -549,7 +1110,7 @@ async fn shared_poll_live_edit_regroups_then_falls_back_from_durable_cursors() -
     let connectors = &mut config.stored_config.connectors;
     connectors.instances.insert(
         "github".into(),
-        shared_poll_connector(&program, &log, &pages, Some(McpSessionScope::Shared)),
+        shared_poll_connector(&program, &log, &pages, None),
     );
     for agent in [AGENT_A, AGENT_B] {
         connectors.bindings.push(github_grant(agent, REPO_A));
@@ -562,26 +1123,47 @@ async fn shared_poll_live_edit_regroups_then_falls_back_from_durable_cursors() -
         add_github_subscription(&client, &base, agent, REPO_A).await?;
     }
     wait_for_heads(&host, &[AGENT_A, AGENT_B], 11).await?;
+
+    // Toggling tool `session_scope` does NOT split or restart the Replayable Stream.
     let mut updated = load_persisted_config_at(&path)?;
     updated
         .connectors
         .instances
         .get_mut("github")
         .unwrap()
-        .description = Some("edited".into());
+        .session_scope = Some(McpSessionScope::Shared);
     save_persisted_config_at(&path, &updated)?;
     write_pages(&pages, json!({"C2": page(vec![event(112)], "C3", false)}))?;
     wait_for_heads(&host, &[AGENT_A, AGENT_B], 12).await?;
+    assert_eq!(
+        distinct_pids(&poll_entries(&log)?).len(),
+        1,
+        "switching tool session_scope must keep the same stream connection"
+    );
 
+    // Editing an effective collection field (`env`) opens a new Stream connection.
     updated
         .connectors
         .instances
         .get_mut("github")
         .unwrap()
-        .poll_scope = None;
+        .env
+        .insert("EXTRA_ENV".into(), "v2".into());
     save_persisted_config_at(&path, &updated)?;
     write_pages(&pages, json!({"C3": page(vec![event(113)], "C4", false)}))?;
     wait_for_heads(&host, &[AGENT_A, AGENT_B], 13).await?;
+    assert_eq!(distinct_pids(&poll_entries(&log)?).len(), 2);
+
+    // Explicit legacy `poll_scope: per_agent` isolates into independent workers.
+    updated
+        .connectors
+        .instances
+        .get_mut("github")
+        .unwrap()
+        .poll_scope = Some(McpSessionScope::PerAgent);
+    save_persisted_config_at(&path, &updated)?;
+    write_pages(&pages, json!({"C4": page(vec![event(114)], "C5", false)}))?;
+    wait_for_heads(&host, &[AGENT_A, AGENT_B], 14).await?;
     host.shutdown().await?;
     server.abort();
     let entries = poll_entries(&log)?;
@@ -611,12 +1193,14 @@ async fn shared_poll_credential_rotation_waits_for_inbox_commit() -> Result<()> 
     let mut store = CredentialStoreFile::default();
     store.profiles.insert(
         "test".into(),
-        CredentialProfileFile::new(CredentialKind::BearerToken, "first".into()),
+        CredentialProfileFile::new(CredentialKind::BearerToken, "ghp_secret_first_00001".into()),
     );
     save_credential_store_at(&path, &store)?;
-    let mut installation =
-        shared_poll_connector(&program, &log, &pages, Some(McpSessionScope::Shared));
+    let mut installation = shared_poll_connector(&program, &log, &pages, None);
     installation.credential_profile = Some("test".into());
+    installation
+        .env
+        .insert("GITHUB_TOKEN".into(), "{{secret}}".into());
     config
         .stored_config
         .connectors
@@ -637,7 +1221,7 @@ async fn shared_poll_credential_rotation_waits_for_inbox_commit() -> Result<()> 
     .with_context(|| format!("startup before C2, elapsed {:?}", start.elapsed()))??;
     let mut phase = "subscribe";
     let result: Result<()> = async {
-        timeout(
+        let binding_id = timeout(
             Duration::from_secs(20),
             add_github_subscription(&Client::new(), &base, AGENT_A, REPO_A),
         )
@@ -649,7 +1233,6 @@ async fn shared_poll_credential_rotation_waits_for_inbox_commit() -> Result<()> 
         ensure!(first["cursor"] == "C2" && first["served"] == 0);
         ensure!(requests.iter().filter(|e| e["cursor"] == "C2").count() == 1);
         ensure!(timeout(Duration::from_secs(5), head_position(&host, AGENT_A)).await?? == 11);
-        // The fetch's credential read is over, but the fixture still owns the response.
         ensure!(
             CredentialStoreLock::try_acquire(&path)?.is_some(),
             "fetch lock still held"
@@ -657,8 +1240,6 @@ async fn shared_poll_credential_rotation_waits_for_inbox_commit() -> Result<()> 
         write_pages(&pages, initial_pages())?;
         let mut db = rusqlite::Connection::open(db_path)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // The empty C2 page doesn't advance the cursor. Make its commit observable
-        // to the independent writer without going through the host's inbox mutex.
         tx.execute_batch(
             "CREATE TABLE c2_commits (binding_id TEXT);
              CREATE TRIGGER record_c2 AFTER UPDATE OF remote_checkpoint ON inbox_bindings
@@ -699,7 +1280,10 @@ async fn shared_poll_credential_rotation_waits_for_inbox_commit() -> Result<()> 
         ensure!(committed, "writer acquired before C2 commit");
         store.profiles.insert(
             "test".into(),
-            CredentialProfileFile::new(CredentialKind::BearerToken, "second".into()),
+            CredentialProfileFile::new(
+                CredentialKind::BearerToken,
+                "ghp_secret_second_00002".into(),
+            ),
         );
         save_credential_store_at(&path, &store)?;
         write_pages(&pages, json!({"C2": page(vec![event(112)], "C3", false)}))?;
@@ -717,6 +1301,19 @@ async fn shared_poll_credential_rotation_waits_for_inbox_commit() -> Result<()> 
         ensure!(entries
             .iter()
             .any(|e| e["pid"] != first["pid"] && e["cursor"] == "C2" && e["served"] == 1));
+
+        // Diagnostics and status never leak credential material.
+        let status_json =
+            serde_json::to_string(&host.mcp_subscription_status(AGENT_A, &binding_id).await?)?;
+        let diag_json = serde_json::to_string(
+            &host
+                .mcp_subscription_diagnostics(AGENT_A, Some(&binding_id))
+                .await?,
+        )?;
+        for secret in ["ghp_secret_first_00001", "ghp_secret_second_00002"] {
+            ensure!(!status_json.contains(secret), "status leaked secret");
+            ensure!(!diag_json.contains(secret), "diagnostics leaked secret");
+        }
         Ok(())
     }
     .await
@@ -725,6 +1322,93 @@ async fn shared_poll_credential_rotation_waits_for_inbox_commit() -> Result<()> 
     server.abort();
     result?;
     shutdown.with_context(|| format!("shutdown after C2, elapsed {:?}", start.elapsed()))??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_poll_midflight_credential_rotation_fences_stale_page() -> Result<()> {
+    use tokio::{io::AsyncWriteExt, net::UnixListener, time::timeout};
+
+    let scratch = tempfile::tempdir()?;
+    let program = write_shared_poll_fixture(scratch.path())?;
+    let log = scratch.path().join("polls.jsonl");
+    let pages = scratch.path().join("pages.json");
+    let gate = UnixListener::bind(pages.with_extension("gate"))?;
+    let mut gated = initial_pages();
+    // Gated C2 page carries a stale-credential event (`ev-999`) that MUST NOT be committed
+    // once the credential rotates while the poll is in flight.
+    gated["C2"] = json!({
+        "events": [event(999)],
+        "cursor": "C_STALE",
+        "hasMore": false,
+        "nextPollMs": 40,
+        "gateRepo": REPO_A
+    });
+    write_pages(&pages, gated)?;
+
+    let mut fixture = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build();
+    let config = fixture.config_mut();
+    let cred_path = credential_store_path(&config.home_dir);
+    let mut store = CredentialStoreFile::default();
+    store.profiles.insert(
+        "test".into(),
+        CredentialProfileFile::new(CredentialKind::BearerToken, "ghp_secret_old_11111".into()),
+    );
+    save_credential_store_at(&cred_path, &store)?;
+    let mut installation = shared_poll_connector(&program, &log, &pages, None);
+    installation.credential_profile = Some("test".into());
+    installation
+        .env
+        .insert("GITHUB_TOKEN".into(), "{{secret}}".into());
+    config
+        .stored_config
+        .connectors
+        .instances
+        .insert("github".into(), installation);
+    config
+        .stored_config
+        .connectors
+        .bindings
+        .push(github_grant(AGENT_A, REPO_A));
+
+    let (host, base, server) = spawn_server_with_config(config.clone()).await?;
+    let binding_id = add_github_subscription(&Client::new(), &base, AGENT_A, REPO_A).await?;
+    let (mut response, _) = timeout(Duration::from_secs(20), gate.accept()).await??;
+    assert_eq!(head_position(&host, AGENT_A).await?, 11);
+
+    // Rotate credential BEFORE releasing the gated in-flight response.
+    store.profiles.insert(
+        "test".into(),
+        CredentialProfileFile::new(CredentialKind::BearerToken, "ghp_secret_new_22222".into()),
+    );
+    save_credential_store_at(&cred_path, &store)?;
+    // Next fetch under the new credential returns event 112 (C2 -> C3).
+    write_pages(&pages, json!({"C2": page(vec![event(112)], "C3", false)}))?;
+    response.write_all(b"1").await?;
+
+    wait_for_heads(&host, &[AGENT_A], 12).await?;
+    let event_ids = host
+        .with_inbox(|store| {
+            let page = store.read_entries(AGENT_A, ReadQuery::default(), chrono::Utc::now())?;
+            Ok(page
+                .entries
+                .into_iter()
+                .filter_map(|e| e.latest.external_event_id)
+                .collect::<Vec<_>>())
+        })
+        .await?;
+    assert!(
+        !event_ids.iter().any(|id| id == "ev-999"),
+        "stale event fetched before credential rotation must never be committed: {event_ids:?}"
+    );
+    assert!(event_ids.iter().any(|id| id == "ev-112"));
+    let summary = host.mcp_subscription_status(AGENT_A, &binding_id).await?;
+    assert_eq!(summary.remote_checkpoint.as_deref(), Some("C3"));
+
+    host.shutdown().await?;
+    server.abort();
     Ok(())
 }
 
@@ -743,12 +1427,10 @@ async fn shared_poll_revocation_retires_only_the_revoked_member() -> Result<()> 
     let connectors = &mut config.stored_config.connectors;
     connectors.instances.insert(
         "github".into(),
-        shared_poll_connector(&program, &log, &pages, Some(McpSessionScope::Shared)),
+        shared_poll_connector(&program, &log, &pages, None),
     );
     connectors.bindings.push(github_grant(AGENT_A, REPO_A));
     connectors.bindings.push(github_grant(AGENT_B, REPO_A));
-    // The revocation step edits this file, so the grants must be durable
-    // from the start, not only part of the in-memory startup config.
     save_persisted_config_at(&persisted_config_path(&home), &config.stored_config)?;
     let (host, base, server) = spawn_server_with_config(config).await?;
     host.create_named_agent(AGENT_B, None).await?;
@@ -759,7 +1441,6 @@ async fn shared_poll_revocation_retires_only_the_revoked_member() -> Result<()> 
     let id_b = add_github_subscription(&client, &base, AGENT_B, REPO_A).await?;
     wait_for_heads(&host, &[AGENT_A, AGENT_B], 11).await?;
 
-    // Removing one member's grant retires only that member's binding.
     let config_path = persisted_config_path(&home);
     let mut revoked = load_persisted_config_at(&config_path)?;
     revoked
@@ -781,7 +1462,6 @@ async fn shared_poll_revocation_retires_only_the_revoked_member() -> Result<()> 
     let survivor = host.mcp_subscription_status(AGENT_A, &id_a).await?;
     assert_eq!(survivor.status, BindingStatus::Active);
 
-    // The surviving member keeps receiving pages on the same connection.
     let mut updated = initial_pages();
     updated["C2"] = page(vec![event(112)], "C3", false);
     updated["C3"] = page(Vec::new(), "C3", false);
@@ -831,7 +1511,7 @@ async fn shared_poll_disconnect_degrades_members_and_recovers_on_reconnect() -> 
     let connectors = &mut config.stored_config.connectors;
     connectors.instances.insert(
         "github".into(),
-        shared_poll_connector(&program, &log, &pages, Some(McpSessionScope::Shared)),
+        shared_poll_connector(&program, &log, &pages, None),
     );
     connectors.bindings.push(github_grant(AGENT_A, REPO_A));
     connectors.bindings.push(github_grant(AGENT_B, REPO_A));
@@ -844,14 +1524,12 @@ async fn shared_poll_disconnect_degrades_members_and_recovers_on_reconnect() -> 
     let id_b = add_github_subscription(&client, &base, AGENT_B, REPO_A).await?;
     wait_for_heads(&host, &[AGENT_A, AGENT_B], 11).await?;
 
-    // The fake plugin exits on the next poll: the shared connection dies.
     let mut dying = initial_pages();
     dying["C2"] = json!({"exit": true});
     write_pages(&pages, dying)?;
     wait_for_subscription_status(&host, AGENT_A, &id_a, BindingStatus::Degraded).await?;
     wait_for_subscription_status(&host, AGENT_B, &id_b, BindingStatus::Degraded).await?;
 
-    // A fresh page plus a new connection restores both members.
     let mut recovered = initial_pages();
     recovered["C2"] = page(Vec::new(), "C2", false);
     write_pages(&pages, recovered)?;
@@ -890,7 +1568,7 @@ async fn shared_poll_restart_resumes_per_binding_and_batches_one_fetch() -> Resu
     let connectors = &mut config.stored_config.connectors;
     connectors.instances.insert(
         "github".into(),
-        shared_poll_connector(&program, &log, &pages, Some(McpSessionScope::Shared)),
+        shared_poll_connector(&program, &log, &pages, None),
     );
     connectors.bindings.push(github_grant(AGENT_A, REPO_A));
     connectors.bindings.push(github_grant(AGENT_B, REPO_A));
@@ -907,8 +1585,6 @@ async fn shared_poll_restart_resumes_per_binding_and_batches_one_fetch() -> Resu
     host.shutdown().await?;
     drop(host);
 
-    // No shared state survives the restart: members resume from their own
-    // persisted position, and the whole registered set batches the first read.
     write_pages(&pages, big_page_pages())?;
     let before_restart = poll_entries(&log)?.len();
     let restarted = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
@@ -958,7 +1634,7 @@ async fn shared_poll_partial_commit_failure_rolls_back_and_resumes() -> Result<(
     let connectors = &mut config.stored_config.connectors;
     connectors.instances.insert(
         "github".into(),
-        shared_poll_connector(&program, &log, &pages, Some(McpSessionScope::Shared)),
+        shared_poll_connector(&program, &log, &pages, None),
     );
     connectors.bindings.push(github_grant(AGENT_A, REPO_A));
     connectors.bindings.push(github_grant(AGENT_B, REPO_A));
@@ -971,8 +1647,6 @@ async fn shared_poll_partial_commit_failure_rolls_back_and_resumes() -> Result<(
     let id_b = add_github_subscription(&client, &base, AGENT_B, REPO_A).await?;
     wait_for_heads(&host, &[AGENT_A, AGENT_B], 11).await?;
 
-    // Abort only member B's checkpoint advance inside its commit
-    // transaction: no event insert and no position may survive.
     let db = rusqlite::Connection::open(config.runtime_db_path().with_file_name("inbox.db"))?;
     db.execute_batch(&format!(
         "CREATE TRIGGER reject_shared_batch BEFORE UPDATE OF remote_checkpoint ON inbox_bindings
@@ -998,9 +1672,6 @@ async fn shared_poll_partial_commit_failure_rolls_back_and_resumes() -> Result<(
         Some("C3")
     );
 
-    // Reconstruct from the exact durable state left by a partial fan-out.
-    // Only the lagging member may replay C2. After catching up both should
-    // share the next fetch, without copying progress between members.
     server.abort();
     host.shutdown().await?;
     drop(host);
@@ -1034,14 +1705,14 @@ async fn shared_poll_partial_commit_failure_rolls_back_and_resumes() -> Result<(
         1
     );
 
-    // Roll back to independent workers without rewriting the ledger.
+    // Explicit legacy `per_agent` isolates without rewriting the ledger.
     config
         .stored_config
         .connectors
         .instances
         .get_mut("github")
         .unwrap()
-        .poll_scope = None;
+        .poll_scope = Some(McpSessionScope::PerAgent);
     write_pages(&pages, json!({"C4": page(vec![event(114)], "C5", false)}))?;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
     host.spawn_mcp_subscriptions();
@@ -1096,7 +1767,7 @@ async fn shared_poll_terminal_and_ttl_retire_independently_without_affecting_pee
     let connectors = &mut config.stored_config.connectors;
     connectors.instances.insert(
         "github".into(),
-        shared_poll_connector(&program, &log, &pages, Some(McpSessionScope::Shared)),
+        shared_poll_connector(&program, &log, &pages, None),
     );
     connectors.bindings.push(github_grant(AGENT_A, REPO_A));
     connectors.bindings.push(github_grant(AGENT_B, REPO_A));

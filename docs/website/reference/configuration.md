@@ -988,7 +988,7 @@ Connector instances and per-agent bindings live under `connectors` in
 `$HOLON_HOME/config.json`. Manage them with `holon config connector` (alias
 `config mcp`) through the running daemon. Existing `installations` and
 `grants` keys are accepted on read. Configure `idle_ttl_secs`,
-`session_scope`, `poll_scope`, and `exclusive_keys` using the corresponding `add` flags. The runtime
+`session_scope`, and `exclusive_keys` using the corresponding `add` flags. The runtime
 rechecks bindings for tool operations and subscription delivery. See
 [Connect MCP event sources and tools](/guides/connect-mcp-event-sources.md) for
 the MCP operator workflow.
@@ -1016,12 +1016,16 @@ control characters, and not `.` or `..`):
 | `request_timeout_ms` | integer | `30000` | Per-request timeout in milliseconds (minimum `100`) |
 | `close_timeout_ms` | integer | `5000` | Graceful shutdown and child-reap timeout in milliseconds (minimum `100`) |
 | `idle_ttl_secs` | integer | `0` | MCP transports only (`stdio`, `streamable_http`); rejected on `openapi`, `graphql`, and `jsonrpc`. `0` keeps tool calls ephemeral (connect, call, close); a positive value routes tool calls through a pooled MCP session kept alive for that many seconds after last use |
-| `session_scope` | string | `"per_agent"` | MCP transports only (`stdio`, `streamable_http`); rejected on `openapi`, `graphql`, and `jsonrpc`. Isolation scope for pooled tool sessions: `per_agent` or `shared` |
-| `poll_scope` | string | `"per_agent"` | MCP only. `shared` allows matching subscriptions to share eligible poll fetches independently of `session_scope`. Each binding keeps its own checkpoint and delivery. |
+| `session_scope` | string | `"per_agent"` | MCP transports only (`stdio`, `streamable_http`); rejected on `openapi`, `graphql`, and `jsonrpc`. Isolation scope for pooled tool sessions: `per_agent` or `shared` (never controls event collection sharing) |
 | `exclusive_keys` | string_list | `[]` | MCP transports only (`stdio`, `streamable_http`); rejected on `openapi`, `graphql`, and `jsonrpc`. Optional conflict keys (each 1–256 bytes, no control characters); an existing pooled session holding an overlapping key is evicted before connecting |
 
-Only MCP transports (`stdio` and `streamable_http`) support inbox events;
-`openapi`, `graphql`, and `jsonrpc` connectors provide tools only.
+Only MCP transports (`stdio` and `streamable_http`, plus MCP `package`
+instances) support inbox events; `openapi`, `graphql`, and `jsonrpc` connectors
+provide tools only. Verified replayable GitHub poll sources automatically
+coalesce inside a daemon-local Replayable Source Stream without a `poll_scope`
+option; legacy configs with explicit `"poll_scope": "per_agent"` are still
+honored and preserved as isolated across edits and restarts, while legacy
+`"poll_scope": "shared"` is treated identically to omitting the field.
 
 For `stdio` instances, values in `env` may reference placeholders resolved from
 the bound credential profile: `{{secret}}`, `{{username}}`, `{{password}}`,

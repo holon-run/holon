@@ -168,9 +168,11 @@ holon config connector show team-events
 
 请把示例中的连接器 ID、URL、程序路径、事件名称和工具名称替换成实际 MCP 服务器的值。
 
-### 共享轮询抓取
+### 自动归并可重放事件流
 
-添加 stdio 类型的 `agentinbox-github-mcp` 实例时，传入 `--poll-scope shared`，或在实例上设置 `"poll_scope": "shared"`。此设置与工具会话池无关。仅 `github.repo.events`、`github.repo.ci_runs`、`github.pr.activity` 和 `github.pr.checks_settled` 支持共享。同一实例上，事件、参数和分页设置相同的订阅可以在检查点一致时共享一次抓取。每个绑定仍独立接收副本、推进检查点。设置为 `per_agent`（默认值）可关闭共享。流式订阅不受影响。
+无需配置额外的轮询共享开关。对于经过核验的 GitHub MCP 事件源（包括官方 Registry MCP 包以及经审计的 `agentinbox-github-mcp` / `@holon-run/agentinbox-plugin-github` 启动形态，且事件描述符声明了 v1 `mode: "replayable"` 与 `recovery: "cursor_replay"` 语义），Holon 会自动将 `github.repo.events`、`github.repo.ci_runs`、`github.pr.activity` 和 `github.pr.checks_settled` 接入同一 daemon 内的可重放 Source Stream。同一连接器实例、有效配置、凭据版本、授权边界、事件类型及规范化上游参数相同的订阅，在检查点一致时自动共享一次抓取；仅本地 `receive`/`wake` 过滤不同或切换工具 `session_scope` 不会拆流。每个绑定仍独立维护检查点、授权、过滤、去重、投递、ACK 和唤醒。无法核验的源或第三方源保持按绑定隔离；流式订阅不受影响。
+
+迁移说明：旧配置中未设置或曾设置为 `"poll_scope": "shared"` 的实例会自动按上述安全准入处理，保存时不再写入 `poll_scope`；旧配置中显式设置了 `"poll_scope": "per_agent"` 的实例会兼容读取并持续保持隔离，往返保存与重启不会静默放宽，如需迁移到自动归并，请从 `$HOLON_HOME/config.json` 中显式移除该字段。
 
 ### Schema 物化
 

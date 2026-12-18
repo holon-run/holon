@@ -446,8 +446,12 @@ pub struct ConnectorInstanceConfigFile {
     /// Isolation scope for pooled MCP tool sessions (`per_agent` by default, or `shared`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_scope: Option<McpSessionScope>,
-    /// Permit coalescing replayable poll reads, independent of tool sessions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Legacy poll isolation override retained only for backward-compatible
+    /// reading and preservation of explicit `"per_agent"` configurations.
+    /// New configurations omit this field; omitted and legacy `"shared"` both
+    /// use automatic safe admission for verified replayable streams.
+    #[serde(default, skip_serializing_if = "should_skip_poll_scope_serialization")]
+    #[schemars(skip)]
     pub poll_scope: Option<McpSessionScope>,
     /// Optional exclusive resource conflict keys forwarded to `uxc_mcp::McpSessionPolicy`.
     /// When another pooled session holds an overlapping key, it is evicted before connecting.
@@ -590,9 +594,15 @@ impl ConnectorInstanceConfigFile {
         self.session_scope.unwrap_or_default()
     }
 
-    pub fn poll_scope(&self) -> McpSessionScope {
-        self.poll_scope.unwrap_or_default()
+    /// Returns true only when legacy configuration explicitly pins this
+    /// connector to isolated per-agent polling (`"poll_scope": "per_agent"`).
+    pub fn forces_isolated_polling(&self) -> bool {
+        matches!(self.poll_scope, Some(McpSessionScope::PerAgent))
     }
+}
+
+fn should_skip_poll_scope_serialization(scope: &Option<McpSessionScope>) -> bool {
+    !matches!(scope, Some(McpSessionScope::PerAgent))
 }
 
 /// Validate request header names supplied by a connector config or schema.
@@ -1217,14 +1227,35 @@ tools = ["list"]
         let parsed: ConnectorInstanceConfigFile = serde_json::from_value(raw).unwrap();
         assert_eq!(parsed.idle_ttl_secs(), 0);
         assert_eq!(parsed.session_scope(), McpSessionScope::PerAgent);
-        assert_eq!(parsed.poll_scope(), McpSessionScope::PerAgent);
-        let mut poll_only = parsed.clone();
-        poll_only.poll_scope = Some(McpSessionScope::Shared);
-        assert_eq!(poll_only.session_scope(), McpSessionScope::PerAgent);
+        assert!(!parsed.forces_isolated_polling());
+        assert!(serde_json::to_value(&parsed)
+            .unwrap()
+            .get("poll_scope")
+            .is_none());
+
+        // Legacy `shared` reads cleanly, does not isolate, and omits `poll_scope` on write.
+        let mut legacy_shared: ConnectorInstanceConfigFile = serde_json::from_value(json!({
+            "transport": "stdio",
+            "program": "/usr/local/bin/playwright-mcp",
+            "poll_scope": "shared"
+        }))
+        .unwrap();
+        assert_eq!(legacy_shared.session_scope(), McpSessionScope::PerAgent);
+        assert!(!legacy_shared.forces_isolated_polling());
+        assert!(serde_json::to_value(&legacy_shared)
+            .unwrap()
+            .get("poll_scope")
+            .is_none());
+        legacy_shared.poll_scope = Some(McpSessionScope::PerAgent);
+        assert!(legacy_shared.forces_isolated_polling());
         assert_eq!(
-            serde_json::to_value(poll_only).unwrap()["poll_scope"],
-            "shared"
+            serde_json::to_value(&legacy_shared).unwrap()["poll_scope"],
+            "per_agent"
         );
+        // Legacy explicit `per_agent` round-trips without silently relaxing isolation.
+        let round_tripped: ConnectorInstanceConfigFile =
+            serde_json::from_value(serde_json::to_value(&legacy_shared).unwrap()).unwrap();
+        assert!(round_tripped.forces_isolated_polling());
         assert!(parsed.exclusive_keys.is_empty());
         assert!(parsed.validate("playwright").is_ok());
 
@@ -1238,7 +1269,7 @@ tools = ["list"]
         let pooled: ConnectorInstanceConfigFile = serde_json::from_value(pooled_raw).unwrap();
         assert_eq!(pooled.idle_ttl_secs(), 300);
         assert_eq!(pooled.session_scope(), McpSessionScope::Shared);
-        assert_eq!(pooled.poll_scope(), McpSessionScope::PerAgent);
+        assert!(!pooled.forces_isolated_polling());
         assert_eq!(pooled.exclusive_keys, vec!["chrome-profile:/tmp/profile-a"]);
         assert!(pooled.validate("playwright").is_ok());
 

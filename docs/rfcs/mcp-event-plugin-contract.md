@@ -171,29 +171,55 @@ is no longer allowed but another mode still is. There is no automatic delivery
 mode switch. If the authorization check cannot complete, the worker commits
 nothing, records degraded health, and retries with backoff instead of retiring.
 
-`poll_scope` is independent of tool `session_scope`. It defaults to `per_agent`.
-`shared` permits a daemon-local dedicated poll connection only for audited,
-non-consuming, agent-independent reads with portable cursors. Initially these
-are the GitHub stdio plugin's `github.repo.events`, `github.repo.ci_runs`,
-`github.pr.activity` and `github.pr.checks_settled`. Other events, uncertain
-plugin identities and streams retain independent workers.
+Replayable poll collection is owned by the daemon's **Replayable Source Stream**
+scheduler (`Source Host -> Stream -> Subscription`), independent of tool
+`session_scope`. New configurations, templates, CLI flags, and GUI forms do not
+expose `poll_scope` or any replacement toggle:
 
-Only identical installation, effective config and credential version, event,
-complete arguments (ignoring object key order only) and page size can share a
-read. Each request freezes a batch at one **equal opaque checkpoint**. New or
-lagging members read from their own persisted position; batches take turns one
-page at a time. Delivery rechecks the grant, worker epoch, identity, expiry and
-expected position for each binding separately. No shared cursor, receipts or
-group state survive a restart: a partially committed batch resumes independently
-from the per-binding ledger. This adds no recovery for upstream truncation.
-Restoring a grant does not restart a retired binding; the agent must subscribe
-explicitly.
+- **Verifiable eligibility (GitHub first)**: Coalesced Stream fetching applies
+  automatically only when Holon verifies **both** trusted installation
+  provenance (an official Registry MCP package `github-mcp` /
+  `agentinbox-github-mcp`, or an audited stdio launch of
+  `agentinbox-github-mcp` / official package runner
+  `@holon-run/agentinbox-plugin-github`) **and** live MCP event-source
+  semantics (`io.modelcontextprotocol/events`, audited GitHub `serverInfo.name`,
+  audited descriptor in `{github.repo.events, github.repo.ci_runs,
+  github.pr.activity, github.pr.checks_settled}` supporting `poll`, and
+  `_meta["io.holon.consumption"] = { "schemaVersion": 1, "mode": "replayable",
+  "recovery": "cursor_replay" }`). Unknown sources, custom packages, disguised
+  same-name binaries without verified semantics, and streaming subscriptions
+  remain isolated per binding.
+- **Explicit Stream boundary**: Within one daemon, a Replayable Stream is keyed
+  by `(connector_id, effective_collection_config_digest, auth_boundary_digest,
+  event_name, repo_scope, canonical_arguments, max_events)`. `effective_collection_config_digest`
+  covers transport/package lock/env/timeouts/poll interval and excludes
+  tool-only fields (`session_scope`, `idle_ttl_secs`, `exclusive_keys`).
+  `auth_boundary_digest` includes connector ID, delivery mode, credential
+  profile, and credential version fingerprint. Local delivery `filters`
+  (`receive` / `wake`) never split a Stream.
+- **Independent progress & fencing**: Within a Stream, each turn freezes a
+  batch at one **equal opaque checkpoint** and fetches one page. Lagging
+  subscriptions catch up from their own persisted checkpoints and re-coalesce
+  once aligned. Delivery independently rechecks authorization, binding
+  generation, effective config, credential version (holding
+  `CredentialStoreLock`), expiry, expected checkpoint, local filters, dedup,
+  quotas, ACK, and wake per binding. One failing or backpressured target never
+  blocks healthy peers or advances its checkpoint from peer success. Stale
+  fetches after credential rotation, revocation, or binding recreation are
+  fenced and discarded without leaking secrets into diagnostics.
+- **Legacy `poll_scope` migration**: Omitted and legacy `"poll_scope": "shared"`
+  both use automatic verifiable Stream admission (`shared` is omitted on save).
+  Legacy explicit `"poll_scope": "per_agent"` continues to read, keep the
+  connector isolated per binding, and preserve `"per_agent"` across config
+  round-trips, unrelated edits, and restarts without silently relaxing
+  isolation. Restoring a grant does not restart a retired binding; the agent
+  must subscribe explicitly.
 
-`shared_poll` applies **only** to audited replayable, non-consuming poll sources
-(such as the GitHub descriptors above). Single-consumer sources whose upstream
-streams cannot be independently replayed per binding (such as Telegram Bot API
+Replayable Source Streams apply **only** to verified replayable, non-consuming
+poll sources (initially GitHub). Single-consumer sources whose upstream streams
+cannot be independently replayed per binding (such as Telegram Bot API
 `getUpdates` and Feishu/Lark long-connection live events) MUST NOT use
-`shared_poll` or legacy per-binding `events/poll` workers; they follow the
+Replayable Streams or per-binding `events/poll` workers; they follow the
 [Exclusive Single-Consumer Event Sources (Contract v1)](#exclusive-single-consumer-event-sources-contract-v1-5471--5472)
 contract below.
 
@@ -586,9 +612,10 @@ an internal EventBus, a full historical log, or config-alias grouping:
 | **Subscription** | The plugin validates subscription arguments and compiles them into a bounded generic routing predicate, while collected events carry stable `sourceEventId`, `eventType`, `eligibleDescriptors`, and opaque `routingKeys`. Holon owns generic predicate evaluation, authorization intersection, generation fencing, per-target ordered delivery, wake gating, and independent ACK. A plugin can never designate target agents. |
 
 This contract introduces no cross-daemon leader election, keeps `per_agent`
-tool sessions isolated, leaves existing replayable sources (including GitHub
-`shared_poll` and Tier 1 webhooks) on their existing paths, and performs no
-legacy cursor migration, dual-read, or silent fallback for exclusive sources.
+tool sessions isolated, routes verified replayable GitHub sources through the
+Replayable Source Stream scheduling strategy (leaving Tier 1 webhooks and
+unverified replayable sources on their isolated paths), and performs no legacy
+cursor migration, dual-read, or silent fallback for exclusive sources.
 
 ### 1. Trust & Identity Ownership Boundary
 
@@ -632,8 +659,10 @@ Normative rules:
 - **`mode`**: Closed enum:
   - `"exclusive_single_consumer"` — single-consumer stream using `events/resolve`
     and `events/collect`.
-  - `"replayable"` — optional explicit marker for ordinary replayable sources
-    that continue on the existing `events/poll` / `shared_poll` path.
+  - `"replayable"` — explicit marker for replayable sources; paired with
+    `"recovery": "cursor_replay"` it enables automatic Replayable Source Stream
+    coalescing for audited GitHub installations without user-configured
+    `poll_scope`.
 - **`recovery`**:
   - Required when `mode == "exclusive_single_consumer"`; closed enum:
     - `"offset"` — upstream holds an unconfirmed queue whose progress is
@@ -642,7 +671,8 @@ Normative rules:
     - `"live_only"` — upstream delivers live push events with no historical
       replay across disconnects or restarts; at-least-once delivery starts only
       after Holon commits the collected batch (e.g., Feishu long connection).
-  - Forbidden or optional `"cursor_replay"` for `mode == "replayable"`.
+  - Optional `"cursor_replay"` for `mode == "replayable"` (required to verify
+    portable cursor replay semantics for Replayable Source Stream coalescing).
 - **Closed object & unknown extensions**: `_meta["io.holon.consumption"]` accepts
   only `{ "schemaVersion", "mode", "recovery" }`; extra fields or credential-like
   keys are rejected. Unrelated keys under `EventDescriptor._meta` (for example
@@ -657,11 +687,14 @@ Normative rules:
   identity resolution, Holon MUST stop and report a structured error—never
   falling back to legacy per-binding `events/poll`, migrating old cursors, or
   dual-reading legacy state.
-- **Existing replayable sources unchanged**: Replayable sources without
-  `"exclusive_single_consumer"` (such as `agentinbox-github-mcp`'s
+- **Replayable sources use `events/poll` (never exclusive `events/resolve` / `events/collect`)**:
+  Verified replayable GitHub sources (`agentinbox-github-mcp`'s
   `github.repo.events`, `github.repo.ci_runs`, `github.pr.activity`, and
-  `github.pr.checks_settled`) continue on their existing per-binding or
-  `shared_poll` path without calling `events/resolve` or `events/collect`.
+  `github.pr.checks_settled` declaring `mode: "replayable"` and
+  `recovery: "cursor_replay"`) are scheduled by the Replayable Source Stream
+  strategy over `events/poll` with per-binding checkpoints, without calling
+  `events/resolve` or `events/collect`. Unverified replayable sources stay
+  isolated per binding.
 
 ### 3. Side-Effect-Free Resolution (`events/resolve`)
 
@@ -1061,7 +1094,7 @@ recovery rules are specified normatively in
    pending deliveries, and conditional per-target drain in `crates/holon-inbox`.
 4. **Source Host Lease Manager (`holon-run/holon` #5475, after #5473)**:
    Implement daemon-local exclusive host leases, generation fencing, and
-   stop-before-replace lifecycle alongside `shared_poll.rs`.
+   stop-before-replace lifecycle alongside `replayable_stream.rs`.
 5. **Runtime Fan-Out & Diagnostics (`holon-run/holon` #5476, after #5474 & #5475)**:
    Wire `Source Host` to `holon-inbox`, enforce batch cut points and
    authorization intersection, and expose sanitized diagnostics in existing

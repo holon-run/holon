@@ -790,12 +790,13 @@ collection durability** from **per-subscription delivery and ACK**, synchronized
 with the wire contract in
 [MCP Event Plugin Contract — Exclusive Single-Consumer Event Sources](./mcp-event-plugin-contract.md#exclusive-single-consumer-event-sources-contract-v1-5471--5472).
 
-Existing replayable sources—Tier 1 Inbox Webhooks, ordinary per-binding
-`events/poll` subscriptions, and GitHub `shared_poll`—continue using their
-existing `ingest_poll_page` / per-binding paths unchanged. `inbox_entries`
-remains strictly single-layer and per-agent; this extension introduces no
-separate daemon, no EventBus, no global historical event log, and no legacy
-cursor migration.
+Replayable sources—Tier 1 Inbox Webhooks, isolated per-binding `events/poll`
+subscriptions, and verified GitHub Replayable Source Streams (`#5554`)—continue
+committing directly into per-binding `inbox_bindings` / `inbox_entries` via
+`ingest_poll_page` (preserving independent per-binding checkpoints without
+staging tables). `inbox_entries` remains strictly single-layer and per-agent;
+this extension introduces no separate daemon, no EventBus, no global historical
+event log, and no legacy cursor migration.
 
 ### 1. Logical `inbox.db` Tables for Exclusive Streams
 
@@ -994,4 +995,4 @@ Tracked under `#4772`:
 | **Multiple WorkItems are waiting** | The `WakeHint` context shows each waiting WorkItem and its reason. No WorkItem is automatically claimed or unblocked, and `ContinueActive` does not spin. |
 | **Peer access and independent inboxes** | A and B receive the same `external_event_id`. With equivalent admission, A can read and ACK B's entry by targeting B. Only B's `acked_at` changes. An entry belonging to A cannot be read or ACKed through B's route. Repeat with B declared and no declaration. |
 | **Quota exhaustion, retention floor, or capability rotation** | Quota exhaustion backpressures intake and marks binding `degraded` without evicting unread entries; reading below `retained_floor_position` reports `gap_detected`; trigger rotation/revocation fences new receipts immediately. |
-| **Exclusive single-consumer fan-out, crash recovery, and gaps (#5471/#5472)** | One daemon-local Source Host and Stream collects once for all compatible aliases and cross-descriptor bindings; Tx #1 commits source dedup, frozen authorized targets, bounded staging payload, and `committed_cursor` atomically (rejecting stale `stream_generation`); Telegram confirms upstream only after Tx #1 commits; Feishu surfaces non-replayable gaps explicitly; slow/full target B never blocks healthy target A and resumes in order across restart; pause/revoke/re-gen never leaks old pending targets to another binding or generation; replayable GitHub sources stay on their existing path. |
+| **Exclusive single-consumer fan-out, crash recovery, and gaps (#5471/#5472)** | One daemon-local Source Host and Stream collects once for all compatible aliases and cross-descriptor bindings; Tx #1 commits source dedup, frozen authorized targets, bounded staging payload, and `committed_cursor` atomically (rejecting stale `stream_generation`); Telegram confirms upstream only after Tx #1 commits; Feishu surfaces non-replayable gaps explicitly; slow/full target B never blocks healthy target A and resumes in order across restart; pause/revoke/re-gen never leaks old pending targets to another binding or generation; verified replayable GitHub sources use the Replayable Source Stream strategy with independent per-binding checkpoints (#5554). |

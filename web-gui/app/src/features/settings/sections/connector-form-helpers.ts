@@ -30,7 +30,6 @@ export interface ConnectorFormDraft {
   closeTimeoutMs: string;
   idleTtlSecs: string;
   sessionScope: "" | ConnectorSessionScope;
-  pollScope: "" | ConnectorSessionScope;
   exclusiveKeysText: string;
 }
 
@@ -65,7 +64,6 @@ export function emptyConnectorDraft(transport: ConnectorTransportKind = "stdio")
     closeTimeoutMs: "",
     idleTtlSecs: "",
     sessionScope: "",
-    pollScope: "",
     exclusiveKeysText: "",
   };
 }
@@ -88,7 +86,6 @@ export function draftFromConnectorDefinition(
   base.closeTimeoutMs = definition.close_timeout_ms != null ? String(definition.close_timeout_ms) : "";
   base.idleTtlSecs = definition.idle_ttl_secs != null ? String(definition.idle_ttl_secs) : "";
   base.sessionScope = definition.session_scope ?? "";
-  base.pollScope = definition.poll_scope ?? "";
   base.exclusiveKeysText = (definition.exclusive_keys ?? []).join(", ");
 
   switch (definition.transport) {
@@ -216,7 +213,6 @@ export function buildConnectorDefinitionFromDraft(
     ...(closeTimeout.value !== undefined ? { close_timeout_ms: closeTimeout.value } : {}),
     ...(mcp && idleTtl.value !== undefined ? { idle_ttl_secs: idleTtl.value } : {}),
     ...(mcp && draft.sessionScope ? { session_scope: draft.sessionScope } : {}),
-    ...(mcp && draft.pollScope ? { poll_scope: draft.pollScope } : {}),
     ...(mcp && exclusiveKeys.length > 0 ? { exclusive_keys: exclusiveKeys } : {}),
   };
 

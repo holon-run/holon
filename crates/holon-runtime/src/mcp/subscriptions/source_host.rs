@@ -15,7 +15,7 @@
 //!
 //! Not owned here:
 //! - Production `holon-inbox` fan-out wiring and CLI/HTTP diagnostics (`#5476`).
-//! - Ordinary replayable polling / GitHub `shared_poll` coalescing.
+//! - Replayable Source Stream coalescing (`replayable_stream.rs`).
 //! - `per_agent` MCP tool session pooling (`tools.rs`).
 //! - Cross-daemon leader election.
 
