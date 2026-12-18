@@ -416,10 +416,15 @@ export function AgentPage({
   const acpThinkingPickerValue = acpThinkingOverride && acpThinkingSelectedValue
     ? (acpThinkingChoiceMatch(acpModel, acpThinkingSelectedValue)?.value ?? acpThinkingSelectedValue)
     : ACP_THINKING_DEFAULT_VALUE;
+  const acpThinkingFailure = !acpThinkingLocalSelection
+    && acpModel?.thinking_attempt === "failed"
+    && acpModel.thinking_failure
+    ? acpModel.thinking_failure
+    : null;
   const acpThinkingDescription = acpThinkingSaveError
     ? t("modelUi.acpThinkingSaveFailed")
-    : (!acpThinkingLocalSelection && acpModel?.thinking_attempt === "failed" && acpModel.thinking_failure)
-      ? acpModel.thinking_failure
+    : acpThinkingFailure
+      ? acpThinkingFailure
       : acpThinkingOverride
         ? t("modelUi.acpThinkingOverrideHint")
         : acpThinkingDefaultDisplay
@@ -987,7 +992,7 @@ export function AgentPage({
     if (!onSetAcpThinkingLevel || acpThinkingSaving || acpModelSaving) return;
     const value = nextValue === ACP_THINKING_DEFAULT_VALUE ? null : nextValue;
     if (value !== null && !acpThinkingChoices.some((choice) => choice.value === value)) return;
-    if (!acpThinkingOverride && value === null) return;
+    if (!acpThinkingOverride && !acpThinkingFailure && value === null) return;
     if (acpThinkingOverride && value !== null && value === acpThinkingPickerValue) return;
     setAcpThinkingSaveError(false);
     setAcpThinkingSaving(true);
@@ -1221,6 +1226,22 @@ export function AgentPage({
             <div className="composer-status acp-model-error">
               <span role="alert">{t(acpSwitchFailed ? "modelUi.acpSwitchFailed" : "modelUi.acpSaveFailed")}</span>
               <Button type="button" size="sm" variant="ghost" onClick={() => setModelPickerOpen(true)}>{t("modelUi.acpChooseAgain")}</Button>
+            </div>
+          ) : null}
+          {isAcpDriver && acpThinkingFailure ? (
+            <div className="composer-status acp-model-error">
+              <span role="alert">
+                {acpThinkingSaveError ? `${acpThinkingFailure} ${t("modelUi.acpThinkingSaveFailed")}` : acpThinkingFailure}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={!onSetAcpThinkingLevel || acpThinkingSaving || acpModelSaving}
+                onClick={() => void handleSelectAcpThinkingLevel(ACP_THINKING_DEFAULT_VALUE)}
+              >
+                {t("agent.clearOverride")}
+              </Button>
             </div>
           ) : null}
           <form
