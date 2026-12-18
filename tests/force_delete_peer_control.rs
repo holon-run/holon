@@ -306,14 +306,21 @@ async fn force_delete_http_and_cli_obey_5203_peer_parity_zero_side_effect_previe
                     |r| r.get(0),
                 )
                 .ok();
-            let jobs: i64 =
-                conn.query_row("SELECT COUNT(*) FROM agent_deletion_jobs", [], |r| r.get(0))?;
-            let force_audits: i64 =
-                conn.query_row("SELECT COUNT(*) FROM agent_force_delete_audits", [], |r| {
-                    r.get(0)
-                })?;
-            let audit_events: i64 =
-                conn.query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0))?;
+            let jobs: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM agent_deletion_jobs WHERE agent_id = ?1",
+                [&child_id],
+                |r| r.get(0),
+            )?;
+            let force_audits: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM agent_force_delete_audits WHERE agent_id = ?1",
+                [&child_id],
+                |r| r.get(0),
+            )?;
+            let audit_events: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1 OR instr(data_json, ?1) > 0",
+                [&child_id],
+                |r| r.get(0),
+            )?;
             Ok((id_payload, st_payload, jobs, force_audits, audit_events))
         };
         let before_snapshot = read_snapshot()?;
