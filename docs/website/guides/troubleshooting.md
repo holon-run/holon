@@ -215,8 +215,11 @@ process. Holon supervises the process and decides its permission requests.
    Without a terminal login, configure `GEMINI_API_KEY` / `GOOGLE_API_KEY`, or
    Vertex ADC via `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`,
    `GOOGLE_CLOUD_LOCATION`, and `AGY_ADC_AUTH`.
-2. `-32000` means authentication is missing. Log in or configure credentials;
-   Holon settles the turn as a structured runtime error instead of retrying.
+2. `-32000` means authentication is missing. Holon first sends one ACP
+   `authenticate` for an advertised method that a credential in the harness
+   environment can satisfy. If the harness still rejects the session, log in
+   or configure credentials; the turn settles as a structured runtime error
+   instead of retrying.
 3. `-32002` means the persisted session is gone. Holon rebuilds it and records
    `acp_session_rotated`; session-scoped `allow_always` grants are dropped.
 4. The default `unattended` permission mode never waits for a person. To answer

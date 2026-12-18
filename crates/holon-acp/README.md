@@ -14,9 +14,15 @@ and tested on its own, and the runtime integrates it later as an `AcpTurnDriver`
   bidirectional multiplexer. Only protocol frames use the stream; diagnostics
   belong on `stderr` of the harness process.
 - Client methods: `initialize` (protocol version 1, trimmed default client
-  capabilities), `session/new`, `session/resume`, `session/load`,
-  `session/prompt` (streams `session/update` until `stopReason`), and
-  `session/cancel`.
+  capabilities), `authenticate`, `session/new`, `session/resume`,
+  `session/load`, `session/prompt` (streams `session/update` until
+  `stopReason`), and `session/cancel`.
+- `authenticate` handshake step: a caller that records the harness launch
+  environment with `AcpClient::with_harness_env` lets `session/new`,
+  `session/resume`, and `session/load` recover once from `-32000` by calling
+  `authenticate` for the first advertised method that environment can satisfy
+  (`gemini-api-key`, `agent-platform`). Only variable names are kept, and the
+  attempt happens at most once per connection.
 - `session/resume` and `session/load` preflight the peer's handshake capability
   declarations and never call an undeclared method.
 - Reverse requests (`session/request_permission`, `elicitation/create`) are

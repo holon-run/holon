@@ -181,6 +181,26 @@ impl KnownAuthMethod {
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|method| method.id() == id)
     }
+
+    /// Environment credentials that let a harness satisfy this method without
+    /// an interactive login. Empty for methods that always need one.
+    ///
+    /// The harness activates the credential itself. This crate only checks
+    /// that the variable reached the harness process and never reads its value.
+    pub const fn env_credentials(self) -> &'static [&'static str] {
+        match self {
+            KnownAuthMethod::GeminiApiKey => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            KnownAuthMethod::AgentPlatform => &[
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_LOCATION",
+                "AGY_ADC_AUTH",
+            ],
+            KnownAuthMethod::OAuthPersonal
+            | KnownAuthMethod::OAuthBusiness
+            | KnownAuthMethod::TerminalLogin => &[],
+        }
+    }
 }
 
 /// Declarative profile for one external ACP harness.

@@ -43,19 +43,14 @@ pub const ENV_ALLOWLIST: &[&str] = &[
 ];
 
 /// Credential environment variables the profile accepts.
-pub const API_KEY_ENV: &[&str] = &["GEMINI_API_KEY", "GOOGLE_API_KEY"];
+pub const API_KEY_ENV: &[&str] = KnownAuthMethod::GeminiApiKey.env_credentials();
 
 /// Vertex / Enterprise `agent-platform` Application Default Credentials.
 ///
 /// These are credential inputs, not general environment: they are only
 /// forwarded when the host explicitly has them, and `AGY_ADC_AUTH` selects the
 /// ADC auth mode without copying credential files into the harness home.
-pub const ADC_ENV: &[&str] = &[
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_CLOUD_PROJECT",
-    "GOOGLE_CLOUD_LOCATION",
-    "AGY_ADC_AUTH",
-];
+pub const ADC_ENV: &[&str] = KnownAuthMethod::AgentPlatform.env_credentials();
 
 /// Auth methods the first profile recognizes by id.
 pub const AUTH_METHOD_IDS: &[&str] = &[
