@@ -776,7 +776,7 @@ async fn run(
                     let progress = McpBatchProgress::Poll {
                         cursor: page.cursor.clone(),
                         truncated: page.truncated,
-                        fence: Some(fence),
+                        fence: Some(PollFence::Replayable(fence)),
                     };
                     match commit_mcp_items(
                         &host,

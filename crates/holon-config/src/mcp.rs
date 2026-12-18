@@ -321,6 +321,14 @@ impl ConnectorConfigFile {
             .collect()
     }
 
+    /// Returns true when `agent_id` has an explicit per-agent binding row on
+    /// `installation_id` (rather than inheriting solely from a `"*"` wildcard).
+    pub fn has_exact_agent_binding(&self, agent_id: &str, installation_id: &str) -> bool {
+        self.bindings
+            .iter()
+            .any(|b| b.connector_id == installation_id && b.agent_id == agent_id)
+    }
+
     fn bindings_for_agent_instance<'a, 'b>(
         &'a self,
         agent_id: &'b str,

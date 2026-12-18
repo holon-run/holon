@@ -14,12 +14,12 @@
 
 use super::{
     keys::ServerInstanceSpec, EventServerDiscovery, EventServerFactory, EventStreamReader,
-    EventTransportError, MultiplexedEventConnection, StreamReadError,
+    EventTransportError, MultiplexedEventConnection, PollTransportError, StreamReadError,
 };
 use crate::mcp::{
-    credentials::{build_connect_options_with_fingerprint, connect_mcp_client},
+    credentials::build_connect_options_with_fingerprint,
     diagnosis,
-    subscriptions::stdio_poll_error_summary,
+    subscriptions::{is_get_updates_conflict, stdio_poll_error_summary},
 };
 use async_trait::async_trait;
 use holon_config::ConnectorInstanceConfigFile;
@@ -34,7 +34,7 @@ use std::{
 use tokio::sync::Mutex as AsyncMutex;
 use uxc_mcp::{
     EventStreamHandle, EventStreamMessage, ListEventsParams, ListEventsResult, McpClient, McpError,
-    StreamEventsParams,
+    PollEventsParams, PollEventsResult, StreamEventsParams,
 };
 
 const CURSOR_EXPIRED_CODES: &[&str] = &["CURSOR_EXPIRED", "OUT_OF_WINDOW"];
@@ -70,18 +70,15 @@ impl EventServerFactory for UxcEventServerFactory {
                 kind: Some(McpSubscriptionFailureKind::CredentialsUnavailable),
             });
         }
-        let client = connect_mcp_client(&spec.connector_id, options)
-            .await
-            .map_err(|err| {
-                let kind = diagnosis::host_failure(&err, spec.transport_kind);
-                let summary = match &err {
-                    crate::mcp::McpHostError::Client(mcp_err) if spec.transport_kind == "stdio" => {
-                        stdio_poll_error_summary("connect", mcp_err)
-                    }
-                    _ => err.to_string(),
-                };
-                EventTransportError::ConnectionLost { summary, kind }
-            })?;
+        let client = McpClient::connect(options).await.map_err(|err| {
+            let kind = diagnosis::client_failure(&err, spec.transport_kind);
+            let summary = if spec.transport_kind == "stdio" {
+                stdio_poll_error_summary("connect", &err)
+            } else {
+                err.to_string()
+            };
+            EventTransportError::ConnectionLost { summary, kind }
+        })?;
         Ok(Box::new(UxcMultiplexedConnection {
             home_dir: spec.home_dir.clone(),
             connector_id: spec.connector_id.clone(),
@@ -125,17 +122,35 @@ impl UxcMultiplexedConnection {
                 kind: Some(McpSubscriptionFailureKind::CredentialsUnavailable),
             });
         }
-        let mut client = connect_mcp_client(&self.connector_id, options)
-            .await
-            .map_err(|err| EventTransportError::ConnectionLost {
+        let mut client = McpClient::connect(options).await.map_err(|err| {
+            EventTransportError::ConnectionLost {
                 summary: err.to_string(),
-                kind: diagnosis::host_failure(&err, self.transport_kind),
-            })?;
+                kind: diagnosis::client_failure(&err, self.transport_kind),
+            }
+        })?;
         let _ = client
             .discover()
             .await
             .map_err(|err| self.map_client_error("server/discover", err))?;
         Ok(client)
+    }
+
+    fn map_poll_error(&self, err: McpError) -> PollTransportError {
+        if self.transport_kind == "stdio" && is_get_updates_conflict(&err) {
+            return PollTransportError::Conflict {
+                summary: stdio_poll_error_summary("events/poll", &err),
+            };
+        }
+        let kind = diagnosis::client_failure(&err, self.transport_kind);
+        let summary = if self.transport_kind == "stdio" {
+            stdio_poll_error_summary("events/poll", &err)
+        } else {
+            err.to_string()
+        };
+        // Preserve existing poll retry semantics: only validated stdio
+        // GET_UPDATES_CONFLICT keeps the transport; other poll failures
+        // trigger unified connection recovery.
+        PollTransportError::ConnectionLost { summary, kind }
     }
 
     fn map_client_error(&self, op: &'static str, err: McpError) -> EventTransportError {
@@ -209,6 +224,55 @@ impl MultiplexedEventConnection for UxcMultiplexedConnection {
             .list_events_page(params)
             .await
             .map_err(|err| self.map_client_error("events/list", err))
+    }
+
+    async fn poll_events(
+        &self,
+        params: PollEventsParams,
+    ) -> Result<PollEventsResult, PollTransportError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PollTransportError::ConnectionLost {
+                summary: "MCP event connection is closed".to_owned(),
+                kind: None,
+            });
+        }
+        // Serialize `events/poll` requests cleanly over the single shared
+        // `McpClient` connection (1 process, 1 connection, N independent polls,
+        // 0 streams — works immediately without `holon-run/uxc#517`).
+        let mut guard = self.client.lock().await;
+        if let Some(client) = guard.as_mut() {
+            return client
+                .poll_events_once(params)
+                .await
+                .map_err(|err| self.map_poll_error(err));
+        }
+        drop(guard);
+
+        if self.transport_kind == "streamable_http" {
+            let mut secondary =
+                self.connect_secondary_http_client()
+                    .await
+                    .map_err(|err| match err {
+                        EventTransportError::ConnectionLost { summary, kind } => {
+                            PollTransportError::ConnectionLost { summary, kind }
+                        }
+                        other => PollTransportError::RequestFailed {
+                            summary: other.to_string(),
+                            kind: None,
+                        },
+                    })?;
+            let result = secondary
+                .poll_events_once(params)
+                .await
+                .map_err(|err| self.map_poll_error(err));
+            let _ = secondary.close().await;
+            return result;
+        }
+
+        Err(PollTransportError::RequestFailed {
+            summary: EventTransportError::MultiplexingUnavailable.to_string(),
+            kind: Some(McpSubscriptionFailureKind::InvalidConfiguration),
+        })
     }
 
     async fn open_stream(

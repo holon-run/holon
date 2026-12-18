@@ -40,7 +40,8 @@ use super::{
     check_worker_authorization, commit_mcp_items, descriptor_supports_persisted_mode,
     ensure_legacy_consumption_allowed, load_current_binding, record_health_degraded,
     record_health_degraded_with_gap, retire_subscription, sleep_or_cancel, CommitError,
-    McpBatchProgress, INITIAL_RETRY_BACKOFF, MAX_EVENT_CATALOG_PAGES, MAX_RETRY_BACKOFF,
+    McpBatchProgress, PollConflictBackoff, PollFence, DEFAULT_POLL_MAX_EVENTS,
+    INITIAL_RETRY_BACKOFF, MAX_BURST_POLL_PAGES, MAX_EVENT_CATALOG_PAGES, MAX_RETRY_BACKOFF,
     STREAM_AUTHORIZATION_INTERVAL,
 };
 use crate::{
@@ -69,7 +70,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uxc_mcp::{
     EventDescriptor, EventItem, EventStreamMessage, ListEventsParams, ListEventsResult,
-    StreamEventsParams,
+    PollEventsParams, PollEventsResult, StreamEventsParams,
 };
 
 const DEFAULT_STREAM_QUEUE_CAPACITY: usize = 64;
@@ -117,6 +118,29 @@ pub enum StreamReadError {
     },
 }
 
+/// Sanitized error returned by [`MultiplexedEventConnection::poll_events`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PollTransportError {
+    /// Retryable `GET_UPDATES_CONFLICT` on stdio without tearing down the
+    /// shared connection.
+    #[error("{summary}")]
+    Conflict { summary: String },
+    /// Single-poll error that does not break the shared connection for peer
+    /// bindings (remote JSON-RPC error, invalid cursor type, auth failure, etc.).
+    #[error("{summary}")]
+    RequestFailed {
+        summary: String,
+        kind: Option<McpSubscriptionFailureKind>,
+    },
+    /// Shared connection / child process failed; triggers unified instance
+    /// backoff restart across attached bindings.
+    #[error("{summary}")]
+    ConnectionLost {
+        summary: String,
+        kind: Option<McpSubscriptionFailureKind>,
+    },
+}
+
 /// Independent reader handle for one `events/stream` subscription on a shared
 /// [`MultiplexedEventConnection`].
 #[async_trait]
@@ -134,7 +158,7 @@ pub struct EventServerDiscovery {
 }
 
 /// One shared MCP server connection hosting zero or more independent
-/// `events/stream` subscriptions.
+/// `events/poll` callers and `events/stream` subscriptions.
 #[async_trait]
 pub trait MultiplexedEventConnection: Send + Sync {
     async fn discover(&self) -> Result<EventServerDiscovery, EventTransportError>;
@@ -142,6 +166,10 @@ pub trait MultiplexedEventConnection: Send + Sync {
         &self,
         params: ListEventsParams,
     ) -> Result<ListEventsResult, EventTransportError>;
+    async fn poll_events(
+        &self,
+        params: PollEventsParams,
+    ) -> Result<PollEventsResult, PollTransportError>;
     async fn open_stream(
         &self,
         params: StreamEventsParams,
@@ -1913,6 +1941,455 @@ fn verify_hosted_descriptor(
         ));
     }
     Ok(())
+}
+
+/// Fencing guard passed into [`commit_mcp_items`] for every hosted poll page
+/// commit. Verifies cancellation, instance generation/epoch liveness, expected
+/// checkpoint & config, credential revision (under `CredentialStoreLock`),
+/// effective grants, resolved version, and execution environment atomically
+/// before writing to `inbox.db`.
+pub(crate) struct HostedPollFence {
+    pub(crate) cancel: CancellationToken,
+    pub(crate) checkpoint: Option<String>,
+    pub(crate) config: Value,
+    pub(crate) owner_agent_id: String,
+    pub(crate) connector_id: String,
+    pub(crate) instance_key: ServerInstanceKey,
+    pub(crate) conn_epoch: u64,
+    pub(crate) liveness: InstanceLiveness,
+    pub(crate) isolation_context: String,
+}
+
+impl HostedPollFence {
+    pub(crate) fn lock_identity(
+        &self,
+        host: &RuntimeHost,
+        installation: &ConnectorInstanceConfigFile,
+    ) -> Result<Option<CredentialStoreLock>, InboxError> {
+        if self.cancel.is_cancelled() {
+            return Err(InboxError::Invalid("stream worker cancelled"));
+        }
+        if !self.liveness.is_live(self.conn_epoch) {
+            return Err(InboxError::Invalid("poll identity changed"));
+        }
+        let cfg = load_effective_mcp_config(host)
+            .map_err(|_| InboxError::Invalid(super::AUTHORIZATION_UNAVAILABLE))?;
+        keys::verify_instance_key_locked(
+            &host.config().home_dir,
+            &cfg,
+            &self.owner_agent_id,
+            &self.connector_id,
+            installation,
+            &self.instance_key,
+            &self.isolation_context,
+        )
+        .map_err(|mismatch| match mismatch {
+            keys::InstanceBoundaryMismatch::Changed => InboxError::Invalid("poll identity changed"),
+            keys::InstanceBoundaryMismatch::LockUnavailable => {
+                InboxError::Invalid(super::AUTHORIZATION_UNAVAILABLE)
+            }
+        })
+    }
+}
+
+/// Entrypoint for all non-exclusive, non-`shared_poll` `poll` MCP
+/// subscriptions, sharing an MCP server process & event connection via
+/// [`McpServerHost`] strictly within the same security boundary while keeping
+/// per-binding scheduling, pagination, rate limiting, cursor, and commit
+/// isolation.
+pub(super) async fn run_hosted_poll_worker(
+    host: RuntimeHost,
+    owner_agent_id: String,
+    binding_id: String,
+    generation: u64,
+    sub_cfg: PersistedMcpSubscriptionConfig,
+    cancel: CancellationToken,
+) {
+    let server_host = host.inner.mcp_host.server_host.clone();
+    let mut outer_backoff = server_host.tuning().initial_restart_backoff;
+    let mut conflict_backoff = PollConflictBackoff::default();
+
+    'host_loop: loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if let Some(expires_at) = sub_cfg.expires_at {
+            if Utc::now() >= expires_at {
+                retire_subscription(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    Some(BindingStopReason::Expired),
+                    None,
+                )
+                .await;
+                break;
+            }
+        }
+
+        if load_current_binding(&host, &owner_agent_id, &binding_id, generation)
+            .await
+            .is_none()
+        {
+            break;
+        }
+
+        let tuning = server_host.tuning();
+        let installation = match check_worker_authorization(
+            &host,
+            &owner_agent_id,
+            &binding_id,
+            generation,
+            &sub_cfg,
+        )
+        .await
+        {
+            Ok(installation) => installation,
+            Err(CommitError::StopWorker) => break,
+            Err(CommitError::Retryable | CommitError::IdentityChanged) => {
+                if sleep_or_cancel(outer_backoff, sub_cfg.expires_at, &cancel).await {
+                    break;
+                }
+                outer_backoff = (outer_backoff * 2).min(tuning.max_restart_backoff);
+                continue;
+            }
+        };
+        let transport_kind = installation.transport.kind_str().to_string();
+        let min_poll_ms = installation.min_poll_interval_ms();
+
+        let connector_cfg = match load_effective_mcp_config(&host) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                record_health_degraded(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    super::AUTHORIZATION_UNAVAILABLE,
+                    None,
+                )
+                .await;
+                if sleep_or_cancel(outer_backoff, sub_cfg.expires_at, &cancel).await {
+                    break;
+                }
+                outer_backoff = (outer_backoff * 2).min(tuning.max_restart_backoff);
+                continue;
+            }
+        };
+
+        let spec = match keys::derive_server_instance_spec(
+            &host.config().home_dir,
+            &connector_cfg,
+            &owner_agent_id,
+            &sub_cfg.connector_id,
+            &installation,
+            host.inner.mcp_host.credential_lock.clone(),
+            &tuning.isolation_context,
+        )
+        .await
+        {
+            Ok(spec) => spec,
+            Err(err) => {
+                let summary = if transport_kind == "stdio" {
+                    "MCP stdio connection configuration failed".to_owned()
+                } else {
+                    err.to_string()
+                };
+                record_health_degraded(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    &summary,
+                    diagnosis::host_failure(&err, &transport_kind),
+                )
+                .await;
+                if sleep_or_cancel(outer_backoff, sub_cfg.expires_at, &cancel).await {
+                    break;
+                }
+                outer_backoff = (outer_backoff * 2).min(tuning.max_restart_backoff);
+                continue;
+            }
+        };
+
+        outer_backoff = tuning.initial_restart_backoff;
+        let lease = server_host.acquire(spec);
+        let mut conn_watch = lease.watch();
+        let mut last_failed_attempt = 0u64;
+        let mut last_disconnected_epoch = 0u64;
+        let mut poll_backoff = tuning.initial_restart_backoff;
+
+        let exit_action = 'instance_loop: loop {
+            if cancel.is_cancelled() {
+                break 'instance_loop HostLoopAction::Stop;
+            }
+
+            let connected = match wait_for_connected_instance(
+                &host,
+                &owner_agent_id,
+                &binding_id,
+                generation,
+                &sub_cfg,
+                &lease,
+                &tuning,
+                &mut conn_watch,
+                &mut last_failed_attempt,
+                &mut last_disconnected_epoch,
+                &cancel,
+            )
+            .await
+            {
+                WaitConnectedOutcome::Connected(conn) => conn,
+                WaitConnectedOutcome::Stop => break 'instance_loop HostLoopAction::Stop,
+                WaitConnectedOutcome::Rebind => break 'instance_loop HostLoopAction::Rebind,
+            };
+
+            if let Err(reason) = verify_hosted_descriptor(
+                &connected.discovery,
+                &connected.descriptors,
+                &installation,
+                &sub_cfg,
+            ) {
+                record_health_degraded(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    &reason,
+                    Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                )
+                .await;
+                break 'instance_loop HostLoopAction::Stop;
+            }
+
+            'poll_loop: loop {
+                if cancel.is_cancelled() {
+                    break 'instance_loop HostLoopAction::Stop;
+                }
+                if connected.epoch_cancel.is_cancelled() {
+                    continue 'instance_loop;
+                }
+                if let Some(expires_at) = sub_cfg.expires_at {
+                    if Utc::now() >= expires_at {
+                        retire_subscription(
+                            &host,
+                            &owner_agent_id,
+                            &binding_id,
+                            generation,
+                            Some(BindingStopReason::Expired),
+                            None,
+                        )
+                        .await;
+                        break 'instance_loop HostLoopAction::Stop;
+                    }
+                }
+
+                let current =
+                    match load_current_binding(&host, &owner_agent_id, &binding_id, generation)
+                        .await
+                    {
+                        Some(binding) => binding,
+                        None => break 'instance_loop HostLoopAction::Stop,
+                    };
+
+                let mut cursor = current.remote_checkpoint.clone();
+                let mut next_delay = Duration::from_millis(min_poll_ms);
+
+                for _ in 0..MAX_BURST_POLL_PAGES {
+                    if cancel.is_cancelled() {
+                        break 'instance_loop HostLoopAction::Stop;
+                    }
+                    if connected.epoch_cancel.is_cancelled() {
+                        continue 'instance_loop;
+                    }
+
+                    match check_live_boundary(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &sub_cfg,
+                        lease.key(),
+                        &tuning.isolation_context,
+                    )
+                    .await
+                    {
+                        BoundaryCheck::Matches => {}
+                        BoundaryCheck::Stop => break 'instance_loop HostLoopAction::Stop,
+                        BoundaryCheck::Rebind => break 'instance_loop HostLoopAction::Rebind,
+                        BoundaryCheck::Retryable => {
+                            next_delay = poll_backoff;
+                            poll_backoff = (poll_backoff * 2).min(tuning.max_restart_backoff);
+                            break;
+                        }
+                    }
+
+                    let mut params = PollEventsParams::new(sub_cfg.event_name.clone());
+                    params.arguments = sub_cfg.arguments.clone();
+                    params.cursor = cursor.clone();
+                    params.max_events = Some(DEFAULT_POLL_MAX_EVENTS);
+
+                    let poll_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            break 'instance_loop HostLoopAction::Stop;
+                        }
+                        _ = connected.epoch_cancel.cancelled() => {
+                            continue 'instance_loop;
+                        }
+                        res = connected.conn.poll_events(params) => res,
+                    };
+
+                    match poll_res {
+                        Ok(page) => {
+                            let fence = HostedPollFence {
+                                cancel: cancel.clone(),
+                                checkpoint: cursor.clone(),
+                                config: current.spec.config.clone(),
+                                owner_agent_id: owner_agent_id.clone(),
+                                connector_id: sub_cfg.connector_id.clone(),
+                                instance_key: lease.key().clone(),
+                                conn_epoch: connected.conn_epoch,
+                                liveness: lease.liveness(),
+                                isolation_context: tuning.isolation_context.clone(),
+                            };
+                            match commit_mcp_items(
+                                &host,
+                                &owner_agent_id,
+                                &binding_id,
+                                generation,
+                                &sub_cfg,
+                                &transport_kind,
+                                &page.events,
+                                McpBatchProgress::Poll {
+                                    cursor: page.cursor.clone(),
+                                    truncated: page.truncated,
+                                    fence: Some(PollFence::Hosted(fence)),
+                                },
+                            )
+                            .await
+                            {
+                                Ok(outcome) => {
+                                    poll_backoff = tuning.initial_restart_backoff;
+                                    conflict_backoff = PollConflictBackoff::default();
+                                    if page.cursor.as_deref() != Some("") {
+                                        cursor = page.cursor;
+                                    }
+                                    if outcome.inserted > 0 {
+                                        host.notify_inbox_wake();
+                                    }
+                                    if sub_cfg.retire_on_terminal && outcome.saw_terminal {
+                                        retire_subscription(
+                                            &host,
+                                            &owner_agent_id,
+                                            &binding_id,
+                                            generation,
+                                            Some(BindingStopReason::RetiredOnTerminal),
+                                            None,
+                                        )
+                                        .await;
+                                        break 'instance_loop HostLoopAction::Stop;
+                                    }
+                                    let suggested = page.next_poll_ms.unwrap_or(min_poll_ms);
+                                    next_delay = Duration::from_millis(suggested.max(min_poll_ms));
+                                    if !page.has_more {
+                                        break;
+                                    }
+                                }
+                                Err(CommitError::StopWorker) => {
+                                    break 'instance_loop HostLoopAction::Stop;
+                                }
+                                Err(CommitError::IdentityChanged) => {
+                                    break 'instance_loop HostLoopAction::Rebind;
+                                }
+                                Err(CommitError::Retryable) => {
+                                    next_delay = poll_backoff;
+                                    poll_backoff =
+                                        (poll_backoff * 2).min(tuning.max_restart_backoff);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(PollTransportError::Conflict { summary }) => {
+                            record_health_degraded(
+                                &host,
+                                &owner_agent_id,
+                                &binding_id,
+                                generation,
+                                &summary,
+                                Some(McpSubscriptionFailureKind::UpstreamConflict),
+                            )
+                            .await;
+                            next_delay = conflict_backoff
+                                .next_delay(min_poll_ms, uuid::Uuid::new_v4().as_u128() as u32);
+                            break;
+                        }
+                        Err(PollTransportError::ConnectionLost { summary, kind }) => {
+                            conflict_backoff = PollConflictBackoff::default();
+                            record_health_degraded(
+                                &host,
+                                &owner_agent_id,
+                                &binding_id,
+                                generation,
+                                &summary,
+                                kind,
+                            )
+                            .await;
+                            lease.report_connection_lost(connected.conn_epoch, &summary, kind);
+                            continue 'instance_loop;
+                        }
+                        Err(PollTransportError::RequestFailed { summary, kind }) => {
+                            conflict_backoff = PollConflictBackoff::default();
+                            record_health_degraded(
+                                &host,
+                                &owner_agent_id,
+                                &binding_id,
+                                generation,
+                                &summary,
+                                kind,
+                            )
+                            .await;
+                            next_delay = poll_backoff;
+                            poll_backoff = (poll_backoff * 2).min(tuning.max_restart_backoff);
+                            break;
+                        }
+                    }
+                }
+
+                // Wait for next poll interval while staying interruptible by
+                // binding cancellation, TTL expiry, or shared connection loss.
+                let effective_delay = match sub_cfg.expires_at {
+                    Some(deadline) => {
+                        let until_expiry =
+                            (deadline - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+                        next_delay.min(until_expiry)
+                    }
+                    None => next_delay,
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        break 'instance_loop HostLoopAction::Stop;
+                    }
+                    _ = connected.epoch_cancel.cancelled() => {
+                        continue 'instance_loop;
+                    }
+                    _ = tokio::time::sleep(effective_delay) => {}
+                }
+                continue 'poll_loop;
+            }
+        };
+
+        lease.release().await;
+
+        match exit_action {
+            HostLoopAction::Stop => break 'host_loop,
+            HostLoopAction::Rebind => continue 'host_loop,
+        }
+    }
+
+    debug!(binding_id = %binding_id, generation, "MCP hosted poll worker exited");
 }
 
 async fn sleep_until_expiry(expires_at: Option<DateTime<Utc>>) {

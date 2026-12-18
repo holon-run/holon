@@ -247,9 +247,18 @@ pub(crate) fn compute_server_instance_key(
         credential_revision,
     );
     let effective_grants = connector_cfg.effective_event_grants(owner_agent_id, connector_id);
+    let auth_principal = if installation.forces_isolated_polling()
+        || connector_cfg.has_exact_agent_binding(owner_agent_id, connector_id)
+    {
+        Some(owner_agent_id)
+    } else {
+        None
+    };
     let effective_auth_digest = compute_effective_auth_digest(
         installation.enabled,
         installation.transport.launch_permitted(),
+        installation.forces_isolated_polling(),
+        auth_principal,
         &effective_grants,
     );
     let execution_env_digest =
@@ -443,6 +452,8 @@ fn compute_credential_identity_digest(
 fn compute_effective_auth_digest(
     enabled: bool,
     launch_permitted: bool,
+    isolated_polling: bool,
+    auth_principal: Option<&str>,
     effective_grants: &[(String, bool, bool)],
 ) -> [u8; 32] {
     let grants: Vec<Value> = effective_grants
@@ -458,6 +469,8 @@ fn compute_effective_auth_digest(
     hash_json(&json!({
         "enabled": enabled,
         "launch_permitted": launch_permitted,
+        "isolated_polling": isolated_polling,
+        "principal": auth_principal,
         "events": grants,
     }))
 }

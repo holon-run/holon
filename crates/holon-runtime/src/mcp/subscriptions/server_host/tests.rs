@@ -46,7 +46,7 @@ use tokio::{
 };
 use uxc_mcp::{
     EventDescriptor, EventItem, EventStreamMessage, ListEventsParams, ListEventsResult,
-    StreamEventsParams,
+    PollEventsParams, PollEventsResult, StreamEventsParams,
 };
 
 const EVENTS_EXTENSION: &str = "io.modelcontextprotocol/events";
@@ -76,6 +76,21 @@ struct FakeStreamControl {
     cancelled: Arc<AtomicBool>,
 }
 
+#[derive(Debug, Clone)]
+struct RecordedPollCall {
+    conn_id: usize,
+    name: String,
+    arguments: Map<String, Value>,
+    cursor: Option<String>,
+}
+
+struct PollBarrier {
+    target_event: String,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    armed: AtomicBool,
+}
+
 struct FakeServerState {
     descriptors: Vec<EventDescriptor>,
     events_capable: bool,
@@ -87,7 +102,13 @@ struct FakeServerState {
     stream_controls: HashMap<usize, FakeStreamControl>,
     /// Optional per-call `open_stream` override errors (FIFO).
     next_open_errors: VecDeque<EventTransportError>,
-    /// Notify whenever `opened_streams` or `close_count` changes.
+    /// Recorded `events/poll` calls.
+    poll_calls: Vec<RecordedPollCall>,
+    /// Scripted `events/poll` responses (FIFO); falls back to a default page if empty.
+    poll_responses: VecDeque<Result<PollEventsResult, PollTransportError>>,
+    /// Optional barrier pausing an in-flight `events/poll` before returning.
+    poll_barrier: Option<Arc<PollBarrier>>,
+    /// Notify whenever `opened_streams`, `poll_calls`, or `close_count` changes.
     changed: Arc<Notify>,
 }
 
@@ -103,6 +124,9 @@ impl FakeServerState {
             opened_streams: Vec::new(),
             stream_controls: HashMap::new(),
             next_open_errors: VecDeque::new(),
+            poll_calls: Vec::new(),
+            poll_responses: VecDeque::new(),
+            poll_barrier: None,
             changed: Arc::new(Notify::new()),
         }))
     }
@@ -170,6 +194,50 @@ impl MultiplexedEventConnection for FakeMultiplexedConnection {
             "nextCursor": null
         });
         Ok(serde_json::from_value(value).unwrap())
+    }
+
+    async fn poll_events(
+        &self,
+        params: PollEventsParams,
+    ) -> Result<PollEventsResult, PollTransportError> {
+        let (barrier, scripted, changed) = {
+            let mut guard = self.state.lock().unwrap();
+            guard.poll_calls.push(RecordedPollCall {
+                conn_id: self.conn_id,
+                name: params.name.clone(),
+                arguments: params.arguments.clone(),
+                cursor: params.cursor.clone(),
+            });
+            let barrier = guard.poll_barrier.clone();
+            let scripted = guard.poll_responses.pop_front();
+            let changed = guard.changed.clone();
+            (barrier, scripted, changed)
+        };
+        changed.notify_waiters();
+        if let Some(barrier) = barrier {
+            if barrier.target_event == params.name && barrier.armed.swap(false, Ordering::AcqRel) {
+                barrier.entered.notify_waiters();
+                barrier.release.notified().await;
+            }
+        }
+        if let Some(res) = scripted {
+            return res;
+        }
+        let next_cursor = format!("poll-next-{}", params.cursor.as_deref().unwrap_or("0"));
+        let page: PollEventsResult = serde_json::from_value(json!({
+            "events": [{
+                "eventId": format!("poll-ev-{}-{}", params.name, next_cursor),
+                "name": params.name,
+                "timestamp": "2026-12-18T17:30:00Z",
+                "data": { "args": params.arguments },
+                "cursor": next_cursor
+            }],
+            "cursor": next_cursor,
+            "hasMore": false,
+            "nextPollMs": 60000
+        }))
+        .unwrap();
+        Ok(page)
     }
 
     async fn open_stream(
@@ -2663,4 +2731,508 @@ fn exclusive_sources_cannot_bypass_into_hosted_push_worker() {
     let err = verify_hosted_descriptor(&discovery, &[undeclared_desc], &known_tg_inst, &sub_cfg)
         .unwrap_err();
     assert!(err.contains("io.holon.consumption"));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Poll multiplexing via McpServerHost (REAL stdio subprocess, NO uxc#517 needed):
+//    10 same-boundary bindings = 1 process, 1 connection, 10 independent events/poll,
+//    0 streams, NOT shared_poll, independent cursors/commits, cancel 1, release on last.
+// ---------------------------------------------------------------------------
+
+const CONTROLLED_POLL_ONLY_STDIO_MCP_PY: &str = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+LOG_PATH = os.environ["HOSTED_POLL_LOG"]
+
+def log_entry(entry):
+    entry["pid"] = os.getpid()
+    with open(LOG_PATH, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+    if req_id is None:
+        continue
+    if method == "initialize":
+        log_entry({"method": "initialize"})
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {
+                    "tools": {},
+                    "extensions": {"io.modelcontextprotocol/events": {}}
+                },
+                "serverInfo": {"name": "controlled-poll-only-mcp", "version": "1.0.0"}
+            }
+        })
+    elif method == "server/discover":
+        log_entry({"method": "server/discover"})
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {
+                    "tools": {},
+                    "extensions": {"io.modelcontextprotocol/events": {}}
+                },
+                "serverInfo": {"name": "controlled-poll-only-mcp", "version": "1.0.0"}
+            }
+        })
+    elif method == "events/list":
+        log_entry({"method": "events/list"})
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "events": [
+                    {"name": "demo.repo.poll", "delivery": ["poll"]},
+                    {"name": "demo.pr.poll", "delivery": ["poll"]}
+                ],
+                "nextCursor": None
+            }
+        })
+    elif method == "events/poll":
+        name = params.get("name", "")
+        args = params.get("arguments") or {}
+        cursor = params.get("cursor")
+        item_idx = args.get("item")
+        next_cursor = f"next-{item_idx}"
+        log_entry({
+            "method": "events/poll",
+            "name": name,
+            "item": item_idx,
+            "cursor": cursor
+        })
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "events": [{
+                    "eventId": f"poll-ev-{item_idx}-{cursor}",
+                    "name": name,
+                    "timestamp": "2026-12-18T18:00:00Z",
+                    "data": {"item": item_idx, "prevCursor": cursor},
+                    "cursor": next_cursor
+                }],
+                "cursor": next_cursor,
+                "hasMore": False,
+                "nextPollMs": 60000
+            }
+        })
+    elif method == "events/stream":
+        log_entry({"method": "events/stream"})
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": "stream not supported"}
+        })
+    else:
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"unsupported {method}"}
+        })
+"#;
+
+#[tokio::test]
+async fn hosted_poll_ten_bindings_real_stdio_server_one_process_one_connection_ten_polls_zero_streams(
+) {
+    let home = tempdir().unwrap();
+    let script_path = home.path().join("controlled-poll-only-mcp.py");
+    let log_path = home.path().join("poll-wire.jsonl");
+    std::fs::write(&script_path, CONTROLLED_POLL_ONLY_STDIO_MCP_PY).unwrap();
+    write_credentials(home.path(), &[("cred-poll", "poll-secret-value-redacted")]);
+    write_config(
+        home.path(),
+        json!({
+            "instances": {
+                "poll-srv": {
+                    "enabled": true,
+                    "transport": "stdio",
+                    "program": "python3",
+                    "args": ["-u", script_path.to_string_lossy()],
+                    "credential_profile": "cred-poll",
+                    "env": {
+                        "HOSTED_POLL_LOG": log_path.to_string_lossy(),
+                        "API_TOKEN": "{{secret}}"
+                    },
+                    "min_poll_interval_ms": 60000
+                }
+            },
+            "bindings": [{
+                "agent_id": "default",
+                "connector_id": "poll-srv",
+                "events": [
+                    { "event_name": "demo.repo.poll", "allowed_delivery": ["poll"] },
+                    { "event_name": "demo.pr.poll", "allowed_delivery": ["poll"] }
+                ],
+                "tools": []
+            }]
+        }),
+    );
+
+    // Uses REAL UxcEventServerFactory (`uxc_mcp::McpClient`) over real stdio — NO test double!
+    let host = build_host(home.path());
+
+    let mut bindings = Vec::new();
+    for i in 0..10u64 {
+        let event_name = if i % 2 == 0 {
+            "demo.repo.poll"
+        } else {
+            "demo.pr.poll"
+        };
+        let mut args = Map::new();
+        args.insert("item".to_owned(), json!(i));
+        let init_cursor = format!("init-{i}");
+        let binding = insert_persisted_binding(
+            &host,
+            "default",
+            "poll-srv",
+            event_name,
+            "poll",
+            args,
+            Some(&init_cursor),
+        )
+        .await;
+        // Verify mutual exclusion: this standard poll-only server must NOT be admitted by legacy shared_poll!
+        assert!(
+            super::super::replayable_stream::admit(&host, &binding).is_none(),
+            "poll-only controlled server must run on McpServerHost, not legacy shared_poll"
+        );
+        bindings.push(binding);
+    }
+
+    // Launch all 10 bindings concurrently through the real RuntimeHost subscription worker path.
+    let mut cancels = Vec::new();
+    let mut handles = Vec::new();
+    for binding in &bindings {
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(super::super::run_subscription_worker(
+            host.clone(),
+            binding.clone(),
+            cancel.clone(),
+        ));
+        cancels.push(cancel);
+        handles.push(handle);
+    }
+
+    // Wait for all 10 bindings to complete one independent poll page and commit their own cursors.
+    wait_until_async(Duration::from_secs(15), || {
+        let host = host.clone();
+        let bids: Vec<String> = bindings.iter().map(|b| b.spec.binding_id.clone()).collect();
+        async move {
+            for (idx, bid) in bids.iter().enumerate() {
+                if get_binding(&host, "default", bid)
+                    .await
+                    .remote_checkpoint
+                    .as_deref()
+                    != Some(format!("next-{idx}").as_str())
+                {
+                    return false;
+                }
+            }
+            true
+        }
+    })
+    .await;
+
+    // Inspect real subprocess JSONL log: 1 process, 1 connection, 10 independent events/poll, 0 streams!
+    let log_raw = std::fs::read_to_string(&log_path).unwrap();
+    let records: Vec<Value> = log_raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    let pids: std::collections::BTreeSet<i64> =
+        records.iter().filter_map(|r| r["pid"].as_i64()).collect();
+    let poll_records: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["method"] == "events/poll")
+        .collect();
+    let stream_records: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["method"] == "events/stream")
+        .collect();
+    let handshake_records: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["method"] == "initialize" || r["method"] == "server/discover")
+        .collect();
+
+    assert_eq!(
+        pids.len(),
+        1,
+        "10 same-boundary Poll bindings must share 1 process"
+    );
+    assert_eq!(
+        handshake_records.len(),
+        1,
+        "10 concurrent Poll bindings must share 1 connection/handshake"
+    );
+    assert_eq!(
+        poll_records.len(),
+        10,
+        "10 bindings must issue 10 independent events/poll requests without coalescing"
+    );
+    assert_eq!(
+        stream_records.len(),
+        0,
+        "Poll-only server must open 0 events/stream streams"
+    );
+
+    // Verify each binding sent its OWN distinct initial cursor (`init-i`) and committed 1 independent entry.
+    for (idx, binding) in bindings.iter().enumerate() {
+        let matching: Vec<&&Value> = poll_records
+            .iter()
+            .filter(|r| r["item"] == json!(idx as u64))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(
+            matching[0]["cursor"].as_str(),
+            Some(format!("init-{idx}").as_str())
+        );
+        assert_eq!(
+            entry_count(&host, "default", &binding.spec.binding_id).await,
+            1
+        );
+    }
+
+    let snap = host.inner.mcp_host.server_host.snapshot();
+    assert_eq!(snap.active_instances.len(), 1);
+    assert_eq!(snap.active_instances[0].ref_count, 10);
+    assert_eq!(snap.total_connects, 1);
+    assert_eq!(snap.total_closes, 0);
+    assert!(!snap.active_instances[0].short_id.contains("poll-secret"));
+
+    // Cancel binding #0: peers #1..#9 remain attached on the same live process/connection.
+    cancels[0].cancel();
+    handles.remove(0).await.unwrap();
+    let snap_after_one = host.inner.mcp_host.server_host.snapshot();
+    assert_eq!(snap_after_one.active_instances.len(), 1);
+    assert_eq!(snap_after_one.active_instances[0].ref_count, 9);
+    assert_eq!(snap_after_one.total_closes, 0);
+
+    // Cancel remaining 9 bindings: last cancel cleanly releases and closes the subprocess!
+    for cancel in cancels.iter().skip(1) {
+        cancel.cancel();
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    let snap_final = host.inner.mcp_host.server_host.snapshot();
+    assert!(snap_final.active_instances.is_empty());
+    assert_eq!(snap_final.total_connects, 1);
+    assert_eq!(snap_final.total_closes, 1);
+    assert!(host.mcp_list_sessions().await.is_empty());
+}
+
+#[tokio::test]
+async fn hosted_poll_late_response_after_revocation_and_rotation_fenced_and_crash_recovers_independent_cursors(
+) {
+    // Part A: Grant revocation while `events/poll` is in flight fences the late response!
+    {
+        let home = tempdir().unwrap();
+        write_credentials(home.path(), &[("cred-p", "secret-poll-v1")]);
+        write_config(
+            home.path(),
+            json!({
+                "instances": {
+                    "gh-poll": {
+                        "enabled": true,
+                        "transport": "stdio",
+                        "program": "fake-poll-mcp",
+                        "credential_profile": "cred-p",
+                        "env": { "TOKEN": "{{secret}}" },
+                        "min_poll_interval_ms": 50
+                    }
+                },
+                "bindings": [{
+                    "agent_id": "default",
+                    "connector_id": "gh-poll",
+                    "events": [{ "event_name": "demo.poll", "allowed_delivery": ["poll"] }],
+                    "tools": []
+                }]
+            }),
+        );
+        let host = build_host(home.path());
+        let fake_state = FakeServerState::new(vec![descriptor("demo.poll", &["poll"], None)]);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        fake_state.lock().unwrap().poll_barrier = Some(Arc::new(PollBarrier {
+            target_event: "demo.poll".to_owned(),
+            entered: entered.clone(),
+            release: release.clone(),
+            armed: AtomicBool::new(true),
+        }));
+        host.inner.mcp_host.server_host.configure_for_test(
+            FakeMultiplexedFactory::new(fake_state.clone()),
+            fast_tuning(8),
+        );
+
+        let binding = insert_persisted_binding(
+            &host,
+            "default",
+            "gh-poll",
+            "demo.poll",
+            "poll",
+            Map::new(),
+            Some("poll-c1"),
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(super::super::run_subscription_worker(
+            host.clone(),
+            binding.clone(),
+            cancel.clone(),
+        ));
+
+        // Wait until `events/poll` is in flight inside the server, then revoke grant!
+        entered.notified().await;
+        write_config(
+            home.path(),
+            json!({
+                "instances": {
+                    "gh-poll": {
+                        "enabled": true,
+                        "transport": "stdio",
+                        "program": "fake-poll-mcp",
+                        "credential_profile": "cred-p",
+                        "env": { "TOKEN": "{{secret}}" },
+                        "min_poll_interval_ms": 50
+                    }
+                },
+                "bindings": []
+            }),
+        );
+        release.notify_waiters();
+        worker.await.unwrap();
+
+        let after = get_binding(&host, "default", &binding.spec.binding_id).await;
+        assert_eq!(after.spec.status, BindingStatus::Paused);
+        assert_eq!(
+            after.stop_reason,
+            Some(BindingStopReason::AuthorizationRevoked)
+        );
+        assert_eq!(
+            after.remote_checkpoint.as_deref(),
+            Some("poll-c1"),
+            "late poll response after revocation must not advance cursor"
+        );
+        assert_eq!(
+            entry_count(&host, "default", &binding.spec.binding_id).await,
+            0,
+            "late poll response after revocation must not enter inbox"
+        );
+        assert_eq!(fake_state.lock().unwrap().opened_streams.len(), 0);
+    }
+
+    // Part B: Credential rotation during in-flight poll fences stale page & rebinds cleanly;
+    //         shared ConnectionLost triggers unified reconnect & independent cursor recovery!
+    {
+        let home = tempdir().unwrap();
+        write_credentials(home.path(), &[("cred-p", "secret-poll-v1")]);
+        write_config(
+            home.path(),
+            json!({
+                "instances": {
+                    "gh-poll": {
+                        "enabled": true,
+                        "transport": "stdio",
+                        "program": "fake-poll-mcp",
+                        "credential_profile": "cred-p",
+                        "env": { "TOKEN": "{{secret}}" },
+                        "min_poll_interval_ms": 60000
+                    }
+                },
+                "bindings": [{
+                    "agent_id": "default",
+                    "connector_id": "gh-poll",
+                    "events": [{ "event_name": "demo.poll", "allowed_delivery": ["poll"] }],
+                    "tools": []
+                }]
+            }),
+        );
+        let host = build_host(home.path());
+        let fake_state = FakeServerState::new(vec![descriptor("demo.poll", &["poll"], None)]);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        fake_state.lock().unwrap().poll_barrier = Some(Arc::new(PollBarrier {
+            target_event: "demo.poll".to_owned(),
+            entered: entered.clone(),
+            release: release.clone(),
+            armed: AtomicBool::new(true),
+        }));
+        host.inner.mcp_host.server_host.configure_for_test(
+            FakeMultiplexedFactory::new(fake_state.clone()),
+            fast_tuning(8),
+        );
+
+        let binding = insert_persisted_binding(
+            &host,
+            "default",
+            "gh-poll",
+            "demo.poll",
+            "poll",
+            Map::new(),
+            Some("rot-p1"),
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(super::super::run_subscription_worker(
+            host.clone(),
+            binding.clone(),
+            cancel.clone(),
+        ));
+
+        // Rotate credential while poll #1 is in flight -> poll #1 response must be fenced,
+        // old instance closed, new instance connected (`connect_count == 2`) and polls from `rot-p1`!
+        entered.notified().await;
+        write_credentials(home.path(), &[("cred-p", "secret-poll-v2")]);
+        release.notify_waiters();
+
+        wait_until_async(Duration::from_secs(5), || {
+            let host = host.clone();
+            let bid = binding.spec.binding_id.clone();
+            async move {
+                get_binding(&host, "default", &bid)
+                    .await
+                    .remote_checkpoint
+                    .as_deref()
+                    == Some("poll-next-rot-p1")
+            }
+        })
+        .await;
+        {
+            let guard = fake_state.lock().unwrap();
+            assert_eq!(guard.connect_count, 2);
+            assert_eq!(guard.close_count, 1);
+            assert_eq!(guard.poll_calls.len(), 2);
+            assert_eq!(guard.poll_calls[0].conn_id, 1);
+            assert_eq!(guard.poll_calls[1].conn_id, 2);
+            assert_eq!(guard.poll_calls[1].cursor.as_deref(), Some("rot-p1"));
+            assert_eq!(guard.opened_streams.len(), 0);
+        }
+        assert_eq!(
+            entry_count(&host, "default", &binding.spec.binding_id).await,
+            1
+        );
+
+        cancel.cancel();
+        worker.await.unwrap();
+        assert_eq!(fake_state.lock().unwrap().close_count, 2);
+    }
 }
