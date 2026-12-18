@@ -90,7 +90,7 @@ pub(crate) fn record_force_delete_recovery_decision_tx(
         return Ok(());
     };
     let mut decisions: Vec<ForceDeleteRecoveryDecisionSummary> =
-        serde_json::from_str(&raw).unwrap_or_default();
+        serde_json::from_str(&raw).context("decoding force-delete recovery decisions")?;
     decisions.push(decision);
     tx.execute(
         "UPDATE agent_force_delete_audits
@@ -135,16 +135,21 @@ impl RuntimeHost {
         let agent = &identity.agent_id;
         let job = db.transaction(|tx| exact_job(tx, agent, deletion_id))?;
 
-        // Idempotent replay for the exact same (incarnation, deletion_id, root).
+        // Idempotent replay for the exact same (incarnation, deletion_id, root),
+        // only while the decision is still active (already consumed or job is
+        // actively Pending/Running/Completed, never silently re-returning a
+        // re-parked NeedsAttention job with an unconsumed receipt).
         if let Some(previous) = &job.workspace_conflict_resolution {
-            if previous.incarnation == incarnation
-                && previous.execution_root_id == execution_root_id
-                && previous.invalidated_at.is_none()
-            {
-                let report = db.transaction(|tx| cleanup_summary(tx, &job))?;
-                return Ok((job, report));
-            }
-            if previous.invalidated_at.is_none() {
+            let receipt_active = previous.invalidated_at.is_none()
+                && (previous.consumed_at.is_some()
+                    || job.status != AgentDeletionStatus::NeedsAttention);
+            if receipt_active {
+                if previous.incarnation == incarnation
+                    && previous.execution_root_id == execution_root_id
+                {
+                    let report = db.transaction(|tx| cleanup_summary(tx, &job))?;
+                    return Ok((job, report));
+                }
                 bail!(
                     "conflicting previous retained-conflict decision recorded for root {}; inspect job {} before retrying",
                     previous.execution_root_id,
@@ -159,6 +164,19 @@ impl RuntimeHost {
                 && job.failure_kind == Some(AgentDeletionFailureKind::TerminalInvariant)
                 && job.required_input == Some(AgentDeletionRequiredInput::OwnershipResolution),
             "requires a Workspace ownership stop in needs_attention/terminal_invariant/ownership_resolution"
+        );
+        let Some(active_conflict) = &job.workspace_conflict else {
+            bail!(
+                "job {} is not parked on a root registration conflict (workspace_conflict diagnostic is absent); \
+                 use the matching workspace recovery action (such as quarantine-worktree or resume-workspace) instead of retain-conflicting-root",
+                job.deletion_id
+            );
+        };
+        ensure!(
+            active_conflict.execution_root_id.as_deref() == Some(execution_root_id),
+            "requested execution_root_id {execution_root_id} does not match the active workspace conflict root ({:?}) for job {}",
+            active_conflict.execution_root_id,
+            job.deletion_id
         );
         ensure!(
             identity.status == AgentRegistryStatus::Deleting

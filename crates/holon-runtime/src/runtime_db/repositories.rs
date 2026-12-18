@@ -2919,6 +2919,9 @@ impl AgentDeletionRepository<'_> {
                     timestamp(now),
                 ],
             )?;
+            if updated == 1 {
+                sync_force_delete_audit_job_state_tx(tx, job)?;
+            }
             Ok(updated == 1)
         })
     }
@@ -3146,6 +3149,18 @@ impl AgentDeletionRepository<'_> {
                         |row| row.get(0),
                     )
                     .optional()?
+                    .or_else(|| {
+                        connection
+                            .query_row(
+                                "SELECT COALESCE(json_extract(payload_json, '$.incarnation'), 1)
+                                 FROM agent_identities WHERE agent_id = ?1",
+                                [&job.agent_id],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                    })
                     .unwrap_or(1);
                 (
                     job.agent_id.clone(),

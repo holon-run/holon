@@ -379,7 +379,11 @@ pub fn upsert_execution_root_entry_tx(
     if record.removed_at.is_none() {
         crate::reclamation::ensure_root_admission_tx(tx, &record.execution_root_id)?;
         if let Some(worktree) = &record.worktree {
-            crate::reclamation::ensure_tree_admission_tx(tx, worktree)?;
+            crate::reclamation::ensure_tree_admission_for_root_tx(
+                tx,
+                Some(&record.execution_root_id),
+                worktree,
+            )?;
         }
     }
     upsert_execution_root_entry_unchecked_tx(tx, record)

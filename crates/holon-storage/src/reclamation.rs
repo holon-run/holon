@@ -54,14 +54,7 @@ pub fn ensure_work_admission_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<
     Ok(())
 }
 
-pub(crate) fn ensure_tree_admission_tx(
-    tx: &Transaction<'_>,
-    tree: &holon_domain::WorktreeArtifactMetadata,
-) -> Result<()> {
-    ensure_tree_admission_for_root_tx(tx, None, tree)
-}
-
-fn ensure_tree_admission_for_root_tx(
+pub(crate) fn ensure_tree_admission_for_root_tx(
     tx: &Transaction<'_>,
     root_id: Option<&str>,
     tree: &holon_domain::WorktreeArtifactMetadata,
@@ -70,9 +63,11 @@ fn ensure_tree_admission_for_root_tx(
         let isolated_for_root = if let Some(root_id) = root_id {
             tx.query_row(
                 "SELECT EXISTS(
-                    SELECT 1 FROM deletion_handoffs h
+                    SELECT 1 FROM agent_deletion_jobs j
+                    JOIN deletion_handoffs h ON h.deletion_id = j.deletion_id
                     JOIN deletion_resources r USING(deletion_id, incarnation)
-                    WHERE h.agent_id = ?1
+                    WHERE j.agent_id = ?1
+                      AND h.agent_id = ?1
                       AND h.handed_off_at IS NOT NULL
                       AND r.execution_root_id = ?2
                       AND r.status = 'retained'

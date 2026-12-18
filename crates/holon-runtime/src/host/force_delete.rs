@@ -227,7 +227,9 @@ impl RuntimeHost {
                 scope_token,
             } => {
                 let mut execution_blockers = Vec::new();
-                let target_live = match self.try_get_loaded_runtime(&target.identity.agent_id).await
+                let target_live = match self
+                    .loaded_runtime_for_force_delete(&target.identity.agent_id)
+                    .await
                 {
                     Some(rt) => rt.peek_force_delete_live_execution().await,
                     None => None,
@@ -237,7 +239,9 @@ impl RuntimeHost {
                     target_live.as_ref(),
                 ));
                 for desc in &affected_descendants {
-                    let desc_live = match self.try_get_loaded_runtime(&desc.identity.agent_id).await
+                    let desc_live = match self
+                        .loaded_runtime_for_force_delete(&desc.identity.agent_id)
+                        .await
                     {
                         Some(rt) => rt.peek_force_delete_live_execution().await,
                         None => None,
@@ -463,10 +467,10 @@ impl RuntimeHost {
             bootstrap_guards.push(lock.lock_owned().await);
         }
 
-        // Re-check if any new cascaded descendant appeared before locking; if so,
-        // reject cleanly and require re-preview so locks always cover 100% of scope.
+        // Re-check if any cascaded descendant appeared or reincarnated before locking;
+        // if so, reject cleanly and require re-preview so locks always cover 100% of scope.
         if options.cascade_supervised_children {
-            let latest_ids: Vec<String> = self
+            let latest_scopes: Vec<(String, u64)> = self
                 .runtime_db()
                 .with_read(|connection| {
                     let tx = connection.unchecked_transaction()?;
@@ -479,25 +483,27 @@ impl RuntimeHost {
                         options.archive,
                         Utc::now(),
                     )?;
-                    let mut ids = vec![agent_id.to_owned()];
+                    let mut scopes = vec![(agent_id.to_owned(), options.expected_incarnation)];
                     if let ForceDeleteTargetEvaluation::Evaluated {
                         affected_descendants,
                         ..
                     } = eval
                     {
                         for desc in affected_descendants {
-                            ids.push(desc.identity.agent_id);
+                            scopes.push((desc.identity.agent_id, desc.identity.incarnation));
                         }
                     }
-                    ids.sort();
-                    ids.dedup();
-                    Ok(ids)
+                    scopes.sort();
+                    scopes.dedup();
+                    Ok(scopes)
                 })
                 .map_err(PublicAgentError::Runtime)?;
-            let locked_ids: Vec<String> = scope_ids.iter().map(|(id, _)| id.clone()).collect();
-            if latest_ids != locked_ids {
+            let mut locked_scopes = scope_ids.clone();
+            locked_scopes.sort();
+            locked_scopes.dedup();
+            if latest_scopes != locked_scopes {
                 return Err(forbidden(
-                    "force_delete_scope_changed: supervised descendant set changed before admission lock completed; re-run --force --dry-run and confirm again".into(),
+                    "force_delete_scope_changed: supervised descendant set or incarnation changed before admission lock completed; re-run --force --dry-run and confirm again".into(),
                 ));
             }
         }
@@ -537,7 +543,7 @@ impl RuntimeHost {
 
         let mut loaded_runtimes = Vec::new();
         for (id, _) in &scope_ids {
-            if let Some(runtime) = self.try_get_loaded_runtime(id).await {
+            if let Some(runtime) = self.loaded_runtime_for_force_delete(id).await {
                 loaded_runtimes.push((id.clone(), runtime));
             }
         }
@@ -695,6 +701,15 @@ impl RuntimeHost {
             self.notify_deletion_coordinator();
         }
         Ok((target_identity, target_job, created))
+    }
+
+    async fn loaded_runtime_for_force_delete(&self, agent_id: &str) -> Option<RuntimeHandle> {
+        let registry = self.inner.runtimes.read().await;
+        registry
+            .agents
+            .get(agent_id)
+            .filter(|entry| !entry.task.is_finished())
+            .map(|entry| entry.runtime.clone())
     }
 
     /// Read a durable deletion record (including `agent_force_delete_requested`

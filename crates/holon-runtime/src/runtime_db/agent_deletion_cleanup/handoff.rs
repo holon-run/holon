@@ -87,8 +87,10 @@ impl DecodedRootCandidate {
                 .registered_by_incarnation
                 .is_some_and(|prior| prior < incarnation);
         }
-        !attached_workspaces.contains(&self.root.workspace_id)
-            && !attached_workspaces.contains(&self.raw.col_workspace_id)
+        self.raw.col_root_kind != "git_worktree_root"
+            && self.root.worktree.is_none()
+            && self.raw.col_workspace_id == self.root.workspace_id
+            && !attached_workspaces.contains(&self.root.workspace_id)
     }
 }
 
@@ -533,10 +535,17 @@ pub(crate) fn plan_handoff_tx(
 
     // Pass 2: Fixpoint association expansion across column ID, payload ID
     // (including cross-references), registrar & incarnation, authorization,
-    // active projections, occupancies, session path, and candidate set.
+    // active projections, occupancies (including current-incarnation released
+    // occupancies), session path, and candidate set.
     let mut associated_ids: BTreeSet<String> = candidates
         .iter()
         .chain(active_projection_root_ids.iter())
+        .chain(
+            occupancy_evidence
+                .iter()
+                .filter(|occ| occ.acquired_at >= identity.created_at)
+                .map(|occ| &occ.execution_root_id),
+        )
         .cloned()
         .collect();
     loop {

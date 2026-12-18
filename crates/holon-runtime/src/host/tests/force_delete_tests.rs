@@ -633,6 +633,30 @@ async fn force_delete_default_archive_failure_recovery_and_dirty_worktree_preser
         .await
         .unwrap();
     assert_eq!(retried.status, AgentDeletionStatus::Pending);
+    // Identical retry-archive replay is idempotent.
+    let (_, retried_again, _) = host
+        .resolve_agent_deletion(
+            &child.agent_id,
+            AgentDeletionResolution::RetryArchive {
+                incarnation: child.incarnation,
+                deletion_id: job.deletion_id.clone(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried_again.deletion_id, retried.deletion_id);
+    // Audit disposition summary stores only the logical archive artifact name,
+    // never a host absolute filesystem path.
+    let audit_archive = retried
+        .force_delete_audit
+        .as_ref()
+        .and_then(|a| a.disposition_summary.archive_path.as_ref())
+        .expect("archive artifact name in audit");
+    assert!(
+        !audit_archive.is_absolute(),
+        "audit must not expose host absolute path: {audit_archive:?}"
+    );
     host.execute_deletion_job(retried).await.unwrap();
 
     // Sealed archive now exists and AgentHome is removed; dirty worktree stays on disk!
@@ -778,10 +802,40 @@ async fn force_delete_refuses_active_command_and_stale_run_without_partial_delet
         .await
         .is_err());
 
-    // After reconciling exit evidence, retry succeeds cleanly!
-    stale_state.status = AgentStatus::Stopped;
+    // After reconciling exit evidence, verify preview/commit parity on resource refresh busy!
+    stale_state.status = AgentStatus::Asleep;
     stale_state.current_run_id = None;
     db.agent_states().upsert_for_fixture(&stale_state).unwrap();
+    {
+        let loaded = host.get_operator_agent(&child.agent_id).await.unwrap();
+        loaded.wait_for_bootstrap().await.unwrap();
+        let _refresh_guard = loaded.hold_resource_refresh_for_test().await.unwrap();
+        let preview_busy = host
+            .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), true, true)
+            .await
+            .unwrap();
+        assert!(
+            !preview_busy.eligible,
+            "preview must report resource_refresh_exit_pending consistently with commit"
+        );
+        assert_eq!(preview_busy.verdict, "blocked_active_execution");
+        let commit_busy = host
+            .begin_force_delete_agent(
+                &child.agent_id,
+                force_opts(child.incarnation, "blocked by resource refresh", true, None),
+            )
+            .await
+            .expect_err("commit must also block while resource refresh is held");
+        assert!(
+            commit_busy
+                .to_string()
+                .contains("resource_refresh_exit_pending")
+                || commit_busy
+                    .to_string()
+                    .contains("force_delete_active_execution"),
+            "{commit_busy}"
+        );
+    }
 
     let preview_ready = host
         .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), true, true)
@@ -900,11 +954,25 @@ async fn force_delete_atomic_audit_rollback_replay_restart_policy_conflict_and_g
         safe_job.deletion_id
     );
 
-    // 3. Normal force delete succeeds, and identical replay returns the SAME job idempotently.
+    // 3. Preview + Normal force delete succeeds, and identical replay returns the SAME job idempotently.
+    let preview_inc1 = host
+        .preview_force_delete_agent(&child.agent_id, Some(child.incarnation), false, true)
+        .await
+        .unwrap();
+    assert!(preview_inc1.eligible);
+    let old_inc1_token = preview_inc1
+        .confirmation_token
+        .clone()
+        .expect("incarnation 1 confirmation token");
     let (_, job_1, created_1) = host
         .begin_force_delete_agent(
             &child.agent_id,
-            force_opts(child.incarnation, "legit force delete", false, None),
+            force_opts(
+                child.incarnation,
+                "legit force delete",
+                false,
+                Some(old_inc1_token.clone()),
+            ),
         )
         .await
         .unwrap();
@@ -912,25 +980,35 @@ async fn force_delete_atomic_audit_rollback_replay_restart_policy_conflict_and_g
     let (_, job_2, created_2) = host
         .begin_force_delete_agent(
             &child.agent_id,
-            force_opts(child.incarnation, "legit force delete", false, None),
+            force_opts(
+                child.incarnation,
+                "legit force delete",
+                false,
+                Some(old_inc1_token.clone()),
+            ),
         )
         .await
         .unwrap();
     assert!(!created_2);
     assert_eq!(job_2.deletion_id, job_1.deletion_id);
 
-    // 4. Restart resumes incomplete job and drives it to completion.
+    // 4. Restart spawns the real daemon deletion coordinator and automatically drives
+    //    the incomplete job to completion without manual execute_deletion_job calls.
     let config = (*host.config()).clone();
     host.shutdown().await.unwrap();
     let restarted =
         RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
-    let resumed_job = restarted
-        .runtime_db()
-        .agent_deletions()
-        .latest_for_agent(&child.agent_id)
-        .unwrap()
-        .unwrap();
-    restarted.execute_deletion_job(resumed_job).await.unwrap();
+    restarted.spawn_daemon_deletion_coordinator();
+    for _ in 0..100 {
+        if restarted
+            .operator_agent_deletion_record(&job_1.deletion_id)
+            .unwrap()
+            .is_some_and(|r| r.status == AgentDeletionStatus::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert_eq!(
         restarted
             .agent_identity_record(&child.agent_id)
@@ -978,6 +1056,7 @@ async fn force_delete_atomic_audit_rollback_replay_restart_policy_conflict_and_g
                 fresh.revision = old.revision + 1;
                 fresh.status = AgentRegistryStatus::Active;
                 fresh.deleted_at = None;
+                fresh.delegated_from_task_id = Some("task:recreated".into());
                 fresh.created_at = Utc::now();
                 fresh.updated_at = fresh.created_at;
                 let bootstrap = crate::types::AgentBootstrapRecord::new(
@@ -1016,6 +1095,28 @@ async fn force_delete_atomic_audit_rollback_replay_restart_policy_conflict_and_g
             .to_string()
             .contains("force_delete_stale_incarnation"),
         "{stale_err}"
+    );
+    // Passing incarnation 1's confirmation_token even with expected_incarnation=2 MUST also fail!
+    let stale_token_err = restarted
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(
+                2,
+                "reuse old token on incarnation 2",
+                false,
+                Some(old_inc1_token),
+            ),
+        )
+        .await
+        .expect_err("recreated incarnation 2 must reject incarnation 1 confirmation_token");
+    assert!(
+        stale_token_err
+            .to_string()
+            .contains("force_delete_scope_changed")
+            || stale_token_err
+                .to_string()
+                .contains("force_delete_stale_incarnation"),
+        "{stale_token_err}"
     );
     restarted.shutdown().await.unwrap();
     drop(home);
@@ -1226,100 +1327,98 @@ async fn force_delete_and_concurrent_wake_race_allows_only_one_winner() {
     let loaded = host.get_operator_agent(&child.agent_id).await.unwrap();
     loaded.wait_for_bootstrap().await.unwrap();
 
-    // Hold a barrier so wake/activation and force delete race concurrently.
+    // Part 1: Deterministic check — when a wake/run holds an execution admission
+    // lease on the runtime, force delete MUST refuse with zero partial fencing.
+    {
+        let _lease = loaded
+            .execution_admission_lease()
+            .expect("runtime open before force delete");
+        let err = host
+            .begin_force_delete_agent(
+                &child.agent_id,
+                force_opts(
+                    child.incarnation,
+                    "blocked while wake lease held",
+                    false,
+                    None,
+                ),
+            )
+            .await
+            .expect_err("force delete must refuse while execution admission lease is held");
+        assert!(
+            err.to_string().contains("force_delete_active_execution"),
+            "{err}"
+        );
+        assert_eq!(
+            host.agent_identity_record(&child.agent_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            AgentRegistryStatus::Active
+        );
+    }
+
+    // Part 2: Real concurrent race on the runtime's execution admission gate —
+    // wake holds its lease until force delete returns, so strictly ONE side wins
+    // (never (Ok, Ok)!).
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let host_del = host.clone();
     let id_del = child.agent_id.clone();
     let b_del = barrier.clone();
     let del_task = tokio::spawn(async move {
         b_del.wait().await;
-        host_del
+        let res = host_del
             .begin_force_delete_agent(
                 &id_del,
                 force_opts(child.incarnation, "concurrent wake race", false, None),
             )
-            .await
+            .await;
+        let _ = done_tx.send(());
+        res
     });
 
-    let host_wake = host.clone();
-    let id_wake = child.agent_id.clone();
+    let loaded_wake = loaded.clone();
     let b_wake = barrier.clone();
     let wake_task = tokio::spawn(async move {
         b_wake.wait().await;
-        // Attempt to admit a new message/wake directly into the runtime DB for the child.
-        let msg = MessageEnvelope::new(
-            &id_wake,
-            MessageKind::InternalFollowup,
-            MessageOrigin::System {
-                subsystem: "race_fixture".into(),
-            },
-            AuthorityClass::RuntimeInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "concurrent wake".into(),
-            },
-        );
-        host_wake.runtime_db().transaction(|tx| {
-            crate::runtime_db::reclamation::ensure_work_admission_tx(tx, &id_wake)?;
-            crate::runtime_db::repositories::upsert_queue_entry_tx(
-                tx,
-                &QueueEntryRecord {
-                    message_id: msg.id.clone(),
-                    agent_id: id_wake.clone(),
-                    priority: Priority::Normal,
-                    status: QueueEntryStatus::Queued,
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
-                },
-            )?;
-            Ok(())
-        })
+        let lease = loaded_wake.execution_admission_lease();
+        // Hold any acquired lease until force delete has finished its admission check!
+        let _ = done_rx.await;
+        lease.is_ok()
     });
 
-    let (del_res, wake_res) = tokio::join!(del_task, wake_task);
+    let (del_res, wake_won) = tokio::join!(del_task, wake_task);
     let del_res = del_res.unwrap();
-    let wake_res = wake_res.unwrap();
+    let wake_won = wake_won.unwrap();
 
-    // If force delete succeeded first, either wake was fenced (`Err`) OR wake landed
-    // BEFORE force delete committed, in which case force delete cleanly queued/aborted it
-    // without leaving any runnable runtime or orphan queue entry.
-    match (del_res, wake_res) {
-        (Ok((_, job, _)), Err(_)) => {
-            // Force delete won the fence; wake was rejected!
-            host.execute_deletion_job(job).await.unwrap();
-            assert_eq!(
-                host.agent_identity_record(&child.agent_id)
-                    .unwrap()
-                    .unwrap()
-                    .status,
-                AgentRegistryStatus::Deleted
-            );
-        }
-        (Ok((_, job, _)), Ok(())) => {
-            // Wake committed before force delete fenced; force delete then fenced &
-            // cancelled the queued input cleanly with zero resurrection.
-            host.execute_deletion_job(job).await.unwrap();
-            assert_eq!(
-                host.agent_identity_record(&child.agent_id)
-                    .unwrap()
-                    .unwrap()
-                    .status,
-                AgentRegistryStatus::Deleted
-            );
-            let remaining_queues: i64 = host
+    assert!(
+        del_res.is_ok() ^ wake_won,
+        "strictly one side may win the execution admission race: del_ok={} wake_won={wake_won}",
+        del_res.is_ok()
+    );
+
+    match (del_res, wake_won) {
+        (Ok((_, job, _)), false) => {
+            // Force delete won: runtime admission is closed and DB work admission is fenced.
+            assert!(loaded.execution_admission_lease().is_err());
+            assert!(host
                 .runtime_db()
-                .with_read(|c| {
-                    Ok(c.query_row(
-                        "SELECT COUNT(*) FROM queue_entries WHERE agent_id = ?1",
-                        [&child.agent_id],
-                        |r| r.get(0),
-                    )?)
+                .transaction(|tx| {
+                    crate::runtime_db::reclamation::ensure_work_admission_tx(tx, &child.agent_id)
                 })
-                .unwrap();
-            assert_eq!(remaining_queues, 0);
+                .is_err());
+            host.execute_deletion_job(job).await.unwrap();
+            assert_eq!(
+                host.agent_identity_record(&child.agent_id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                AgentRegistryStatus::Deleted
+            );
         }
-        (Err(_), Ok(())) => {
-            // Wake won; force delete refused with zero partial fencing.
+        (Err(_), true) => {
+            // Wake won: force delete refused with zero partial fencing.
             assert_eq!(
                 host.agent_identity_record(&child.agent_id)
                     .unwrap()
@@ -1327,10 +1426,14 @@ async fn force_delete_and_concurrent_wake_race_allows_only_one_winner() {
                     .status,
                 AgentRegistryStatus::Active
             );
+            assert!(host
+                .runtime_db()
+                .agent_deletions()
+                .latest_for_agent(&child.agent_id)
+                .unwrap()
+                .is_none());
         }
-        (Err(e1), Err(e2)) => {
-            panic!("both sides failed unexpectedly: del={e1}, wake={e2}");
-        }
+        _ => unreachable!("asserted strict XOR above"),
     }
     host.shutdown().await.unwrap();
 }

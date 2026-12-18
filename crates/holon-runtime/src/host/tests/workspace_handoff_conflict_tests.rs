@@ -551,6 +551,47 @@ async fn handoff_conflict_retain_conflicting_root_recovers_idempotently_and_pres
     })
     .expect("other holder must remain unblocked after conflict isolation");
 
+    // Blocking #3 verification: peer holder can still perform normal registration
+    // metadata writes (upsert_execution_root_entry_tx) AND explicit removal on the
+    // retained root even though deleted `target` remains in `authorized_agent_ids`!
+    let mut peer_updated_root: ExecutionRootEntry =
+        serde_json::from_str(&raw_before.1).expect("valid root payload");
+    peer_updated_root.removed_at = None;
+    peer_updated_root.worktree.as_mut().unwrap().branch = Some("peer-active-branch".into());
+    db.execution_root_entries()
+        .upsert(&peer_updated_root)
+        .expect(
+            "peer metadata update on retained root must not be blocked by deleted target fence",
+        );
+
+    // Conversely, trying to register a DIFFERENT root citing deleted `target` in
+    // authorized_agent_ids MUST still be blocked by target's deletion fence.
+    let mut unrelated_new_root = peer_updated_root.clone();
+    unrelated_new_root.execution_root_id = "brand-new-fenced-root".into();
+    unrelated_new_root.filesystem_path = PathBuf::from("/tmp/brand-new-fenced-wt");
+    let fence_err = db
+        .execution_root_entries()
+        .upsert(&unrelated_new_root)
+        .expect_err("exemption must be scoped strictly to the isolated retained root");
+    assert!(
+        fence_err.to_string().contains("agent_cleanup_fenced"),
+        "{fence_err}"
+    );
+
+    // Explicit removal on the retained root by peer also succeeds cleanly.
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE execution_root_entries SET removed_at = NULL WHERE execution_root_id = 'shared-conflict-root'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(db
+        .execution_root_entries()
+        .mark_removed("shared-conflict-root")
+        .unwrap());
+
     // Isolated resource is tracked as non-retryable retained.
     let resources = host
         .operator_deletion_resources(Some((&final_job.deletion_id, target.incarnation)))
@@ -724,6 +765,259 @@ async fn handoff_pre_upgrade_retrying_rejudges_and_preserves_registration_missin
     assert_eq!(
         crate::types::deletion_failure::classify_deletion_failure(&transient),
         crate::types::deletion_failure::DeletionFailureClass::Retryable
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_conflict_repark_invalidates_unconsumed_receipt_and_allows_recovery() {
+    let (_home, host) = test_host();
+    let target = retained_cleanup_fixture(&host, "repark-receipt-target");
+    let db = host.runtime_db();
+    let now_ts = Utc::now().to_rfc3339();
+
+    // Seed conflict root A and park the job on A.
+    seed_worktree_row(
+        db,
+        "conflict-root-a",
+        "conflict-root-a",
+        "ws-repark",
+        Path::new("/tmp/conflict-a"),
+        Some(&now_ts),
+        None,
+        Some((&target.agent_id, Some(target.incarnation))),
+        vec![target.agent_id.clone()],
+    );
+    let (_, job, _) = host
+        .begin_public_agent_deletion(&target.agent_id, false, "operator")
+        .await
+        .unwrap();
+    assert!(host.execute_deletion_job(job.clone()).await.is_err());
+    let parked_a = assert_parked_conflict_parity(
+        &host,
+        &target.agent_id,
+        "conflict-root-a",
+        "removed_at_mismatch",
+    );
+
+    // Approve retain-conflicting-root for A -> job returns to Pending with unconsumed receipt.
+    let decision_a = AgentDeletionResolution::RetainConflictingRoot {
+        incarnation: target.incarnation,
+        deletion_id: parked_a.deletion_id.clone(),
+        execution_root_id: "conflict-root-a".into(),
+    };
+    let (_, resumed_a, _) = host
+        .resolve_agent_deletion(
+            &target.agent_id,
+            decision_a.clone(),
+            "trusted_local_operator",
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed_a.status, AgentDeletionStatus::Pending);
+
+    // Before executing, a second associated conflict root B appears -> worker re-parks on B!
+    seed_worktree_row(
+        db,
+        "conflict-root-b",
+        "conflict-root-b",
+        "ws-repark",
+        Path::new("/tmp/conflict-b"),
+        Some(&now_ts),
+        None,
+        Some((&target.agent_id, Some(target.incarnation))),
+        vec![target.agent_id.clone()],
+    );
+    assert!(host.execute_deletion_job(resumed_a).await.is_err());
+    let reparked_b = assert_parked_conflict_parity(
+        &host,
+        &target.agent_id,
+        "conflict-root-b",
+        "removed_at_mismatch",
+    );
+    // Unconsumed receipt for A MUST have been invalidated on re-park (Blocking #1).
+    assert!(
+        reparked_b
+            .workspace_conflict_resolution
+            .as_ref()
+            .and_then(|r| r.invalidated_at)
+            .is_some(),
+        "re-parked job must invalidate unconsumed prior conflict receipt"
+    );
+
+    // Replaying A MUST NOT silently return a stuck NeedsAttention job; it must reject
+    // because the active stop is now conflict-root-b.
+    let replay_a_err = host
+        .resolve_agent_deletion(&target.agent_id, decision_a, "trusted_local_operator")
+        .await
+        .expect_err("replaying stale root A after re-park on B must fail");
+    assert!(
+        replay_a_err.to_string().contains("conflict-root-b"),
+        "{replay_a_err}"
+    );
+
+    // While BOTH A and B remain conflicting, retaining only B must fail cleanly (multi-conflict).
+    let decision_b = AgentDeletionResolution::RetainConflictingRoot {
+        incarnation: target.incarnation,
+        deletion_id: reparked_b.deletion_id.clone(),
+        execution_root_id: "conflict-root-b".into(),
+    };
+    assert!(
+        host.resolve_agent_deletion(
+            &target.agent_id,
+            decision_b.clone(),
+            "trusted_local_operator"
+        )
+        .await
+        .is_err(),
+        "cannot isolate only B while A is still an unresolved conflict"
+    );
+
+    // Fix A externally so ONLY B remains conflicting; then retain-conflicting-root
+    // on B succeeds and completes the job cleanly!
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM execution_root_entries WHERE execution_root_id = 'conflict-root-a'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let (_, resumed_b, _) = host
+        .resolve_agent_deletion(&target.agent_id, decision_b, "trusted_local_operator")
+        .await
+        .unwrap();
+    assert_eq!(resumed_b.status, AgentDeletionStatus::Pending);
+    host.execute_deletion_job(resumed_b).await.unwrap();
+    assert_eq!(
+        host.operator_agent_deletion_status(&target.agent_id)
+            .unwrap()
+            .1
+            .unwrap()
+            .status,
+        AgentDeletionStatus::Completed
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_conflict_retain_rejects_non_conflict_park_healthy_root_and_bad_incarnation() {
+    let (_home, host) = test_host();
+    let target = retained_cleanup_fixture(&host, "non-conflict-park-target");
+    let db = host.runtime_db();
+    let now_ts = Utc::now().to_rfc3339();
+
+    // Seed both a healthy root and an anomalous root.
+    seed_worktree_row(
+        db,
+        "healthy-root-1",
+        "healthy-root-1",
+        "ws-clean",
+        Path::new("/tmp/healthy-root-1"),
+        None,
+        None,
+        Some((&target.agent_id, Some(target.incarnation))),
+        vec![target.agent_id.clone()],
+    );
+    seed_worktree_row(
+        db,
+        "bystander-conflict-root",
+        "bystander-conflict-root",
+        "ws-clean",
+        Path::new("/tmp/bystander-conflict"),
+        Some(&now_ts),
+        None,
+        Some((&target.agent_id, Some(target.incarnation))),
+        vec![target.agent_id.clone()],
+    );
+
+    let (_, mut job, _) = host
+        .begin_public_agent_deletion(&target.agent_id, false, "operator")
+        .await
+        .unwrap();
+    crate::runtime_db::agent_deletion_cleanup::settle_execution(
+        db,
+        &target.agent_id,
+        target.incarnation,
+        Utc::now(),
+    )
+    .unwrap();
+    // Simulate a non-conflict Workspace park (e.g. consume_workspace_resume failure):
+    // NeedsAttention + TerminalInvariant + OwnershipResolution, but workspace_conflict = None!
+    job.phase = AgentDeletionPhase::Workspace;
+    job.park_for_attention(
+        AgentDeletionFailureKind::TerminalInvariant,
+        "resume-workspace evidence failed".into(),
+        Utc::now(),
+    );
+    job.required_input = Some(AgentDeletionRequiredInput::OwnershipResolution);
+    job.workspace_conflict = None;
+    db.agent_deletions().update(&job).unwrap();
+
+    // Blocking #2: retain-conflicting-root MUST NOT bypass a non-conflict Workspace park.
+    let err = host
+        .resolve_agent_deletion(
+            &target.agent_id,
+            AgentDeletionResolution::RetainConflictingRoot {
+                incarnation: target.incarnation,
+                deletion_id: job.deletion_id.clone(),
+                execution_root_id: "bystander-conflict-root".into(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .expect_err("must reject retain-conflicting-root when workspace_conflict is absent");
+    assert!(
+        err.to_string()
+            .contains("workspace_conflict diagnostic is absent"),
+        "{err}"
+    );
+
+    // Also test mismatched incarnation & healthy root rejection when workspace_conflict is set.
+    job.workspace_conflict = Some(crate::types::WorkspaceConflictDiagnostic {
+        conflict_type: "removed_at_mismatch".into(),
+        execution_root_id: Some("healthy-root-1".into()),
+        payload_execution_root_id: None,
+        next_step: "inspect".into(),
+    });
+    db.agent_deletions().update(&job).unwrap();
+
+    let bad_inc_err = host
+        .resolve_agent_deletion(
+            &target.agent_id,
+            AgentDeletionResolution::RetainConflictingRoot {
+                incarnation: target.incarnation + 99,
+                deletion_id: job.deletion_id.clone(),
+                execution_root_id: "healthy-root-1".into(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .expect_err("must reject mismatched incarnation");
+    assert!(
+        bad_inc_err.to_string().contains("scope")
+            || bad_inc_err.to_string().contains("incarnation"),
+        "{bad_inc_err}"
+    );
+
+    let healthy_err = host
+        .resolve_agent_deletion(
+            &target.agent_id,
+            AgentDeletionResolution::RetainConflictingRoot {
+                incarnation: target.incarnation,
+                deletion_id: job.deletion_id.clone(),
+                execution_root_id: "healthy-root-1".into(),
+            },
+            "trusted_local_operator",
+        )
+        .await
+        .expect_err("must reject healthy root");
+    assert!(
+        healthy_err.to_string().contains("cannot safely separate")
+            || healthy_err
+                .to_string()
+                .contains("not an active registration conflict"),
+        "{healthy_err}"
     );
     host.shutdown().await.unwrap();
 }

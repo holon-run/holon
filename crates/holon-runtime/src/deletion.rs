@@ -1316,18 +1316,19 @@ impl RuntimeHost {
                         error = %error_msg,
                         "deletion phase failed"
                     );
-                    if *phase == AgentDeletionPhase::Workspace {
-                        if let Some(conflict) =
-                            crate::types::deletion_failure::workspace_conflict_diagnostic(&err)
-                        {
-                            if conflict.conflict_type == "conflict_resolution_evidence_changed" {
-                                if let Some(receipt) = &mut job.workspace_conflict_resolution {
-                                    receipt.invalidated_at = Some(Utc::now());
-                                }
+                    let now = Utc::now();
+                    if *phase == AgentDeletionPhase::Workspace
+                        && (crate::types::deletion_failure::is_ownership_unresolved(&err)
+                            || crate::types::deletion_failure::workspace_conflict_diagnostic(&err)
+                                .is_some())
+                    {
+                        if let Some(receipt) = &mut job.workspace_conflict_resolution {
+                            if receipt.consumed_at.is_none() && receipt.invalidated_at.is_none() {
+                                receipt.invalidated_at = Some(now);
                             }
                         }
                     }
-                    settle_deletion_failure(&mut job, &err, error_msg, Utc::now())?;
+                    settle_deletion_failure(&mut job, &err, error_msg, now)?;
                     self.runtime_db().agent_deletions().update(&job)?;
                     if job.status == AgentDeletionStatus::NeedsAttention {
                         if let Ok(Some(identity)) = self.agent_identity_record(&agent_id) {

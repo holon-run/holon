@@ -86,6 +86,10 @@ impl Fixture {
                 revision: identity.revision,
                 created_at: identity.created_at,
                 updated_at: identity.updated_at,
+                supervisor_incarnation: Some(1),
+                child_incarnation: Some(identity.incarnation),
+                closed_at: None,
+                close_reason: None,
             }),
             durability: Some(AgentDurabilityRecord {
                 agent_id: child_id.into(),
@@ -287,7 +291,32 @@ async fn force_delete_http_and_cli_obey_5203_peer_parity_zero_side_effect_previe
             _ => unreachable!(),
         };
 
-        // Read-only preview MUST have zero side effects.
+        // Read-only preview MUST have zero side effects (snapshot before vs after).
+        let read_snapshot = || -> Result<(String, Option<String>, i64, i64, i64)> {
+            let conn = f.host.runtime_db().connection()?;
+            let id_payload: String = conn.query_row(
+                "SELECT payload_json FROM agent_identities WHERE agent_id = ?1",
+                [&child_id],
+                |r| r.get(0),
+            )?;
+            let st_payload: Option<String> = conn
+                .query_row(
+                    "SELECT payload_json FROM agent_states WHERE agent_id = ?1",
+                    [&child_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            let jobs: i64 =
+                conn.query_row("SELECT COUNT(*) FROM agent_deletion_jobs", [], |r| r.get(0))?;
+            let force_audits: i64 =
+                conn.query_row("SELECT COUNT(*) FROM agent_force_delete_audits", [], |r| {
+                    r.get(0)
+                })?;
+            let audit_events: i64 =
+                conn.query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0))?;
+            Ok((id_payload, st_payload, jobs, force_audits, audit_events))
+        };
+        let before_snapshot = read_snapshot()?;
         let (st, preview_resp) = f
             .send_delete(
                 Some(TOKEN),
@@ -302,6 +331,11 @@ async fn force_delete_http_and_cli_obey_5203_peer_parity_zero_side_effect_previe
             .as_str()
             .expect("confirmation_token")
             .to_owned();
+        let after_snapshot = read_snapshot()?;
+        assert_eq!(
+            after_snapshot, before_snapshot,
+            "dry_run preview must leave identity, state, jobs, and audit tables byte-identical"
+        );
         assert_eq!(
             f.db_identity_status(&child_id)?,
             AgentRegistryStatus::Active,

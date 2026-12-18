@@ -69,6 +69,9 @@ impl RuntimeHandle {
         {
             exiting_or_in_flight = Some("in_flight_admission");
         }
+        if exiting_or_in_flight.is_none() && self.quiesce_resource_refresh().is_err() {
+            exiting_or_in_flight = Some("resource_refresh_exit_pending");
+        }
 
         if run_id.is_some()
             || turn_id.is_some()

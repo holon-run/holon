@@ -1230,6 +1230,9 @@ fn fence_single_force_delete_tx(
 
     let commit_at = std::cmp::max(now, identity.updated_at + chrono::Duration::nanoseconds(1));
     let deletion_id = crate::ids::agent_deletion_id();
+    let archive_artifact_name = params
+        .archive_enabled
+        .then(|| PathBuf::from(format!("{deletion_id}.tar.gz")));
     let archive_path: Option<PathBuf> = params
         .archive_enabled
         .then(|| params.archive_root.join(format!("{deletion_id}.tar.gz")));
@@ -1248,7 +1251,7 @@ fn fence_single_force_delete_tx(
         cascade_descendants,
         disposition_summary: ForceDeleteDispositionSummary {
             archive_enabled: params.archive_enabled,
-            archive_path: archive_path.clone(),
+            archive_path: archive_artifact_name,
             pending_timers: facts.pending_work.active_timers,
             pending_timer_wakes: facts.pending_work.pending_timer_wakes,
             active_waits: facts.pending_work.active_waits,
