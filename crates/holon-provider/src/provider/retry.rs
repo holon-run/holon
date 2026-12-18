@@ -108,6 +108,35 @@ pub fn set_provider_transport_streaming(
     error
 }
 
+pub fn set_provider_transport_response_stream_started(
+    mut error: anyhow::Error,
+    started: bool,
+) -> anyhow::Error {
+    if let Some(transport_error) = error.downcast_mut::<ProviderTransportError>() {
+        if let Some(diagnostics) = transport_error.diagnostics.as_mut() {
+            diagnostics.response_stream_started = Some(started);
+        } else if started {
+            transport_error.diagnostics = Some(ProviderTransportDiagnostics {
+                stage: "streaming_response_body".to_string(),
+                streaming: Some(true),
+                response_stream_started: Some(true),
+                provider: None,
+                model_ref: None,
+                url: None,
+                status: transport_error.status,
+                reqwest: None,
+                context_budget: None,
+                http_trace: None,
+                quota_identity: None,
+                retry_after_not_before: None,
+                throttle: None,
+                source_chain: Vec::new(),
+            });
+        }
+    }
+    error
+}
+
 pub fn set_provider_transport_quota_identity(
     mut error: anyhow::Error,
     identity: super::ProviderQuotaIdentity,
@@ -756,6 +785,7 @@ pub fn classify_status_error_with_trace(
         Some(ProviderTransportDiagnostics {
             stage: stage.to_string(),
             streaming: None,
+            response_stream_started: Some(false),
             provider: provider.map(ToString::to_string),
             model_ref: model_ref.map(ToString::to_string),
             url: url.map(sanitize_transport_url),
@@ -1081,6 +1111,7 @@ pub fn invalid_response_error_with_trace(
         Some(ProviderTransportDiagnostics {
             stage: stage.to_string(),
             streaming: None,
+            response_stream_started: None,
             provider: Some(provider.to_string()),
             model_ref: model_ref.map(ToString::to_string),
             url: url.map(sanitize_transport_url),
@@ -1122,6 +1153,7 @@ pub fn retryable_invalid_response_error_with_trace(
         Some(ProviderTransportDiagnostics {
             stage: stage.to_string(),
             streaming: None,
+            response_stream_started: None,
             provider: Some(provider.to_string()),
             model_ref: model_ref.map(ToString::to_string),
             url: url.map(sanitize_transport_url),
@@ -1180,6 +1212,7 @@ pub fn empty_response_error_with_trace(
         Some(ProviderTransportDiagnostics {
             stage: stage.to_string(),
             streaming: None,
+            response_stream_started: None,
             provider: Some(provider.to_string()),
             model_ref: model_ref.map(ToString::to_string),
             url: url.map(sanitize_transport_url),
@@ -1216,6 +1249,7 @@ pub fn timeout_transport_error_with_trace(
         Some(ProviderTransportDiagnostics {
             stage: stage.to_string(),
             streaming: None,
+            response_stream_started: None,
             provider: Some(provider.to_string()),
             model_ref: model_ref.map(ToString::to_string),
             url: url.map(sanitize_transport_url),
@@ -1258,6 +1292,7 @@ fn reqwest_transport_diagnostics(
     ProviderTransportDiagnostics {
         stage: stage.to_string(),
         streaming: None,
+        response_stream_started: None,
         provider: Some(provider.to_string()),
         model_ref: model_ref.map(ToString::to_string),
         url: url

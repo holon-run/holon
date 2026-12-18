@@ -150,12 +150,13 @@ fn checkpoint_resume_round_carries_runtime_follow_up_prompt() {
         Some("runtime time: checkpoint")
     );
     assert_eq!(round.tool_calls.len(), 0);
-    assert_eq!(round.follow_up_user_texts.len(), 1);
-    assert!(round.follow_up_user_texts[0]
+    assert!(round.follow_up_user_texts.is_empty());
+    assert_eq!(round.runtime_control_texts.len(), 1);
+    assert!(round.runtime_control_texts[0]
         .contains("Continue from the checkpoint's next goal-aligned action now"));
-    assert!(round.follow_up_user_texts[0].contains("has not been delivered to the operator"));
-    assert!(round.follow_up_user_texts[0].contains("synthesize them"));
-    assert!(round.follow_up_user_texts[0].contains("Do not claim"));
+    assert!(round.runtime_control_texts[0].contains("has not been delivered to the operator"));
+    assert!(round.runtime_control_texts[0].contains("synthesize them"));
+    assert!(round.runtime_control_texts[0].contains("Do not claim"));
     assert!(round.estimated_tokens > 0);
 }
 
@@ -375,4 +376,163 @@ fn tool_result_invalidates_checkpoint_anchor_only_for_successful_state_mutations
             "case=non_state_tool:{tool_name}"
         );
     }
+}
+
+#[test]
+fn multi_round_compaction_drops_runtime_controls_while_preserving_real_follow_ups() {
+    let operator_interjection = "[Operator message received while this turn was in progress]\nPlease verify edge case B before finishing.";
+    let runtime_max_output_prompt =
+        "Output token limit hit. Continue exactly where you left off. Do not restart.";
+
+    let checkpoint_round = build_checkpoint_resume_round(
+        1,
+        "runtime time: r1".into(),
+        vec![ModelBlock::Text {
+            text: format!("Progress checkpoint: {}", "notes ".repeat(220)),
+        }],
+        vec!["Progress checkpoint".into()],
+    );
+    let mut mixed_round =
+        fixture_round_with_follow_up(2, &"investigation ".repeat(220), operator_interjection);
+    mixed_round.runtime_control_texts = vec![runtime_max_output_prompt.to_string()];
+    mixed_round.estimated_tokens = build_round_estimated_tokens_with_controls(
+        &mixed_round.assistant_blocks,
+        &mixed_round.tool_results,
+        &mixed_round.follow_up_user_texts,
+        &mixed_round.runtime_control_texts,
+    );
+    let tail_round_3 = fixture_round(3, &"exact tail three ".repeat(90));
+    let tail_round_4 = fixture_round(4, &"exact tail four ".repeat(90));
+    let rounds = vec![checkpoint_round, mixed_round, tail_round_3, tail_round_4];
+
+    let prompt_frame = fixture_prompt_frame();
+    let tail_tokens = estimate_round_tokens(&rounds[2]) + estimate_round_tokens(&rounds[3]);
+    let budget = estimate_prompt_frame_tokens(&prompt_frame)
+        + estimate_prompt_blocks_tokens(&prompt_frame.context_blocks)
+        + tail_tokens
+        + estimate_text_tokens(operator_interjection)
+        + 180
+        + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
+
+    let TurnLocalProjectionOutcome::Projection(projection) = build_turn_local_projection(
+        &prompt_frame,
+        &rounds,
+        &[],
+        &TurnLocalCheckpointAnchor::default(),
+        Some("req-multi".into()),
+        budget,
+        tail_tokens + 10,
+    ) else {
+        panic!("expected compacted projection");
+    };
+    let compaction = projection.compaction.expect("expected compaction stats");
+    assert!(
+        compaction.compacted_rounds >= 2,
+        "expected rounds 1 and 2 to be compacted, got compacted_rounds={}",
+        compaction.compacted_rounds
+    );
+
+    let all_user_texts: Vec<&str> = projection
+        .conversation
+        .iter()
+        .filter_map(|message| match message {
+            ConversationMessage::UserText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        all_user_texts.contains(&operator_interjection),
+        "real operator interjection must be preserved: {all_user_texts:?}"
+    );
+    assert!(
+        !all_user_texts
+            .iter()
+            .any(|text| text.contains(CHECKPOINT_RESUME_PROMPT)
+                || text.contains("Continue from the checkpoint")),
+        "CHECKPOINT_RESUME_PROMPT must never leak into preserved_follow_ups: {all_user_texts:?}"
+    );
+    assert!(
+        !all_user_texts
+            .iter()
+            .any(|text| text.contains(runtime_max_output_prompt)),
+        "runtime control prompts must never leak into preserved_follow_ups: {all_user_texts:?}"
+    );
+
+    // Also verify strict fallback (minimum_viable_conversation) keeps only real user follow-ups.
+    let min_budget = estimate_prompt_frame_tokens(&prompt_frame)
+        + estimate_prompt_blocks_tokens(&prompt_frame.context_blocks)
+        + estimate_round_tokens(&rounds[3])
+        + estimate_text_tokens(operator_interjection)
+        + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
+    let TurnLocalProjectionOutcome::Projection(strict) = build_turn_local_projection(
+        &prompt_frame,
+        &rounds,
+        &[],
+        &TurnLocalCheckpointAnchor::default(),
+        Some("req-strict".into()),
+        min_budget,
+        64,
+    ) else {
+        panic!("expected strict fallback projection");
+    };
+    let strict_user_texts: Vec<&str> = strict
+        .conversation
+        .iter()
+        .filter_map(|message| match message {
+            ConversationMessage::UserText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(strict_user_texts.contains(&operator_interjection));
+    assert!(
+        !strict_user_texts
+            .iter()
+            .any(|text| text.contains(CHECKPOINT_RESUME_PROMPT)
+                || text.contains(runtime_max_output_prompt)),
+        "strict fallback must not retain runtime control prompts: {strict_user_texts:?}"
+    );
+
+    // When a checkpoint resume round is still in exact_tail, its runtime prompt stays
+    // in exact_tail and suppresses a competing new checkpoint request.
+    let active_checkpoint_rounds = vec![
+        fixture_round(1, &"old work ".repeat(260)),
+        fixture_round(2, &"more old work ".repeat(260)),
+        build_checkpoint_resume_round(
+            3,
+            "runtime time: r3".into(),
+            vec![ModelBlock::Text {
+                text: "Progress checkpoint:\n- next action: verify".into(),
+            }],
+            vec!["Progress checkpoint:\n- next action: verify".into()],
+        ),
+    ];
+    let active_tail_tokens = estimate_round_tokens(&active_checkpoint_rounds[2]);
+    let active_budget = estimate_prompt_frame_tokens(&prompt_frame)
+        + estimate_prompt_blocks_tokens(&prompt_frame.context_blocks)
+        + active_tail_tokens
+        + 250
+        + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
+    let TurnLocalProjectionOutcome::Projection(active) = build_turn_local_projection(
+        &prompt_frame,
+        &active_checkpoint_rounds,
+        &[],
+        &TurnLocalCheckpointAnchor::default(),
+        Some("req-active".into()),
+        active_budget,
+        active_tail_tokens + 20,
+    ) else {
+        panic!("expected compacted projection with active checkpoint resume in tail");
+    };
+    let active_compaction = active.compaction.expect("expected compaction");
+    assert!(
+        active_compaction.checkpoint_request_id.is_none(),
+        "must not append a competing checkpoint request when exact_tail ends with runtime control prompt"
+    );
+    assert!(
+        active.conversation.iter().any(|message| matches!(
+            message,
+            ConversationMessage::UserText(text) if text == CHECKPOINT_RESUME_PROMPT
+        )),
+        "CHECKPOINT_RESUME_PROMPT must still be projected while its round is in exact_tail"
+    );
 }

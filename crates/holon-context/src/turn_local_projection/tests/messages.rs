@@ -585,21 +585,21 @@ fn build_turn_local_projection_checkpoint_modes_preserve_projection_boundaries()
 }
 
 #[test]
-fn build_compacted_round_recap_stops_at_first_unfit_round_and_counts_remaining_by_position() {
-    // 1. Round 1 fits, round 2 is oversized -> stops at round 2 and omits 2 rounds (rounds 2 & 3).
+fn build_compacted_round_recap_keeps_most_recent_rounds_in_ascending_order_and_omits_oldest() {
+    // 1. Round 2 is oversized while Round 3 fits -> retains newest Round 3 and omits oldest 2 (Rounds 1 & 2).
     let partial_rounds = vec![
         fixture_round(1, "short"),
         fixture_round(2, &"very long ".repeat(80)),
         fixture_round(3, "short again"),
     ];
-    let round1_line = build_round_recap_line(&partial_rounds[0]);
+    let round3_line = build_round_recap_line(&partial_rounds[2]);
     let omission_two = "- Older compacted rounds omitted from this recap due to budget: 2";
     let partial_budget = estimate_text_tokens(&format!(
-        "Turn-local recap for older completed rounds (runtime-generated deterministic summary):\n{round1_line}\n{omission_two}"
+        "Turn-local recap for older completed rounds (runtime-generated deterministic summary):\n{omission_two}\n{round3_line}"
     )) + 4;
     let partial_recap = build_compacted_round_recap(&partial_rounds, partial_budget);
     assert!(
-        partial_recap.contains("Round 1"),
+        !partial_recap.contains("Round 1"),
         "case=partial: {partial_recap}"
     );
     assert!(
@@ -607,7 +607,7 @@ fn build_compacted_round_recap_stops_at_first_unfit_round_and_counts_remaining_b
         "case=partial: {partial_recap}"
     );
     assert!(
-        !partial_recap.contains("Round 3"),
+        partial_recap.contains("Round 3"),
         "case=partial: {partial_recap}"
     );
     assert!(
@@ -615,23 +615,56 @@ fn build_compacted_round_recap_stops_at_first_unfit_round_and_counts_remaining_b
         "case=partial: {partial_recap}"
     );
 
-    // 2. Non-1-based round numbers: first round doesn't fit -> omits all 3 by slice position.
+    // 2. Non-1-based round numbers: oldest round 10 is oversized, rounds 11 & 12 fit ->
+    // keeps rounds 11 & 12 in ascending order and omits only the oldest round (10).
     let offset_rounds = vec![
         fixture_round(10, &"very long ".repeat(200)),
-        fixture_round(11, "short"),
-        fixture_round(12, "short"),
+        fixture_round(11, "short eleven"),
+        fixture_round(12, "short twelve"),
     ];
-    let omission_three = "- Older compacted rounds omitted from this recap due to budget: 3";
+    let round11_line = build_round_recap_line(&offset_rounds[1]);
+    let round12_line = build_round_recap_line(&offset_rounds[2]);
+    let omission_one = "- Older compacted rounds omitted from this recap due to budget: 1";
     let offset_budget = estimate_text_tokens(&format!(
+        "Turn-local recap for older completed rounds (runtime-generated deterministic summary):\n{omission_one}\n{round11_line}\n{round12_line}"
+    )) + 4;
+    let offset_recap = build_compacted_round_recap(&offset_rounds, offset_budget);
+    assert!(
+        !offset_recap.contains("Round 10"),
+        "case=offset: {offset_recap}"
+    );
+    assert!(
+        offset_recap.contains(omission_one),
+        "case=offset: {offset_recap}"
+    );
+    let pos_11 = offset_recap
+        .find("Round 11")
+        .expect("case=offset: expected Round 11");
+    let pos_12 = offset_recap
+        .find("Round 12")
+        .expect("case=offset: expected Round 12");
+    assert!(
+        pos_11 < pos_12,
+        "case=offset: expected ascending order: {offset_recap}"
+    );
+
+    // 3. Budget too small for even the newest round -> omits all 3 by slice position.
+    let omission_three = "- Older compacted rounds omitted from this recap due to budget: 3";
+    let tiny_rounds = vec![
+        fixture_round(10, "short"),
+        fixture_round(11, "short"),
+        fixture_round(12, &"very long ".repeat(200)),
+    ];
+    let tiny_budget = estimate_text_tokens(&format!(
         "Turn-local recap for older completed rounds (runtime-generated deterministic summary):\n{omission_three}"
     )) + 10;
-    let offset_recap = build_compacted_round_recap(&offset_rounds, offset_budget);
+    let tiny_recap = build_compacted_round_recap(&tiny_rounds, tiny_budget);
     for label in ["Round 10", "Round 11", "Round 12"] {
-        assert!(!offset_recap.contains(label), "case=offset: {offset_recap}");
+        assert!(!tiny_recap.contains(label), "case=tiny: {tiny_recap}");
     }
     assert!(
-        offset_recap.contains(omission_three),
-        "case=offset: {offset_recap}"
+        tiny_recap.contains(omission_three),
+        "case=tiny: {tiny_recap}"
     );
 }
 
@@ -976,6 +1009,7 @@ fn degraded_round_messages_skips_trimming_below_floor_or_without_trimmable_conte
         tool_results: Vec::new(),
         tool_result_envelopes: Vec::new(),
         follow_up_user_texts: Vec::new(),
+        runtime_control_texts: Vec::new(),
         estimated_tokens: 10,
     };
     let (messages, trimmed) = degraded_round_messages(&tool_only, 100);
@@ -1274,4 +1308,233 @@ fn repeated_tool_round_folding_preserves_omitted_round_followups() {
     };
     assert_eq!(projection.compaction.as_ref().unwrap().compacted_rounds, 1);
     assert_eq!(user_text_position(&projection.conversation, &follow_up), 2);
+}
+
+#[test]
+fn single_round_oversized_tool_output_enforces_tier_zero_budget_without_exact_bypass() {
+    let large_stdout = "log line with diagnostic details\n".repeat(450); // ~3,700 tokens (> 2,500)
+    let raw_content = serde_json::json!({
+        "tool_name": "ExecCommand",
+        "status": "success",
+        "result": {
+            "disposition": "completed",
+            "exit_status": 0,
+            "truncated": true,
+            "output_ref": "tool_execution:exec_round1:output",
+            "stdout": large_stdout,
+            "artifacts": [
+                { "path": "/tmp/exec-round1.log" }
+            ]
+        }
+    })
+    .to_string();
+    let mut round = fixture_round_with_tool(
+        1,
+        &"analyzing workspace ".repeat(80),
+        "ExecCommand",
+        serde_json::json!({ "cmd": "cargo test" }),
+    );
+    round.tool_results = vec![ToolResultBlock {
+        tool_use_id: "call_1".to_string(),
+        content: raw_content.clone(),
+        is_error: false,
+        error: None,
+    }];
+    round.tool_result_envelopes = vec![ToolResultEnvelope {
+        tool_name: "ExecCommand".to_string(),
+        status: ToolResultStatus::Success,
+        summary_text: None,
+        input_coercion: None,
+        result: Some(serde_json::json!({
+            "disposition": "completed",
+            "exit_status": 0,
+            "truncated": true,
+            "output_ref": "tool_execution:exec_round1:output",
+            "stdout": large_stdout,
+            "artifacts": [
+                { "path": "/tmp/exec-round1.log" }
+            ]
+        })),
+        error: None,
+    }];
+    round.estimated_tokens =
+        build_round_estimated_tokens(&round.assistant_blocks, &round.tool_results, &[]);
+    assert!(
+        estimate_tool_result_block_tokens(&round.tool_results[0]) > 2_500,
+        "fixture tool output must exceed 2,500 tokens"
+    );
+
+    let prompt_frame = fixture_prompt_frame();
+    // Exact conversation fits request_prompt_budget (hard budget), while the
+    // tool-bounded conversation exceeds compaction_trigger_budget so projection
+    // reaches the single-round fallback branch (rounds.len() < 2).
+    let exact_total = estimate_prompt_frame_tokens(&prompt_frame)
+        + estimate_prompt_blocks_tokens(&prompt_frame.context_blocks)
+        + estimate_round_tokens(&round);
+    let request_prompt_budget = exact_total + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS + 500;
+    let compaction_trigger_budget = CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS + 64;
+
+    let TurnLocalProjectionOutcome::Projection(projection) =
+        build_turn_local_projection_with_runtime_reminder(
+            &prompt_frame,
+            &[round],
+            &[],
+            &TurnLocalCheckpointAnchor::default(),
+            Some("req-single-round-tier0".into()),
+            request_prompt_budget,
+            compaction_trigger_budget,
+            1_000,
+            2_500,
+            None,
+        )
+    else {
+        panic!("expected single-round tool-bounded projection");
+    };
+
+    let compaction = projection
+        .compaction
+        .expect("single-round Tier-0 fallback must report tool_output_budget_exceeded stats");
+    assert_eq!(compaction.trigger_reason, "tool_output_budget_exceeded");
+    assert_eq!(compaction.compacted_rounds, 0);
+    assert_eq!(compaction.exact_tail_rounds, 1);
+    assert_eq!(compaction.compacted_tool_results, 1);
+    assert!(compaction.preserved_artifact_refs >= 1);
+    assert!(compaction.projected_estimated_tokens < compaction.pre_compaction_estimated_tokens);
+
+    let projected_tool_result = projection
+        .conversation
+        .iter()
+        .find_map(|message| match message {
+            ConversationMessage::UserToolResults(results) => results.first(),
+            _ => None,
+        })
+        .expect("expected projected tool result");
+    assert!(
+        estimate_tool_result_block_tokens(projected_tool_result) <= 2_500,
+        "projected tool output must stay within 2,500 token Tier-0 budget"
+    );
+    assert!(projected_tool_result
+        .content
+        .contains("tool_execution:exec_round1:output"));
+}
+
+#[test]
+fn build_compacted_round_recap_includes_capped_recovery_hint_and_truncated_output_ref() {
+    let long_hint = format!(
+        "Retry with bounded line range.\n{}\nCheck exact file offset.",
+        "detail ".repeat(40)
+    );
+    let short_hint = "pass an explicit work_item_id";
+
+    let mut round = fixture_round(4, "inspected failure and truncated output");
+    round.tool_result_envelopes = vec![
+        ToolResultEnvelope {
+            tool_name: "ApplyPatch".to_string(),
+            status: ToolResultStatus::Error,
+            summary_text: None,
+            input_coercion: None,
+            result: None,
+            error: Some(holon_tools::ToolError {
+                kind: "patch_conflict".to_string(),
+                message: "hunk context mismatch".to_string(),
+                domain: None,
+                details: None,
+                recovery_hint: Some(long_hint),
+                retryable: true,
+                source_chain: Vec::new(),
+            }),
+        },
+        ToolResultEnvelope {
+            tool_name: "UpdateWorkItem".to_string(),
+            status: ToolResultStatus::Error,
+            summary_text: None,
+            input_coercion: None,
+            result: None,
+            error: Some(holon_tools::ToolError {
+                kind: "invalid_input".to_string(),
+                message: "missing id".to_string(),
+                domain: None,
+                details: None,
+                recovery_hint: Some(short_hint.to_string()),
+                retryable: false,
+                source_chain: Vec::new(),
+            }),
+        },
+        ToolResultEnvelope {
+            tool_name: "ExecCommand".to_string(),
+            status: ToolResultStatus::Success,
+            summary_text: None,
+            input_coercion: None,
+            result: Some(serde_json::json!({
+                "disposition": "completed",
+                "exit_status": 0,
+                "truncated": true,
+                "output_ref": "tool_execution:exec_trunc:output"
+            })),
+            error: None,
+        },
+        ToolResultEnvelope {
+            tool_name: "MemoryGet".to_string(),
+            status: ToolResultStatus::Success,
+            summary_text: Some("slice loaded".to_string()),
+            input_coercion: None,
+            result: Some(serde_json::json!({
+                "content_truncated": true,
+                "output_ref": "tool_execution:mem_trunc:output"
+            })),
+            error: None,
+        },
+        ToolResultEnvelope {
+            tool_name: "ExecCommand".to_string(),
+            status: ToolResultStatus::Success,
+            summary_text: None,
+            input_coercion: None,
+            result: Some(serde_json::json!({
+                "disposition": "completed",
+                "exit_status": 0,
+                "truncated": false,
+                "output_ref": "tool_execution:exec_full:output"
+            })),
+            error: None,
+        },
+    ];
+
+    let recap = build_compacted_round_recap(&[round], 2_000);
+    // Long recovery_hint is included, normalized to a single line, and strictly <= 160 chars.
+    let marker = "ApplyPatch error patch_conflict: hunk context mismatch recovery_hint=\"";
+    let start = recap
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing capped recovery_hint in recap: {recap}"))
+        + marker.len();
+    let end = recap[start..]
+        .find('"')
+        .expect("closing quote for recovery_hint")
+        + start;
+    let rendered_long_hint = &recap[start..end];
+    assert!(
+        rendered_long_hint.chars().count() <= 160,
+        "recovery_hint exceeded 160 chars ({}): {rendered_long_hint:?}",
+        rendered_long_hint.chars().count()
+    );
+    assert!(!rendered_long_hint.contains('\n'));
+    assert!(rendered_long_hint.ends_with('…'));
+
+    // Short recovery_hint appears verbatim.
+    assert!(
+        recap.contains(&format!("recovery_hint=\"{short_hint}\"")),
+        "missing short recovery_hint in recap: {recap}"
+    );
+    // Truncated tool results include output_ref; non-truncated result does not.
+    assert!(
+        recap.contains("output_ref=tool_execution:exec_trunc:output"),
+        "missing truncated ExecCommand output_ref in recap: {recap}"
+    );
+    assert!(
+        recap.contains("output_ref=tool_execution:mem_trunc:output"),
+        "missing truncated MemoryGet output_ref in recap: {recap}"
+    );
+    assert!(
+        !recap.contains("tool_execution:exec_full:output"),
+        "non-truncated tool result should not append output_ref in recap: {recap}"
+    );
 }

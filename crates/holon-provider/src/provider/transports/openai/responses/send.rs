@@ -416,7 +416,12 @@ async fn send_openai_responses_streaming_request_and_parse(
         let image_stream_limit = generates_image.then_some(96 * 1024 * 1024);
         let terminal_response =
             read_openai_streaming_response(response, request_trace.as_ref(), image_stream_limit)
-                .await?;
+                .await
+                .map_err(|error| {
+                    crate::provider::retry::set_provider_transport_response_stream_started(
+                        error, true,
+                    )
+                })?;
         let response_body_completed_at = chrono::Utc::now();
         let parsed = parse(terminal_response)?;
         let parse_completed_at = chrono::Utc::now();

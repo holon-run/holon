@@ -10,12 +10,48 @@ use holon_tools::{
     ToolCall,
 };
 
-use super::estimate_text_tokens;
-use super::{TurnRoundRecord, RECAP_TEXT_PREVIEW_LIMIT};
+use super::{
+    estimate_text_tokens, find_output_ref, truncate_receipt_text, TurnRoundRecord,
+    RECAP_TEXT_PREVIEW_LIMIT,
+};
 use crate::checkpoint_prompts::truncate_preview;
 
+fn format_recap_recovery_hint(hint: &str) -> Option<String> {
+    let normalized = hint.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(truncate_receipt_text(&normalized, RECAP_TEXT_PREVIEW_LIMIT))
+}
+
+fn result_is_truncated(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            [
+                "truncated",
+                "content_truncated",
+                "output_truncated",
+                "initial_output_truncated",
+            ]
+            .iter()
+            .any(|key| map.get(*key).and_then(Value::as_bool) == Some(true))
+                || map.values().any(result_is_truncated)
+        }
+        Value::Array(values) => values.iter().any(result_is_truncated),
+        _ => false,
+    }
+}
+
+fn truncated_output_ref(envelope: &ToolResultEnvelope) -> Option<&str> {
+    let result = envelope.result.as_ref()?;
+    if !result_is_truncated(result) {
+        return None;
+    }
+    find_output_ref(result)
+}
+
 fn summarize_tool_result_envelope(envelope: &ToolResultEnvelope) -> String {
-    match envelope.status {
+    let mut rendered = match envelope.status {
         ToolResultStatus::Deferred => {
             format!(
                 "{} deferred: {}",
@@ -28,17 +64,30 @@ fn summarize_tool_result_envelope(envelope: &ToolResultEnvelope) -> String {
             let kind = error
                 .map(|error| error.kind.as_str())
                 .unwrap_or("tool_execution_failed");
-            format!(
+            let mut summary = format!(
                 "{} error {}: {}",
                 envelope.tool_name,
                 kind,
                 tool_result_summary(envelope)
-            )
+            );
+            if let Some(hint) = error
+                .and_then(|error| error.recovery_hint.as_deref())
+                .and_then(format_recap_recovery_hint)
+            {
+                summary.push_str(&format!(" recovery_hint=\"{hint}\""));
+            }
+            summary
         }
         ToolResultStatus::Success => {
             format!("{} {}", envelope.tool_name, tool_result_summary(envelope))
         }
+    };
+    if let Some(output_ref) = truncated_output_ref(envelope) {
+        if !rendered.contains(output_ref) {
+            rendered.push_str(&format!(" output_ref={output_ref}"));
+        }
     }
+    rendered
 }
 
 pub(super) fn build_round_recap_line(round: &TurnRoundRecord) -> String {
@@ -158,26 +207,47 @@ pub(super) fn build_compacted_round_recap(
         return String::new();
     }
 
-    let mut recap = String::from(header);
+    let all_lines = rounds
+        .iter()
+        .map(build_round_recap_line)
+        .collect::<Vec<_>>();
+    let full_recap = format!("{header}\n{}", all_lines.join("\n"));
+    if estimate_text_tokens(&full_recap) <= recap_budget {
+        return full_recap;
+    }
+
+    let render = |kept_reversed: &[&str], omitted: usize| -> String {
+        let mut lines = Vec::with_capacity(kept_reversed.len() + usize::from(omitted > 0) + 1);
+        lines.push(header.to_string());
+        if omitted > 0 {
+            lines.push(format!(
+                "- Older compacted rounds omitted from this recap due to budget: {omitted}"
+            ));
+        }
+        lines.extend(kept_reversed.iter().rev().map(|line| (*line).to_string()));
+        lines.join("\n")
+    };
+
+    let mut kept_reversed: Vec<&str> = Vec::new();
     let mut omitted = 0usize;
-    for (idx, round) in rounds.iter().enumerate() {
-        let line = build_round_recap_line(round);
-        let candidate = format!("{recap}\n{line}");
+    for (idx, line) in all_lines.iter().enumerate().rev() {
+        let mut candidate_kept = kept_reversed.clone();
+        candidate_kept.push(line.as_str());
+        let candidate = render(&candidate_kept, idx);
         if estimate_text_tokens(&candidate) > recap_budget {
-            omitted = rounds.len().saturating_sub(idx);
+            omitted = idx + 1;
             break;
         }
-        recap = candidate;
+        kept_reversed = candidate_kept;
     }
 
-    if omitted > 0 {
-        let omission_line =
-            format!("- Older compacted rounds omitted from this recap due to budget: {omitted}");
-        let candidate = format!("{recap}\n{omission_line}");
-        if estimate_text_tokens(&candidate) <= recap_budget {
-            recap = candidate;
-        }
+    let recap = render(&kept_reversed, omitted);
+    if estimate_text_tokens(&recap) <= recap_budget {
+        return recap;
     }
-
-    recap
+    let without_omission = render(&kept_reversed, 0);
+    if estimate_text_tokens(&without_omission) <= recap_budget {
+        return without_omission;
+    }
+    header.to_string()
 }

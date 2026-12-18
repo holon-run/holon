@@ -680,6 +680,7 @@ fn gemini_preflight_error(
     let diagnostics = ProviderTransportDiagnostics {
         stage: "request_preflight".to_string(),
         streaming: Some(false),
+        response_stream_started: Some(false),
         provider: Some("gemini".to_string()),
         model_ref: Some(model_ref.to_string()),
         url: Some(sanitize_transport_url(url)),
@@ -1024,6 +1025,7 @@ fn gemini_response_to_provider_turn_response(
             Some(ProviderTransportDiagnostics {
                 stage: "response_protocol".into(),
                 streaming: Some(false),
+                response_stream_started: Some(false),
                 provider: Some("gemini".into()),
                 model_ref: model_ref.map(ToString::to_string),
                 url: url.map(sanitize_transport_url),

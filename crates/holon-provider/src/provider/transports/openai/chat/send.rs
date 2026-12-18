@@ -320,6 +320,7 @@ fn classify_openai_chat_completion_error_with_streaming(
         Some(crate::provider::ProviderTransportDiagnostics {
             stage: "response_status".into(),
             streaming: Some(streaming),
+            response_stream_started: Some(false),
             provider: Some("openai".into()),
             model_ref: model_ref.map(ToString::to_string),
             url: url.map(crate::provider::retry::sanitize_transport_url),
@@ -382,7 +383,11 @@ pub async fn send_chat_completion_stream_request(
         ));
     }
 
-    let response = read_chat_completion_stream(response).await?;
+    let response = read_chat_completion_stream(response)
+        .await
+        .map_err(|error| {
+            crate::provider::retry::set_provider_transport_response_stream_started(error, true)
+        })?;
     parse_buffered_chat_completion_response(response)
 }
 

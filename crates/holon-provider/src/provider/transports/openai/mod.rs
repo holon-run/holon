@@ -45,7 +45,7 @@ use crate::{
     },
 };
 
-use super::super::budget::{effective_output_tokens, estimate_context_budget};
+use super::super::budget::{effective_output_tokens, preview_context_retry};
 use super::{
     build_http_client, build_oauth_http_client, read_error_response_body, response_body_timeout,
     send_provider_request as send_openai_request, stream_idle_timeout, RequestDeadline,
@@ -659,9 +659,18 @@ impl AgentProvider for OpenAiProvider {
         candidate: &ProviderTurnRequest,
     ) -> Option<ContextRetryPreview> {
         if self.context_window_tokens.is_none()
-            || self.endpoint_contract.transport != OpenAiResponsesTransportContract::StandardJson
+            || !matches!(
+                self.endpoint_contract.transport,
+                OpenAiResponsesTransportContract::StandardJson
+                    | OpenAiResponsesTransportContract::CodexStreaming
+            )
         {
             return None;
+        }
+        for request in [previous, candidate] {
+            self.request_headers
+                .require_session(request.provider_session_id.as_ref())
+                .ok()?;
         }
         let full_body = |request| {
             let plan = self.plan_request(request).ok()?;
@@ -672,29 +681,13 @@ impl AgentProvider for OpenAiProvider {
             }
             Some(plan.body)
         };
-        let previous = estimate_context_budget(
+        preview_context_retry(
             self.context_window_tokens,
             self.max_output_tokens,
             &full_body(previous)?,
+            &full_body(candidate)?,
             &["max_output_tokens"],
-        )?;
-        let body = full_body(candidate)?;
-        let effective_output_tokens =
-            u32::try_from(body.get("max_output_tokens")?.as_u64()?).ok()?;
-        let candidate = estimate_context_budget(
-            self.context_window_tokens,
-            effective_output_tokens,
-            &body,
-            &["max_output_tokens"],
-        )?;
-        Some(ContextRetryPreview {
-            previous_input_tokens: previous.estimated_input_tokens,
-            candidate_input_tokens: candidate.estimated_input_tokens,
-            requested_output_tokens: self.max_output_tokens,
-            effective_output_tokens,
-            fits: effective_output_tokens > 0 && candidate.overflow_tokens() == 0,
-            smaller: candidate.estimated_input_tokens < previous.estimated_input_tokens,
-        })
+        )
     }
 
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
@@ -1152,6 +1145,41 @@ pub(in super::super) fn native_search_transport_failure(
     }
 }
 
+impl OpenAiCodexProvider {
+    fn plan_request(&self, request: &ProviderTurnRequest) -> Result<OpenAiRequestPlan> {
+        let mut body = build_openai_responses_request(
+            &self.model,
+            self.max_output_tokens,
+            request,
+            OpenAiResponsesTransportContract::CodexStreaming,
+            ToolSchemaContract::Relaxed,
+            if self.supports_reasoning {
+                self.reasoning_effort.as_deref()
+            } else {
+                None
+            },
+            self.verbosity,
+        )?;
+        apply_service_tier(&mut body, self.service_tier, true);
+        let effective_output = effective_output_tokens(
+            self.context_window_tokens,
+            self.max_output_tokens,
+            &body,
+            &["max_output_tokens"],
+        );
+        if body.get("max_output_tokens").is_some() {
+            body["max_output_tokens"] = Value::from(effective_output);
+        }
+        plan_openai_responses_request(
+            body,
+            request,
+            &self.continuation,
+            false,
+            OpenAiResponsesContinuationContract::Standard,
+        )
+    }
+}
+
 #[async_trait]
 impl AgentProvider for OpenAiCodexProvider {
     fn transport_id(&self) -> Option<&'static str> {
@@ -1160,6 +1188,36 @@ impl AgentProvider for OpenAiCodexProvider {
 
     fn quota_identity(&self) -> Option<ProviderQuotaIdentity> {
         Some(self.quota_identity.clone())
+    }
+
+    fn preview_context_retry(
+        &self,
+        previous: &ProviderTurnRequest,
+        candidate: &ProviderTurnRequest,
+    ) -> Option<ContextRetryPreview> {
+        if self.context_window_tokens.is_none() {
+            return None;
+        }
+        for request in [previous, candidate] {
+            self.request_headers
+                .require_session(request.provider_session_id.as_ref())
+                .ok()?;
+        }
+        let full_body = |request| {
+            let plan = self.plan_request(request).ok()?;
+            if plan.body.get("previous_response_id").is_some() || plan.replay_loss_reason.is_some()
+            {
+                return None;
+            }
+            Some(plan.body)
+        };
+        preview_context_retry(
+            self.context_window_tokens,
+            self.max_output_tokens,
+            &full_body(previous)?,
+            &full_body(candidate)?,
+            &["max_output_tokens"],
+        )
     }
 
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
@@ -1187,36 +1245,7 @@ impl AgentProvider for OpenAiCodexProvider {
                 ));
             }
         }
-        let mut body = build_openai_responses_request(
-            &self.model,
-            self.max_output_tokens,
-            &request,
-            OpenAiResponsesTransportContract::CodexStreaming,
-            ToolSchemaContract::Relaxed,
-            if self.supports_reasoning {
-                self.reasoning_effort.as_deref()
-            } else {
-                None
-            },
-            self.verbosity,
-        )?;
-        apply_service_tier(&mut body, self.service_tier, true);
-        let effective_output = effective_output_tokens(
-            self.context_window_tokens,
-            self.max_output_tokens,
-            &body,
-            &["max_output_tokens"],
-        );
-        if body.get("max_output_tokens").is_some() {
-            body["max_output_tokens"] = Value::from(effective_output);
-        }
-        let mut plan = plan_openai_responses_request(
-            body,
-            &request,
-            &self.continuation,
-            false,
-            OpenAiResponsesContinuationContract::Standard,
-        )?;
+        let mut plan = self.plan_request(&request)?;
         let mut sent_diagnostics = plan.diagnostics.clone();
         let plan_scope = plan.scope.clone();
         let plan_request_shape = plan.request_shape.clone();
@@ -1807,6 +1836,7 @@ fn openai_codex_auth_error(
         Some(ProviderTransportDiagnostics {
             stage: stage.into(),
             streaming: None,
+            response_stream_started: Some(false),
             provider: Some("openai-codex".into()),
             model_ref: Some(model_ref.into()),
             url: None,

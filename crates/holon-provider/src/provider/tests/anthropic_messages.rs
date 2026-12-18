@@ -1428,3 +1428,141 @@ async fn anthropic_optional_history_image_omission_preserves_time_cache_boundary
         assert!(!bodies[0]["system"].to_string().contains("current_time"));
     }
 }
+
+#[test]
+fn anthropic_preview_context_retry_compares_full_wire_payload_excluding_max_tokens() {
+    let fixture = ProviderFixture::anthropic("test-key");
+    let provider = AnthropicProvider::from_runtime_config_with_context_window(
+        &fixture.config,
+        "claude-sonnet-4-6",
+        4_096,
+        Some(16_384),
+        fixture.home.path(),
+        true,
+        TEST_CLIENT_VERSION,
+    )
+    .unwrap();
+    let provider_large_max_tokens = AnthropicProvider::from_runtime_config_with_context_window(
+        &fixture.config,
+        "claude-sonnet-4-6",
+        8_192,
+        Some(16_384),
+        fixture.home.path(),
+        true,
+        TEST_CLIENT_VERSION,
+    )
+    .unwrap();
+    let provider_without_window = AnthropicProvider::from_runtime_config_with_context_window(
+        &fixture.config,
+        "claude-sonnet-4-6",
+        4_096,
+        None,
+        fixture.home.path(),
+        true,
+        TEST_CLIENT_VERSION,
+    )
+    .unwrap();
+
+    let mut previous = provider_turn_request();
+    previous
+        .conversation
+        .push(ConversationMessage::UserText("context ".repeat(2_000)));
+    let candidate = provider_turn_request();
+
+    assert!(provider_without_window
+        .preview_context_retry(&previous, &candidate)
+        .is_none());
+
+    let preview = provider
+        .preview_context_retry(&previous, &candidate)
+        .expect("AnthropicProvider with context_window_tokens must preview context retries");
+    assert!(preview.smaller);
+    assert!(preview.fits);
+    assert!(preview.candidate_input_tokens < preview.previous_input_tokens);
+    assert_eq!(preview.requested_output_tokens, 4_096);
+    assert!(preview.effective_output_tokens > 0);
+
+    // Changing max_tokens must not change the estimated input tokens ("max_tokens" is excluded).
+    let preview_large = provider_large_max_tokens
+        .preview_context_retry(&previous, &candidate)
+        .expect("preview should succeed with larger max_tokens");
+    assert_eq!(
+        preview.previous_input_tokens,
+        preview_large.previous_input_tokens
+    );
+    assert_eq!(
+        preview.candidate_input_tokens,
+        preview_large.candidate_input_tokens
+    );
+
+    let unchanged = provider
+        .preview_context_retry(&candidate, &candidate)
+        .expect("unchanged preview should still evaluate");
+    assert!(!unchanged.smaller);
+}
+
+#[tokio::test]
+async fn anthropic_pre_stream_http_400_and_mid_stream_error_record_response_stream_started() {
+    use crate::provider::provider_error_is_http_context_length_exceeded;
+    use axum::http::StatusCode;
+
+    let base_url = spawn_test_server(Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 150000 tokens > 128000 maximum"}}"#,
+            )
+        }),
+    ))
+    .await;
+    let mut fixture = ProviderFixture::anthropic("test-key");
+    fixture.config.base_url = base_url;
+    let provider = AnthropicProvider::from_runtime_config_with_context_window(
+        &fixture.config,
+        "claude-sonnet-4-6",
+        4_096,
+        Some(128_000),
+        fixture.home.path(),
+        true,
+        TEST_CLIENT_VERSION,
+    )
+    .unwrap();
+
+    let err = provider
+        .complete_turn(provider_turn_request())
+        .await
+        .expect_err("HTTP 400 overflow must fail");
+    assert!(provider_error_is_http_context_length_exceeded(&err));
+    let diag = provider_transport_diagnostics(&err).expect("HTTP 400 must attach diagnostics");
+    assert_eq!(diag.status, Some(400));
+    assert_eq!(diag.streaming, Some(true));
+    assert_eq!(diag.response_stream_started, Some(false));
+
+    // HTTP 200 SSE that emits an error event after stream starts must mark response_stream_started=true.
+    let sse_error_body = chunked_http_response(&[
+        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"content\":[]}}\n\n",
+        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"stream interrupted\"}}\n\n",
+    ]);
+    let stream_url = spawn_raw_http_server_bytes_sequence(vec![sse_error_body]).await;
+    let mut stream_fixture = ProviderFixture::anthropic("test-key");
+    stream_fixture.config.base_url = stream_url;
+    let stream_provider = AnthropicProvider::from_runtime_config_with_context_window(
+        &stream_fixture.config,
+        "claude-sonnet-4-6",
+        4_096,
+        Some(128_000),
+        stream_fixture.home.path(),
+        true,
+        TEST_CLIENT_VERSION,
+    )
+    .unwrap();
+    let stream_err = stream_provider
+        .complete_turn(provider_turn_request())
+        .await
+        .expect_err("SSE error event must fail");
+    assert!(!provider_error_is_http_context_length_exceeded(&stream_err));
+    let stream_diag =
+        provider_transport_diagnostics(&stream_err).expect("SSE error must attach diagnostics");
+    assert_eq!(stream_diag.response_stream_started, Some(true));
+}

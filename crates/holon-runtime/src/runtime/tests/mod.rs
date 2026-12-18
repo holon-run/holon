@@ -54,6 +54,8 @@ mod round_admission;
 mod deletion_worktree;
 #[cfg(holon_lib_test_shard = "a")]
 mod prestart_terminal;
+#[cfg(holon_lib_test_shard = "a")]
+mod streaming_context_recovery;
 
 #[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 fn register_recovered_agent_fixture(storage: &crate::storage::AppStorage, agent_id: &str) {

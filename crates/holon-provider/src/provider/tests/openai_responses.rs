@@ -2444,3 +2444,138 @@ async fn openai_responses_invalidates_incremental_state_after_error_before_retry
     assert_eq!(bodies[1]["previous_response_id"], json!("resp_1"));
     assert!(bodies[2].get("previous_response_id").is_none());
 }
+
+#[tokio::test]
+async fn openai_codex_and_codex_streaming_preview_context_retry_and_response_stream_started() {
+    use crate::provider::{
+        provider_error_is_context_length_exceeded, provider_error_is_http_context_length_exceeded,
+        provider_transport_diagnostics,
+    };
+
+    let mut previous = provider_turn_request();
+    previous
+        .conversation
+        .push(ConversationMessage::UserText("context ".repeat(2_000)));
+    let candidate = provider_turn_request();
+
+    // 1. OpenAiCodexProvider previews full-input CodexStreaming candidates even without max_output_tokens.
+    let codex_fixture = ProviderFixture::codex();
+    let codex_no_window = codex_provider(&codex_fixture, 0);
+    assert!(codex_no_window
+        .preview_context_retry(&previous, &candidate)
+        .is_none());
+
+    let codex = OpenAiCodexProvider::from_runtime_config_with_compaction_policy_and_context_window(
+        &codex_fixture.config,
+        "gpt-5.4",
+        4_096,
+        Some(16_384),
+        codex_fixture.home.path(),
+        crate::provider::transports::OpenAiCompactionPolicy {
+            trigger_input_tokens: 0,
+        },
+        Some(holon_domain::model_values::ModelVerbosity::Low),
+        true,
+        TEST_CLIENT_VERSION,
+    )
+    .unwrap();
+    let codex_preview = codex
+        .preview_context_retry(&previous, &candidate)
+        .expect("OpenAiCodexProvider must preview full-input candidates");
+    assert!(codex_preview.smaller && codex_preview.fits);
+    assert!(codex_preview.candidate_input_tokens < codex_preview.previous_input_tokens);
+    assert_eq!(codex_preview.requested_output_tokens, 4_096);
+    assert!(codex_preview.effective_output_tokens > 0);
+
+    // 2. OpenAiProvider configured for CodexStreaming endpoint also supports preview_context_retry.
+    let mut codex_streaming_fixture = ProviderFixture::openai("openai-key");
+    codex_streaming_fixture.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+    let codex_streaming_provider =
+        OpenAiProvider::from_runtime_config_with_compaction_policy_and_context_window(
+            &codex_streaming_fixture.config,
+            "gpt-5.4",
+            4_096,
+            Some(16_384),
+            codex_streaming_fixture.home.path(),
+            crate::provider::transports::OpenAiCompactionPolicy {
+                trigger_input_tokens: 0,
+            },
+            TEST_CLIENT_VERSION,
+        )
+        .unwrap();
+    let streaming_preview = codex_streaming_provider
+        .preview_context_retry(&previous, &candidate)
+        .expect("OpenAiProvider(CodexStreaming) must preview full-input candidates");
+    assert!(streaming_preview.smaller && streaming_preview.fits);
+
+    // 3. Pre-stream HTTP 400 on CodexStreaming records response_stream_started=false.
+    let http_400_url = spawn_test_server(Router::new().route(
+        "/codex/responses",
+        post(|| async {
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}"#,
+            )
+        }),
+    ))
+    .await;
+    let mut pre_stream_fixture = ProviderFixture::codex();
+    pre_stream_fixture.config.base_url = http_400_url;
+    let pre_stream_codex =
+        OpenAiCodexProvider::from_runtime_config_with_compaction_policy_and_context_window(
+            &pre_stream_fixture.config,
+            "gpt-5.4",
+            4_096,
+            Some(128_000),
+            pre_stream_fixture.home.path(),
+            crate::provider::transports::OpenAiCompactionPolicy {
+                trigger_input_tokens: 0,
+            },
+            Some(holon_domain::model_values::ModelVerbosity::Low),
+            true,
+            TEST_CLIENT_VERSION,
+        )
+        .unwrap();
+    let err = pre_stream_codex
+        .complete_turn(provider_turn_request())
+        .await
+        .expect_err("HTTP 400 overflow must fail");
+    assert!(provider_error_is_http_context_length_exceeded(&err));
+    let diag = provider_transport_diagnostics(&err).expect("HTTP 400 must include diagnostics");
+    assert_eq!(diag.status, Some(400));
+    assert_eq!(diag.streaming, Some(true));
+    assert_eq!(diag.response_stream_started, Some(false));
+
+    // 4. Mid-stream HTTP 200 SSE response.failed records response_stream_started=true (fail-closed).
+    let sse_failed_body = chunked_http_response(&[
+        b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+        b"data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Context window exceeded mid-stream.\"}}}\n\n",
+    ]);
+    let mid_stream_url = spawn_raw_http_server_bytes_sequence(vec![sse_failed_body]).await;
+    let mut mid_stream_fixture = ProviderFixture::codex();
+    mid_stream_fixture.config.base_url = mid_stream_url;
+    let mid_stream_codex =
+        OpenAiCodexProvider::from_runtime_config_with_compaction_policy_and_context_window(
+            &mid_stream_fixture.config,
+            "gpt-5.4",
+            4_096,
+            Some(128_000),
+            mid_stream_fixture.home.path(),
+            crate::provider::transports::OpenAiCompactionPolicy {
+                trigger_input_tokens: 0,
+            },
+            Some(holon_domain::model_values::ModelVerbosity::Low),
+            true,
+            TEST_CLIENT_VERSION,
+        )
+        .unwrap();
+    let mid_err = mid_stream_codex
+        .complete_turn(provider_turn_request())
+        .await
+        .expect_err("mid-stream response.failed must fail");
+    assert!(provider_error_is_context_length_exceeded(&mid_err));
+    assert!(!provider_error_is_http_context_length_exceeded(&mid_err));
+    let mid_diag =
+        provider_transport_diagnostics(&mid_err).expect("mid-stream error must carry diagnostics");
+    assert_eq!(mid_diag.response_stream_started, Some(true));
+}
