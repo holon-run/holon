@@ -57,7 +57,7 @@ pub(super) fn summarize(
         .filter(|cfg| {
             !cfg.connector_id.trim().is_empty()
                 && !cfg.event_name.trim().is_empty()
-                && matches!(cfg.delivery_mode.as_str(), "poll" | "stream")
+                && holon_config::McpDeliveryCapability::from_mode(&cfg.delivery_mode).is_some()
         });
     let has_checkpoint =
         row.has_checkpoint || exclusive.is_some_and(|ctx| ctx.stream_has_checkpoint);

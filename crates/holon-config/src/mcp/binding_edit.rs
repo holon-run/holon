@@ -137,9 +137,9 @@ impl ConnectorConfigFile {
             if event
                 .allowed_delivery
                 .iter()
-                .any(|mode| !matches!(mode.as_str(), "poll" | "stream"))
+                .any(|mode| McpDeliveryCapability::from_mode(mode).is_none())
             {
-                bail!("MCP event delivery must be poll or stream");
+                bail!("MCP event delivery must be poll, stream, or push");
             }
         }
 

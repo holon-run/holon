@@ -7,6 +7,7 @@ issue:
   - 5140
   - 5471
   - 5472
+  - 5582
 ---
 
 # RFC: MCP Event Plugin Contract and UXC Embedded Host
@@ -123,8 +124,29 @@ local HTTP:
    without falling back to private RPC methods.
 2. Holon pages through `events/list` and `tools/list` (bounded page count),
    recording each `EventDescriptor`'s `name`, `inputSchema`, `payloadSchema`,
-   and advertised `delivery` modes (`poll`, `stream`, `webhook`), plus tool
-   schemas.
+   and advertised `delivery` modes (`push`, legacy `stream`, `poll`, `webhook`),
+   plus tool schemas.
+   - **Delivery mode negotiation (`#5582`)**:
+     - `push` (using JSON-RPC `events/stream`) and legacy `stream` represent the
+       same streaming capability across discovery, grant recheck, startup, and
+       recovery. An empty `allowed_delivery` allows both poll and streaming; a
+       poll-only grant (`["poll"]`) MUST NOT be relaxed to allow `push` or
+       `stream`.
+     - When creating a new non-exclusive binding, Holon intersects server
+       capabilities (omitted/empty `EventDescriptor.delivery` defaults to
+       `["poll"]`) with the agent's effective grant: `Auto` prefers streaming
+       first (`push` -> legacy `stream` -> `poll`); explicit stream (`stream` or
+       `push`) selects only streaming (`push` -> `stream`); explicit `poll`
+       selects only `poll`. Empty intersection fails explicitly.
+     - Persisted bindings recover with their persisted `delivery_mode` and
+       `remote_checkpoint` without auto-switching on upgrade: persisted `poll`
+       remains `poll`; persisted legacy `stream` may connect to servers
+       advertising `push` or `stream`. If the persisted delivery capability is
+       no longer advertised by the server, Holon fails explicitly, preserves
+       `remote_checkpoint`, never falls back across modes, and never dual-reads.
+     - Standard replayable sources do not require `_meta["io.holon.consumption"]`
+       to connect; known or declared exclusive sources still enforce exclusive
+       contract validation and route through `ExclusiveSourceHostManager`.
 3. Before opening any subscription or executing `tools/call`, Holon validates
    arguments against the descriptor's `inputSchema`. Binding grants authorize
    the installation, event or tool name, and delivery mode, not individual
@@ -235,7 +257,7 @@ enabled by host policy:
 | Phase & Mode | Establishment and Transport | `inbox.db` Durable Receipt & Recovery |
 | :--- | :--- | :--- |
 | **Stage 1: Poll (`poll`)** | Host worker calls `McpClient::poll_events_once` with `(name, arguments, cursor, max_events)`, sending JSON `null` when no checkpoint is stored. Drains `has_more` within local rate budgets, otherwise sleeps `max(next_poll_ms, min_poll_interval)`. **Zero model turns.** | Commits the page, checkpoint and binding health in **one** `InboxStore::ingest_poll_page` transaction. A successful empty page activates an `opening` binding or recovers a `degraded` binding without inserting an entry or waking the agent for an event. |
-| **Stage 2: Stream (`stream`)** | Host opens `events/stream` via `uxc::mcp` with `(name, arguments, optional cursor)`, routing `notifications/events/active`, `/event`, and `/heartbeat` per stream request. | Marks binding `active` on `/active`; commits each occurrence (or micro-batch) and safe `cursor` into `inbox.db`; reconnects with the last committed `remote_checkpoint` on disconnect. |
+| **Stage 2: Push / Stream (`push`, legacy `stream`)** | Host opens `events/stream` through `McpServerHost` backed by embedded `uxc::mcp` with `(name, arguments, optional cursor)`, routing `notifications/events/active`, `/event`, and `/heartbeat` independently per stream handle. | Marks binding `active` on `/active`; commits each occurrence and safe `cursor` atomically into `inbox.db` after generation, grant, and instance-boundary fencing; reconnects with each binding's own last committed `remote_checkpoint` and sets `gap_detected` when non-replayable or truncated/out-of-window. |
 | **Stage 3 (Optional): Signed Webhook (`webhook`)** | Host prepares a dedicated MCP Events receiver route (separate from `/api/inbox/webhooks/{token}` and `/api/callbacks/wake/{token}`), calls `events/subscribe`, echoes verified challenge frames, and refreshes before `refreshBefore`. | Verifies Standard Webhooks signatures over raw bytes; returns HTTP `2xx` **only** after `inbox.db` commits (including idempotent duplicates). |
 
 On poll replies, a nonempty `cursor` replaces the checkpoint as-is, an omitted
@@ -264,6 +286,57 @@ poll interval and one second, and `C` is the larger of `B` and 60 seconds. The
 wait is interruptible by cancellation. Committing the next successful page,
 even an empty one, clears the error and resets conflict backoff. Other errors,
 including actual transport disconnects, retain the existing retry behavior.
+
+### 1a. `McpServerHost` Event-Connection Reuse and Isolation (`#5582`)
+
+Non-exclusive `push` and legacy `stream` subscriptions reuse an MCP server
+process and event connection through `McpServerHost` only when they fall within
+the exact same security boundary:
+
+- **Event-only scope**: `McpServerHost` reuses event connections only. It never
+  merges tool sessions (`McpSessionPool`), never merges permissions across
+  bindings, never extends `shared_poll` (`replayable_stream.rs`), and preserves
+  the exclusive single-consumer lease and commit semantics in `source_host.rs`
+  (`#5554`). It requires no plugin storage directory or plugin database.
+- **Strict instance key**: Each `McpServerHost` instance is keyed by:
+  1. Installation identity (`connector_id`),
+  2. Resolved version digest (verified package lock/file digests or resolved
+     executable metadata),
+  3. Transport and launch configuration digest (transport kind, command/args or
+     URL, env template keys/expressions, launch approval, and timeouts;
+     excluding tool-only fields),
+  4. Credential identity and revision digest (`credential_profile` ID plus
+     SHA-256 fingerprint of the resolved credential profile; never plaintext
+     secrets in keys or logs),
+  5. Effective event authorization digest for the binding owner on that
+     connector,
+  6. Execution environment digest (`$HOLON_HOME`, managed connector temp dir,
+     stdio env mode, and isolation boundary).
+  When equivalence cannot be proven, Holon MUST use separate instances.
+  Different events or arguments within the same boundary may share one process
+  and one connection, while each binding retains independent authorization and
+  an independent `events/stream`.
+- **Lifecycle, isolation, and fencing**:
+  - Concurrent initial subscriptions for the same instance key start the server
+    and connection once (single-flight).
+  - Subscriptions hold reference-counted leases; cancelling one stream leaves
+    peer streams intact, and cancelling the last stream releases and closes the
+    shared connection and child process.
+  - Each stream is isolated behind a bounded per-stream buffer. A slow consumer
+    never stalls peer streams; queue overflow fails only the affected stream
+    explicitly and recovers according to capability (resuming from committed
+    cursor or recording `gap_detected` when non-replayable or out of window).
+  - Revocation, credential rotation, config/grant change, or instance
+    generation change fences late messages from older streams before any
+    `inbox.db` write (linearized under the persisted config read lock and
+    credential store lock).
+  - A shared connection crash or process exit triggers one unified backoff
+    restart per instance; upon reconnect, each attached binding independently
+    rechecks authorization and resumes from its own last committed
+    `remote_checkpoint`.
+- **Transport boundary**: Holon relies on `uxc-mcp` multiplexed `events/stream`
+  handles (`holon-run/uxc#517`) and MUST NOT parse MCP stdio framing itself or
+  implement a second protocol multiplexer in Holon.
 
 ### 2. Optional Plugin Hints (`_meta` -> Wake Gate & Lifecycle)
 
@@ -1183,3 +1256,4 @@ python3 scripts/validate-exclusive-event-contract.py
 | **Local schema materialization** | `config mcp add/sync` produce `manifest.json`, `index.md`, and per-entry JSON with sanitized names and zero secret material; `remove` deletes the cache; sync failures never roll back the config write. |
 | **Granted prompt catalog** | Ungranted agents get no `connector_usage_contract`; granted agents see only granted entries, inline `<= 10` tools, folded indexes (pruned scoped index for partial event grants), byte-stable rebuilds, and sync hints instead of fabricated paths for unenumerated events. |
 | **Exclusive single-consumer contract (v1, #5471/#5472)** | Known exclusive sources require valid v1 `_meta["io.holon.consumption"]` and side-effect-free `events/resolve` (fail closed without legacy fallback); same verified upstream across connector aliases or shared-stream descriptors uses one `exclusive_host_key`/`stream_key`; bounded predicates fail closed on missing fields and respect full authorization intersection; collected envelopes never leak cross-subscription data or designate target agents; ordinary replayable sources (GitHub) continue on their existing path; offline vectors pass `make validate-exclusive-event-contract`. |
+| **Multiplexed `McpServerHost` & standard `push` (`#5582`)** | Same-boundary bindings share 1 process, 1 connection, and N independent streams with single-flight startup, ref-counted release, bounded per-stream isolation, unified crash backoff, per-binding grant recheck + independent cursor recovery, and transactional commit + fencing against late messages after revocation/rotation; different credentials, grants, versions, or execution environments never share an instance; `push` / legacy `stream` / `poll` negotiation and persisted-mode recovery never auto-switch modes, relax poll-only grants, reset cursors, or bypass exclusive validation. |

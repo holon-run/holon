@@ -218,6 +218,7 @@ pub enum McpDeliveryPreference {
     #[default]
     Auto,
     Poll,
+    #[serde(alias = "push")]
     Stream,
 }
 
@@ -391,6 +392,7 @@ pub(crate) struct McpHostState {
     pub(crate) worker_lifecycle_lock: AsyncMutex<()>,
     pub(crate) workers: Mutex<HashMap<String, ActiveWorker>>,
     pub(crate) replayable_streams: subscriptions::ReplayableStreams,
+    pub(crate) server_host: subscriptions::McpServerHost,
     pub(crate) exclusive: subscriptions::ExclusiveDispatcher,
     pub(crate) shutdown_token: CancellationToken,
     pub(crate) session_pool: McpSessionPool,
@@ -404,6 +406,7 @@ impl Default for McpHostState {
             worker_lifecycle_lock: AsyncMutex::new(()),
             workers: Mutex::new(HashMap::new()),
             replayable_streams: Default::default(),
+            server_host: Default::default(),
             exclusive: Default::default(),
             shutdown_token: CancellationToken::new(),
             session_pool: McpSessionPool::new(),

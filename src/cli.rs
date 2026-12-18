@@ -272,6 +272,7 @@ fn parse_inbox_filter_rule(
 pub enum InboxSubDelivery {
     Auto,
     Poll,
+    #[value(alias = "push")]
     Stream,
 }
 
@@ -1244,7 +1245,7 @@ pub enum ConfigConnectorCommands {
             value_name = "KEY=JSON_OR_STRING"
         )]
         allow_args: Vec<String>,
-        #[arg(long = "delivery", requires = "events", value_parser = ["poll", "stream"])]
+        #[arg(long = "delivery", requires = "events", value_parser = ["poll", "stream", "push"])]
         delivery: Vec<String>,
     },
     /// Remove a binding or selected tools/events; fail if another binding still covers them.

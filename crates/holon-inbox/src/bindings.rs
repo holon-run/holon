@@ -143,11 +143,23 @@ impl InboxStore {
         evidence: Option<McpSubscriptionFailureKind>,
         now: DateTime<Utc>,
     ) -> Result<InboxBinding> {
-        self.set_binding_health_with_evidence(
+        self.set_mcp_subscription_failure_with_gap(scope, last_error, evidence, false, now)
+    }
+
+    pub fn set_mcp_subscription_failure_with_gap(
+        &mut self,
+        scope: BindingScope<'_>,
+        last_error: &str,
+        evidence: Option<McpSubscriptionFailureKind>,
+        gap_detected: bool,
+        now: DateTime<Utc>,
+    ) -> Result<InboxBinding> {
+        self.set_binding_health_with_evidence_and_gap(
             scope,
             BindingStatus::Degraded,
             Some(last_error),
             evidence,
+            gap_detected.then_some(true),
             now,
         )
     }
@@ -158,6 +170,20 @@ impl InboxStore {
         status: BindingStatus,
         last_error: Option<&str>,
         evidence: Option<McpSubscriptionFailureKind>,
+        now: DateTime<Utc>,
+    ) -> Result<InboxBinding> {
+        self.set_binding_health_with_evidence_and_gap(
+            scope, status, last_error, evidence, None, now,
+        )
+    }
+
+    fn set_binding_health_with_evidence_and_gap(
+        &mut self,
+        scope: BindingScope<'_>,
+        status: BindingStatus,
+        last_error: Option<&str>,
+        evidence: Option<McpSubscriptionFailureKind>,
+        gap_detected: Option<bool>,
         now: DateTime<Utc>,
     ) -> Result<InboxBinding> {
         let tx = self.write()?;
@@ -174,14 +200,15 @@ impl InboxStore {
         }
         tx.execute(
             "UPDATE inbox_bindings SET status=?2,last_error=?3,updated_at=?4,mcp_failure_kind=?5,
-             stop_reason=NULL
+             stop_reason=NULL,gap_detected=COALESCE(?6,gap_detected)
              WHERE binding_id=?1",
             params![
                 scope.binding_id,
                 status.sql(),
                 last_error,
                 stamp(now),
-                evidence.map(McpSubscriptionFailureKind::sql)
+                evidence.map(McpSubscriptionFailureKind::sql),
+                gap_detected
             ],
         )?;
         finish_binding(tx, scope.binding_id)
