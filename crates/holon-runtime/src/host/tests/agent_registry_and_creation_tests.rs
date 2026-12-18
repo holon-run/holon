@@ -1121,6 +1121,10 @@ async fn legacy_supervised_child_resolves_supervisor_and_preserves_canonical_clo
             revision: 2,
             created_at: root.updated_at,
             updated_at: root.updated_at,
+            supervisor_incarnation: None,
+            child_incarnation: None,
+            closed_at: None,
+            close_reason: None,
         })?;
     host.cache_agent_identity(&closed_child)?;
 

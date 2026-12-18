@@ -545,6 +545,81 @@ impl RuntimeHandle {
         Ok(admitted)
     }
 
+    /// Temporarily excludes new execution admission while checking that the
+    /// loaded runtime is idle and executing an in-place promote commit under
+    /// the host's mutation reservation. Unlike deletion/retirement, dropping
+    /// the admission guard automatically reopens execution admission without
+    /// shutting down or restarting the runtime instance.
+    pub(crate) async fn admit_idle_promote_reserved<T>(
+        &self,
+        admit: impl FnOnce() -> std::result::Result<T, crate::host::PublicAgentError>,
+    ) -> std::result::Result<T, crate::host::PublicAgentError> {
+        let agent_id = self.inner.mutation_owner.agent_id().to_owned();
+        let blocked = |blocker: &str, reason: &str| crate::host::PublicAgentError::PromoteBlocked {
+            agent_id: agent_id.clone(),
+            blocker: blocker.to_owned(),
+            reason: reason.to_owned(),
+        };
+        let guard = self.inner.agent.lock().await;
+        let tasks = self.inner.task_handles.lock().await;
+        if self
+            .inner
+            .shutdown_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(blocked(
+                "runtime_exiting",
+                "target agent runtime is shutting down",
+            ));
+        }
+        if !(matches!(
+            guard.state.status,
+            AgentStatus::AwakeIdle | AgentStatus::Asleep | AgentStatus::Stopped
+        ) && guard.state.current_run_id.is_none()
+            && guard.queue.is_empty()
+            && tasks.is_empty())
+        {
+            return Err(blocked(
+                "live_execution",
+                "target agent is currently executing or has queued or active work",
+            ));
+        }
+        if !self
+            .inner
+            .owned_task_handles
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|task| task.is_finished())
+        {
+            return Err(blocked(
+                "owned_task_exit_pending",
+                "target agent has an owned task still exiting",
+            ));
+        }
+        if !self
+            .inner
+            .mutation_tasks
+            .lock()
+            .expect("mutation tasks poisoned")
+            .all_finished()
+        {
+            return Err(blocked(
+                "mutation_exit_pending",
+                "target agent has an in-flight state mutation",
+            ));
+        }
+        let _closing = self.inner.execution_admission.try_close().map_err(|_| {
+            blocked(
+                "in_flight_admission",
+                "target agent has an in-flight execution admission",
+            )
+        })?;
+        drop(tasks);
+        drop(guard);
+        admit()
+    }
+
     // Physical instance retirement never acknowledges or changes durable facts.
     pub(crate) async fn retire_instance_locally(&self, reason: &str) {
         // Keep the ACP retirement future off this frame: retirement is awaited

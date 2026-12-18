@@ -2834,6 +2834,32 @@
                   "child_agent_id": {
                     "type": "string"
                   },
+                  "child_incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "close_reason": {
+                    "enum": [
+                      "deleted",
+                      "promoted",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "closed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "created_at": {
                     "format": "date-time",
                     "type": "string"
@@ -2868,6 +2894,14 @@
                   },
                   "supervisor_agent_id": {
                     "type": "string"
+                  },
+                  "supervisor_incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
                   },
                   "updated_at": {
                     "format": "date-time",
@@ -7904,6 +7938,32 @@
                   "child_agent_id": {
                     "type": "string"
                   },
+                  "child_incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "close_reason": {
+                    "enum": [
+                      "deleted",
+                      "promoted",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "closed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "created_at": {
                     "format": "date-time",
                     "type": "string"
@@ -7938,6 +7998,14 @@
                   },
                   "supervisor_agent_id": {
                     "type": "string"
+                  },
+                  "supervisor_incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
                   },
                   "updated_at": {
                     "format": "date-time",
@@ -9073,6 +9141,32 @@
                         "child_agent_id": {
                           "type": "string"
                         },
+                        "child_incarnation": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "close_reason": {
+                          "enum": [
+                            "deleted",
+                            "promoted",
+                            null
+                          ],
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "closed_at": {
+                          "format": "date-time",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
                         "created_at": {
                           "format": "date-time",
                           "type": "string"
@@ -9107,6 +9201,14 @@
                         },
                         "supervisor_agent_id": {
                           "type": "string"
+                        },
+                        "supervisor_incarnation": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
                         },
                         "updated_at": {
                           "format": "date-time",
@@ -26145,6 +26247,1376 @@
         ],
         "type": "string"
       },
+      "PromoteAgentRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_incarnation": {
+            "description": "Optional target incarnation bound at resolution; mismatches are rejected.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expected_supervision_id": {
+            "description": "Optional supervision edge ID bound at resolution; mismatches are rejected.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Optional new display name: after trimming, 1–64 Unicode scalar values and no control characters.\n Omit to retain the current display name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "PromoteAgentRequest",
+        "type": "object"
+      },
+      "PromoteAgentResponse": {
+        "properties": {
+          "already_promoted": {
+            "type": "boolean"
+          },
+          "closed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "detail": {
+            "properties": {
+              "bootstrap": {
+                "properties": {
+                  "initial_message": {
+                    "properties": {
+                      "attempts": {
+                        "default": 0,
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "last_error": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "status": {
+                        "enum": [
+                          "pending",
+                          "succeeded",
+                          "failed"
+                        ],
+                        "type": "string"
+                      },
+                      "updated_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "updated_at"
+                    ],
+                    "type": "object"
+                  },
+                  "model": {
+                    "properties": {
+                      "attempts": {
+                        "default": 0,
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "last_error": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "status": {
+                        "enum": [
+                          "pending",
+                          "succeeded",
+                          "failed"
+                        ],
+                        "type": "string"
+                      },
+                      "updated_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "updated_at"
+                    ],
+                    "type": "object"
+                  },
+                  "runtime": {
+                    "properties": {
+                      "attempts": {
+                        "default": 0,
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "last_error": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "status": {
+                        "enum": [
+                          "pending",
+                          "succeeded",
+                          "failed"
+                        ],
+                        "type": "string"
+                      },
+                      "updated_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "updated_at"
+                    ],
+                    "type": "object"
+                  },
+                  "status": {
+                    "enum": [
+                      "ready",
+                      "degraded"
+                    ],
+                    "type": "string"
+                  },
+                  "template": {
+                    "properties": {
+                      "attempts": {
+                        "default": 0,
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "last_error": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "status": {
+                        "enum": [
+                          "pending",
+                          "succeeded",
+                          "failed"
+                        ],
+                        "type": "string"
+                      },
+                      "updated_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "updated_at"
+                    ],
+                    "type": "object"
+                  },
+                  "workspace": {
+                    "properties": {
+                      "attempts": {
+                        "default": 0,
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "last_error": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "status": {
+                        "enum": [
+                          "pending",
+                          "succeeded",
+                          "failed"
+                        ],
+                        "type": "string"
+                      },
+                      "updated_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "status",
+                      "updated_at"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "status",
+                  "template",
+                  "runtime",
+                  "workspace",
+                  "model",
+                  "initial_message"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "canonical_relations": {
+                "properties": {
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "capability_policy": {
+                    "properties": {
+                      "agent_id": {
+                        "type": "string"
+                      },
+                      "created_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "revision": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "rules": {
+                        "items": {
+                          "properties": {
+                            "effect": {
+                              "enum": [
+                                "allow",
+                                "deny"
+                              ],
+                              "type": "string"
+                            },
+                            "family": {
+                              "enum": [
+                                "core_agent",
+                                "local_environment",
+                                "web",
+                                "agent_creation",
+                                "authority_expanding",
+                                "external_trigger"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "family",
+                            "effect"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "agent_id",
+                      "revision",
+                      "rules",
+                      "created_at"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "durability": {
+                    "properties": {
+                      "agent_id": {
+                        "type": "string"
+                      },
+                      "created_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "durability": {
+                        "enum": [
+                          "persistent",
+                          "ephemeral"
+                        ],
+                        "type": "string"
+                      },
+                      "revision": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "agent_id",
+                      "durability",
+                      "revision",
+                      "created_at"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "identity_lifecycle": {
+                    "enum": [
+                      "active",
+                      "deleting",
+                      "deleted"
+                    ],
+                    "type": "string"
+                  },
+                  "issues": {
+                    "items": {
+                      "properties": {
+                        "axis": {
+                          "enum": [
+                            "lineage",
+                            "supervision",
+                            "durability",
+                            "lifecycle_attachment",
+                            "capability_policy",
+                            "message_policy"
+                          ],
+                          "type": "string"
+                        },
+                        "detail": {
+                          "type": "string"
+                        },
+                        "resolution": {
+                          "enum": [
+                            "resolved",
+                            "ambiguous",
+                            "contradictory",
+                            "missing_evidence"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "axis",
+                        "resolution",
+                        "detail"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "lifecycle_attachment": {
+                    "properties": {
+                      "agent_id": {
+                        "type": "string"
+                      },
+                      "attachment": {
+                        "enum": [
+                          "independent",
+                          "supervision_attached"
+                        ],
+                        "type": "string"
+                      },
+                      "created_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "revision": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "agent_id",
+                      "attachment",
+                      "revision",
+                      "created_at"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "lifecycle_fence": {
+                    "enum": [
+                      "open",
+                      "deletion_fenced",
+                      "tombstoned"
+                    ],
+                    "type": "string"
+                  },
+                  "lineage": {
+                    "properties": {
+                      "child_agent_id": {
+                        "type": "string"
+                      },
+                      "created_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "creation_cause": {
+                        "enum": [
+                          "legacy_spawn",
+                          "create_agent",
+                          "migration"
+                        ],
+                        "type": "string"
+                      },
+                      "parent_agent_id": {
+                        "type": "string"
+                      },
+                      "revision": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "child_agent_id",
+                      "parent_agent_id",
+                      "creation_cause",
+                      "revision",
+                      "created_at"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "message_policy": {
+                    "properties": {
+                      "agent_id": {
+                        "type": "string"
+                      },
+                      "created_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "default_effect": {
+                        "enum": [
+                          "allow",
+                          "deny"
+                        ],
+                        "type": "string"
+                      },
+                      "revision": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "rules": {
+                        "items": {
+                          "properties": {
+                            "effect": {
+                              "enum": [
+                                "allow",
+                                "deny"
+                              ],
+                              "type": "string"
+                            },
+                            "principal_id": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "principal_kind": {
+                              "enum": [
+                                "operator",
+                                "supervising_parent",
+                                "peer_agent",
+                                "external_ingress",
+                                "runtime_capability"
+                              ],
+                              "type": "string"
+                            },
+                            "route": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "principal_kind",
+                            "effect"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "agent_id",
+                      "revision",
+                      "default_effect",
+                      "rules",
+                      "created_at"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "resolution": {
+                    "enum": [
+                      "resolved",
+                      "ambiguous",
+                      "contradictory",
+                      "missing_evidence"
+                    ],
+                    "type": "string"
+                  },
+                  "sources": {
+                    "properties": {
+                      "capability_policy": {
+                        "enum": [
+                          "canonical",
+                          "legacy",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "durability": {
+                        "enum": [
+                          "canonical",
+                          "legacy",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "lifecycle_attachment": {
+                        "enum": [
+                          "canonical",
+                          "legacy",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "lineage": {
+                        "enum": [
+                          "canonical",
+                          "legacy",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "message_policy": {
+                        "enum": [
+                          "canonical",
+                          "legacy",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "supervision": {
+                        "enum": [
+                          "canonical",
+                          "legacy",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "supervision": {
+                    "properties": {
+                      "child_agent_id": {
+                        "type": "string"
+                      },
+                      "child_incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "close_reason": {
+                        "enum": [
+                          "deleted",
+                          "promoted",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "closed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "created_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "delegated_from_task_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "delegated_from_work_item_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "revision": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "state": {
+                        "enum": [
+                          "active",
+                          "cleanup_required",
+                          "closed"
+                        ],
+                        "type": "string"
+                      },
+                      "supervision_id": {
+                        "type": "string"
+                      },
+                      "supervisor_agent_id": {
+                        "type": "string"
+                      },
+                      "supervisor_incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "updated_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "supervision_id",
+                      "supervisor_agent_id",
+                      "child_agent_id",
+                      "state",
+                      "revision",
+                      "created_at",
+                      "updated_at"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "agent_id",
+                  "identity_lifecycle",
+                  "lifecycle_fence",
+                  "sources",
+                  "resolution"
+                ],
+                "type": "object"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "deletion": {
+                "properties": {
+                  "abandon_cleanup": {
+                    "description": "Cleanup scope recorded when an operator abandoned the job.",
+                    "properties": {
+                      "completed_phases": {
+                        "description": "Phases that had already completed when the job stopped.",
+                        "items": {
+                          "enum": [
+                            "fence",
+                            "quiesce",
+                            "ingress",
+                            "scheduler",
+                            "workspace",
+                            "archive",
+                            "index",
+                            "home",
+                            "finalize"
+                          ],
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "private_history_cleared": {
+                        "description": "True when the private-history purge proof is current and no residue\n was found at abandonment time.",
+                        "type": "boolean"
+                      },
+                      "residual_artifacts": {
+                        "description": "True when deletion phases or private-history/lineage artifacts remain.",
+                        "type": "boolean"
+                      },
+                      "retained_lineage_children": {
+                        "description": "Number of canonical lineage child records still attached at\n abandonment time.",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "completed_phases",
+                      "private_history_cleared",
+                      "retained_lineage_children",
+                      "residual_artifacts"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "archive_path": {
+                    "description": "Explicit user-retained export, outside the deleted AgentHome.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "attempts": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "cascade_supervised_children": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "completed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "created_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "deletion_id": {
+                    "type": "string"
+                  },
+                  "expected_identity_revision": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "failure_kind": {
+                    "anyOf": [
+                      {
+                        "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                        "oneOf": [
+                          {
+                            "const": "terminal_invariant",
+                            "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "retry_budget_exhausted",
+                            "description": "The retry budget was exhausted while the failure stayed retryable.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "last_error": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "mode": {
+                    "default": "delete",
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "delete",
+                          "cleanup_repair"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "parent_cleanup",
+                        "description": "Supervision-authorized deletion that must preserve accepted work.",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "next_attempt_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "phase": {
+                    "enum": [
+                      "fence",
+                      "quiesce",
+                      "ingress",
+                      "scheduler",
+                      "workspace",
+                      "archive",
+                      "index",
+                      "home",
+                      "finalize"
+                    ],
+                    "type": "string"
+                  },
+                  "requested_by": {
+                    "type": "string"
+                  },
+                  "required_input": {
+                    "anyOf": [
+                      {
+                        "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                        "oneOf": [
+                          {
+                            "const": "ownership_resolution",
+                            "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "abandon_decision",
+                            "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                            "type": "string"
+                          },
+                          {
+                            "const": "unclassified",
+                            "description": "The job stopped without a classifiable required input.",
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Explicit operator input required to continue a stopped job."
+                  },
+                  "residue_verified_at": {
+                    "description": "When the residue scanner last verified the private-history purge for\n a Completed job (or the pipeline itself completed it under the current\n deletion flow). Completed jobs carrying this marker are skipped by the\n legacy residue scan; marker-less historical Completed jobs converge by\n getting the marker after one verification pass.",
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "status": {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "pending",
+                          "running",
+                          "retryable_failed",
+                          "completed"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "needs_attention",
+                        "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                        "type": "string"
+                      },
+                      {
+                        "const": "abandoned",
+                        "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "updated_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "workspace_resume": {
+                    "description": "Durable receipt, not authority to skip a root on any other job or stop.",
+                    "properties": {
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "execution_root_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "execution_root_id",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "deletion_id",
+                  "agent_id",
+                  "status",
+                  "phase",
+                  "requested_by",
+                  "expected_identity_revision",
+                  "attempts",
+                  "created_at",
+                  "updated_at"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "display_name": {
+                "type": "string"
+              },
+              "execution_driver": {
+                "description": "Configuration-level execution driver. `None` (or omitted) keeps the\n native-driver interpretation for older payloads.",
+                "properties": {
+                  "harness_profile": {
+                    "description": "ACP harness profile name; falls back to the runtime default profile.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "default": "native",
+                    "description": "Which execution engine owns an agent's inner turn loop.\n\n `native` keeps Holon's own provider turn. `acp` hands the inner loop to an\n external ACP harness process that the runtime supervises.",
+                    "enum": [
+                      "native",
+                      "acp"
+                    ],
+                    "type": "string"
+                  },
+                  "role": {
+                    "description": "Role text delivered through the negotiated persona channel.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "identity": {
+                "properties": {
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "can_rename": {
+                    "default": false,
+                    "description": "True for an active Agent. The rename endpoint still checks control authorization.",
+                    "type": "boolean"
+                  },
+                  "delegated_from_task_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "incarnation": {
+                    "default": 1,
+                    "description": "Monotonic incarnation counter; 1 for the original identity and +1\n for every explicit recreation of the same agent id after a fully\n completed deletion.",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "is_default_agent": {
+                    "type": "boolean"
+                  },
+                  "lineage_parent_agent_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "parent_agent_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "status": {
+                    "enum": [
+                      "active",
+                      "deleting",
+                      "deleted"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "agent_id",
+                  "status",
+                  "is_default_agent"
+                ],
+                "type": "object"
+              },
+              "lineage_children": {
+                "items": {
+                  "properties": {
+                    "child_agent_id": {
+                      "type": "string"
+                    },
+                    "created_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "creation_cause": {
+                      "enum": [
+                        "legacy_spawn",
+                        "create_agent",
+                        "migration"
+                      ],
+                      "type": "string"
+                    },
+                    "parent_agent_id": {
+                      "type": "string"
+                    },
+                    "revision": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "child_agent_id",
+                    "parent_agent_id",
+                    "creation_cause",
+                    "revision",
+                    "created_at"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "runtime_model": {
+                "description": "Unified driver-aware runtime model view; omitted for older payloads.",
+                "properties": {
+                  "acp": {
+                    "properties": {
+                      "attempt": {
+                        "enum": [
+                          "pending",
+                          "accepted",
+                          "confirmed",
+                          "failed",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "can_refresh_choices": {
+                        "type": "boolean"
+                      },
+                      "choices": {
+                        "items": {
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "name": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "name"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "choices_source": {
+                        "enum": [
+                          "live",
+                          "cached",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "current_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "failure": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "last_confirmed_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "requested_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "source": {
+                        "enum": [
+                          "agent",
+                          "profile",
+                          "harness"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "source",
+                      "choices"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "type": "string"
+                  },
+                  "native": {
+                    "properties": {
+                      "active_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "effective_fallback_models": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "effective_model": {
+                        "type": "string"
+                      },
+                      "effective_service_tier": {
+                        "description": "User preference; adapters own wire values such as Codex's `priority`.",
+                        "enum": [
+                          "default",
+                          "fast",
+                          "ultrafast",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "fallback_active": {
+                        "default": false,
+                        "type": "boolean"
+                      },
+                      "override_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "override_reasoning_effort": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "override_service_tier": {
+                        "description": "User preference; adapters own wire values such as Codex's `priority`.",
+                        "enum": [
+                          "default",
+                          "fast",
+                          "ultrafast",
+                          null
+                        ],
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "requested_model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "runtime_default_model": {
+                        "type": "string"
+                      },
+                      "source": {
+                        "enum": [
+                          "runtime_default",
+                          "agent_override"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "source",
+                      "runtime_default_model",
+                      "effective_model"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "identity",
+              "display_name",
+              "created_at",
+              "updated_at",
+              "canonical_relations"
+            ],
+            "type": "object"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "promoted": {
+            "description": "True when this request performed the promotion; false when replaying the\n same completed promotion without side effects.",
+            "type": "boolean"
+          },
+          "supervision_id": {
+            "type": "string"
+          },
+          "supervisor_agent_id": {
+            "type": "string"
+          },
+          "supervisor_incarnation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "promoted",
+          "already_promoted",
+          "supervision_id",
+          "supervisor_agent_id",
+          "closed_at",
+          "detail"
+        ],
+        "title": "PromoteAgentResponse",
+        "type": "object"
+      },
       "QueueDispositionsPage": {
         "properties": {
           "agent_id": {
@@ -42443,6 +43915,74 @@
           }
         ],
         "summary": "Operator ingress",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/promote": {
+      "post": {
+        "description": "Atomically promote a supervised subagent in place to a self-owned, persistent, independent agent while preserving its ID, incarnation, lineage, home, history, memory, work items, and workspace bindings. Rejects when the target is executing, has an in-flight invocation, or has an unsettled task result. A declared caller is an audit trace, not an authorization grant.",
+        "operationId": "promoteAgent",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromoteAgentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromoteAgentResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Promote subagent",
         "tags": [
           "control"
         ]

@@ -1952,6 +1952,40 @@ pub async fn preflight_agent_cleanup(
     }))
 }
 
+pub async fn promote_agent(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<PromoteAgentRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    // Peer control-plane contract: declared caller is audit/trace only and
+    // never grants or restricts promotion authority (#5572).
+    let declared_caller = declared_control_caller(&headers)?;
+    let result = state
+        .host
+        .promote_agent(
+            &agent_id,
+            request.name.as_deref(),
+            request.expected_incarnation,
+            request.expected_supervision_id.as_deref(),
+            "authenticated_operator_control",
+            declared_caller,
+        )
+        .await
+        .map_err(agent_access_error)?;
+    Ok(Json(PromoteAgentResponse {
+        ok: true,
+        promoted: result.promoted,
+        already_promoted: result.already_promoted,
+        supervision_id: result.supervision_id,
+        supervisor_agent_id: result.supervisor_agent_id,
+        supervisor_incarnation: result.supervisor_incarnation,
+        closed_at: result.closed_at,
+        detail: result.detail,
+    }))
+}
+
 pub async fn delete_agent(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,

@@ -352,6 +352,33 @@ incarnation。`--expected-incarnation` 不能与 `--cascade-supervised-children`
 `self` 即可重命名当前 Agent；在 Agent Shell 之外须指定目标 ID。
 显示名可以重复，也可以包含 `/`、`\` 和 `:`；改名不会改变 Agent ID。
 
+`holon agent promote <AGENT_ID> [--name <NAME>]` 在一次原子操作中将受监督的
+Subagent 原地提升为独立常驻 Agent（`SelfOwned + Persistent + Independent`），
+同时关闭当前监督边、解除原监督者的清理责任与派生授权。提升保留原 `agent_id`、
+`incarnation`、创建血缘（lineage）、`AgentHome`、对话历史、记忆、WorkItem、
+工作区绑定以及原有能力策略（不扩大工具权限），且不影响目标自身正在监督的下级
+Subagent。
+
+```bash
+# 省略 --name，保留原显示名称
+holon agent promote subagent_abc123
+
+# 指定 --name，仅修改显示名称，不改变 agent_id 与 incarnation
+holon agent promote subagent_abc123 --name "发布审查员"
+
+# 若目标正在执行、存在在途调用或结果尚未结算，命令会返回 `agent_promote_blocked`
+# 并说明阻塞原因；不会强制取消、代为结算或排队自动提升。
+# 等待阻塞解除后显式重试：
+holon agent status subagent_abc123
+holon agent promote subagent_abc123 --name "发布审查员"
+```
+
+对同一已完成提升的重复请求会无副作用地返回 `already_promoted: true`（不会重复
+关闭监督边，也不会覆盖后续改名）。对普通独立 Agent 或已重建/关系不匹配的身份
+发起提升会返回 `agent_promote_forbidden`。与其他控制面命令一致，`<AGENT_ID>`
+以显式参数为准，caller 声明（`HOLON_CALLER_AGENT_ID`）仅供审计追踪而不作授权
+凭据，畸形声明会直接报错拒绝。
+
 ### Agent 间消息、调用与内部入队
 
 ```bash

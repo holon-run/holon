@@ -399,6 +399,10 @@ mod tests {
                 revision: 99,
                 created_at: now,
                 updated_at: now,
+                supervisor_incarnation: None,
+                child_incarnation: None,
+                closed_at: None,
+                close_reason: None,
             })?;
         db.transaction(|tx| {
             tx.execute(

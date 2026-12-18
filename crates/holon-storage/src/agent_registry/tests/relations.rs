@@ -296,6 +296,10 @@ fn repository_round_trips_mixed_canonical_and_legacy_axes() -> Result<()> {
             revision: 1,
             created_at: child.created_at,
             updated_at: child.updated_at,
+            supervisor_incarnation: None,
+            child_incarnation: None,
+            closed_at: None,
+            close_reason: None,
         },
     )?;
     RELATIONS.upsert_durability(
@@ -487,6 +491,10 @@ fn repository_rejects_two_active_supervisors_for_one_child() -> Result<()> {
             revision: 1,
             created_at,
             updated_at: created_at,
+            supervisor_incarnation: None,
+            child_incarnation: None,
+            closed_at: None,
+            close_reason: None,
         },
     )?;
     let error = RELATIONS
@@ -502,6 +510,10 @@ fn repository_rejects_two_active_supervisors_for_one_child() -> Result<()> {
                 revision: 1,
                 created_at,
                 updated_at: created_at,
+                supervisor_incarnation: None,
+                child_incarnation: None,
+                closed_at: None,
+                close_reason: None,
             },
         )
         .unwrap_err();

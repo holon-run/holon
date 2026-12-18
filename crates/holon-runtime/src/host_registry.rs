@@ -216,6 +216,7 @@ impl RuntimeRegistry {
         self.agent_identity_reads(|record| {
             record.status == crate::types::AgentRegistryStatus::Active
                 && record.kind == crate::types::AgentKind::Child
+                && record.ownership() == crate::types::AgentOwnership::ParentSupervised
                 && record.parent_agent_id.as_deref() == Some(parent_agent_id)
         })
     }

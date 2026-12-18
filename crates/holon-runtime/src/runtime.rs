@@ -5763,6 +5763,12 @@ impl RuntimeHandle {
                             < budget.max_turns),
                     "subagent_reminder_deferred: parent_budget_exhausted"
                 );
+                anyhow::ensure!(
+                    self.inner
+                        .runtime_db
+                        .subagent_reminder_is_current(&message, self.now())?,
+                    "subagent_reminder_stale: candidate supervision or identity changed"
+                );
             }
             let previous_status = committed_state.status.clone();
             let previous_sleeping_until = committed_state.sleeping_until;

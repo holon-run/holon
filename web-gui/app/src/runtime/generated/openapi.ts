@@ -2017,6 +2017,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Promote subagent
+         * @description Atomically promote a supervised subagent in place to a self-owned, persistent, independent agent while preserving its ID, incarnation, lineage, home, history, memory, work items, and workspace bindings. Rejects when the target is executing, has an in-flight invocation, or has an unsettled task result. A declared caller is an audit trace, not an authorization grant.
+         */
+        post: operations["promoteAgent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/prompt": {
         parameters: {
             query?: never;
@@ -4957,6 +4977,12 @@ export interface components {
                 };
                 supervision?: {
                     child_agent_id: string;
+                    /** Format: uint64 */
+                    child_incarnation?: number | null;
+                    /** @enum {string|null} */
+                    close_reason?: "deleted" | "promoted" | null;
+                    /** Format: date-time */
+                    closed_at?: string | null;
                     /** Format: date-time */
                     created_at: string;
                     delegated_from_task_id?: string | null;
@@ -4967,6 +4993,8 @@ export interface components {
                     state: "active" | "cleanup_required" | "closed";
                     supervision_id: string;
                     supervisor_agent_id: string;
+                    /** Format: uint64 */
+                    supervisor_incarnation?: number | null;
                     /** Format: date-time */
                     updated_at: string;
                 } | null;
@@ -6343,6 +6371,12 @@ export interface components {
                 };
                 supervision?: {
                     child_agent_id: string;
+                    /** Format: uint64 */
+                    child_incarnation?: number | null;
+                    /** @enum {string|null} */
+                    close_reason?: "deleted" | "promoted" | null;
+                    /** Format: date-time */
+                    closed_at?: string | null;
                     /** Format: date-time */
                     created_at: string;
                     delegated_from_task_id?: string | null;
@@ -6353,6 +6387,8 @@ export interface components {
                     state: "active" | "cleanup_required" | "closed";
                     supervision_id: string;
                     supervisor_agent_id: string;
+                    /** Format: uint64 */
+                    supervisor_incarnation?: number | null;
                     /** Format: date-time */
                     updated_at: string;
                 } | null;
@@ -6653,6 +6689,12 @@ export interface components {
                     };
                     supervision?: {
                         child_agent_id: string;
+                        /** Format: uint64 */
+                        child_incarnation?: number | null;
+                        /** @enum {string|null} */
+                        close_reason?: "deleted" | "promoted" | null;
+                        /** Format: date-time */
+                        closed_at?: string | null;
                         /** Format: date-time */
                         created_at: string;
                         delegated_from_task_id?: string | null;
@@ -6663,6 +6705,8 @@ export interface components {
                         state: "active" | "cleanup_required" | "closed";
                         supervision_id: string;
                         supervisor_agent_id: string;
+                        /** Format: uint64 */
+                        supervisor_incarnation?: number | null;
                         /** Format: date-time */
                         updated_at: string;
                     } | null;
@@ -11703,6 +11747,388 @@ export interface components {
          * @enum {string}
          */
         ProjectionEffect: "none" | "display_invalidation";
+        /** PromoteAgentRequest */
+        PromoteAgentRequest: {
+            /**
+             * Format: uint64
+             * @description Optional target incarnation bound at resolution; mismatches are rejected.
+             */
+            expected_incarnation?: number | null;
+            /** @description Optional supervision edge ID bound at resolution; mismatches are rejected. */
+            expected_supervision_id?: string | null;
+            /**
+             * @description Optional new display name: after trimming, 1–64 Unicode scalar values and no control characters.
+             *      Omit to retain the current display name.
+             */
+            name?: string | null;
+        };
+        /** PromoteAgentResponse */
+        PromoteAgentResponse: {
+            already_promoted: boolean;
+            /** Format: date-time */
+            closed_at: string;
+            detail: {
+                bootstrap?: {
+                    initial_message: {
+                        /**
+                         * Format: uint32
+                         * @default 0
+                         */
+                        attempts: number;
+                        last_error?: string | null;
+                        /** @enum {string} */
+                        status: "pending" | "succeeded" | "failed";
+                        /** Format: date-time */
+                        updated_at: string;
+                    };
+                    model: {
+                        /**
+                         * Format: uint32
+                         * @default 0
+                         */
+                        attempts: number;
+                        last_error?: string | null;
+                        /** @enum {string} */
+                        status: "pending" | "succeeded" | "failed";
+                        /** Format: date-time */
+                        updated_at: string;
+                    };
+                    runtime: {
+                        /**
+                         * Format: uint32
+                         * @default 0
+                         */
+                        attempts: number;
+                        last_error?: string | null;
+                        /** @enum {string} */
+                        status: "pending" | "succeeded" | "failed";
+                        /** Format: date-time */
+                        updated_at: string;
+                    };
+                    /** @enum {string} */
+                    status: "ready" | "degraded";
+                    template: {
+                        /**
+                         * Format: uint32
+                         * @default 0
+                         */
+                        attempts: number;
+                        last_error?: string | null;
+                        /** @enum {string} */
+                        status: "pending" | "succeeded" | "failed";
+                        /** Format: date-time */
+                        updated_at: string;
+                    };
+                    workspace: {
+                        /**
+                         * Format: uint32
+                         * @default 0
+                         */
+                        attempts: number;
+                        last_error?: string | null;
+                        /** @enum {string} */
+                        status: "pending" | "succeeded" | "failed";
+                        /** Format: date-time */
+                        updated_at: string;
+                    };
+                } | null;
+                canonical_relations: {
+                    agent_id: string;
+                    capability_policy?: {
+                        agent_id: string;
+                        /** Format: date-time */
+                        created_at: string;
+                        /** Format: uint64 */
+                        revision: number;
+                        rules: {
+                            /** @enum {string} */
+                            effect: "allow" | "deny";
+                            /** @enum {string} */
+                            family: "core_agent" | "local_environment" | "web" | "agent_creation" | "authority_expanding" | "external_trigger";
+                        }[];
+                    } | null;
+                    durability?: {
+                        agent_id: string;
+                        /** Format: date-time */
+                        created_at: string;
+                        /** @enum {string} */
+                        durability: "persistent" | "ephemeral";
+                        /** Format: uint64 */
+                        revision: number;
+                    } | null;
+                    /** @enum {string} */
+                    identity_lifecycle: "active" | "deleting" | "deleted";
+                    issues?: {
+                        /** @enum {string} */
+                        axis: "lineage" | "supervision" | "durability" | "lifecycle_attachment" | "capability_policy" | "message_policy";
+                        detail: string;
+                        /** @enum {string} */
+                        resolution: "resolved" | "ambiguous" | "contradictory" | "missing_evidence";
+                    }[];
+                    lifecycle_attachment?: {
+                        agent_id: string;
+                        /** @enum {string} */
+                        attachment: "independent" | "supervision_attached";
+                        /** Format: date-time */
+                        created_at: string;
+                        /** Format: uint64 */
+                        revision: number;
+                    } | null;
+                    /** @enum {string} */
+                    lifecycle_fence: "open" | "deletion_fenced" | "tombstoned";
+                    lineage?: {
+                        child_agent_id: string;
+                        /** Format: date-time */
+                        created_at: string;
+                        /** @enum {string} */
+                        creation_cause: "legacy_spawn" | "create_agent" | "migration";
+                        parent_agent_id: string;
+                        /** Format: uint64 */
+                        revision: number;
+                    } | null;
+                    message_policy?: {
+                        agent_id: string;
+                        /** Format: date-time */
+                        created_at: string;
+                        /** @enum {string} */
+                        default_effect: "allow" | "deny";
+                        /** Format: uint64 */
+                        revision: number;
+                        rules: {
+                            /** @enum {string} */
+                            effect: "allow" | "deny";
+                            principal_id?: string | null;
+                            /** @enum {string} */
+                            principal_kind: "operator" | "supervising_parent" | "peer_agent" | "external_ingress" | "runtime_capability";
+                            route?: string | null;
+                        }[];
+                    } | null;
+                    /** @enum {string} */
+                    resolution: "resolved" | "ambiguous" | "contradictory" | "missing_evidence";
+                    sources: {
+                        /** @enum {string|null} */
+                        capability_policy?: "canonical" | "legacy" | null;
+                        /** @enum {string|null} */
+                        durability?: "canonical" | "legacy" | null;
+                        /** @enum {string|null} */
+                        lifecycle_attachment?: "canonical" | "legacy" | null;
+                        /** @enum {string|null} */
+                        lineage?: "canonical" | "legacy" | null;
+                        /** @enum {string|null} */
+                        message_policy?: "canonical" | "legacy" | null;
+                        /** @enum {string|null} */
+                        supervision?: "canonical" | "legacy" | null;
+                    };
+                    supervision?: {
+                        child_agent_id: string;
+                        /** Format: uint64 */
+                        child_incarnation?: number | null;
+                        /** @enum {string|null} */
+                        close_reason?: "deleted" | "promoted" | null;
+                        /** Format: date-time */
+                        closed_at?: string | null;
+                        /** Format: date-time */
+                        created_at: string;
+                        delegated_from_task_id?: string | null;
+                        delegated_from_work_item_id?: string | null;
+                        /** Format: uint64 */
+                        revision: number;
+                        /** @enum {string} */
+                        state: "active" | "cleanup_required" | "closed";
+                        supervision_id: string;
+                        supervisor_agent_id: string;
+                        /** Format: uint64 */
+                        supervisor_incarnation?: number | null;
+                        /** Format: date-time */
+                        updated_at: string;
+                    } | null;
+                };
+                /** Format: date-time */
+                created_at: string;
+                deletion?: {
+                    /** @description Cleanup scope recorded when an operator abandoned the job. */
+                    abandon_cleanup?: {
+                        /** @description Phases that had already completed when the job stopped. */
+                        completed_phases: ("fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize")[];
+                        /**
+                         * @description True when the private-history purge proof is current and no residue
+                         *      was found at abandonment time.
+                         */
+                        private_history_cleared: boolean;
+                        /** @description True when deletion phases or private-history/lineage artifacts remain. */
+                        residual_artifacts: boolean;
+                        /**
+                         * Format: uint64
+                         * @description Number of canonical lineage child records still attached at
+                         *      abandonment time.
+                         */
+                        retained_lineage_children: number;
+                    } | null;
+                    agent_id: string;
+                    /** @description Explicit user-retained export, outside the deleted AgentHome. */
+                    archive_path?: string | null;
+                    /** Format: uint32 */
+                    attempts: number;
+                    /** @default false */
+                    cascade_supervised_children: boolean;
+                    /** Format: date-time */
+                    completed_at?: string | null;
+                    /** Format: date-time */
+                    created_at: string;
+                    deletion_id: string;
+                    /** Format: uint64 */
+                    expected_identity_revision: number;
+                    failure_kind?: ("terminal_invariant" | "retry_budget_exhausted") | null;
+                    last_error?: string | null;
+                    /** @default delete */
+                    mode: ("delete" | "cleanup_repair") | "parent_cleanup";
+                    /** Format: date-time */
+                    next_attempt_at?: string | null;
+                    /** @enum {string} */
+                    phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    requested_by: string;
+                    /** @description Explicit operator input required to continue a stopped job. */
+                    required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
+                    /**
+                     * Format: date-time
+                     * @description When the residue scanner last verified the private-history purge for
+                     *      a Completed job (or the pipeline itself completed it under the current
+                     *      deletion flow). Completed jobs carrying this marker are skipped by the
+                     *      legacy residue scan; marker-less historical Completed jobs converge by
+                     *      getting the marker after one verification pass.
+                     */
+                    residue_verified_at?: string | null;
+                    status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                    /** Format: date-time */
+                    updated_at: string;
+                    /** @description Durable receipt, not authority to skip a root on any other job or stop. */
+                    workspace_resume?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        execution_root_id: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
+                } | null;
+                display_name: string;
+                /**
+                 * @description Configuration-level execution driver. `None` (or omitted) keeps the
+                 *      native-driver interpretation for older payloads.
+                 */
+                execution_driver?: {
+                    /** @description ACP harness profile name; falls back to the runtime default profile. */
+                    harness_profile?: string | null;
+                    /**
+                     * @description Which execution engine owns an agent's inner turn loop.
+                     *
+                     *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+                     *      external ACP harness process that the runtime supervises.
+                     * @default native
+                     * @enum {string}
+                     */
+                    kind: "native" | "acp";
+                    /** @description Role text delivered through the negotiated persona channel. */
+                    role?: string | null;
+                } | null;
+                identity: {
+                    agent_id: string;
+                    /**
+                     * @description True for an active Agent. The rename endpoint still checks control authorization.
+                     * @default false
+                     */
+                    can_rename: boolean;
+                    delegated_from_task_id?: string | null;
+                    /**
+                     * Format: uint64
+                     * @description Monotonic incarnation counter; 1 for the original identity and +1
+                     *      for every explicit recreation of the same agent id after a fully
+                     *      completed deletion.
+                     * @default 1
+                     */
+                    incarnation: number;
+                    is_default_agent: boolean;
+                    lineage_parent_agent_id?: string | null;
+                    name?: string | null;
+                    parent_agent_id?: string | null;
+                    /** @enum {string} */
+                    status: "active" | "deleting" | "deleted";
+                };
+                lineage_children?: {
+                    child_agent_id: string;
+                    /** Format: date-time */
+                    created_at: string;
+                    /** @enum {string} */
+                    creation_cause: "legacy_spawn" | "create_agent" | "migration";
+                    parent_agent_id: string;
+                    /** Format: uint64 */
+                    revision: number;
+                }[];
+                name?: string | null;
+                /** @description Unified driver-aware runtime model view; omitted for older payloads. */
+                runtime_model?: {
+                    acp?: {
+                        /** @enum {string|null} */
+                        attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        can_refresh_choices?: boolean;
+                        choices: {
+                            id: string;
+                            name: string;
+                        }[];
+                        /** @enum {string|null} */
+                        choices_source?: "live" | "cached" | null;
+                        current_model?: string | null;
+                        failure?: string | null;
+                        last_confirmed_model?: string | null;
+                        requested_model?: string | null;
+                        /** @enum {string} */
+                        source: "agent" | "profile" | "harness";
+                    } | null;
+                    kind: string;
+                    native?: {
+                        active_model?: string | null;
+                        effective_fallback_models?: string[];
+                        effective_model: string;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        effective_service_tier?: "default" | "fast" | "ultrafast" | null;
+                        /** @default false */
+                        fallback_active: boolean;
+                        override_model?: string | null;
+                        override_reasoning_effort?: string | null;
+                        /**
+                         * @description User preference; adapters own wire values such as Codex's `priority`.
+                         * @enum {string|null}
+                         */
+                        override_service_tier?: "default" | "fast" | "ultrafast" | null;
+                        requested_model?: string | null;
+                        runtime_default_model: string;
+                        /** @enum {string} */
+                        source: "runtime_default" | "agent_override";
+                    } | null;
+                } | null;
+                /** Format: date-time */
+                updated_at: string;
+            };
+            ok: boolean;
+            /**
+             * @description True when this request performed the promotion; false when replaying the
+             *      same completed promotion without side effects.
+             */
+            promoted: boolean;
+            supervision_id: string;
+            supervisor_agent_id: string;
+            /** Format: uint64 */
+            supervisor_incarnation?: number | null;
+        };
         /** QueueDispositionsPage */
         QueueDispositionsPage: {
             agent_id: string;
@@ -18781,6 +19207,51 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    promoteAgent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromoteAgentRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromoteAgentResponse"];
                 };
             };
             /** @description Client error JSON response. */

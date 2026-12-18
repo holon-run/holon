@@ -1082,3 +1082,215 @@ async fn acp_active_turn_send_and_invoke_acp_subagent_work_without_source_vars_o
 
     Ok(())
 }
+
+#[tokio::test]
+async fn agent_promote_cli_roundtrip_name_caller_matrix_and_replay() -> Result<()> {
+    let f = Fixture::new().await?;
+
+    // Helper to spawn a real subagent under `parent` via `holon agent invoke --new-subagent`
+    // and wait until its invocation task and result settlement are complete and idle.
+    let spawn_settled_subagent = |parent: &'static str, name: &'static str| {
+        let f = &f;
+        async move {
+            let out = f
+                .command(
+                    Some(parent),
+                    "runtime_instruction",
+                    &[
+                        "agent",
+                        "invoke",
+                        "--new-subagent",
+                        "--name",
+                        name,
+                        "--output",
+                        "json",
+                        "finish quick task",
+                    ],
+                )
+                .output()
+                .await?;
+            assert!(
+                out.status.success(),
+                "invoke failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let receipt: Value = serde_json::from_slice(&out.stdout)?;
+            let child_id = receipt["agent_id"]
+                .as_str()
+                .expect("child agent_id")
+                .to_owned();
+            let task_id = receipt["task_handle"]["task_id"]
+                .as_str()
+                .expect("task_id")
+                .to_owned();
+
+            // Wait for invocation task completion, settlement, and child idle state.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                let task_done = f
+                    .host
+                    .runtime_db()
+                    .tasks()
+                    .latest(&task_id)?
+                    .is_some_and(|t| {
+                        matches!(
+                            t.status,
+                            holon::types::TaskStatus::Completed
+                                | holon::types::TaskStatus::Failed
+                                | holon::types::TaskStatus::Cancelled
+                        )
+                    });
+                let child_idle = f
+                    .host
+                    .runtime_db()
+                    .agent_states()
+                    .latest(&child_id)?
+                    .is_some_and(|s| {
+                        matches!(
+                            s.status,
+                            holon::types::AgentStatus::AwakeIdle
+                                | holon::types::AgentStatus::Asleep
+                                | holon::types::AgentStatus::Stopped
+                        ) && s.current_run_id.is_none()
+                    });
+                let parent_idle = f
+                    .host
+                    .runtime_db()
+                    .agent_states()
+                    .latest(parent)?
+                    .is_some_and(|s| {
+                        matches!(
+                            s.status,
+                            holon::types::AgentStatus::AwakeIdle
+                                | holon::types::AgentStatus::Asleep
+                                | holon::types::AgentStatus::Stopped
+                        ) && s.current_run_id.is_none()
+                    });
+                if task_done && child_idle && parent_idle {
+                    let conn = f.host.runtime_db().connection()?;
+                    let pending_settlements: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM task_result_settlements s
+                         JOIN tasks t ON t.task_id = s.task_id
+                         WHERE t.child_agent_id = ?1 AND s.state != 'settled'",
+                        [&child_id],
+                        |row| row.get(0),
+                    )?;
+                    let pending_queue: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM queue_entries
+                         WHERE agent_id = ?1 AND status IN ('queued','dequeued','interrupted')",
+                        [&child_id],
+                        |row| row.get(0),
+                    )?;
+                    if pending_settlements == 0 && pending_queue == 0 {
+                        break;
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let task = f.host.runtime_db().tasks().latest(&task_id)?;
+                    let c_state = f.host.runtime_db().agent_states().latest(&child_id)?;
+                    let p_state = f.host.runtime_db().agent_states().latest(parent)?;
+                    panic!(
+                        "timed out waiting for subagent {child_id} / task {task_id} to settle: \
+                         task={task:?} child_state={c_state:?} parent_state={p_state:?}"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Ok::<String, anyhow::Error>(child_id)
+        }
+    };
+
+    // 1. Promote WITHOUT --name under no caller declaration -> keeps original display name.
+    let child1 = spawn_settled_subagent(A, "Keep My Name").await?;
+    let out1 = f
+        .command(None, "operator_instruction", &["agent", "promote", &child1])
+        .output()
+        .await?;
+    assert!(
+        out1.status.success(),
+        "promote without --name failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let body1: Value = serde_json::from_slice(&out1.stdout)?;
+    assert_eq!(body1["ok"], true);
+    assert_eq!(body1["promoted"], true);
+    assert_eq!(body1["already_promoted"], false);
+    assert_eq!(body1["detail"]["identity"]["agent_id"], child1);
+    assert_eq!(body1["detail"]["identity"]["incarnation"], 1);
+    assert_eq!(body1["detail"]["identity"]["name"], "Keep My Name");
+
+    // Rename then replay promote -> already_promoted=true and later name is NOT overwritten!
+    let rename_out = f
+        .command(
+            None,
+            "operator_instruction",
+            &["agent", "rename", &child1, "--name", "Renamed After"],
+        )
+        .output()
+        .await?;
+    assert!(
+        rename_out.status.success(),
+        "rename failed: {}",
+        String::from_utf8_lossy(&rename_out.stderr)
+    );
+    let replay_out = f
+        .command(
+            Some(A),
+            "runtime_instruction",
+            &[
+                "agent",
+                "promote",
+                &child1,
+                "--name",
+                "Should Not Overwrite",
+            ],
+        )
+        .output()
+        .await?;
+    assert!(
+        replay_out.status.success(),
+        "replay promote failed: {}",
+        String::from_utf8_lossy(&replay_out.stderr)
+    );
+    let replay_body: Value = serde_json::from_slice(&replay_out.stdout)?;
+    assert_eq!(replay_body["promoted"], false);
+    assert_eq!(replay_body["already_promoted"], true);
+    assert_eq!(replay_body["detail"]["identity"]["name"], "Renamed After");
+
+    // 2. Promote WITH --name under declared caller B (self) -> updates display name only.
+    let child2 = spawn_settled_subagent(B, "Initial Two").await?;
+    let out2 = f
+        .command(
+            Some(&child2),
+            "runtime_instruction",
+            &["agent", "promote", &child2, "--name", "Standalone Two"],
+        )
+        .output()
+        .await?;
+    assert!(
+        out2.status.success(),
+        "promote with --name failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let body2: Value = serde_json::from_slice(&out2.stdout)?;
+    assert_eq!(body2["promoted"], true);
+    assert_eq!(body2["detail"]["identity"]["agent_id"], child2);
+    assert_eq!(body2["detail"]["identity"]["incarnation"], 1);
+    assert_eq!(body2["detail"]["identity"]["name"], "Standalone Two");
+
+    // 3. Malformed caller env fails closed before sending request.
+    let mut bad_cmd = f.command(None, "operator_instruction", &["agent", "promote", &child2]);
+    bad_cmd.env(HOLON_CALLER_AGENT_ID_ENV, "bad caller id");
+    bad_cmd.env(HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction");
+    let bad_out = bad_cmd.output().await?;
+    assert!(!bad_out.status.success());
+
+    // 4. Ordinary independent agent is rejected.
+    let ord_out = f
+        .command(None, "operator_instruction", &["agent", "promote", A])
+        .output()
+        .await?;
+    assert!(!ord_out.status.success());
+
+    Ok(())
+}

@@ -757,9 +757,22 @@ pub(crate) fn prepare_delivery_admission_tx(
             &candidate.caller.caller_principal
         }
     };
+    let active_supervision_matches = candidate.caller.principal_kind
+        != AgentMessagePrincipalKind::SupervisingParent
+        || relations.as_ref().is_some_and(|relations| {
+            relations.supervision.as_ref().is_some_and(|supervision| {
+                supervision.supervisor_agent_id == principal_id
+                    && matches!(
+                        supervision.state,
+                        crate::types::AgentSupervisionState::Active
+                            | crate::types::AgentSupervisionState::CleanupRequired
+                    )
+            })
+        });
     let matched_rule = policy.and_then(|policy| {
         policy.rules.iter().enumerate().find(|(_, rule)| {
             rule.principal_kind == candidate.caller.principal_kind
+                && (rule.effect == AgentPolicyEffect::Deny || active_supervision_matches)
                 && rule
                     .principal_id
                     .as_deref()

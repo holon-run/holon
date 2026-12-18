@@ -2316,6 +2316,15 @@ pub enum AgentCommands {
         #[arg(long = "name", value_name = "NAME")]
         name: String,
     },
+    /// Promote a supervised subagent in place to an independent persistent agent
+    #[command(name = "promote")]
+    Promote {
+        /// Explicit target subagent ID to promote
+        agent_id: String,
+        /// Optional new display name (trimmed, 1-64 chars, no control characters); omit to keep current name
+        #[arg(long = "name", value_name = "NAME")]
+        name: Option<String>,
+    },
     /// Retry incomplete post-create bootstrap steps
     Repair {
         agent_id: String,

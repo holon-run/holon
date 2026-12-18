@@ -332,19 +332,34 @@ explicitly choose a canonical lifecycle action:
 - stop the child through the canonical stop lifecycle while retaining active
   supervision and the unresolved cleanup obligation; or
 - delete the child through the canonical deletion job, fence, and tombstone
-  model, closing supervision as deletion completes.
+  model, closing supervision as deletion completes; or
+- explicitly promote the child in place (`holon agent promote <agent_id> [--name <name>]`),
+  atomically closing the active supervision edge (preserving parties,
+  incarnations, closing timestamp, and `promoted` reason for auditability),
+  removing its cleanup obligation and derived supervising-parent grant, and
+  transitioning the same identity to `SelfOwned + Persistent + Independent`.
 
-In the first release, neither keep/reuse nor stop is a supervision-closing
-transition. A kept child remains available for invocation. A stopped child
-remains `ephemeral` and `supervision_attached`; the parent retains lifecycle
-authority and may explicitly start it for later reuse or delete it. The
-supervision relation and cleanup obligation remain active in both cases.
-Because detach and persist are deferred, deletion completion is the only
-first-release transition that closes supervision for an attached child.
+Neither keep/reuse nor stop is a supervision-closing transition. A kept child
+remains available for invocation. A stopped child remains `ephemeral` and
+`supervision_attached`; the parent retains lifecycle authority and may
+explicitly start it for later reuse or delete it. The supervision relation and
+cleanup obligation remain active in both cases.
 
-Explicit detach or persist transitions are deferred beyond the first release.
-The normalized relation model must leave room for those transitions without
-requiring a new identity class.
+Deletion completion and the combined atomic in-place promotion transition
+(`ParentSupervised + ephemeral + supervision_attached` -> `SelfOwned +
+persistent + independent`, closing the active supervision edge in one
+transaction) are the only transitions that close supervision for an attached
+child. Standalone detach without persistence (leaving an unowned ephemeral
+agent), supervision transfer, automatic promotion, and reverse demotion remain
+disallowed.
+
+Promotion requires the target to have no live execution, in-flight invocation,
+or unsettled task result (rejecting without cancelling work, settling on the
+caller's behalf, or queueing an automatic promotion), preserves `agent_id`,
+`incarnation`, `lineage`, `AgentHome`, conversation history, memory, WorkItems,
+workspace bindings, capability policy, and non-derived message policy rules,
+and leaves any supervised children of the promoted agent intact under the
+promoted agent's own supervision.
 
 The runtime persists the unresolved cleanup obligation and executes the chosen
 transition. Stopping does not satisfy that obligation or transfer lifecycle
@@ -1372,7 +1387,8 @@ not be combined with first introducing the replacement state.
 - every active supervised child appears under its lineage parent;
 - operator navigation reaches the child's independent detail and conversation;
 - peer agents cannot enumerate the operator tree without explicit authority;
-- when detach is implemented, detaching lifecycle does not erase lineage;
+- promoting a supervised subagent in place closes its active supervision edge
+  without erasing creation lineage or expanding capability policy;
 - deleted identities stay out of the ordinary tree but retain historical
   evidence.
 
@@ -1402,8 +1418,8 @@ not be combined with first introducing the replacement state.
   persistent independent peer invocation, explicitly authorized peer, external
   binding, and unknown caller follow the initial authorization matrix;
 - an applicable explicit deny overrides an allow and supervision close removes
-  the derived parent grant; when detach is implemented, lifecycle detach does
-  not recreate it;
+  the derived parent grant; atomic in-place promotion closes supervision
+  without recreating the derived parent grant;
 - operator direct message and parent follow-up retain different provenance;
 - target transcript and prompt context preserve origin, authority class,
   correlation, causation, and admission evidence;
@@ -1445,15 +1461,15 @@ The following are not open:
 - direct operator messages preserve operator provenance;
 - delegated children remain ephemeral and supervision-attached by default;
 - stopping an attached child preserves parent lifecycle ownership and the
-  cleanup obligation until deletion or a future explicit detach/persist
-  transition;
+  cleanup obligation until deletion or an explicit atomic promotion transition;
 - invoking an existing agent does not acquire lifecycle authority;
 - invocation completion never implicitly stops or deletes its target;
 - the supervising parent chooses the subagent lifecycle action and the runtime
   durably executes it;
 - canonical relation and policy state uses normalized records;
-- the first release supports reuse, stop, and delete but defers explicit
-  detach/persist;
+- lifecycle management supports reuse, stop, delete, and the combined atomic
+  in-place promotion (`holon agent promote`); standalone detach, supervision
+  transfer, automatic promotion, and reverse demotion remain out of scope;
 - the first native tool surface contains `CreateAgent`, `SendAgentMessage`, and
   `InvokeAgent`;
 - `SpawnAgent` has no versioned agent-facing compatibility window;
@@ -1473,7 +1489,10 @@ receipts and a deletion-aware lifecycle fence, and expose it through
 
 Expose `CreateAgent`, `SendAgentMessage`, and `InvokeAgent`; remove `SpawnAgent`
 from the agent-facing tool surface without a versioned compatibility window;
-and defer explicit detach/persist plus authenticated operator HTTP invoke.
+support only the combined atomic in-place promotion (`holon agent promote`) for
+closing supervision without deletion (keeping standalone detach, supervision
+transfer, automatic promotion, and reverse demotion closed); and defer
+authenticated operator HTTP invoke.
 
 An active retained child may carry `cleanup_required` supervision when its
 supervisor is unavailable. This records unresolved responsibility while leaving
