@@ -383,6 +383,7 @@ const ConversationTurnCard = memo(function ConversationTurnCard({
   const wasActive = useRef(turn.execution.kind === "active");
   const presentation = turnResultPresentation(turn);
   const execution = turnExecutionPresentation(turn);
+  const isDeleted = presentation.kind === "deleted";
   // The entry means "this turn's content can be previewed for deletion",
   // not "the server will surely accept the DELETE": `settled` is the
   // result-settlement bit, not a deletion gate, so terminal turns with an
@@ -397,11 +398,15 @@ const ConversationTurnCard = memo(function ConversationTurnCard({
   const detailState = actions.detailLoadState(turn.turnId);
   const briefReady = turn.briefIds.every((id) => actions.briefRecord(id) !== null);
   const hasReadableBrief = turn.briefIds.length > 0 && briefReady;
-  const showExecutionNotice = execution !== "running" && execution !== "completed"
+  const showExecutionNotice = !isDeleted
+    && execution !== "running" && execution !== "completed"
     && !(execution === "waitingResult" && hasReadableBrief);
-  const awaitingResult = (execution === "waitingResult" && !hasReadableBrief)
-    || (turn.briefIds.length > 0 && !briefReady);
-  const timingStatus = actions.historyOnly && turn.execution.kind === "active" ? "unconfirmed"
+  const awaitingResult = !isDeleted && (
+    (execution === "waitingResult" && !hasReadableBrief)
+    || (turn.briefIds.length > 0 && !briefReady)
+  );
+  const timingStatus = isDeleted ? "completed"
+    : actions.historyOnly && turn.execution.kind === "active" ? "unconfirmed"
     : syncing && turn.execution.kind === "active" ? "syncing"
     : execution === "waitingResult" && hasReadableBrief ? "completed"
     : execution !== "running" && turn.briefIds.length > 0 && !briefReady && turn.execution.kind === "terminal" && turn.execution.outcome === "completed"
@@ -583,7 +588,7 @@ const ConversationTurnCard = memo(function ConversationTurnCard({
             {t(`agentPage.executionState.${execution === "waitingResult" && hasReadableBrief ? "finishingResult" : execution}`)}
           </div>
         ) : null}
-        {turn.execution.kind === "terminal" && turn.execution.outcome === "baseline_over_budget" ? (
+        {!isDeleted && turn.execution.kind === "terminal" && turn.execution.outcome === "baseline_over_budget" ? (
           <div className="conversation-turn-notice is-error" role="note">{t("agentCreation.budgetFailure")}</div>
         ) : null}
         {deduplicatedBriefs.map((entry) => (

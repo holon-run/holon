@@ -67,6 +67,7 @@ const group = (turn: ConversationTurnSummary): ConversationTurnGroup => ({
   turnIndex: turn.key.turn_index,
   revision: turn.revision,
   presentationClass: turn.presentation_class,
+  contentDeleted: turn.content_deleted,
   inputs: turn.inputs,
   execution: turn.execution,
   result: turn.result,
@@ -303,10 +304,23 @@ describe("turnResultPresentation", () => {
       reason: { kind: "aborted" },
     });
   });
+  it("classifies deleted turns as deleted even when unsettled", () => {
+    expect(turnResultPresentation(group(turnSummary("t", 1, {
+      content_deleted: true,
+      execution: { kind: "terminal", outcome: "completed" },
+      result: { kind: "deleted" },
+      settled: false,
+      brief_ids: [],
+    })))).toEqual({ kind: "deleted" });
+  });
 });
 
 
 describe("turn execution state", () => {
+  it("classifies active turns as running", () => {
+    expect(turnExecutionPresentation(group(turnSummary("t", 1)))).toBe("running");
+  });
+
   it.each([
     ["completed", null, "completed"],
     ["aborted", null, "interrupted"],
@@ -326,6 +340,51 @@ describe("turn execution state", () => {
       execution: { kind: "terminal", outcome: "completed" },
       result: { kind: "available" }, brief_ids: ["brief-1"], settled: false,
     })))).toBe("waitingResult");
+    expect(turnExecutionPresentation(group(turnSummary("t", 2, {
+      execution: { kind: "terminal", outcome: "completed" },
+      result: { kind: "pending" }, brief_ids: [], settled: false,
+    })))).toBe("waitingResult");
+  });
+
+  it("treats deleted turns as completed instead of waitingResult when unsettled", () => {
+    expect(turnExecutionPresentation(group(turnSummary("deleted-real", 1, {
+      content_deleted: true,
+      execution: { kind: "terminal", outcome: "completed" },
+      result: { kind: "deleted" },
+      brief_ids: [],
+      settled: false,
+    })))).toBe("completed");
+    expect(turnExecutionPresentation(group(turnSummary("deleted-flag-only", 2, {
+      content_deleted: true,
+      execution: { kind: "terminal", outcome: "completed" },
+      result: { kind: "pending" },
+      brief_ids: [],
+      settled: false,
+    })))).toBe("completed");
+    expect(turnExecutionPresentation(group(turnSummary("deleted-result-only", 3, {
+      execution: { kind: "terminal", outcome: "completed" },
+      result: { kind: "deleted" },
+      brief_ids: [],
+      settled: false,
+    })))).toBe("completed");
+  });
+
+  it.each([
+    ["aborted", null],
+    ["interrupted", { kind: "interrupted" }],
+    ["deferred_to_fallback", null],
+    ["provider_failed_needs_recovery", { kind: "failed", outcome: "provider_failed_needs_recovery" }],
+    ["baseline_over_budget", null],
+    ["completed", { kind: "waiting" }],
+  ] as const)("short-circuits deleted turns with %s terminal outcome to completed", (outcome, attention) => {
+    expect(turnExecutionPresentation(group(turnSummary("deleted-terminal", 1, {
+      content_deleted: true,
+      execution: { kind: "terminal", outcome },
+      attention,
+      result: { kind: "deleted" },
+      brief_ids: [],
+      settled: false,
+    })))).toBe("completed");
   });
 });
 

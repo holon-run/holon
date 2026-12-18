@@ -959,14 +959,57 @@ describe("turn content deletion entry", () => {
     expect(html).toContain('aria-label="Delete turn content"');
   });
 
-  it("hides the delete entry on turns whose content is already deleted", () => {
+  it("renders only placeholder without delete entry or waiting execution notices on unsettled deleted turns", () => {
     const html = renderTimeline([turnSummary("deleted-turn", 1, {
       content_deleted: true,
       execution: { kind: "terminal", outcome: "completed" },
-      settled: true,
+      started_at: "2026-09-29T00:00:00Z",
+      settled: false,
       result: { kind: "deleted" },
+      brief_ids: [],
     })], { onPreviewTurnDeletion: noop, onDeleteTurnContent: noop });
+    expect(html).toContain("#1");
+    expect(html).toContain('dateTime="2026-09-29T00:00:00Z"');
     expect(html).toContain("conversation content was deleted.");
     expect(html).not.toContain("conversation-turn-delete");
+    expect(html).not.toContain("Waiting for result");
+    expect(html).not.toContain("waiting for the result");
+    expect(html).not.toContain("conversation-turn-header-status");
+    expect(html).not.toContain('role="status"');
+  });
+
+  it.each([
+    "aborted",
+    "interrupted",
+    "deferred_to_fallback",
+    "provider_failed_needs_recovery",
+    "baseline_over_budget",
+  ] as const)("suppresses execution notices and header status on deleted %s turns", (outcome) => {
+    const html = renderTimeline([turnSummary("deleted-terminal", 2, {
+      content_deleted: true,
+      execution: { kind: "terminal", outcome },
+      started_at: "2026-09-29T00:00:00Z",
+      settled: false,
+      result: { kind: "deleted" },
+      brief_ids: [],
+    })], { onPreviewTurnDeletion: noop, onDeleteTurnContent: noop });
+    expect(html).toContain("#2");
+    expect(html).toContain("conversation content was deleted.");
+    expect(html).not.toContain("conversation-turn-delete");
+    expect(html).not.toContain("conversation-turn-header-status");
+    expect(html).not.toContain('role="status"');
+    expect(html).not.toContain("conversation-turn-notice is-error");
+  });
+
+  it("keeps waitingResult notice on non-deleted unsettled pending turns", () => {
+    const html = renderTimeline([turnSummary("pending-turn", 3, {
+      execution: { kind: "terminal", outcome: "completed" },
+      settled: false,
+      result: { kind: "pending" },
+      brief_ids: [],
+    })]);
+    expect(html).toContain("Waiting for result");
+    expect(html).toContain("Execution ended, waiting for the result");
+    expect(html).toContain("conversation-turn-header-status");
   });
 });
