@@ -82,10 +82,24 @@ impl RenderedPrompt {
             tool_prompt_context,
         );
         if let Some(content) = mcp_usage {
-            system_sections.push(crate::system_prompt::connector_usage_contract_section(
-                content,
-            ));
+            let footer = system_sections
+                .iter()
+                .position(|section| section.name == "response_language")
+                .unwrap_or(system_sections.len());
+            system_sections.insert(
+                footer,
+                crate::system_prompt::connector_usage_contract_section(content),
+            );
         }
+        debug_assert!(
+            crate::is_stability_monotonic(&system_sections, &context_sections),
+            "{:?}",
+            crate::first_stability_monotonicity_violation(&system_sections, &context_sections)
+                .map(|(turn_sec, non_turn)| format!(
+                    "prompt stability monotonicity violated: non-TurnScoped `{}` ({:?}) after TurnScoped `{}`",
+                    non_turn.id, non_turn.stability, turn_sec.id
+                ))
+        );
         let rendered_system_prompt = render_sections(&system_sections);
         let rendered_context_attachment = render_sections(&context_sections);
         let context_fingerprint = prompt_context_fingerprint(
@@ -168,6 +182,18 @@ impl RenderedPrompt {
                 PromptStability::AgentScoped,
                 lines.join("\n"),
             ),
+        );
+        debug_assert!(
+            crate::is_stability_monotonic(&self.system_sections, &self.context_sections),
+            "{:?}",
+            crate::first_stability_monotonicity_violation(
+                &self.system_sections,
+                &self.context_sections,
+            )
+            .map(|(turn_sec, non_turn)| format!(
+                "prompt stability monotonicity violated: non-TurnScoped `{}` ({:?}) after TurnScoped `{}`",
+                non_turn.id, non_turn.stability, turn_sec.id
+            ))
         );
         self.rendered_system_prompt = render_sections(&self.system_sections);
         let scope = prompt_cache_scope_fingerprint_for_agent(
@@ -525,5 +551,7 @@ fn built_context_owner(session: &AgentState) -> ProjectionOwner {
         })
 }
 
+#[cfg(test)]
+mod stability_layering_tests;
 #[cfg(test)]
 mod tests;

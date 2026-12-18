@@ -209,14 +209,15 @@ counts.
 Prompt assembly should build a fresh projection every turn, but each section
 should have explicit stability and budget behavior.
 
-The preferred order is:
+The preferred order is stability-monotonic across cache boundaries:
 
-1. stable system and policy prompt
-2. selected `AgentScoped` relevant episode anchors
-3. `TurnScoped` active WorkItem, current plan, todo list, and work refs
-4. `TurnScoped` queued and waiting work items
-5. `TurnScoped` recent turns, briefs, tools, and latest result
-6. current input and continuation context
+1. stable and `AgentScoped` system prompt (ending with `response_language`)
+2. `AgentScoped` static context prefix (`agent`, `execution_environment`, `worktree_session`, `skills_catalog`, `agent_home_notes_catalog`, `context_contract`)
+3. `TurnScoped` pinned directives (`workspace_recovery`, `event_turn`, `constrained_repair`) and `active_tasks`
+4. `TurnScoped` active WorkItem, current plan, todo list, and work refs
+5. `TurnScoped` selected relevant episode anchors (`relevant_episode_memory`) and queued/waiting work items
+6. `TurnScoped` recent turns, briefs, tools, and latest result
+7. `TurnScoped` current input, recovery batches, and continuation context
 
 Current WorkItem context should be rendered whenever there is active work.
 

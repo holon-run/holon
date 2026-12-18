@@ -5861,19 +5861,74 @@ mod tests {
             .content
             .contains("never override operator instruction"));
         assert!(catalog.content.contains("AGENTS.md"));
-        // The notes catalog must appear after the higher-priority
-        // AGENTS/working memory / current work item sections so it
-        // can never outrank them in the section list.
+        // To keep the AgentScoped prefix contiguous for cross-turn KV cache
+        // reuse (#5562), `agent_home_notes_catalog` renders in the AgentScoped
+        // prefix (render_order 35) before `context_contract` (40) and the
+        // TurnScoped `current_work_item` (50). Its lower priority is enforced
+        // by explicit semantic precedence text and by budget eviction
+        // (`RetentionPriority::Low`, `DropTier::Early`).
         let notes_idx = built
             .sections
             .iter()
             .position(|section| section.name == "agent_home_notes_catalog")
             .expect("agent_home_notes_catalog section should be present");
+        let contract_idx = built
+            .sections
+            .iter()
+            .position(|section| section.name == "context_contract")
+            .expect("context_contract section should be present");
         let work_item_idx = built
             .sections
             .iter()
             .position(|section| section.name == "current_work_item")
             .expect("current_work_item section should be present");
-        assert!(work_item_idx < notes_idx);
+        assert!(notes_idx < contract_idx);
+        assert!(contract_idx < work_item_idx);
+
+        // Under tight budget pressure, the low-priority notes catalog must be
+        // omitted before displacing pinned `current_work_item` or `current_input`.
+        let tight_budget = built
+            .plan_evidence
+            .decisions
+            .iter()
+            .filter(|decision| {
+                matches!(
+                    decision.candidate_id.as_str(),
+                    "current_work_item" | "continuation_anchor" | "current_input"
+                )
+            })
+            .map(|decision| decision.minimum_estimated_tokens)
+            .sum::<usize>()
+            + 8;
+        let tight = build_context(
+            &storage,
+            &session,
+            &execution_snapshot_for(&session),
+            &crate::types::SkillsRuntimeView::default(),
+            &current_message,
+            None,
+            &ContextConfig {
+                recent_messages: 4,
+                recent_briefs: 4,
+                compaction_trigger_messages: 10,
+                compaction_keep_recent_messages: 4,
+                prompt_budget_estimated_tokens: tight_budget,
+                ..ContextConfig::default()
+            },
+            dir.path(),
+        )
+        .unwrap();
+        assert!(tight
+            .sections
+            .iter()
+            .all(|section| section.name != "agent_home_notes_catalog"));
+        assert!(tight
+            .sections
+            .iter()
+            .any(|section| section.name == "current_work_item"));
+        assert!(tight
+            .sections
+            .iter()
+            .any(|section| section.name == "current_input"));
     }
 }
