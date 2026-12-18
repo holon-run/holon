@@ -710,3 +710,76 @@ async fn runtime_credentials_list_exposes_non_secret_metadata_only() {
     );
     assert_eq!(profile["header_keys"], serde_json::json!(["x-tenant"]));
 }
+
+#[tokio::test]
+async fn legacy_poll_scope_converges_shared_and_preserves_explicit_per_agent_across_edits() {
+    let home = tempdir().unwrap();
+    let state = connector_test_state(&home, AppState::for_unix, None);
+    let app = router(state.clone());
+
+    // 1. New connector omits poll_scope.
+    let (status, _) = put_definition(
+        &app,
+        "gh-new",
+        None,
+        r#"{"transport":"stdio","program":"agentinbox-github-mcp","enabled":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = request_json(&app, "GET", "/api/control/connectors/gh-new", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["definition"].get("poll_scope").is_none());
+
+    // 2. Legacy `poll_scope: "shared"` is accepted and omitted on save/read.
+    let (status, _) = put_definition(
+        &app,
+        "gh-shared",
+        None,
+        r#"{"transport":"stdio","program":"agentinbox-github-mcp","poll_scope":"shared","enabled":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = request_json(&app, "GET", "/api/control/connectors/gh-shared", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["definition"].get("poll_scope").is_none());
+
+    // 3. Legacy explicit `poll_scope: "per_agent"` is preserved across unrelated edits omitting `poll_scope`.
+    let (status, _) = put_definition(
+        &app,
+        "gh-isolated",
+        None,
+        r#"{"transport":"stdio","program":"agentinbox-github-mcp","poll_scope":"per_agent","session_scope":"shared","enabled":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) =
+        request_json(&app, "GET", "/api/control/connectors/gh-isolated", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["definition"]["poll_scope"], "per_agent");
+    assert_eq!(body["definition"]["session_scope"], "shared");
+
+    let (status, _) = put_definition(
+        &app,
+        "gh-isolated",
+        None,
+        r#"{"transport":"stdio","program":"agentinbox-github-mcp","description":"edited without poll_scope","session_scope":"per_agent","enabled":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) =
+        request_json(&app, "GET", "/api/control/connectors/gh-isolated", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["definition"]["description"],
+        "edited without poll_scope"
+    );
+    assert_eq!(body["definition"]["session_scope"], "per_agent");
+    assert_eq!(body["definition"]["poll_scope"], "per_agent");
+
+    let persisted =
+        crate::config::load_persisted_config_at(&crate::config::persisted_config_path(home.path()))
+            .unwrap();
+    assert!(persisted.connectors.instances["gh-isolated"].forces_isolated_polling());
+    assert!(!persisted.connectors.instances["gh-shared"].forces_isolated_polling());
+    assert!(!persisted.connectors.instances["gh-new"].forces_isolated_polling());
+}

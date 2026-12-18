@@ -228,6 +228,7 @@ fn unwrap_commit(result: Result<CommitOutcome, CommitError>, context: &str) -> C
     match result {
         Ok(outcome) => outcome,
         Err(CommitError::StopWorker) => panic!("{context}: StopWorker"),
+        Err(CommitError::IdentityChanged) => panic!("{context}: IdentityChanged"),
         Err(CommitError::Retryable) => panic!("{context}: Retryable"),
     }
 }

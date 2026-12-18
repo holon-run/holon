@@ -853,7 +853,7 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 <a id="connectors"></a>
 ## 连接器
 
-连接器实例与按 Agent 划分的绑定配置在 `$HOLON_HOME/config.json` 的 `connectors` 下。使用 `holon config connector`（别名 `config mcp`）通过运行中的 daemon 管理；读取时仍兼容既有的 `installations` 和 `grants` 键。会话池字段（`idle_ttl_secs`、`session_scope` 和 `exclusive_keys`）及轮询字段 `poll_scope` 可通过 `add` 的对应参数配置。runtime 会在工具操作和订阅投递时重新校验绑定。MCP 操作流程见[接入 MCP 事件源与工具](/zh-CN/guides/connect-mcp-event-sources.md)。
+连接器实例与按 Agent 划分的绑定配置在 `$HOLON_HOME/config.json` 的 `connectors` 下。使用 `holon config connector`（别名 `config mcp`）通过运行中的 daemon 管理；读取时仍兼容既有的 `installations` 和 `grants` 键。会话池字段（`idle_ttl_secs`、`session_scope` 和 `exclusive_keys`）可通过 `add` 的对应参数配置。runtime 会在工具操作和订阅投递时重新校验绑定。MCP 操作流程见[接入 MCP 事件源与工具](/zh-CN/guides/connect-mcp-event-sources.md)。
 
 ### `connectors.instances.<id>`
 
@@ -876,11 +876,10 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 | `request_timeout_ms` | integer | `30000` | 单次请求超时毫秒数（最小 `100`） |
 | `close_timeout_ms` | integer | `5000` | 优雅关闭与子进程回收超时毫秒数（最小 `100`） |
 | `idle_ttl_secs` | integer | `0` | 仅限 MCP 传输（`stdio`、`streamable_http`）；`openapi`、`graphql` 和 `jsonrpc` 会拒绝该字段。`0` 表示工具调用保持临时连接（连接、调用、关闭）；正数表示工具调用走池化的 MCP 会话，并在最后一次使用后继续保持该秒数 |
-| `session_scope` | string | `"per_agent"` | 仅限 MCP 传输（`stdio`、`streamable_http`）；`openapi`、`graphql` 和 `jsonrpc` 会拒绝该字段。池化工具会话的隔离范围：`per_agent` 或 `shared` |
-| `poll_scope` | string | `"per_agent"` | 仅限 MCP。`shared` 允许匹配的订阅共享符合条件的轮询抓取，与 `session_scope` 无关。每个绑定独立保存检查点、接收投递。 |
+| `session_scope` | string | `"per_agent"` | 仅限 MCP 传输（`stdio`、`streamable_http`）；`openapi`、`graphql` 和 `jsonrpc` 会拒绝该字段。池化工具会话的隔离范围：`per_agent` 或 `shared`（不影响事件采集共享） |
 | `exclusive_keys` | string_list | `[]` | 仅限 MCP 传输（`stdio`、`streamable_http`）；`openapi`、`graphql` 和 `jsonrpc` 会拒绝该字段。可选的冲突键（每个 1–256 字节，不含控制字符）；如果已有池化会话持有重叠键，会在连接前被驱逐 |
 
-只有 MCP 传输（`stdio` 和 `streamable_http`）支持 inbox 事件；`openapi`、`graphql` 和 `jsonrpc` 连接器仅提供工具。
+只有 MCP 传输（`stdio`、`streamable_http` 及 MCP `package` 实例）支持 inbox 事件；`openapi`、`graphql` 和 `jsonrpc` 连接器仅提供工具。经核验的 GitHub 可重放轮询源会在同一 daemon 内的可重放 Source Stream 中自动归并抓取，不再提供 `poll_scope` 配置项；旧配置中显式设置的 `"poll_scope": "per_agent"` 仍会被兼容读取并在保存与重启后保持隔离，旧的 `"poll_scope": "shared"` 等同于省略该字段。
 
 对于 `stdio` 实例，`env` 的值可以引用从所绑定凭据 profile 解析的占位符：`{{secret}}`、`{{username}}`、`{{password}}`、`{{access_token}}`、`{{refresh_token}}`，或 profile 的 `fields` 映射中存储的任意自定义键 `{{field}}`。模板仅在宿主进程内部展开，若引用的字段缺失或为空则 fail-closed 拒绝；Agent 的 shell 环境永远不会收到原始凭据。对于 HTTP 传输（`streamable_http`、`openapi`、`graphql` 和 `jsonrpc`），HTTP 认证直接从绑定的凭据 profile 提供（bearer token、用户名/密码或 OAuth 状态）。MCP `streamable_http` 实例还可以使用自定义渲染请求头模板；基于 schema 的 `openapi`、`graphql` 和 `jsonrpc` 连接器会拒绝带有自定义请求头模板的凭据 profile。
 

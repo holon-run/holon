@@ -293,16 +293,27 @@ in `$HOLON_HOME/config.json`:
 Replace the placeholder connector ID, URL, program path, event name, and tool
 name with values from your actual MCP server.
 
-### Share poll fetches
+### Automatic Replayable Source Stream coalescing
 
-When adding a stdio `agentinbox-github-mcp` instance, pass `--poll-scope shared`
-or set `"poll_scope": "shared"` on the instance. This is independent of tool
-session pooling. Only `github.repo.events`, `github.repo.ci_runs`,
-`github.pr.activity`, and `github.pr.checks_settled` are eligible. Subscriptions
-on the same instance with matching events, arguments, and page settings can
-share a fetch when their checkpoints match. Each binding still receives its
-own copy and advances independently. Use `per_agent` (the default) to disable
-sharing. Streaming subscriptions are unaffected.
+You do not need to configure a polling scope flag. For verified GitHub MCP
+sources (official Registry MCP packages or audited `agentinbox-github-mcp` /
+`@holon-run/agentinbox-plugin-github` launches whose event descriptors declare
+contract v1 `mode: "replayable"` and `recovery: "cursor_replay"`), Holon
+automatically schedules `github.repo.events`, `github.repo.ci_runs`,
+`github.pr.activity`, and `github.pr.checks_settled` through a daemon-local
+Replayable Source Stream. Subscriptions on the same connector instance,
+effective config, credential version, authorization boundary, event, and
+canonical upstream arguments share one upstream fetch per matching cursor—even
+when they use different local `receive`/`wake` filters or different tool
+`session_scope` values. Each binding keeps its own checkpoint, authorization,
+dedup, delivery, ACK, and wake state. Unverified or third-party sources stay
+isolated per binding, and streaming subscriptions are unaffected.
+
+Legacy configs that set `"poll_scope": "shared"` behave identically to omitting
+the field and drop `poll_scope` when saved. Legacy configs with explicit
+`"poll_scope": "per_agent"` remain isolated across edits and restarts; remove
+`"poll_scope"` from `$HOLON_HOME/config.json` when you want to migrate an
+existing instance to automatic Stream coalescing.
 
 ### Schema materialization
 

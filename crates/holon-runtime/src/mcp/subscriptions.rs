@@ -41,10 +41,10 @@ const MAX_SUMMARY_CHARS: usize = 240;
 const MAX_LABEL_CHARS: usize = 128;
 
 mod exclusive_dispatch;
-mod shared_poll;
+mod replayable_stream;
 pub mod source_host;
 pub(crate) use exclusive_dispatch::{ExclusiveBindingDoctorContext, ExclusiveDispatcher};
-pub(crate) use shared_poll::PollGroups;
+pub(crate) use replayable_stream::ReplayableStreams;
 
 pub(crate) async fn add_subscription(
     host: &RuntimeHost,
@@ -92,8 +92,14 @@ pub(crate) async fn add_subscription(
             request.delivery.unwrap_or_default(),
         )?;
 
-        let exclusive_validated = match path {
-            source_host::ConsumptionPath::ReplayableExistingPath => None,
+        let (exclusive_validated, verified_replayable_stream) = match path {
+            source_host::ConsumptionPath::ReplayableExistingPath => {
+                let verified = matches!(
+                    replayable_stream::verify_replayable_stream_semantics(&discovery, &descriptor),
+                    replayable_stream::ReplayableVerification::VerifiedCursorReplay
+                );
+                (None, verified)
+            }
             source_host::ConsumptionPath::ExclusiveSingleConsumer { recovery } => {
                 let provider_id = source_host::derive_exclusive_provider_id(&installation)
                     .map_err(map_source_host_error)?;
@@ -111,17 +117,21 @@ pub(crate) async fn add_subscription(
                     &resolved_event,
                 )
                 .map_err(map_source_host_error)?;
-                Some((provider_id, validated))
+                (Some((provider_id, validated)), false)
             }
         };
-        Ok::<(String, Option<(String, source_host::ValidatedExclusiveSource)>), McpHostError>((
-            delivery_mode,
-            exclusive_validated,
-        ))
+        Ok::<
+            (
+                String,
+                Option<(String, source_host::ValidatedExclusiveSource)>,
+                bool,
+            ),
+            McpHostError,
+        >((delivery_mode, exclusive_validated, verified_replayable_stream))
     }
     .await;
     let _ = client.close().await;
-    let (delivery_mode, exclusive_validated) = discovery_result?;
+    let (delivery_mode, exclusive_validated, verified_replayable_stream) = discovery_result?;
 
     let installation_scope = Map::new();
     let compat_digest =
@@ -195,7 +205,7 @@ pub(crate) async fn add_subscription(
         .map_err(McpHostError::Storage)?;
 
     if let Some((provider_id, _)) = exclusive_validated {
-        // Stop any legacy per-binding / shared_poll worker before attaching
+        // Stop any replayable stream or per-binding worker before attaching
         // to the exclusive Source Host so a route-path transition can never
         // leave two collectors running for the same binding.
         stop_worker(host, &binding_id).await;
@@ -293,7 +303,12 @@ pub(crate) async fn add_subscription(
             .exclusive
             .remove_subscription_if_generation_at_most(&binding_id, ensured.binding.generation)
             .await;
-        ensure_worker_running(host, ensured.binding.clone()).await;
+        ensure_worker_running_with_coalesce(
+            host,
+            ensured.binding.clone(),
+            verified_replayable_stream,
+        )
+        .await;
     }
 
     Ok(McpSubscriptionAddResult {
@@ -928,14 +943,31 @@ pub(crate) async fn restart_connector_subscriptions_locked(
 }
 
 async fn ensure_worker_running(host: &RuntimeHost, binding: InboxBinding) -> bool {
+    ensure_worker_running_with_coalesce(host, binding, true).await
+}
+
+async fn ensure_worker_running_with_coalesce(
+    host: &RuntimeHost,
+    binding: InboxBinding,
+    allow_coalesced: bool,
+) -> bool {
     let lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
-    ensure_worker_running_locked(host, binding, &lifecycle).await
+    ensure_worker_running_locked_with_coalesce(host, binding, &lifecycle, allow_coalesced).await
 }
 
 async fn ensure_worker_running_locked(
     host: &RuntimeHost,
     binding: InboxBinding,
+    lifecycle: &AsyncMutexGuard<'_, ()>,
+) -> bool {
+    ensure_worker_running_locked_with_coalesce(host, binding, lifecycle, true).await
+}
+
+async fn ensure_worker_running_locked_with_coalesce(
+    host: &RuntimeHost,
+    binding: InboxBinding,
     _lifecycle: &AsyncMutexGuard<'_, ()>,
+    allow_coalesced: bool,
 ) -> bool {
     if tokio::runtime::Handle::try_current().is_err() {
         return false;
@@ -956,7 +988,7 @@ async fn ensure_worker_running_locked(
 
     // Route persisted exclusive subscriptions and known-exclusive installations
     // strictly through `ExclusiveSourceHostManager` (never falling back to
-    // legacy `shared_poll` or per-binding workers).
+    // replayable streams or per-binding workers).
     if let Some(sub_cfg) = parsed_cfg.as_ref() {
         let cfg = load_effective_mcp_config(host).ok();
         let installation = cfg
@@ -993,7 +1025,11 @@ async fn ensure_worker_running_locked(
         }
     }
 
-    let shared = shared_poll::admit(host, &binding);
+    let admitted = if allow_coalesced {
+        replayable_stream::admit(host, &binding)
+    } else {
+        None
+    };
 
     loop {
         let existing_to_stop = {
@@ -1013,8 +1049,8 @@ async fn ensure_worker_running_locked(
                 let cancel = host.inner.mcp_host.shutdown_token.child_token();
                 let worker_cancel = cancel.clone();
                 let worker_host = host.clone();
-                let handle = if let Some(admission) = shared {
-                    shared_poll::register(worker_host, binding, worker_cancel, admission)
+                let handle = if let Some(admission) = admitted {
+                    replayable_stream::register(worker_host, binding, worker_cancel, admission)
                 } else {
                     tokio::spawn(run_subscription_worker(worker_host, binding, worker_cancel))
                 };
@@ -1120,7 +1156,7 @@ async fn run_poll_worker(
         {
             Ok(installation) => installation,
             Err(CommitError::StopWorker) => break,
-            Err(CommitError::Retryable) => {
+            Err(CommitError::Retryable | CommitError::IdentityChanged) => {
                 if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
                     break;
                 }
@@ -1262,7 +1298,7 @@ async fn run_poll_worker(
                     stop_loop = true;
                     break;
                 }
-                Err(CommitError::Retryable) => {
+                Err(CommitError::Retryable | CommitError::IdentityChanged) => {
                     next_delay = backoff;
                     backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
                     break;
@@ -1335,7 +1371,7 @@ async fn run_poll_worker(
                             stop_loop = true;
                             break;
                         }
-                        Err(CommitError::Retryable) => {
+                        Err(CommitError::Retryable | CommitError::IdentityChanged) => {
                             // Checkpoint was NOT advanced; back off and retry.
                             next_delay = backoff;
                             backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
@@ -1561,7 +1597,7 @@ async fn run_stream_worker(
         {
             Ok(installation) => installation,
             Err(CommitError::StopWorker) => break,
-            Err(CommitError::Retryable) => {
+            Err(CommitError::Retryable | CommitError::IdentityChanged) => {
                 if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
                     break;
                 }
@@ -1721,7 +1757,7 @@ async fn run_stream_worker(
                 let _ = client.close().await;
                 break;
             }
-            Err(CommitError::Retryable) => {
+            Err(CommitError::Retryable | CommitError::IdentityChanged) => {
                 let _ = client.close_event_stream(handle).await;
                 let _ = client.close().await;
                 if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -1849,7 +1885,7 @@ async fn run_stream_worker(
                             stop_permanently = true;
                             break;
                         }
-                        Err(CommitError::Retryable) => {
+                        Err(CommitError::Retryable | CommitError::IdentityChanged) => {
                             // Reconnect from last committed checkpoint after backoff.
                             break;
                         }
@@ -1919,6 +1955,7 @@ struct CommitOutcome {
 
 enum CommitError {
     StopWorker,
+    IdentityChanged,
     Retryable,
 }
 
@@ -1996,7 +2033,7 @@ enum McpBatchProgress {
     Poll {
         cursor: Option<String>,
         truncated: bool,
-        fence: Option<shared_poll::Fence>,
+        fence: Option<replayable_stream::Fence>,
     },
     Stream {
         checkpoint: Option<String>,
@@ -2158,6 +2195,8 @@ async fn commit_mcp_items(
                 | InboxError::ScopeMismatch
                 | InboxError::BindingInactive(BindingStatus::Revoked | BindingStatus::Paused),
             ) => Err(CommitError::StopWorker),
+            Some(InboxError::Invalid("poll identity changed")) => Err(CommitError::IdentityChanged),
+            Some(InboxError::Backpressure(_)) => Err(CommitError::Retryable),
             _ => {
                 warn!(binding_id = %binding_id, %error, "MCP inbox batch commit failed");
                 record_health_degraded(

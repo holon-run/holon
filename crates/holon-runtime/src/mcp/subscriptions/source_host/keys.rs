@@ -3,7 +3,10 @@
 //! (Contract v1, `#5471` / `#5472` / `#5475`).
 
 use super::SourceHostError;
-use holon_config::{ConnectorInstanceConfigFile, ConnectorTransportConfigFile};
+use holon_config::{
+    ConnectorInstanceConfigFile, ConnectorPackageProtocol, ConnectorPackageSource,
+    ConnectorTransportConfigFile,
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{fmt, path::Path};
@@ -82,7 +85,7 @@ impl fmt::Display for StreamKey {
 pub enum ConsumptionPath {
     /// Contract v1 exclusive single-consumer source (`events/resolve` + `events/collect`).
     ExclusiveSingleConsumer { recovery: EventRecoveryMode },
-    /// Existing replayable source (`events/poll`, `shared_poll`, or `events/stream`).
+    /// Replayable source (`events/poll` via Replayable Stream or isolated worker, or `events/stream`).
     ReplayableExistingPath,
 }
 
@@ -107,23 +110,134 @@ pub struct ValidatedExclusiveSource {
 /// connector installation. Never trusts plugin self-reporting or connector aliases.
 pub fn derive_trusted_provider_id(installation: &ConnectorInstanceConfigFile) -> Option<String> {
     match &installation.transport {
-        ConnectorTransportConfigFile::Package { id, .. } => Some(match id.as_str() {
+        ConnectorTransportConfigFile::Package {
+            source: ConnectorPackageSource::Official,
+            id,
+            protocol: Some(ConnectorPackageProtocol::Mcp) | None,
+            ..
+        } => Some(match id.as_str() {
             "agentinbox-telegram-mcp" => "telegram-mcp".to_owned(),
             "agentinbox-feishu-mcp" => "feishu-mcp".to_owned(),
             "agentinbox-github-mcp" => "github-mcp".to_owned(),
             other => other.to_owned(),
         }),
-        ConnectorTransportConfigFile::Stdio { program, .. } => {
-            let basename = Path::new(program).file_name()?.to_str()?;
-            match basename {
+        ConnectorTransportConfigFile::Stdio { program, args } => {
+            let basename = stdio_command_basename(program);
+            match basename.as_str() {
                 "agentinbox-telegram-mcp" => Some("telegram-mcp".to_owned()),
                 "agentinbox-feishu-mcp" => Some("feishu-mcp".to_owned()),
                 "agentinbox-github-mcp" => Some("github-mcp".to_owned()),
+                _ if is_official_github_npm_runner_launch(program, args) => {
+                    Some("github-mcp".to_owned())
+                }
                 _ => None,
             }
         }
         _ => None,
     }
+}
+
+pub(crate) fn stdio_command_basename(program: &str) -> String {
+    let leaf = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    leaf.strip_suffix(".exe")
+        .or_else(|| leaf.strip_suffix(".cmd"))
+        .or_else(|| leaf.strip_suffix(".bat"))
+        .unwrap_or(&leaf)
+        .to_owned()
+}
+
+/// Returns true when a `stdio` launch invokes an audited Node package runner
+/// (`npx`, `pnpx`, `bunx`, `npm exec`, `pnpm dlx`, `yarn dlx`) targeting ONLY
+/// the official `@holon-run/agentinbox-plugin-github` package (unpinned or
+/// pinned `@holon-run/agentinbox-plugin-github@<version>`) using only strictly
+/// allowlisted non-shell, non-registry runner flags.
+pub(crate) fn is_official_github_npm_runner_launch(program: &str, args: &[String]) -> bool {
+    let runner = stdio_command_basename(program);
+    let tail: &[String] = match runner.as_str() {
+        "npx" | "pnpx" | "bunx" => args,
+        "npm" => match args.split_first() {
+            Some((sub, rest)) if sub == "exec" => rest,
+            _ => return false,
+        },
+        "pnpm" | "yarn" => match args.split_first() {
+            Some((sub, rest)) if sub == "dlx" => rest,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let mut specs: Vec<&str> = Vec::new();
+    let mut idx = 0;
+    while idx < tail.len() {
+        let arg = tail[idx].as_str();
+        if arg == "--" {
+            // `npm exec -- @holon-run/agentinbox-plugin-github` passes the package after `--`.
+            if specs.is_empty() {
+                let Some(next) = tail.get(idx + 1) else {
+                    return false;
+                };
+                specs.push(next.as_str());
+            } else if let Some(cmd) = tail.get(idx + 1) {
+                if !is_official_github_runner_command(cmd) {
+                    return false;
+                }
+            }
+            break;
+        }
+        if matches!(arg, "-p" | "--package") {
+            let Some(spec) = tail.get(idx + 1) else {
+                return false;
+            };
+            specs.push(spec.as_str());
+            idx += 2;
+            continue;
+        }
+        if let Some(spec) = arg.strip_prefix("--package=") {
+            specs.push(spec);
+            idx += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "-y" | "--yes" | "-q" | "--quiet" | "--silent" | "--no-install"
+        ) {
+            idx += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            // Reject all unallowlisted runner flags (including `-c`/`--call=...`,
+            // `--registry`, `--userconfig`, `--globalconfig`, `--prefix`, `--cache`).
+            return false;
+        }
+        if specs.is_empty() {
+            specs.push(arg);
+        } else if !is_official_github_runner_command(arg) {
+            return false;
+        }
+        break;
+    }
+    !specs.is_empty() && specs.iter().all(|spec| is_official_github_npm_spec(spec))
+}
+
+fn is_official_github_runner_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "agentinbox-github-mcp" | "@holon-run/agentinbox-plugin-github"
+    )
+}
+
+fn is_official_github_npm_spec(spec: &str) -> bool {
+    const PKG: &str = "@holon-run/agentinbox-plugin-github";
+    if spec == PKG {
+        return true;
+    }
+    let Some(version) = spec.strip_prefix(&format!("{PKG}@")) else {
+        return false;
+    };
+    ConnectorPackageSource::validate_package_version(version).is_ok()
 }
 
 /// Derive a deterministic, alias-free, secret-free provider identifier for an
@@ -165,6 +279,15 @@ pub fn derive_exclusive_provider_id(
                 format!("{}://{}{}{}", parsed.scheme(), host, port, parsed.path()),
             )
         }
+        ConnectorTransportConfigFile::Package {
+            source,
+            id,
+            version,
+            ..
+        } => (
+            "package-sha256",
+            format!("{}:{id}@{version}", source.as_str()),
+        ),
         _ => {
             return Err(SourceHostError::UnsupportedCapability(
                 "connector transport does not support exclusive MCP event sources",
