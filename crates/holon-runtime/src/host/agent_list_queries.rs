@@ -264,10 +264,9 @@ impl RuntimeHost {
                     cache_key.as_ref(),
                 )
                 .unwrap_or_default();
-            let last_confirmed = agent
-                .acp_session_state
-                .as_ref()
-                .and_then(|session| session.current_model.clone());
+            let last_confirmed = crate::runtime::acp_model::LastConfirmedAcpState::from_session(
+                agent.acp_session_state.as_deref(),
+            );
             Some(crate::runtime::acp_model::build_model_view(
                 &agent.execution_driver,
                 last_confirmed,
@@ -356,10 +355,9 @@ impl RuntimeHost {
                 identity.incarnation,
                 cache_key.as_ref(),
             )?;
-            let last_confirmed = agent
-                .acp_session_state
-                .as_ref()
-                .and_then(|session| session.current_model.clone());
+            let last_confirmed = crate::runtime::acp_model::LastConfirmedAcpState::from_session(
+                agent.acp_session_state.as_deref(),
+            );
             Some(crate::runtime::acp_model::build_model_view(
                 &agent.execution_driver,
                 last_confirmed,
@@ -462,11 +460,10 @@ impl RuntimeHost {
                         Some(key) => crate::runtime::acp_model::read_cached_choices(tx, key)?,
                         None => None,
                     };
-                    let last_confirmed = member
-                        .state
-                        .acp_session_state
-                        .as_ref()
-                        .and_then(|session| session.current_model.clone());
+                    let last_confirmed =
+                        crate::runtime::acp_model::LastConfirmedAcpState::from_session(
+                            member.state.acp_session_state.as_deref(),
+                        );
                     let loaded_runtime = self.inner.runtimes.try_read().ok().and_then(|registry| {
                         registry
                             .agents
@@ -805,10 +802,9 @@ impl RuntimeHost {
                 identity.incarnation,
                 cache_key.as_ref(),
             )?;
-            let last_confirmed = agent
-                .acp_session_state
-                .as_ref()
-                .and_then(|session| session.current_model.clone());
+            let last_confirmed = crate::runtime::acp_model::LastConfirmedAcpState::from_session(
+                agent.acp_session_state.as_deref(),
+            );
             Some(crate::runtime::acp_model::build_model_view(
                 &agent.execution_driver,
                 last_confirmed,

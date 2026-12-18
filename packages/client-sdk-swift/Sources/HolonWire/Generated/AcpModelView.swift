@@ -17,21 +17,35 @@ public struct AcpModelView: Codable, JSONEncodable {
     public var choices: [AcpModelChoice]
     public var choicesSource: AcpModelChoicesSource?
     public var currentModel: String?
+    public var currentThinkingLevel: String?
     public var failure: String?
     public var lastConfirmedModel: String?
+    public var lastConfirmedThinkingLevel: String?
     public var requestedModel: String?
+    public var requestedThinkingLevel: String?
     public var source: AcpModelSource
+    public var thinkingAttempt: AcpModelAttempt?
+    public var thinkingChoices: [AcpThinkingChoice]?
+    public var thinkingFailure: String?
+    public var thinkingSource: AcpModelSource?
 
-    public init(attempt: AcpModelAttempt? = nil, canRefreshChoices: Bool? = nil, choices: [AcpModelChoice], choicesSource: AcpModelChoicesSource? = nil, currentModel: String? = nil, failure: String? = nil, lastConfirmedModel: String? = nil, requestedModel: String? = nil, source: AcpModelSource) {
+    public init(attempt: AcpModelAttempt? = nil, canRefreshChoices: Bool? = nil, choices: [AcpModelChoice], choicesSource: AcpModelChoicesSource? = nil, currentModel: String? = nil, currentThinkingLevel: String? = nil, failure: String? = nil, lastConfirmedModel: String? = nil, lastConfirmedThinkingLevel: String? = nil, requestedModel: String? = nil, requestedThinkingLevel: String? = nil, source: AcpModelSource, thinkingAttempt: AcpModelAttempt? = nil, thinkingChoices: [AcpThinkingChoice]? = nil, thinkingFailure: String? = nil, thinkingSource: AcpModelSource? = nil) {
         self.attempt = attempt
         self.canRefreshChoices = canRefreshChoices
         self.choices = choices
         self.choicesSource = choicesSource
         self.currentModel = currentModel
+        self.currentThinkingLevel = currentThinkingLevel
         self.failure = failure
         self.lastConfirmedModel = lastConfirmedModel
+        self.lastConfirmedThinkingLevel = lastConfirmedThinkingLevel
         self.requestedModel = requestedModel
+        self.requestedThinkingLevel = requestedThinkingLevel
         self.source = source
+        self.thinkingAttempt = thinkingAttempt
+        self.thinkingChoices = thinkingChoices
+        self.thinkingFailure = thinkingFailure
+        self.thinkingSource = thinkingSource
     }
 
     public enum CodingKeys: String, CodingKey, CaseIterable {
@@ -40,10 +54,17 @@ public struct AcpModelView: Codable, JSONEncodable {
         case choices
         case choicesSource = "choices_source"
         case currentModel = "current_model"
+        case currentThinkingLevel = "current_thinking_level"
         case failure
         case lastConfirmedModel = "last_confirmed_model"
+        case lastConfirmedThinkingLevel = "last_confirmed_thinking_level"
         case requestedModel = "requested_model"
+        case requestedThinkingLevel = "requested_thinking_level"
         case source
+        case thinkingAttempt = "thinking_attempt"
+        case thinkingChoices = "thinking_choices"
+        case thinkingFailure = "thinking_failure"
+        case thinkingSource = "thinking_source"
     }
 
     // Encodable protocol methods
@@ -55,10 +76,17 @@ public struct AcpModelView: Codable, JSONEncodable {
         try container.encode(choices, forKey: .choices)
         try container.encodeIfPresent(choicesSource, forKey: .choicesSource)
         try container.encodeIfPresent(currentModel, forKey: .currentModel)
+        try container.encodeIfPresent(currentThinkingLevel, forKey: .currentThinkingLevel)
         try container.encodeIfPresent(failure, forKey: .failure)
         try container.encodeIfPresent(lastConfirmedModel, forKey: .lastConfirmedModel)
+        try container.encodeIfPresent(lastConfirmedThinkingLevel, forKey: .lastConfirmedThinkingLevel)
         try container.encodeIfPresent(requestedModel, forKey: .requestedModel)
+        try container.encodeIfPresent(requestedThinkingLevel, forKey: .requestedThinkingLevel)
         try container.encode(source, forKey: .source)
+        try container.encodeIfPresent(thinkingAttempt, forKey: .thinkingAttempt)
+        try container.encodeIfPresent(thinkingChoices, forKey: .thinkingChoices)
+        try container.encodeIfPresent(thinkingFailure, forKey: .thinkingFailure)
+        try container.encodeIfPresent(thinkingSource, forKey: .thinkingSource)
     }
 }
 
@@ -68,6 +96,8 @@ extension AcpModelView: UnknownCaseCheckable {
         if attempt == .unknownDefaultOpenApi { return true }
         if choicesSource == .unknownDefaultOpenApi { return true }
         if source == .unknownDefaultOpenApi { return true }
+        if thinkingAttempt == .unknownDefaultOpenApi { return true }
+        if thinkingSource == .unknownDefaultOpenApi { return true }
         return false
     }
 }

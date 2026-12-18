@@ -2744,11 +2744,27 @@ pub async fn clear_agent_timezone(
     ))
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AcpModelClearTarget {
+    All,
+    Model,
+    ThinkingLevel,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum SetAgentAcpModelRequest {
-    Set { model_id: String },
-    Clear,
+    Set {
+        #[serde(default)]
+        model_id: Option<String>,
+        #[serde(default)]
+        thinking_level: Option<String>,
+    },
+    Clear {
+        #[serde(default)]
+        target: Option<AcpModelClearTarget>,
+    },
 }
 
 pub(super) async fn set_agent_acp_model(
@@ -2757,22 +2773,70 @@ pub(super) async fn set_agent_acp_model(
     headers: HeaderMap,
     ApiJson(request): ApiJson<SetAgentAcpModelRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    use holon_runtime::runtime::{AcpModelFieldUpdate, AcpModelRequestPatch};
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    let model_id = match request {
-        SetAgentAcpModelRequest::Set { model_id } => {
-            if model_id.is_empty()
-                || model_id.trim() != model_id
-                || model_id.chars().any(char::is_control)
-            {
-                return Err(bad_request("model_id must be a non-empty harness model ID"));
+    declared_control_caller(&headers)?;
+    let patch = match request {
+        SetAgentAcpModelRequest::Set {
+            model_id,
+            thinking_level,
+        } => {
+            if model_id.is_none() && thinking_level.is_none() {
+                return Err(bad_request(
+                    "at least one of model_id or thinking_level is required",
+                ));
             }
-            Some(model_id)
+            let model = match model_id {
+                Some(model_id) => {
+                    if model_id.is_empty()
+                        || model_id.trim() != model_id
+                        || model_id.chars().any(char::is_control)
+                    {
+                        return Err(bad_request("model_id must be a non-empty harness model ID"));
+                    }
+                    AcpModelFieldUpdate::Set(model_id)
+                }
+                None => AcpModelFieldUpdate::Keep,
+            };
+            let thinking_level = match thinking_level {
+                Some(level) => {
+                    if level.is_empty()
+                        || level.trim() != level
+                        || level.chars().any(char::is_control)
+                    {
+                        return Err(bad_request(
+                            "thinking_level must be a non-empty thinking level value",
+                        ));
+                    }
+                    AcpModelFieldUpdate::Set(level)
+                }
+                None => AcpModelFieldUpdate::Keep,
+            };
+            AcpModelRequestPatch {
+                model,
+                thinking_level,
+            }
         }
-        SetAgentAcpModelRequest::Clear => None,
+        SetAgentAcpModelRequest::Clear { target } => {
+            match target.unwrap_or(AcpModelClearTarget::Model) {
+                AcpModelClearTarget::All => AcpModelRequestPatch {
+                    model: AcpModelFieldUpdate::Clear,
+                    thinking_level: AcpModelFieldUpdate::Clear,
+                },
+                AcpModelClearTarget::Model => AcpModelRequestPatch {
+                    model: AcpModelFieldUpdate::Clear,
+                    thinking_level: AcpModelFieldUpdate::Keep,
+                },
+                AcpModelClearTarget::ThinkingLevel => AcpModelRequestPatch {
+                    model: AcpModelFieldUpdate::Keep,
+                    thinking_level: AcpModelFieldUpdate::Clear,
+                },
+            }
+        }
     };
     if !state
         .host
-        .set_operator_acp_model_request(&agent_id, model_id)
+        .set_operator_acp_model_request_patch(&agent_id, patch)
         .await
         .map_err(agent_access_error)?
     {
@@ -2790,6 +2854,7 @@ pub(super) async fn refresh_agent_acp_models(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
     let outcome = state
         .host
         .refresh_operator_acp_model_choices(&agent_id)
@@ -2816,6 +2881,7 @@ pub(super) async fn refresh_agent_acp_models(
         "agent_id": outcome.agent_id,
         "profile": outcome.profile,
         "choices": outcome.choices,
+        "thinking_choices": outcome.thinking_choices,
     })))
 }
 

@@ -19,6 +19,91 @@
     "aliases": []
   },
   {
+    "path": "agent.acp-model",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "agent.acp-model.clear",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "target",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "all",
+          "model",
+          "thinking-level"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "agent.acp-model.get",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "agent.acp-model.refresh",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "agent.acp-model.set",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "model",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "thinking-level",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "agent.create",
     "positionals": [
       {

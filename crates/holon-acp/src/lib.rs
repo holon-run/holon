@@ -26,7 +26,8 @@ pub mod jsonrpc;
 pub mod protocol;
 
 pub use client::{
-    AcpClient, CancelHandle, Handshake, SessionModelSelection, DEFAULT_CANCEL_SETTLE_TIMEOUT,
+    resolve_thinking_level_wire_value, AcpClient, CancelHandle, Handshake, SessionModelSelection,
+    DEFAULT_CANCEL_SETTLE_TIMEOUT,
 };
 pub use connection::AcpConnection;
 pub use error::{AcpError, RpcError, AUTHENTICATION_REQUIRED, SESSION_NOT_FOUND};
@@ -42,6 +43,7 @@ pub use jsonrpc::{Frame, RpcId, JSONRPC_VERSION};
 pub use protocol::{
     AgentCapabilities, AuthMethod, AuthenticateRequest, AuthenticateResponse, ClientCapabilities,
     ContentBlock, InitializeParams, InitializeResult, PromptParams, PromptResult, SessionInfo,
-    SessionLoadParams, SessionNewParams, SessionNotification, SessionResumeParams, SessionUpdate,
-    StopReason, SubagentUpdate, ToolCall, ToolCallStatus, ACP_PROTOCOL_VERSION,
+    SessionLoadParams, SessionModelChoice, SessionNewParams, SessionNotification,
+    SessionResumeParams, SessionThinkingChoice, SessionUpdate, StopReason, SubagentUpdate,
+    ToolCall, ToolCallStatus, ACP_PROTOCOL_VERSION,
 };

@@ -202,7 +202,13 @@ const en = {
     "acpModelPending": "{{model}} (pending)",
     "acpModelFailed": "{{model}} (failed)",
     "acpModelWithPendingSwitch": "{{current}} (next: {{requested}})",
-    "acpModelWithFailedSwitch": "{{current}} (switch failed: {{requested}})"
+    "acpModelWithFailedSwitch": "{{current}} (switch failed: {{requested}})",
+    "acpThinkingDefault": "Default",
+    "acpThinkingDefaultWithValue": "Default ({{level}})",
+    "acpThinkingDefaultHint": "Using harness default ({{level}}). Select a level to override for this agent.",
+    "acpThinkingDefaultHintUnknown": "Using the harness default thinking level.",
+    "acpThinkingOverrideHint": "Agent override active. Select Default to restore harness default.",
+    "acpThinkingSaveFailed": "Couldn't save the thinking level. Try again."
 },
   badge: {
     ready: "Ready",

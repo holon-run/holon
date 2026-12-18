@@ -612,6 +612,7 @@ async fn runtime_model_projected_across_list_snapshot_detail_and_state_without_a
                 acp_profile: "antigravity".into(),
                 resume_session_id: "sess-1".into(),
                 current_model: Some("claude-sonnet-4-6".into()),
+                current_thinking_level: None,
                 bound_execution_root: "/tmp/ws".into(),
                 bound_additional_dirs: Vec::new(),
                 session_grants: Vec::new(),
@@ -1591,5 +1592,434 @@ async fn control_agent_model_set_rejects_unknown_endpoint_route() -> Result<()> 
     assert!(text.contains("unknown endpoint"), "{text}");
     assert!(text.contains("openai@nope/gpt-5.4"), "{text}");
     assert!(text.contains("default"), "{text}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn control_acp_thinking_level_preselect_refresh_auto_clear_and_peer_matrix() -> Result<()> {
+    use crate::{
+        config::{AppConfig, ControlAuthMode},
+        provider::StubProvider,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir()?;
+    let script_path = home.path().join("fake-agy-thinking.sh");
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"probe-think","configOptions":[{"category":"model","type":"select","id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"},{"value":"gemini-pro-orchestrator","name":"Orchestrator"}]},{"category":"thought_level","type":"select","id":"thought_level","name":"Thinking Level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}}\n' "$id"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&script_path, script)?;
+    let mut perms = std::fs::metadata(&script_path)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms)?;
+
+    let config_json = json!({
+        "model": {"default": "openai/gpt-5.4"},
+        "runtime": {
+            "acp": {
+                "profiles": {
+                    "antigravity": {
+                        "program": script_path.to_string_lossy(),
+                        "args": []
+                    }
+                }
+            }
+        }
+    });
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::to_string(&config_json)?,
+    )?;
+    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    config.control_token = Some("secret".into());
+    config.control_auth_mode = ControlAuthMode::Required;
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
+    let target_b = "acp-thinking-target-b";
+    let caller_a = "acp-thinking-caller-a";
+    let native = "native-thinking-agent";
+    for (id, is_acp) in [(target_b, true), (caller_a, true), (native, false)] {
+        host.append_agent_identity(&named_identity(id))?;
+        let mut state = override_fixture_state(id);
+        if is_acp {
+            state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+            state.execution_driver.harness_profile = Some("antigravity".into());
+        }
+        host.runtime_db()
+            .agent_states()
+            .upsert_for_fixture(&state)?;
+    }
+
+    let app = router(AppState::for_tcp(host.clone()));
+    let post_acp = |id: &str, request: Value, token: bool, caller: Option<&str>| {
+        let app = app.clone();
+        let mut builder = Request::post(format!("/api/control/agents/{id}/acp-model"))
+            .header("content-type", "application/json");
+        if token {
+            builder = builder.header(AUTHORIZATION, "Bearer secret");
+        }
+        if let Some(caller) = caller {
+            builder = builder.header("x-holon-caller-agent-id", caller);
+        }
+        async move {
+            let response = app
+                .oneshot(builder.body(Body::from(request.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, body)
+        }
+    };
+    let read_view = |id: &str| {
+        let route = format!("/api/agents/{id}/state");
+        let app = app.clone();
+        async move {
+            let (status, body) = get(app, &route, true).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            serde_json::from_slice::<Value>(&body).unwrap()["agent"]["agent"]["acp_model"].clone()
+        }
+    };
+
+    // 1. Cold-start refresh probes and caches thinking_choices without activating target_b.
+    let refresh_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/control/agents/{target_b}/acp-model/refresh"))
+                .header(AUTHORIZATION, "Bearer secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refresh_resp.status(), StatusCode::OK);
+    let refresh_payload: Value = serde_json::from_slice(
+        &to_bytes(refresh_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )?;
+    assert_eq!(
+        refresh_payload["thinking_choices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(refresh_payload["thinking_choices"][3]["value"], "xhigh");
+    assert_eq!(refresh_payload["thinking_choices"][3]["name"], "Extra");
+    assert!(host.try_get_loaded_runtime(target_b).await.is_none());
+
+    let after_refresh = read_view(target_b).await;
+    assert_eq!(after_refresh["choices_source"], "cached");
+    assert_eq!(after_refresh["thinking_source"], "harness");
+    assert_eq!(
+        after_refresh["thinking_choices"].as_array().unwrap().len(),
+        4
+    );
+
+    // 2. Peer control-plane access matrix for explicit target B:
+    //    no declaration, caller A, and caller B must all behave identically,
+    //    while unauthorized requests still fail 401 and native agents still fail 400.
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "set", "thinking_level": "xhigh"}),
+            false,
+            Some(caller_a),
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post_acp(
+            native,
+            json!({"action": "set", "thinking_level": "xhigh"}),
+            true,
+            Some(caller_a),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_acp(target_b, json!({"action": "set"}), true, None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "set", "thinking_level": " "}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    for (caller, level) in [
+        (None, "low"),
+        (Some(caller_a), "xhigh"),
+        (Some(target_b), "medium"),
+    ] {
+        let (status, body) = post_acp(
+            target_b,
+            json!({"action": "set", "thinking_level": level}),
+            true,
+            caller,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let view = read_view(target_b).await;
+        assert_eq!(view["requested_thinking_level"], level);
+        assert_eq!(view["thinking_source"], "agent");
+        assert_eq!(view["thinking_attempt"], "pending");
+    }
+    assert!(
+        host.try_get_loaded_runtime(target_b).await.is_none(),
+        "pre-selecting thinking_level must not activate the agent"
+    );
+
+    // 3. Joint set + targeted clear (clear only thinking_level keeps model_id; clear only model keeps thinking_level).
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "set", "model_id": "gemini-4-neon", "thinking_level": "xhigh"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let joint = read_view(target_b).await;
+    assert_eq!(joint["requested_model"], "gemini-4-neon");
+    assert_eq!(joint["requested_thinking_level"], "xhigh");
+
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "clear", "target": "thinking_level"}),
+            true,
+            Some(caller_a),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let cleared_thinking = read_view(target_b).await;
+    assert_eq!(cleared_thinking["requested_model"], "gemini-4-neon");
+    assert!(cleared_thinking.get("requested_thinking_level").is_none());
+    assert_eq!(cleared_thinking["thinking_source"], "harness");
+
+    // 4. Cross-model auto-clear when cached by_model shows old Agent thinking_level is unsupported.
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "set", "thinking_level": "xhigh"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    // Seed cached per-model thinking choices for claude-opus-5-5 (3 tiers) and orchestrator (0 tiers)
+    // in the already-created profile cache row.
+    let seeded_thinking = json!({
+        "default_choices": [
+            {"value": "low", "name": "Low"},
+            {"value": "medium", "name": "Medium"},
+            {"value": "high", "name": "High"},
+            {"value": "xhigh", "name": "Extra"}
+        ],
+        "by_model": {
+            "gemini-4-neon": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+                {"value": "xhigh", "name": "Extra"}
+            ],
+            "claude-opus-5-5": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"}
+            ],
+            "gemini-pro-orchestrator": []
+        }
+    });
+    host.runtime_db().transaction(|tx| {
+        let updated = tx.execute(
+            "UPDATE acp_profile_model_choices
+             SET thinking_choices_json = ?1
+             WHERE profile_name = 'antigravity'",
+            [seeded_thinking.to_string()],
+        )?;
+        assert_eq!(updated, 1, "profile cache row should exist after refresh");
+        Ok(())
+    })?;
+
+    // Switching to claude-opus-5-5 without specifying thinking_level auto-clears incompatible "xhigh".
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "set", "model_id": "claude-opus-5-5"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let switched_3tier = read_view(target_b).await;
+    assert_eq!(switched_3tier["requested_model"], "claude-opus-5-5");
+    assert!(
+        switched_3tier.get("requested_thinking_level").is_none(),
+        "incompatible Agent thinking_level `xhigh` must auto-clear on switch to 3-tier model"
+    );
+    assert_eq!(
+        switched_3tier["thinking_choices"].as_array().unwrap().len(),
+        3
+    );
+
+    // Switching to Orchestrator returns empty thinking_choices (no fallback to 4-tier default).
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "set", "model_id": "gemini-pro-orchestrator"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let switched_orch = read_view(target_b).await;
+    assert_eq!(switched_orch["requested_model"], "gemini-pro-orchestrator");
+    assert!(switched_orch.get("thinking_choices").is_none());
+
+    // 5. Refresh preserves previously learned per-model choices for models still advertised.
+    let refresh_again = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/control/agents/{target_b}/acp-model/refresh"))
+                .header(AUTHORIZATION, "Bearer secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refresh_again.status(), StatusCode::OK);
+    let orch_after_refresh = read_view(target_b).await;
+    assert!(
+        orch_after_refresh.get("thinking_choices").is_none(),
+        "refresh must preserve learned empty thinking_choices for Orchestrator"
+    );
+
+    // 6. Bare `{"action": "clear"}` clears only model (preserving backward-compat with origin/main),
+    //    while explicit `{"action": "clear", "target": "all"}` clears both.
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "set", "model_id": "gemini-4-neon", "thinking_level": "xhigh"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_acp(target_b, json!({"action": "clear"}), true, None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let after_bare_clear = read_view(target_b).await;
+    assert_eq!(after_bare_clear["requested_model"], Value::Null);
+    assert_eq!(after_bare_clear["requested_thinking_level"], "xhigh");
+    assert_eq!(
+        post_acp(
+            target_b,
+            json!({"action": "clear", "target": "all"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let after_clear_all = read_view(target_b).await;
+    assert_eq!(after_clear_all["requested_model"], Value::Null);
+    assert!(after_clear_all.get("requested_thinking_level").is_none());
+
+    // 7. Legacy harness (loaded runtime without thinking advertisement) re-selecting its
+    //    current model must NOT silently clear the user's saved thinking_level.
+    let legacy_agent = "acp-legacy-thinking-preserve";
+    host.append_agent_identity(&named_identity(legacy_agent))?;
+    let mut legacy_state = override_fixture_state(legacy_agent);
+    legacy_state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+    legacy_state.execution_driver.harness_profile = Some("antigravity".into());
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&legacy_state)?;
+    let legacy_runtime = host.get_operator_agent(legacy_agent).await?;
+    legacy_runtime.set_acp_live_model_for_test(
+        Some("legacy-model".into()),
+        vec![holon_domain::AcpModelChoice {
+            id: "legacy-model".into(),
+            name: "Legacy Model".into(),
+        }],
+    );
+    assert_eq!(
+        post_acp(
+            legacy_agent,
+            json!({"action": "set", "thinking_level": "high"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_acp(
+            legacy_agent,
+            json!({"action": "set", "model_id": "legacy-model"}),
+            true,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let legacy_view = read_view(legacy_agent).await;
+    assert_eq!(legacy_view["requested_model"], "legacy-model");
+    assert_eq!(
+        legacy_view["requested_thinking_level"], "high",
+        "re-selecting current model on a legacy harness without configOptions must keep thinking_level"
+    );
+
+    host.shutdown().await?;
     Ok(())
 }

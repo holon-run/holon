@@ -27,6 +27,7 @@ import run.holon.client.wire.generated.models.AcpModelAttempt
 import run.holon.client.wire.generated.models.AcpModelChoice
 import run.holon.client.wire.generated.models.AcpModelChoicesSource
 import run.holon.client.wire.generated.models.AcpModelSource
+import run.holon.client.wire.generated.models.AcpThinkingChoice
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
@@ -41,9 +42,16 @@ import kotlinx.serialization.Contextual
  * @param canRefreshChoices
  * @param choicesSource
  * @param currentModel
+ * @param currentThinkingLevel
  * @param failure
  * @param lastConfirmedModel
+ * @param lastConfirmedThinkingLevel
  * @param requestedModel
+ * @param requestedThinkingLevel
+ * @param thinkingAttempt
+ * @param thinkingChoices
+ * @param thinkingFailure
+ * @param thinkingSource
  */
 @Serializable
 
@@ -67,14 +75,35 @@ data class AcpModelView (
     @SerialName(value = "current_model")
     val currentModel: kotlin.String? = null,
 
+    @SerialName(value = "current_thinking_level")
+    val currentThinkingLevel: kotlin.String? = null,
+
     @SerialName(value = "failure")
     val failure: kotlin.String? = null,
 
     @SerialName(value = "last_confirmed_model")
     val lastConfirmedModel: kotlin.String? = null,
 
+    @SerialName(value = "last_confirmed_thinking_level")
+    val lastConfirmedThinkingLevel: kotlin.String? = null,
+
     @SerialName(value = "requested_model")
-    val requestedModel: kotlin.String? = null
+    val requestedModel: kotlin.String? = null,
+
+    @SerialName(value = "requested_thinking_level")
+    val requestedThinkingLevel: kotlin.String? = null,
+
+    @Contextual @SerialName(value = "thinking_attempt")
+    val thinkingAttempt: AcpModelAttempt? = null,
+
+    @SerialName(value = "thinking_choices")
+    val thinkingChoices: kotlin.collections.List<AcpThinkingChoice>? = null,
+
+    @SerialName(value = "thinking_failure")
+    val thinkingFailure: kotlin.String? = null,
+
+    @Contextual @SerialName(value = "thinking_source")
+    val thinkingSource: AcpModelSource? = null
 
 ) {
 

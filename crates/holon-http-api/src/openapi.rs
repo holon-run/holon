@@ -1173,12 +1173,36 @@ fn component_schemas() -> Map<String, Value> {
         "SetCredentialRequest".into(),
         component_schema::<SetRuntimeCredentialRequest>(),
     );
-    schemas.insert("SetAgentAcpModelRequest".into(), json!({
-        "oneOf": [
-            {"type": "object", "properties": {"action": {"type": "string", "enum": ["set"]}, "model_id": {"type": "string", "minLength": 1}}, "required": ["action", "model_id"], "additionalProperties": false},
-            {"type": "object", "properties": {"action": {"type": "string", "enum": ["clear"]}}, "required": ["action"], "additionalProperties": false}
-        ]
-    }));
+    schemas.insert(
+        "SetAgentAcpModelRequest".into(),
+        json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["set"]},
+                        "model_id": {"type": "string", "minLength": 1},
+                        "thinking_level": {"type": "string", "minLength": 1}
+                    },
+                    "required": ["action"],
+                    "anyOf": [
+                        {"required": ["model_id"]},
+                        {"required": ["thinking_level"]}
+                    ],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["clear"]},
+                        "target": {"type": "string", "enum": ["all", "model", "thinking_level"]}
+                    },
+                    "required": ["action"],
+                    "additionalProperties": false
+                }
+            ]
+        }),
+    );
     schemas
 }
 

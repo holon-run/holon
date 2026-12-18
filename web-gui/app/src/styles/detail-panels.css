@@ -1357,7 +1357,8 @@
   background: var(--surface);
 }
 
-.composer-toolbar .model-button.is-override {
+.composer-toolbar .model-button.is-override,
+.composer-toolbar .composer-option-button.is-override {
   color: var(--text);
   border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
 }

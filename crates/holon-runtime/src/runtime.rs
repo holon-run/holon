@@ -4,7 +4,9 @@ pub(crate) mod acp_model;
 #[cfg(all(test, holon_lib_test_shard = "a"))]
 pub(crate) use acp::real_agy_smoke::Observation as AcpSmokeObservation;
 pub use acp::AcpInteractionOutcome;
-pub use acp_model::{AcpModelRefreshError, AcpModelRefreshOutcome};
+pub use acp_model::{
+    AcpModelFieldUpdate, AcpModelRefreshError, AcpModelRefreshOutcome, AcpModelRequestPatch,
+};
 mod agent_message_delivery;
 mod agent_services;
 mod bootstrap;

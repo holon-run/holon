@@ -214,11 +214,9 @@ impl RuntimeHandle {
                 .runtime_db()
                 .acp_model_request_and_cache(&root.state.id, query.identity.incarnation, cache_key)
                 .await?;
-            let last_confirmed = root
-                .state
-                .acp_session_state
-                .as_ref()
-                .and_then(|session| session.current_model.clone());
+            let last_confirmed = super::acp_model::LastConfirmedAcpState::from_session(
+                root.state.acp_session_state.as_deref(),
+            );
             Some(self.live_acp_model_view(
                 &root.state.execution_driver,
                 last_confirmed,

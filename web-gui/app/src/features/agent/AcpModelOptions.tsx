@@ -8,6 +8,24 @@ export function acpModelName(model: AcpModelView | undefined, id: string | null 
   return id ? model?.choices.find((choice) => choice.id === id)?.name || id : undefined;
 }
 
+export function acpThinkingChoiceMatch(
+  model: AcpModelView | undefined,
+  value: string | null | undefined,
+) {
+  if (!value) return undefined;
+  const choices = model?.thinking_choices ?? [];
+  const lower = value.toLowerCase();
+  return choices.find((choice) => choice.value === value)
+    ?? (lower === "extra" ? choices.find((choice) => choice.value.toLowerCase() === "xhigh") : undefined)
+    ?? (lower === "xhigh" ? choices.find((choice) => choice.value.toLowerCase() === "extra") : undefined)
+    ?? choices.find((choice) => choice.value.toLowerCase() === lower);
+}
+
+export function acpThinkingName(model: AcpModelView | undefined, value: string | null | undefined) {
+  if (!value) return undefined;
+  return acpThinkingChoiceMatch(model, value)?.name || value;
+}
+
 export function AcpModelOptions({
   choices,
   choicesSource,

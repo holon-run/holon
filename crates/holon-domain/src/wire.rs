@@ -24,6 +24,12 @@ pub struct AcpModelChoice {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AcpThinkingChoice {
+    pub value: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AcpModelSource {
@@ -61,6 +67,20 @@ pub struct AcpModelView {
     pub can_refresh_choices: bool,
     pub current_model: Option<String>,
     pub last_confirmed_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_source: Option<AcpModelSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_attempt: Option<AcpModelAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking_choices: Vec<AcpThinkingChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_confirmed_thinking_level: Option<String>,
 }
 
 impl AcpModelView {
@@ -75,6 +95,13 @@ impl AcpModelView {
             can_refresh_choices: false,
             current_model: None,
             last_confirmed_model: None,
+            requested_thinking_level: None,
+            thinking_source: None,
+            thinking_attempt: None,
+            thinking_failure: None,
+            thinking_choices: Vec::new(),
+            current_thinking_level: None,
+            last_confirmed_thinking_level: None,
         }
     }
 }

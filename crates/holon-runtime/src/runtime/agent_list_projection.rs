@@ -111,6 +111,7 @@ pub(crate) struct AgentListProjection {
     last_active_model: Option<ModelRouteRef>,
     execution_driver: crate::types::AgentExecutionDriver,
     acp_last_confirmed_model: Option<String>,
+    acp_last_confirmed_thinking_level: Option<String>,
     loaded_posture: AgentPostureProjection,
     // When both modes agree, share the loaded value.
     cold_posture: Option<AgentPostureProjection>,
@@ -156,6 +157,10 @@ impl AgentListProjection {
                 .acp_session_state
                 .as_ref()
                 .and_then(|session| session.current_model.clone()),
+            acp_last_confirmed_thinking_level: state
+                .acp_session_state
+                .as_ref()
+                .and_then(|session| session.current_thinking_level.clone()),
             loaded_posture,
             cold_posture,
             roster_meta,
@@ -203,6 +208,10 @@ impl AgentListProjection {
 
     pub(crate) fn acp_last_confirmed_model(&self) -> Option<&str> {
         self.acp_last_confirmed_model.as_deref()
+    }
+
+    pub(crate) fn acp_last_confirmed_thinking_level(&self) -> Option<&str> {
+        self.acp_last_confirmed_thinking_level.as_deref()
     }
 
     pub(crate) fn workspace_execution_root_and_access<'a>(

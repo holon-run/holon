@@ -84,16 +84,16 @@ use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
 use holon::cli::{
-    AgentCommands, AgentCreateOptions, AgentDetailArg, AgentDriverArg, AgentEnqueuePriorityArg,
-    AgentModelCommands, AgentOutputFormat, AgentTriggerCommands, AgentWorkspaceModeArg, Cli,
-    Commands, ConfigCommands, ConfigModelCommands, ConfigModelProviderCommands,
-    ConfigProviderCommands, ConfigProviderHeaderCommands, ControlCommandAction, DaemonCommands,
-    DeadLetterCommands, DebugCommands, DeletionResolveDecision, DeletionStatusFilter,
-    EventsCommands, MemoryCommands, MemoryIndexCommands, MemoryOutputFormat, ModelOperationArg,
-    ModelsDevCommands, QueueCommands, QueueDispositionFilter, ServeAccess, ServeOptions,
-    SkillsCommands, TaskCommands, TemplateCommands, TimerCommands, TimerCreateArgs,
-    TimerOutputFormat, WorkItemCommands, WorkspaceCommands, WorkspaceOutputFormat,
-    WorktreeCommands,
+    AcpModelClearTargetArg, AgentAcpModelCommands, AgentCommands, AgentCreateOptions,
+    AgentDetailArg, AgentDriverArg, AgentEnqueuePriorityArg, AgentModelCommands, AgentOutputFormat,
+    AgentTriggerCommands, AgentWorkspaceModeArg, Cli, Commands, ConfigCommands,
+    ConfigModelCommands, ConfigModelProviderCommands, ConfigProviderCommands,
+    ConfigProviderHeaderCommands, ControlCommandAction, DaemonCommands, DeadLetterCommands,
+    DebugCommands, DeletionResolveDecision, DeletionStatusFilter, EventsCommands, MemoryCommands,
+    MemoryIndexCommands, MemoryOutputFormat, ModelOperationArg, ModelsDevCommands, QueueCommands,
+    QueueDispositionFilter, ServeAccess, ServeOptions, SkillsCommands, TaskCommands,
+    TemplateCommands, TimerCommands, TimerCreateArgs, TimerOutputFormat, WorkItemCommands,
+    WorkspaceCommands, WorkspaceOutputFormat, WorktreeCommands,
 };
 
 // Linux daemons swap in jemalloc so freed pages are purged back to the OS
@@ -8656,6 +8656,64 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                 AgentModelCommands::Clear { agent_id } => {
                     let agent = agent_id.unwrap_or_else(|| config.default_agent_id.clone());
                     print_json(&client.clear_agent_model_override(&agent).await?)
+                }
+            }
+        }
+        Some(AgentCommands::AcpModel { command }) => {
+            let caller = control_caller()?;
+            let client = LocalClient::new(config.clone())?.with_caller_agent_id(caller.clone())?;
+            let target = |explicit: Option<String>| -> Result<String> {
+                let id = explicit
+                    .or_else(|| caller.clone())
+                    .unwrap_or_else(|| config.default_agent_id.clone());
+                holon::types::ids::validate_agent_id_format(&id)?;
+                Ok(id)
+            };
+            match command {
+                AgentAcpModelCommands::Get { agent_id } => {
+                    let agent = target(agent_id)?;
+                    let snapshot = client.agent_state_snapshot(&agent).await?;
+                    let acp_model = snapshot.agent.agent.acp_model.ok_or_else(|| {
+                        anyhow::anyhow!("agent `{agent}` does not use an ACP execution driver")
+                    })?;
+                    print_json(&serde_json::to_value(acp_model)?)
+                }
+                AgentAcpModelCommands::Set {
+                    agent_id,
+                    model,
+                    thinking_level,
+                } => {
+                    if model.is_none() && thinking_level.is_none() {
+                        anyhow::bail!("at least one of --model or --thinking-level is required");
+                    }
+                    let agent = target(agent_id)?;
+                    print_json(
+                        &client
+                            .set_agent_acp_model(&agent, model, thinking_level)
+                            .await?,
+                    )
+                }
+                AgentAcpModelCommands::Clear {
+                    agent_id,
+                    target: clear_target,
+                } => {
+                    let agent = target(agent_id)?;
+                    let wire_target = clear_target.map(|t| match t {
+                        AcpModelClearTargetArg::All => {
+                            holon::client::wire::AcpModelClearTarget::All
+                        }
+                        AcpModelClearTargetArg::Model => {
+                            holon::client::wire::AcpModelClearTarget::Model
+                        }
+                        AcpModelClearTargetArg::ThinkingLevel => {
+                            holon::client::wire::AcpModelClearTarget::ThinkingLevel
+                        }
+                    });
+                    print_json(&client.clear_agent_acp_model(&agent, wire_target).await?)
+                }
+                AgentAcpModelCommands::Refresh { agent_id } => {
+                    let agent = target(agent_id)?;
+                    print_json(&client.refresh_agent_acp_models(&agent).await?)
                 }
             }
         }

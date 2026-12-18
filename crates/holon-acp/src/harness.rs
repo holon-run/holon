@@ -50,6 +50,19 @@ impl ThinkingLevel {
             ThinkingLevel::Max => "Max",
         }
     }
+
+    /// Parse a profile config value or ACP `thought_level` wire value
+    /// (mapping both `extra` and `xhigh` to `ThinkingLevel::Extra`).
+    pub fn parse_wire_or_config(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "extra" | "xhigh" => Some(Self::Extra),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
 }
 
 /// Session-scoped options a harness profile understands.

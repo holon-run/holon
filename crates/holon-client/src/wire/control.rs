@@ -547,6 +547,29 @@ pub struct ClearAgentModelRequest {
     pub authority_class: Option<AuthorityClass>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpModelClearTarget {
+    All,
+    Model,
+    ThinkingLevel,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SetAgentAcpModelRequest {
+    Set {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_level: Option<String>,
+    },
+    Clear {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<AcpModelClearTarget>,
+    },
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetAgentTimezoneRequest {
