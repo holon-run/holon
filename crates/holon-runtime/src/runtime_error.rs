@@ -420,64 +420,6 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
         };
     }
 
-    if let Some(owner_error) = error.chain().find_map(|source| {
-        source.downcast_ref::<crate::runtime::mutation_owner::MutationOwnerError>()
-    }) {
-        use crate::runtime::mutation_owner::MutationOwnerError;
-        return match owner_error {
-            MutationOwnerError::Busy => RuntimeErrorDescriptor {
-                domain: RuntimeErrorDomain::Conflict,
-                code: "agent_mutation_busy".into(),
-                retryable: true,
-                operator_message: "target agent mutation owner is temporarily busy".into(),
-                recovery_hint: Some("retry the request".into()),
-                safe_context: BTreeMap::from([(
-                    "commit_state".into(),
-                    "definitely_not_committed".into(),
-                )]),
-                source_chain: Vec::new(),
-            },
-            MutationOwnerError::Replaced => RuntimeErrorDescriptor {
-                domain: RuntimeErrorDomain::Conflict,
-                code: "agent_mutation_owner_replaced".into(),
-                retryable: true,
-                operator_message: "target agent mutation owner was replaced".into(),
-                recovery_hint: Some("retry the request".into()),
-                safe_context: BTreeMap::from([(
-                    "commit_state".into(),
-                    "definitely_not_committed".into(),
-                )]),
-                source_chain: Vec::new(),
-            },
-            MutationOwnerError::NeedsReconcile(key) => RuntimeErrorDescriptor {
-                domain: RuntimeErrorDomain::Runtime,
-                code: "agent_reconciliation_pending".into(),
-                retryable: true,
-                operator_message: "target agent is awaiting reconciliation of a prior mutation"
-                    .into(),
-                recovery_hint: Some("retry after reconciliation completes".into()),
-                safe_context: BTreeMap::from([
-                    ("agent_id".into(), key.agent_id.clone()),
-                    (
-                        "identity_incarnation".into(),
-                        key.identity_incarnation.to_string(),
-                    ),
-                    ("commit_state".into(), "definitely_not_committed".into()),
-                ]),
-                source_chain: Vec::new(),
-            },
-            MutationOwnerError::TicketMismatch => RuntimeErrorDescriptor {
-                domain: RuntimeErrorDomain::Runtime,
-                code: "runtime_invariant_violation".into(),
-                retryable: false,
-                operator_message: "agent mutation publication ticket mismatch".into(),
-                recovery_hint: Some("do not blindly retry; inspect agent state and recover".into()),
-                safe_context: BTreeMap::from([("commit_state".into(), "unknown".into())]),
-                source_chain: Vec::new(),
-            },
-        };
-    }
-
     if let Some(tool_error) = error.downcast_ref::<ToolError>() {
         return descriptor_from_tool_error(tool_error, source_chain);
     }
@@ -659,6 +601,64 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
             recovery_hint: Some("retry the operation".into()),
             safe_context,
             source_chain,
+        };
+    }
+
+    if let Some(owner_error) = error.chain().find_map(|source| {
+        source.downcast_ref::<crate::runtime::mutation_owner::MutationOwnerError>()
+    }) {
+        use crate::runtime::mutation_owner::MutationOwnerError;
+        return match owner_error {
+            MutationOwnerError::Busy => RuntimeErrorDescriptor {
+                domain: RuntimeErrorDomain::Conflict,
+                code: "agent_mutation_busy".into(),
+                retryable: true,
+                operator_message: "target agent mutation owner is temporarily busy".into(),
+                recovery_hint: Some("retry the request".into()),
+                safe_context: BTreeMap::from([(
+                    "commit_state".into(),
+                    "definitely_not_committed".into(),
+                )]),
+                source_chain: Vec::new(),
+            },
+            MutationOwnerError::Replaced => RuntimeErrorDescriptor {
+                domain: RuntimeErrorDomain::Conflict,
+                code: "agent_mutation_owner_replaced".into(),
+                retryable: true,
+                operator_message: "target agent mutation owner was replaced".into(),
+                recovery_hint: Some("retry the request".into()),
+                safe_context: BTreeMap::from([(
+                    "commit_state".into(),
+                    "definitely_not_committed".into(),
+                )]),
+                source_chain: Vec::new(),
+            },
+            MutationOwnerError::NeedsReconcile(key) => RuntimeErrorDescriptor {
+                domain: RuntimeErrorDomain::Runtime,
+                code: "agent_reconciliation_pending".into(),
+                retryable: true,
+                operator_message: "target agent is awaiting reconciliation of a prior mutation"
+                    .into(),
+                recovery_hint: Some("retry after reconciliation completes".into()),
+                safe_context: BTreeMap::from([
+                    ("agent_id".into(), key.agent_id.clone()),
+                    (
+                        "identity_incarnation".into(),
+                        key.identity_incarnation.to_string(),
+                    ),
+                    ("commit_state".into(), "definitely_not_committed".into()),
+                ]),
+                source_chain: Vec::new(),
+            },
+            MutationOwnerError::TicketMismatch => RuntimeErrorDescriptor {
+                domain: RuntimeErrorDomain::Runtime,
+                code: "runtime_invariant_violation".into(),
+                retryable: false,
+                operator_message: "agent mutation publication ticket mismatch".into(),
+                recovery_hint: Some("do not blindly retry; inspect agent state and recover".into()),
+                safe_context: BTreeMap::from([("commit_state".into(), "unknown".into())]),
+                source_chain: Vec::new(),
+            },
         };
     }
 

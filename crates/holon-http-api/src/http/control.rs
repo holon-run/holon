@@ -3977,6 +3977,8 @@ fn control_prompt_delivery_error(
             .map(|domain| domain.as_str())
             .collect::<Vec<_>>()
             .join(",");
+        let written_agent_id = post_commit.scope.agent_id.as_str();
+        let written_incarnation = post_commit.scope.identity_incarnation;
         let mut envelope = HttpErrorEnvelope::new(
             code,
             if post_commit.invariant_violated || post_commit.cross_scope_detected {
@@ -3989,8 +3991,8 @@ fn control_prompt_delivery_error(
         .retryable(false)
         .context("stage", post_commit.phase.as_str())
         .context("commit_state", post_commit.commit_certainty.as_str())
-        .context("agent_id", agent_id)
-        .context("identity_incarnation", target_incarnation.to_string())
+        .context("agent_id", written_agent_id)
+        .context("identity_incarnation", written_incarnation.to_string())
         .context("delivery_id", delivery_id)
         .hint("do not blindly retry; inspect durable receipt and reconcile derived state");
         if !failed_domains.is_empty() {
@@ -4014,8 +4016,8 @@ fn control_prompt_delivery_error(
                 StateMutationCommitCertainty::Unknown => HttpErrorCommitState::Unknown,
             },
         )
-        .with_agent_id(agent_id)
-        .with_identity_incarnation(target_incarnation)
+        .with_agent_id(written_agent_id)
+        .with_identity_incarnation(written_incarnation)
         .with_delivery_id(delivery_id);
         if let Some(message_id) = committed_message_id {
             metadata = metadata.with_message_id(message_id);
