@@ -3,6 +3,9 @@ mod exclusive_dispatch;
 #[cfg(unix)]
 #[path = "mcp_event_plugin/feishu_exclusive.rs"]
 mod feishu_exclusive;
+#[cfg(unix)]
+#[path = "mcp_event_plugin/feishu_exclusive_push.rs"]
+mod feishu_exclusive_push;
 #[path = "mcp_event_plugin/http_diagnostics.rs"]
 mod http_diagnostics;
 #[path = "mcp_event_plugin/poll_checkpoint.rs"]
@@ -22,6 +25,9 @@ mod support;
 #[cfg(unix)]
 #[path = "mcp_event_plugin/telegram_exclusive.rs"]
 mod telegram_exclusive;
+#[cfg(unix)]
+#[path = "mcp_event_plugin/telegram_exclusive_push.rs"]
+mod telegram_exclusive_push;
 #[path = "mcp_event_plugin/waiting_work_items.rs"]
 mod waiting_work_items;
 

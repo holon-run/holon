@@ -241,6 +241,53 @@ impl InboxStore {
         finish_binding(tx, scope.binding_id)
     }
 
+    /// Update an MCP subscription's persisted `config_json` in place without
+    /// bumping `generation` or deleting committed entries / pending deliveries
+    /// (used for explicit Collect <-> Push migration and rollback).
+    pub fn update_mcp_subscription_config_in_place(
+        &mut self,
+        scope: BindingScope<'_>,
+        config: &serde_json::Value,
+        clear_checkpoint: bool,
+        set_gap_detected: bool,
+        status: BindingStatus,
+        now: DateTime<Utc>,
+    ) -> Result<InboxBinding> {
+        let tx = self.write()?;
+        let old = scoped_binding(&tx, scope)?;
+        if old.spec.kind != BindingKind::McpSubscription {
+            return Err(InboxError::ScopeMismatch);
+        }
+        if old.spec.status == BindingStatus::Revoked || status == BindingStatus::Revoked {
+            return Err(InboxError::Invalid(
+                "revocation or reuse requires a generation bump",
+            ));
+        }
+        let config_json = serde_json::to_string(config)
+            .map_err(|_| InboxError::Invalid("invalid binding config"))?;
+        tx.execute(
+            "UPDATE inbox_bindings
+             SET config_json=?2,
+                 remote_checkpoint=CASE WHEN ?3 THEN NULL ELSE remote_checkpoint END,
+                 gap_detected=CASE WHEN ?4 THEN 1 ELSE gap_detected END,
+                 status=?5,
+                 last_error=CASE WHEN ?5='active' THEN NULL ELSE last_error END,
+                 mcp_failure_kind=CASE WHEN ?5='degraded' THEN mcp_failure_kind ELSE NULL END,
+                 stop_reason=NULL,
+                 updated_at=?6
+             WHERE binding_id=?1",
+            params![
+                scope.binding_id,
+                config_json,
+                clear_checkpoint,
+                set_gap_detected,
+                status.sql(),
+                stamp(now)
+            ],
+        )?;
+        finish_binding(tx, scope.binding_id)
+    }
+
     /// Fence the previous source incarnation, discard its polling progress
     /// and cancel its active claim routes. Retain all previously received entries.
     pub fn bump_or_revoke_binding_generation(
