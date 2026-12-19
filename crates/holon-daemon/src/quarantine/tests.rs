@@ -45,6 +45,12 @@ fn summary_v2_roundtrips_detail_and_legacy_v1_stays_readable() -> Result<()> {
         serde_json::to_value(QuarantineDetailCode::InputEvidenceReferenceMissing).unwrap(),
         "input_evidence_reference_missing"
     );
+    assert_eq!(
+        serde_json::to_value(QuarantineReason::CommittedPublicationRequiresPreparation).unwrap(),
+        "committed_publication_requires_preparation"
+    );
+    assert!(QuarantineReason::CommittedPublicationRequiresPreparation.requires_explicit_retry());
+    assert!(!QuarantineReason::DispatchMemoryMissingStart.requires_explicit_retry());
 
     // A hand-written v1 summary predating `detail_code` stays readable and
     // deserializes the absent detail as `None` (#4976).

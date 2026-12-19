@@ -272,6 +272,54 @@ Runtime code must not mutate shared projection state before step 7.
 Callers must not retry the business command merely because a post-commit
 effect failed. They may retry the effect or rebuild the projection.
 
+### Startup post-commit derived-domain publication recovery
+
+During startup bootstrap, a committed transition can fail while installing one
+or more post-commit derived domains (`scheduler_events`, `current_read_writes`,
+`episodes`, `input_evidence`, `work`, `task`, or `scheduling`). The runtime
+carries structured typed evidence on this boundary—commit certainty, failing
+phase, every failed domain with its per-domain recoverability classification,
+single-scope reservation and effect proof, rebuild attempts/outcome, and
+sanitized static reason codes—while preserving the original committed state,
+queue, and post-commit obligations in `KnownCommit`.
+
+Recoverability is never inferred from free-form error text, a single domain in
+isolation, or the mere presence of `KnownCommit`. An in-place authoritative
+rebuild is permitted during startup bootstrap only when all of the following
+hold:
+
+1. Commit certainty is `ConfirmedCommitted` (never unknown or indeterminate).
+2. The commit group belongs strictly to one still-active `(agent_id,
+   identity_incarnation)` with no multi-owner reservation group or cross-scope
+   effects.
+3. Every failed derived domain in the commit group is classified as rebuildable
+   from authoritative durable facts (no cross-scope ACK, identity/binding
+   mismatch, notification-qualification violation, or shared storage/system
+   error).
+4. The commit group has not already consumed its startup rebuild budget (at
+   most one in-place rebuild per commit group per startup).
+
+The in-place rebuild reads authoritative canonical facts from SQLite in a read
+view, verifies active identity, incarnation, canonical `AgentState`, and
+rebuilt domain scopes, updates the held `KnownCommit`, and continues normal
+publication without replaying SQL writes, business commands, or the entire
+bootstrap sequence. The runtime becomes ready only after all required bootstrap
+steps finish.
+
+If the in-place rebuild fails persistently with a local rebuildable error, or
+when in-place rebuild is skipped only due to an exhausted rebuild budget on an
+otherwise proven single-incarnation committed group, startup recovery may
+escalate to post-commit single-agent quarantine as defined in
+[Runtime Host Activation Admission And Read Projections](./runtime-host-activation-admission-and-read-projections.md).
+Any shared storage/system failure, unknown commit outcome, cross-scope ACK,
+multi-scope group, identity/binding contradiction, mixed safe/unsafe domain
+failure, or inability to preserve obligations remains a hard failure (#4713).
+
+Diagnostics and runtime loop failure logs record only allowlisted structured
+metadata (phase, domains, commit certainty, rebuild attempts and outcome,
+disposition/reason, and static sanitized reason codes) and must never emit raw
+payloads, credentials, or unfiltered inner error text.
+
 ## Fault Injection Contract
 
 The restricted transition repository exposes a test-only fault seam at:

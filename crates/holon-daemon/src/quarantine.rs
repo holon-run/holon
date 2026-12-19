@@ -58,18 +58,27 @@ pub enum QuarantineReason {
     /// prune tombstone (#4976). Shares the explicit-retry semantics of
     /// `CurrentProviderRecoveryEvidenceUnproven`.
     BootstrapStateInconsistent,
+    /// Startup recovery committed a durable SQL transition for this
+    /// incarnation, then persistently failed derived-domain publication
+    /// despite in-place authoritative rebuild, while preserving all
+    /// committed facts and safely fencing the failed incarnation (#5593).
+    /// Distinct from `DefinitelyNotCommitted` isolation; requires explicit
+    /// same-incarnation `OperatorQuarantineRetry`.
+    CommittedPublicationRequiresPreparation,
 }
 
 impl QuarantineReason {
-    /// Reasons that mark durable agent-local inconsistency: activation
-    /// stays blocked until an operator retries explicitly, a successful
-    /// install does not clear them, and only a successful same-incarnation
-    /// bootstrap does (#4851, #4976).
+    /// Reasons that mark durable agent-local inconsistency or committed
+    /// post-commit publication quarantine: activation stays blocked until
+    /// an operator retries explicitly, a successful install does not clear
+    /// them, and only a successful same-incarnation bootstrap does
+    /// (#4851, #4976, #5593).
     pub fn requires_explicit_retry(&self) -> bool {
         matches!(
             self,
             QuarantineReason::CurrentProviderRecoveryEvidenceUnproven
                 | QuarantineReason::BootstrapStateInconsistent
+                | QuarantineReason::CommittedPublicationRequiresPreparation
         )
     }
 }

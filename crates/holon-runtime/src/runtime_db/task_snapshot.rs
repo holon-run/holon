@@ -100,15 +100,15 @@ pub(super) use super::task_ownership_upgrade::{
     capture_task_domain_seed_if_ready_tx, capture_task_domain_upgrade_tx,
 };
 pub(crate) use deletion_maintenance::DeletionTaskAck;
+pub(crate) use loader::{
+    load_task_domain_snapshot_tx, preflight_named_task_snapshot_tx,
+    prepare_original_task_recovery_snapshot_with_budget_tx,
+    prepare_task_domain_snapshot_with_budget_tx, validate_task_domain_observation_with_scope_tx,
+};
 #[cfg(test)]
 pub(crate) use loader::{
-    load_task_domain_snapshot_tx, load_task_domain_snapshot_with_budget_tx,
-    prepare_task_domain_snapshot_tx, prepare_task_output_snapshot_with_budget_tx,
-    validate_task_domain_observation_tx,
-};
-pub(crate) use loader::{
-    preflight_named_task_snapshot_tx, prepare_original_task_recovery_snapshot_with_budget_tx,
-    prepare_task_domain_snapshot_with_budget_tx, validate_task_domain_observation_with_scope_tx,
+    load_task_domain_snapshot_with_budget_tx, prepare_task_domain_snapshot_tx,
+    prepare_task_output_snapshot_with_budget_tx, validate_task_domain_observation_tx,
 };
 pub(crate) use maintenance::{
     prepare_existing_task_maintenance_tx, register_existing_task_maintenance_tx,

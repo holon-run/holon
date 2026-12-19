@@ -255,52 +255,60 @@ impl RuntimeHost {
             let active_timer_owner_ids = active_timer_owner_ids.clone();
             let permits = permits.clone();
             let stop_admitting = stop_admitting.clone();
-            join_set.spawn(async move {
-                let _permit = permits
-                    .acquire_owned()
-                    .await
-                    .expect("startup recovery semaphore is never closed");
-                if stop_admitting.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Ok(StartupCandidateTaskOutcome::Cancelled);
-                }
-                let skip_reason = agent_observation.observe_sync("candidate_inspection", || {
-                    host.inspect_startup_candidate_skip(
+            join_set.spawn(
+                async move {
+                    let _permit = permits
+                        .acquire_owned()
+                        .await
+                        .expect("startup recovery semaphore is never closed");
+                    if stop_admitting.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Ok(StartupCandidateTaskOutcome::Cancelled);
+                    }
+                    let skip_reason =
+                        agent_observation.observe_sync("candidate_inspection", || {
+                            host.inspect_startup_candidate_skip(
+                                &agent_id,
+                                &active_task_owner_ids,
+                                &queue_recovery_candidate_ids,
+                                &active_timer_owner_ids,
+                            )
+                        })?;
+                    if let Some(skip_reason) = skip_reason {
+                        tracing::info!(
+                            startup_id = %observation.startup_id,
+                            agent_id,
+                            skip_reason,
+                            "startup recovery candidate skipped"
+                        );
+                        return Ok(StartupCandidateTaskOutcome::Recovered(
+                            StartupCandidateOutcome::Skipped,
+                        ));
+                    }
+                    // Onboarding completion is delivered over the serve listener,
+                    // which is already bound by the listen-first startup order.
+                    // A cold bootstrap home may never finish onboarding, though,
+                    // so deferring keeps the recovery window bounded instead of
+                    // waiting for a provider that onboarding has not published.
+                    if host.bootstrap_mode_active() && agent_id != host.config().default_agent_id {
+                        tracing::info!(
+                            startup_id = %observation.startup_id,
+                            agent_id,
+                            outcome = "deferred",
+                            reason = "bootstrap_provider_not_ready",
+                            "startup recovery candidate deferred until onboarding completes"
+                        );
+                        return Ok(StartupCandidateTaskOutcome::Deferred(agent_id));
+                    }
+                    host.recover_startup_candidate_runtime(
                         &agent_id,
-                        &active_task_owner_ids,
-                        &queue_recovery_candidate_ids,
-                        &active_timer_owner_ids,
+                        &observation,
+                        &agent_observation,
                     )
-                })?;
-                if let Some(skip_reason) = skip_reason {
-                    tracing::info!(
-                        startup_id = %observation.startup_id,
-                        agent_id,
-                        skip_reason,
-                        "startup recovery candidate skipped"
-                    );
-                    return Ok(StartupCandidateTaskOutcome::Recovered(
-                        StartupCandidateOutcome::Skipped,
-                    ));
-                }
-                // Onboarding completion is delivered over the serve listener,
-                // which is already bound by the listen-first startup order.
-                // A cold bootstrap home may never finish onboarding, though,
-                // so deferring keeps the recovery window bounded instead of
-                // waiting for a provider that onboarding has not published.
-                if host.bootstrap_mode_active() && agent_id != host.config().default_agent_id {
-                    tracing::info!(
-                        startup_id = %observation.startup_id,
-                        agent_id,
-                        outcome = "deferred",
-                        reason = "bootstrap_provider_not_ready",
-                        "startup recovery candidate deferred until onboarding completes"
-                    );
-                    return Ok(StartupCandidateTaskOutcome::Deferred(agent_id));
-                }
-                host.recover_startup_candidate_runtime(&agent_id, &observation, &agent_observation)
                     .await
                     .map(StartupCandidateTaskOutcome::Recovered)
-            });
+                }
+                .with_current_subscriber(),
+            );
         }
         let mut tally = StartupRecoveryTally::default();
         let mut deferred_bootstrap_recovery = Vec::new();

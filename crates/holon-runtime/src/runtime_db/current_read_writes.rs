@@ -875,6 +875,41 @@ impl CommittedCurrentWrites {
         )
     }
 
+    pub(crate) fn has_foreign_scope(&self, scope: &InputEvidenceScope) -> bool {
+        if self.scope != *scope {
+            return true;
+        }
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|query| query.scope != *scope)
+        {
+            return true;
+        }
+        if self
+            .query_publication
+            .as_ref()
+            .is_some_and(|pub_| pub_.baseline.scope != *scope || pub_.next.scope != *scope)
+        {
+            return true;
+        }
+        self.addresses.values().any(|slot| {
+            slot.record.as_ref().is_some_and(|record| {
+                record.scope != *scope
+                    || matches!(
+                        record.record(),
+                        CurrentRecord::Queue(value) if value.agent_id != scope.agent_id
+                    )
+            })
+        })
+    }
+
+    pub(crate) fn has_ledger_mismatch(&self, ledger: &InputEvidenceBudgetLedger) -> bool {
+        self.ledger
+            .as_ref()
+            .is_some_and(|bound| !bound.same_ledger(ledger))
+    }
+
     pub(crate) fn validate_binding(
         &self,
         scope: &InputEvidenceScope,

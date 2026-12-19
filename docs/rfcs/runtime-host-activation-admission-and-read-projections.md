@@ -223,6 +223,55 @@ list and omission count default when absent in older responses. This projection
 is not exposed on public or remote surfaces and does not change readiness or
 the upgrade gate.
 
+### Post-commit startup-recovery isolation
+
+When a single agent commits a durable SQL transition during startup recovery
+and then persistently fails post-commit derived-domain publication (after its
+at-most-once in-place authoritative rebuild fails or cannot proceed due to an
+exhausted rebuild budget), the host may isolate only that `(agent_id,
+identity_incarnation)` with a distinct post-commit quarantine outcome
+(`stage = startup_recovery`,
+`reason = committed_publication_requires_preparation`). This outcome is
+strictly separate from pre-commit `DefinitelyNotCommitted` isolation
+(`dispatch_memory_missing_start`): it never masquerades as a rollback and never
+relaxes the `DefinitelyNotCommitted` precondition for pre-commit claims.
+
+Post-commit isolation is allowed only when all of the following are proven:
+
+1. Commit certainty is `ConfirmedCommitted` and all committed queue, ACK, wait,
+   notification, and task-recovery obligations remain preserved in durable
+   authoritative storage and `KnownCommit` reconciliation.
+2. Every failed derived domain belongs to the exact still-active
+   `(agent_id, identity_incarnation)` with no cross-scope ACK, multi-scope
+   group, identity/binding mismatch, or shared storage/system error.
+3. The host completely fences the failed incarnation **before** the startup
+   coordinator admits further candidates: no half-initialized instance stays
+   published in the runtime registry; execution and mutation admission close;
+   the runtime loop, background tasks, timers, child/command monitors,
+   scheduling, wakes, and deliveries for that failed instance exit and join
+   with proof; and the old `MutationOwner` epoch is permanently fenced so no
+   writable handle or running orphan survives.
+
+If any scope, commit-certainty, obligation-preservation, shared-storage, or
+fencing check fails, the host does not quarantine the agent; it stops admitting
+new startup candidates, drains the bounded in-flight set, and propagates the
+hard failure (#4713).
+
+Once isolated, healthy startup candidates and the configured default-agent
+`NoActiveDefaultAgent` warning continue without requiring a daemon restart.
+Within the current process, ordinary ingress, control, scheduler, wake, and
+background recovery entrypoints cannot auto-activate, enqueue, or hot-loop the
+quarantined incarnation; authorized delivery returns `503 agent_quarantined`
+while preserving credential/auth rejection (`403`) precedence. Only an explicit
+same-incarnation `OperatorQuarantineRetry` may attempt recovery by re-preparing
+from authoritative durable facts: full bootstrap completion clears the
+quarantine, a repeated failure keeps the incarnation quarantined and fenced,
+and a wrong incarnation is rejected (`agent_incarnation_mismatch`). Cold
+restart re-evaluates solely from authoritative durable storage—never clearing
+or inheriting live quarantine from a persisted diagnostic report. The
+zero-quarantine upgrade gate remains unchanged (`quarantined_agent_count > 0`
+still blocks upgrade verification even while healthy agents serve).
+
 ### Startup phase observations
 
 Startup observations are diagnostic evidence, not admission or readiness state.

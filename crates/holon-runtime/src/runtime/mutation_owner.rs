@@ -698,6 +698,38 @@ impl MutationOwnerRegistry {
             _lifetime: lifetime,
         })
     }
+
+    /// Permanently fence an owner epoch for `(agent_id, incarnation)` after its
+    /// runtime has drained and reconciled its committed scope. Any surviving
+    /// clone holding `expected_epoch` observes `MutationOwnerError::Replaced`
+    /// on all subsequent operations, and no partial root remains published.
+    pub(crate) async fn fence_owner(
+        &self,
+        agent_id: &str,
+        incarnation: u64,
+        expected_epoch: u64,
+    ) -> Result<(), MutationOwnerError> {
+        let slot = self.slot(agent_id, incarnation);
+        let _guard = slot.reservation.clone().lock_owned().await;
+        let old_root = {
+            let mut publication = slot.publication.lock().expect("publication poisoned");
+            if publication.epoch != expected_epoch {
+                return Ok(());
+            }
+            if let Some(recovery) = publication.recovery.as_ref() {
+                return Err(MutationOwnerError::NeedsReconcile(recovery.key.clone()));
+            }
+            publication.epoch = publication
+                .epoch
+                .checked_add(1)
+                .expect("owner epoch exhausted");
+            publication.generation = 0;
+            publication.lifetime = Weak::new();
+            slot.root.swap(None)
+        };
+        drop(old_root);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1446,6 +1478,56 @@ impl MutationReservation {
             }
             recovery.set_known(facts);
         }
+        Ok(())
+    }
+
+    /// Replace the derived-domain projections of an already-known single-owner
+    /// committing ticket after an in-place authoritative rebuild from SQLite.
+    /// Canonical `AgentState` must remain identical (modulo queue `pending`
+    /// projection sync when `allow_queue_pending_sync` is set).
+    pub(crate) fn update_rebuilt_known_state(
+        &mut self,
+        rebuilt: KnownCommit,
+        allow_queue_pending_sync: bool,
+    ) -> Result<(), MutationOwnerError> {
+        let mut publication = self
+            .owner
+            .slot
+            .publication
+            .lock()
+            .expect("publication poisoned");
+        self.check_ticket(&publication)?;
+        self.validate_known(&rebuilt)?;
+        let recovery = publication
+            .recovery
+            .as_mut()
+            .ok_or(MutationOwnerError::TicketMismatch)?;
+        if recovery.phase != RecoveryPhase::Committing || recovery.group.members.len() != 1 {
+            return Err(MutationOwnerError::TicketMismatch);
+        }
+        match (recovery.known.as_ref(), &rebuilt) {
+            (
+                Some(KnownCommit::State {
+                    state: old_state, ..
+                }),
+                KnownCommit::State {
+                    state: new_state, ..
+                },
+            ) => {
+                let state_matches = if allow_queue_pending_sync {
+                    let mut synced = (**old_state).clone();
+                    synced.pending = new_state.pending;
+                    synced == **new_state
+                } else {
+                    old_state == new_state
+                };
+                if !state_matches {
+                    return Err(MutationOwnerError::TicketMismatch);
+                }
+            }
+            _ => return Err(MutationOwnerError::TicketMismatch),
+        }
+        recovery.set_known(rebuilt);
         Ok(())
     }
 

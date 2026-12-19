@@ -15,9 +15,12 @@ impl RuntimeHost {
             }
         }
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        operations.tasks.spawn(async move {
-            let _ = result_tx.send(operation.await);
-        });
+        operations.tasks.spawn(
+            async move {
+                let _ = result_tx.send(operation.await);
+            }
+            .with_current_subscriber(),
+        );
         Ok(result_rx)
     }
 

@@ -9,7 +9,6 @@ enum WorkLoadMode {
     Publish,
 }
 
-#[cfg(test)]
 pub(crate) fn load_work_domain_snapshot_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,

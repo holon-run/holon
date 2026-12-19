@@ -595,52 +595,73 @@ impl RuntimeHost {
         {
             runtime.set_bootstrap_inactive_queue_before_commit_hook_for_test(Some(hook));
         }
+        #[cfg(any(test, feature = "http-test-support"))]
+        if let Some(hooks) = self
+            .inner
+            .post_commit_fault_hooks
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .cloned()
+        {
+            runtime.set_post_commit_fault_hooks_for_test(hooks);
+        }
         runtime.enable_memory_index_notify(self.inner.memory_index_notify.clone());
         let (phase_tx, phase_rx) = watch::channel(AgentRuntimePhase::Bootstrapping);
         let runtime_recovery_tx = self.inner.runtime_recovery_tx.clone();
-        let runtime_task = tokio::spawn({
-            let runtime = runtime.clone();
-            let agent_id = agent_id.to_string();
-            async move {
-                let mut run = Box::pin(runtime.clone().run_with_startup_observation(observation));
-                let result = tokio::select! {
-                    result = &mut run => result,
-                    bootstrap = runtime.wait_for_bootstrap() => {
-                        match bootstrap {
-                            Ok(()) => {
-                                phase_tx.send_replace(AgentRuntimePhase::Running);
+        let runtime_task = tokio::spawn(
+            {
+                let runtime = runtime.clone();
+                let agent_id = agent_id.to_string();
+                async move {
+                    let mut run = Box::pin(runtime.clone().run_with_startup_observation(observation));
+                    let result = tokio::select! {
+                        result = &mut run => result,
+                        bootstrap = runtime.wait_for_bootstrap() => {
+                            match bootstrap {
+                                Ok(()) => {
+                                    phase_tx.send_replace(AgentRuntimePhase::Running);
+                                }
+                                Err(_) => {
+                                    phase_tx.send_replace(AgentRuntimePhase::FailedCleaning);
+                                }
                             }
-                            Err(_) => {
-                                phase_tx.send_replace(AgentRuntimePhase::FailedCleaning);
-                            }
+                            run.await
                         }
-                        run.await
+                    };
+                    let fenced_for_startup_quarantine = runtime.is_startup_quarantine_fenced();
+                    let retryable_failure = if fenced_for_startup_quarantine {
+                        None
+                    } else {
+                        result
+                            .as_ref()
+                            .err()
+                            .map(|error| describe_runtime_error(error).retryable)
+                    };
+                    if let Err(error) = result {
+                        phase_tx.send_replace(AgentRuntimePhase::FailedCleaning);
+                        runtime.record_runtime_loop_failure(&error).await;
+                        if !fenced_for_startup_quarantine {
+                            tracing::warn!(
+                                agent_id,
+                                "agent runtime loop stopped; host recovery will rebuild it when safe"
+                            );
+                        }
                     }
-                };
-                let retryable_failure = result
-                    .as_ref()
-                    .err()
-                    .map(|error| describe_runtime_error(error).retryable);
-                if let Err(error) = result {
-                    phase_tx.send_replace(AgentRuntimePhase::FailedCleaning);
-                    runtime.record_runtime_loop_failure(&error).await;
-                    tracing::warn!(
-                        agent_id,
-                        "agent runtime loop stopped; host recovery will rebuild it when safe"
-                    );
-                }
-                phase_tx.send_replace(AgentRuntimePhase::Terminated);
-                if let (Some(generation), Some(retryable)) =
-                    (recovery_generation, retryable_failure)
-                {
-                    let _ = runtime_recovery_tx.send(RuntimeRecoveryNotice {
-                        agent_id,
-                        generation,
-                        retryable,
-                    });
+                    phase_tx.send_replace(AgentRuntimePhase::Terminated);
+                    if let (Some(generation), Some(retryable)) =
+                        (recovery_generation, retryable_failure)
+                    {
+                        let _ = runtime_recovery_tx.send(RuntimeRecoveryNotice {
+                            agent_id,
+                            generation,
+                            retryable,
+                        });
+                    }
                 }
             }
-        });
+            .with_current_subscriber(),
+        );
         if let Err(error) = runtime.register_original_loop_monitor(runtime_task.abort_handle()) {
             runtime_task.abort();
             let _ = runtime_task.await;

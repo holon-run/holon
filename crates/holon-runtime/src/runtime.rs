@@ -132,7 +132,7 @@ mod scheduler_continuation;
 pub(crate) mod scheduler_executor;
 mod scoped_projection;
 pub(crate) mod started_dispatch;
-mod state_mutation;
+pub(crate) mod state_mutation;
 pub(crate) use state_mutation::{
     attach_task_stop_phase_memory_to_original_owner, RuntimeMutationFacts,
 };
@@ -246,8 +246,8 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use bootstrap::ConfigSnapshot;
 pub(crate) use bootstrap::{
     append_unloaded_audit_event, AgentConstructorQuarantine, AgentLocalMissingStart,
-    AgentRecoveryConstructorQuarantine, AgentStartupQuarantine, ViewImageCandidateFailureStatus,
-    VIEW_IMAGE_PROTOCOL_FAILURE_THRESHOLD,
+    AgentRecoveryConstructorQuarantine, AgentStartupQuarantine, AgentStartupQuarantineKind,
+    ViewImageCandidateFailureStatus, VIEW_IMAGE_PROTOCOL_FAILURE_THRESHOLD,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -838,6 +838,8 @@ struct BootstrapFailure {
     message: String,
     quarantine: Option<AgentStartupQuarantine>,
     conflict: Option<crate::runtime_db::RuntimeStateTransitionConflict>,
+    committed_publication:
+        Option<state_mutation::committed_publication::CommittedPublicationRequiresPreparation>,
 }
 
 #[derive(Clone)]
@@ -913,6 +915,11 @@ struct RuntimeInner {
     recovered_timers: Mutex<Option<resident_scheduling::CapturedScheduling>>,
     bootstrap_result: StdMutex<Option<std::result::Result<(), BootstrapFailure>>>,
     bootstrap_notify: Notify,
+    in_startup_bootstrap: AtomicBool,
+    startup_rebuilt_commit_groups: StdMutex<std::collections::BTreeSet<String>>,
+    startup_quarantine_fenced: AtomicBool,
+    #[cfg(any(test, feature = "http-test-support"))]
+    post_commit_fault_hooks: StdMutex<state_mutation::committed_publication::PostCommitFaultHooks>,
     autonomous_continuation_hook: Arc<dyn scheduler::SemanticCandidateSelectionHook>,
     autonomous_continuation_decision_hook:
         RwLock<Option<Arc<dyn scheduler::AsyncSemanticCandidateSelectionHook>>>,
@@ -8442,14 +8449,50 @@ impl RuntimeHandle {
         let occurred_at = Utc::now();
         let agent_id = self.inner.agent.lock().await.state.id.clone();
         let released_claims = 0;
-        tracing::error!(
-            agent_id = %agent_id,
-            domain = ?descriptor.domain,
-            code = %descriptor.code,
-            retryable = descriptor.retryable,
-            error = %error,
-            "agent runtime loop failed"
-        );
+        let fenced_for_startup_quarantine = self.is_startup_quarantine_fenced();
+        if let Some(committed) = error.chain().find_map(|source| {
+            source.downcast_ref::<state_mutation::committed_publication::CommittedPublicationRequiresPreparation>()
+        }) {
+            let domains = committed.domains_csv();
+            let disposition = if fenced_for_startup_quarantine {
+                "post_commit_quarantined"
+            } else {
+                "hard_failure"
+            };
+            tracing::error!(
+                agent_id = %agent_id,
+                incarnation = self.inner.identity_incarnation,
+                domain = ?descriptor.domain,
+                code = %descriptor.code,
+                retryable = descriptor.retryable,
+                commit_certainty = committed.commit_certainty.as_str(),
+                phase = committed.phase.as_str(),
+                domains = %domains,
+                rebuild_attempts = committed.rebuild_attempts,
+                rebuild_outcome = committed.rebuild_outcome.as_str(),
+                disposition,
+                hard_error_reason = committed.unsafe_reason.map(|r| r.as_str()).unwrap_or("none"),
+                reason_chain = ?committed.reason_chain,
+                error = %descriptor.operator_message,
+                "agent runtime loop failed"
+            );
+        } else {
+            tracing::error!(
+                agent_id = %agent_id,
+                domain = ?descriptor.domain,
+                code = %descriptor.code,
+                retryable = descriptor.retryable,
+                source_chain = ?descriptor.source_chain,
+                error = %descriptor.operator_message,
+                "agent runtime loop failed"
+            );
+        }
+        if fenced_for_startup_quarantine {
+            // Startup post-commit quarantine already fenced this instance's
+            // execution/mutation admission and local producers; do not reopen
+            // the fenced mutation owner to write `last_runtime_failure`.
+            return;
+        }
         if let Err(persist_error) = self
             .append_original_audit_event(AuditEvent::legacy(
                 "agent_runtime_loop_failed",
@@ -9125,6 +9168,39 @@ impl RuntimeHandle {
         Ok(recovered)
     }
 
+    pub(in crate::runtime) fn is_in_startup_bootstrap(&self) -> bool {
+        self.inner.in_startup_bootstrap.load(Ordering::Acquire)
+    }
+
+    pub(in crate::runtime) fn try_consume_startup_rebuild_budget(
+        &self,
+        operation_id: &str,
+    ) -> bool {
+        self.inner
+            .startup_rebuilt_commit_groups
+            .lock()
+            .expect("startup rebuild budget lock poisoned")
+            .insert(operation_id.to_owned())
+    }
+
+    pub(crate) fn is_startup_quarantine_fenced(&self) -> bool {
+        self.inner.startup_quarantine_fenced.load(Ordering::Acquire)
+    }
+
+    fn mark_startup_quarantine_fenced(&self) {
+        self.inner
+            .startup_quarantine_fenced
+            .store(true, Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "http-test-support"))]
+    pub(crate) fn set_post_commit_fault_hooks_for_test(
+        &self,
+        hooks: state_mutation::committed_publication::PostCommitFaultHooks,
+    ) {
+        *self.inner.post_commit_fault_hooks.lock().unwrap() = hooks;
+    }
+
     #[inline(never)]
     fn bootstrap_with_startup_observation<'a>(
         &'a self,
@@ -9132,6 +9208,12 @@ impl RuntimeHandle {
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
         // Keep startup's instrumented future out of the long-lived run frame.
         Box::pin(async move {
+            struct StartupBootstrapScopeGuard<'a>(&'a AtomicBool);
+            impl Drop for StartupBootstrapScopeGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
             if let Some(bridge) = self.inner.host_bridge.as_ref() {
                 observe_startup_phase(
                     observation,
@@ -9140,6 +9222,11 @@ impl RuntimeHandle {
                 )
                 .await?;
             }
+            self.inner
+                .in_startup_bootstrap
+                .store(true, Ordering::Release);
+            let _bootstrap_scope_guard =
+                StartupBootstrapScopeGuard(&self.inner.in_startup_bootstrap);
             let bootstrap = observe_startup_phase(observation, "runtime.bootstrap", async {
                 self.reconcile_posture_observation().await?;
                 self.reconcile_loaded_control_obligations().await?;
@@ -9159,51 +9246,108 @@ impl RuntimeHandle {
                 Ok(())
             })
             .await;
+            drop(_bootstrap_scope_guard);
             let quarantine = match &bootstrap {
                 Ok(()) => None,
                 Err(error) => self.startup_quarantine_claim(error).await,
             };
+            if matches!(
+                quarantine.as_ref().map(|claim| &claim.kind),
+                Some(AgentStartupQuarantineKind::PostCommitPublicationRequiresPreparation(_))
+            ) {
+                // Fence this instance immediately before waking bootstrap waiters:
+                // no half-initialized instance may accept writes, dispatches, wakes,
+                // timers, or deliveries.
+                self.mark_startup_quarantine_fenced();
+                self.close_execution_admission();
+                self.close_mutation_admission();
+                self.inner.control_cancellations.cancel_local_producers();
+            }
             self.complete_bootstrap(&bootstrap, quarantine);
             bootstrap
         })
     }
 
     /// Certify a late bootstrap failure as a single local agent's startup
-    /// recovery failure. The failure source must have named exactly one scope,
-    /// that scope must be this activation target, the durable identity must be
-    /// the active unique record, and no persistence certainty may claim a
-    /// commit. Anything else returns `None` and stays fatal.
+    /// recovery failure.
+    ///
+    /// Two strictly distinct paths exist:
+    /// 1. Pre-commit (`AgentLocalMissingStart`): single scope matches this
+    ///    active incarnation and persistence certainty is `DefinitelyNotCommitted`.
+    /// 2. Post-commit (`CommittedPublicationRequiresPreparation`): confirmed
+    ///    SQL commit confined to this active `(agent_id, incarnation)`, all
+    ///    failed derived domains rebuildable from authoritative facts, no
+    ///    unsafe/shared/cross-scope/unknown-commit reason, and obligations
+    ///    preserved (#5593).
+    ///
+    /// Anything else returns `None` and stays fatal.
     async fn startup_quarantine_claim(
         &self,
         error: &anyhow::Error,
     ) -> Option<AgentStartupQuarantine> {
-        let local = error.downcast_ref::<AgentLocalMissingStart>()?;
         let agent_id = self.inner.agent.lock().await.state.id.clone();
         let incarnation = self.inner.identity_incarnation;
-        if local.agent_id != agent_id || local.incarnation != incarnation {
-            return None;
+        if let Some(local) = error.downcast_ref::<AgentLocalMissingStart>() {
+            if local.agent_id != agent_id || local.incarnation != incarnation {
+                return None;
+            }
+            let identity = self
+                .inner
+                .runtime_db
+                .agent_identities()
+                .latest(&agent_id)
+                .ok()??;
+            if identity.status != crate::types::AgentRegistryStatus::Active
+                || identity.incarnation != incarnation
+            {
+                return None;
+            }
+            if matches!(
+                crate::runtime_db::persistence_certainty(error),
+                Some(certainty)
+                    if certainty != crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted
+            ) {
+                return None;
+            }
+            return Some(AgentStartupQuarantine {
+                agent_id,
+                incarnation,
+                kind: AgentStartupQuarantineKind::PreCommitMissingStart,
+            });
         }
-        let identity = self
-            .inner
-            .runtime_db
-            .agent_identities()
-            .latest(&agent_id)
-            .ok()??;
-        if identity.status != crate::types::AgentRegistryStatus::Active
-            || identity.incarnation != incarnation
-        {
-            return None;
+        if let Some(committed) = error.chain().find_map(|source| {
+            source.downcast_ref::<state_mutation::committed_publication::CommittedPublicationRequiresPreparation>()
+        }) {
+            if !committed.is_post_commit_quarantine_eligible(&agent_id, incarnation) {
+                return None;
+            }
+            if crate::runtime_db::persistence_certainty(error)
+                == Some(crate::runtime_db::PersistenceCertainty::Indeterminate)
+                || state_mutation::committed_publication::classify_error_unsafe_reason(error)
+                    .is_some()
+            {
+                return None;
+            }
+            let identity = self
+                .inner
+                .runtime_db
+                .agent_identities()
+                .latest(&agent_id)
+                .ok()??;
+            if identity.status != crate::types::AgentRegistryStatus::Active
+                || identity.incarnation != incarnation
+            {
+                return None;
+            }
+            return Some(AgentStartupQuarantine {
+                agent_id,
+                incarnation,
+                kind: AgentStartupQuarantineKind::PostCommitPublicationRequiresPreparation(
+                    committed.sanitized_summary(),
+                ),
+            });
         }
-        if matches!(
-            crate::runtime_db::persistence_certainty(error),
-            Some(certainty) if certainty != crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted
-        ) {
-            return None;
-        }
-        Some(AgentStartupQuarantine {
-            agent_id,
-            incarnation,
-        })
+        None
     }
 
     #[inline(never)]
@@ -9283,10 +9427,21 @@ impl RuntimeHandle {
                 } else {
                     None
                 };
+                let committed_publication = if quarantine.is_none() {
+                    error
+                        .chain()
+                        .find_map(|source| {
+                            source.downcast_ref::<state_mutation::committed_publication::CommittedPublicationRequiresPreparation>()
+                        })
+                        .cloned()
+                } else {
+                    None
+                };
                 Err(BootstrapFailure {
                     message: error.to_string(),
                     quarantine,
                     conflict,
+                    committed_publication,
                 })
             }
         };
@@ -9372,6 +9527,9 @@ impl RuntimeHandle {
                 return result.map_err(|failure| {
                     if let Some(claim) = failure.quarantine {
                         anyhow::Error::new(claim)
+                    } else if let Some(committed) = failure.committed_publication {
+                        anyhow::Error::new(committed)
+                            .context(format!("runtime bootstrap failed: {}", failure.message))
                     } else if let Some(conflict) = failure.conflict {
                         anyhow::Error::new(conflict)
                             .context(format!("runtime bootstrap failed: {}", failure.message))

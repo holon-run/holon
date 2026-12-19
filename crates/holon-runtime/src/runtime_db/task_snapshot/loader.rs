@@ -26,7 +26,6 @@ pub(crate) fn prepare_task_domain_snapshot_tx(
         None,
     )
 }
-#[cfg(test)]
 pub(crate) fn load_task_domain_snapshot_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,

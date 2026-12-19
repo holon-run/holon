@@ -63,6 +63,34 @@ impl AgentQuarantines {
             .is_some_and(|(_, entry)| entry.incarnation == incarnation)
     }
 
+    pub(super) fn contains_agent(&self, agent_id: &str) -> bool {
+        self.entries.contains_key(agent_id)
+    }
+
+    pub(super) fn entry_any_incarnation(
+        &self,
+        agent_id: &str,
+    ) -> Option<(u64, QuarantineStage, QuarantineReason)> {
+        self.entries
+            .get(agent_id)
+            .map(|(_, entry)| (entry.incarnation, entry.stage, entry.reason))
+    }
+
+    pub(super) fn remove_matching(
+        &mut self,
+        agent_id: &str,
+        incarnation: u64,
+        generation: u64,
+    ) -> bool {
+        if self.entries.get(agent_id).is_some_and(|(_, entry)| {
+            entry.incarnation == incarnation && entry.generation == generation
+        }) {
+            self.entries.remove(agent_id).is_some()
+        } else {
+            false
+        }
+    }
+
     /// Number of agents held in quarantine for this boot. An entry survives
     /// its retry cooldown until the agent is installed or bootstrap succeeds,
     /// so this counts agents still quarantined, not just active backoffs.
@@ -106,6 +134,9 @@ impl AgentQuarantines {
                     }
                     QuarantineReason::BootstrapStateInconsistent => {
                         RuntimeActivityQuarantineReason::BootstrapStateInconsistent
+                    }
+                    QuarantineReason::CommittedPublicationRequiresPreparation => {
+                        RuntimeActivityQuarantineReason::CommittedPublicationRequiresPreparation
                     }
                 },
                 detail_code: entry.detail_code.map(|code| match code {
@@ -210,31 +241,65 @@ impl AgentQuarantines {
 }
 
 impl RuntimeHost {
-    /// Retry this incarnation's production constructor quarantine through
-    /// normal activation. No durable evidence is repaired or bypassed.
+    /// Retry this incarnation's explicit-retry quarantine (constructor or
+    /// post-commit startup recovery) through normal activation. No durable
+    /// evidence is repaired or bypassed.
     pub async fn retry_constructor_quarantine(
         &self,
         agent_id: &str,
     ) -> std::result::Result<u64, super::PublicAgentError> {
+        self.retry_quarantine_for_incarnation(agent_id, None).await
+    }
+
+    /// Retry one quarantined incarnation explicitly, rejecting any incarnation
+    /// mismatch before activation or bootstrap runs (#5593).
+    pub async fn retry_quarantine_for_incarnation(
+        &self,
+        agent_id: &str,
+        expected_incarnation: Option<u64>,
+    ) -> std::result::Result<u64, super::PublicAgentError> {
         let identity = self.active_agent_identity(agent_id)?;
         let incarnation = identity.incarnation;
-        if !matches!(
-            self.inner
-                .runtimes
-                .read()
-                .await
-                .quarantines
-                .entry(agent_id, incarnation),
-            Some((QuarantineStage::StorageConstructor, reason))
-                if reason.requires_explicit_retry()
-        ) {
+        if expected_incarnation.is_some_and(|expected| expected != incarnation) {
             return Err(super::PublicAgentError::Runtime(
                 crate::runtime_error::RuntimeError::policy(
-                    "agent_not_constructor_quarantined",
-                    "this agent incarnation has no constructor quarantine requiring an explicit retry",
+                    "agent_incarnation_mismatch",
+                    "quarantine retry target incarnation does not match active identity",
                 )
                 .into(),
             ));
+        }
+        let quarantine_entry = self
+            .inner
+            .runtimes
+            .read()
+            .await
+            .quarantines
+            .entry_any_incarnation(agent_id);
+        match quarantine_entry {
+            Some((entry_incarnation, _, _)) if entry_incarnation != incarnation => {
+                return Err(super::PublicAgentError::Runtime(
+                    crate::runtime_error::RuntimeError::policy(
+                        "agent_incarnation_mismatch",
+                        "quarantined incarnation does not match active identity",
+                    )
+                    .into(),
+                ));
+            }
+            Some((
+                _,
+                QuarantineStage::StorageConstructor | QuarantineStage::StartupRecovery,
+                reason,
+            )) if reason.requires_explicit_retry() => {}
+            _ => {
+                return Err(super::PublicAgentError::Runtime(
+                    crate::runtime_error::RuntimeError::policy(
+                        "agent_not_constructor_quarantined",
+                        "this agent incarnation has no quarantine requiring an explicit retry",
+                    )
+                    .into(),
+                ));
+            }
         }
         let host = self.clone();
         let agent_id = agent_id.to_owned();
@@ -375,12 +440,19 @@ impl RuntimeHost {
                 let Some(failure) = error.downcast_ref::<AgentQuarantined>() else {
                     return Err(error);
                 };
-                if failure.reason == QuarantineReason::BootstrapStateInconsistent {
+                if matches!(
+                    failure.reason,
+                    QuarantineReason::BootstrapStateInconsistent
+                        | QuarantineReason::CommittedPublicationRequiresPreparation
+                ) {
                     tracing::warn!(
                         startup_id = %observation.startup_id,
                         %agent_id,
+                        incarnation = failure.incarnation,
+                        stage = ?failure.stage,
+                        reason = ?failure.reason,
                         warning_code = ?crate::startup_validation::WarningCode::NoActiveDefaultAgent,
-                        "configured default agent is unavailable due to constructor quarantine"
+                        "configured default agent is unavailable due to quarantine"
                     );
                 }
                 return Ok(());
@@ -405,8 +477,23 @@ impl RuntimeHost {
             .await
         {
             Ok(()) => Ok(()),
-            Err(error) if error.downcast_ref::<AgentQuarantined>().is_some() => Ok(()),
-            Err(error) => Err(error),
+            Err(error) => {
+                if let Some(failure) = error.downcast_ref::<AgentQuarantined>() {
+                    if failure.reason == QuarantineReason::CommittedPublicationRequiresPreparation {
+                        tracing::warn!(
+                            startup_id = %observation.startup_id,
+                            %agent_id,
+                            incarnation = failure.incarnation,
+                            stage = ?failure.stage,
+                            reason = ?failure.reason,
+                            warning_code = ?crate::startup_validation::WarningCode::NoActiveDefaultAgent,
+                            "configured default agent is unavailable due to post-commit startup quarantine"
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(error)
+            }
         }
     }
 
@@ -425,8 +512,7 @@ impl RuntimeHost {
                 let mut registry = self.inner.runtimes.write().await;
                 if matches!(
                     registry.quarantines.entry(agent_id, incarnation),
-                    Some((QuarantineStage::StorageConstructor, reason))
-                        if reason.requires_explicit_retry()
+                    Some((_, reason)) if reason.requires_explicit_retry()
                 ) {
                     let entry = registry
                         .agents
@@ -444,34 +530,282 @@ impl RuntimeHost {
                 Ok(())
             }
             Err(error) => {
-                let Some(claim) = error.downcast_ref::<crate::runtime::AgentStartupQuarantine>()
+                let Some(claim) = error
+                    .downcast_ref::<crate::runtime::AgentStartupQuarantine>()
+                    .cloned()
                 else {
                     return Err(error);
                 };
-                if claim.agent_id != agent_id || claim.incarnation != incarnation {
+                if claim.agent_id != agent_id
+                    || claim.incarnation != incarnation
+                    || runtime.instance_incarnation() != incarnation
+                {
                     return Err(error);
                 }
-                let failure = {
-                    let mut registry = self.inner.runtimes.write().await;
-                    let generation = registry.next_generation.saturating_sub(1);
-                    let failure = registry.quarantines.record(
-                        agent_id,
-                        incarnation,
-                        generation,
-                        QuarantineStage::StartupRecovery,
-                        QuarantineReason::DispatchMemoryMissingStart,
-                        None,
-                        tokio::time::Instant::now(),
-                    );
-                    registry.quarantines.persist(self).await;
-                    failure
-                };
+                match claim.kind {
+                    crate::runtime::AgentStartupQuarantineKind::PreCommitMissingStart => {
+                        let failure = {
+                            let mut registry = self.inner.runtimes.write().await;
+                            let generation = registry.next_generation.saturating_sub(1);
+                            let failure = registry.quarantines.record(
+                                agent_id,
+                                incarnation,
+                                generation,
+                                QuarantineStage::StartupRecovery,
+                                QuarantineReason::DispatchMemoryMissingStart,
+                                None,
+                                tokio::time::Instant::now(),
+                            );
+                            registry.quarantines.persist(self).await;
+                            failure
+                        };
+                        tracing::warn!(
+                            agent_id,
+                            incarnation,
+                            quarantine_reason = "dispatch_memory_missing_start",
+                            commit_certainty = "definitely_not_committed",
+                            "isolated agent during startup recovery"
+                        );
+                        Err(failure.into())
+                    }
+                    crate::runtime::AgentStartupQuarantineKind::PostCommitPublicationRequiresPreparation(
+                        summary,
+                    ) => {
+                        self.isolate_post_commit_startup_quarantine(
+                            runtime,
+                            agent_id,
+                            incarnation,
+                            summary,
+                        )
+                        .await
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fence the failed incarnation completely (old owner, runtime loop,
+    /// background tasks, timers, scheduling, wakes, and delivery) before
+    /// returning `Err(AgentQuarantined)` to the startup coordinator (#5593).
+    ///
+    /// If fencing cannot prove complete retirement and owner isolation,
+    /// quarantine is rolled back and a hard failure is propagated (#4713).
+    async fn isolate_post_commit_startup_quarantine(
+        &self,
+        runtime: &crate::runtime::RuntimeHandle,
+        agent_id: &str,
+        incarnation: u64,
+        summary: crate::runtime::state_mutation::committed_publication::CommittedPublicationSanitizedSummary,
+    ) -> Result<()> {
+        let owner_epoch = runtime.instance_owner_epoch();
+        let (failure, generation, removed_entry, draining_exit) = {
+            let mut registry = self.inner.runtimes.write().await;
+            let removed_entry = if registry
+                .agents
+                .get(agent_id)
+                .is_some_and(|entry| entry.runtime.same_instance(runtime))
+            {
+                let entry = registry.agents.remove(agent_id).expect("checked entry");
+                entry.runtime.close_execution_admission();
+                registry
+                    .unloading_mutations
+                    .insert(entry.generation, entry.runtime.clone());
+                registry.unloading_exits.insert(
+                    entry.generation,
+                    (entry.task.abort_handle(), entry.phase.clone()),
+                );
+                Some(entry)
+            } else {
+                None
+            };
+            let draining_exit = if removed_entry.is_none() {
+                registry
+                    .unloading_mutations
+                    .iter()
+                    .find_map(|(generation, unloading)| {
+                        unloading.same_instance(runtime).then(|| {
+                            registry
+                                .unloading_exits
+                                .get(generation)
+                                .map(|(abort, phase)| (*generation, abort.clone(), phase.clone()))
+                        })?
+                    })
+            } else {
+                None
+            };
+            let generation = removed_entry
+                .as_ref()
+                .map(|entry| entry.generation)
+                .or_else(|| draining_exit.as_ref().map(|(gen, _, _)| *gen))
+                .unwrap_or_else(|| registry.next_generation.saturating_sub(1));
+            let failure = registry.quarantines.record(
+                agent_id,
+                incarnation,
+                generation,
+                QuarantineStage::StartupRecovery,
+                QuarantineReason::CommittedPublicationRequiresPreparation,
+                None,
+                tokio::time::Instant::now(),
+            );
+            (failure, generation, removed_entry, draining_exit)
+        };
+
+        let fencing_result: Result<()> = async {
+            runtime
+                .retire_instance_locally("startup_post_commit_quarantine")
+                .await;
+
+            if let Some(mut entry) = removed_entry {
+                let original_monitor = entry.task.abort_handle();
+                if tokio::time::timeout(Duration::from_secs(2), &mut entry.task)
+                    .await
+                    .is_err()
+                {
+                    entry.task.abort();
+                    let _ = entry.task.await;
+                }
+                self.acknowledge_registered_loop_exit(&entry.runtime, &original_monitor)
+                    .await?;
+                let exit_proof = entry
+                    .runtime
+                    .join_retiring_resources_with_process_exit()
+                    .await?;
+                anyhow::ensure!(
+                    exit_proof.is_some(),
+                    "failed to prove retiring runtime producers exited before quarantine"
+                );
+            } else if let Some((_, abort, mut phase)) = draining_exit {
+                if *phase.borrow_and_update() != super::AgentRuntimePhase::Terminated {
+                    let wait = async {
+                        while *phase.borrow_and_update() != super::AgentRuntimePhase::Terminated {
+                            if phase.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    if tokio::time::timeout(Duration::from_secs(2), wait)
+                        .await
+                        .is_err()
+                    {
+                        abort.abort();
+                        while *phase.borrow_and_update() != super::AgentRuntimePhase::Terminated {
+                            if phase.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.acknowledge_registered_loop_exit(runtime, &abort)
+                    .await?;
+                let exit_proof = runtime.join_retiring_resources_with_process_exit().await?;
+                anyhow::ensure!(
+                    exit_proof.is_some(),
+                    "failed to prove draining runtime producers exited before quarantine"
+                );
+            } else {
+                anyhow::bail!("post-commit quarantine target instance is missing from registry");
+            }
+
+            #[cfg(any(test, feature = "http-test-support"))]
+            if let Some(injected) = self
+                .inner
+                .post_commit_quarantine_fencing_faults
+                .lock()
+                .unwrap()
+                .get(agent_id)
+                .cloned()
+            {
+                anyhow::bail!("injected post-commit quarantine fencing failure: {injected}");
+            }
+
+            self.inner
+                .mutation_owners
+                .fence_owner(agent_id, incarnation, owner_epoch)
+                .await?;
+            Ok(())
+        }
+        .await;
+
+        match fencing_result {
+            Ok(()) => {
+                let mut registry = self.inner.runtimes.write().await;
+                if registry.phase == super::HostRuntimePhase::Open {
+                    registry.unloading_mutations.remove(&generation);
+                    registry.unloading_exits.remove(&generation);
+                }
+                registry.quarantines.persist(self).await;
+                let domains = summary.domains_csv();
                 tracing::warn!(
                     agent_id,
                     incarnation,
-                    "isolated agent during startup recovery"
+                    generation,
+                    quarantine_reason = "committed_publication_requires_preparation",
+                    commit_certainty = summary.commit_certainty.as_str(),
+                    phase = summary.phase.as_str(),
+                    domains = %domains,
+                    rebuild_attempts = summary.rebuild_attempts,
+                    rebuild_outcome = summary.rebuild_outcome.as_str(),
+                    reason_chain = ?summary.reason_chain,
+                    "isolated agent into post-commit startup quarantine after fencing incarnation"
                 );
                 Err(failure.into())
+            }
+            Err(_) => {
+                let mut registry = self.inner.runtimes.write().await;
+                registry
+                    .quarantines
+                    .remove_matching(agent_id, incarnation, generation);
+                let domains = summary.domains_csv();
+                let mut reason_chain = summary.reason_chain.clone();
+                if !reason_chain.contains(&"startup_quarantine_fencing_failed") {
+                    reason_chain.push("startup_quarantine_fencing_failed");
+                }
+                tracing::error!(
+                    agent_id,
+                    incarnation,
+                    generation,
+                    commit_certainty = summary.commit_certainty.as_str(),
+                    phase = "startup_quarantine_fencing",
+                    domains = %domains,
+                    rebuild_attempts = summary.rebuild_attempts,
+                    rebuild_outcome = summary.rebuild_outcome.as_str(),
+                    disposition = "hard_failure",
+                    hard_error_reason = "fencing_failed",
+                    reason_chain = ?reason_chain,
+                    "post-commit startup quarantine fencing failed; escalating to hard failure"
+                );
+                let hard_error = crate::runtime::state_mutation::committed_publication::CommittedPublicationRequiresPreparation {
+                    commit_certainty: summary.commit_certainty,
+                    phase: crate::runtime::state_mutation::committed_publication::CommittedPublicationPhase::StartupQuarantineFencing,
+                    scope: crate::runtime::state_mutation::committed_publication::CommittedPublicationScopeEvidence {
+                        primary_agent_id: agent_id.to_owned(),
+                        primary_incarnation: incarnation,
+                        owner_epoch,
+                        operation_id: String::new(),
+                        reservation_count: 1,
+                        has_cross_scope_effects: false,
+                    },
+                    failures: summary
+                        .domains
+                        .iter()
+                        .copied()
+                        .map(|domain| crate::runtime::state_mutation::committed_publication::CommittedDomainFailure {
+                            domain,
+                            safety: crate::runtime::state_mutation::committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                                crate::runtime::state_mutation::committed_publication::CommittedPublicationUnsafeReason::FencingFailed,
+                            ),
+                            reason_code: "fencing_failed",
+                        })
+                        .collect(),
+                    rebuild_attempts: summary.rebuild_attempts,
+                    rebuild_outcome: summary.rebuild_outcome,
+                    unsafe_reason: Some(
+                        crate::runtime::state_mutation::committed_publication::CommittedPublicationUnsafeReason::FencingFailed,
+                    ),
+                    obligations_preserved: false,
+                    reason_chain,
+                };
+                Err(anyhow::Error::new(hard_error))
             }
         }
     }

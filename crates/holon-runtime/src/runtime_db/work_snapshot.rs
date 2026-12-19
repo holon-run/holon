@@ -49,7 +49,6 @@ pub(crate) use completion_writes::{
 };
 #[cfg(test)]
 pub(super) use holon_storage::schema::WORK_DOMAIN_SCHEMA;
-#[cfg(test)]
 pub(crate) use loader::load_work_domain_snapshot_tx;
 pub(crate) use loader::{
     current_recovery_owning_input_roots, preflight_named_work_snapshot_tx,

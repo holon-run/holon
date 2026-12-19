@@ -533,6 +533,7 @@ pub enum RuntimeActivityQuarantineReason {
     CurrentProviderRecoveryEvidenceUnproven,
     StartupRecoveryTimeout,
     BootstrapStateInconsistent,
+    CommittedPublicationRequiresPreparation,
 }
 
 /// Wire mirror of the runtime quarantine detail code (#4976).

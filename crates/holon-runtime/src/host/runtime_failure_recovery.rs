@@ -59,6 +59,7 @@ impl RuntimeHost {
     async fn claim_runtime_recovery(&self, notice: &RuntimeRecoveryNotice) -> bool {
         let mut registry = self.inner.runtimes.write().await;
         if registry.phase != HostRuntimePhase::Open
+            || registry.quarantines.contains_agent(&notice.agent_id)
             || !registry.agents.get(&notice.agent_id).is_some_and(|entry| {
                 entry.generation == notice.generation
                     && *entry.phase.borrow() == AgentRuntimePhase::Terminated
