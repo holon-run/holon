@@ -662,11 +662,18 @@ impl AgentProvider for OpenAiProvider {
         {
             return None;
         }
+        let account_scope = self
+            .quota_identity
+            .as_ref()
+            .map(|identity| identity.scope.as_str())
+            .unwrap_or("");
         openai_window_remote_compaction_state(
             &self.continuation,
             scope,
             &self.route_provider,
             &openai_responses_compact_url(&self.base_url),
+            &self.model,
+            account_scope,
             self.compaction_policy,
         )
     }
@@ -736,6 +743,11 @@ impl AgentProvider for OpenAiProvider {
                 .resolve_auth_headers(request.provider_session_id.as_ref())
                 .await?;
             let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
+            let account_scope = self
+                .quota_identity
+                .as_ref()
+                .map(|identity| identity.scope.as_str())
+                .unwrap_or("");
             if self.endpoint_contract.remote_compaction
                 == OpenAiResponsesRemoteCompactionContract::Supported
             {
@@ -750,6 +762,8 @@ impl AgentProvider for OpenAiProvider {
                     request_agent_id(&request),
                     &self.route_provider,
                     &model_ref,
+                    &self.model,
+                    account_scope,
                     request.dispatch_guard.as_deref(),
                 )
                 .await?
@@ -917,6 +931,8 @@ impl AgentProvider for OpenAiProvider {
                     request_agent_id(&request),
                     &self.route_provider,
                     &model_ref,
+                    &self.model,
+                    account_scope,
                     request.dispatch_guard.as_deref(),
                 )
                 .await
@@ -1238,6 +1254,8 @@ impl AgentProvider for OpenAiCodexProvider {
             scope,
             "openai-codex",
             &openai_codex_responses_compact_url(&self.base_url),
+            &self.model,
+            &self.quota_identity.scope,
             self.compaction_policy,
         )
     }
@@ -1332,6 +1350,8 @@ impl AgentProvider for OpenAiCodexProvider {
             request_agent_id(&request),
             "openai-codex",
             &model_ref,
+            &self.model,
+            &self.quota_identity.scope,
             request.dispatch_guard.as_deref(),
         )
         .await?
@@ -1455,6 +1475,8 @@ impl AgentProvider for OpenAiCodexProvider {
                 request_agent_id(&request),
                 "openai-codex",
                 &model_ref,
+                &self.model,
+                &self.quota_identity.scope,
                 request.dispatch_guard.as_deref(),
             )
             .await

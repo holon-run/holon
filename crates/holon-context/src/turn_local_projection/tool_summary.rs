@@ -22,6 +22,8 @@ use crate::checkpoint_prompts::truncate_preview;
 pub const STATE_ANCHOR_OPEN_TAG: &str = "<state_anchor>";
 pub const STATE_ANCHOR_CLOSE_TAG: &str = "</state_anchor>";
 pub const STATE_ANCHOR_MAX_CHARS: usize = 1_200;
+const MAX_FOOTPRINT_MODIFIED_FILES: usize = 24;
+const MAX_FOOTPRINT_WORK_ITEM_RECEIPTS: usize = 12;
 const RECAP_HEADER: &str =
     "Turn-local recap for older completed rounds (runtime-generated deterministic summary):";
 
@@ -29,7 +31,30 @@ const RECAP_HEADER: &str =
 pub(super) struct FrozenRecapResult {
     pub(super) text: String,
     pub(super) carried_state_anchor: Option<String>,
+    pub(super) carried_state_anchor_explicit: bool,
     pub(super) state_anchor_source: Option<&'static str>,
+}
+
+/// Sanitize untrusted model-authored text before embedding it inside the
+/// runtime-generated recap so it cannot contain raw anchor tags or control chars.
+fn sanitize_model_anchor_text(raw: &str, max_chars: usize) -> String {
+    let stripped = strip_state_anchor_blocks(raw);
+    let cleaned: String = stripped
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect();
+    truncate_receipt_text(cleaned.trim(), max_chars)
+}
+
+/// Frame untrusted model-authored anchor text with Markdown blockquotes so
+/// model lines cannot spoof top-level runtime recap headers or round receipts.
+fn format_quoted_model_anchor_section(anchor_text: &str) -> String {
+    let quoted = anchor_text
+        .lines()
+        .map(|line| format!("> {}", line.trim_end()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("[State continuity anchor (untrusted model note)]\n{quoted}")
 }
 
 /// Extract the last non-empty `<state_anchor>...</state_anchor>` payload from
@@ -41,7 +66,10 @@ pub fn extract_last_state_anchor_tag(text: &str) -> Option<String> {
             let content_start = open_idx + STATE_ANCHOR_OPEN_TAG.len();
             let inner = text[content_start..close_idx].trim();
             if !inner.is_empty() {
-                return Some(truncate_receipt_text(inner, STATE_ANCHOR_MAX_CHARS));
+                let sanitized = sanitize_model_anchor_text(inner, STATE_ANCHOR_MAX_CHARS);
+                if !sanitized.is_empty() {
+                    return Some(sanitized);
+                }
             }
             search_end = open_idx;
         } else {
@@ -84,25 +112,40 @@ pub fn extract_state_anchor_from_round(round: &TurnRoundRecord) -> Option<String
         .find_map(extract_last_state_anchor_tag)
 }
 
-fn resolve_state_continuity_anchor(
+pub(super) fn resolve_state_continuity_anchor(
     newly_compacted_rounds: &[TurnRoundRecord],
     previous_carried_anchor: Option<&str>,
-) -> (Option<String>, Option<&'static str>) {
-    // Priority 1: latest `<state_anchor>...</state_anchor>` in `rounds[old_cut..new_cut]`.
+    previous_carried_explicit: bool,
+) -> (Option<String>, bool, Option<&'static str>) {
+    // Priority 1: latest explicit `<state_anchor>...</state_anchor>` in `rounds[old_cut..new_cut]`.
     if let Some(tag_anchor) = newly_compacted_rounds
         .iter()
         .rev()
         .find_map(extract_state_anchor_from_round)
     {
-        return (Some(tag_anchor), Some("tag"));
+        return (Some(tag_anchor), true, Some("tag"));
     }
 
-    // Priority 2: fallback to the last 1-2 non-empty AssistantBlock::Text
+    // Priority 2: preserve an explicit `<state_anchor>` carried from an earlier
+    // epoch rather than letting ordinary unanchored assistant prose overwrite it.
+    if previous_carried_explicit {
+        if let Some(carried) = previous_carried_anchor
+            .map(|text| sanitize_model_anchor_text(text, STATE_ANCHOR_MAX_CHARS))
+            .filter(|text| !text.is_empty())
+        {
+            return (Some(carried), true, Some("carried"));
+        }
+    }
+
+    // Priority 3: fallback to the last 1-2 non-empty AssistantBlock::Text
     // segments in `rounds[old_cut..new_cut]` (combined limit <= 1,200 chars).
     let mut fallback_segments = Vec::new();
     for round in newly_compacted_rounds.iter().rev() {
         for text in round_assistant_texts(round).into_iter().rev() {
-            fallback_segments.push(text);
+            let cleaned = strip_state_anchor_blocks(text);
+            if !cleaned.is_empty() {
+                fallback_segments.push(cleaned);
+            }
             if fallback_segments.len() >= 2 {
                 break;
             }
@@ -114,24 +157,21 @@ fn resolve_state_continuity_anchor(
     if !fallback_segments.is_empty() {
         fallback_segments.reverse();
         let combined = fallback_segments.join("\n\n");
-        return (
-            Some(truncate_receipt_text(&combined, STATE_ANCHOR_MAX_CHARS)),
-            Some("assistant_text"),
-        );
+        let sanitized = sanitize_model_anchor_text(&combined, STATE_ANCHOR_MAX_CHARS);
+        if !sanitized.is_empty() {
+            return (Some(sanitized), false, Some("assistant_text"));
+        }
     }
 
-    // Priority 3: pure tool-call slice carries forward the previous epoch's anchor.
+    // Priority 4: pure tool-call slice carries forward the previous epoch's anchor.
     if let Some(carried) = previous_carried_anchor
-        .map(str::trim)
+        .map(|text| sanitize_model_anchor_text(text, STATE_ANCHOR_MAX_CHARS))
         .filter(|text| !text.is_empty())
     {
-        return (
-            Some(truncate_receipt_text(carried, STATE_ANCHOR_MAX_CHARS)),
-            Some("carried"),
-        );
+        return (Some(carried), previous_carried_explicit, Some("carried"));
     }
 
-    (None, None)
+    (None, false, None)
 }
 
 fn push_unique_path(paths: &mut Vec<String>, seen: &mut BTreeSet<String>, raw: &str) {
@@ -248,6 +288,9 @@ fn collect_work_item_mutation_receipts(rounds: &[TurnRoundRecord]) -> Vec<String
     let mut receipts = Vec::new();
     for round in rounds {
         for envelope in &round.tool_result_envelopes {
+            if envelope.status != ToolResultStatus::Success {
+                continue;
+            }
             if matches!(
                 envelope.tool_name.as_str(),
                 tn::CREATE_WORK_ITEM
@@ -266,24 +309,75 @@ fn collect_work_item_mutation_receipts(rounds: &[TurnRoundRecord]) -> Vec<String
     receipts
 }
 
-fn build_footprint_block(rounds: &[TurnRoundRecord]) -> Option<String> {
+fn build_footprint_block(rounds: &[TurnRoundRecord], max_tokens: usize) -> Option<String> {
+    if max_tokens < 16 {
+        return None;
+    }
     let modified_files = collect_apply_patch_modified_files(rounds);
     let work_item_receipts = collect_work_item_mutation_receipts(rounds);
     if modified_files.is_empty() && work_item_receipts.is_empty() {
         return None;
     }
-    let mut lines = vec!["[Changed files and work item footprint]".to_string()];
-    if !modified_files.is_empty() {
-        lines.push(format!(
-            "- Modified files (ApplyPatch): {}",
-            modified_files.join(", ")
-        ));
+    let header = "[Changed files and work item footprint]";
+    let format_block = |file_limit: usize, wi_limit: usize| -> Option<String> {
+        if file_limit == 0 && wi_limit == 0 {
+            return None;
+        }
+        let mut lines = vec![header.to_string()];
+        if file_limit > 0 && !modified_files.is_empty() {
+            let take = file_limit.min(modified_files.len());
+            let start = modified_files.len().saturating_sub(take);
+            let omitted = start;
+            let list = modified_files[start..].join(", ");
+            if omitted > 0 {
+                lines.push(format!(
+                    "- Modified files (ApplyPatch, latest {take} of {}): {list} (+{omitted} earlier)",
+                    modified_files.len()
+                ));
+            } else {
+                lines.push(format!("- Modified files (ApplyPatch): {list}"));
+            }
+        }
+        if wi_limit > 0 && !work_item_receipts.is_empty() {
+            let take = wi_limit.min(work_item_receipts.len());
+            let start = work_item_receipts.len().saturating_sub(take);
+            let omitted = start;
+            if omitted > 0 {
+                lines.push(format!(
+                    "- WorkItem mutations (latest {take} of {}, +{omitted} earlier):",
+                    work_item_receipts.len()
+                ));
+            } else {
+                lines.push("- WorkItem mutations:".to_string());
+            }
+            lines.extend(work_item_receipts[start..].iter().cloned());
+        }
+        Some(lines.join("\n"))
+    };
+
+    let mut file_limit = modified_files.len().min(MAX_FOOTPRINT_MODIFIED_FILES);
+    let mut wi_limit = work_item_receipts
+        .len()
+        .min(MAX_FOOTPRINT_WORK_ITEM_RECEIPTS);
+    while file_limit > 0 || wi_limit > 0 {
+        if let Some(block) = format_block(file_limit, wi_limit) {
+            if estimate_text_tokens(&block) <= max_tokens {
+                return Some(block);
+            }
+        }
+        if wi_limit > 1 {
+            wi_limit /= 2;
+        } else if file_limit > 4 {
+            file_limit /= 2;
+        } else if wi_limit > 0 {
+            wi_limit = 0;
+        } else if file_limit > 1 {
+            file_limit = 1;
+        } else {
+            break;
+        }
     }
-    if !work_item_receipts.is_empty() {
-        lines.push("- WorkItem mutations:".to_string());
-        lines.extend(work_item_receipts);
-    }
-    Some(lines.join("\n"))
+    None
 }
 
 fn format_recap_recovery_hint(hint: &str) -> Option<String> {
@@ -382,13 +476,15 @@ pub(super) fn build_round_recap_line(round: &TurnRoundRecord) -> String {
         .text_blocks
         .iter()
         .map(|text| strip_state_anchor_blocks(text))
+        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
     let assistant_preview = if assistant_text.is_empty() {
         None
     } else {
-        Some(truncate_preview(&assistant_text, RECAP_TEXT_PREVIEW_LIMIT))
+        let escaped = assistant_text.replace('"', "'");
+        Some(truncate_preview(&escaped, RECAP_TEXT_PREVIEW_LIMIT))
     };
     let tool_calls = round
         .tool_calls
@@ -496,21 +592,45 @@ pub(super) fn build_compacted_round_recap(
         .unwrap_or_else(|| RECAP_HEADER.to_string())
 }
 
-fn render_round_recap_with_prefix(
+fn render_round_recap_with_precomputed_lines(
     prefix: &str,
-    rounds: &[TurnRoundRecord],
+    all_lines: &[String],
     recap_budget: usize,
 ) -> Option<String> {
     if estimate_text_tokens(prefix) > recap_budget {
         return None;
     }
-    let all_lines = rounds
+    let prefix_tokens = estimate_text_tokens(prefix);
+    let all_lines_tokens: usize = all_lines
         .iter()
-        .map(build_round_recap_line)
-        .collect::<Vec<_>>();
-    let full_recap = format!("{prefix}\n{}", all_lines.join("\n"));
-    if estimate_text_tokens(&full_recap) <= recap_budget {
-        return Some(full_recap);
+        .map(|line| estimate_text_tokens(line).saturating_add(1))
+        .sum();
+    if prefix_tokens.saturating_add(all_lines_tokens) <= recap_budget {
+        let full_recap = format!("{prefix}\n{}", all_lines.join("\n"));
+        if estimate_text_tokens(&full_recap) <= recap_budget {
+            return Some(full_recap);
+        }
+    }
+
+    let omission_placeholder =
+        "- Older compacted rounds omitted from this recap due to budget: 9999";
+    let omission_overhead = estimate_text_tokens(omission_placeholder).saturating_add(1);
+    let mut kept_reversed: Vec<&str> = Vec::new();
+    let mut running_tokens = prefix_tokens;
+    let mut omitted = 0usize;
+    for (idx, line) in all_lines.iter().enumerate().rev() {
+        let line_tokens = estimate_text_tokens(line).saturating_add(1);
+        let need_omission = if idx > 0 { omission_overhead } else { 0 };
+        if running_tokens
+            .saturating_add(line_tokens)
+            .saturating_add(need_omission)
+            > recap_budget
+        {
+            omitted = idx + 1;
+            break;
+        }
+        running_tokens = running_tokens.saturating_add(line_tokens);
+        kept_reversed.push(line.as_str());
     }
 
     let render = |kept_reversed: &[&str], omitted: usize| -> String {
@@ -525,109 +645,140 @@ fn render_round_recap_with_prefix(
         lines.join("\n")
     };
 
-    let mut kept_reversed: Vec<&str> = Vec::new();
-    let mut omitted = 0usize;
-    for (idx, line) in all_lines.iter().enumerate().rev() {
-        let mut candidate_kept = kept_reversed.clone();
-        candidate_kept.push(line.as_str());
-        let candidate = render(&candidate_kept, idx);
-        if estimate_text_tokens(&candidate) > recap_budget {
-            omitted = idx + 1;
-            break;
+    // Trim any boundary rounding discrepancy without quadratic re-joins.
+    while !kept_reversed.is_empty() {
+        let recap = render(&kept_reversed, omitted);
+        if estimate_text_tokens(&recap) <= recap_budget {
+            return Some(recap);
         }
-        kept_reversed = candidate_kept;
+        kept_reversed.pop();
+        omitted = omitted.saturating_add(1);
     }
-
-    let recap = render(&kept_reversed, omitted);
-    if estimate_text_tokens(&recap) <= recap_budget {
-        return Some(recap);
-    }
-    let without_omission = render(&kept_reversed, 0);
-    if estimate_text_tokens(&without_omission) <= recap_budget {
-        return Some(without_omission);
+    let recap_only_omitted = render(&[], omitted);
+    if estimate_text_tokens(&recap_only_omitted) <= recap_budget {
+        return Some(recap_only_omitted);
     }
     Some(prefix.to_string())
 }
 
+fn render_round_recap_with_prefix(
+    prefix: &str,
+    rounds: &[TurnRoundRecord],
+    recap_budget: usize,
+) -> Option<String> {
+    let all_lines = rounds
+        .iter()
+        .map(build_round_recap_line)
+        .collect::<Vec<_>>();
+    render_round_recap_with_precomputed_lines(prefix, &all_lines, recap_budget)
+}
+
 /// Assemble the deterministic 3-part `frozen_recap` when advancing
 /// `ActiveCompactionCut` from `old_cut` to `new_cut`:
-/// 1. State continuity anchor (`<state_anchor>` tag > last 1-2 assistant texts > carried anchor).
-/// 2. Changed files (`ApplyPatch`) and `WorkItem` mutation footprint across `rounds[..new_cut]`.
+/// 1. State continuity anchor (`<state_anchor>` tag > explicit carried > last 1-2 assistant texts > carried).
+/// 2. Bounded changed files (`ApplyPatch`) and successful `WorkItem` mutation footprint across `rounds[..new_cut]`.
 /// 3. Reverse-prioritized, forward-rendered round tool receipt stream across `rounds[..new_cut]`.
 pub(super) fn build_frozen_compacted_recap(
     rounds: &[TurnRoundRecord],
+    precomputed_recap_lines: &[String],
     old_cut: usize,
     new_cut: usize,
     previous_carried_anchor: Option<&str>,
+    previous_carried_explicit: bool,
     recap_budget: usize,
 ) -> FrozenRecapResult {
     let clamped_new_cut = new_cut.min(rounds.len());
     let clamped_old_cut = old_cut.min(clamped_new_cut);
     let all_compacted = &rounds[..clamped_new_cut];
     let newly_compacted = &rounds[clamped_old_cut..clamped_new_cut];
-    let (carried_state_anchor, state_anchor_source) =
-        resolve_state_continuity_anchor(newly_compacted, previous_carried_anchor);
+    let (carried_state_anchor, carried_state_anchor_explicit, state_anchor_source) =
+        resolve_state_continuity_anchor(
+            newly_compacted,
+            previous_carried_anchor,
+            previous_carried_explicit,
+        );
 
-    if all_compacted.is_empty() || estimate_text_tokens(RECAP_HEADER) > recap_budget {
+    let header_tokens = estimate_text_tokens(RECAP_HEADER);
+    if all_compacted.is_empty() || header_tokens > recap_budget {
         return FrozenRecapResult {
             text: String::new(),
             carried_state_anchor,
+            carried_state_anchor_explicit,
             state_anchor_source,
         };
     }
 
-    let footprint_block = build_footprint_block(all_compacted);
-    let build_prefix = |anchor: Option<&str>, footprint: Option<&str>| -> String {
-        let mut sections = vec![RECAP_HEADER.to_string()];
-        if let Some(anchor_text) = anchor.filter(|text| !text.trim().is_empty()) {
-            sections.push(format!("[State continuity anchor]\n{anchor_text}"));
-        }
-        if let Some(footprint_text) = footprint.filter(|text| !text.trim().is_empty()) {
-            sections.push(footprint_text.to_string());
-        }
-        sections.join("\n\n")
-    };
-
-    let full_prefix = build_prefix(carried_state_anchor.as_deref(), footprint_block.as_deref());
-    let last_round_line_tokens = all_compacted
+    let compacted_lines = &precomputed_recap_lines[..clamped_new_cut];
+    let last_round_line_tokens = compacted_lines
         .last()
-        .map(build_round_recap_line)
-        .map(|line| estimate_text_tokens(&line))
+        .map(|line| estimate_text_tokens(line).saturating_add(1))
         .unwrap_or(0);
 
-    // Prefer keeping full Part 1 + Part 2 when at least the newest round line
-    // still fits alongside them. Under very tight budgets, cap the anchor text
-    // preview so Part 2 and Part 3 receipts are not crowded out.
-    let prefix = if estimate_text_tokens(&full_prefix).saturating_add(last_round_line_tokens)
-        <= recap_budget
-    {
-        full_prefix
-    } else {
-        let footprint_only_prefix = build_prefix(None, footprint_block.as_deref());
-        let remaining_for_anchor = recap_budget
-            .saturating_sub(estimate_text_tokens(&footprint_only_prefix))
-            .saturating_sub(last_round_line_tokens)
-            .saturating_sub(12);
-        let bounded_anchor = carried_state_anchor.as_deref().and_then(|anchor| {
-            let max_chars = remaining_for_anchor.saturating_mul(4);
-            (max_chars >= 64).then(|| truncate_receipt_text(anchor, max_chars))
-        });
-        let compact_prefix = build_prefix(bounded_anchor.as_deref(), footprint_block.as_deref());
-        if estimate_text_tokens(&compact_prefix) <= recap_budget {
-            compact_prefix
-        } else if estimate_text_tokens(&footprint_only_prefix) <= recap_budget {
-            footprint_only_prefix
-        } else {
-            RECAP_HEADER.to_string()
-        }
-    };
+    // Budget Part 1 (anchor) and Part 2 (footprint) independently so an
+    // oversized footprint never evicts the state continuity anchor.
+    let prefix_headroom = recap_budget
+        .saturating_sub(header_tokens)
+        .saturating_sub(last_round_line_tokens)
+        .saturating_sub(4);
 
-    let text = render_round_recap_with_prefix(&prefix, all_compacted, recap_budget)
+    let anchor_section = carried_state_anchor.as_deref().and_then(|anchor| {
+        let full = format_quoted_model_anchor_section(anchor);
+        if estimate_text_tokens(&full) <= prefix_headroom {
+            Some(full)
+        } else {
+            let max_anchor_tokens = prefix_headroom.saturating_mul(2) / 3;
+            let max_chars = max_anchor_tokens.saturating_sub(14).saturating_mul(4);
+            (max_chars >= 48)
+                .then(|| {
+                    format_quoted_model_anchor_section(&truncate_receipt_text(anchor, max_chars))
+                })
+                .filter(|section| estimate_text_tokens(section) <= prefix_headroom)
+        }
+    });
+    let anchor_tokens = anchor_section
+        .as_deref()
+        .map(|section| estimate_text_tokens(section).saturating_add(2))
+        .unwrap_or(0);
+    let footprint_budget = prefix_headroom.saturating_sub(anchor_tokens);
+    let footprint_block = build_footprint_block(all_compacted, footprint_budget);
+
+    let mut sections = vec![RECAP_HEADER.to_string()];
+    if let Some(anchor) = anchor_section {
+        sections.push(anchor);
+    }
+    if let Some(footprint) = footprint_block {
+        sections.push(footprint);
+    }
+    let mut prefix = sections.join("\n\n");
+    if estimate_text_tokens(&prefix) > recap_budget {
+        // Under extreme budget pressure, still try keeping anchor before falling back to header only.
+        let header_plus_anchor = carried_state_anchor
+            .as_deref()
+            .and_then(|anchor| {
+                let remaining = recap_budget
+                    .saturating_sub(header_tokens)
+                    .saturating_sub(16);
+                let max_chars = remaining.saturating_mul(4);
+                (max_chars >= 48).then(|| {
+                    format!(
+                        "{RECAP_HEADER}\n\n{}",
+                        format_quoted_model_anchor_section(&truncate_receipt_text(
+                            anchor, max_chars
+                        ))
+                    )
+                })
+            })
+            .filter(|text| estimate_text_tokens(text) <= recap_budget);
+        prefix = header_plus_anchor.unwrap_or_else(|| RECAP_HEADER.to_string());
+    }
+
+    let text = render_round_recap_with_precomputed_lines(&prefix, compacted_lines, recap_budget)
         .unwrap_or_else(|| build_compacted_round_recap(all_compacted, recap_budget));
 
     FrozenRecapResult {
         text,
         carried_state_anchor,
+        carried_state_anchor_explicit,
         state_anchor_source,
     }
 }

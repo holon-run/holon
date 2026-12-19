@@ -622,16 +622,20 @@ pub async fn repeated_turn_local_compaction_evolves_checkpoint_mode_and_keeps_la
             async move {
                 let events = runtime.storage().read_recent_events(5000)?;
                 let requests = provider.captured_requests().await;
-                let has_compaction = events
+                let compaction_count = events
                     .iter()
-                    .any(|event| event.kind == "turn_local_compaction_applied");
+                    .filter(|event| {
+                        event.kind == "turn_local_compaction_applied"
+                            && event.data["cut_advanced"] == true
+                    })
+                    .count();
                 let has_recap = requests.iter().any(|request| request.has_turn_local_recap);
                 let has_exact_tail = requests.iter().any(|request| {
                     request
                         .assistant_text_snapshot
                         .contains("checkpoint-ready continuation")
                 });
-                Ok(has_compaction && has_recap && has_exact_tail)
+                Ok(compaction_count >= 2 && has_recap && has_exact_tail)
             }
         }
     })
@@ -647,8 +651,8 @@ pub async fn repeated_turn_local_compaction_evolves_checkpoint_mode_and_keeps_la
         })
         .collect();
     assert!(
-        !compaction_events.is_empty(),
-        "compaction cut advance should occur in a long turn"
+        compaction_events.len() >= 2,
+        "multiple compaction cut advances should occur in a long turn"
     );
 
     assert!(
@@ -664,9 +668,11 @@ pub async fn repeated_turn_local_compaction_evolves_checkpoint_mode_and_keeps_la
         "latest exact tail should remain visible after repeated compaction"
     );
     assert!(
-        !requests
-            .iter()
-            .any(|request| request.has_progress_checkpoint_request),
+        !requests.iter().any(|request| {
+            request.has_full_checkpoint_request
+                || request.has_delta_checkpoint_request
+                || request.has_progress_checkpoint_request
+        }),
         "retired synchronous progress checkpoint prompt must not be injected"
     );
 
@@ -757,9 +763,11 @@ pub async fn max_output_recovery_followed_by_turn_local_compaction_preserves_pro
         "compacted continuation should include deterministic turn-local recap"
     );
     assert!(
-        !requests
-            .iter()
-            .any(|request| request.has_progress_checkpoint_request),
+        !requests.iter().any(|request| {
+            request.has_full_checkpoint_request
+                || request.has_delta_checkpoint_request
+                || request.has_progress_checkpoint_request
+        }),
         "retired synchronous progress checkpoint prompt must not be injected"
     );
 

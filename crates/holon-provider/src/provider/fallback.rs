@@ -578,6 +578,9 @@ impl AgentProvider for FallbackProvider {
         &self,
         scope: &ContinuationScopeId,
     ) -> Option<RemoteCompactionWindowState> {
+        // `FallbackProvider::complete_turn_with_diagnostics` only dispatches
+        // `self.candidates.first()`; switching lineages slices `candidates[index..]`
+        // via `select_model_lineage`, so index 0 is always the sole active route.
         self.candidates
             .first()?
             .provider

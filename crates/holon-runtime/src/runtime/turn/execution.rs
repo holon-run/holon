@@ -6191,6 +6191,7 @@ impl<'a> TurnExecution<'a> {
         let mut active_compaction_cut = ActiveCompactionCut::default();
         let mut state_anchor_notice_state = StateAnchorNoticeState::default();
         let mut remote_compaction_failed_last_round = false;
+        let mut last_round_remote_window_eligible = false;
         let mut post_response_remote_compaction_tokens: Option<usize> = None;
         let mut input_budget_sample: Option<InputBudgetSample> = None;
         let decision_tool_calls = Arc::new(AtomicUsize::new(0));
@@ -6564,6 +6565,11 @@ impl<'a> TurnExecution<'a> {
                         ProviderRoundDispatch::Completed(Ok((response, timeline))) => {
                             remote_compaction_failed_last_round =
                                 remote_compaction_failed_in_response(response);
+                            last_round_remote_window_eligible = response
+                                .request_diagnostics
+                                .as_ref()
+                                .and_then(|d| d.provider_transport.as_deref())
+                                == Some("openai_responses");
                             post_response_remote_compaction_tokens =
                                 post_response_remote_compaction_effective_tokens(response);
                             input_budget_sample = InputBudgetSample::observe(
@@ -6649,6 +6655,9 @@ impl<'a> TurnExecution<'a> {
                     let result = match result {
                         ProviderRoundDispatch::Completed(result) => result,
                         ProviderRoundDispatch::Interjected(timeline) => {
+                            if let Some(committed) = context_retry_constraints.as_ref() {
+                                compaction_constraints.tighten_from(committed);
+                            }
                             // Carried into the next dispatch and recorded once
                             // with the terminal timeline. Recording here as well
                             // writes a second row for the same attempts.
@@ -6661,6 +6670,7 @@ impl<'a> TurnExecution<'a> {
                                 compaction_constraints.tighten_from(committed);
                             }
                             remote_compaction_failed_last_round = false;
+                            last_round_remote_window_eligible = false;
                             post_response_remote_compaction_tokens = None;
                             reselected_attempts = timeline;
                             input_budget_sample = None;
@@ -6797,6 +6807,9 @@ impl<'a> TurnExecution<'a> {
                             ))
                         }
                         Err(err) => {
+                            if let Some(committed) = context_retry_constraints.as_ref() {
+                                compaction_constraints.tighten_from(committed);
+                            }
                             if let Some(aborted) = err.downcast_ref::<CurrentRunAborted>() {
                                 runtime
                                     .persist_turn_aborted_record(
@@ -7030,15 +7043,18 @@ impl<'a> TurnExecution<'a> {
                         let runtime_reminder = budget_warning;
                         let mut recent_turns_budget = effective_prompt.recent_turns_initial_budget();
                         let mut recent_turns_retry_attempts = 0usize;
-                        let request_tools = if pending_completion_report.is_some()
-                            || pending_wait_report.is_some()
-                        {
+                        let request_tools_narrowed_for_report =
+                            pending_completion_report.is_some() || pending_wait_report.is_some();
+                        let request_tools = if request_tools_narrowed_for_report {
                             report_tools(&available_tools)
                         } else {
                             available_tools.clone()
                         };
                         let continuation_scope = crate::provider::ContinuationScopeId::new(agent_id);
-                        let remote_window_state = if remote_compaction_failed_last_round {
+                        let remote_window_state = if remote_compaction_failed_last_round
+                            || !last_round_remote_window_eligible
+                            || request_tools_narrowed_for_report
+                        {
                             None
                         } else {
                             continuation_scope
@@ -7390,6 +7406,11 @@ impl<'a> TurnExecution<'a> {
                         ProviderRoundDispatch::Completed(Ok((response, timeline))) => {
                             remote_compaction_failed_last_round =
                                 remote_compaction_failed_in_response(response);
+                            last_round_remote_window_eligible = response
+                                .request_diagnostics
+                                .as_ref()
+                                .and_then(|d| d.provider_transport.as_deref())
+                                == Some("openai_responses");
                             post_response_remote_compaction_tokens =
                                 post_response_remote_compaction_effective_tokens(response);
                             input_budget_sample = if request_resources.last_round_degraded {
@@ -7483,6 +7504,20 @@ impl<'a> TurnExecution<'a> {
                     let result = match result {
                         ProviderRoundDispatch::Completed(result) => result,
                         ProviderRoundDispatch::Interjected(timeline) => {
+                            // Commit tightened recovery constraints and any
+                            // monotonically advanced cut so the post-interjection
+                            // rebuild cannot re-expand an already-compacted tail
+                            // or diverge from a reset remote continuation state.
+                            if let Some(committed) = context_retry_constraints.as_ref() {
+                                compaction_constraints.tighten_from(committed);
+                            }
+                            if request_resources.candidate_cut.cut_round
+                                > active_compaction_cut.cut_round
+                                || request_resources.candidate_cut.epoch
+                                    > active_compaction_cut.epoch
+                            {
+                                active_compaction_cut = request_resources.candidate_cut;
+                            }
                             // Carried into the next dispatch and recorded once
                             // with the terminal timeline. Recording here as well
                             // writes a second row for the same attempts.
@@ -7502,6 +7537,7 @@ impl<'a> TurnExecution<'a> {
                                 active_compaction_cut = request_resources.candidate_cut;
                             }
                             remote_compaction_failed_last_round = false;
+                            last_round_remote_window_eligible = false;
                             post_response_remote_compaction_tokens = None;
                             reselected_attempts = timeline;
                             input_budget_sample = None;
@@ -7623,6 +7659,16 @@ impl<'a> TurnExecution<'a> {
                             ))
                         }
                         Err(err) => {
+                            if let Some(committed) = context_retry_constraints.as_ref() {
+                                compaction_constraints.tighten_from(committed);
+                            }
+                            if request_resources.candidate_cut.cut_round
+                                > active_compaction_cut.cut_round
+                                || request_resources.candidate_cut.epoch
+                                    > active_compaction_cut.epoch
+                            {
+                                active_compaction_cut = request_resources.candidate_cut;
+                            }
                             if let Some(aborted) = err.downcast_ref::<CurrentRunAborted>() {
                                 runtime
                                     .persist_turn_aborted_record(

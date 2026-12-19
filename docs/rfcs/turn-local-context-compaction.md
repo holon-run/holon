@@ -217,6 +217,7 @@ struct ActiveCompactionCut {
     epoch: u64,
     frozen_recap: String,
     carried_state_anchor: Option<String>,
+    carried_state_anchor_explicit: bool,
 }
 ```
 
@@ -248,37 +249,51 @@ prefixes across 15–25 rounds per epoch.
 The compaction unit is one completed round. Advancement uses dual-watermark
 hysteresis across both trigger sources:
 
-- **Total context watermark (`prompt_budget_exceeded`)**: default `trigger = 85%`
-  of `prompt_budget_estimated_tokens`, `target = 55%`. When triggered, advance
-  `cut_round` to the smallest `new_cut > old_cut` that brings projected usage to
-  `<= target` (or to the maximum legal cut `rounds.len() - 1`, leaving the last
-  1 exact round, if even that remains above target).
+- **Total context watermark (`estimated_tokens_exceeded_trigger`)**: default
+  `trigger = 85%` of `prompt_budget_estimated_tokens`, `target = min(55% of
+  prompt_budget_estimated_tokens, 65% of trigger)` (minus tool overhead and
+  safety margin). When triggered, advance `cut_round` to the smallest
+  `new_cut > old_cut` that brings projected usage to `<= target` (or to the
+  maximum legal cut `rounds.len() - 1`, leaving the last 1 exact round, if even
+  that remains above target). If `current_cut` is already at `rounds.len() - 1`
+  and fits `hard_effective_budget`, preserve `active_cut` without fabricating a
+  no-op epoch advance.
 - **Active-tail tool output watermark (`tool_output_budget_exceeded`)**: counts
   cumulative tool-result tokens only across the uncompressed tail
-  `rounds[cut_round..]`, using `tool_output_trigger -> tool_output_target`
-  (`55%` of `tool_output_trigger`). When triggered, advance `cut_round` in one
-  step so remaining active-tail tool outputs drop to `<= tool_output_target`.
-- **Reactive recovery constraint alignment**: when pre-stream HTTP 400/413
-  recovery tightens `TurnLocalCompactionConstraints` (`min_compacted_rounds`,
+  `rounds[cut_round..]` (requiring `rounds.len() >= 2`), using default
+  `tool_output_trigger = min(40,000, max(12,000, prompt_budget * 25%))` and
+  `tool_output_target = 55% of tool_output_trigger`. When triggered, advance
+  `cut_round` in one step so remaining active-tail tool outputs drop to
+  `<= tool_output_target`.
+- **Reactive recovery constraint alignment (`recovery_constraint_tail_cap`)**:
+  when pre-stream HTTP 400/413 recovery tightens
+  `TurnLocalCompactionConstraints` (`min_compacted_rounds`,
   `max_exact_tail_rounds`, `round_tool_output_budgets`), `ActiveCompactionCut`
   monotonically advances to at least the constrained cut lower bound, rebuilds
-  `frozen_recap` once, and increments `epoch` while continuing to enforce
-  `round_tool_output_budgets` on `rounds[cut_round..]`.
+  `frozen_recap` once, increments `epoch`, and still evaluates the 75%
+  `<state_anchor>` warning notice independently of the tail cap.
 
 ## 9. Deterministic 3-Part `frozen_recap`
 
 Whenever `cut_round` advances from `old_cut` to `new_cut`, the runtime builds
 and freezes one deterministic 3-part recap:
 
-1. **State continuity anchor**: prefer the last `<state_anchor>...</state_anchor>`
-   tag in `rounds[old_cut..new_cut]` (tags stripped, bounded to `<= 1,200` chars);
-   if absent, fall back to the last 1–2 non-empty `AssistantBlock::Text`
-   segments in `rounds[old_cut..new_cut]` (combined `<= 1,200` chars); if that
-   slice contains only tool calls, carry forward the previous epoch's
-   `carried_state_anchor`.
-2. **Changed files and WorkItem footprint**: deterministic summary over all
-   compacted rounds `rounds[..new_cut]` listing deduplicated file paths modified
-   by successful `ApplyPatch` calls and `WorkItem` mutation tool receipts.
+1. **State continuity anchor (untrusted model note, blockquote-framed `> ...`)**:
+   prefer the last `<state_anchor>...</state_anchor>` tag in
+   `rounds[old_cut..new_cut]` (tags stripped, control characters removed,
+   bounded to `<= 1,200` chars); if absent and the previous epoch already
+   carried an explicit `<state_anchor>` tag, preserve that explicit tag rather
+   than overwriting it with ordinary prose; otherwise fall back to the last 1–2
+   non-empty `AssistantBlock::Text` segments in `rounds[old_cut..new_cut]`
+   (combined `<= 1,200` chars); if that slice contains only tool calls, carry
+   forward the previous epoch's `carried_state_anchor`.
+2. **Bounded changed files and WorkItem footprint**: deterministic,
+   budget-bounded summary over all compacted rounds `rounds[..new_cut]` listing
+   deduplicated file paths modified by successful `ApplyPatch` calls (capped at
+   the latest 24 paths) and successful `WorkItem` mutation tool receipts
+   (capped at the latest 12 receipts; `Error`/`Deferred` calls excluded),
+   budgeted independently so an oversized footprint never evicts the state
+   continuity anchor.
 3. **Reverse-prioritized, forward-rendered round tool receipt stream**:
    deterministic per-round receipts over `rounds[..new_cut]` that drop the
    oldest rounds first under tight budgets while preserving `error.recovery_hint`
@@ -307,20 +322,26 @@ calibration:
 - **OpenAI `/responses/compact` coordination**:
   - Anthropic `clear_tool_uses_20250919` remains off by default.
   - When an OpenAI Responses route returns HTTP `404` (excluding
-    `non_persisted_item_id`) or `501` (or `405`/`410`) from `/responses/compact`,
-    the provider records a process-wide in-memory negative cache keyed by
-    `(provider, compact_url)` so later rounds and later turns skip remote
-    compaction and use standard local `85% -> 55%` `ActiveCompactionCut`.
+    `non_persisted_item_id`) or `501` (or `405`/`410`) from `/responses/compact`
+    (on either pre-send or post-response paths, including when `dispatch_guard`
+    is present), the provider records a process-wide in-memory negative cache
+    keyed by `(provider, compact_url, model, account_scope)` with a 30-minute
+    TTL so later rounds and later turns on that route/model/account skip remote
+    compaction and use standard local `85% -> 55%` `ActiveCompactionCut`
+    without failing the primary inference request.
   - On supported, non-negatively-cached OpenAI Responses routes with an active
-    `OpenAiProviderWindow`, remote compaction triggers at `80%`, the local
-    75% `<state_anchor>` notice and active-tail tool-output trigger are
-    disabled, and the local hard floor is raised to `92%`. Remote compaction
-    reports `remote_window_effective_tokens` back to the turn loop; while
-    effective remote input remains `< 92%`, local compaction never rewrites
-    `conversation` (preserving strict append-only continuation). Only on remote
-    failure, 404/501 negative caching, cross-lineage fallback, or post-remote
-    usage still `>= 92%` does local `ActiveCompactionCut` advance and explicitly
-    reset `OpenAiContinuationState`.
+    in-turn `OpenAiProviderWindow` (and unchanged tool shape), remote compaction
+    triggers at `80%` of `prompt_budget_estimated_tokens` (capped at
+    `compaction_trigger_estimated_tokens`; `0` disables both state reporting and
+    triggering), the local 75% `<state_anchor>` notice and active-tail
+    tool-output trigger are disabled, and the local hard floor is raised to
+    `92%` of `prompt_budget_estimated_tokens`. Remote compaction reports
+    `remote_window_effective_tokens` back to the turn loop; while effective
+    remote input remains `< 92%`, local compaction never rewrites `conversation`
+    (preserving strict append-only continuation). Only on remote failure,
+    404/501 negative caching, cross-lineage fallback, or post-remote usage still
+    `>= 92%` does local `ActiveCompactionCut` advance and explicitly reset
+    `OpenAiContinuationState`.
 - Extreme last-round degradation may trim only `AssistantBlock::Text` and must
   never raw-truncate `ToolResultBlock` JSON payloads.
 

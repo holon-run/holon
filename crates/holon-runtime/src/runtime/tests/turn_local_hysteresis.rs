@@ -122,7 +122,9 @@ impl AgentProvider for HysteresisLoopProvider {
         let mut calls = self.calls.lock().await;
         *calls += 1;
         let round = *calls;
-        let actual_input = (est.original_tokens as u64).max(1_000);
+        let actual_input = (est.original_tokens as u64)
+            .saturating_add(1_200)
+            .max(1_200);
         let normalized = AttemptTokenUsage::from_inclusive_input(actual_input, 0, 0, 64, None);
 
         if round > self.total_tool_rounds {
@@ -298,8 +300,33 @@ async fn thirty_plus_round_prompt_budget_hysteresis_recovers_calibration_and_fre
         );
     }
 
+    // Verify 75% `<state_anchor>` notice was injected and respected the >= 3-round cooldown.
+    let notice_rounds: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, req)| {
+            let has_notice = req.conversation.iter().any(|msg| match msg {
+                ConversationMessage::UserBlocks(blocks) => blocks
+                    .iter()
+                    .any(|b| b.text == STATE_ANCHOR_NOTICE_PROMPT && !b.cache_breakpoint),
+                _ => false,
+            });
+            has_notice.then_some(idx + 1)
+        })
+        .collect();
+    assert!(
+        !notice_rounds.is_empty(),
+        "35-round prompt-budget turn must inject at least one 75% <state_anchor> notice"
+    );
+    for pair in notice_rounds.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= 3,
+            "state_anchor notice must respect >= 3-round cooldown: {notice_rounds:?}"
+        );
+    }
+
     // Verify `calibration_source` recovers to "previous_actual_input" on the VERY NEXT round
-    // after `cut_round` advances!
+    // after `cut_round` advances AND incorporates the +1,200 tokenizer drift!
     let next_round_after_cut = first_cut_round + 1;
     let next_round_finished = events
         .iter()
@@ -313,6 +340,18 @@ async fn thirty_plus_round_prompt_budget_hysteresis_recovers_calibration_and_fre
         next_round_finished.data["request_input_budget"]["calibration_source"].as_str(),
         Some("previous_actual_input"),
         "round {next_round_after_cut} immediately following cut advance must recover previous_actual_input calibration"
+    );
+    let calibrated_effective = next_round_finished.data["request_input_budget"]
+        ["calibrated_projection_estimated_input_tokens"]
+        .as_u64()
+        .unwrap_or_default();
+    let calibrated_original = next_round_finished.data["request_input_budget"]
+        ["projection_estimated_input_tokens"]
+        .as_u64()
+        .unwrap_or_default();
+    assert!(
+        calibrated_effective >= calibrated_original.saturating_add(1_000),
+        "recovered calibration must reflect +1,200 actual_input drift (calibrated={calibrated_effective}, projected={calibrated_original})"
     );
 }
 

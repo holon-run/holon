@@ -23,7 +23,9 @@ mod tool_summary;
 pub use input_budget::{ProjectionInputEstimate, TurnInputCalibration};
 #[cfg(test)]
 use tool_summary::build_compacted_round_recap;
-use tool_summary::build_frozen_compacted_recap;
+use tool_summary::{
+    build_frozen_compacted_recap, build_round_recap_line, resolve_state_continuity_anchor,
+};
 pub use tool_summary::{
     extract_last_state_anchor_tag, extract_state_anchor_from_round, STATE_ANCHOR_CLOSE_TAG,
     STATE_ANCHOR_MAX_CHARS, STATE_ANCHOR_OPEN_TAG,
@@ -82,6 +84,8 @@ pub struct ActiveCompactionCut {
     pub frozen_recap: String,
     /// Latest continuity anchor carried across epochs.
     pub carried_state_anchor: Option<String>,
+    /// Whether `carried_state_anchor` came from an explicit `<state_anchor>` tag.
+    pub carried_state_anchor_explicit: bool,
 }
 
 /// In-turn cooldown state for the 75% warning-zone `<state_anchor>` piggyback notice.
@@ -1457,9 +1461,46 @@ pub fn build_turn_local_projection_with_hysteresis(
         usize,
     )> = None;
 
+    let current_round = rounds.last().map_or(1, |r| r.round.saturating_add(1));
+    let mut maybe_inject_state_anchor_notice = |conversation: &mut Vec<ConversationMessage>,
+                                                soft_input_estimate: usize,
+                                                active_tail_tool_output_tokens: usize|
+     -> bool {
+        let in_prompt_warning_zone = options.remote_window_effective_tokens.is_none()
+            && trigger_effective_budget_estimated_tokens > 0
+            && soft_input_estimate
+                >= trigger_effective_budget_estimated_tokens
+                    .saturating_mul(STATE_ANCHOR_WARNING_RATIO_PERCENT)
+                    / 100
+            && soft_input_estimate <= trigger_effective_budget_estimated_tokens;
+        let in_tool_warning_zone = rounds.len() >= 2
+            && active_tail_tool_output_trigger > 0
+            && active_tail_tool_output_trigger < usize::MAX
+            && active_tail_tool_output_tokens
+                >= active_tail_tool_output_trigger
+                    .saturating_mul(STATE_ANCHOR_WARNING_RATIO_PERCENT)
+                    / 100
+            && active_tail_tool_output_tokens <= active_tail_tool_output_trigger;
+        if options.allow_state_anchor_notice
+            && (in_prompt_warning_zone || in_tool_warning_zone)
+            && state_anchor_notice.cooldown_satisfied(current_round)
+        {
+            append_ephemeral_runtime_notice(conversation, STATE_ANCHOR_NOTICE_PROMPT);
+            state_anchor_notice.last_notice_round = Some(current_round);
+            true
+        } else {
+            false
+        }
+    };
+
     // Fast path: try preserving `active_cut` byte-frozen without advancing `cut_round`.
+    let mut frozen_at_max_cut_fit: Option<(
+        Vec<ConversationMessage>,
+        ToolResultProjectionStats,
+        usize,
+    )> = None;
     if required_tail_start <= current_cut {
-        if let Some((tail_messages, tail_stats, last_round_tool_compacted)) =
+        if let Some((mut tail_messages, tail_stats, last_round_tool_compacted)) =
             project_tail_rounds(&rounds[current_cut..], tool_output_budget, constraints)
         {
             let mut conversation = vec![ConversationMessage::UserBlocks(
@@ -1474,7 +1515,7 @@ pub fn build_turn_local_projection_with_hysteresis(
                 }
                 conversation.extend(preserved_follow_up_messages(&rounds[..current_cut]));
             }
-            conversation.extend(tail_messages);
+            conversation.append(&mut tail_messages);
             push_inference_time_message(&mut conversation, current_time);
 
             let projected_tokens = estimate_projection_tokens(prompt_frame, &conversation);
@@ -1494,28 +1535,11 @@ pub fn build_turn_local_projection_with_hysteresis(
                 && tail_stats.tool_output_tokens > active_tail_tool_output_trigger;
 
             if !prompt_triggered && !tool_output_triggered {
-                let current_round = rounds.last().map_or(1, |r| r.round.saturating_add(1));
-                let in_prompt_warning_zone = options.remote_window_effective_tokens.is_none()
-                    && trigger_effective_budget_estimated_tokens > 0
-                    && soft_input_estimate
-                        >= trigger_effective_budget_estimated_tokens
-                            .saturating_mul(STATE_ANCHOR_WARNING_RATIO_PERCENT)
-                            / 100;
-                let in_tool_warning_zone = active_tail_tool_output_trigger > 0
-                    && active_tail_tool_output_trigger < usize::MAX
-                    && tail_stats.tool_output_tokens
-                        >= active_tail_tool_output_trigger
-                            .saturating_mul(STATE_ANCHOR_WARNING_RATIO_PERCENT)
-                            / 100;
-                let mut state_anchor_notice_injected = false;
-                if options.allow_state_anchor_notice
-                    && (in_prompt_warning_zone || in_tool_warning_zone)
-                    && state_anchor_notice.cooldown_satisfied(current_round)
-                {
-                    append_ephemeral_runtime_notice(&mut conversation, STATE_ANCHOR_NOTICE_PROMPT);
-                    state_anchor_notice.last_notice_round = Some(current_round);
-                    state_anchor_notice_injected = true;
-                }
+                let state_anchor_notice_injected = maybe_inject_state_anchor_notice(
+                    &mut conversation,
+                    soft_input_estimate,
+                    tail_stats.tool_output_tokens,
+                );
 
                 let compaction = (current_cut == 0
                     && tail_stats.compacted_tool_results > 0
@@ -1559,6 +1583,10 @@ pub fn build_turn_local_projection_with_hysteresis(
 
             if rounds.len() < 2 {
                 single_round_tool_bounded = Some((conversation, tail_stats, projected_tokens));
+            } else if current_cut >= rounds.len().saturating_sub(1)
+                && projected_tokens <= hard_effective_budget_estimated_tokens
+            {
+                frozen_at_max_cut_fit = Some((conversation, tail_stats, projected_tokens));
             }
         } else {
             prompt_triggered = true;
@@ -1800,23 +1828,40 @@ pub fn build_turn_local_projection_with_hysteresis(
     // returns both watermarks to `<= target` (`<= 55%`). If even keeping only
     // the last 1 exact round still exceeds target, take the maximum legal cut
     // (`rounds.len() - 1`) that fits `hard_effective_budget`.
-    let trigger_reason = if tool_output_triggered && !prompt_triggered {
+    let constraint_driven =
+        !prompt_triggered && !tool_output_triggered && required_tail_start > current_cut;
+    let trigger_reason = if constraint_driven {
+        "recovery_constraint_tail_cap"
+    } else if tool_output_triggered && !prompt_triggered {
         "tool_output_budget_exceeded"
     } else {
         "estimated_tokens_exceeded_trigger"
     };
     let max_cut = minimum_tail_start;
-    let min_new_cut = if required_tail_start > current_cut {
-        required_tail_start
-    } else {
-        current_cut.saturating_add(1)
+
+    // If `current_cut` is already at `max_cut` (only 1 exact tail round left)
+    // and the existing frozen cut still fits `hard_effective_budget`, preserve
+    // `active_cut` verbatim without fabricating a no-op epoch advance.
+    if current_cut >= max_cut {
+        if let Some((conversation, _tail_stats, _projected_tokens)) = frozen_at_max_cut_fit {
+            return TurnLocalProjectionOutcome::Projection(TurnLocalProjection {
+                conversation,
+                compaction: None,
+                active_cut_round: active_cut.cut_round,
+                active_cut_epoch: active_cut.epoch,
+                cut_advanced: false,
+                state_anchor_notice_injected: false,
+            });
+        }
     }
-    .min(max_cut);
+
+    let min_new_cut = required_tail_start.max(current_cut.saturating_add(1));
 
     struct CandidateCut {
         cut_round: usize,
         frozen_recap: String,
         carried_state_anchor: Option<String>,
+        carried_state_anchor_explicit: bool,
         state_anchor_source: Option<&'static str>,
         conversation: Vec<ConversationMessage>,
         projected_tokens: usize,
@@ -1826,100 +1871,137 @@ pub fn build_turn_local_projection_with_hysteresis(
     let mut chosen: Option<CandidateCut> = None;
     let mut fallback_candidate: Option<CandidateCut> = None;
 
-    for candidate_cut in min_new_cut..=max_cut {
-        let Some((projected_exact_tail, tool_stats, _)) =
-            project_tail_rounds(&rounds[candidate_cut..], tool_output_budget, constraints)
-        else {
-            continue;
-        };
-        let exact_tail_tokens: usize = projected_exact_tail
-            .iter()
-            .map(estimate_message_tokens)
-            .sum();
-        let preserved_follow_ups = preserved_follow_up_messages(&rounds[..candidate_cut]);
-        let preserved_follow_up_tokens = rounds[..candidate_cut]
-            .iter()
-            .flat_map(|round| &round.follow_up_user_texts)
-            .map(|text| estimate_text_tokens(text))
-            .sum::<usize>();
-        let fixed_plus_tail = estimated_baseline_tokens
-            .saturating_add(preserved_follow_up_tokens)
-            .saturating_add(exact_tail_tokens);
-
-        let recap_budget = if fixed_plus_tail < prompt_target_effective_tokens {
-            prompt_target_effective_tokens.saturating_sub(fixed_plus_tail)
-        } else if fixed_plus_tail < effective_budget_estimated_tokens {
-            effective_budget_estimated_tokens.saturating_sub(fixed_plus_tail)
-        } else {
-            hard_effective_budget_estimated_tokens.saturating_sub(fixed_plus_tail)
-        };
-
-        let frozen = build_frozen_compacted_recap(
-            rounds,
-            current_cut,
-            candidate_cut,
-            active_cut.carried_state_anchor.as_deref(),
-            recap_budget,
-        );
-
-        let mut conversation = vec![ConversationMessage::UserBlocks(
-            prompt_frame.context_blocks.clone(),
-        )];
-        push_runtime_reminder_message(&mut conversation, runtime_reminder);
-        if !frozen.text.trim().is_empty() {
-            conversation.push(ConversationMessage::UserText(frozen.text.clone()));
+    if min_new_cut <= max_cut {
+        let precomputed_recap_lines: Vec<String> =
+            rounds.iter().map(build_round_recap_line).collect();
+        let mut follow_up_tokens_prefix = Vec::with_capacity(rounds.len() + 1);
+        follow_up_tokens_prefix.push(0usize);
+        for round in rounds {
+            let round_tokens: usize = round
+                .follow_up_user_texts
+                .iter()
+                .map(|text| estimate_text_tokens(text))
+                .sum();
+            let next = follow_up_tokens_prefix
+                .last()
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(round_tokens);
+            follow_up_tokens_prefix.push(next);
         }
-        conversation.extend(preserved_follow_ups);
-        conversation.extend(projected_exact_tail);
-        push_inference_time_message(&mut conversation, current_time);
 
-        let projected_tokens = estimate_projection_tokens(prompt_frame, &conversation);
-        let fits_prompt_target = if prompt_triggered {
-            projected_tokens <= prompt_target_effective_tokens
-        } else {
-            projected_tokens <= effective_budget_estimated_tokens
-        };
-        let fits_tool_target = if tool_output_triggered {
-            tool_stats.tool_output_tokens <= active_tail_tool_output_target
-        } else {
-            tool_stats.tool_output_tokens <= active_tail_tool_output_trigger
-        };
-        let has_useful_recap_headroom = candidate_cut == max_cut
-            || recap_budget >= MIN_USEFUL_RECAP_BUDGET_TOKENS
-            || !frozen.text.trim().is_empty();
+        for candidate_cut in min_new_cut..=max_cut {
+            let Some((projected_exact_tail, tool_stats, _)) =
+                project_tail_rounds(&rounds[candidate_cut..], tool_output_budget, constraints)
+            else {
+                continue;
+            };
+            let exact_tail_tokens: usize = projected_exact_tail
+                .iter()
+                .map(estimate_message_tokens)
+                .sum();
+            let preserved_follow_ups = preserved_follow_up_messages(&rounds[..candidate_cut]);
+            let preserved_follow_up_tokens = follow_up_tokens_prefix[candidate_cut];
+            let fixed_plus_tail = estimated_baseline_tokens
+                .saturating_add(preserved_follow_up_tokens)
+                .saturating_add(exact_tail_tokens);
 
-        let candidate = CandidateCut {
-            cut_round: candidate_cut,
-            frozen_recap: frozen.text,
-            carried_state_anchor: frozen.carried_state_anchor,
-            state_anchor_source: frozen.state_anchor_source,
-            conversation,
-            projected_tokens,
-            tool_stats,
-        };
+            let recap_budget = if fixed_plus_tail < prompt_target_effective_tokens {
+                prompt_target_effective_tokens.saturating_sub(fixed_plus_tail)
+            } else if fixed_plus_tail < effective_budget_estimated_tokens {
+                effective_budget_estimated_tokens.saturating_sub(fixed_plus_tail)
+            } else {
+                hard_effective_budget_estimated_tokens.saturating_sub(fixed_plus_tail)
+            };
 
-        if fits_prompt_target
-            && fits_tool_target
-            && has_useful_recap_headroom
-            && projected_tokens <= hard_effective_budget_estimated_tokens
-        {
-            chosen = Some(candidate);
-            break;
-        }
-        if projected_tokens <= hard_effective_budget_estimated_tokens {
-            // Keep advancing toward `max_cut` so if target cannot be met, we
-            // take the maximum legal cut (`rounds.len() - 1`).
-            fallback_candidate = Some(candidate);
+            let frozen = build_frozen_compacted_recap(
+                rounds,
+                &precomputed_recap_lines,
+                current_cut,
+                candidate_cut,
+                active_cut.carried_state_anchor.as_deref(),
+                active_cut.carried_state_anchor_explicit,
+                recap_budget,
+            );
+
+            let mut conversation = vec![ConversationMessage::UserBlocks(
+                prompt_frame.context_blocks.clone(),
+            )];
+            push_runtime_reminder_message(&mut conversation, runtime_reminder);
+            if !frozen.text.trim().is_empty() {
+                conversation.push(ConversationMessage::UserText(frozen.text.clone()));
+            }
+            conversation.extend(preserved_follow_ups);
+            conversation.extend(projected_exact_tail);
+            push_inference_time_message(&mut conversation, current_time);
+
+            let projected_tokens = estimate_projection_tokens(prompt_frame, &conversation);
+            let fits_prompt_target = if prompt_triggered {
+                projected_tokens <= prompt_target_effective_tokens
+            } else {
+                projected_tokens <= effective_budget_estimated_tokens
+            };
+            let fits_tool_target = if tool_output_triggered {
+                tool_stats.tool_output_tokens <= active_tail_tool_output_target
+            } else {
+                tool_stats.tool_output_tokens <= active_tail_tool_output_trigger
+            };
+            let has_useful_recap_headroom = candidate_cut == max_cut
+                || recap_budget >= MIN_USEFUL_RECAP_BUDGET_TOKENS
+                || !frozen.text.trim().is_empty();
+
+            let candidate = CandidateCut {
+                cut_round: candidate_cut,
+                frozen_recap: frozen.text,
+                carried_state_anchor: frozen.carried_state_anchor,
+                carried_state_anchor_explicit: frozen.carried_state_anchor_explicit,
+                state_anchor_source: frozen.state_anchor_source,
+                conversation,
+                projected_tokens,
+                tool_stats,
+            };
+
+            if fits_prompt_target
+                && fits_tool_target
+                && has_useful_recap_headroom
+                && projected_tokens <= hard_effective_budget_estimated_tokens
+            {
+                chosen = Some(candidate);
+                break;
+            }
+            if projected_tokens <= hard_effective_budget_estimated_tokens {
+                // Keep advancing toward `max_cut` so if target cannot be met, we
+                // take the maximum legal cut (`rounds.len() - 1`).
+                fallback_candidate = Some(candidate);
+            }
         }
     }
 
-    if let Some(selected) = chosen.or(fallback_candidate) {
+    if let Some(mut selected) = chosen.or(fallback_candidate) {
+        debug_assert!(selected.cut_round > current_cut);
         active_cut.cut_round = selected.cut_round;
         active_cut.epoch = active_cut.epoch.saturating_add(1);
         active_cut.frozen_recap = selected.frozen_recap;
         active_cut.carried_state_anchor = selected.carried_state_anchor;
+        active_cut.carried_state_anchor_explicit = selected.carried_state_anchor_explicit;
+        let state_anchor_notice_injected = if constraint_driven {
+            let post_cut_estimate = estimate_input(
+                ProjectionInputEstimate::new(prompt_frame, &selected.conversation, available_tools),
+                active_cut.epoch,
+            )
+            .saturating_sub(tool_overhead_estimated_tokens);
+            maybe_inject_state_anchor_notice(
+                &mut selected.conversation,
+                post_cut_estimate,
+                selected.tool_stats.tool_output_tokens,
+            )
+        } else {
+            false
+        };
         let strict_fallback_applied = selected.cut_round == max_cut
-            && selected.projected_tokens > prompt_target_effective_tokens;
+            && ((prompt_triggered && selected.projected_tokens > prompt_target_effective_tokens)
+                || (tool_output_triggered
+                    && selected.tool_stats.tool_output_tokens > active_tail_tool_output_target));
         return TurnLocalProjectionOutcome::Projection(TurnLocalProjection {
             conversation: selected.conversation,
             compaction: Some(TurnLocalCompactionStats {
@@ -1950,7 +2032,7 @@ pub fn build_turn_local_projection_with_hysteresis(
             active_cut_round: active_cut.cut_round,
             active_cut_epoch: active_cut.epoch,
             cut_advanced: true,
-            state_anchor_notice_injected: false,
+            state_anchor_notice_injected,
         });
     }
 
@@ -1973,9 +2055,22 @@ pub fn build_turn_local_projection_with_hysteresis(
     }
 
     // Minimal viable fallback when no recap fit `hard_effective_budget`.
-    if minimum_tail_start > active_cut.cut_round {
+    // Keep `active_cut.frozen_recap` aligned with `minimum_viable_conversation`
+    // (which omits the recap) so subsequent fast-path rounds do not oscillate
+    // by re-injecting an over-budget recap.
+    let cut_advanced = minimum_tail_start > current_cut;
+    if cut_advanced {
+        let (carried, explicit, _) = resolve_state_continuity_anchor(
+            &rounds[current_cut..minimum_tail_start],
+            active_cut.carried_state_anchor.as_deref(),
+            active_cut.carried_state_anchor_explicit,
+        );
         active_cut.cut_round = minimum_tail_start;
         active_cut.epoch = active_cut.epoch.saturating_add(1);
+        active_cut.frozen_recap.clear();
+        active_cut.carried_state_anchor = carried;
+        active_cut.carried_state_anchor_explicit = explicit;
+    } else if !active_cut.frozen_recap.is_empty() {
         active_cut.frozen_recap.clear();
     }
     TurnLocalProjectionOutcome::Projection(TurnLocalProjection {
@@ -1983,7 +2078,7 @@ pub fn build_turn_local_projection_with_hysteresis(
         compaction: Some(TurnLocalCompactionStats {
             trigger_reason,
             compaction_epoch: active_cut.epoch,
-            cut_advanced: active_cut.cut_round > current_cut,
+            cut_advanced,
             compacted_rounds: minimum_tail_start,
             exact_tail_rounds: rounds.len().saturating_sub(minimum_tail_start),
             degraded_rounds: 0,
@@ -2015,7 +2110,7 @@ pub fn build_turn_local_projection_with_hysteresis(
         }),
         active_cut_round: active_cut.cut_round,
         active_cut_epoch: active_cut.epoch,
-        cut_advanced: active_cut.cut_round > current_cut,
+        cut_advanced,
         state_anchor_notice_injected: false,
     })
 }

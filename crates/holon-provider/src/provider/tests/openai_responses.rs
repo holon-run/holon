@@ -2762,5 +2762,198 @@ async fn openai_responses_compact_404_and_501_negative_cache_persists_across_pro
         assert!(turn2_provider
             .remote_compaction_window_state(&scope)
             .is_none());
+
+        // Different model on the same base_url/key must NOT be poisoned by model A's 404/501.
+        let other_model_provider =
+            OpenAiProvider::from_runtime_config_with_compaction_policy_and_context_window(
+                &fixture.config,
+                "gpt-5.4-mini",
+                256,
+                None,
+                fixture.home.path(),
+                crate::provider::transports::OpenAiCompactionPolicy {
+                    trigger_input_tokens: 128,
+                },
+                TEST_CLIENT_VERSION,
+            )
+            .unwrap();
+        let other_model_turn = other_model_provider
+            .complete_turn(provider_large_window_request_with_prompt_frame())
+            .await
+            .unwrap();
+        let other_model_diag = other_model_turn
+            .request_diagnostics
+            .as_ref()
+            .and_then(|d| d.openai_remote_compaction.as_ref())
+            .expect("distinct model should probe independently");
+        assert_eq!(other_model_diag.status, "unsupported_endpoint");
+        assert_eq!(compact_hits.load(Ordering::SeqCst), 2);
+
+        // Different API key on the same base_url/model must NOT be poisoned either.
+        let mut other_key_fixture = ProviderFixture::openai("other-openai-key");
+        other_key_fixture.config.base_url = fixture.config.base_url.clone();
+        let other_key_provider = responses_provider(&other_key_fixture, 128);
+        let other_key_turn = other_key_provider
+            .complete_turn(provider_large_window_request_with_prompt_frame())
+            .await
+            .unwrap();
+        let other_key_diag = other_key_turn
+            .request_diagnostics
+            .as_ref()
+            .and_then(|d| d.openai_remote_compaction.as_ref())
+            .expect("distinct credential scope should probe independently");
+        assert_eq!(other_key_diag.status, "unsupported_endpoint");
+        assert_eq!(compact_hits.load(Ordering::SeqCst), 3);
     }
+}
+
+#[derive(Debug)]
+struct AlwaysAllowDispatchGuard;
+
+impl crate::provider::ProviderDispatchGuard for AlwaysAllowDispatchGuard {
+    fn before_dispatch(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn openai_responses_presend_compact_501_with_dispatch_guard_degrades_and_caches() {
+    let compact_hits = Arc::new(AtomicUsize::new(0));
+    let compact_hits_srv = compact_hits.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = attempts.clone();
+    let base_url = spawn_test_server(
+        Router::new()
+            .route(
+                "/responses",
+                post(move || {
+                    let attempts = attempts_srv.clone();
+                    async move {
+                        let idx = attempts.fetch_add(1, Ordering::SeqCst);
+                        match idx {
+                            0 => Json(json!({
+                                "id": "resp_1",
+                                "status": "completed",
+                                "usage": { "input_tokens": 50, "output_tokens": 10 },
+                                "output": [
+                                    {
+                                        "type": "function_call",
+                                        "call_id": "exec-1",
+                                        "name": "ExecCommand",
+                                        "arguments": "{\"cmd\":\"printf ok\"}"
+                                    }
+                                ]
+                            })),
+                            _ => Json(openai_text_response(
+                                "resp_2",
+                                "completed after 501 degrade",
+                            )),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/responses/compact",
+                post(move || {
+                    let compact_hits = compact_hits_srv.clone();
+                    async move {
+                        compact_hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::NOT_IMPLEMENTED,
+                            Json(json!({
+                                "error": {
+                                    "message": "compact endpoint not implemented",
+                                    "type": "server_error"
+                                }
+                            })),
+                        )
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let mut fixture = ProviderFixture::openai("openai-guard-501-key");
+    fixture.config.base_url = base_url;
+    let scope = ContinuationScopeId::new("default").unwrap();
+    // High enough that Round 1 (50 tokens) does not post-response compact,
+    // low enough that Round 2 pre-send estimated tokens trigger /responses/compact.
+    let provider = responses_provider(&fixture, 128);
+
+    let mut req1 = provider_large_window_request_with_prompt_frame();
+    req1.dispatch_guard = Some(Arc::new(AlwaysAllowDispatchGuard));
+    let _ = provider.complete_turn(req1).await.unwrap();
+    assert_eq!(compact_hits.load(Ordering::SeqCst), 0);
+
+    // Round 2 triggers pre-send /responses/compact WITH dispatch_guard=Some(...).
+    // HTTP 501 must record negative cache and degrade rather than failing the main request.
+    let mut req2 = provider_large_window_continuation_with_prompt_frame();
+    req2.dispatch_guard = Some(Arc::new(AlwaysAllowDispatchGuard));
+    let turn2 = provider
+        .complete_turn(req2)
+        .await
+        .expect("pre-send 501 with dispatch_guard must degrade instead of failing main turn");
+    let diag2 = turn2
+        .request_diagnostics
+        .as_ref()
+        .and_then(|d| d.openai_remote_compaction.as_ref())
+        .expect("pre-send 501 must record unsupported_endpoint diagnostics");
+    assert_eq!(diag2.status, "unsupported_endpoint");
+    assert_eq!(diag2.http_status, Some(501));
+    assert_eq!(compact_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        provider.remote_compaction_window_state(&scope).is_none(),
+        "cached 501 route must report remote compaction inactive"
+    );
+}
+
+#[tokio::test]
+async fn openai_responses_zero_trigger_disables_both_state_and_compaction() {
+    let compact_hits = Arc::new(AtomicUsize::new(0));
+    let compact_hits_srv = compact_hits.clone();
+    let base_url = spawn_test_server(
+        Router::new()
+            .route(
+                "/responses",
+                post(|| async { Json(openai_tool_call_response("resp_1")) }),
+            )
+            .route(
+                "/responses/compact",
+                post(move || {
+                    let compact_hits = compact_hits_srv.clone();
+                    async move {
+                        compact_hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "output": [] }))
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let mut fixture = ProviderFixture::openai("openai-zero-trigger-key");
+    fixture.config.base_url = base_url;
+    let scope = ContinuationScopeId::new("default").unwrap();
+    let provider = responses_provider(&fixture, 0);
+
+    let turn1 = provider
+        .complete_turn(provider_large_window_request_with_prompt_frame())
+        .await
+        .unwrap();
+    assert!(turn1
+        .request_diagnostics
+        .as_ref()
+        .and_then(|d| d.openai_remote_compaction.as_ref())
+        .is_none());
+    assert!(provider.remote_compaction_window_state(&scope).is_none());
+
+    let turn2 = provider
+        .complete_turn(provider_large_window_continuation_with_prompt_frame())
+        .await
+        .unwrap();
+    assert!(turn2
+        .request_diagnostics
+        .as_ref()
+        .and_then(|d| d.openai_remote_compaction.as_ref())
+        .is_none());
+    assert_eq!(compact_hits.load(Ordering::SeqCst), 0);
 }
