@@ -307,6 +307,12 @@ impl RuntimeHost {
                         );
                         return Ok(StartupCandidateTaskOutcome::Deferred(agent_id));
                     }
+                    {
+                        let _admit_guard = fencing_admission_gate.read().await;
+                        if stop_admitting.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Ok(StartupCandidateTaskOutcome::Cancelled);
+                        }
+                    }
                     host.recover_startup_candidate_runtime(
                         &agent_id,
                         &observation,
@@ -531,6 +537,8 @@ impl RuntimeHost {
                             runtime.clone(),
                             agent_id.to_owned(),
                             incarnation,
+                            fencing_gate.cloned(),
+                            stop_admitting.cloned(),
                         );
                         Err(anyhow::Error::new(failure))
                     }
@@ -568,15 +576,23 @@ impl RuntimeHost {
                     );
                     return;
                 }
+                let fencing_gate = Arc::new(tokio::sync::RwLock::new(()));
+                let stop_admitting = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 for agent_id in agent_ids {
+                    {
+                        let _admit_guard = fencing_gate.read().await;
+                        if stop_admitting.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                    }
                     let agent_observation = observation.for_agent(&agent_id, None);
                     match host
                         .recover_startup_candidate_runtime(
                             &agent_id,
                             &observation,
                             &agent_observation,
-                            None,
-                            None,
+                            Some(&fencing_gate),
+                            Some(&stop_admitting),
                         )
                         .await
                     {
@@ -599,9 +615,10 @@ impl RuntimeHost {
                             let descriptor = crate::runtime_error::describe_runtime_error(&error);
                             tracing::error!(
                                 agent_id,
+                                domain = ?descriptor.domain,
                                 code = %descriptor.code,
+                                retryable = descriptor.retryable,
                                 disposition = "hard_failure",
-                                error = %descriptor.operator_message,
                                 "deferred startup recovery candidate hit a hard failure; stopping admission and draining"
                             );
                             let _ = host.shutdown().await;

@@ -254,26 +254,28 @@ async fn post_commit_startup_quarantine_http_returns_503_preserves_auth_and_reco
             .await
             .expect("created agent loaded");
         let now = Utc::now();
-        let task = crate::types::TaskRecord {
-            id: "task-http-post-commit".into(),
-            agent_id: target.into(),
-            kind: crate::types::TaskKind::CommandTask,
-            status: crate::types::TaskStatus::Running,
-            created_at: now,
-            updated_at: now,
-            parent_message_id: None,
-            work_item_id: None,
-            summary: None,
-            detail: None,
-            recovery: None,
-        };
-        crate::runtime::http_test_support::persist_task_transition(
-            &runtime,
-            &task,
-            "http_post_commit_fixture_task",
-        )
-        .await
-        .unwrap();
+        for idx in 1..=4 {
+            let task = crate::types::TaskRecord {
+                id: format!("task-http-post-commit-{idx}"),
+                agent_id: target.into(),
+                kind: crate::types::TaskKind::CommandTask,
+                status: crate::types::TaskStatus::Running,
+                created_at: now,
+                updated_at: now,
+                parent_message_id: None,
+                work_item_id: None,
+                summary: None,
+                detail: None,
+                recovery: None,
+            };
+            crate::runtime::http_test_support::persist_task_transition(
+                &runtime,
+                &task,
+                "http_post_commit_fixture_task",
+            )
+            .await
+            .unwrap();
+        }
         drop(runtime);
         host.unload_runtime(target).await;
     }
@@ -356,6 +358,26 @@ async fn post_commit_startup_quarantine_http_returns_503_preserves_auth_and_reco
             "reason": "committed_publication_requires_preparation",
         }])
     );
+
+    // Backwards-compatible empty, `{}`, and `null` (holon-client default) bodies
+    // must parse cleanly and execute same-incarnation retry rather than 400.
+    for compat_body in ["", "{}", "null"] {
+        let compat_resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/control/agents/{target}/quarantine/retry"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(compat_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            compat_resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "retry body {compat_body:?} should execute retry and stay quarantined while fault persists"
+        );
+    }
 
     // Wrong expected_incarnation on the public HTTP retry endpoint is rejected before activation.
     let wrong_inc_resp = app

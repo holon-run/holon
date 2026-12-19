@@ -2257,6 +2257,12 @@ impl RuntimeMutation {
                         notification_failed = true;
                         return Err(error);
                     }
+                    if current.has_event_address(&event.id) && event.current_record().is_none() {
+                        notification_failed = true;
+                        anyhow::bail!(
+                            "Current tracked audit event failed to qualify for live publication"
+                        );
+                    }
                 }
                 if let Some(publication) = &current.query_publication {
                     anyhow::ensure!(

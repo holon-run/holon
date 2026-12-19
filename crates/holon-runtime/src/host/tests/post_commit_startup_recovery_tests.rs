@@ -1345,3 +1345,150 @@ async fn explicit_retry_fencing_and_unsafe_failures_preserve_quarantine_and_clos
         );
     }
 }
+
+#[tokio::test]
+async fn post_timeout_observer_closes_host_admission_on_non_committed_hard_error() {
+    let (_home, host) = canonical_test_host();
+    seed_post_commit_owner_with_message(&host, "a-timeout-hard").await;
+    let incarnation = host
+        .active_agent_identity("a-timeout-hard")
+        .unwrap()
+        .incarnation;
+    let host = restart_fixture_host(host).await;
+    *host
+        .inner
+        .startup_recovery_agent_timeout_override
+        .lock()
+        .unwrap() = Some(Duration::from_millis(60));
+
+    let obs = StartupObservation::with_id("startup_timeout_non_committed_hard".into())
+        .with_test_hook(Arc::new(|_, phase| {
+            Box::pin(async move {
+                if phase == "runtime.bootstrap.tasks" {
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    anyhow::bail!("fixture post-timeout unclassified hard failure");
+                }
+                Ok(())
+            })
+        }));
+    let ((), capture) = run_with_captured_logs(async {
+        host.begin_quarantine_report(&obs).await;
+        host.recover_startup_observed(&obs).await.unwrap();
+
+        // Initially timed out into StartupRecoveryTimeout while background bootstrap still runs.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let err = host
+                .activate_agent("a-timeout-hard", RuntimeActivationReason::OperatorControl)
+                .await
+                .err();
+            if err
+                .as_ref()
+                .and_then(|e| e.downcast_ref::<RuntimeAdmissionClosed>())
+                .is_some()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "post-timeout observer did not close host admission after non-committed hard error (incarnation={incarnation}): last_err={err:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+
+    let hard_lines: Vec<String> = capture
+        .snapshot()
+        .into_iter()
+        .filter(|line| line.contains("disposition=hard_failure"))
+        .collect();
+    assert!(
+        !hard_lines.is_empty(),
+        "missing hard_failure log in post-timeout observer: {}",
+        capture.joined()
+    );
+    for line in &hard_lines {
+        assert!(
+            !line.contains("fixture post-timeout unclassified hard failure"),
+            "post-timeout observer leaked raw error text: {line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deferred_bootstrap_gate_closes_host_admission_on_non_committed_hard_error() {
+    let (_home, host) = canonical_test_host();
+    let host = restart_fixture_host(host).await;
+    let default_id = host.config().default_agent_id.clone();
+    host.inner
+        .bootstrap_provider_active
+        .store(true, Ordering::Release);
+
+    let obs = StartupObservation::with_id("startup_deferred_gate_non_committed_hard".into())
+        .with_test_hook(Arc::new(|_, phase| {
+            Box::pin(async move {
+                if phase == "runtime.bootstrap.tasks" {
+                    anyhow::bail!("fixture deferred gate unclassified hard failure");
+                }
+                Ok(())
+            })
+        }));
+    let ((), capture) = run_with_captured_logs(async {
+        host.begin_quarantine_report(&obs).await;
+        let listener = host
+            .bind_primary_listener_for_serve(&obs, "127.0.0.1:0")
+            .await
+            .expect("listen-first bind should succeed before deferred gate resolves");
+        host.prepare_default_runtime_for_serve_observed(&obs)
+            .await
+            .expect("bootstrap mode defers the default bootstrap gate");
+
+        // Release onboarding readiness so the deferred default bootstrap gate runs
+        // and encounters the unclassified hard error.
+        host.inner
+            .bootstrap_provider_active
+            .store(false, Ordering::Release);
+        host.inner.bootstrap_ready_notify.notify_waiters();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let err = host
+                .activate_agent(&default_id, RuntimeActivationReason::OperatorControl)
+                .await
+                .err();
+            if err
+                .as_ref()
+                .and_then(|e| e.downcast_ref::<RuntimeAdmissionClosed>())
+                .is_some()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "deferred bootstrap gate did not close host admission after non-committed hard error: last_err={err:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        drop(listener);
+    })
+    .await;
+
+    let hard_lines: Vec<String> = capture
+        .snapshot()
+        .into_iter()
+        .filter(|line| line.contains("disposition=hard_failure"))
+        .collect();
+    assert!(
+        !hard_lines.is_empty(),
+        "missing hard_failure log in deferred bootstrap gate: {}",
+        capture.joined()
+    );
+    for line in &hard_lines {
+        assert!(
+            !line.contains("fixture deferred gate unclassified hard failure"),
+            "deferred bootstrap gate leaked raw error text: {line}"
+        );
+    }
+}

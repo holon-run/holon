@@ -228,22 +228,36 @@ impl AgentQuarantines {
         }
     }
 
+    pub(super) fn snapshot_boot(&self) -> Option<(String, QuarantineBoot)> {
+        let observation = self.boot.as_ref()?;
+        Some((
+            observation.startup_id.clone(),
+            QuarantineBoot::new(
+                &observation.startup_id,
+                observation.started_at(),
+                self.entries.values().map(|(_, entry)| entry),
+            ),
+        ))
+    }
+
     pub(super) async fn persist(&self, host: &RuntimeHost) {
-        let Some(observation) = &self.boot else {
-            return;
-        };
-        let run_dir = host.config().run_dir();
-        let boot = QuarantineBoot::new(
-            &observation.startup_id,
-            observation.started_at(),
-            self.entries.values().map(|(_, entry)| entry),
-        );
-        if !matches!(
-            tokio::task::spawn_blocking(move || persist_quarantine_boot(&run_dir, boot)).await,
-            Ok(Ok(()))
-        ) {
-            tracing::warn!(startup_id = %observation.startup_id, "could not persist agent quarantine report");
-        }
+        persist_quarantine_snapshot(host, self.snapshot_boot()).await;
+    }
+}
+
+async fn persist_quarantine_snapshot(
+    host: &RuntimeHost,
+    snapshot: Option<(String, QuarantineBoot)>,
+) {
+    let Some((startup_id, boot)) = snapshot else {
+        return;
+    };
+    let run_dir = host.config().run_dir();
+    if !matches!(
+        tokio::task::spawn_blocking(move || persist_quarantine_boot(&run_dir, boot)).await,
+        Ok(Ok(()))
+    ) {
+        tracing::warn!(startup_id = %startup_id, "could not persist agent quarantine report");
     }
 }
 
@@ -350,10 +364,14 @@ impl RuntimeHost {
                         "explicit quarantine retry hit an un-isolatable post-commit hard failure; closing host admission and draining"
                     );
                     if let Err(shutdown_error) = self.shutdown().await {
+                        let descriptor =
+                            crate::runtime_error::describe_runtime_error(&shutdown_error);
                         tracing::error!(
                             agent_id,
                             incarnation,
-                            error = %crate::runtime_error::describe_runtime_error(&shutdown_error).operator_message,
+                            domain = ?descriptor.domain,
+                            code = %descriptor.code,
+                            retryable = descriptor.retryable,
                             "host drain after explicit quarantine retry hard failure reported an error"
                         );
                     }
@@ -477,18 +495,14 @@ impl RuntimeHost {
                         tracing::error!(
                             startup_id = %observation.startup_id,
                             %agent_id,
+                            domain = ?descriptor.domain,
                             code = %descriptor.code,
-                            error = %descriptor.operator_message,
-                            "default agent activation failed after bootstrap serve bind"
+                            retryable = descriptor.retryable,
+                            disposition = "hard_failure",
+                            "default agent activation failed with un-isolated hard error after bootstrap serve bind; closing host admission and draining"
                         );
                         host.publish_quarantine_report().await;
-                        if error.chain().any(|source| {
-                            source
-                                .downcast_ref::<crate::runtime::state_mutation::committed_publication::CommittedPublicationRequiresPreparation>()
-                                .is_some()
-                        }) {
-                            let _ = host.shutdown().await;
-                        }
+                        let _ = host.shutdown().await;
                     }
                 }
             }
@@ -604,24 +618,28 @@ impl RuntimeHost {
     ) -> Result<()> {
         match bootstrap_result {
             Ok(()) => {
-                let mut registry = self.inner.runtimes.write().await;
-                if matches!(
-                    registry.quarantines.entry(agent_id, incarnation),
-                    Some((_, reason)) if reason.requires_explicit_retry()
-                ) {
-                    let entry = registry
-                        .agents
-                        .get_mut(agent_id)
-                        .filter(|entry| entry.runtime.same_instance(runtime))
-                        .ok_or_else(|| anyhow::anyhow!("quarantine retry runtime was replaced"))?;
-                    entry.quarantine_retry_pending = false;
-                }
-                if registry
-                    .quarantines
-                    .clear_after_bootstrap(agent_id, incarnation)
-                {
-                    registry.quarantines.persist(self).await;
-                }
+                let snapshot = {
+                    let mut registry = self.inner.runtimes.write().await;
+                    if matches!(
+                        registry.quarantines.entry(agent_id, incarnation),
+                        Some((_, reason)) if reason.requires_explicit_retry()
+                    ) {
+                        let entry = registry
+                            .agents
+                            .get_mut(agent_id)
+                            .filter(|entry| entry.runtime.same_instance(runtime))
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("quarantine retry runtime was replaced")
+                            })?;
+                        entry.quarantine_retry_pending = false;
+                    }
+                    registry
+                        .quarantines
+                        .clear_after_bootstrap(agent_id, incarnation)
+                        .then(|| registry.quarantines.snapshot_boot())
+                        .flatten()
+                };
+                persist_quarantine_snapshot(self, snapshot).await;
                 Ok(())
             }
             Err(error) => {
@@ -639,7 +657,7 @@ impl RuntimeHost {
                 }
                 match claim.kind {
                     crate::runtime::AgentStartupQuarantineKind::PreCommitMissingStart => {
-                        let failure = {
+                        let (failure, snapshot) = {
                             let mut registry = self.inner.runtimes.write().await;
                             let generation = registry.next_generation.saturating_sub(1);
                             let failure = registry.quarantines.record(
@@ -651,9 +669,10 @@ impl RuntimeHost {
                                 None,
                                 tokio::time::Instant::now(),
                             );
-                            registry.quarantines.persist(self).await;
-                            failure
+                            let snapshot = registry.quarantines.snapshot_boot();
+                            (failure, snapshot)
                         };
+                        persist_quarantine_snapshot(self, snapshot).await;
                         tracing::warn!(
                             agent_id,
                             incarnation,
@@ -682,16 +701,18 @@ impl RuntimeHost {
     }
 
     /// Observe a startup recovery candidate whose bootstrap wait timed out
-    /// (#5593). If the background bootstrap subsequently reports a post-commit
-    /// isolation claim, upgrade the timeout entry to
-    /// `CommittedPublicationRequiresPreparation` and complete full incarnation
-    /// fencing in a host-owned task; if it reports an un-isolatable post-commit
-    /// hard failure, stop host admission and drain.
+    /// (#5593). If the background bootstrap subsequently reports a certified
+    /// local quarantine claim (pre-commit or post-commit), upgrade the timeout
+    /// entry and complete full incarnation fencing in a host-owned task; if it
+    /// reports ANY un-isolated hard failure, stop host admission and drain so
+    /// the host never fails open on a stuck timeout entry.
     pub(super) fn spawn_post_timeout_bootstrap_observer(
         &self,
         runtime: crate::runtime::RuntimeHandle,
         agent_id: String,
         incarnation: u64,
+        fencing_gate: Option<Arc<tokio::sync::RwLock<()>>>,
+        stop_admitting: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) {
         let host = self.clone();
         tokio::spawn(
@@ -699,19 +720,21 @@ impl RuntimeHost {
                 let bootstrap_result = runtime.wait_for_bootstrap().await;
                 match bootstrap_result {
                     Ok(()) => {
-                        let mut registry = host.inner.runtimes.write().await;
-                        if matches!(
-                            registry.quarantines.entry(&agent_id, incarnation),
-                            Some((
-                                QuarantineStage::StartupRecovery,
-                                QuarantineReason::StartupRecoveryTimeout
-                            ))
-                        ) && registry
-                            .quarantines
-                            .clear_after_bootstrap(&agent_id, incarnation)
-                        {
-                            registry.quarantines.persist(&host).await;
-                        }
+                        let snapshot = {
+                            let mut registry = host.inner.runtimes.write().await;
+                            (matches!(
+                                registry.quarantines.entry(&agent_id, incarnation),
+                                Some((
+                                    QuarantineStage::StartupRecovery,
+                                    QuarantineReason::StartupRecoveryTimeout
+                                ))
+                            ) && registry
+                                .quarantines
+                                .clear_after_bootstrap(&agent_id, incarnation))
+                            .then(|| registry.quarantines.snapshot_boot())
+                            .flatten()
+                        };
+                        persist_quarantine_snapshot(&host, snapshot).await;
                     }
                     Err(error) => {
                         let settled = host
@@ -720,26 +743,40 @@ impl RuntimeHost {
                                 &agent_id,
                                 incarnation,
                                 Err(error),
-                                None,
-                                None,
+                                fencing_gate.as_ref(),
+                                stop_admitting.as_ref(),
                             )
                             .await;
                         if let Err(hard_error) = settled {
-                            if hard_error.downcast_ref::<AgentQuarantined>().is_none()
-                                && hard_error.chain().any(|source| {
-                                    source
-                                        .downcast_ref::<crate::runtime::state_mutation::committed_publication::CommittedPublicationRequiresPreparation>()
-                                        .is_some()
-                                })
+                            if hard_error.downcast_ref::<AgentQuarantined>().is_some() {
+                                return;
+                            }
+                            if hard_error
+                                .downcast_ref::<super::RuntimeAdmissionClosed>()
+                                .is_some()
                             {
-                                tracing::error!(
+                                tracing::debug!(
                                     agent_id = %agent_id,
                                     incarnation,
-                                    disposition = "hard_failure",
-                                    "timed-out startup bootstrap later hit an un-isolatable post-commit hard failure; closing host admission and draining"
+                                    "timed-out startup bootstrap observer stopped during shutdown"
                                 );
-                                let _ = host.shutdown().await;
+                                return;
                             }
+                            if let Some(stop) = stop_admitting.as_ref() {
+                                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let descriptor =
+                                crate::runtime_error::describe_runtime_error(&hard_error);
+                            tracing::error!(
+                                agent_id = %agent_id,
+                                incarnation,
+                                domain = ?descriptor.domain,
+                                code = %descriptor.code,
+                                retryable = descriptor.retryable,
+                                disposition = "hard_failure",
+                                "timed-out startup bootstrap later hit an un-isolated hard failure; closing host admission and draining"
+                            );
+                            let _ = host.shutdown().await;
                         }
                     }
                 }
@@ -752,10 +789,10 @@ impl RuntimeHost {
     /// background tasks, timers, scheduling, wakes, and delivery) before
     /// returning `Err(AgentQuarantined)` to the startup coordinator (#5593).
     ///
-    /// Runs the fencing drain in a host-owned task so external cancellation
-    /// cannot leave fencing half-completed. When `fencing_gate` is provided,
-    /// holds the write lock for the full fencing duration so the startup
-    /// coordinator admits no further candidates until fencing finishes.
+    /// Runs the fencing drain (including holding `fencing_gate` write access
+    /// and flipping `stop_admitting` on failure) in a host-owned task so
+    /// external cancellation cannot release the admission fence early or leave
+    /// fencing half-completed.
     ///
     /// If fencing cannot prove complete retirement and owner isolation, any
     /// pre-existing quarantine entry is preserved (or an optimistic entry is
@@ -769,18 +806,20 @@ impl RuntimeHost {
         fencing_gate: Option<&Arc<tokio::sync::RwLock<()>>>,
         stop_admitting: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<()> {
-        let _fencing_admission_guard = match fencing_gate {
-            Some(gate) => Some(gate.write().await),
-            None => None,
-        };
         let host = self.clone();
         let runtime = runtime.clone();
         let agent_id_owned = agent_id.to_owned();
+        let fencing_gate = fencing_gate.cloned();
         let stop_admitting = stop_admitting.cloned();
         // Run fencing in a host-owned task so dropping the caller future
-        // cannot interrupt registry cleanup, task join, or owner fencing.
+        // cannot release the fencing write lock early or interrupt registry
+        // cleanup, task join, or owner fencing.
         let result = tokio::spawn(
             async move {
+                let _fencing_admission_guard = match fencing_gate {
+                    Some(gate) => Some(gate.write_owned().await),
+                    None => None,
+                };
                 let agent_id = agent_id_owned.as_str();
                 let owner_epoch = runtime.instance_owner_epoch();
                 let (previous_entry, failure, generation, removed_entry, draining_exit) = {
@@ -933,12 +972,15 @@ impl RuntimeHost {
 
                 match fencing_result {
                     Ok(()) => {
-                        let mut registry = host.inner.runtimes.write().await;
-                        if registry.phase == super::HostRuntimePhase::Open {
-                            registry.unloading_mutations.remove(&generation);
-                            registry.unloading_exits.remove(&generation);
-                        }
-                        registry.quarantines.persist(&host).await;
+                        let snapshot = {
+                            let mut registry = host.inner.runtimes.write().await;
+                            if registry.phase == super::HostRuntimePhase::Open {
+                                registry.unloading_mutations.remove(&generation);
+                                registry.unloading_exits.remove(&generation);
+                            }
+                            registry.quarantines.snapshot_boot()
+                        };
+                        persist_quarantine_snapshot(&host, snapshot).await;
                         let domains = summary.domains_csv();
                         tracing::warn!(
                             agent_id,
@@ -959,7 +1001,7 @@ impl RuntimeHost {
                         if let Some(stop) = stop_admitting.as_ref() {
                             stop.store(true, std::sync::atomic::Ordering::SeqCst);
                         }
-                        {
+                        let snapshot = {
                             let mut registry = host.inner.runtimes.write().await;
                             registry.quarantines.restore_raw_entry(
                                 agent_id,
@@ -971,8 +1013,9 @@ impl RuntimeHost {
                                 registry.unloading_mutations.remove(&generation);
                                 registry.unloading_exits.remove(&generation);
                             }
-                            registry.quarantines.persist(&host).await;
-                        }
+                            registry.quarantines.snapshot_boot()
+                        };
+                        persist_quarantine_snapshot(&host, snapshot).await;
                         let domains = summary.domains_csv();
                         let hard_error = summary.into_fencing_hard_error();
                         tracing::error!(
@@ -1014,7 +1057,7 @@ impl RuntimeHost {
         agent_id: &str,
         incarnation: u64,
     ) -> AgentQuarantined {
-        let failure = {
+        let (failure, snapshot) = {
             let mut registry = self.inner.runtimes.write().await;
             let generation = registry.next_generation.saturating_sub(1);
             let failure = registry.quarantines.record(
@@ -1026,9 +1069,10 @@ impl RuntimeHost {
                 None,
                 tokio::time::Instant::now(),
             );
-            registry.quarantines.persist(self).await;
-            failure
+            let snapshot = registry.quarantines.snapshot_boot();
+            (failure, snapshot)
         };
+        persist_quarantine_snapshot(self, snapshot).await;
         tracing::warn!(
             agent_id,
             incarnation,

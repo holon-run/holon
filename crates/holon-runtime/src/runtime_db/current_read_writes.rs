@@ -764,30 +764,40 @@ impl CommittedCurrentWrites {
         if event.current_record().is_some() {
             return Ok(());
         }
+        ensure!(
+            !address_was_pruned(tx, CurrentFamily::Event, &event.id)?,
+            "committed Event address was pruned during Current rebuild qualification"
+        );
         let row: Option<(String, String, Option<i64>, Option<i64>)> = tx
             .query_row(CurrentFamily::Event.sql(), params![&event.id], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
             .optional()?;
-        let Some((agent_id, _data_json, incarnation, revision)) = row else {
+        let Some((agent_id, data_json, incarnation, revision)) = row else {
             anyhow::bail!("committed Event row missing during Current rebuild qualification");
         };
         let incarnation = incarnation.and_then(|value| u64::try_from(value).ok());
         let revision = revision.filter(|&rev| rev > 0);
+        let current_rev = current_revision(tx, scope)?;
         ensure!(
             agent_id == scope.agent_id
                 && incarnation == Some(scope.identity_incarnation)
-                && revision.is_some(),
+                && revision.is_some_and(|rev| rev <= current_rev),
             "committed Event row scope or qualification revision mismatch during rebuild"
         );
+        validate_canonical_payload(&**event, &data_json)?;
         let owned = Arc::new(OwnedCurrentRecord {
-            record: CurrentRecord::Event(event.clone()),
+            record: CurrentRecord::Event(event.body_ack()),
             revision,
             scope: scope.clone(),
             ledger: ledger.clone(),
         });
         event.set_current_record(Some(CommittedEventRead(owned)));
         Ok(())
+    }
+
+    pub(crate) fn has_event_address(&self, id: &str) -> bool {
+        self.outcome(CurrentFamily::Event, id).is_some()
     }
 
     pub(crate) fn qualify_notification(
