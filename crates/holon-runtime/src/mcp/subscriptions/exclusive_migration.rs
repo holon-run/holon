@@ -562,7 +562,9 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
     };
 
     //    (e) Reconcile & check any pre-existing StopUnconfirmed BEFORE stopping
-    //        old Collect (matches rollback preflight ordering).
+    //        old Collect (matches rollback preflight ordering). Reconciles both
+    //        StandardPush (server_host) and legacy Collect (source_host) slots
+    //        non-destructively.
     if host
         .inner
         .mcp_host
@@ -579,6 +581,18 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
                 stop_timeout,
             )
             .await;
+    }
+    if host
+        .inner
+        .mcp_host
+        .exclusive_coordinator
+        .is_stop_unconfirmed(&verified.exclusive_host_key)
+    {
+        if let Some(manager) = host.inner.mcp_host.exclusive.existing_manager() {
+            manager
+                .reconcile_host_stop(&verified.exclusive_host_key)
+                .await;
+        }
     }
     if host
         .inner
@@ -886,6 +900,16 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
             .exclusive_coordinator
             .is_stop_unconfirmed(key)
         {
+            if let Some(ref manager) = existing_manager {
+                manager.reconcile_host_stop(key).await;
+            }
+        }
+        if host
+            .inner
+            .mcp_host
+            .exclusive_coordinator
+            .is_stop_unconfirmed(key)
+        {
             return Err(McpHostError::SourceConflict(
                 "standard push stop is unconfirmed; refusing to start legacy collect rollback"
                     .into(),
@@ -955,6 +979,20 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                 &sub_cfg.event_name,
                 &sub_cfg.arguments,
             )?;
+            match super::exclusive_dispatch::check_agent_alive(host, &binding.spec.owner_agent_id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(McpHostError::GrantDenied(format!(
+                        "owner agent '{}' for binding '{}' is not active",
+                        binding.spec.owner_agent_id, binding.spec.binding_id
+                    )));
+                }
+                Err(()) => {
+                    return Err(McpHostError::SourceUnavailable(
+                        "subscription authorization check unavailable".into(),
+                    ));
+                }
+            }
             let legacy_delivery = if descriptor_supports_mode(&descriptor.delivery, "poll")
                 && resolved_grant.allows_delivery("poll")
             {
@@ -994,12 +1032,22 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                     ));
                 }
             }
+            let compat = source_host::installation_compatibility_digest(
+                &installation,
+                &serde_json::Map::new(),
+            );
+            host.inner
+                .mcp_host
+                .exclusive
+                .check_host_compatibility(host, &validated, &compat)
+                .await
+                .map_err(map_source_host_error)?;
             resolved_push_targets.push((binding, sub_cfg, legacy_delivery, validated));
         }
 
         // Validate previously-converted unattached legacy targets too, including
-        // grant/delivery-mode compatibility and strict exclusive_host_key
-        // identity match (idempotent re-entry).
+        // grant/delivery-mode compatibility, owner liveness, host compatibility,
+        // and strict exclusive_host_key identity match (idempotent re-entry).
         for (binding, sub_cfg) in unattached_collect_targets {
             let descriptor = find_event_descriptor(&mut client, &sub_cfg.event_name).await?;
             let known_exclusive =
@@ -1018,6 +1066,20 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                 &sub_cfg.event_name,
                 &sub_cfg.arguments,
             )?;
+            match super::exclusive_dispatch::check_agent_alive(host, &binding.spec.owner_agent_id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(McpHostError::GrantDenied(format!(
+                        "owner agent '{}' for binding '{}' is not active",
+                        binding.spec.owner_agent_id, binding.spec.binding_id
+                    )));
+                }
+                Err(()) => {
+                    return Err(McpHostError::SourceUnavailable(
+                        "subscription authorization check unavailable".into(),
+                    ));
+                }
+            }
             let delivery_ok = descriptor_supports_mode(&descriptor.delivery, &sub_cfg.delivery_mode)
                 && resolved_grant.allows_delivery(&sub_cfg.delivery_mode);
             if !delivery_ok {
@@ -1047,6 +1109,16 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                     ));
                 }
             }
+            let compat = source_host::installation_compatibility_digest(
+                &installation,
+                &serde_json::Map::new(),
+            );
+            host.inner
+                .mcp_host
+                .exclusive
+                .check_host_compatibility(host, &validated, &compat)
+                .await
+                .map_err(map_source_host_error)?;
             resolved_reattach_targets.push((binding, sub_cfg, validated));
         }
         Ok(())
@@ -1133,7 +1205,7 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                         _ = bg_shutdown.cancelled() => return,
                         confirmed = bg_server_host.wait_stopping_keys_confirmed(
                             &pending_instance_keys,
-                            std::time::Duration::from_secs(5),
+                            stop_timeout,
                         ) => {
                             if confirmed {
                                 break;
@@ -1142,7 +1214,9 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                     }
                 }
                 for (key, gen) in marked_keys {
-                    let _ = bg_coordinator.confirm_unconfirmed_stop(&key, gen);
+                    let _ = bg_coordinator
+                        .wait_until_confirmable_and_confirm(&key, gen, &bg_shutdown)
+                        .await;
                 }
             });
         }
@@ -1169,6 +1243,16 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                     stop_timeout,
                 )
                 .await;
+        }
+        if host
+            .inner
+            .mcp_host
+            .exclusive_coordinator
+            .is_stop_unconfirmed(key)
+        {
+            if let Some(ref manager) = existing_manager {
+                manager.reconcile_host_stop(key).await;
+            }
         }
         if host
             .inner

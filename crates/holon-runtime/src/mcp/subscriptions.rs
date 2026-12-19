@@ -969,18 +969,17 @@ pub(crate) async fn restart_connector_subscriptions_locked(
             stopped += 1;
         }
     }
+    let stop_confirm_timeout = host
+        .inner
+        .mcp_host
+        .server_host
+        .tuning()
+        .stop_confirm_timeout;
     let (stop_confirmed, pending_instance_keys) = host
         .inner
         .mcp_host
         .server_host
-        .evict_connector_confirmed_with_pending(
-            connector_id,
-            host.inner
-                .mcp_host
-                .server_host
-                .tuning()
-                .stop_confirm_timeout,
-        )
+        .evict_connector_confirmed_with_pending(connector_id, stop_confirm_timeout)
         .await;
 
     let bindings = host
@@ -1042,7 +1041,7 @@ pub(crate) async fn restart_connector_subscriptions_locked(
                         _ = bg_shutdown.cancelled() => return,
                         confirmed = bg_server_host.wait_stopping_keys_confirmed(
                             &pending_instance_keys,
-                            std::time::Duration::from_secs(5),
+                            stop_confirm_timeout,
                         ) => {
                             if confirmed {
                                 break;
@@ -1051,12 +1050,94 @@ pub(crate) async fn restart_connector_subscriptions_locked(
                     }
                 }
                 for (host_key, gen) in unconfirmed_keys {
-                    let _ = bg_coord.confirm_unconfirmed_stop(&host_key, gen);
+                    let _ = bg_coord
+                        .wait_until_confirmable_and_confirm(&host_key, gen, &bg_shutdown)
+                        .await;
                 }
             });
         }
         return Err(McpHostError::SourceConflict(format!(
             "failed to confirm stop for connector '{connector_id}'; refusing to restart subscriptions"
+        )));
+    }
+
+    // R4-B2: Even when no live McpServerHost instances were pending eviction,
+    // reconcile and enforce any pre-existing `StopUnconfirmed` exclusive slot
+    // before spawning replacement workers (aligned with migration & rollback).
+    let mut exclusive_push_host_keys = std::collections::BTreeSet::new();
+    for binding in &bindings {
+        if let Ok(parsed) =
+            serde_json::from_value::<PersistedMcpSubscriptionConfig>(binding.spec.config.clone())
+        {
+            if parsed.connector_id == connector_id && parsed.is_exclusive_push() {
+                if let Some(ref meta) = parsed.exclusive {
+                    if let Ok(host_key) =
+                        exclusive_migration::parse_host_key_for_stop(&meta.exclusive_host_key)
+                    {
+                        exclusive_push_host_keys.insert(host_key);
+                    }
+                }
+            }
+        }
+    }
+    let mut unresolved_stop_keys = Vec::new();
+    for host_key in &exclusive_push_host_keys {
+        if host
+            .inner
+            .mcp_host
+            .exclusive_coordinator
+            .is_stop_unconfirmed(host_key)
+        {
+            let _ = host
+                .inner
+                .mcp_host
+                .server_host
+                .reconcile_exclusive_stop_unconfirmed(
+                    &host.inner.mcp_host.exclusive_coordinator,
+                    host_key,
+                    stop_confirm_timeout,
+                )
+                .await;
+        }
+        if host
+            .inner
+            .mcp_host
+            .exclusive_coordinator
+            .is_stop_unconfirmed(host_key)
+        {
+            if let Some(manager) = host.inner.mcp_host.exclusive.existing_manager() {
+                manager.reconcile_host_stop(host_key).await;
+            }
+        }
+        if host
+            .inner
+            .mcp_host
+            .exclusive_coordinator
+            .is_stop_unconfirmed(host_key)
+        {
+            unresolved_stop_keys.push(host_key.clone());
+        }
+    }
+    if !unresolved_stop_keys.is_empty() {
+        for binding in &bindings {
+            if let Ok(parsed) = serde_json::from_value::<PersistedMcpSubscriptionConfig>(
+                binding.spec.config.clone(),
+            ) {
+                if parsed.connector_id == connector_id && parsed.is_exclusive_push() {
+                    record_health_degraded(
+                        host,
+                        &binding.spec.owner_agent_id,
+                        &binding.spec.binding_id,
+                        binding.generation,
+                        "previous exclusive collector stop is unconfirmed; refusing to restart connector subscription",
+                        Some(McpSubscriptionFailureKind::UpstreamConflict),
+                    )
+                    .await;
+                }
+            }
+        }
+        return Err(McpHostError::SourceConflict(format!(
+            "previous exclusive collector stop is unconfirmed for connector '{connector_id}'; refusing to restart subscriptions"
         )));
     }
 

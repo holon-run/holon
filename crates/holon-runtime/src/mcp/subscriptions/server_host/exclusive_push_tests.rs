@@ -1190,3 +1190,87 @@ async fn persist_exclusive_push_admission_if_allowed_rejects_concurrent_revocati
     host.shutdown_mcp_host().await;
     drop(tmp);
 }
+
+#[tokio::test]
+async fn restart_connector_refuses_when_exclusive_slot_is_stop_unconfirmed_without_pending_instances(
+) {
+    let tmp = TempDir::new().unwrap();
+    write_config(
+        tmp.path(),
+        push_test_connectors("tg-r4", "telegram.bot.updates"),
+    );
+    let host = build_host(tmp.path());
+
+    let host_key =
+        ExclusiveHostKey::from_verified_parts("telegram-mcp", "127.0.0.1:9", "telegram_bot", "44")
+            .unwrap();
+    let binding = insert_persisted_binding(
+        &host,
+        "default",
+        "tg-r4",
+        "telegram.bot.updates",
+        "push",
+        Map::new(),
+        None,
+    )
+    .await;
+    // Update the persisted binding with StandardPush exclusive metadata.
+    let mut sub_cfg: PersistedMcpSubscriptionConfig =
+        serde_json::from_value(binding.spec.config.clone()).unwrap();
+    sub_cfg.exclusive = Some(PersistedExclusiveSubscriptionMetadata {
+        exclusive_host_key: host_key.as_str().to_owned(),
+        stream_key: "stream:v1:telegram-mcp:127.0.0.1%3A9:telegram_bot:44:updates".to_owned(),
+        trusted_provider_id: "telegram-mcp".to_owned(),
+        recovery_mode: "offset".to_owned(),
+        intake_scope_digest: "d".to_owned(),
+        collection_path: Some(ExclusiveCollectionPath::StandardPush),
+        pre_migration_poll_interval_secs: None,
+    });
+    let val = serde_json::to_value(&sub_cfg).unwrap();
+    let bid = binding.spec.binding_id.clone();
+    let gen = binding.generation;
+    host.with_inbox(move |store| {
+        let scope = holon_inbox::BindingScope {
+            owner_agent_id: "default",
+            binding_id: &bid,
+            generation: gen,
+        };
+        store.update_mcp_subscription_config_in_place(
+            scope,
+            &val,
+            false,
+            false,
+            BindingStatus::Active,
+            chrono::Utc::now(),
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Put coordinator into StopUnconfirmed with NO pending McpServerHost instances
+    // (so `evict_connector_confirmed_with_pending` returns `(true, [])`).
+    let coord = host.mcp_exclusive_coordinator();
+    let lease = coord.acquire_legacy_collect(&host_key).unwrap();
+    let lease_gen = lease.generation();
+    lease.mark_stop_unconfirmed();
+
+    let err = host
+        .mcp_restart_connector_sessions("tg-r4")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::mcp::McpHostError::SourceConflict(_)),
+        "restart must refuse with SourceConflict when StopUnconfirmed persists: {err:?}"
+    );
+    let after = get_binding(&host, "default", &binding.spec.binding_id).await;
+    assert_eq!(after.spec.status, BindingStatus::Degraded);
+    assert!(
+        host.inner.mcp_host.workers.lock().unwrap().is_empty(),
+        "restart must NOT spawn replacement workers while StopUnconfirmed"
+    );
+
+    assert!(coord.confirm_unconfirmed_stop(&host_key, lease_gen));
+    host.shutdown_mcp_host().await;
+    drop(tmp);
+}

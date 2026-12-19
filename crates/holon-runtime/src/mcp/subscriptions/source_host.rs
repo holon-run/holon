@@ -933,6 +933,20 @@ impl ExclusiveSourceHostManager {
         peers.into_iter().collect()
     }
 
+    /// Non-destructively reconcile any previously unconfirmed legacy Collect
+    /// stop on `host_key` without disturbing an active host slot.
+    pub async fn reconcile_host_stop(&self, host_key: &ExclusiveHostKey) {
+        let Some(host_arc) = self.get_host_slot(host_key) else {
+            return;
+        };
+        let mut slot = host_arc.lock().await;
+        self.reconcile_unconfirmed_stop(&mut slot).await;
+        if matches!(*slot, HostSlot::Empty) {
+            drop(slot);
+            self.prune_if_unused(host_key, &host_arc);
+        }
+    }
+
     /// Explicitly stop and confirm exit of an active legacy Collect Source Host
     /// (for example during an isolated Collect -> Push migration), releasing
     /// the shared exclusive lease only when stop is confirmed.
@@ -1305,7 +1319,7 @@ impl ExclusiveSourceHostManager {
                                                 old_host.collect_lease.generation();
                                             let pending_loops =
                                                 stop_res.pending_loop.into_iter().collect();
-                                            let _ = self
+                                            let confirmed = self
                                                 .stop_connection_in_slot(
                                                     &mut slot,
                                                     old_host.connection,
@@ -1317,7 +1331,11 @@ impl ExclusiveSourceHostManager {
                                                     stop_res.fence_failed,
                                                 )
                                                 .await;
-                                            old_host.collect_lease.mark_stop_unconfirmed();
+                                            if !confirmed {
+                                                old_host.collect_lease.mark_stop_unconfirmed();
+                                            } else {
+                                                old_host.collect_lease.release_confirmed();
+                                            }
                                         }
                                         return Err(SourceHostError::StopConfirmationFailed);
                                     }
@@ -2989,7 +3007,7 @@ impl ExclusiveSourceHostManager {
                 unconfirmed.connection_stop_confirmed = true;
                 unconfirmed.connection = None;
                 unconfirmed.pending_loops.retain(|h| !h.is_finished());
-                if unconfirmed.pending_loops.is_empty() && !unconfirmed.fence_failed {
+                if unconfirmed.pending_loops.is_empty() {
                     *slot = HostSlot::Empty;
                     true
                 } else {

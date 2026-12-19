@@ -310,3 +310,52 @@ fn distinct_bots_or_environments_do_not_conflict() {
     assert!(g2.release_confirmed());
     assert!(g3.release_confirmed());
 }
+
+#[tokio::test]
+async fn wait_until_confirmable_and_confirm_waits_for_surviving_push_holders_before_clearing() {
+    let coord = ExclusiveCollectorCoordinator::new();
+    let bot = host_key("telegram-mcp", "api.telegram.org", "telegram_bot", "555555");
+    let k1 = instance_key("tg-r4b1", 9);
+
+    let h1 = coord.acquire_standard_push(&bot, &k1).unwrap();
+    let h2 = coord.acquire_standard_push(&bot, &k1).unwrap();
+    assert_eq!(h1.generation(), 1);
+
+    // Marking StopUnconfirmed while 2 holders are active increments
+    // `unconfirmed_exits` without clearing holders.
+    assert!(coord.mark_stop_unconfirmed(&bot, 1, ExclusiveCollectorMode::StandardPush, None));
+    assert!(coord.is_stop_unconfirmed(&bot));
+
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let waiter_coord = coord.clone();
+    let waiter_bot = bot.clone();
+    let waiter_shutdown = shutdown.clone();
+    let waiter = tokio::spawn(async move {
+        waiter_coord
+            .wait_until_confirmable_and_confirm(&waiter_bot, 1, &waiter_shutdown)
+            .await
+    });
+
+    // While h1 and h2 are still alive, waiter MUST NOT resolve prematurely.
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert!(!waiter.is_finished());
+
+    // Dropping h1 leaves h2 alive -> waiter STILL waits.
+    assert!(!h1.release_confirmed());
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert!(!waiter.is_finished());
+
+    // Dropping final holder h2 transitions StandardPush -> StopUnconfirmed ->
+    // wakes waiter -> atomically confirms and clears to Vacant!
+    assert!(!h2.release_confirmed());
+    let confirmed = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("waiter must wake and confirm once final holder exits")
+        .unwrap();
+    assert!(confirmed);
+    assert!(!coord.is_stop_unconfirmed(&bot));
+
+    let next = coord.acquire_legacy_collect(&bot).unwrap();
+    assert_eq!(next.generation(), 2);
+    next.release_confirmed();
+}

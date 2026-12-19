@@ -147,6 +147,7 @@ impl SlotEntry {
 #[derive(Clone, Default)]
 pub struct ExclusiveCollectorCoordinator {
     slots: Arc<Mutex<HashMap<ExclusiveHostKey, SlotEntry>>>,
+    slot_changed: Arc<tokio::sync::Notify>,
 }
 
 impl ExclusiveCollectorCoordinator {
@@ -442,19 +443,85 @@ impl ExclusiveCollectorCoordinator {
         host_key: &ExclusiveHostKey,
         expected_generation: u64,
     ) -> bool {
-        let fence = self.commit_fence_for(host_key);
-        let _fence_guard = fence.lock().unwrap();
-        let mut slots = self.slots.lock().unwrap();
-        if let Some(entry) = slots.get_mut(host_key) {
-            if matches!(
-                entry.state,
-                SlotState::StopUnconfirmed { generation, .. } if generation == expected_generation
-            ) {
-                entry.state = SlotState::Vacant;
-                return true;
+        let cleared = {
+            let fence = self.commit_fence_for(host_key);
+            let _fence_guard = fence.lock().unwrap();
+            let mut slots = self.slots.lock().unwrap();
+            if let Some(entry) = slots.get_mut(host_key) {
+                if matches!(
+                    entry.state,
+                    SlotState::StopUnconfirmed { generation, .. } if generation == expected_generation
+                ) {
+                    entry.state = SlotState::Vacant;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.slot_changed.notify_waiters();
+        }
+        cleared
+    }
+
+    /// Wait until `host_key` at `expected_generation` has no surviving
+    /// `StandardPush` holders and transitions to `StopUnconfirmed`, then
+    /// atomically confirm and clear it back to `Vacant`. Exits cleanly if
+    /// `shutdown` fires or the slot has already been cleared/superseded.
+    pub async fn wait_until_confirmable_and_confirm(
+        &self,
+        host_key: &ExclusiveHostKey,
+        expected_generation: u64,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        loop {
+            let notified = self.slot_changed.notified();
+            let fence = self.commit_fence_for(host_key);
+            let outcome = {
+                let _fence_guard = fence.lock().unwrap();
+                let mut slots = self.slots.lock().unwrap();
+                match slots.get_mut(host_key) {
+                    Some(entry) => match &entry.state {
+                        SlotState::StopUnconfirmed { generation, .. }
+                            if *generation == expected_generation =>
+                        {
+                            entry.state = SlotState::Vacant;
+                            Some(true)
+                        }
+                        SlotState::StandardPush {
+                            generation,
+                            holders,
+                            unconfirmed_exits,
+                            ..
+                        } if *generation == expected_generation
+                            && *holders > 0
+                            && *unconfirmed_exits > 0 =>
+                        {
+                            None
+                        }
+                        _ => Some(false),
+                    },
+                    None => Some(false),
+                }
+            };
+            match outcome {
+                Some(cleared) => {
+                    if cleared {
+                        self.slot_changed.notify_waiters();
+                    }
+                    return cleared;
+                }
+                None => {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return false,
+                        _ = notified => {}
+                    }
+                }
             }
         }
-        false
     }
 
     /// Automatically confirm any `StopUnconfirmed` StandardPush slot bound to
@@ -619,42 +686,47 @@ impl ExclusiveCollectorCoordinator {
         generation: u64,
         stop_confirmed: bool,
     ) -> bool {
-        let fence = self.commit_fence_for(host_key);
-        let _fence_guard = fence.lock().unwrap();
-        let mut slots = self.slots.lock().unwrap();
-        let Some(entry) = slots.get_mut(host_key) else {
-            return false;
-        };
-        let became_vacant = match &mut entry.state {
-            SlotState::StandardPush {
-                generation: g,
-                lease_token,
-                instance_key,
-                holders,
-                unconfirmed_exits,
-            } if *g == generation => {
-                if !stop_confirmed {
-                    *lease_token = Uuid::new_v4().simple().to_string();
-                    *unconfirmed_exits = unconfirmed_exits.saturating_add(1);
+        let (became_vacant, transitioned_to_terminal) = {
+            let fence = self.commit_fence_for(host_key);
+            let _fence_guard = fence.lock().unwrap();
+            let mut slots = self.slots.lock().unwrap();
+            let Some(entry) = slots.get_mut(host_key) else {
+                return false;
+            };
+            match &mut entry.state {
+                SlotState::StandardPush {
+                    generation: g,
+                    lease_token,
+                    instance_key,
+                    holders,
+                    unconfirmed_exits,
+                } if *g == generation => {
+                    if !stop_confirmed {
+                        *lease_token = Uuid::new_v4().simple().to_string();
+                        *unconfirmed_exits = unconfirmed_exits.saturating_add(1);
+                    }
+                    *holders = holders.saturating_sub(1);
+                    if *holders > 0 {
+                        (false, false)
+                    } else if *unconfirmed_exits == 0 && stop_confirmed {
+                        entry.state = SlotState::Vacant;
+                        (true, true)
+                    } else {
+                        let saved_key = instance_key.clone();
+                        entry.state = SlotState::StopUnconfirmed {
+                            generation,
+                            previous_mode: ExclusiveCollectorMode::StandardPush,
+                            instance_key: Some(saved_key),
+                        };
+                        (false, true)
+                    }
                 }
-                *holders = holders.saturating_sub(1);
-                if *holders > 0 {
-                    false
-                } else if *unconfirmed_exits == 0 && stop_confirmed {
-                    entry.state = SlotState::Vacant;
-                    true
-                } else {
-                    let saved_key = instance_key.clone();
-                    entry.state = SlotState::StopUnconfirmed {
-                        generation,
-                        previous_mode: ExclusiveCollectorMode::StandardPush,
-                        instance_key: Some(saved_key),
-                    };
-                    false
-                }
+                _ => (false, false),
             }
-            _ => false,
         };
+        if transitioned_to_terminal {
+            self.slot_changed.notify_waiters();
+        }
         became_vacant
     }
 }

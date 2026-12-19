@@ -1838,6 +1838,7 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         instances,
         bindings: vec![
             grant_tg_delivery("default", "tg-mig", &["poll", "push"]),
+            grant_tg_delivery("ghost-deleted-agent", "tg-mig", &["poll", "push"]),
             grant_tg_delivery("peer-alias-agent", "tg-peer-alias", &["poll"]),
             grant_tg_delivery("rival", "tg-push-rival", &["push"]),
         ],
@@ -2206,6 +2207,66 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         tg_push_stdio_connector(&legacy_launcher, &api_base, "cred-a", &[]),
     );
     save_persisted_config_at(&persisted_config_path(tmp.path()), &cfg_rb)?;
+
+    // 5a. R4-B3 rollback preflight: an inactive/deleted owner agent MUST be
+    //     rejected BEFORE stopping active Push workers or mutating DB!
+    let ghost_bid = "mcp:ghost-r4b3-binding".to_owned();
+    {
+        let existing_cfg = host
+            .with_inbox({
+                let bid = sub_legacy.binding_id.clone();
+                move |store| Ok(store.get_binding("default", &bid)?.unwrap().spec.config)
+            })
+            .await?;
+        let bid = ghost_bid.clone();
+        host.with_inbox(move |store| {
+            let ensured = store.ensure_mcp_subscription_binding(
+                "ghost-deleted-agent",
+                &bid,
+                holon_inbox::McpSubscriptionOptions {
+                    notify_policy: holon_inbox::NotifyPolicy::Coalesced,
+                    quiet_window_ms: 0,
+                    max_hold_ms: 0,
+                    config: existing_cfg,
+                },
+                Utc::now(),
+            )?;
+            let scope = BindingScope {
+                owner_agent_id: "ghost-deleted-agent",
+                binding_id: &bid,
+                generation: ensured.binding.generation,
+            };
+            store.set_binding_status(scope, BindingStatus::Active, Utc::now())?;
+            Ok(())
+        })
+        .await?;
+    }
+    let ghost_err = host
+        .mcp_rollback_exclusive_connector_to_collect("tg-mig")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(ghost_err, McpHostError::GrantDenied(_))
+            && ghost_err.to_string().contains("not active"),
+        "rollback preflight must reject inactive owner agent before stopping Push: {ghost_err:?}"
+    );
+    // Verify DB was NOT mutated to legacy Collect by the rejected rollback preflight!
+    let status_after_ghost = host
+        .mcp_subscription_status("default", &sub_legacy.binding_id)
+        .await?;
+    assert_eq!(
+        status_after_ghost.delivery_mode, "push",
+        "rejected rollback preflight must leave binding in push mode"
+    );
+    assert!(
+        !status_after_ghost
+            .arguments
+            .contains_key("pollIntervalSecs"),
+        "rejected rollback preflight must not restore pollIntervalSecs in DB"
+    );
+    // Remove the ghost binding so real rollback succeeds cleanly.
+    host.mcp_remove_subscription("ghost-deleted-agent", &ghost_bid)
+        .await?;
 
     let rb_report = host
         .mcp_rollback_exclusive_connector_to_collect("tg-mig")
