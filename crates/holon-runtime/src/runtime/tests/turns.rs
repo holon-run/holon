@@ -3866,9 +3866,9 @@ async fn detached_runtime_provider_request_still_exposes_agent_tools() {
     let requests = provider.requests.lock().await;
     let tool_names = requests.last().expect("provider request should exist");
     assert!(
-        tool_names.iter().any(|name| name == "CreateAgent")
+        tool_names.iter().any(|name| name == "SendAgentMessage")
             && tool_names.iter().any(|name| name == "InvokeAgent"),
-        "detached runtime should still expose agent tools to provider requests: {tool_names:?}"
+        "detached runtime should still expose model-visible agent tools to provider requests: {tool_names:?}"
     );
     assert!(!tool_names.iter().any(|name| name == "SpawnAgent"));
 }
@@ -3881,16 +3881,15 @@ async fn turn_local_compaction_rewrites_older_rounds_into_runtime_recap() {
         calls: Mutex::new(0),
         requests: Mutex::new(Vec::new()),
     });
-    let available_tools = crate::tool::ToolRegistry::new(workspace.path().to_path_buf())
-        .tool_specs_with_families()
-        .unwrap()
-        .into_iter()
-        .filter(|(family, _)| {
-            AgentProfilePreset::PublicNamed.allows_tool_capability_family(*family)
-        })
-        .filter(|(_, tool)| tool.name != crate::tool::names::X_SEARCH)
-        .map(|(_, tool)| tool)
-        .collect::<Vec<_>>();
+    let available_tools = crate::tool::dispatch::filter_model_tool_specs_for_policy(
+        crate::tool::ToolRegistry::new(workspace.path().to_path_buf())
+            .tool_specs_with_families()
+            .unwrap(),
+        |family| AgentProfilePreset::PublicNamed.allows_tool_capability_family(family),
+    )
+    .into_iter()
+    .filter(|tool| tool.name != crate::tool::names::X_SEARCH)
+    .collect::<Vec<_>>();
     let continuation_effective_budget = 1_000;
     let prompt_budget_estimated_tokens = turn::estimate_tool_specs_tokens(&available_tools)
         + turn::CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS
@@ -4216,16 +4215,15 @@ async fn turn_local_compaction_fails_fast_when_baseline_exceeds_budget() {
     let provider = Arc::new(BaselineOverBudgetProbeProvider {
         calls: Mutex::new(0),
     });
-    let available_tools = crate::tool::ToolRegistry::new(workspace.path().to_path_buf())
-        .tool_specs_with_families()
-        .unwrap()
-        .into_iter()
-        .filter(|(family, _)| {
-            AgentProfilePreset::PublicNamed.allows_tool_capability_family(*family)
-        })
-        .filter(|(_, tool)| tool.name != crate::tool::names::X_SEARCH)
-        .map(|(_, tool)| tool)
-        .collect::<Vec<_>>();
+    let available_tools = crate::tool::dispatch::filter_model_tool_specs_for_policy(
+        crate::tool::ToolRegistry::new(workspace.path().to_path_buf())
+            .tool_specs_with_families()
+            .unwrap(),
+        |family| AgentProfilePreset::PublicNamed.allows_tool_capability_family(family),
+    )
+    .into_iter()
+    .filter(|tool| tool.name != crate::tool::names::X_SEARCH)
+    .collect::<Vec<_>>();
     let continuation_effective_budget = 320;
     let prompt_budget_estimated_tokens = turn::estimate_tool_specs_tokens(&available_tools)
         + turn::CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS

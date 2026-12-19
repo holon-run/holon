@@ -878,7 +878,7 @@ mod tests {
                         .first()
                         .context("provider did not receive a prompt")?;
                     assert!(prompt.contains("Original assignment now obsolete"));
-                    assert!(prompt.contains("SwitchWorkspace"));
+                    assert!(prompt.contains("holon workspace switch"));
                     assert!(prompt.contains(&checkout.display().to_string()));
                     assert!(prompt.contains("now in your AgentHome"));
                 }
