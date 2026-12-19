@@ -14643,8 +14643,28 @@ async fn authoritative_completion_terminalizes_canonical_work_and_binds_report()
 }
 
 #[cfg(holon_lib_test_shard = "a")]
-#[tokio::test]
-async fn authoritative_completion_resumes_parent_canonically_and_writes_terminal_once() {
+#[test]
+fn authoritative_completion_resumes_parent_canonically_and_writes_terminal_once() {
+    let thread = std::thread::Builder::new()
+        .name("authoritative-completion-parent-resume".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build authoritative completion runtime")
+                .block_on(
+                    authoritative_completion_resumes_parent_canonically_and_writes_terminal_once_body(),
+                );
+        })
+        .expect("spawn authoritative completion thread");
+    if let Err(panic) = thread.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+async fn authoritative_completion_resumes_parent_canonically_and_writes_terminal_once_body() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let seed_runtime = RuntimeHandle::new(

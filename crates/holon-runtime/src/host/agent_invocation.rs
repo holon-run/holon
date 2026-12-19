@@ -72,6 +72,7 @@ impl RuntimeHost {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn finish_child_task_spawn<'a>(
         &'a self,
@@ -85,7 +86,9 @@ impl RuntimeHost {
         parent_state: AgentState,
         child_identity: AgentIdentityRecord,
     ) -> Pin<Box<impl Future<Output = Result<ChildTaskSpawn>> + Send + 'a>> {
-        // Construct the admission future outside the nested invocation poll frame.
+        // Construct each sequential phase in its own boxed future so dead
+        // temporaries from child bootstrap and input enqueue do not occupy
+        // stack space beneath deep worktree/transition commits.
         Box::pin(async move {
             let child_incarnation = child_identity.incarnation;
             if let Some(source) = original_source {
@@ -110,26 +113,14 @@ impl RuntimeHost {
                     return Err(error);
                 }
             }
-            let child_runtime = self.get_or_create_agent(&child_identity.agent_id).await?;
-            child_runtime
-                .inherit_from_parent_state(&parent_state)
+            let (child_runtime, child_turn_baseline) = self
+                .bootstrap_spawned_child_runtime(
+                    task,
+                    &model_resolution,
+                    &parent_state,
+                    &child_identity,
+                )
                 .await?;
-            if let Some(driver) = execution_driver_from_task_detail(task) {
-                let acp = !driver.is_native();
-                child_runtime.apply_execution_driver(driver).await?;
-                if let Some(model) = task
-                    .detail
-                    .as_ref()
-                    .filter(|_| acp)
-                    .and_then(|d| d["acp_model"].as_str())
-                {
-                    self.runtime_db()
-                        .set_acp_model_request(child_identity.clone(), Some(model.to_owned()))
-                        .await?;
-                }
-            }
-            apply_spawn_model_resolution(&child_runtime, &model_resolution).await?;
-            let child_turn_baseline = child_runtime.agent_state().await?.turn_index;
 
             let mut task_detail = json!({
                 "child_agent_id": child_identity.agent_id,
@@ -149,53 +140,157 @@ impl RuntimeHost {
             });
 
             if worktree {
-                let seed = if let Some(source) = original_source {
-                    parent_runtime
-                        .prepare_managed_worktree_for_original_child_spawn(&task.id, source)
-                        .await?
-                } else {
-                    parent_runtime
-                        .prepare_managed_worktree_for_task(&task.id)
-                        .await?
-                };
-                parent_runtime
-                    .persist_transcript_evidence(&TranscriptEntry::new(
-                        parent_state.id.clone(),
-                        TranscriptEntryKind::SubagentPrompt,
-                        None,
-                        None,
-                        json!({
-                            "prompt": prompt,
-                            "authority_class": authority_class,
-                            "task_id": task.id,
-                            "workspace_root": seed.worktree_path,
-                        }),
-                    ))
-                    .await?;
-                child_runtime.enter_managed_worktree(seed.clone()).await?;
-                task_detail["worktree"] = seed.task_worktree_detail();
-                if matches!(
-                    task.recovery.as_ref(),
-                    Some(
-                        crate::types::TaskRecoverySpec::ChildAgentTask {
-                            lifecycle_disposition:
-                                crate::types::AgentLifecycleDisposition::DeleteOnTerminal,
-                            ..
-                        } | crate::types::TaskRecoverySpec::AgentInvocation {
-                            lifecycle_disposition:
-                                crate::types::AgentLifecycleDisposition::DeleteOnTerminal,
-                            ..
-                        }
+                task_detail["worktree"] = self
+                    .attach_spawned_child_worktree(
+                        &parent_runtime,
+                        &child_runtime,
+                        task,
+                        &prompt,
+                        &authority_class,
+                        &parent_state.id,
+                        original_source,
                     )
-                ) {
-                    task_detail["worktree"]["generation"] = child_runtime
-                        .bind_new_task_worktree_generation(&parent_runtime, &task.id, &seed)
+                    .await?;
+            }
+
+            let message = self
+                .admit_spawned_child_initial_input(
+                    &parent_runtime,
+                    &child_runtime,
+                    task,
+                    prompt,
+                    authority_class,
+                    &parent_state.id,
+                    &child_identity.agent_id,
+                    child_incarnation,
+                    original_source,
+                )
+                .await?;
+            task_detail["source_message_id"] = json!(message.id);
+            task_detail["source_turn_id"] = json!(message.turn_id);
+
+            task_detail["target_identity_incarnation"] = json!(child_identity.incarnation);
+            Ok::<ChildTaskSpawn, anyhow::Error>(ChildTaskSpawn {
+                child_agent_id: child_identity.agent_id,
+                child_turn_baseline,
+                delivery_id: None,
+                task_detail,
+            })
+        })
+    }
+
+    #[inline(never)]
+    fn bootstrap_spawned_child_runtime<'a>(
+        &'a self,
+        task: &'a TaskRecord,
+        model_resolution: &'a AgentModelResolution,
+        parent_state: &'a AgentState,
+        child_identity: &'a AgentIdentityRecord,
+    ) -> Pin<Box<impl Future<Output = Result<(RuntimeHandle, u64)>> + Send + 'a>> {
+        Box::pin(async move {
+            let child_runtime = self.get_or_create_agent(&child_identity.agent_id).await?;
+            child_runtime
+                .inherit_from_parent_state(parent_state)
+                .await?;
+            if let Some(driver) = execution_driver_from_task_detail(task) {
+                let acp = !driver.is_native();
+                child_runtime.apply_execution_driver(driver).await?;
+                if let Some(model) = task
+                    .detail
+                    .as_ref()
+                    .filter(|_| acp)
+                    .and_then(|d| d["acp_model"].as_str())
+                {
+                    self.runtime_db()
+                        .set_acp_model_request(child_identity.clone(), Some(model.to_owned()))
                         .await?;
                 }
             }
+            apply_spawn_model_resolution(&child_runtime, model_resolution).await?;
+            let child_turn_baseline = child_runtime.agent_state().await?.turn_index;
+            Ok((child_runtime, child_turn_baseline))
+        })
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn attach_spawned_child_worktree<'a>(
+        &'a self,
+        parent_runtime: &'a RuntimeHandle,
+        child_runtime: &'a RuntimeHandle,
+        task: &'a TaskRecord,
+        prompt: &'a str,
+        authority_class: &'a AuthorityClass,
+        parent_agent_id: &'a str,
+        original_source: Option<&'a crate::runtime::OriginalChildTaskProducer>,
+    ) -> Pin<Box<impl Future<Output = Result<serde_json::Value>> + Send + 'a>> {
+        Box::pin(async move {
+            let seed = if let Some(source) = original_source {
+                parent_runtime
+                    .prepare_managed_worktree_for_original_child_spawn(&task.id, source)
+                    .await?
+            } else {
+                parent_runtime
+                    .prepare_managed_worktree_for_task(&task.id)
+                    .await?
+            };
+            parent_runtime
+                .persist_transcript_evidence(&TranscriptEntry::new(
+                    parent_agent_id.to_owned(),
+                    TranscriptEntryKind::SubagentPrompt,
+                    None,
+                    None,
+                    json!({
+                        "prompt": prompt,
+                        "authority_class": authority_class,
+                        "task_id": task.id,
+                        "workspace_root": seed.worktree_path,
+                    }),
+                ))
+                .await?;
+            child_runtime.enter_managed_worktree(seed.clone()).await?;
+            let mut worktree_detail = seed.task_worktree_detail();
+            if matches!(
+                task.recovery.as_ref(),
+                Some(
+                    crate::types::TaskRecoverySpec::ChildAgentTask {
+                        lifecycle_disposition:
+                            crate::types::AgentLifecycleDisposition::DeleteOnTerminal,
+                        ..
+                    } | crate::types::TaskRecoverySpec::AgentInvocation {
+                        lifecycle_disposition:
+                            crate::types::AgentLifecycleDisposition::DeleteOnTerminal,
+                        ..
+                    }
+                )
+            ) {
+                worktree_detail["generation"] = child_runtime
+                    .bind_new_task_worktree_generation(parent_runtime, &task.id, &seed)
+                    .await?;
+            }
+            Ok(worktree_detail)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn admit_spawned_child_initial_input<'a>(
+        &'a self,
+        parent_runtime: &'a RuntimeHandle,
+        child_runtime: &'a RuntimeHandle,
+        task: &'a TaskRecord,
+        prompt: String,
+        authority_class: AuthorityClass,
+        parent_agent_id: &'a str,
+        child_agent_id: &'a str,
+        child_incarnation: u64,
+        #[cfg_attr(not(test), allow(unused_variables))] original_source: Option<
+            &'a crate::runtime::OriginalChildTaskProducer,
+        >,
+    ) -> Pin<Box<impl Future<Output = Result<crate::types::MessageEnvelope>> + Send + 'a>> {
+        Box::pin(async move {
             let mut message = crate::types::MessageEnvelope::new(
-                child_identity.agent_id.clone(),
+                child_agent_id.to_owned(),
                 crate::types::MessageKind::InternalFollowup,
                 crate::types::MessageOrigin::Task {
                     task_id: task.id.clone(),
@@ -212,8 +307,8 @@ impl RuntimeHost {
                 "spawn_preset": AgentProfilePreset::PrivateChild,
                 "delegated_task_id": task.id,
                 "supervision_task_id": task.id,
-                "parent_agent_id": parent_state.id,
-                "child_agent_id": child_identity.agent_id,
+                "parent_agent_id": parent_agent_id,
+                "child_agent_id": child_agent_id,
                 "parent_supervised": true,
                 "delegated_authority_class": authority_class,
                 "child_incarnation": child_incarnation,
@@ -281,16 +376,7 @@ impl RuntimeHost {
             let message = child_runtime
                 .enqueue_supervised_invocation(message, &admission_task, child_incarnation)
                 .await?;
-            task_detail["source_message_id"] = json!(message.id);
-            task_detail["source_turn_id"] = json!(message.turn_id);
-
-            task_detail["target_identity_incarnation"] = json!(child_identity.incarnation);
-            Ok::<ChildTaskSpawn, anyhow::Error>(ChildTaskSpawn {
-                child_agent_id: child_identity.agent_id,
-                child_turn_baseline,
-                delivery_id: None,
-                task_detail,
-            })
+            Ok(message)
         })
     }
 
