@@ -2303,8 +2303,27 @@ async fn p2_repeated_restart_preserves_cumulative_live_budgets() {
     }
 }
 
-#[tokio::test]
-async fn p2_interrupted_restart_recovers_nine_live_results_without_identity_migration() {
+#[test]
+fn p2_interrupted_restart_recovers_nine_live_results_without_identity_migration() {
+    let thread = std::thread::Builder::new()
+        .name("p2-interrupted-restart-nine-results".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build p2 interrupted restart runtime")
+                .block_on(
+                    p2_interrupted_restart_recovers_nine_live_results_without_identity_migration_body(),
+                );
+        })
+        .expect("spawn p2 interrupted restart thread");
+    if let Err(panic) = thread.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn p2_interrupted_restart_recovers_nine_live_results_without_identity_migration_body() {
     let (data, workspace, runtime, provider) = fixture().await;
     let producer = owner(&runtime, "p2 original task owner").await;
     let receiver = owner(&runtime, "p2 interrupted receiver").await;

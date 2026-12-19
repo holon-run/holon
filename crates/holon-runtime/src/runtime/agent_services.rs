@@ -238,81 +238,15 @@ impl AgentInvocationService<'_> {
                     agent_id,
                     reply_timeout_ms,
                 } => {
-                    let task = self
-                        .runtime
-                        .create_agent_message_wait_task(
-                            summary,
-                            message.clone(),
-                            agent_id.clone(),
-                            request.authority_class.clone(),
-                            reply_timeout_ms,
-                        )
-                        .await?;
-                    let mut admitted = match bridge
-                        .invoke_existing_agent(
-                            &task,
-                            &agent_id,
-                            message,
-                            request.authority_class.clone(),
-                        )
-                        .await
-                    {
-                        Ok(admitted) => admitted,
-                        Err(error) => {
-                            self.runtime
-                                .fail_agent_invocation_task(&task, &error)
-                                .await?;
-                            if describe_runtime_error(&error).code == "agent_target_unavailable" {
-                                return Err(error);
-                            }
-                            let direct_cause = collect_runtime_error_source_chain(&error)
-                                .last()
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    "agent message wait admission failed".to_string()
-                                });
-                            return Err(error.context(
-                                RuntimeError::new(
-                                    RuntimeErrorDomain::Task,
-                                    "agent_invocation_failed",
-                                    format!("failed to invoke agent: {direct_cause}"),
-                                )
-                                .with_safe_context("task_id", &task.id)
-                                .with_recovery_hint(
-                                    "correct the target agent or message and retry",
-                                ),
-                            ));
-                        }
-                    };
-                    let delivery_id = admitted.delivery_id.clone().ok_or_else(|| {
-                        anyhow!("accepted agent message invocation is missing its delivery id")
-                    })?;
-                    let after_delivery_rowid = bridge.agent_message_delivery_rowid(&delivery_id)?;
-                    admitted.task_detail["created_new_subagent"] = serde_json::json!(false);
-                    admitted.task_detail["request_delivery_id"] = serde_json::json!(&delivery_id);
-                    if let Some(detail) = admitted.task_detail.as_object_mut() {
-                        detail.remove("delivery_id");
-                    }
-                    admitted.task_detail["message_wait_after_delivery_rowid"] =
-                        serde_json::json!(after_delivery_rowid);
-                    admitted.task_detail["business_completion"] = serde_json::json!(false);
-                    let queued_task = self
-                        .runtime
-                        .start_agent_message_wait_monitor(
-                            task,
-                            request.authority_class,
-                            agent_id.clone(),
-                            delivery_id,
-                            after_delivery_rowid,
-                            admitted.task_detail,
-                            false,
-                        )
-                        .await?;
-                    Ok(AgentInvocationReceipt {
+                    self.invoke_existing_agent_target(
+                        bridge,
+                        summary,
+                        message,
+                        request.authority_class,
                         agent_id,
-                        created: false,
-                        task_handle: TaskHandle::from_task_record(&queued_task, None),
-                    })
+                        reply_timeout_ms,
+                    )
+                    .await
                 }
                 InvokeAgentTarget::NewSubagent {
                     template,
@@ -320,158 +254,344 @@ impl AgentInvocationService<'_> {
                     workspace_mode,
                     model_resolution,
                 } => {
-                    let model_resolution = required_model_resolution(model_resolution)?;
-                    let mut task = self
-                        .runtime
-                        .create_agent_invocation_task(
-                            summary,
-                            message.clone(),
-                            request.authority_class.clone(),
-                            None,
-                            true,
-                            workspace_mode,
-                        )
-                        .await?;
-                    let driver = match match execution_driver.clone() {
-                        Some(driver) => Ok(Some(driver)),
-                        None => match template.as_deref() {
-                            Some(template) => {
-                                self.runtime.template_execution_driver(template).await
-                            }
-                            None => Ok(None),
-                        },
-                    } {
-                        Ok(driver) => driver,
-                        Err(error) => {
-                            let (status, judgment) = self
-                                .runtime
-                                .fail_new_subagent_invocation_task(&task, &error, None, true)
-                                .await;
-                            return Err(agent_invocation_admission_error(
-                                &task,
-                                error,
-                                Some((status, judgment)),
-                            ));
-                        }
-                    };
-                    if let Some(driver) = driver {
-                        let mut detail =
-                            task.detail.clone().unwrap_or_else(|| serde_json::json!({}));
-                        detail["execution_driver"] = serde_json::to_value(&driver)?;
-                        if let Some(model) = acp_model {
-                            detail["acp_model"] = serde_json::Value::String(model);
-                        }
-                        task.detail = Some(detail);
-                    }
-                    let mut admitted = match bridge
-                        .spawn_child_task(
-                            self.runtime.clone(),
-                            &task,
-                            message,
-                            request.authority_class.clone(),
-                            workspace_mode.is_worktree(),
-                            template,
-                            name,
-                            model_resolution,
-                        )
-                        .await
-                    {
-                        Ok(admitted) => admitted,
-                        Err(error) => {
-                            let known_child = error
-                                .downcast_ref::<crate::host::ChildTaskSpawnFailure>()
-                                .or_else(|| {
-                                    error.chain().find_map(|cause| {
-                                        cause.downcast_ref::<crate::host::ChildTaskSpawnFailure>()
-                                    })
-                                })
-                                .map(|failure| {
-                                    (
-                                        failure.child_agent_id().to_owned(),
-                                        failure.child_incarnation(),
-                                    )
-                                });
-                            let indeterminate =
-                                crate::runtime_db::persistence::persistence_certainty(&error)
-                                    == Some(crate::runtime_db::PersistenceCertainty::Indeterminate);
-                            let spawn_terminated_before_identity =
-                                known_child.is_none() && !indeterminate;
-                            let (status, judgment) = self
-                                .runtime
-                                .fail_new_subagent_invocation_task(
-                                    &task,
-                                    &error,
-                                    known_child,
-                                    spawn_terminated_before_identity,
-                                )
-                                .await;
-                            return Err(agent_invocation_admission_error(
-                                &task,
-                                error,
-                                Some((status, judgment)),
-                            ));
-                        }
-                    };
-                    admitted.task_detail["created_new_subagent"] = serde_json::json!(true);
-                    let admitted_child_id = admitted.child_agent_id.clone();
-                    let admitted_incarnation = admitted
-                        .task_detail
-                        .get("target_identity_incarnation")
-                        .and_then(serde_json::Value::as_u64)
-                        .or_else(|| {
-                            admitted
-                                .task_detail
-                                .get("target")
-                                .and_then(|target| target.get("incarnation"))
-                                .and_then(serde_json::Value::as_u64)
-                        })
-                        .unwrap_or(1);
-                    let admitted_detail_backup = admitted.task_detail.clone();
-                    let queued_task = match self
-                        .runtime
-                        .start_agent_invocation_monitor(
-                            task.clone(),
-                            request.authority_class,
-                            workspace_mode.is_worktree(),
-                            admitted.child_agent_id.clone(),
-                            admitted.child_turn_baseline,
-                            admitted.delivery_id,
-                            admitted.task_detail,
-                            false,
-                        )
-                        .await
-                    {
-                        Ok(queued_task) => queued_task,
-                        Err(error) => {
-                            let mut failed_base = task.clone();
-                            failed_base.detail =
-                                Some(self.runtime.task_detail_preserving_rejoin_contract(
-                                    &task,
-                                    admitted_detail_backup,
-                                ));
-                            let (status, judgment) = self
-                                .runtime
-                                .fail_new_subagent_invocation_task(
-                                    &failed_base,
-                                    &error,
-                                    Some((admitted_child_id, admitted_incarnation)),
-                                    false,
-                                )
-                                .await;
-                            return Err(agent_invocation_admission_error(
-                                &task,
-                                error,
-                                Some((status, judgment)),
-                            ));
-                        }
-                    };
-                    Ok(AgentInvocationReceipt {
-                        agent_id: admitted.child_agent_id,
-                        created: true,
-                        task_handle: TaskHandle::from_task_record(&queued_task, None),
-                    })
+                    self.invoke_new_subagent_target(
+                        bridge,
+                        summary,
+                        message,
+                        request.authority_class,
+                        template,
+                        name,
+                        workspace_mode,
+                        model_resolution,
+                        execution_driver,
+                        acp_model,
+                    )
+                    .await
                 }
             }
+        })
+    }
+
+    #[inline(never)]
+    fn invoke_existing_agent_target<'a>(
+        &'a self,
+        bridge: crate::host::RuntimeHostBridge,
+        summary: String,
+        message: String,
+        authority_class: AuthorityClass,
+        agent_id: String,
+        reply_timeout_ms: Option<u64>,
+    ) -> Pin<Box<dyn Future<Output = Result<AgentInvocationReceipt>> + Send + 'a>> {
+        Box::pin(async move {
+            let task = self
+                .runtime
+                .create_agent_message_wait_task(
+                    summary,
+                    message.clone(),
+                    agent_id.clone(),
+                    authority_class.clone(),
+                    reply_timeout_ms,
+                )
+                .await?;
+            let mut admitted = match bridge
+                .invoke_existing_agent(&task, &agent_id, message, authority_class.clone())
+                .await
+            {
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    self.runtime
+                        .fail_agent_invocation_task(&task, &error)
+                        .await?;
+                    if describe_runtime_error(&error).code == "agent_target_unavailable" {
+                        return Err(error);
+                    }
+                    let direct_cause = collect_runtime_error_source_chain(&error)
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| "agent message wait admission failed".to_string());
+                    return Err(error.context(
+                        RuntimeError::new(
+                            RuntimeErrorDomain::Task,
+                            "agent_invocation_failed",
+                            format!("failed to invoke agent: {direct_cause}"),
+                        )
+                        .with_safe_context("task_id", &task.id)
+                        .with_recovery_hint("correct the target agent or message and retry"),
+                    ));
+                }
+            };
+            let delivery_id = admitted.delivery_id.clone().ok_or_else(|| {
+                anyhow!("accepted agent message invocation is missing its delivery id")
+            })?;
+            let after_delivery_rowid = bridge.agent_message_delivery_rowid(&delivery_id)?;
+            admitted.task_detail["created_new_subagent"] = serde_json::json!(false);
+            admitted.task_detail["request_delivery_id"] = serde_json::json!(&delivery_id);
+            if let Some(detail) = admitted.task_detail.as_object_mut() {
+                detail.remove("delivery_id");
+            }
+            admitted.task_detail["message_wait_after_delivery_rowid"] =
+                serde_json::json!(after_delivery_rowid);
+            admitted.task_detail["business_completion"] = serde_json::json!(false);
+            let queued_task = self
+                .runtime
+                .start_agent_message_wait_monitor(
+                    task,
+                    authority_class,
+                    agent_id.clone(),
+                    delivery_id,
+                    after_delivery_rowid,
+                    admitted.task_detail,
+                    false,
+                )
+                .await?;
+            Ok(AgentInvocationReceipt {
+                agent_id,
+                created: false,
+                task_handle: TaskHandle::from_task_record(&queued_task, None),
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn invoke_new_subagent_target<'a>(
+        &'a self,
+        bridge: crate::host::RuntimeHostBridge,
+        summary: String,
+        message: String,
+        authority_class: AuthorityClass,
+        template: Option<String>,
+        name: Option<String>,
+        workspace_mode: crate::types::ChildAgentWorkspaceMode,
+        model_resolution: Option<AgentModelResolution>,
+        execution_driver: Option<crate::types::AgentExecutionDriver>,
+        acp_model: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<AgentInvocationReceipt>> + Send + 'a>> {
+        // Split preparation, child spawn, and monitor activation into separate
+        // boxed futures so sibling sub-futures do not bloat the poll stack
+        // frame beneath worktree creation and transition commits.
+        Box::pin(async move {
+            let model_resolution = required_model_resolution(model_resolution)?;
+            let task = self
+                .prepare_new_subagent_invocation_task(
+                    summary,
+                    message.clone(),
+                    authority_class.clone(),
+                    workspace_mode,
+                    template.as_deref(),
+                    execution_driver,
+                    acp_model,
+                )
+                .await?;
+            let admitted = self
+                .admit_new_subagent_child_task(
+                    &bridge,
+                    &task,
+                    message,
+                    authority_class.clone(),
+                    workspace_mode.is_worktree(),
+                    template,
+                    name,
+                    model_resolution,
+                )
+                .await?;
+            self.finalize_new_subagent_invocation_monitor(
+                task,
+                authority_class,
+                workspace_mode.is_worktree(),
+                admitted,
+            )
+            .await
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn prepare_new_subagent_invocation_task<'a>(
+        &'a self,
+        summary: String,
+        message: String,
+        authority_class: AuthorityClass,
+        workspace_mode: crate::types::ChildAgentWorkspaceMode,
+        template: Option<&'a str>,
+        execution_driver: Option<crate::types::AgentExecutionDriver>,
+        acp_model: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<TaskRecord>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut task = self
+                .runtime
+                .create_agent_invocation_task(
+                    summary,
+                    message,
+                    authority_class,
+                    None,
+                    true,
+                    workspace_mode,
+                )
+                .await?;
+            let driver = match match execution_driver {
+                Some(driver) => Ok(Some(driver)),
+                None => match template {
+                    Some(template) => self.runtime.template_execution_driver(template).await,
+                    None => Ok(None),
+                },
+            } {
+                Ok(driver) => driver,
+                Err(error) => {
+                    let (status, judgment) = self
+                        .runtime
+                        .fail_new_subagent_invocation_task(&task, &error, None, true)
+                        .await;
+                    return Err(agent_invocation_admission_error(
+                        &task,
+                        error,
+                        Some((status, judgment)),
+                    ));
+                }
+            };
+            if let Some(driver) = driver {
+                let mut detail = task.detail.clone().unwrap_or_else(|| serde_json::json!({}));
+                detail["execution_driver"] = serde_json::to_value(&driver)?;
+                if let Some(model) = acp_model {
+                    detail["acp_model"] = serde_json::Value::String(model);
+                }
+                task.detail = Some(detail);
+            }
+            Ok(task)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn admit_new_subagent_child_task<'a>(
+        &'a self,
+        bridge: &'a crate::host::RuntimeHostBridge,
+        task: &'a TaskRecord,
+        message: String,
+        authority_class: AuthorityClass,
+        worktree: bool,
+        template: Option<String>,
+        name: Option<String>,
+        model_resolution: AgentModelResolution,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::host::ChildTaskSpawn>> + Send + 'a>> {
+        Box::pin(async move {
+            match bridge
+                .spawn_child_task(
+                    self.runtime.clone(),
+                    task,
+                    message,
+                    authority_class,
+                    worktree,
+                    template,
+                    name,
+                    model_resolution,
+                )
+                .await
+            {
+                Ok(admitted) => Ok(admitted),
+                Err(error) => {
+                    let known_child = error
+                        .downcast_ref::<crate::host::ChildTaskSpawnFailure>()
+                        .or_else(|| {
+                            error.chain().find_map(|cause| {
+                                cause.downcast_ref::<crate::host::ChildTaskSpawnFailure>()
+                            })
+                        })
+                        .map(|failure| {
+                            (
+                                failure.child_agent_id().to_owned(),
+                                failure.child_incarnation(),
+                            )
+                        });
+                    let indeterminate =
+                        crate::runtime_db::persistence::persistence_certainty(&error)
+                            == Some(crate::runtime_db::PersistenceCertainty::Indeterminate);
+                    let spawn_terminated_before_identity = known_child.is_none() && !indeterminate;
+                    let (status, judgment) = self
+                        .runtime
+                        .fail_new_subagent_invocation_task(
+                            task,
+                            &error,
+                            known_child,
+                            spawn_terminated_before_identity,
+                        )
+                        .await;
+                    Err(agent_invocation_admission_error(
+                        task,
+                        error,
+                        Some((status, judgment)),
+                    ))
+                }
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn finalize_new_subagent_invocation_monitor<'a>(
+        &'a self,
+        task: TaskRecord,
+        authority_class: AuthorityClass,
+        worktree: bool,
+        mut admitted: crate::host::ChildTaskSpawn,
+    ) -> Pin<Box<dyn Future<Output = Result<AgentInvocationReceipt>> + Send + 'a>> {
+        Box::pin(async move {
+            admitted.task_detail["created_new_subagent"] = serde_json::json!(true);
+            let admitted_child_id = admitted.child_agent_id.clone();
+            let admitted_incarnation = admitted
+                .task_detail
+                .get("target_identity_incarnation")
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| {
+                    admitted
+                        .task_detail
+                        .get("target")
+                        .and_then(|target| target.get("incarnation"))
+                        .and_then(serde_json::Value::as_u64)
+                })
+                .unwrap_or(1);
+            let admitted_detail_backup = admitted.task_detail.clone();
+            let queued_task = match self
+                .runtime
+                .start_agent_invocation_monitor(
+                    task.clone(),
+                    authority_class,
+                    worktree,
+                    admitted.child_agent_id.clone(),
+                    admitted.child_turn_baseline,
+                    admitted.delivery_id,
+                    admitted.task_detail,
+                    false,
+                )
+                .await
+            {
+                Ok(queued_task) => queued_task,
+                Err(error) => {
+                    let mut failed_base = task.clone();
+                    failed_base.detail = Some(
+                        self.runtime
+                            .task_detail_preserving_rejoin_contract(&task, admitted_detail_backup),
+                    );
+                    let (status, judgment) = self
+                        .runtime
+                        .fail_new_subagent_invocation_task(
+                            &failed_base,
+                            &error,
+                            Some((admitted_child_id, admitted_incarnation)),
+                            false,
+                        )
+                        .await;
+                    return Err(agent_invocation_admission_error(
+                        &task,
+                        error,
+                        Some((status, judgment)),
+                    ));
+                }
+            };
+            Ok(AgentInvocationReceipt {
+                agent_id: admitted.child_agent_id,
+                created: true,
+                task_handle: TaskHandle::from_task_record(&queued_task, None),
+            })
         })
     }
 }
