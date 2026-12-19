@@ -1275,15 +1275,15 @@ pub fn provider_error_is_context_length_exceeded(error: &anyhow::Error) -> bool 
     provider_error_code(error) == Some("context_length_exceeded")
 }
 
-/// Whether the provider rejected the request with an HTTP 400 context error.
-/// Callers must still check any output and usage evidence before retrying or
-/// settling the attempt as pre-output.
+/// Whether the provider rejected the request with a pre-stream HTTP 400/413
+/// context error. Callers must still check any output, stream, and usage
+/// evidence before retrying or settling the attempt as pre-output.
 pub fn provider_error_is_http_context_length_exceeded(error: &anyhow::Error) -> bool {
     error
         .chain()
         .find_map(|source| source.downcast_ref::<retry::ProviderTransportError>())
         .is_some_and(|error| {
-            error.status == Some(400)
+            matches!(error.status, Some(400 | 413))
                 && error.classification.kind == ProviderFailureKind::ContractError
                 && error.classification.disposition == RetryDisposition::FailFast
                 && error.code.as_deref() == Some("context_length_exceeded")

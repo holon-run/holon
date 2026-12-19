@@ -316,3 +316,176 @@ async fn tool_continuation_reselection(boundary: CoolingBoundary) {
     primary_server.abort();
     fallback_server.abort();
 }
+
+#[test]
+fn context_overflow_recovery_quota_does_not_reset_after_route_reselection() {
+    std::thread::Builder::new()
+        .name("context-reselection-quota".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(context_overflow_recovery_quota_across_route_reselection());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn context_overflow_recovery_quota_across_route_reselection() {
+    use crate::runtime::tests::{
+        support::public_tools_prompt_budget_estimated_tokens,
+        turns::publish_committed_history_fixture,
+    };
+    use crate::runtime_db::provider_admission::ProviderAdmissionReservation;
+    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+
+    let failure = Arc::new(Mutex::<Option<ConcurrentFailure>>::new(None));
+    let pending_failure = failure.clone();
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let observed_primary = primary_calls.clone();
+    let primary_sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let observed_primary_sizes = primary_sizes.clone();
+    let primary = Router::new().fallback(post(move |body: axum::body::Bytes| {
+        let failure = pending_failure.clone();
+        let calls = observed_primary.clone();
+        let sizes = observed_primary_sizes.clone();
+        async move {
+            sizes.lock().unwrap().push(body.len());
+            match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => (
+                    StatusCode::BAD_REQUEST,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}"#,
+                )
+                    .into_response(),
+                1 => {
+                    cool_primary(&failure);
+                    Json(serde_json::json!({
+                        "id": "resp-recovered-tool",
+                        "status": "completed",
+                        "usage": {"input_tokens": 256, "output_tokens": 12},
+                        "output": [{
+                            "type": "function_call",
+                            "id": "fc-tool",
+                            "status": "completed",
+                            "call_id": "call-tool",
+                            "name": "GetAgent",
+                            "arguments": "{}"
+                        }]
+                    }))
+                    .into_response()
+                }
+                call => panic!("cooled primary must not receive call {call}"),
+            }
+        }
+    }));
+
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let observed_fallback = fallback_calls.clone();
+    let fallback = Router::new().fallback(post(move |_body: axum::body::Bytes| {
+        let calls = observed_fallback.clone();
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (
+                StatusCode::BAD_REQUEST,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+            )
+                .into_response()
+        }
+    }));
+
+    let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fallback_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_url = format!("http://{}", primary_listener.local_addr().unwrap());
+    let fallback_url = format!("http://{}", fallback_listener.local_addr().unwrap());
+    let primary_server =
+        tokio::spawn(async move { axum::serve(primary_listener, primary).await.unwrap() });
+    let fallback_server =
+        tokio::spawn(async move { axum::serve(fallback_listener, fallback).await.unwrap() });
+
+    let (_home, runtime) = continuation_runtime_with_urls([&primary_url, &fallback_url]);
+    let historical_repeats =
+        public_tools_prompt_budget_estimated_tokens() * 7 / 8 * 4 / "historical context".len();
+    publish_committed_history_fixture(
+        &runtime,
+        "turn-reselection-overflow-history",
+        1,
+        None,
+        "historical context".repeat(historical_repeats),
+    )
+    .await;
+
+    runtime.enqueue(operator()).await.unwrap();
+    let RunLoopPoll::Message(scheduled) = SchedulerDecisionExecutor::new(&runtime)
+        .poll()
+        .await
+        .unwrap()
+    else {
+        panic!("healthy initial input")
+    };
+    let admission = scheduled.dispatch_plan.provider_admission.as_ref().unwrap();
+    let ProviderAdmissionReservation::Granted(lease) = runtime
+        .runtime_db()
+        .reserve_provider_admission(&admission.candidate.scopes, runtime.now(), PROBE_LEASE)
+        .unwrap()
+    else {
+        panic!("concurrent healthy reservation")
+    };
+    *failure.lock().unwrap() = Some((
+        runtime.runtime_db().clone(),
+        lease,
+        admission.candidate.connection.clone(),
+        runtime.now(),
+    ));
+
+    let terminal = Box::pin(runtime.process_message_with_plan_deferred(
+        scheduled.message,
+        scheduled.dispatch_plan,
+        &scheduled.scheduler_decision,
+    ))
+    .await
+    .expect("post-recovery overflow after route switch must terminate cleanly with handoff");
+
+    assert_eq!(
+        terminal.terminal.kind,
+        crate::types::TurnTerminalKind::Aborted
+    );
+    assert_eq!(
+        primary_calls.load(Ordering::SeqCst),
+        2,
+        "primary should see initial 400 and single recovery retry 200"
+    );
+    let sizes = primary_sizes.lock().unwrap();
+    assert!(
+        sizes[1] < sizes[0],
+        "primary recovery retry must be smaller than initial request: {sizes:?}"
+    );
+    assert_eq!(
+        fallback_calls.load(Ordering::SeqCst),
+        1,
+        "route reselection must recalculate budget without granting a second recovery retry"
+    );
+    let events = runtime.storage().read_recent_events(256).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "turn_context_length_recovery")
+            .count(),
+        1
+    );
+    assert!(
+        events.iter().any(|e| e.kind == "provider_switch"),
+        "route switch event must be recorded"
+    );
+    let exceeded = events
+        .iter()
+        .find(|e| e.kind == "turn_context_length_exceeded")
+        .expect("reselected route overflow must emit turn_context_length_exceeded");
+    assert_eq!(exceeded.data["recovery_phase"], "post_recovery_overflow");
+    primary_server.abort();
+    fallback_server.abort();
+}

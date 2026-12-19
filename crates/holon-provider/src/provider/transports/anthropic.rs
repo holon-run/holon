@@ -38,8 +38,9 @@ use super::{
 };
 use crate::provider::retry::{
     classify_reqwest_transport_error_with_trace, classify_status_error_with_trace,
-    empty_response_error_with_trace, invalid_response_error_with_trace, parse_retry_after,
-    provider_transport_error, provider_transport_error_with_code,
+    empty_response_error_with_trace, invalid_response_error_with_trace,
+    is_explicit_input_context_overflow_message, parse_retry_after, provider_transport_error,
+    provider_transport_error_with_code, provider_transport_error_with_evidence,
     retryable_invalid_response_error_with_trace, sanitize_transport_url,
     set_provider_transport_usage_evidence, timeout_transport_error_with_trace,
     ProviderFailureClassification, ProviderFailureKind, RetryDisposition,
@@ -822,6 +823,7 @@ impl AgentProvider for AnthropicProvider {
             &self.effective_betas(),
             &model_ref,
             url.as_str(),
+            streaming,
             request_trace.as_ref(),
         )?;
         let parse_completed_at = chrono::Utc::now();
@@ -1117,6 +1119,7 @@ fn anthropic_messages_response_to_turn_response(
     betas: &[String],
     model_ref: &str,
     url: &str,
+    streaming: bool,
     trace: Option<&ProviderHttpTraceRequest>,
 ) -> Result<ProviderTurnResponse> {
     let input_tokens = parsed
@@ -1146,6 +1149,39 @@ fn anthropic_messages_response_to_turn_response(
         )
     });
     if parsed.content.is_empty() {
+        if parsed.stop_reason.as_deref() == Some("model_context_window_exceeded") {
+            return Err(set_provider_transport_usage_evidence(
+                provider_transport_error_with_evidence(
+                    ProviderFailureClassification {
+                        kind: ProviderFailureKind::ContractError,
+                        disposition: RetryDisposition::FailFast,
+                    },
+                    Some("context_length_exceeded"),
+                    Some(200),
+                    Some(ProviderTransportDiagnostics {
+                        stage: "response_protocol".to_string(),
+                        streaming: Some(streaming),
+                        response_stream_started: Some(streaming),
+                        provider: Some(provider_id.to_string()),
+                        model_ref: Some(model_ref.to_string()),
+                        url: Some(sanitize_transport_url(url)),
+                        status: Some(200),
+                        reqwest: None,
+                        context_budget: None,
+                        http_trace: trace.and_then(|trace| trace.diagnostics(Some(200))),
+                        quota_identity: None,
+                        retry_after_not_before: None,
+                        throttle: None,
+                        source_chain: Vec::new(),
+                    }),
+                    Some(crate::types::TokenUsage::new(input_tokens, output_tokens)),
+                    None,
+                    "Anthropic response stopped with model_context_window_exceeded and contained no content blocks",
+                ),
+                cache_usage,
+                normalized_token_usage,
+            ));
+        }
         return Err(set_provider_transport_usage_evidence(
             empty_response_error_with_trace(
                 "empty Anthropic response",
@@ -1565,6 +1601,20 @@ impl AnthropicStreamAccumulator {
             }
             "ping" | "content_block_stop" => {}
             "error" => {
+                let error_kind = event.error.as_ref().and_then(|error| error.kind.as_deref());
+                let error_message = event
+                    .error
+                    .as_ref()
+                    .and_then(|error| error.message.as_deref());
+                let is_context_overflow = error_kind.is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        "context_length_exceeded"
+                            | "exceed_context_size_error"
+                            | "model_context_window_exceeded"
+                    )
+                }) || error_message
+                    .is_some_and(is_explicit_input_context_overflow_message);
                 let detail = event
                     .error
                     .map(|error| {
@@ -1575,6 +1625,33 @@ impl AnthropicStreamAccumulator {
                         )
                     })
                     .unwrap_or_else(|| "Anthropic stream error event".into());
+                if is_context_overflow {
+                    return Err(provider_transport_error_with_code(
+                        ProviderFailureClassification {
+                            kind: ProviderFailureKind::ContractError,
+                            disposition: RetryDisposition::FailFast,
+                        },
+                        Some("context_length_exceeded"),
+                        Some(200),
+                        Some(ProviderTransportDiagnostics {
+                            stage: "streaming_response_protocol".to_string(),
+                            streaming: Some(true),
+                            response_stream_started: Some(true),
+                            provider: None,
+                            model_ref: Some(model_ref.to_string()),
+                            url: Some(sanitize_transport_url(url)),
+                            status: Some(200),
+                            reqwest: None,
+                            context_budget: None,
+                            http_trace: trace.and_then(|trace| trace.diagnostics(Some(200))),
+                            quota_identity: None,
+                            retry_after_not_before: None,
+                            throttle: None,
+                            source_chain: Vec::new(),
+                        }),
+                        format!("Anthropic stream failed: {detail}"),
+                    ));
+                }
                 return Err(provider_transport_error(
                     ProviderFailureClassification {
                         kind: ProviderFailureKind::ServerError,

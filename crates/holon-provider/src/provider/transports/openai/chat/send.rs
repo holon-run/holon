@@ -277,8 +277,10 @@ fn classify_openai_chat_completion_error_with_streaming(
         is_known_deterministic_provider_error(detail.as_ref(), error.as_str());
 
     let code = canonical_code.or(error_code);
-    let kind = if status == reqwest::StatusCode::BAD_REQUEST
-        && crate::provider::retry::is_upstream_auth_error(detail.as_ref())
+    let kind = if matches!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    ) && crate::provider::retry::is_upstream_auth_error(detail.as_ref())
     {
         ChatFailureKind::AuthError
     } else {

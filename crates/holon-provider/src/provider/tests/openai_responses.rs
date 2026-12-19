@@ -2578,4 +2578,42 @@ async fn openai_codex_and_codex_streaming_preview_context_retry_and_response_str
     let mid_diag =
         provider_transport_diagnostics(&mid_err).expect("mid-stream error must carry diagnostics");
     assert_eq!(mid_diag.response_stream_started, Some(true));
+
+    // 5. Pre-stream HTTP 413 with explicit context overflow also records response_stream_started=false.
+    let http_413_url = spawn_test_server(Router::new().route(
+        "/codex/responses",
+        post(|| async {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                r#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}"#,
+            )
+        }),
+    ))
+    .await;
+    let mut fixture_413 = ProviderFixture::codex();
+    fixture_413.config.base_url = http_413_url;
+    let codex_413 =
+        OpenAiCodexProvider::from_runtime_config_with_compaction_policy_and_context_window(
+            &fixture_413.config,
+            "gpt-5.4",
+            4_096,
+            Some(128_000),
+            fixture_413.home.path(),
+            crate::provider::transports::OpenAiCompactionPolicy {
+                trigger_input_tokens: 0,
+            },
+            Some(holon_domain::model_values::ModelVerbosity::Low),
+            true,
+            TEST_CLIENT_VERSION,
+        )
+        .unwrap();
+    let err_413 = codex_413
+        .complete_turn(provider_turn_request())
+        .await
+        .expect_err("HTTP 413 overflow must fail");
+    assert!(provider_error_is_http_context_length_exceeded(&err_413));
+    let diag_413 = provider_transport_diagnostics(&err_413).expect("HTTP 413 diagnostics");
+    assert_eq!(diag_413.status, Some(413));
+    assert_eq!(diag_413.streaming, Some(true));
+    assert_eq!(diag_413.response_stream_started, Some(false));
 }

@@ -1565,4 +1565,37 @@ async fn anthropic_pre_stream_http_400_and_mid_stream_error_record_response_stre
     let stream_diag =
         provider_transport_diagnostics(&stream_err).expect("SSE error must attach diagnostics");
     assert_eq!(stream_diag.response_stream_started, Some(true));
+
+    // Pre-stream HTTP 413 with explicit input overflow also records response_stream_started=false.
+    let http_413_url = spawn_test_server(Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"#,
+            )
+        }),
+    ))
+    .await;
+    let mut fixture_413 = ProviderFixture::anthropic("test-key");
+    fixture_413.config.base_url = http_413_url;
+    let provider_413 = AnthropicProvider::from_runtime_config_with_context_window(
+        &fixture_413.config,
+        "claude-sonnet-4-6",
+        4_096,
+        Some(128_000),
+        fixture_413.home.path(),
+        true,
+        TEST_CLIENT_VERSION,
+    )
+    .unwrap();
+    let err_413 = provider_413
+        .complete_turn(provider_turn_request())
+        .await
+        .expect_err("HTTP 413 overflow must fail");
+    assert!(provider_error_is_http_context_length_exceeded(&err_413));
+    let diag_413 = provider_transport_diagnostics(&err_413).expect("HTTP 413 diagnostics");
+    assert_eq!(diag_413.status, Some(413));
+    assert_eq!(diag_413.streaming, Some(true));
+    assert_eq!(diag_413.response_stream_started, Some(false));
 }

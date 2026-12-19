@@ -43,7 +43,7 @@ fn is_pre_output_context_rejection(error: &anyhow::Error) -> bool {
         && classify_provider_error(error).kind == ProviderFailureKind::ContractError
         && provider_transport_diagnostics(error).is_some_and(|diagnostics| {
             diagnostics.stage == "response_status"
-                && diagnostics.status == Some(400)
+                && matches!(diagnostics.status, Some(400 | 413))
                 && diagnostics.response_stream_started == Some(false)
         })
         && provider_error_token_usage(error).is_none_or(|usage| usage.output_tokens == 0)

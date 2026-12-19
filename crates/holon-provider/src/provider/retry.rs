@@ -728,7 +728,9 @@ pub fn classify_status_error_with_trace(
             kind: ProviderFailureKind::RateLimited,
             disposition: RetryDisposition::Retryable,
         },
-        StatusCode::BAD_REQUEST if is_upstream_auth_error(detail.as_ref()) => {
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE
+            if is_upstream_auth_error(detail.as_ref()) =>
+        {
             ProviderFailureClassification {
                 kind: ProviderFailureKind::AuthError,
                 disposition: RetryDisposition::FailFast,
@@ -832,6 +834,228 @@ pub(super) fn is_upstream_auth_error(detail: Option<&UpstreamErrorDetail>) -> bo
     })
 }
 
+fn is_upstream_quota_error(detail: Option<&UpstreamErrorDetail>) -> bool {
+    detail.is_some_and(|detail| {
+        [detail.code.as_deref(), detail.error_type.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|value| {
+                matches!(
+                    value,
+                    "insufficient_quota"
+                        | "quota_exceeded"
+                        | "rate_limit_exceeded"
+                        | "billing_hard_limit_reached"
+                        | "payment_required"
+                )
+            })
+    })
+}
+
+fn strip_quoted_echoes(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        let is_quote_opener = ch == '"'
+            || (ch == '\''
+                && index
+                    .checked_sub(1)
+                    .is_none_or(|prev| !chars[prev].is_alphanumeric()));
+        if is_quote_opener {
+            if let Some(rel_end) = chars[index + 1..].iter().position(|&c| c == ch) {
+                let end = index + 1 + rel_end;
+                out.push(' ');
+                index = end + 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out
+}
+
+fn normalize_overflow_message(message: &str) -> String {
+    let stripped = strip_quoted_echoes(message).replace('`', " ");
+    stripped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn parse_leading_usize(text: &str) -> Option<(usize, &str)> {
+    let trimmed = text.trim_start();
+    let digit_end = trimmed
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    if digit_end == 0 {
+        return None;
+    }
+    let value = trimmed[..digit_end].parse::<usize>().ok()?;
+    Some((value, &trimmed[digit_end..]))
+}
+
+fn matches_maximum_context_length_overflow(normalized: &str) -> bool {
+    let Some((_, after_prefix)) = normalized.split_once("maximum context length is ") else {
+        return false;
+    };
+    let Some((limit, after_limit)) = parse_leading_usize(after_prefix) else {
+        return false;
+    };
+    if limit == 0 || !after_limit.trim_start().starts_with("token") {
+        return false;
+    }
+    for marker in [
+        "you requested ",
+        "messages resulted in ",
+        "input resulted in ",
+    ] {
+        if let Some((_, after_marker)) = after_limit.split_once(marker) {
+            if let Some((actual, _)) = parse_leading_usize(after_marker) {
+                return actual > limit;
+            }
+        }
+    }
+    after_limit.contains("however") && after_limit.contains("please reduce the length of")
+}
+
+fn matches_combined_input_output_ceiling_overflow(normalized: &str) -> bool {
+    for marker in [
+        "inputs tokens + max_new_tokens must be <=",
+        "input tokens + max_new_tokens must be <=",
+        "inputs tokens + max_tokens must be <=",
+        "input tokens + max_tokens must be <=",
+    ] {
+        if let Some((_, after_marker)) = normalized.split_once(marker) {
+            if let Some((limit, _)) = parse_leading_usize(after_marker) {
+                if limit > 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn matches_input_length_upper_bound_overflow(normalized: &str) -> bool {
+    if let Some((_, after_range)) = normalized.split_once("range of input length should be [") {
+        let Some((min_len, after_min)) = parse_leading_usize(after_range) else {
+            return false;
+        };
+        let Some(after_comma) = after_min.trim_start().strip_prefix(',') else {
+            return false;
+        };
+        let Some((max_len, after_max)) = parse_leading_usize(after_comma) else {
+            return false;
+        };
+        let Some(rest) = after_max.trim_start().strip_prefix(']') else {
+            return false;
+        };
+        if max_len == 0 || max_len < min_len {
+            return false;
+        }
+        for actual_marker in [
+            "got ",
+            "actual is ",
+            "actual: ",
+            "actual ",
+            "current length is ",
+            "current is ",
+            "input length is ",
+            "length is ",
+            "received ",
+            "was ",
+        ] {
+            if let Some((_, after_actual)) = rest.split_once(actual_marker) {
+                if let Some((actual, _)) = parse_leading_usize(after_actual) {
+                    return actual > max_len;
+                }
+            }
+        }
+        return [
+            "exceeds maximum",
+            "exceeds the maximum",
+            "exceeds upper",
+            "exceeds limit",
+            "too long",
+        ]
+        .iter()
+        .any(|marker| rest.contains(marker));
+    }
+
+    if let Some((_, after_input_length)) = normalized.split_once("input length ") {
+        if let Some((actual, after_actual)) = parse_leading_usize(after_input_length) {
+            let after_actual = after_actual.trim_start();
+            for cmp in ["exceeds ", "exceeded ", "greater than ", "> "] {
+                if let Some(after_cmp) = after_actual.strip_prefix(cmp) {
+                    if ["maximum", "max", "limit", "allowed", "window"]
+                        .iter()
+                        .any(|word| after_cmp.contains(word))
+                    {
+                        let limit =
+                            after_cmp
+                                .split(|ch: char| !ch.is_ascii_digit())
+                                .find_map(|part| {
+                                    (!part.is_empty())
+                                        .then(|| part.parse::<usize>().ok())
+                                        .flatten()
+                                });
+                        return limit.is_none_or(|limit| actual > limit);
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+pub(super) fn is_explicit_input_context_overflow_message(message: &str) -> bool {
+    let normalized = normalize_overflow_message(message);
+    if normalized.is_empty() {
+        return false;
+    }
+    let direct_match = [
+        "context length exceeded",
+        "context size exceeded",
+        "context window exceeded",
+        "context window exceeds limit",
+        "context window limit exceeded",
+        "exceeds context window",
+        "exceeds the context window",
+        "exceeds context length",
+        "exceeds the context length",
+        "exceeds the available context size",
+        "exceed the available context size",
+        "exceeded the available context size",
+        "exceeds the maximum context length",
+        "exceeds maximum context length",
+        "exceeds model context length",
+        "exceeds the model's maximum context length",
+        "context window is too small",
+        "prompt is too long",
+        "input is too long",
+        "input length is too long",
+        "input length exceeds",
+        "input tokens exceed",
+        "input tokens exceeded",
+        "input exceeds context",
+        "input exceeds the context",
+        "request exceeds context",
+        "request exceeds the context",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker));
+
+    direct_match
+        || matches_maximum_context_length_overflow(&normalized)
+        || matches_combined_input_output_ceiling_overflow(&normalized)
+        || matches_input_length_upper_bound_overflow(&normalized)
+}
+
 pub(super) fn canonical_context_length_status_code(
     status: StatusCode,
     detail: Option<&UpstreamErrorDetail>,
@@ -839,14 +1063,11 @@ pub(super) fn canonical_context_length_status_code(
 ) -> Option<&'static str> {
     // Explicit authentication or account errors take precedence over wording
     // in the upstream message, which might mention the rejected prompt.
-    if status != StatusCode::BAD_REQUEST
-        || is_upstream_auth_error(detail)
-        || detail.is_some_and(|detail| {
-            matches!(
-                detail.code.as_deref(),
-                Some("insufficient_quota" | "quota_exceeded")
-            )
-        })
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE
+    ) || is_upstream_auth_error(detail)
+        || is_upstream_quota_error(detail)
     {
         return None;
     }
@@ -858,7 +1079,9 @@ pub(super) fn canonical_context_length_status_code(
             .any(|value| {
                 matches!(
                     value,
-                    "context_length_exceeded" | "exceed_context_size_error"
+                    "context_length_exceeded"
+                        | "exceed_context_size_error"
+                        | "model_context_window_exceeded"
                 )
             })
     }) {
@@ -869,26 +1092,12 @@ pub(super) fn canonical_context_length_status_code(
         .and_then(|detail| detail.message.as_deref())
         .or_else(|| {
             // Don't infer overflow from unrelated fields (e.g. echoed input) in a JSON body.
-            raw_text.filter(|text| !text.trim_start().starts_with(['{', '[', '"']))
+            detail
+                .is_none()
+                .then(|| raw_text.filter(|text| !text.trim_start().starts_with(['{', '[', '"'])))
+                .flatten()
         });
-    let explicit_overflow = message.is_some_and(|message| {
-        let message = message.to_ascii_lowercase();
-        [
-            "context length exceeded",
-            "context size exceeded",
-            "context window exceeded",
-            "exceeds context window",
-            "exceeds the context window",
-            "exceeds the available context size",
-            "exceed the available context size",
-            "exceeded the available context size",
-            "exceeds the maximum context length",
-            "context window is too small",
-            "prompt is too long",
-        ]
-        .iter()
-        .any(|marker| message.contains(marker))
-    });
+    let explicit_overflow = message.is_some_and(is_explicit_input_context_overflow_message);
 
     explicit_overflow.then_some("context_length_exceeded")
 }

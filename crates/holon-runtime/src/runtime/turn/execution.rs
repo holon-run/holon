@@ -75,9 +75,10 @@ use crate::runtime::{
 use holon_context::turn_local_projection::{
     append_follow_up_user_texts, append_inference_time, build_checkpoint_resume_round,
     build_round_estimated_tokens, build_round_estimated_tokens_with_controls,
-    build_turn_budget_warning, build_turn_local_projection_with_budget, estimate_tool_specs_tokens,
-    round_invalidates_checkpoint_anchor, ProjectionInputEstimate, TurnLocalCompactionStats,
-    TurnLocalProjectionOutcome,
+    build_turn_budget_warning, build_turn_local_projection_with_constraints,
+    estimate_tool_specs_tokens, recovery_tool_output_budget_ladder,
+    round_invalidates_checkpoint_anchor, ProjectionInputEstimate, TurnLocalCompactionConstraints,
+    TurnLocalCompactionStats, TurnLocalProjectionOutcome,
 };
 
 fn live_input_budget(
@@ -86,13 +87,14 @@ fn live_input_budget(
     tools: &[ToolSpec],
     context_config: &crate::context::ContextConfig,
     tool_output_budget: usize,
+    constraints: &TurnLocalCompactionConstraints,
 ) -> crate::runtime::input_consumption::projection::InputBudget {
     // Base remaining live-input headroom on the latest projected request rather
     // than summing uncompacted completed_rounds, so compacted long turns still
     // admit P2 live inputs into the real remaining window.
     let frame = build_provider_prompt_frame(prompt);
     let tool_overhead = estimate_tool_specs_tokens(tools);
-    let projected_baseline = match build_turn_local_projection_with_budget(
+    let projected_baseline = match build_turn_local_projection_with_constraints(
         &frame,
         rounds,
         tools,
@@ -104,6 +106,7 @@ fn live_input_budget(
         tool_output_budget,
         None,
         None,
+        constraints,
         |estimate, _| estimate.original_tokens,
     ) {
         TurnLocalProjectionOutcome::Projection(projection) => {
@@ -181,12 +184,12 @@ enum ProviderRequestBuild<T> {
 // Keep request-build owners alive through dispatch/recovery. Field order
 // matches the original reverse local-declaration drop order.
 struct ProviderContinuationRequestResources {
-    _projection_compaction: Option<TurnLocalCompactionStats>,
-    _tools: Vec<ToolSpec>,
-    _runtime_reminder: Option<String>,
+    projection_compaction: Option<TurnLocalCompactionStats>,
+    tools: Vec<ToolSpec>,
+    runtime_reminder: Option<String>,
     _checkpoint_request_id: Option<String>,
     _turn_budget: Option<crate::types::TurnBudget>,
-    _context_config: crate::context::ContextConfig,
+    context_config: crate::context::ContextConfig,
 }
 
 #[inline(never)]
@@ -455,69 +458,471 @@ fn provider_error_is_safe_for_context_recovery(error: &anyhow::Error) -> bool {
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextLengthRecoveryState {
+    Unused,
+    InFlight,
+    SucceededEarlierRound { recovered_round: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContextLengthExceededPhase {
+    NotRetried,
+    RecoveryRetryFailed,
+    PostRecoveryOverflow,
+}
+
+impl ContextLengthExceededPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRetried => "not_retried",
+            Self::RecoveryRetryFailed => "recovery_retry_failed",
+            Self::PostRecoveryOverflow => "post_recovery_overflow",
+        }
+    }
+}
+
+fn context_length_exceeded_disposition(
+    error: &anyhow::Error,
+    is_recovery_retry_dispatch: bool,
+    recovery_state: ContextLengthRecoveryState,
+) -> (ContextLengthExceededPhase, &'static str) {
+    if is_recovery_retry_dispatch || matches!(recovery_state, ContextLengthRecoveryState::InFlight)
+    {
+        return (
+            ContextLengthExceededPhase::RecoveryRetryFailed,
+            "the single recovery request was also rejected",
+        );
+    }
+    if matches!(
+        recovery_state,
+        ContextLengthRecoveryState::SucceededEarlierRound { .. }
+    ) {
+        return (
+            ContextLengthExceededPhase::PostRecoveryOverflow,
+            "context overflow recurred after the turn's single recovery had already succeeded",
+        );
+    }
+    let stream_started = holon_provider::provider::provider_transport_diagnostics(error)
+        .and_then(|diagnostics| diagnostics.response_stream_started)
+        == Some(true);
+    let reason = if stream_started {
+        "the response stream had already started and cannot be safely replayed"
+    } else if !provider_error_is_http_context_length_exceeded(error)
+        || !provider_error_is_safe_for_context_recovery(error)
+    {
+        "the failed request could not be verified to have produced no output or side effects"
+    } else {
+        "no smaller request could be prepared"
+    };
+    (ContextLengthExceededPhase::NotRetried, reason)
+}
+
 struct PendingContextRetry {
-    previous_request: ProviderTurnRequest,
-    previous_input_tokens: usize,
-    previous_wire_input_tokens: Option<usize>,
+    request: ProviderTurnRequest,
+    preview: holon_provider::provider::ContextRetryPreview,
+    projection_compaction: Option<TurnLocalCompactionStats>,
+    committed_constraints: TurnLocalCompactionConstraints,
     rejection: anyhow::Error,
     path: ContextRetryPath,
 }
 
-impl PendingContextRetry {
-    fn preview(
-        &self,
-        provider: &dyn crate::provider::AgentProvider,
-        candidate: &ProviderTurnRequest,
-    ) -> Option<holon_provider::provider::ContextRetryPreview> {
-        let preview = provider.preview_context_retry(&self.previous_request, candidate);
-        let accepted = preview.filter(|preview| {
-            self.previous_wire_input_tokens == Some(preview.previous_input_tokens)
-                && preview.fits
-                && preview.smaller
-        });
-        if accepted.is_none() {
-            tracing::debug!(
-                path = self.path.as_str(),
-                rejected_wire_input_tokens = self.previous_wire_input_tokens,
-                preview_previous_input_tokens = preview.map(|value| value.previous_input_tokens),
-                preview_candidate_input_tokens = preview.map(|value| value.candidate_input_tokens),
-                preview_fits = preview.map(|value| value.fits),
-                "context recovery did not verify a smaller request"
-            );
-        }
-        accepted
-    }
-}
-
 enum ContextRetryPath {
-    TurnLocal,
-    RecentTurns { previous: usize, next: usize },
+    TurnLocal {
+        compacted_rounds: usize,
+        tool_output_budget_cap: Option<usize>,
+    },
+    RecentTurns {
+        previous: usize,
+        next: usize,
+    },
 }
 
 impl ContextRetryPath {
     fn as_str(&self) -> &'static str {
         match self {
-            Self::TurnLocal => "turn_local",
+            Self::TurnLocal { .. } => "turn_local",
             Self::RecentTurns { .. } => "recent_turns",
         }
     }
 }
 
-fn smaller_history_projection(
-    prompt: &EffectivePrompt,
+fn recent_turns_recovery_budget_schedule(initial_budget: usize) -> Vec<usize> {
+    if initial_budget == 0 {
+        return Vec::new();
+    }
+    let first = initial_budget
+        .saturating_sub((initial_budget / 4).max(CONTEXT_LENGTH_RECOVERY_MIN_REDUCTION_TOKENS));
+    let mut targets = Vec::with_capacity(4);
+    for candidate in [first, initial_budget / 2, initial_budget / 4, 0] {
+        if candidate < initial_budget && !targets.contains(&candidate) {
+            targets.push(candidate);
+        }
+    }
+    targets
+}
+
+fn verify_context_retry_preview(
+    provider: &dyn crate::provider::AgentProvider,
+    previous_request: &ProviderTurnRequest,
+    previous_wire_input_tokens: Option<usize>,
+    candidate: &ProviderTurnRequest,
+) -> Option<holon_provider::provider::ContextRetryPreview> {
+    let preview = provider.preview_context_retry(previous_request, candidate);
+    let accepted = preview.filter(|preview| {
+        previous_wire_input_tokens == Some(preview.previous_input_tokens)
+            && preview.fits
+            && preview.smaller
+    });
+    if accepted.is_none() {
+        tracing::debug!(
+            rejected_wire_input_tokens = previous_wire_input_tokens,
+            preview_previous_input_tokens = preview.map(|value| value.previous_input_tokens),
+            preview_candidate_input_tokens = preview.map(|value| value.candidate_input_tokens),
+            preview_fits = preview.map(|value| value.fits),
+            preview_smaller = preview.map(|value| value.smaller),
+            "context recovery candidate did not verify a smaller fitting request"
+        );
+    }
+    accepted
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_initial_context_recovery_candidate(
+    provider: &dyn crate::provider::AgentProvider,
+    effective_prompt: &EffectivePrompt,
     available_tools: &[ToolSpec],
-) -> Option<(EffectivePrompt, ContextRetryPath)> {
-    let current_budget = prompt.recent_turns_initial_budget()?;
-    let reduction = (current_budget / 4).max(CONTEXT_LENGTH_RECOVERY_MIN_REDUCTION_TOKENS);
-    let next_budget = current_budget.saturating_sub(reduction);
-    let projected = prompt.reproject_recent_turns(next_budget, available_tools)?;
-    Some((
-        projected,
-        ContextRetryPath::RecentTurns {
-            previous: current_budget,
-            next: next_budget,
-        },
-    ))
+    native_web_search: Option<&holon_provider::provider::ProviderNativeWebSearchRequest>,
+    provider_session_id: &crate::provider::ProviderSessionId,
+    inference_time: &str,
+    previous_request: &ProviderTurnRequest,
+    previous_wire_input_tokens: Option<usize>,
+    rejection: anyhow::Error,
+) -> std::result::Result<(EffectivePrompt, PendingContextRetry), (anyhow::Error, &'static str)> {
+    let Some(initial_budget) = effective_prompt.recent_turns_initial_budget() else {
+        return Err((rejection, "no smaller request could be prepared"));
+    };
+    let mut saw_candidate = false;
+    for next_budget in recent_turns_recovery_budget_schedule(initial_budget) {
+        let Some(reprojected) =
+            effective_prompt.reproject_recent_turns(next_budget, available_tools)
+        else {
+            continue;
+        };
+        saw_candidate = true;
+        let Ok(mut candidate_request) = build_initial_provider_turn_request(
+            provider,
+            &reprojected,
+            available_tools.to_vec(),
+            native_web_search.cloned(),
+            Some(provider_session_id.clone()),
+        ) else {
+            break;
+        };
+        append_inference_time(&mut candidate_request.conversation, inference_time);
+        if let Some(preview) = verify_context_retry_preview(
+            provider,
+            previous_request,
+            previous_wire_input_tokens,
+            &candidate_request,
+        ) {
+            return Ok((
+                reprojected,
+                PendingContextRetry {
+                    request: candidate_request,
+                    preview,
+                    projection_compaction: None,
+                    committed_constraints: TurnLocalCompactionConstraints::default(),
+                    rejection,
+                    path: ContextRetryPath::RecentTurns {
+                        previous: initial_budget,
+                        next: next_budget,
+                    },
+                },
+            ));
+        }
+    }
+    let reason = if saw_candidate {
+        "no smaller request could be verified to fit"
+    } else {
+        "no smaller request could be prepared"
+    };
+    Err((rejection, reason))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_continuation_context_recovery_candidate(
+    agent_id: &str,
+    provider: &dyn crate::provider::AgentProvider,
+    effective_prompt: &EffectivePrompt,
+    completed_rounds: &[TurnRoundRecord],
+    request_tools: &[ToolSpec],
+    native_web_search: Option<&holon_provider::provider::ProviderNativeWebSearchRequest>,
+    provider_session_id: &crate::provider::ProviderSessionId,
+    runtime_reminder: Option<&str>,
+    inference_time: &str,
+    context_config: &crate::context::ContextConfig,
+    default_tool_output_budget: usize,
+    current_constraints: &TurnLocalCompactionConstraints,
+    previous_request: &ProviderTurnRequest,
+    previous_input_tokens: usize,
+    previous_wire_input_tokens: Option<usize>,
+    rejection: anyhow::Error,
+) -> std::result::Result<(EffectivePrompt, PendingContextRetry), (anyhow::Error, &'static str)> {
+    let evaluate = |prompt: &EffectivePrompt,
+                    candidate_constraints: &TurnLocalCompactionConstraints,
+                    trigger_budget: usize,
+                    keep_recent_budget: usize|
+     -> Option<(
+        ProviderTurnRequest,
+        holon_provider::provider::ContextRetryPreview,
+        Option<TurnLocalCompactionStats>,
+        TurnLocalCompactionConstraints,
+    )> {
+        let prompt_frame = build_provider_prompt_frame(prompt);
+        let outcome = build_turn_local_projection_with_constraints(
+            &prompt_frame,
+            completed_rounds,
+            request_tools,
+            // Compacting a rejected ordinary request must not turn its retry
+            // into a private checkpoint instead of an agent reply.
+            None,
+            None,
+            context_config.prompt_budget_estimated_tokens,
+            trigger_budget.min(context_config.prompt_budget_estimated_tokens),
+            keep_recent_budget,
+            default_tool_output_budget,
+            runtime_reminder,
+            Some(inference_time),
+            candidate_constraints,
+            |estimate, _| estimate.original_tokens,
+        );
+        let TurnLocalProjectionOutcome::Projection(projection) = outcome else {
+            return None;
+        };
+        let candidate_request = build_continuation_request(
+            crate::provider::ContinuationScopeId::new(agent_id),
+            Some(provider_session_id.clone()),
+            prompt_frame,
+            projection.conversation,
+            request_tools.to_vec(),
+            native_web_search.cloned(),
+        );
+        let preview = verify_context_retry_preview(
+            provider,
+            previous_request,
+            previous_wire_input_tokens,
+            &candidate_request,
+        )?;
+        let mut committed = candidate_constraints.clone();
+        if let Some(stats) = projection.compaction.as_ref() {
+            if stats.compacted_rounds > 0 {
+                committed.min_compacted_rounds =
+                    committed.min_compacted_rounds.max(stats.compacted_rounds);
+                let tail_cap = stats.exact_tail_rounds.max(1);
+                committed.max_exact_tail_rounds = Some(
+                    committed
+                        .max_exact_tail_rounds
+                        .map_or(tail_cap, |existing| existing.min(tail_cap)),
+                );
+            }
+        }
+        Some((candidate_request, preview, projection.compaction, committed))
+    };
+
+    let mut stage1_best: Option<(
+        ProviderTurnRequest,
+        holon_provider::provider::ContextRetryPreview,
+        Option<TurnLocalCompactionStats>,
+        TurnLocalCompactionConstraints,
+    )> = None;
+    let mut saw_any_projection_attempt = false;
+
+    // Stage 1: Multi-round recap compaction (fold older rounds, preserve tail).
+    if completed_rounds.len() >= 2 {
+        let retry_trigger = (previous_input_tokens.saturating_mul(3) / 4)
+            .min(context_config.compaction_trigger_estimated_tokens);
+        let retry_keep_recent =
+            (retry_trigger / 2).min(context_config.compaction_keep_recent_estimated_tokens);
+        let mut preferred_constraints = current_constraints.clone();
+        preferred_constraints.min_compacted_rounds =
+            preferred_constraints.min_compacted_rounds.max(1);
+        let mut strict_constraints = current_constraints.clone();
+        strict_constraints.min_compacted_rounds = strict_constraints
+            .min_compacted_rounds
+            .max(completed_rounds.len().saturating_sub(1));
+        strict_constraints.max_exact_tail_rounds = Some(1);
+
+        for (constraints, trigger, keep_recent) in [
+            (preferred_constraints, retry_trigger, retry_keep_recent),
+            (
+                strict_constraints,
+                context_config.compaction_trigger_estimated_tokens,
+                context_config.compaction_keep_recent_estimated_tokens,
+            ),
+        ] {
+            saw_any_projection_attempt = true;
+            if let Some(candidate) = evaluate(effective_prompt, &constraints, trigger, keep_recent)
+            {
+                let reduction_tokens = candidate
+                    .1
+                    .previous_input_tokens
+                    .saturating_sub(candidate.1.candidate_input_tokens);
+                let meaningful_reduction =
+                    reduction_tokens.saturating_mul(100) >= candidate.1.previous_input_tokens * 15;
+                if meaningful_reduction {
+                    let compacted_rounds = candidate
+                        .2
+                        .as_ref()
+                        .map_or(candidate.3.min_compacted_rounds, |s| s.compacted_rounds);
+                    return Ok((
+                        effective_prompt.clone(),
+                        PendingContextRetry {
+                            request: candidate.0,
+                            preview: candidate.1,
+                            projection_compaction: candidate.2,
+                            committed_constraints: candidate.3,
+                            rejection,
+                            path: ContextRetryPath::TurnLocal {
+                                compacted_rounds,
+                                tool_output_budget_cap: None,
+                            },
+                        },
+                    ));
+                }
+                if stage1_best.as_ref().is_none_or(|best| {
+                    candidate.1.candidate_input_tokens < best.1.candidate_input_tokens
+                }) {
+                    stage1_best = Some(candidate);
+                }
+            }
+        }
+    }
+
+    // Stage 2: Bounded structured tool-result compaction on the tail round(s),
+    // covering single-round overflow (rounds.len() == 1) and multi-round turns
+    // with an oversized tail tool output without raw JSON truncation.
+    let tail_start = if completed_rounds.len() >= 2 {
+        completed_rounds.len().saturating_sub(1)
+    } else {
+        0
+    };
+    let tool_budget_ladder = recovery_tool_output_budget_ladder(
+        completed_rounds,
+        tail_start,
+        default_tool_output_budget,
+        current_constraints,
+    );
+    let mut best_tool_constraints = current_constraints.clone();
+    if tail_start > 0 {
+        best_tool_constraints.min_compacted_rounds =
+            best_tool_constraints.min_compacted_rounds.max(tail_start);
+        best_tool_constraints.max_exact_tail_rounds = Some(1);
+    }
+    for tool_budget in tool_budget_ladder {
+        saw_any_projection_attempt = true;
+        let mut candidate_constraints = current_constraints.clone();
+        if tail_start > 0 {
+            candidate_constraints.min_compacted_rounds =
+                candidate_constraints.min_compacted_rounds.max(tail_start);
+            candidate_constraints.max_exact_tail_rounds = Some(1);
+        }
+        for round in &completed_rounds[tail_start..] {
+            candidate_constraints
+                .round_tool_output_budgets
+                .insert(round.round, tool_budget);
+        }
+        best_tool_constraints = candidate_constraints.clone();
+        if let Some(candidate) = evaluate(
+            effective_prompt,
+            &candidate_constraints,
+            context_config.compaction_trigger_estimated_tokens,
+            context_config.compaction_keep_recent_estimated_tokens,
+        ) {
+            let compacted_rounds = candidate
+                .2
+                .as_ref()
+                .map_or(candidate.3.min_compacted_rounds, |s| s.compacted_rounds);
+            return Ok((
+                effective_prompt.clone(),
+                PendingContextRetry {
+                    request: candidate.0,
+                    preview: candidate.1,
+                    projection_compaction: candidate.2,
+                    committed_constraints: candidate.3,
+                    rejection,
+                    path: ContextRetryPath::TurnLocal {
+                        compacted_rounds,
+                        tool_output_budget_cap: Some(tool_budget),
+                    },
+                },
+            ));
+        }
+    }
+
+    // If Stage 1 produced a valid smaller fitting candidate and Stage 2 could not
+    // improve on it (e.g. tail has no compactable envelopes), accept Stage 1.
+    if let Some(candidate) = stage1_best {
+        let compacted_rounds = candidate
+            .2
+            .as_ref()
+            .map_or(candidate.3.min_compacted_rounds, |s| s.compacted_rounds);
+        return Ok((
+            effective_prompt.clone(),
+            PendingContextRetry {
+                request: candidate.0,
+                preview: candidate.1,
+                projection_compaction: candidate.2,
+                committed_constraints: candidate.3,
+                rejection,
+                path: ContextRetryPath::TurnLocal {
+                    compacted_rounds,
+                    tool_output_budget_cap: None,
+                },
+            },
+        ));
+    }
+
+    // Stage 3: Bounded recent_turns history reprojection combined with the best
+    // turn-local constraints.
+    if let Some(initial_budget) = effective_prompt.recent_turns_initial_budget() {
+        for next_budget in recent_turns_recovery_budget_schedule(initial_budget) {
+            let Some(reprojected) =
+                effective_prompt.reproject_recent_turns(next_budget, request_tools)
+            else {
+                continue;
+            };
+            saw_any_projection_attempt = true;
+            if let Some(candidate) = evaluate(
+                &reprojected,
+                &best_tool_constraints,
+                context_config.compaction_trigger_estimated_tokens,
+                context_config.compaction_keep_recent_estimated_tokens,
+            ) {
+                return Ok((
+                    reprojected,
+                    PendingContextRetry {
+                        request: candidate.0,
+                        preview: candidate.1,
+                        projection_compaction: candidate.2,
+                        committed_constraints: candidate.3,
+                        rejection,
+                        path: ContextRetryPath::RecentTurns {
+                            previous: initial_budget,
+                            next: next_budget,
+                        },
+                    },
+                ));
+            }
+        }
+    }
+
+    let reason = if saw_any_projection_attempt {
+        "no smaller request could be verified to fit"
+    } else {
+        "no smaller request could be prepared"
+    };
+    Err((rejection, reason))
 }
 
 impl RuntimeHandle {
@@ -532,16 +937,30 @@ impl RuntimeHandle {
                 "round": round,
                 "attempt": 1,
                 "path": recovery.path.as_str(),
+                "previous_wire_input_tokens": recovery.preview.previous_input_tokens,
+                "candidate_wire_input_tokens": recovery.preview.candidate_input_tokens,
                 "provider_attempt_timeline": provider_attempt_timeline(&recovery.rejection),
         });
-        if let ContextRetryPath::RecentTurns { previous, next } = recovery.path {
-            data["previous_recent_turns_budget"] = previous.into();
-            data["next_recent_turns_budget"] = next.into();
+        match recovery.path {
+            ContextRetryPath::TurnLocal {
+                compacted_rounds,
+                tool_output_budget_cap,
+            } => {
+                data["compacted_rounds"] = compacted_rounds.into();
+                if let Some(cap) = tool_output_budget_cap {
+                    data["tool_output_budget_cap"] = cap.into();
+                }
+            }
+            ContextRetryPath::RecentTurns { previous, next } => {
+                data["previous_recent_turns_budget"] = previous.into();
+                data["next_recent_turns_budget"] = next.into();
+            }
         }
         self.append_original_audit_event(AuditEvent::legacy("turn_context_length_recovery", data))
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn maybe_handle_context_length_exceeded(
         &self,
         agent_id: &str,
@@ -550,6 +969,7 @@ impl RuntimeHandle {
         duration_ms: u64,
         persist_terminal: bool,
         completed_rounds: &[TurnRoundRecord],
+        phase: ContextLengthExceededPhase,
         reason: &str,
     ) -> Result<Option<AgentLoopOutcome>> {
         if !provider_error_is_context_length_exceeded(error) {
@@ -561,6 +981,7 @@ impl RuntimeHandle {
             serde_json::json!({
                 "agent_id": agent_id,
                 "round": round,
+                "recovery_phase": phase.as_str(),
                 "reason": reason,
                 "token_usage": provider_attempt_timeline(error)
                     .and_then(|timeline| timeline.aggregated_token_usage.clone()),
@@ -1775,8 +2196,14 @@ impl RuntimeHandle {
         followups: &[String],
     ) -> crate::runtime::input_consumption::projection::InputBudget {
         let context_config = self.current_context_config().await;
-        let mut budget =
-            live_input_budget(prompt, rounds, tools, &context_config, tool_output_budget);
+        let mut budget = live_input_budget(
+            prompt,
+            rounds,
+            tools,
+            &context_config,
+            tool_output_budget,
+            &TurnLocalCompactionConstraints::default(),
+        );
         budget.tokens = budget
             .tokens
             .saturating_sub(build_round_estimated_tokens(assistant, results, followups));
@@ -4506,6 +4933,7 @@ impl RuntimeHandle {
                         &available_tools,
                         &context_config,
                         tool_output_budget_estimated_tokens,
+                        &TurnLocalCompactionConstraints::default(),
                     );
                     interjections.extend(
                         Box::pin(runtime.attach_live_inputs(
@@ -5793,6 +6221,8 @@ impl<'a> TurnExecution<'a> {
         let mut max_output_recovery_count = 0usize;
         let mut operator_output_recovery_chain = false;
         let mut context_length_recovery_attempts = 0usize;
+        let mut context_length_recovery_state = ContextLengthRecoveryState::Unused;
+        let mut compaction_constraints = TurnLocalCompactionConstraints::default();
         let mut input_budget_sample: Option<InputBudgetSample> = None;
         let decision_tool_calls = Arc::new(AtomicUsize::new(0));
         let provider_recovery = model_selection.recovery.clone();
@@ -6026,6 +6456,7 @@ impl<'a> TurnExecution<'a> {
                     &available_tools,
                     &context_config,
                     tool_output_budget,
+                    &compaction_constraints,
                 );
                 let attached =
                     Box::pin(runtime.attach_live_inputs(agent_id, round, available_bytes, false))
@@ -6063,31 +6494,18 @@ impl<'a> TurnExecution<'a> {
                 let context_build_started_at = chrono::Utc::now();
 
                 if round == 1 {
-                    let (request, mut context_management, context_build_ms) =
-                        boxed_provider_round(|| async {
-                            let request_build_started = std::time::Instant::now();
-                            let request_build_started_at = chrono::Utc::now();
-                            let mut request = build_initial_provider_turn_request(
-                                provider.as_ref(),
-                                &effective_prompt,
-                                available_tools.clone(),
-                                native_web_search.clone(),
-                                Some(runtime.inner.provider_session_id.clone()),
-                            )?;
-                            append_inference_time(&mut request.conversation, &inference_time);
-                            crate::diagnostics::io_probe::context_request_prepared(agent_id);
-                            crate::diagnostics::record_provider_request_build(
-                                request_build_started.elapsed(),
-                            );
-                            record_turn_local_span(
-                                trace_context.as_ref(),
-                                "holon.provider.request_build",
-                                agent_id,
-                                round,
-                                request_build_started_at,
-                            );
+                    let pending_recovery = pending_context_retry.take();
+                    let (
+                        request,
+                        mut context_management,
+                        context_build_ms,
+                        wire_budget,
+                        context_retry_rejection,
+                        context_retry_constraints,
+                    ) = if let Some(recovery) = pending_recovery {
+                        let context_management = {
                             let mut context_management =
-                                context_management_diagnostic(provider.as_ref(), &request);
+                                context_management_diagnostic(provider.as_ref(), &recovery.request);
                             context_management["runtime_time"] = serde_json::json!({
                                 "current_time": runtime_time.current_time(),
                                 "timezone": runtime_time.timezone().to_string(),
@@ -6104,45 +6522,87 @@ impl<'a> TurnExecution<'a> {
                                 projection_budget,
                                 projection_outcome,
                             );
-                            let context_build_ms = context_build_started.elapsed().as_millis() as u64;
-                            record_turn_local_span(
-                                trace_context.as_ref(),
-                                "holon.turn.context_build",
-                                agent_id,
-                                round,
-                                context_build_started_at,
-                            );
-                            Ok::<_, anyhow::Error>((request, context_management, context_build_ms))
-                        })
-                        .await?;
-                    let mut context_retry_rejection = None;
-                    let wire_budget = if let Some(recovery) = pending_context_retry.take() {
-                        let preflight = recovery.preview(provider.as_ref(), &request);
-                        if preflight.is_none() {
-                            if matches!(recovery.path, ContextRetryPath::TurnLocal) {
-                                if let Some((reprojected, path)) = smaller_history_projection(&effective_prompt, &request.tools) {
-                                    effective_prompt = reprojected;
-                                    pending_context_retry = Some(PendingContextRetry {
-                                        path,
-                                        ..recovery
-                                    });
-                                    continue 'provider_round;
-                                }
-                            }
-                            let outcome = runtime.maybe_handle_context_length_exceeded(
-                                agent_id, round, &recovery.rejection,
-                                turn_started_at.elapsed().as_millis() as u64, persist_terminal,
-                                &completed_rounds, "no smaller request could be verified to fit",
-                            ).await?.expect("pending context retry requires a context rejection");
-                            return Ok(ProviderRoundResult::Terminal(outcome));
-                        }
+                            context_management
+                        };
                         runtime.record_context_retry(agent_id, round, &recovery).await?;
-                        context_retry_rejection = Some(recovery.rejection);
                         context_length_recovery_attempts += 1;
+                        context_length_recovery_state = ContextLengthRecoveryState::InFlight;
                         next_dispatch_reason = ProviderDispatchReason::Retry;
-                        preflight
+                        (
+                            recovery.request,
+                            context_management,
+                            context_build_started.elapsed().as_millis() as u64,
+                            Some(recovery.preview),
+                            Some(recovery.rejection),
+                            Some(recovery.committed_constraints),
+                        )
                     } else {
-                        provider.preview_context_retry(&request, &request)
+                        let (request, context_management, context_build_ms) =
+                            boxed_provider_round(|| async {
+                                let request_build_started = std::time::Instant::now();
+                                let request_build_started_at = chrono::Utc::now();
+                                let mut request = build_initial_provider_turn_request(
+                                    provider.as_ref(),
+                                    &effective_prompt,
+                                    available_tools.clone(),
+                                    native_web_search.clone(),
+                                    Some(runtime.inner.provider_session_id.clone()),
+                                )?;
+                                append_inference_time(&mut request.conversation, &inference_time);
+                                crate::diagnostics::io_probe::context_request_prepared(agent_id);
+                                crate::diagnostics::record_provider_request_build(
+                                    request_build_started.elapsed(),
+                                );
+                                record_turn_local_span(
+                                    trace_context.as_ref(),
+                                    "holon.provider.request_build",
+                                    agent_id,
+                                    round,
+                                    request_build_started_at,
+                                );
+                                let mut context_management =
+                                    context_management_diagnostic(provider.as_ref(), &request);
+                                context_management["runtime_time"] = serde_json::json!({
+                                    "current_time": runtime_time.current_time(),
+                                    "timezone": runtime_time.timezone().to_string(),
+                                    "sample_fingerprint": format!("sha256:{:x}", Sha256::digest(inference_time.as_bytes())),
+                                });
+                                context_management["history_projection"] = projection_diagnostic(
+                                    &effective_prompt,
+                                    projection_selector,
+                                    projection_fallback_reason,
+                                    history_window_scope,
+                                    history_window_limit,
+                                    history_window_turns_loaded,
+                                    history_window_source,
+                                    projection_budget,
+                                    projection_outcome,
+                                );
+                                let context_build_ms =
+                                    context_build_started.elapsed().as_millis() as u64;
+                                record_turn_local_span(
+                                    trace_context.as_ref(),
+                                    "holon.turn.context_build",
+                                    agent_id,
+                                    round,
+                                    context_build_started_at,
+                                );
+                                Ok::<_, anyhow::Error>((
+                                    request,
+                                    context_management,
+                                    context_build_ms,
+                                ))
+                            })
+                            .await?;
+                        let wire_budget = provider.preview_context_retry(&request, &request);
+                        (
+                            request,
+                            context_management,
+                            context_build_ms,
+                            wire_budget,
+                            None,
+                            None,
+                        )
                     };
                     let dispatch_started_at = Utc::now();
                     dispatch_ordinal += 1;
@@ -6289,6 +6749,9 @@ impl<'a> TurnExecution<'a> {
                             continue 'provider_round;
                         }
                         ProviderRoundDispatch::Reselect(model, timeline) => {
+                            if let Some(committed) = context_retry_constraints.as_ref() {
+                                compaction_constraints.tighten_from(committed);
+                            }
                             reselected_attempts = timeline;
                             input_budget_sample = None;
                             let from_model = turn_model.model.effective_model.clone();
@@ -6366,6 +6829,20 @@ impl<'a> TurnExecution<'a> {
                     }
                     break Ok(match result {
                         Ok((response, attempt_timeline)) => {
+                            if let Some(committed) = context_retry_constraints.as_ref() {
+                                compaction_constraints.tighten_from(committed);
+                            }
+                            if context_retry_rejection.is_some()
+                                || matches!(
+                                    context_length_recovery_state,
+                                    ContextLengthRecoveryState::InFlight
+                                )
+                            {
+                                context_length_recovery_state =
+                                    ContextLengthRecoveryState::SucceededEarlierRound {
+                                        recovered_round: round,
+                                    };
+                            }
                             let identities = if runtime.active_provider_admission()?.is_some() {
                                 Vec::new()
                             } else if let Some(timeline) = attempt_timeline.as_ref() {
@@ -6433,29 +6910,43 @@ impl<'a> TurnExecution<'a> {
                                     let outcome = runtime.maybe_handle_context_length_exceeded(
                                         agent_id, round, rejection,
                                         turn_started_at.elapsed().as_millis() as u64, persist_terminal,
-                                        &completed_rounds, "the smaller request was not admitted",
+                                        &completed_rounds, ContextLengthExceededPhase::NotRetried,
+                                        "the smaller request was not admitted",
                                     ).await?.expect("pending context retry requires a context rejection");
                                     return Ok(ProviderRoundResult::Terminal(outcome));
                                 }
                                 return Err(err);
                             }
-                            if provider_error_is_http_context_length_exceeded(&err)
+                            let mut not_retried_reason: Option<&'static str> = None;
+                            let err = if provider_error_is_http_context_length_exceeded(&err)
                                 && context_length_recovery_attempts < CONTEXT_LENGTH_RECOVERY_MAX_RETRIES
                                 && provider_error_is_safe_for_context_recovery(&err)
                             {
-                                if let Some((recovered_prompt, path)) = smaller_history_projection(&effective_prompt, &available_tools) {
-                                    effective_prompt = recovered_prompt;
-                                    pending_context_retry = Some(PendingContextRetry {
-                                        previous_request: request,
-                                        previous_input_tokens: projection_input.original_tokens,
-                                        previous_wire_input_tokens: wire_budget.map(|budget| budget.candidate_input_tokens),
-                                        rejection: err,
-                                        path,
-                                    });
-                                    input_budget_sample = None;
-                                    continue 'provider_round;
+                                match prepare_initial_context_recovery_candidate(
+                                    provider.as_ref(),
+                                    &effective_prompt,
+                                    &available_tools,
+                                    native_web_search.as_ref(),
+                                    &runtime.inner.provider_session_id,
+                                    &inference_time,
+                                    &request,
+                                    wire_budget.map(|budget| budget.candidate_input_tokens),
+                                    err,
+                                ) {
+                                    Ok((recovered_prompt, prepared)) => {
+                                        effective_prompt = recovered_prompt;
+                                        pending_context_retry = Some(prepared);
+                                        input_budget_sample = None;
+                                        continue 'provider_round;
+                                    }
+                                    Err((err, reason)) => {
+                                        not_retried_reason = Some(reason);
+                                        err
+                                    }
                                 }
-                            }
+                            } else {
+                                err
+                            };
                             if let Some(timeline) = provider_attempt_timeline(&err) {
                                 runtime
                                     .append_provider_attempt_failure_events(
@@ -6463,6 +6954,14 @@ impl<'a> TurnExecution<'a> {
                                     )
                                     .await?;
                             }
+                            let (phase, reason) = match not_retried_reason {
+                                Some(reason) => (ContextLengthExceededPhase::NotRetried, reason),
+                                None => context_length_exceeded_disposition(
+                                    &err,
+                                    context_retry_rejection.is_some(),
+                                    context_length_recovery_state,
+                                ),
+                            };
                             if let Some(outcome) = runtime
                                 .maybe_handle_context_length_exceeded(
                                     agent_id,
@@ -6471,13 +6970,8 @@ impl<'a> TurnExecution<'a> {
                                     turn_started_at.elapsed().as_millis() as u64,
                                     persist_terminal,
                                     &completed_rounds,
-                                    if context_length_recovery_attempts > 0 {
-                                        "the single recovery request was also rejected"
-                                    } else if !provider_error_is_safe_for_context_recovery(&err) {
-                                        "the failed request could not be verified to have produced no output or side effects"
-                                    } else {
-                                        "no smaller request could be prepared"
-                                    },
+                                    phase,
+                                    reason,
                                 )
                                 .await?
                             {
@@ -6513,6 +7007,97 @@ impl<'a> TurnExecution<'a> {
                         }
                     });
                 } else {
+                    let pending_recovery = pending_context_retry.take();
+                    let (
+                        request_resources,
+                        turn_local_compaction,
+                        request,
+                        mut context_management,
+                        context_build_ms,
+                        wire_budget,
+                        context_retry_rejection,
+                        context_retry_constraints,
+                    ) = if let Some(recovery) = pending_recovery {
+                        let context_config = runtime.current_context_config().await;
+                        let turn_local_compaction = recovery.projection_compaction.as_ref().map(|compaction| {
+                            serde_json::json!({
+                                "trigger_reason": compaction.trigger_reason,
+                                "prompt_budget_estimated_tokens": compaction.prompt_budget_estimated_tokens,
+                                "compaction_trigger_estimated_tokens": compaction.compaction_trigger_estimated_tokens,
+                                "compaction_keep_recent_estimated_tokens": compaction.keep_recent_estimated_tokens,
+                                "tool_output_truncation_estimated_tokens": compaction.tool_output_budget_estimated_tokens,
+                                "pre_compaction_estimated_tokens": compaction.pre_compaction_estimated_tokens,
+                                "compacted_rounds": compaction.compacted_rounds,
+                                "exact_tail_rounds": compaction.exact_tail_rounds,
+                                "degraded_rounds": compaction.degraded_rounds,
+                                "projected_estimated_tokens": compaction.projected_estimated_tokens,
+                                "effective_budget_estimated_tokens": compaction.effective_budget_estimated_tokens,
+                                "tool_overhead_estimated_tokens": compaction.tool_overhead_estimated_tokens,
+                                "compacted_tool_results": compaction.compacted_tool_results,
+                                "preserved_artifact_refs": compaction.preserved_artifact_refs,
+                                "trigger_budget_fallback_applied": compaction.trigger_budget_fallback_applied,
+                                "strict_fallback_applied": compaction.strict_fallback_applied,
+                                "checkpoint_request_id": compaction.checkpoint_request_id,
+                                "checkpoint_mode": compaction.checkpoint_mode.map(|mode| mode.as_str()),
+                                "checkpoint_anchor_generation": compaction.checkpoint_anchor_generation,
+                                "checkpoint_base_round": compaction.checkpoint_base_round,
+                                "previous_checkpoint_round": compaction.previous_checkpoint_round,
+                                "anchor_changed_since_checkpoint": compaction.anchor_changed_since_checkpoint,
+                                "last_round_degraded": compaction.last_round_degraded,
+                            })
+                        });
+                        if let Some(compaction_json) = turn_local_compaction.as_ref() {
+                            let mut event_data = compaction_json.clone();
+                            event_data["agent_id"] = agent_id.into();
+                            event_data["round"] = round.into();
+                            runtime
+                                .append_original_audit_event(AuditEvent::legacy(
+                                    "turn_local_compaction_applied",
+                                    event_data,
+                                ))
+                                .await?;
+                        }
+                        let mut context_management =
+                            context_management_diagnostic(provider.as_ref(), &recovery.request);
+                        context_management["runtime_time"] = serde_json::json!({
+                            "current_time": runtime_time.current_time(),
+                            "timezone": runtime_time.timezone().to_string(),
+                            "sample_fingerprint": format!("sha256:{:x}", Sha256::digest(inference_time.as_bytes())),
+                        });
+                        context_management["history_projection"] = projection_diagnostic(
+                            &effective_prompt,
+                            projection_selector,
+                            projection_fallback_reason,
+                            history_window_scope,
+                            history_window_limit,
+                            history_window_turns_loaded,
+                            history_window_source,
+                            projection_budget,
+                            projection_outcome,
+                        );
+                        runtime.record_context_retry(agent_id, round, &recovery).await?;
+                        context_length_recovery_attempts += 1;
+                        context_length_recovery_state = ContextLengthRecoveryState::InFlight;
+                        next_dispatch_reason = ProviderDispatchReason::Retry;
+                        let tools = recovery.request.tools.clone();
+                        (
+                            ProviderContinuationRequestResources {
+                                projection_compaction: recovery.projection_compaction,
+                                tools,
+                                runtime_reminder: None,
+                                _checkpoint_request_id: None,
+                                _turn_budget: None,
+                                context_config,
+                            },
+                            turn_local_compaction,
+                            recovery.request,
+                            context_management,
+                            context_build_started.elapsed().as_millis() as u64,
+                            Some(recovery.preview),
+                            Some(recovery.rejection),
+                            Some(recovery.committed_constraints),
+                        )
+                    } else {
                     let request_build = boxed_provider_round(|| async {
                         let context_config = runtime.current_context_config().await;
                         let (turn_index, turn_budget) = {
@@ -6556,36 +7141,26 @@ impl<'a> TurnExecution<'a> {
                             available_tools.clone()
                         };
                         let checkpoint_anchor = checkpoint_state.projection_anchor();
-                        // Compacting a rejected ordinary request must not turn its
-                        // retry into a private checkpoint instead of an agent reply.
-                        let can_request_checkpoint =
-                            pending_context_retry.is_none() || checkpoint_state.pending.is_some();
                         let projection = loop {
-                            let retry_trigger = pending_context_retry.as_ref()
-                                .filter(|retry| matches!(retry.path, ContextRetryPath::TurnLocal))
-                                .map(|retry| retry.previous_input_tokens.saturating_mul(3) / 4);
                             let template = fingerprint(&prompt_frame, &request_tools);
                             let candidate_model = turn_model.model.effective_model.as_string();
-                            match build_turn_local_projection_with_budget(
+                            match build_turn_local_projection_with_constraints(
                                 &prompt_frame,
                                 &completed_rounds,
                                 &request_tools,
-                                can_request_checkpoint.then_some(&checkpoint_anchor),
+                                Some(&checkpoint_anchor),
                                 checkpoint_request_id.clone(),
                                 // Turn-local continuation projection covers the complete provider request.
                                 // The bounded turn projection budget only applies to initial recent_turns.
                                 context_config.prompt_budget_estimated_tokens,
-                                retry_trigger.map_or(context_config.compaction_trigger_estimated_tokens, |target| {
-                                    target.min(context_config.compaction_trigger_estimated_tokens)
-                                }),
-                                retry_trigger.map_or(context_config.compaction_keep_recent_estimated_tokens, |target| {
-                                    (target / 2).min(context_config.compaction_keep_recent_estimated_tokens)
-                                }),
+                                context_config.compaction_trigger_estimated_tokens,
+                                context_config.compaction_keep_recent_estimated_tokens,
                                 turn_model.model
                                     .resolved_policy
                                     .tool_output_truncation_estimated_tokens,
                                 runtime_reminder.as_deref(),
                                 Some(&inference_time),
+                                &compaction_constraints,
                                 |projection_estimate, compacted| {
                                     projection_estimate.estimate(input_budget_sample.as_ref().and_then(|sample| {
                                         sample.for_request(&candidate_model, provider.transport_id(), template, compacted)
@@ -6593,29 +7168,6 @@ impl<'a> TurnExecution<'a> {
                                 },
                             ) {
                                 TurnLocalProjectionOutcome::Projection(projection) => break projection,
-                                TurnLocalProjectionOutcome::BaselineOverBudget(_)
-                                    if pending_context_retry.is_some() =>
-                                {
-                                    let mut recovery = pending_context_retry.take()
-                                        .expect("context retry was checked");
-                                    if matches!(recovery.path, ContextRetryPath::TurnLocal) {
-                                        if let Some((reprojected, path)) =
-                                            smaller_history_projection(&effective_prompt, &request_tools)
-                                        {
-                                            effective_prompt = reprojected;
-                                            prompt_frame = build_provider_prompt_frame(&effective_prompt);
-                                            recovery.path = path;
-                                            pending_context_retry = Some(recovery);
-                                            continue;
-                                        }
-                                    }
-                                    let outcome = runtime.maybe_handle_context_length_exceeded(
-                                        agent_id, round, &recovery.rejection,
-                                        turn_started_at.elapsed().as_millis() as u64, persist_terminal,
-                                        &completed_rounds, "the required content still exceeds the prompt budget",
-                                    ).await?.expect("pending context retry requires a context rejection");
-                                    return Ok(ProviderRequestBuild::Terminal(outcome));
-                                }
                                 TurnLocalProjectionOutcome::BaselineOverBudget(diagnostics)
                                     if diagnostics.reason == "minimum_exact_round_unfit"
                                         && recent_turns_retry_attempts < RECENT_TURNS_RETRY_LIMIT
@@ -6774,7 +7326,7 @@ impl<'a> TurnExecution<'a> {
                             }),
                         )).await?;
                             if let (Some(request_id), Some(mode), Some(anchor_generation)) = (
-                                compaction.checkpoint_request_id.clone().filter(|_| pending_context_retry.is_none()),
+                                compaction.checkpoint_request_id.clone(),
                                 compaction.checkpoint_mode,
                                 compaction.checkpoint_anchor_generation,
                             ) {
@@ -6843,12 +7395,12 @@ impl<'a> TurnExecution<'a> {
                         );
                         Ok::<_, anyhow::Error>(ProviderRequestBuild::Ready((
                             ProviderContinuationRequestResources {
-                                _projection_compaction: projection.compaction,
-                                _tools: request_tools,
-                                _runtime_reminder: runtime_reminder,
+                                projection_compaction: projection.compaction,
+                                tools: request_tools,
+                                runtime_reminder,
                                 _checkpoint_request_id: checkpoint_request_id,
                                 _turn_budget: turn_budget,
-                                _context_config: context_config,
+                                context_config,
                             },
                             turn_local_compaction,
                             request,
@@ -6858,10 +7410,10 @@ impl<'a> TurnExecution<'a> {
                     })
                     .await?;
                     let (
-                        _request_resources,
+                        request_resources,
                         turn_local_compaction,
                         request,
-                        mut context_management,
+                        context_management,
                         context_build_ms,
                     ) = match request_build {
                         ProviderRequestBuild::Ready(request) => request,
@@ -6869,34 +7421,17 @@ impl<'a> TurnExecution<'a> {
                             return Ok(ProviderRoundResult::Terminal(outcome));
                         }
                     };
-                    let mut context_retry_rejection = None;
-                    let wire_budget = if let Some(recovery) = pending_context_retry.take() {
-                        let preflight = recovery.preview(provider.as_ref(), &request);
-                        if preflight.is_none() {
-                            if matches!(recovery.path, ContextRetryPath::TurnLocal) {
-                                if let Some((reprojected, path)) = smaller_history_projection(&effective_prompt, &request.tools) {
-                                    effective_prompt = reprojected;
-                                    pending_context_retry = Some(PendingContextRetry {
-                                        path,
-                                        ..recovery
-                                    });
-                                    continue 'provider_round;
-                                }
-                            }
-                            let outcome = runtime.maybe_handle_context_length_exceeded(
-                                agent_id, round, &recovery.rejection,
-                                turn_started_at.elapsed().as_millis() as u64, persist_terminal,
-                                &completed_rounds, "no smaller request could be verified to fit",
-                            ).await?.expect("pending context retry requires a context rejection");
-                            return Ok(ProviderRoundResult::Terminal(outcome));
-                        }
-                        runtime.record_context_retry(agent_id, round, &recovery).await?;
-                        context_retry_rejection = Some(recovery.rejection);
-                        context_length_recovery_attempts += 1;
-                        next_dispatch_reason = ProviderDispatchReason::Retry;
-                        preflight
-                    } else {
-                        provider.preview_context_retry(&request, &request)
+                    let wire_budget = provider.preview_context_retry(&request, &request);
+                    (
+                        request_resources,
+                        turn_local_compaction,
+                        request,
+                        context_management,
+                        context_build_ms,
+                        wire_budget,
+                        None,
+                        None,
+                    )
                     };
                     let dispatch_started_at = Utc::now();
                     dispatch_ordinal += 1;
@@ -7049,6 +7584,9 @@ impl<'a> TurnExecution<'a> {
                             continue 'provider_round;
                         }
                         ProviderRoundDispatch::Reselect(model, timeline) => {
+                            if let Some(committed) = context_retry_constraints.as_ref() {
+                                compaction_constraints.tighten_from(committed);
+                            }
                             reselected_attempts = timeline;
                             input_budget_sample = None;
                             let from_model = turn_model.model.effective_model.clone();
@@ -7125,20 +7663,50 @@ impl<'a> TurnExecution<'a> {
                         }
                     }
                     break Ok(match result {
-                        Ok((response, attempt_timeline)) => ProviderRoundResult::Completed((
-                            response,
-                            attempt_timeline,
-                            empty_length_dispatch,
-                            context_management
-                                .as_object()
-                                .cloned()
-                                .unwrap_or_default(),
-                            context_build_ms,
-                            provider_started_at,
-                            provider_completed_at,
-                            provider_round_ms,
-                            turn_local_compaction,
-                        )),
+                        Ok((response, attempt_timeline)) => {
+                            if let Some(committed) = context_retry_constraints.as_ref() {
+                                compaction_constraints.tighten_from(committed);
+                            }
+                            if context_retry_rejection.is_some()
+                                || matches!(
+                                    context_length_recovery_state,
+                                    ContextLengthRecoveryState::InFlight
+                                )
+                            {
+                                context_length_recovery_state =
+                                    ContextLengthRecoveryState::SucceededEarlierRound {
+                                        recovered_round: round,
+                                    };
+                            } else if matches!(
+                                context_length_recovery_state,
+                                ContextLengthRecoveryState::SucceededEarlierRound { .. }
+                            ) {
+                                if let Some(stats) =
+                                    request_resources.projection_compaction.as_ref()
+                                {
+                                    if stats.compacted_rounds > 0 {
+                                        compaction_constraints.min_compacted_rounds =
+                                            compaction_constraints
+                                                .min_compacted_rounds
+                                                .max(stats.compacted_rounds);
+                                    }
+                                }
+                            }
+                            ProviderRoundResult::Completed((
+                                response,
+                                attempt_timeline,
+                                empty_length_dispatch,
+                                context_management
+                                    .as_object()
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                context_build_ms,
+                                provider_started_at,
+                                provider_completed_at,
+                                provider_round_ms,
+                                turn_local_compaction,
+                            ))
+                        }
                         Err(err) => {
                             if let Some(aborted) = err.downcast_ref::<CurrentRunAborted>() {
                                 runtime
@@ -7160,26 +7728,53 @@ impl<'a> TurnExecution<'a> {
                                     let outcome = runtime.maybe_handle_context_length_exceeded(
                                         agent_id, round, rejection,
                                         turn_started_at.elapsed().as_millis() as u64, persist_terminal,
-                                        &completed_rounds, "the smaller request was not admitted",
+                                        &completed_rounds, ContextLengthExceededPhase::NotRetried,
+                                        "the smaller request was not admitted",
                                     ).await?.expect("pending context retry requires a context rejection");
                                     return Ok(ProviderRoundResult::Terminal(outcome));
                                 }
                                 return Err(err);
                             }
-                            if provider_error_is_http_context_length_exceeded(&err)
+                            let mut not_retried_reason: Option<&'static str> = None;
+                            let err = if provider_error_is_http_context_length_exceeded(&err)
                                 && context_length_recovery_attempts < CONTEXT_LENGTH_RECOVERY_MAX_RETRIES
                                 && provider_error_is_safe_for_context_recovery(&err)
                             {
-                                pending_context_retry = Some(PendingContextRetry {
-                                    previous_request: request,
-                                    previous_input_tokens: projection_input.original_tokens,
-                                    previous_wire_input_tokens: wire_budget.map(|budget| budget.candidate_input_tokens),
-                                    rejection: err,
-                                    path: ContextRetryPath::TurnLocal,
-                                });
-                                input_budget_sample = None;
-                                continue 'provider_round;
-                            }
+                                match prepare_continuation_context_recovery_candidate(
+                                    agent_id,
+                                    provider.as_ref(),
+                                    &effective_prompt,
+                                    &completed_rounds,
+                                    &request_resources.tools,
+                                    native_web_search.as_ref(),
+                                    &runtime.inner.provider_session_id,
+                                    request_resources.runtime_reminder.as_deref(),
+                                    &inference_time,
+                                    &request_resources.context_config,
+                                    turn_model
+                                        .model
+                                        .resolved_policy
+                                        .tool_output_truncation_estimated_tokens,
+                                    &compaction_constraints,
+                                    &request,
+                                    projection_input.original_tokens,
+                                    wire_budget.map(|budget| budget.candidate_input_tokens),
+                                    err,
+                                ) {
+                                    Ok((recovered_prompt, prepared)) => {
+                                        effective_prompt = recovered_prompt;
+                                        pending_context_retry = Some(prepared);
+                                        input_budget_sample = None;
+                                        continue 'provider_round;
+                                    }
+                                    Err((err, reason)) => {
+                                        not_retried_reason = Some(reason);
+                                        err
+                                    }
+                                }
+                            } else {
+                                err
+                            };
                             if let Some(timeline) = provider_attempt_timeline(&err) {
                                 runtime
                                     .append_provider_attempt_failure_events(
@@ -7187,6 +7782,14 @@ impl<'a> TurnExecution<'a> {
                                     )
                                     .await?;
                             }
+                            let (phase, reason) = match not_retried_reason {
+                                Some(reason) => (ContextLengthExceededPhase::NotRetried, reason),
+                                None => context_length_exceeded_disposition(
+                                    &err,
+                                    context_retry_rejection.is_some(),
+                                    context_length_recovery_state,
+                                ),
+                            };
                             if let Some(outcome) = runtime
                                 .maybe_handle_context_length_exceeded(
                                     agent_id,
@@ -7195,13 +7798,8 @@ impl<'a> TurnExecution<'a> {
                                     turn_started_at.elapsed().as_millis() as u64,
                                     persist_terminal,
                                     &completed_rounds,
-                                    if context_length_recovery_attempts > 0 {
-                                        "the single recovery request was also rejected"
-                                    } else if !provider_error_is_safe_for_context_recovery(&err) {
-                                        "the failed request could not be verified to have produced no output or side effects"
-                                    } else {
-                                        "no smaller request could be prepared"
-                                    },
+                                    phase,
+                                    reason,
                                 )
                                 .await?
                             {
