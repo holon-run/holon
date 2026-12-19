@@ -1456,6 +1456,8 @@ async fn worktree_remove_outcomes_distinguish_intact_refusal_from_unconfirmed_re
     let (exit0_wt, exit0_root) = make_root("er-exit0-unremoved", "wt-exit0-unremoved")?;
     let (partial_wt, partial_root) = make_root("er-partial-mutation", "wt-partial-mutation")?;
     let (timeout_wt, timeout_root) = make_root("er-timeout-unknown", "wt-timeout-unknown")?;
+    #[cfg(unix)]
+    let (signal_wt, signal_root) = make_root("er-signal-killed", "wt-signal-killed")?;
     let (removed_err_wt, removed_err_root) =
         make_root("er-nonzero-after-remove", "wt-nonzero-after-remove")?;
 
@@ -1485,6 +1487,16 @@ async fn worktree_remove_outcomes_distinguish_intact_refusal_from_unconfirmed_re
         timeout_root.filesystem_path.clone(),
         |_anchor, _path| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
     );
+    #[cfg(unix)]
+    let _g_signal =
+        install_worktree_remove_test_hook(signal_root.filesystem_path.clone(), |_anchor, _path| {
+            use std::os::unix::process::ExitStatusExt;
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(9),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        });
     let _g_removed_err = install_worktree_remove_test_hook(
         removed_err_root.filesystem_path.clone(),
         |anchor, path| {
@@ -1503,7 +1515,9 @@ async fn worktree_remove_outcomes_distinguish_intact_refusal_from_unconfirmed_re
     let deletion_id = job.deletion_id.clone();
     host.execute_deletion_job(job).await?;
 
-    let settled = wait_for_settled_resources(&host, &deletion_id, child.incarnation, 5).await;
+    let expected_roots = if cfg!(unix) { 6 } else { 5 };
+    let settled =
+        wait_for_settled_resources(&host, &deletion_id, child.incarnation, expected_roots).await;
     let by_root: std::collections::BTreeMap<_, _> = settled
         .iter()
         .map(|r| (r.execution_root_id.as_str(), r))
@@ -1558,8 +1572,9 @@ async fn worktree_remove_outcomes_distinguish_intact_refusal_from_unconfirmed_re
     assert!(intent_is_set("er-partial-mutation")?);
     assert!(partial_wt.exists());
 
-    // 4. Process timeout/error leaves outcome unknown, keeps `intent_at`, and
-    //    settles as non-retryable `removal_unconfirmed` even when files remain.
+    // 4. Process timeout/error (or signal termination without an exit code)
+    //    leaves outcome unknown, keeps `intent_at`, and settles as non-retryable
+    //    `removal_unconfirmed` even when files remain.
     let timed_out = by_root["er-timeout-unknown"];
     assert_eq!(timed_out.status, "retained");
     assert_eq!(timed_out.reason.as_deref(), Some("removal_unconfirmed"));
@@ -1567,6 +1582,25 @@ async fn worktree_remove_outcomes_distinguish_intact_refusal_from_unconfirmed_re
     assert!(!timed_out.disposal_allowed);
     assert!(intent_is_set("er-timeout-unknown")?);
     assert_eq!(fs::read_to_string(timeout_wt.join("tracked.txt"))?, "keep");
+
+    #[cfg(unix)]
+    {
+        let signal_killed = by_root["er-signal-killed"];
+        assert_eq!(signal_killed.status, "retained");
+        assert_eq!(signal_killed.reason.as_deref(), Some("removal_unconfirmed"));
+        assert!(!signal_killed.retryable);
+        assert!(!signal_killed.disposal_allowed);
+        assert!(intent_is_set("er-signal-killed")?);
+        assert_eq!(fs::read_to_string(signal_wt.join("tracked.txt"))?, "keep");
+        assert!(
+            !host.retry_deletion_resource(&holon_client::wire::RetryDeletionResource {
+                deletion_id: deletion_id.clone(),
+                incarnation: child.incarnation,
+                execution_root_id: "er-signal-killed".into(),
+                expected_version: signal_killed.version,
+            })?
+        );
+    }
 
     // 5. Non-zero exit after actual double-absent removal reconciles to `removed`.
     let removed_err = by_root["er-nonzero-after-remove"];
@@ -1607,7 +1641,8 @@ async fn worktree_remove_outcomes_distinguish_intact_refusal_from_unconfirmed_re
             expected_version: intact.version,
         })?
     );
-    let after_retry = wait_for_settled_resources(&host, &deletion_id, child.incarnation, 5).await;
+    let after_retry =
+        wait_for_settled_resources(&host, &deletion_id, child.incarnation, expected_roots).await;
     let retried_intact = after_retry
         .iter()
         .find(|r| r.execution_root_id == "er-intact-refusal")

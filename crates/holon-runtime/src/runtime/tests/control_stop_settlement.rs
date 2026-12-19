@@ -426,6 +426,25 @@ async fn deleting_service_shutdown_preserves_original_admission(fault: bool) {
         crate::types::AgentRegistryStatus::Deleting
     );
     assert!(runtime.inner.mutation_owner.capture().unwrap().is_some());
+    if !fault {
+        let shutdown_audit_unqualified_count: usize = runtime
+            .runtime_db()
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_events
+                 WHERE agent_id = ?1
+                   AND kind IN ('runtime_service_shutdown_requested', 'current_run_aborted')
+                   AND current_read_revision IS NULL",
+                rusqlite::params![agent_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            shutdown_audit_unqualified_count, 2,
+            "deleting scope persists shutdown audit diagnostics without birthing new Current addresses"
+        );
+    }
     assert!(
         runtime.enqueue(prompt()).await.is_err(),
         "retirement keeps new admission closed"
@@ -434,7 +453,8 @@ async fn deleting_service_shutdown_preserves_original_admission(fault: bool) {
 
 #[tokio::test]
 async fn deleting_service_shutdown_settles_original_provider_attempt_and_outcome() {
-    deleting_service_shutdown_preserves_original_admission(false).await;
+    let fault = false;
+    deleting_service_shutdown_preserves_original_admission(fault).await;
 }
 
 #[tokio::test]

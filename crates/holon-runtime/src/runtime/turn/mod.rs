@@ -522,44 +522,48 @@ impl RuntimeHandle {
         )
     }
 
-    pub(super) async fn persist_turn_aborted_record(
-        &self,
-        run_id: &str,
-        reason: &str,
+    #[inline(never)]
+    pub(super) fn persist_turn_aborted_record<'a>(
+        &'a self,
+        run_id: &'a str,
+        reason: &'a str,
         last_assistant_message: Option<String>,
         duration_ms: u64,
         persist: bool,
-    ) -> Result<TurnTerminalRecord> {
-        let record = self
-            .build_turn_aborted_record(reason, last_assistant_message, duration_ms)
-            .await;
-        if persist {
-            let transition = TurnTerminalTransition {
-                turn_record: self.build_turn_record(&record).await?,
-                terminal: record.clone(),
-                prepared_work_item_completion: None,
-                prepared_wait_for: None,
-                provider_recovery_message: None,
-                terminal_tool_executions: Vec::new(),
-            };
-            self.commit_terminal_transition(
-                &transition,
-                vec![AuditEvent::legacy(
-                    "turn_terminal_aborted",
-                    serde_json::json!({
-                        "run_id": run_id,
-                        "reason": reason,
-                        "turn_id": record.turn_id.clone(),
-                        "turn_index": record.turn_index,
-                        "kind": record.kind,
-                        "completed_at": record.completed_at,
-                        "duration_ms": record.duration_ms,
-                    }),
-                )],
-            )
-            .await?;
-        }
-        Ok(record)
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<TurnTerminalRecord>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let record = self
+                .build_turn_aborted_record(reason, last_assistant_message, duration_ms)
+                .await;
+            if persist {
+                let transition = TurnTerminalTransition {
+                    turn_record: self.build_turn_record(&record).await?,
+                    terminal: record.clone(),
+                    prepared_work_item_completion: None,
+                    prepared_wait_for: None,
+                    provider_recovery_message: None,
+                    terminal_tool_executions: Vec::new(),
+                };
+                self.commit_terminal_transition(
+                    &transition,
+                    vec![AuditEvent::legacy(
+                        "turn_terminal_aborted",
+                        serde_json::json!({
+                            "run_id": run_id,
+                            "reason": reason,
+                            "turn_id": record.turn_id.clone(),
+                            "turn_index": record.turn_index,
+                            "kind": record.kind,
+                            "completed_at": record.completed_at,
+                            "duration_ms": record.duration_ms,
+                        }),
+                    )],
+                )
+                .await?;
+            }
+            Ok(record)
+        })
     }
 
     pub(super) async fn build_turn_aborted_record(

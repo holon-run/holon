@@ -958,83 +958,88 @@ impl RuntimeHandle {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn maybe_handle_context_length_exceeded(
-        &self,
-        agent_id: &str,
+    #[inline(never)]
+    pub(super) fn maybe_handle_context_length_exceeded<'a>(
+        &'a self,
+        agent_id: &'a str,
         round: usize,
-        error: &anyhow::Error,
+        error: &'a anyhow::Error,
         duration_ms: u64,
         persist_terminal: bool,
-        completed_rounds: &[TurnRoundRecord],
+        completed_rounds: &'a [TurnRoundRecord],
         phase: ContextLengthExceededPhase,
-        reason: &str,
-    ) -> Result<Option<AgentLoopOutcome>> {
-        if !provider_error_is_context_length_exceeded(error) {
-            return Ok(None);
-        }
+        reason: &'a str,
+    ) -> std::pin::Pin<
+        Box<impl std::future::Future<Output = Result<Option<AgentLoopOutcome>>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if !provider_error_is_context_length_exceeded(error) {
+                return Ok(None);
+            }
 
-        self.append_original_audit_event(AuditEvent::legacy(
-            "turn_context_length_exceeded",
-            serde_json::json!({
-                "agent_id": agent_id,
-                "round": round,
-                "recovery_phase": phase.as_str(),
-                "reason": reason,
-                "token_usage": provider_attempt_timeline(error)
-                    .and_then(|timeline| timeline.aggregated_token_usage.clone()),
-                "provider_attempt_timeline": provider_attempt_timeline(error),
-            }),
-        ))
-        .await?;
-        let completed_tool_results: usize = completed_rounds
-            .iter()
-            .map(|round| round.tool_result_envelopes.len())
-            .sum();
-        let visible_results = completed_rounds
-            .iter()
-            .rev()
-            .filter(|round| !round.tool_result_envelopes.is_empty())
-            .take(3)
-            .map(|round| format!("round {}", round.round))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let result_reference = if visible_results.is_empty() {
-            String::new()
-        } else {
-            format!(" Result references in this turn’s history: {visible_results}.")
-        };
-        let final_text = format!(
-            "Turn stopped because the provider rejected the request with context_length_exceeded ({reason}). \
-            Completed before stopping: {} model round(s) and {completed_tool_results} recorded tool result(s). \
-            Completed tools were not rerun.{result_reference} \
-            The requested work is unfinished. Review those results before resuming the remaining work with a smaller context.",
-            completed_rounds.len(),
-        );
-        let terminal = self
-            .persist_turn_terminal_record(
-                TurnTerminalKind::Aborted,
-                Some(final_text.clone()),
-                None,
-                duration_ms,
-                None,
-                persist_terminal,
-            )
+            self.append_original_audit_event(AuditEvent::legacy(
+                "turn_context_length_exceeded",
+                serde_json::json!({
+                    "agent_id": agent_id,
+                    "round": round,
+                    "recovery_phase": phase.as_str(),
+                    "reason": reason,
+                    "token_usage": provider_attempt_timeline(error)
+                        .and_then(|timeline| timeline.aggregated_token_usage.clone()),
+                    "provider_attempt_timeline": provider_attempt_timeline(error),
+                }),
+            ))
             .await?;
-        Ok(Some(AgentLoopOutcome {
-            final_text,
-            final_citations: Vec::new(),
-            final_text_source_assistant_round_id: None,
-            turn_index: terminal.turn_index,
-            terminal,
-            should_sleep: false,
-            sleep_duration_ms: None,
-            allow_sleep_runnable_work_override: false,
-            terminal_kind: TurnTerminalKind::Aborted,
-            prepared_work_item_completion: None,
-            prepared_wait_for: None,
-            provider_recovery_message: None,
-            terminal_tool_executions: Vec::new(),
-        }))
+            let completed_tool_results: usize = completed_rounds
+                .iter()
+                .map(|round| round.tool_result_envelopes.len())
+                .sum();
+            let visible_results = completed_rounds
+                .iter()
+                .rev()
+                .filter(|round| !round.tool_result_envelopes.is_empty())
+                .take(3)
+                .map(|round| format!("round {}", round.round))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let result_reference = if visible_results.is_empty() {
+                String::new()
+            } else {
+                format!(" Result references in this turn’s history: {visible_results}.")
+            };
+            let final_text = format!(
+                "Turn stopped because the provider rejected the request with context_length_exceeded ({reason}). \
+                Completed before stopping: {} model round(s) and {completed_tool_results} recorded tool result(s). \
+                Completed tools were not rerun.{result_reference} \
+                The requested work is unfinished. Review those results before resuming the remaining work with a smaller context.",
+                completed_rounds.len(),
+            );
+            let terminal = self
+                .persist_turn_terminal_record(
+                    TurnTerminalKind::Aborted,
+                    Some(final_text.clone()),
+                    None,
+                    duration_ms,
+                    None,
+                    persist_terminal,
+                )
+                .await?;
+            Ok(Some(AgentLoopOutcome {
+                final_text,
+                final_citations: Vec::new(),
+                final_text_source_assistant_round_id: None,
+                turn_index: terminal.turn_index,
+                terminal,
+                should_sleep: false,
+                sleep_duration_ms: None,
+                allow_sleep_runnable_work_override: false,
+                terminal_kind: TurnTerminalKind::Aborted,
+                prepared_work_item_completion: None,
+                prepared_wait_for: None,
+                provider_recovery_message: None,
+                terminal_tool_executions: Vec::new(),
+            }))
+        })
     }
 
     pub(super) fn persist_turn_terminal_record<'a>(
@@ -1184,7 +1189,35 @@ impl RuntimeHandle {
         })
     }
 
-    pub(in crate::runtime) async fn maybe_defer_provider_lineage_failure(
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(in crate::runtime) fn maybe_defer_provider_lineage_failure<'a>(
+        &'a self,
+        agent_id: &'a str,
+        round: usize,
+        error: &'a anyhow::Error,
+        recovery: Option<&'a ProviderRecoveryDirective>,
+        last_assistant_message: Option<String>,
+        duration_ms: u64,
+        side_effect_boundary_crossed: bool,
+        persist_terminal: bool,
+    ) -> std::pin::Pin<
+        Box<impl std::future::Future<Output = Result<Option<AgentLoopOutcome>>> + Send + 'a>,
+    > {
+        Box::pin(self.maybe_defer_provider_lineage_failure_inner(
+            agent_id,
+            round,
+            error,
+            recovery,
+            last_assistant_message,
+            duration_ms,
+            side_effect_boundary_crossed,
+            persist_terminal,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn maybe_defer_provider_lineage_failure_inner(
         &self,
         agent_id: &str,
         round: usize,
@@ -1583,47 +1616,50 @@ impl RuntimeHandle {
             terminal_tool_executions: Vec::new(),
         }))
     }
-    async fn append_provider_attempt_failure_events(
-        &self,
-        agent_id: &str,
+    #[inline(never)]
+    fn append_provider_attempt_failure_events<'a>(
+        &'a self,
+        agent_id: &'a str,
         round: usize,
-        timeline: &ProviderAttemptTimeline,
-    ) -> Result<()> {
-        let (turn_id, turn_index) = {
-            let guard = self.inner.agent.lock().await;
-            (guard.state.current_turn_id.clone(), guard.state.turn_index)
-        };
-        for attempt in &timeline.attempts {
-            if attempt.outcome == ProviderAttemptOutcome::Succeeded {
-                continue;
+        timeline: &'a ProviderAttemptTimeline,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let (turn_id, turn_index) = {
+                let guard = self.inner.agent.lock().await;
+                (guard.state.current_turn_id.clone(), guard.state.turn_index)
+            };
+            for attempt in &timeline.attempts {
+                if attempt.outcome == ProviderAttemptOutcome::Succeeded {
+                    continue;
+                }
+                self.append_original_audit_event(AuditEvent::legacy(
+                    "provider_attempt_failed",
+                    serde_json::json!({
+                        "agent_id": agent_id,
+                        "turn_id": turn_id,
+                        "turn_index": turn_index,
+                        "round": round,
+                        "provider": attempt.provider,
+                        "model_ref": attempt.model_ref,
+                        "attempt": attempt.attempt,
+                        "max_attempts": attempt.max_attempts,
+                        "started_at": attempt.started_at,
+                        "completed_at": attempt.completed_at,
+                        "duration_ms": attempt.duration_ms,
+                        "failure_kind": attempt.failure_kind,
+                        "disposition": attempt.disposition,
+                        "outcome": attempt.outcome,
+                        "advanced_to_fallback": attempt.advanced_to_fallback,
+                        "backoff_ms": attempt.backoff_ms,
+                        "backoff_source": attempt.backoff_source,
+                        "pending_fallback_model_ref": timeline.pending_fallback_model_ref,
+                        "pending_fallback_disposition": timeline.pending_fallback_disposition,
+                    }),
+                ))
+                .await?;
             }
-            self.append_original_audit_event(AuditEvent::legacy(
-                "provider_attempt_failed",
-                serde_json::json!({
-                    "agent_id": agent_id,
-                    "turn_id": turn_id,
-                    "turn_index": turn_index,
-                    "round": round,
-                    "provider": attempt.provider,
-                    "model_ref": attempt.model_ref,
-                    "attempt": attempt.attempt,
-                    "max_attempts": attempt.max_attempts,
-                    "started_at": attempt.started_at,
-                    "completed_at": attempt.completed_at,
-                    "duration_ms": attempt.duration_ms,
-                    "failure_kind": attempt.failure_kind,
-                    "disposition": attempt.disposition,
-                    "outcome": attempt.outcome,
-                    "advanced_to_fallback": attempt.advanced_to_fallback,
-                    "backoff_ms": attempt.backoff_ms,
-                    "backoff_source": attempt.backoff_source,
-                    "pending_fallback_model_ref": timeline.pending_fallback_model_ref,
-                    "pending_fallback_disposition": timeline.pending_fallback_disposition,
-                }),
-            ))
-            .await?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Write the attempt-level usage ledger rows for one provider round.
@@ -1631,204 +1667,216 @@ impl RuntimeHandle {
     /// The ledger is runtime state (`state/runtime.sqlite`), not trace data: it
     /// must survive diagnostics sampling and the much shorter trace retention
     /// window, so it is written here instead of through the trace pipeline.
-    pub(super) async fn record_provider_attempt_usage(
-        &self,
-        agent_id: &str,
+    #[inline(never)]
+    pub(super) fn record_provider_attempt_usage<'a>(
+        &'a self,
+        agent_id: &'a str,
         round: usize,
-        timeline: Option<&ProviderAttemptTimeline>,
-        trace: Option<&crate::observability::TraceContext>,
-    ) -> Result<()> {
-        let Some(timeline) = timeline.filter(|timeline| !timeline.attempts.is_empty()) else {
-            return Ok(());
-        };
-        let (turn_id, work_item_id) = {
-            let guard = self.inner.agent.lock().await;
-            (
-                guard.state.current_turn_id.clone(),
-                guard.state.current_turn_work_item_id.clone(),
-            )
-        };
-        let records = usage_attempt_records(
-            agent_id,
-            turn_id.as_deref(),
-            work_item_id.as_deref(),
-            round,
-            trace.map(|trace| trace.trace_id.as_str()),
-            timeline,
-        );
-        self.runtime_db().enqueue_usage_attempts(records)
+        timeline: Option<&'a ProviderAttemptTimeline>,
+        trace: Option<&'a crate::observability::TraceContext>,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(timeline) = timeline.filter(|timeline| !timeline.attempts.is_empty()) else {
+                return Ok(());
+            };
+            let (turn_id, work_item_id) = {
+                let guard = self.inner.agent.lock().await;
+                (
+                    guard.state.current_turn_id.clone(),
+                    guard.state.current_turn_work_item_id.clone(),
+                )
+            };
+            let records = usage_attempt_records(
+                agent_id,
+                turn_id.as_deref(),
+                work_item_id.as_deref(),
+                round,
+                trace.map(|trace| trace.trace_id.as_str()),
+                timeline,
+            );
+            self.runtime_db().enqueue_usage_attempts(records)
+        })
     }
 
     /// Publishes the whitelisted `provider_switch` fact: the runtime moved the
     /// turn to a different model route. It reports the switch only; it makes
     /// no claim about success, degradation confirmation, or cross-turn state.
     #[allow(clippy::too_many_arguments)]
-    async fn append_provider_switch_event(
-        &self,
-        agent_id: &str,
-        turn_id: &str,
+    #[inline(never)]
+    fn append_provider_switch_event<'a>(
+        &'a self,
+        agent_id: &'a str,
+        turn_id: &'a str,
         turn_index: u64,
         round: usize,
         switch_ordinal: u64,
-        from_provider: &str,
-        from_model_ref: &str,
-        to_provider: &str,
-        to_model_ref: &str,
+        from_provider: &'a str,
+        from_model_ref: &'a str,
+        to_provider: &'a str,
+        to_model_ref: &'a str,
         reason: ProviderSwitchReason,
-    ) -> Result<()> {
-        let occurred_at = self.now();
-        let event = AuditEvent::typed(
-            RuntimeEventKind::ProviderSwitch,
-            &ProviderSwitchEvent {
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let occurred_at = self.now();
+            let event = AuditEvent::typed(
+                RuntimeEventKind::ProviderSwitch,
+                &ProviderSwitchEvent {
+                    turn_id: turn_id.to_string(),
+                    turn_index,
+                    round,
+                    switch_ordinal,
+                    from_provider: from_provider.to_string(),
+                    from_model_ref: from_model_ref.to_string(),
+                    to_provider: to_provider.to_string(),
+                    to_model_ref: to_model_ref.to_string(),
+                    reason_category: reason,
+                    occurred_at,
+                },
+            )?;
+            let evidence = ModelSwitchEvidence {
+                switch_id: format!("model_switch:{turn_id}:{switch_ordinal}"),
                 turn_id: turn_id.to_string(),
-                turn_index,
-                round,
-                switch_ordinal,
                 from_provider: from_provider.to_string(),
                 from_model_ref: from_model_ref.to_string(),
                 to_provider: to_provider.to_string(),
                 to_model_ref: to_model_ref.to_string(),
-                reason_category: reason,
+                reason_category: reason.as_str().to_string(),
                 occurred_at,
-            },
-        )?;
-        let evidence = ModelSwitchEvidence {
-            switch_id: format!("model_switch:{turn_id}:{switch_ordinal}"),
-            turn_id: turn_id.to_string(),
-            from_provider: from_provider.to_string(),
-            from_model_ref: from_model_ref.to_string(),
-            to_provider: to_provider.to_string(),
-            to_model_ref: to_model_ref.to_string(),
-            reason_category: reason.as_str().to_string(),
-            occurred_at,
-        };
-        self.append_observation_audit_event(event).await?;
-        self.runtime_db()
-            .record_model_switch_evidence(agent_id, &evidence)
+            };
+            self.append_observation_audit_event(event).await?;
+            self.runtime_db()
+                .record_model_switch_evidence(agent_id, &evidence)
+        })
     }
 
     /// Publishes `provider_request_started` before the dispatch call so the
     /// event order matches the causal order.
     #[allow(clippy::too_many_arguments)]
-    async fn append_provider_request_started_event(
-        &self,
-        agent_id: &str,
-        request_id: &str,
-        turn_id: &str,
+    #[inline(never)]
+    fn append_provider_request_started_event<'a>(
+        &'a self,
+        agent_id: &'a str,
+        request_id: &'a str,
+        turn_id: &'a str,
         turn_index: u64,
         round: usize,
-        provider: &str,
-        model_ref: &str,
+        provider: &'a str,
+        model_ref: &'a str,
         started_at: DateTime<Utc>,
         dispatch_reason: ProviderDispatchReason,
-    ) -> Result<()> {
-        let evidence = ModelRequestEvidence {
-            request_id: request_id.to_string(),
-            turn_id: turn_id.to_string(),
-            provider: provider.to_string(),
-            model_ref: model_ref.to_string(),
-            dispatch_reason: dispatch_reason.as_str().to_string(),
-            status: ModelRequestStatus::InFlight,
-            started_at,
-            duration_ms: None,
-            failure_kind: None,
-        };
-        let event = AuditEvent::typed(
-            RuntimeEventKind::ProviderRequestStarted,
-            &ProviderRequestStartedEvent {
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let evidence = ModelRequestEvidence {
                 request_id: request_id.to_string(),
                 turn_id: turn_id.to_string(),
-                turn_index,
-                round,
                 provider: provider.to_string(),
                 model_ref: model_ref.to_string(),
+                dispatch_reason: dispatch_reason.as_str().to_string(),
+                status: ModelRequestStatus::InFlight,
                 started_at,
-                dispatch_reason,
-            },
-        )?;
-        self.append_observation_audit_event(event).await?;
-        self.runtime_db()
-            .record_model_request_evidence(agent_id, &evidence)
+                duration_ms: None,
+                failure_kind: None,
+            };
+            let event = AuditEvent::typed(
+                RuntimeEventKind::ProviderRequestStarted,
+                &ProviderRequestStartedEvent {
+                    request_id: request_id.to_string(),
+                    turn_id: turn_id.to_string(),
+                    turn_index,
+                    round,
+                    provider: provider.to_string(),
+                    model_ref: model_ref.to_string(),
+                    started_at,
+                    dispatch_reason,
+                },
+            )?;
+            self.append_observation_audit_event(event).await?;
+            self.runtime_db()
+                .record_model_request_evidence(agent_id, &evidence)
+        })
     }
 
     /// Publishes `provider_request_finished` for the dispatch identified by
     /// `request_id`. A started request without a finished counterpart stays
     /// unpaired on purpose; this helper never fabricates a success.
     #[allow(clippy::too_many_arguments)]
-    async fn append_provider_request_finished_event(
-        &self,
-        agent_id: &str,
-        request_id: &str,
-        turn_id: &str,
+    #[inline(never)]
+    fn append_provider_request_finished_event<'a>(
+        &'a self,
+        agent_id: &'a str,
+        request_id: &'a str,
+        turn_id: &'a str,
         started_at: DateTime<Utc>,
         dispatch_reason: ProviderDispatchReason,
-        started_provider: &str,
-        started_model_ref: &str,
+        started_provider: &'a str,
+        started_model_ref: &'a str,
         outcome: ProviderRequestOutcome,
-        timeline: Option<&ProviderAttemptTimeline>,
+        timeline: Option<&'a ProviderAttemptTimeline>,
         completed_at: DateTime<Utc>,
         duration_ms: u64,
         request_input_budget: serde_json::Value,
-    ) -> Result<()> {
-        let actual_model_ref = timeline.and_then(|timeline| {
-            timeline
-                .winning_model_ref
-                .as_deref()
-                .or(timeline.active_model_ref.as_deref())
-        });
-        let route_known = actual_model_ref.is_some();
-        let model_ref = actual_model_ref.unwrap_or(started_model_ref);
-        let provider = timeline
-            .and_then(|timeline| {
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let actual_model_ref = timeline.and_then(|timeline| {
                 timeline
-                    .attempts
-                    .iter()
-                    .rev()
-                    .find(|attempt| attempt.model_ref == model_ref)
-            })
-            .map(|attempt| attempt.provider.clone())
-            .unwrap_or_else(|| started_provider.to_string());
-        let failure_kind = if outcome == ProviderRequestOutcome::Succeeded {
-            None
-        } else {
-            timeline
-                .and_then(provider_timeline_failure_kind)
-                .filter(|kind| PUBLIC_PROVIDER_FAILURE_KINDS.contains(kind))
-                .map(str::to_string)
-        };
-        let status = match outcome {
-            ProviderRequestOutcome::Succeeded => ModelRequestStatus::Succeeded,
-            ProviderRequestOutcome::Failed => ModelRequestStatus::Failed,
-            ProviderRequestOutcome::Aborted => ModelRequestStatus::Aborted,
-        };
-        let evidence = ModelRequestEvidence {
-            request_id: request_id.to_string(),
-            turn_id: turn_id.to_string(),
-            provider: provider.clone(),
-            model_ref: model_ref.to_string(),
-            dispatch_reason: dispatch_reason.as_str().to_string(),
-            status,
-            started_at,
-            duration_ms: Some(duration_ms),
-            failure_kind: failure_kind.clone(),
-        };
-        let event = AuditEvent::typed(
-            RuntimeEventKind::ProviderRequestFinished,
-            &ProviderRequestFinishedEvent {
+                    .winning_model_ref
+                    .as_deref()
+                    .or(timeline.active_model_ref.as_deref())
+            });
+            let route_known = actual_model_ref.is_some();
+            let model_ref = actual_model_ref.unwrap_or(started_model_ref);
+            let provider = timeline
+                .and_then(|timeline| {
+                    timeline
+                        .attempts
+                        .iter()
+                        .rev()
+                        .find(|attempt| attempt.model_ref == model_ref)
+                })
+                .map(|attempt| attempt.provider.clone())
+                .unwrap_or_else(|| started_provider.to_string());
+            let failure_kind = if outcome == ProviderRequestOutcome::Succeeded {
+                None
+            } else {
+                timeline
+                    .and_then(provider_timeline_failure_kind)
+                    .filter(|kind| PUBLIC_PROVIDER_FAILURE_KINDS.contains(kind))
+                    .map(str::to_string)
+            };
+            let status = match outcome {
+                ProviderRequestOutcome::Succeeded => ModelRequestStatus::Succeeded,
+                ProviderRequestOutcome::Failed => ModelRequestStatus::Failed,
+                ProviderRequestOutcome::Aborted => ModelRequestStatus::Aborted,
+            };
+            let evidence = ModelRequestEvidence {
                 request_id: request_id.to_string(),
-                outcome,
-                provider,
+                turn_id: turn_id.to_string(),
+                provider: provider.clone(),
                 model_ref: model_ref.to_string(),
-                completed_at,
-                duration_ms,
-                failure_kind,
-                route_known,
-                request_input_budget: Some(request_input_budget),
-            },
-        )?;
-        self.append_observation_audit_event(event).await?;
-        self.runtime_db()
-            .record_model_request_evidence(agent_id, &evidence)
+                dispatch_reason: dispatch_reason.as_str().to_string(),
+                status,
+                started_at,
+                duration_ms: Some(duration_ms),
+                failure_kind: failure_kind.clone(),
+            };
+            let event = AuditEvent::typed(
+                RuntimeEventKind::ProviderRequestFinished,
+                &ProviderRequestFinishedEvent {
+                    request_id: request_id.to_string(),
+                    outcome,
+                    provider,
+                    model_ref: model_ref.to_string(),
+                    completed_at,
+                    duration_ms,
+                    failure_kind,
+                    route_known,
+                    request_input_budget: Some(request_input_budget),
+                },
+            )?;
+            self.append_observation_audit_event(event).await?;
+            self.runtime_db()
+                .record_model_request_evidence(agent_id, &evidence)
+        })
     }
 
     async fn complete_turn_with_abort(
