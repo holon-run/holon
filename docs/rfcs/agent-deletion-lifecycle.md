@@ -853,11 +853,13 @@ relying on logs.
   - Default `GET /api/control/agent-deletions/resources` (and
     `holon agent deletions --resources`) returns unresolved resources only
     after identity completion (`completed_at IS NOT NULL`).
-  - Passing `include_incomplete=true` (`--include-incomplete`) explicitly
-    includes handed-off records whose identity deletion has not yet completed
-    (`handed_off_at IS NOT NULL AND completed_at IS NULL`), strictly read-only
-    with `identity_completed = false`, `disposal_allowed = false`, and
-    `retryable = false`.
+  - Passing `include_incomplete=true` (`--include-incomplete`) widens the
+    read-only query to include handed-off records whose identity deletion has
+    not yet completed (`handed_off_at IS NOT NULL AND completed_at IS NULL`);
+    without `(deletion_id, incarnation)` it lists unresolved resources across
+    handed-off deletions, and with `(deletion_id, incarnation)` it includes all
+    resources for that deletion—strictly read-only with `identity_completed =
+    false`, `disposal_allowed = false`, and `retryable = false`.
   - Passing `deletion_id`, `incarnation`, and optional `execution_root_id`
     (`--execution-root-id`) locates exact records and displays identity
     status/phase/blocker separately from resource status, version, reason,
@@ -897,10 +899,12 @@ migrated to `policy_version = 2` via a two-step explicit operator flow:
 1. **Read-only preflight**: `GET /api/control/agents/{agent_id}/deletion/migrate-policy-preflight?expected_incarnation=<n>&deletion_id=<id>`
    (or `holon agent delete <agent> --resolve migrate-handoff-policy --expected-incarnation <n> --deletion-id <id> --dry-run`)
    verifies unloaded runtime, original `Deleting` incarnation, `Workspace`
-   stop, identifiable `policy_version = 1`, `handed_off_at IS NULL`,
+   stop, identifiable `policy_version = 1` (or a `policy_migration_evidence_changed`
+   drift re-park on `policy_version = 2`), `handed_off_at IS NULL`,
    settlement proof, execution quiescence, non-bypass of #5597's independent
    `reverify_workspace` flow, and full v2 handoff readiness without writing,
-   waking, or mutating state, returning an evidence-bound `confirmation_token`.
+   waking, or mutating state, returning `200 OK` with `eligible`, `reason_code`,
+   and an evidence-bound `confirmation_token` when eligible.
 2. **Confirmed migration**: `POST /api/control/agents/{agent_id}/deletion/resolve`
    with `decision.migrate_handoff_policy` (or CLI `--resolve migrate-handoff-policy --reason <reason> --confirmation-token <token>`)
    atomically re-verifies version, phase, incarnation, and live evidence digest
@@ -908,10 +912,15 @@ migrated to `policy_version = 2` via a two-step explicit operator flow:
    `previous_policy_version`, `migrated_at`, `migrated_by`, `migration_reason`),
    records an `agent_deletion_policy_migrated` audit event and a durable
    `policy_migration` receipt on the original job, and transitions the job to
-   `Pending` at `phase = Workspace` (never skipping `Workspace`). Unversioned
+   `Pending` at `phase = Workspace` (never skipping `Workspace`). For unversioned
    jobs, missing evidence, post-preflight evidence drift, already-handed-off
-   jobs, and #5597 legacy `released_at` false-positive jobs are rejected with
-   `409 Conflict`.
+   jobs, and #5597 legacy `released_at` false-positive jobs, read-only preflight
+   reports `200 OK` with `eligible = false` and `reason_code`, while confirmed
+   `POST .../deletion/resolve` rejects with `409 Conflict`. If evidence drifts
+   after migration commit before `handoff::transfer` executes, the worker
+   invalidates the receipt and re-parks in `policy_migration_evidence_changed`,
+   from which the operator may inspect read-only and re-run preflight + confirm
+   against a fresh digest.
 
 Acceptance is not completion. Authorized parent receipts report counts and
 whether operator action is needed, never historical details. Only an

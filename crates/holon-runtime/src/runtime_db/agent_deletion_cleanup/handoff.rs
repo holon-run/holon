@@ -483,7 +483,11 @@ fn approved_conflict_root_for_job<'a>(
 ) -> Option<&'a str> {
     job.workspace_conflict_resolution
         .as_ref()
-        .filter(|receipt| receipt.incarnation == incarnation && receipt.invalidated_at.is_none())
+        .filter(|receipt| {
+            receipt.incarnation == incarnation
+                && receipt.consumed_at.is_some()
+                && receipt.invalidated_at.is_none()
+        })
         .map(|receipt| receipt.execution_root_id.as_str())
 }
 
@@ -1374,47 +1378,40 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
             ),
         )?;
 
-        let approved_conflict_root = approved_conflict_root_for_job(job, incarnation);
-        assert_revoked_for_deletion(
-            tx,
-            agent,
-            &job.deletion_id,
-            incarnation,
-            approved_conflict_root,
-        )?;
-
         let record_conflict_consumed = !isolated_root_ids.is_empty() && active_resolution.is_some();
         let record_reverify_consumed = active_reverify.is_some();
         let record_policy_migration_consumed = active_policy_migration.is_some();
+        let mut updated_job_after_consumption = job.clone();
         let (conflict_resolution_consumed_at, reverify_consumed_at, policy_migration_consumed_at) =
             if record_conflict_consumed
                 || record_reverify_consumed
                 || record_policy_migration_consumed
             {
-                let mut next = job.clone();
                 if record_conflict_consumed {
-                    if let Some(receipt) = &mut next.workspace_conflict_resolution {
+                    if let Some(receipt) =
+                        &mut updated_job_after_consumption.workspace_conflict_resolution
+                    {
                         receipt.consumed_at = Some(now);
                     }
                 }
                 if record_reverify_consumed {
-                    if let Some(receipt) = &mut next.workspace_reverify {
+                    if let Some(receipt) = &mut updated_job_after_consumption.workspace_reverify {
                         receipt.consumed_at = Some(now);
                     }
                 }
                 if record_policy_migration_consumed {
-                    if let Some(receipt) = &mut next.policy_migration {
+                    if let Some(receipt) = &mut updated_job_after_consumption.policy_migration {
                         receipt.consumed_at = Some(now);
                     }
                 }
-                next.updated_at = now;
+                updated_job_after_consumption.updated_at = now;
                 ensure!(
                     tx.execute(
                         "UPDATE agent_deletion_jobs SET updated_at=?1, payload_json=?2
                          WHERE agent_id=?3 AND deletion_id=?4",
                         params![
                             timestamp(now),
-                            serde_json::to_string(&next)?,
+                            serde_json::to_string(&updated_job_after_consumption)?,
                             agent,
                             job.deletion_id
                         ]
@@ -1429,6 +1426,16 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
             } else {
                 (None, None, None)
             };
+
+        let approved_conflict_root =
+            approved_conflict_root_for_job(&updated_job_after_consumption, incarnation);
+        assert_revoked_for_deletion(
+            tx,
+            agent,
+            &job.deletion_id,
+            incarnation,
+            approved_conflict_root,
+        )?;
 
         // Mark `handed_off_at` LAST in the transaction after revocation,
         // pending/retained resource writes, minimal audit, and admission re-check.

@@ -381,6 +381,19 @@ async fn policy_migration_http_preflight_and_resolve_respects_peer_control_plane
         let (status, _) = send_json(&tcp_app, "GET", &preflight_uri, None, caller, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
+        // Authorized but missing required query params -> structured JSON 400 invalid_argument
+        let (status, bad_body) = send_json(
+            &tcp_app,
+            "GET",
+            &format!("/api/control/agents/{agent_id}/deletion/migrate-policy-preflight"),
+            Some("op-secret-5602"),
+            caller,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_body}");
+        assert_eq!(bad_body["code"], "invalid_argument", "{bad_body}");
+
         // Authorized read-only preflight -> 200 OK with confirmation_token
         let (status, pf_body) = send_json(
             &tcp_app,

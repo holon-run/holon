@@ -454,23 +454,6 @@ impl Attempt {
             .into_iter()
             .find(|w| w.workspace_id == root.workspace_id)
             .ok_or("workspace_unknown")?;
-        if root.removed_at.is_some() {
-            evidence::require_double_absent(&workspace, &root).map_err(git_error)?;
-            return Ok(if self.intent {
-                "removed"
-            } else {
-                "resolved_elsewhere"
-            });
-        }
-        if !tree.authorized_agent_ids.is_empty() || tree.removal_intent.is_some() {
-            return Err("shared");
-        }
-        if db
-            .transaction(|tx| handoff::task_retained(tx, &root))
-            .map_err(|_| "in_use")?
-        {
-            return Err("task_retained");
-        }
         let path_reused_by_sibling = db
             .with_read(|conn| {
                 let path = root.filesystem_path.to_str().unwrap_or_default();
@@ -488,6 +471,23 @@ impl Attempt {
             .map_err(|_| "registration_unreadable")?;
         if path_reused_by_sibling {
             return Err("registration_changed");
+        }
+        if root.removed_at.is_some() {
+            evidence::require_double_absent(&workspace, &root).map_err(git_error)?;
+            return Ok(if self.intent {
+                "removed"
+            } else {
+                "resolved_elsewhere"
+            });
+        }
+        if !tree.authorized_agent_ids.is_empty() || tree.removal_intent.is_some() {
+            return Err("shared");
+        }
+        if db
+            .transaction(|tx| handoff::task_retained(tx, &root))
+            .map_err(|_| "in_use")?
+        {
+            return Err("task_retained");
         }
         roots
             .check_worktree_retirable(&root)

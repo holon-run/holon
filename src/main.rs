@@ -9555,6 +9555,11 @@ async fn handle_agent_deletion_resolution(
                 "--execution-root-id is not accepted with --resolve migrate-handoff-policy"
             );
         }
+        if reason.is_some() || confirmation_token.is_some() {
+            anyhow::bail!(
+                "--reason and --confirmation-token are for confirmed submission, not --dry-run preflight"
+            );
+        }
         let incarnation = expected_incarnation.context("missing --expected-incarnation")?;
         let deletion_id = deletion_id.context("missing --deletion-id")?;
         let response = client
@@ -9565,6 +9570,14 @@ async fn handle_agent_deletion_resolution(
                 target_policy_version,
             )
             .await?;
+        if let Some(expected_from) = from_policy_version {
+            if response.preflight.current_policy_version != Some(expected_from) {
+                anyhow::bail!(
+                    "preflight current_policy_version ({:?}) does not match --from-policy-version {expected_from}",
+                    response.preflight.current_policy_version
+                );
+            }
+        }
         if json {
             return print_json(&serde_json::to_value(&response)?);
         }

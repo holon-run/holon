@@ -172,6 +172,7 @@ impl RuntimeHost {
                 ensure!(tx.execute("UPDATE agent_deletion_jobs SET status='pending', updated_at=?1, payload_json=?2 WHERE deletion_id=?3",
                     params![timestamp(now), serde_json::to_string(&next)?, job.deletion_id])? == 1,
                     "could not requeue workspace phase");
+                super::handoff::sync_handoff_identity_state_tx(tx, &next)?;
             }
             append_audit_event_tx(tx, None, &AuditEvent::legacy("agent_deletion_worktree_resolved", json!({
                 "operator":operator, "resolved_at":now, "agent_id":agent, "incarnation":identity.incarnation,

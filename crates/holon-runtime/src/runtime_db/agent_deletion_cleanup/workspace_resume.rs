@@ -240,6 +240,7 @@ fn checkpoint(tx: &Transaction<'_>, job: &AgentDeletionJob) -> Result<()> {
         )? == 1,
         "lost deletion checkpoint"
     );
+    super::handoff::sync_handoff_identity_state_tx(tx, job)?;
     Ok(())
 }
 

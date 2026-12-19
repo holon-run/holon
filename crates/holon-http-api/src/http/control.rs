@@ -2270,14 +2270,29 @@ pub struct DeletionPolicyMigrationPreflightQuery {
 /// (`policy_version 1 -> 2`) on a paused pre-handoff Workspace job (#5602).
 pub async fn preflight_deletion_policy_migration(
     Path(agent_id): Path<String>,
-    Query(query): Query<DeletionPolicyMigrationPreflightQuery>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    query: Result<
+        Query<DeletionPolicyMigrationPreflightQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     declared_control_caller(&headers)?;
+    let Query(query) = query.map_err(|_| {
+        http_error(
+            StatusCode::BAD_REQUEST,
+            HttpErrorEnvelope::new(
+                "invalid_argument",
+                "expected_incarnation and deletion_id query parameters are required; unknown query fields are not allowed",
+            ),
+        )
+    })?;
     if query.deletion_id.trim().is_empty() {
-        return Err(bad_request("deletion_id must not be empty"));
+        return Err(http_error(
+            StatusCode::BAD_REQUEST,
+            HttpErrorEnvelope::new("invalid_argument", "deletion_id must not be empty"),
+        ));
     }
     let preflight = state
         .host

@@ -1290,6 +1290,109 @@ async fn policy_migration_preserves_legacy_default_audits_success_and_rejects_in
     assert!(!pf_5597.eligible);
     assert_eq!(pf_5597.reason_code, "use_reverify_workspace_5597");
 
+    // 9. Drift between migration submit and worker execution parks in
+    //    `policy_migration_evidence_changed`, invalidates the receipt, and allows
+    //    clean re-preflight + re-submit against the fresh evidence digest!
+    let (wdrift_child, wdrift_job) = seed_parked_job("mig-worker-drift", Some(1)).await;
+    let wdrift_pf1 = host
+        .preflight_deletion_policy_migration(
+            &wdrift_child.agent_id,
+            wdrift_child.incarnation,
+            &wdrift_job.deletion_id,
+            Some(2),
+        )
+        .await?;
+    assert!(wdrift_pf1.eligible);
+    let (_, wdrift_pending, _) = host
+        .resolve_agent_deletion(
+            &wdrift_child.agent_id,
+            AgentDeletionResolution::MigrateHandoffPolicy {
+                incarnation: wdrift_child.incarnation,
+                deletion_id: wdrift_job.deletion_id.clone(),
+                expected_from_policy_version: 1,
+                target_policy_version: 2,
+                reason: "initial migration before drift".into(),
+                confirmation_token: wdrift_pf1.confirmation_token.unwrap(),
+            },
+            "op-bob",
+        )
+        .await?;
+    // Inject occupancy drift AFTER migration submit, BEFORE worker executes Workspace.
+    let wdrift_occ = WorkspaceOccupancyRecord {
+        occupancy_id: "occ-worker-drift".into(),
+        execution_root_id: "er-worker-drift".into(),
+        workspace_id: "ws-wdrift".into(),
+        holder_agent_id: wdrift_child.agent_id.clone(),
+        access_mode: WorkspaceAccessMode::ExclusiveWrite,
+        acquired_at: Utc::now(),
+        released_at: None,
+    };
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO workspace_occupancies
+             (occupancy_id, execution_root_id, workspace_id, holder_agent_id, access_mode, acquired_at, released_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, 'exclusive_write', ?5, NULL, ?6)",
+            rusqlite::params![
+                wdrift_occ.occupancy_id,
+                wdrift_occ.execution_root_id,
+                wdrift_occ.workspace_id,
+                wdrift_occ.holder_agent_id,
+                wdrift_occ
+                    .acquired_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                serde_json::to_string(&wdrift_occ)?,
+            ],
+        )?;
+        Ok(())
+    })?;
+    let _ = host.execute_deletion_job(wdrift_pending).await;
+    let (_, reparked) = host.operator_agent_deletion_status(&wdrift_child.agent_id)?;
+    let reparked = reparked.unwrap();
+    assert_eq!(reparked.status, AgentDeletionStatus::NeedsAttention);
+    assert_eq!(
+        reparked.workspace_conflict.as_ref().unwrap().conflict_type,
+        "policy_migration_evidence_changed"
+    );
+    assert!(reparked
+        .policy_migration
+        .as_ref()
+        .unwrap()
+        .invalidated_at
+        .is_some());
+
+    // Re-preflight succeeds on the drift re-parked job and produces a fresh token!
+    let wdrift_pf2 = host
+        .preflight_deletion_policy_migration(
+            &wdrift_child.agent_id,
+            wdrift_child.incarnation,
+            &wdrift_job.deletion_id,
+            Some(2),
+        )
+        .await?;
+    assert!(wdrift_pf2.eligible, "{wdrift_pf2:?}");
+    let (_, wdrift_resumed, _) = host
+        .resolve_agent_deletion(
+            &wdrift_child.agent_id,
+            AgentDeletionResolution::MigrateHandoffPolicy {
+                incarnation: wdrift_child.incarnation,
+                deletion_id: wdrift_job.deletion_id.clone(),
+                expected_from_policy_version: 2,
+                target_policy_version: 2,
+                reason: "re-confirm after inspecting drift".into(),
+                confirmation_token: wdrift_pf2.confirmation_token.unwrap(),
+            },
+            "op-bob",
+        )
+        .await?;
+    host.execute_deletion_job(wdrift_resumed).await?;
+    let (wdrift_final_id, wdrift_final_job) =
+        host.operator_agent_deletion_status(&wdrift_child.agent_id)?;
+    assert_eq!(wdrift_final_id.status, AgentRegistryStatus::Deleted);
+    assert_eq!(
+        wdrift_final_job.unwrap().status,
+        AgentDeletionStatus::Completed
+    );
+
     host.shutdown().await?;
     Ok(())
 }

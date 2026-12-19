@@ -720,8 +720,11 @@ impl RuntimeHost {
                     )],
                 ));
             }
-            if policy.policy_version != LEGACY_DELETION_HANDOFF_POLICY_VERSION
-                || target_policy_version != CURRENT_DELETION_HANDOFF_POLICY_VERSION
+            let is_migration_drift_repark =
+                is_policy_migration_drift_repark(&job, incarnation, policy.policy_version);
+            if !is_migration_drift_repark
+                && (policy.policy_version != LEGACY_DELETION_HANDOFF_POLICY_VERSION
+                    || target_policy_version != CURRENT_DELETION_HANDOFF_POLICY_VERSION)
             {
                 return Ok(reject(
                     "unsupported_policy_version_transition",
@@ -731,6 +734,19 @@ impl RuntimeHost {
                         CURRENT_DELETION_HANDOFF_POLICY_VERSION,
                         policy.policy_version,
                         target_policy_version
+                    ),
+                    vec!["supported_policy_version_transition".into()],
+                    vec![format!("inspect `holon agent deletions --deletion-id {deletion_id}` read-only")],
+                ));
+            }
+            if is_migration_drift_repark
+                && target_policy_version != CURRENT_DELETION_HANDOFF_POLICY_VERSION
+            {
+                return Ok(reject(
+                    "unsupported_policy_version_transition",
+                    format!(
+                        "re-verifying a policy_migration_evidence_changed stop requires target_policy_version={} (requested {})",
+                        CURRENT_DELETION_HANDOFF_POLICY_VERSION, target_policy_version
                     ),
                     vec!["supported_policy_version_transition".into()],
                     vec![format!("inspect `holon agent deletions --deletion-id {deletion_id}` read-only")],
@@ -784,11 +800,16 @@ impl RuntimeHost {
                     )],
                 ));
             }
+            let effective_from_version = if is_migration_drift_repark {
+                LEGACY_DELETION_HANDOFF_POLICY_VERSION
+            } else {
+                policy.policy_version
+            };
             let token = policy_migration_evidence_digest(
                 &current_identity,
                 &job,
                 job.updated_at,
-                policy.policy_version,
+                effective_from_version,
                 target_policy_version,
                 &plan,
             )?;
@@ -806,7 +827,7 @@ impl RuntimeHost {
                 reason_code: "eligible".into(),
                 message: format!(
                     "job {deletion_id} is eligible for explicit handoff policy migration {} -> {} (will re-run Workspace under policy v{} without skipping phases)",
-                    policy.policy_version, target_policy_version, target_policy_version
+                    effective_from_version, target_policy_version, target_policy_version
                 ),
                 confirmation_token: Some(token.clone()),
                 missing_evidence: Vec::new(),
@@ -840,10 +861,13 @@ impl RuntimeHost {
             "missing or mismatched migrate_handoff_policy scope (requires non-empty reason and preflight confirmation_token)"
         );
         ensure!(
-            expected_from_policy_version == LEGACY_DELETION_HANDOFF_POLICY_VERSION
-                && target_policy_version == CURRENT_DELETION_HANDOFF_POLICY_VERSION,
-            "migrate_handoff_policy only supports policy_version {} -> {}",
+            matches!(
+                expected_from_policy_version,
+                LEGACY_DELETION_HANDOFF_POLICY_VERSION | CURRENT_DELETION_HANDOFF_POLICY_VERSION
+            ) && target_policy_version == CURRENT_DELETION_HANDOFF_POLICY_VERSION,
+            "migrate_handoff_policy only supports migrating policy_version {} -> {} (or re-verifying a {} drift re-park)",
             LEGACY_DELETION_HANDOFF_POLICY_VERSION,
+            CURRENT_DELETION_HANDOFF_POLICY_VERSION,
             CURRENT_DELETION_HANDOFF_POLICY_VERSION
         );
         let db = self.runtime_db();
@@ -903,13 +927,30 @@ impl RuntimeHost {
                 "already_handed_off: job {} has already completed Workspace handoff; refusing migration",
                 current_job.deletion_id
             );
-            ensure!(
-                policy.policy_version == expected_from_policy_version,
-                "policy_version_mismatch: job {} has policy_version {}, expected {}",
-                current_job.deletion_id,
-                policy.policy_version,
-                expected_from_policy_version
-            );
+            let is_migration_drift_repark =
+                is_policy_migration_drift_repark(&current_job, incarnation, policy.policy_version);
+            if is_migration_drift_repark {
+                ensure!(
+                    matches!(
+                        expected_from_policy_version,
+                        LEGACY_DELETION_HANDOFF_POLICY_VERSION
+                            | CURRENT_DELETION_HANDOFF_POLICY_VERSION
+                    ),
+                    "policy_version_mismatch: job {} is parked on policy_migration_evidence_changed (policy v{})",
+                    current_job.deletion_id,
+                    policy.policy_version
+                );
+            } else {
+                ensure!(
+                    expected_from_policy_version == LEGACY_DELETION_HANDOFF_POLICY_VERSION
+                        && policy.policy_version == expected_from_policy_version,
+                    "policy_version_mismatch: job {} has policy_version {}, expected {}",
+                    current_job.deletion_id,
+                    policy.policy_version,
+                    expected_from_policy_version
+                );
+            }
+            let effective_from_version = LEGACY_DELETION_HANDOFF_POLICY_VERSION;
             ensure!(
                 proof_tx(tx, agent)?
                     .is_some_and(|p| p.incarnation == incarnation && p.settled && !p.purged),
@@ -936,7 +977,7 @@ impl RuntimeHost {
                 &current_identity,
                 &current_job,
                 stop,
-                expected_from_policy_version,
+                effective_from_version,
                 target_policy_version,
                 &plan,
             )?;
@@ -959,18 +1000,19 @@ impl RuntimeHost {
                  WHERE deletion_id = ?1
                    AND agent_id = ?7
                    AND incarnation = ?8
-                   AND policy_version = ?3
+                   AND policy_version = ?9
                    AND handed_off_at IS NULL
                    AND completed_at IS NULL",
                 params![
                     deletion_id,
                     target_policy_version,
-                    expected_from_policy_version,
+                    effective_from_version,
                     timestamp(now),
                     operator.trim(),
                     reason.trim(),
                     agent,
                     incarnation,
+                    policy.policy_version,
                 ],
             )?;
             ensure!(
@@ -980,7 +1022,7 @@ impl RuntimeHost {
 
             let decision = DeletionPolicyMigrationDecision {
                 incarnation,
-                from_policy_version: expected_from_policy_version,
+                from_policy_version: effective_from_version,
                 to_policy_version: target_policy_version,
                 operator: operator.trim().to_owned(),
                 reason: reason.trim().to_owned(),
@@ -1015,11 +1057,12 @@ impl RuntimeHost {
                         "agent_id": agent,
                         "incarnation": incarnation,
                         "deletion_id": deletion_id,
-                        "from_policy_version": expected_from_policy_version,
+                        "from_policy_version": effective_from_version,
                         "to_policy_version": target_policy_version,
                         "evidence_sha256": decision.evidence_sha256,
                         "migrated_at": now,
                         "attempts_preserved": next.attempts,
+                        "reverified_after_drift": is_migration_drift_repark,
                         "git_mutated": false,
                         "disk_mutated": false,
                     }),
@@ -1039,6 +1082,26 @@ impl RuntimeHost {
             Ok((next, cleanup_summary(tx, &current_job)?))
         })
     }
+}
+
+fn is_policy_migration_drift_repark(
+    job: &AgentDeletionJob,
+    incarnation: u64,
+    current_policy_version: u32,
+) -> bool {
+    current_policy_version == CURRENT_DELETION_HANDOFF_POLICY_VERSION
+        && job.failure_kind == Some(AgentDeletionFailureKind::TerminalInvariant)
+        && job.required_input == Some(AgentDeletionRequiredInput::OwnershipResolution)
+        && job
+            .workspace_conflict
+            .as_ref()
+            .is_some_and(|c| c.conflict_type == "policy_migration_evidence_changed")
+        && job.policy_migration.as_ref().is_some_and(|m| {
+            m.invalidated_at.is_some()
+                && m.incarnation == incarnation
+                && m.from_policy_version == LEGACY_DELETION_HANDOFF_POLICY_VERSION
+                && m.to_policy_version == CURRENT_DELETION_HANDOFF_POLICY_VERSION
+        })
 }
 
 fn is_reverify_5597_recovery_candidate(
