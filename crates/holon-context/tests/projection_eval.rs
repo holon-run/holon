@@ -729,6 +729,19 @@ mod tests {
                 .and_then(|d| d.prompt_diagnostics.as_ref()),
             Some(&diag)
         );
+
+        // Verify the committed JS golden fixture stays byte-identical to Rust's
+        // canonical `projection_manifest_for_selector` JSON output.
+        let fixture_path = benchmark_path("fixtures/production-manifest.json");
+        let canonical = selector_manifest.canonical_json().unwrap();
+        if std::env::var_os("REGEN_PRODUCTION_FIXTURE").is_some() {
+            fs::write(&fixture_path, &canonical).unwrap();
+        }
+        let committed = fs::read_to_string(&fixture_path).unwrap();
+        assert_eq!(
+            canonical, committed,
+            "committed fixtures/production-manifest.json drifted (regenerate with REGEN_PRODUCTION_FIXTURE=1)"
+        );
     }
 
     #[test]

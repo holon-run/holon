@@ -170,6 +170,7 @@ pub(crate) struct RenderedWorkItemCandidateEvidence {
     pub start_byte: usize,
     pub work_item_id: String,
     pub completion_brief_id: Option<String>,
+    pub completion_brief_start_byte: Option<usize>,
 }
 
 pub fn render_work_item_candidates<'a>(
@@ -355,18 +356,14 @@ fn append_candidate_group<'a>(
         let completion_brief_id = completion_report
             .and_then(|report| report.brief_id)
             .map(str::to_owned);
-        evidence.push(RenderedWorkItemCandidateEvidence {
-            start_byte,
-            work_item_id: record.id.clone(),
-            completion_brief_id,
-        });
+        let mut completion_brief_start_byte = None;
         if let Some(report) = completion_report {
             if let Some(brief_id) = report.brief_id {
-                push_line(
+                completion_brief_start_byte = Some(push_line(
                     lines,
                     rendered_bytes,
                     format!("  - Result ref: brief:{brief_id}"),
-                );
+                ));
             }
             push_line(
                 lines,
@@ -380,6 +377,12 @@ fn append_candidate_group<'a>(
                 ),
             );
         }
+        evidence.push(RenderedWorkItemCandidateEvidence {
+            start_byte,
+            work_item_id: record.id.clone(),
+            completion_brief_id,
+            completion_brief_start_byte,
+        });
         if let Some(plan_ref) = render_work_item_plan_ref(record, plan_observations) {
             push_line(lines, rendered_bytes, format!("  - {plan_ref}"));
         }

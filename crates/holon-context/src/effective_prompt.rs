@@ -525,23 +525,7 @@ fn prompt_cache_scope_label(stability: PromptStability) -> &'static str {
 }
 
 fn built_context_owner(session: &AgentState) -> ProjectionOwner {
-    session
-        .current_execution_binding
-        .as_ref()
-        .and_then(|binding| binding.owner.as_ref())
-        .map(ProjectionOwner::from)
-        .or_else(|| {
-            session
-                .current_execution_binding
-                .as_ref()
-                .and_then(|binding| binding.work_item_id.as_ref())
-                .map(|work_item_id| ProjectionOwner::WorkItem {
-                    work_item_id: work_item_id.clone(),
-                })
-        })
-        .unwrap_or_else(|| ProjectionOwner::LegacyUnbound {
-            agent_id: session.id.clone(),
-        })
+    crate::assembly::effective_activation_owner(session, None)
 }
 
 #[cfg(test)]

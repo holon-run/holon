@@ -52,6 +52,7 @@ fn retained(
         source_id: Some(source.0.into()),
         source_lines: 1..2,
         reply_id: Some(reply.0.into()),
+        reply_ref_line: None,
         reply_lines: 2..3,
     }
 }

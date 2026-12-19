@@ -14,6 +14,7 @@ pub(crate) struct RenderedActiveTaskEvidence {
     pub start_byte: usize,
     pub task_id: String,
     pub work_item_id: Option<String>,
+    pub work_item_ref_start_byte: Option<usize>,
 }
 
 pub fn render_active_tasks(
@@ -41,6 +42,7 @@ pub(crate) fn render_active_tasks_with_evidence(
     {
         let start_byte = rendered_bytes + 1;
         let line_count_before = lines.len();
+        let mut work_item_ref_line_idx = None;
         let task_id = sanitize_inline(&task.id);
         lines.push(format!("- task_id: {task_id}"));
         lines.push(format!("  task_ref: task:{task_id}"));
@@ -56,6 +58,7 @@ pub(crate) fn render_active_tasks_with_evidence(
             ));
         }
         if let Some(work_item_id) = task.effective_work_item_id() {
+            work_item_ref_line_idx = Some(lines.len());
             lines.push(format!(
                 "  associated_work_item: {}",
                 sanitize_inline(work_item_id)
@@ -105,13 +108,19 @@ pub(crate) fn render_active_tasks_with_evidence(
             task_id
         ));
 
-        for added in &lines[line_count_before..] {
-            rendered_bytes += 1 + added.len();
+        let mut work_item_ref_start_byte = None;
+        for (offset, added) in lines[line_count_before..].iter().enumerate() {
+            let line_start = rendered_bytes + 1;
+            if work_item_ref_line_idx == Some(line_count_before + offset) {
+                work_item_ref_start_byte = Some(line_start);
+            }
+            rendered_bytes = line_start + added.len();
         }
         evidence.push(RenderedActiveTaskEvidence {
             start_byte,
             task_id: task.id.clone(),
             work_item_id: task.effective_work_item_id().map(str::to_owned),
+            work_item_ref_start_byte,
         });
     }
 

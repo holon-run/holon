@@ -47,37 +47,31 @@ function roundRatio(numerator, denominator) {
   return Math.round((numerator / denominator) * 1_000_000) / 1_000_000;
 }
 
+const EMBEDDED_PROMPT_DIAGNOSTIC_FIELDS = [
+  "total_rendered_chars",
+  "total_rendered_bytes",
+  "stable_prefix_chars",
+  "stable_prefix_bytes",
+  "stable_prefix_char_ratio",
+  "stable_prefix_byte_ratio",
+  "multibyte_chars",
+  "multibyte_char_ratio",
+  "cjk_chars",
+  "cjk_char_ratio"
+];
+
 function normalizeEmbeddedPromptDiagnostics(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return null;
   }
-  if (typeof raw.total_rendered_chars !== "number") {
-    return null;
+  const normalized = {};
+  for (const field of EMBEDDED_PROMPT_DIAGNOSTIC_FIELDS) {
+    if (typeof raw[field] !== "number" || !Number.isFinite(raw[field])) {
+      return null;
+    }
+    normalized[field] = raw[field];
   }
-  return {
-    total_rendered_chars: raw.total_rendered_chars,
-    total_rendered_bytes:
-      typeof raw.total_rendered_bytes === "number" ? raw.total_rendered_bytes : null,
-    stable_prefix_chars: raw.stable_prefix_chars ?? 0,
-    stable_prefix_bytes:
-      typeof raw.stable_prefix_bytes === "number" ? raw.stable_prefix_bytes : null,
-    stable_prefix_char_ratio:
-      typeof raw.stable_prefix_char_ratio === "number"
-        ? raw.stable_prefix_char_ratio
-        : roundRatio(raw.stable_prefix_chars ?? 0, raw.total_rendered_chars),
-    stable_prefix_byte_ratio:
-      typeof raw.stable_prefix_byte_ratio === "number"
-        ? raw.stable_prefix_byte_ratio
-        : typeof raw.total_rendered_bytes === "number" &&
-            typeof raw.stable_prefix_bytes === "number"
-          ? roundRatio(raw.stable_prefix_bytes, raw.total_rendered_bytes)
-          : null,
-    multibyte_chars: typeof raw.multibyte_chars === "number" ? raw.multibyte_chars : null,
-    multibyte_char_ratio:
-      typeof raw.multibyte_char_ratio === "number" ? raw.multibyte_char_ratio : null,
-    cjk_chars: typeof raw.cjk_chars === "number" ? raw.cjk_chars : null,
-    cjk_char_ratio: typeof raw.cjk_char_ratio === "number" ? raw.cjk_char_ratio : null
-  };
+  return normalized;
 }
 
 export function computeManifestPromptDiagnostics(manifest) {

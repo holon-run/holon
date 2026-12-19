@@ -273,3 +273,158 @@ fn self_test_detects_non_monotonic_budget_projection() {
         ProjectionInvariantStatus::Fail
     );
 }
+
+#[test]
+fn reference_pointers_and_scoped_owner_consistency_preserve_guardrails() {
+    let current_owner = ProjectionOwner::WorkItem {
+        work_item_id: "wi-current".into(),
+    };
+    let foreign_owner = ProjectionOwner::WorkItem {
+        work_item_id: "wi-foreign".into(),
+    };
+
+    // 1. Lightweight `Reference` pointers (e.g. `work_item_ref` / `associated_work_item`
+    //    / `owner` / pointer-only `reply_source_ref`) may co-exist across sections with
+    //    canonical projections without tripping `canonical_evidence_unique`, while
+    //    cross-owner refs in agent-wide inventory sections pass `evidence_owner_consistent`.
+    let mut sections = vec![
+        ProjectionSectionManifest {
+            order: 0,
+            section_id: "current_input".into(),
+            section_name: "current_input".into(),
+            stability: PromptStability::TurnScoped,
+            representation: ProjectionRepresentation::Full,
+            reason: "required".into(),
+            requested_estimated_tokens: 10,
+            allocated_estimated_tokens: 10,
+            rendered_chars: 10,
+            content_sha256: Some("a".into()),
+            selected_evidence_refs: vec![ProjectionEvidenceRef::new(
+                "message:current",
+                ProjectionEvidenceRole::CurrentInput,
+                current_owner.clone(),
+            )],
+            omitted_evidence_refs: Vec::new(),
+        },
+        ProjectionSectionManifest {
+            order: 1,
+            section_id: "current_work_item".into(),
+            section_name: "current_work_item".into(),
+            stability: PromptStability::TurnScoped,
+            representation: ProjectionRepresentation::Full,
+            reason: "selected".into(),
+            requested_estimated_tokens: 10,
+            allocated_estimated_tokens: 10,
+            rendered_chars: 10,
+            content_sha256: Some("b".into()),
+            selected_evidence_refs: vec![ProjectionEvidenceRef::new(
+                "work_item:wi-current",
+                ProjectionEvidenceRole::WorkItemState,
+                current_owner.clone(),
+            )],
+            omitted_evidence_refs: Vec::new(),
+        },
+        ProjectionSectionManifest {
+            order: 2,
+            section_id: "active_tasks".into(),
+            section_name: "active_tasks".into(),
+            stability: PromptStability::TurnScoped,
+            representation: ProjectionRepresentation::Full,
+            reason: "selected".into(),
+            requested_estimated_tokens: 10,
+            allocated_estimated_tokens: 10,
+            rendered_chars: 10,
+            content_sha256: Some("c".into()),
+            selected_evidence_refs: vec![
+                ProjectionEvidenceRef::new(
+                    "task:task-1",
+                    ProjectionEvidenceRole::Lifecycle,
+                    foreign_owner.clone(),
+                ),
+                ProjectionEvidenceRef::new(
+                    "work_item:wi-current",
+                    ProjectionEvidenceRole::Reference,
+                    current_owner.clone(),
+                ),
+                ProjectionEvidenceRef::new(
+                    "work_item:wi-foreign",
+                    ProjectionEvidenceRole::Reference,
+                    foreign_owner.clone(),
+                ),
+            ],
+            omitted_evidence_refs: Vec::new(),
+        },
+    ];
+    let ok_manifest = ProjectionManifest {
+        schema_version: PROJECTION_MANIFEST_SCHEMA_VERSION,
+        projector: "context_sections_v1".into(),
+        activation_owner: current_owner.clone(),
+        activation_binding: None,
+        turn_id: None,
+        prompt_budget_estimated_tokens: 100,
+        allocated_estimated_tokens: 30,
+        diagnostics: None,
+        system_sections: Vec::new(),
+        context_sections: sections.clone(),
+        invariant_results: Vec::new(),
+    }
+    .evaluate();
+    for code in ["canonical_evidence_unique", "evidence_owner_consistent"] {
+        let found = ok_manifest
+            .invariant_results
+            .iter()
+            .find(|r| r.code == code)
+            .unwrap();
+        assert_eq!(
+            found.status,
+            ProjectionInvariantStatus::Pass,
+            "{code} failed unexpectedly: {:?}",
+            found.details
+        );
+    }
+
+    // 2. A foreign owner inside an activation-owned section (such as
+    //    `continuation_anchor`) still fails `evidence_owner_consistent`.
+    sections.push(ProjectionSectionManifest {
+        order: 3,
+        section_id: "continuation_anchor".into(),
+        section_name: "continuation_anchor".into(),
+        stability: PromptStability::TurnScoped,
+        representation: ProjectionRepresentation::Full,
+        reason: "selected".into(),
+        requested_estimated_tokens: 10,
+        allocated_estimated_tokens: 10,
+        rendered_chars: 10,
+        content_sha256: Some("d".into()),
+        selected_evidence_refs: vec![ProjectionEvidenceRef::new(
+            "message:foreign-anchor",
+            ProjectionEvidenceRole::Supporting,
+            foreign_owner,
+        )],
+        omitted_evidence_refs: Vec::new(),
+    });
+    let bad_owner_manifest = ProjectionManifest {
+        schema_version: PROJECTION_MANIFEST_SCHEMA_VERSION,
+        projector: "context_sections_v1".into(),
+        activation_owner: current_owner,
+        activation_binding: None,
+        turn_id: None,
+        prompt_budget_estimated_tokens: 100,
+        allocated_estimated_tokens: 40,
+        diagnostics: None,
+        system_sections: Vec::new(),
+        context_sections: sections,
+        invariant_results: Vec::new(),
+    }
+    .evaluate();
+    let owner_inv = bad_owner_manifest
+        .invariant_results
+        .iter()
+        .find(|r| r.code == "evidence_owner_consistent")
+        .unwrap();
+    assert_eq!(owner_inv.status, ProjectionInvariantStatus::Fail);
+    assert!(owner_inv
+        .details
+        .iter()
+        .any(|d| d.contains("message:foreign-anchor")));
+}

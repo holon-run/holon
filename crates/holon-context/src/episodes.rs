@@ -12,11 +12,18 @@ use crate::render::{body_preview, enum_label, turn_section};
 use crate::PromptSection;
 
 #[derive(Debug, Clone)]
+pub(crate) struct RenderedEpisodeRefSpan {
+    pub reference: String,
+    pub start_byte: usize,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct RenderedEpisodeBlockEvidence {
     pub start_byte: usize,
     pub episode_id: String,
     pub work_item_id: Option<String>,
-    pub nested_refs: Vec<String>,
+    pub work_item_ref_start_byte: Option<usize>,
+    pub nested_refs: Vec<RenderedEpisodeRefSpan>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,7 +156,8 @@ where
     let mut evidence = Vec::new();
     let mut cursor_byte = header.len();
     for (_, _, episode) in ranked.into_iter().take(config.max_relevant_episodes) {
-        let (block, nested_refs) = render_episode_anchor_block_with_refs(episode);
+        let (block, work_item_ref_rel_byte, mut nested_refs) =
+            render_episode_anchor_block_with_refs(episode);
         let cost = estimate_text_tokens(&block);
         if cost > remaining && !blocks.is_empty() {
             break;
@@ -158,10 +166,14 @@ where
         // Each block is preceded by a single '\n' byte when joined below.
         let start_byte = cursor_byte + 1;
         cursor_byte = start_byte + block.len();
+        for span in &mut nested_refs {
+            span.start_byte += start_byte;
+        }
         evidence.push(RenderedEpisodeBlockEvidence {
             start_byte,
             episode_id: episode.id.clone(),
             work_item_id: episode.current_work_item_id.clone(),
+            work_item_ref_start_byte: work_item_ref_rel_byte.map(|offset| start_byte + offset),
             nested_refs,
         });
         blocks.push(block);
@@ -197,20 +209,31 @@ fn episode_is_before_recent_turn_window(
         .unwrap_or(true)
 }
 
-fn render_episode_anchor_block_with_refs(episode: &ContextEpisodeRecord) -> (String, Vec<String>) {
+fn render_episode_anchor_block_with_refs(
+    episode: &ContextEpisodeRecord,
+) -> (String, Option<usize>, Vec<RenderedEpisodeRefSpan>) {
     let mut lines = vec![format!("- episode_ref: episode:{}", episode.id)];
+    let mut block_bytes = lines[0].len();
+    let mut work_item_ref_rel_byte = None;
     let mut nested_refs = Vec::new();
     let mut seen_nested = BTreeSet::new();
-    lines.push(format!(
+    let mut push_line = |line: String| -> usize {
+        let start = block_bytes + 1;
+        block_bytes = start + line.len();
+        lines.push(line);
+        start
+    };
+    push_line(format!(
         "  - turns: {}-{}",
         episode.start_turn_index, episode.end_turn_index
     ));
-    lines.push(format!(
+    push_line(format!(
         "  - boundary: {}",
         enum_label(&episode.boundary_reason)
     ));
     if let Some(work_item_id) = episode.current_work_item_id.as_deref() {
-        lines.push(format!("  - work_item_ref: work_item:{work_item_id}"));
+        let offset = push_line(format!("  - work_item_ref: work_item:{work_item_id}"));
+        work_item_ref_rel_byte = Some(offset);
     }
     if !episode.source_refs.is_empty() {
         let rendered_refs = episode
@@ -219,12 +242,21 @@ fn render_episode_anchor_block_with_refs(episode: &ContextEpisodeRecord) -> (Str
             .take(8)
             .cloned()
             .collect::<Vec<_>>();
-        for source_ref in &rendered_refs {
-            if seen_nested.insert(source_ref.clone()) {
-                nested_refs.push(source_ref.clone());
+        let prefix = "  - retrieval_refs: ";
+        let line_start = push_line(format!("{prefix}{}", rendered_refs.join(", ")));
+        let mut ref_offset = line_start + prefix.len();
+        for (idx, source_ref) in rendered_refs.iter().enumerate() {
+            if idx > 0 {
+                ref_offset += 2; // ", "
             }
+            if seen_nested.insert(source_ref.clone()) {
+                nested_refs.push(RenderedEpisodeRefSpan {
+                    reference: source_ref.clone(),
+                    start_byte: ref_offset,
+                });
+            }
+            ref_offset += source_ref.len();
         }
-        lines.push(format!("  - retrieval_refs: {}", rendered_refs.join(", ")));
     }
     if !episode.source_turn_ids.is_empty() {
         let rendered_turn_ids = episode
@@ -233,16 +265,22 @@ fn render_episode_anchor_block_with_refs(episode: &ContextEpisodeRecord) -> (Str
             .take(8)
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        for turn_id in &rendered_turn_ids {
+        let prefix = "  - provenance_turn_ids: ";
+        let line_start = push_line(format!("{prefix}{}", rendered_turn_ids.join(", ")));
+        let mut turn_offset = line_start + prefix.len();
+        for (idx, turn_id) in rendered_turn_ids.iter().enumerate() {
+            if idx > 0 {
+                turn_offset += 2; // ", "
+            }
             let turn_ref = format!("turn:{turn_id}");
             if seen_nested.insert(turn_ref.clone()) {
-                nested_refs.push(turn_ref);
+                nested_refs.push(RenderedEpisodeRefSpan {
+                    reference: turn_ref,
+                    start_byte: turn_offset,
+                });
             }
+            turn_offset += turn_id.len();
         }
-        lines.push(format!(
-            "  - provenance_turn_ids: {}",
-            rendered_turn_ids.join(", ")
-        ));
     }
     if let Some(objective) = episode.objective.as_deref() {
         lines.push(format!(
@@ -315,7 +353,7 @@ fn render_episode_anchor_block_with_refs(episode: &ContextEpisodeRecord) -> (Str
         "  - retrieval_hint: use MemoryGet with episode_ref or retrieval_refs for exact evidence"
             .to_string(),
     );
-    (lines.join("\n"), nested_refs)
+    (lines.join("\n"), work_item_ref_rel_byte, nested_refs)
 }
 
 fn episode_relevance_score(

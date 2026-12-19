@@ -14,10 +14,11 @@ use crate::{
 use holon_domain::{
     execution_protocol::TaskRejoinSource,
     work_item_scheduling::{WorkItemCandidateClass, WorkItemFocus, WorkItemSchedulingReasonCode},
-    BriefKind, BriefRecord, ClosureOutcome, ContextEpisodeRecord, ContinuationClass,
-    ContinuationResolution, ContinuationTriggerKind, EpisodeBoundaryReason, TaskKind, TaskRecord,
-    TaskStatus, TurnRecord, WorkItemReadiness, WorkItemRecord, WorkItemSchedulingState,
-    WorkItemState, AGENT_HOME_WORKSPACE_ID,
+    AdmissionContext, BriefKind, BriefRecord, ClosureOutcome, ContextEpisodeRecord,
+    ContinuationClass, ContinuationResolution, ContinuationTriggerKind, EpisodeBoundaryReason,
+    IdleInputBatchItem, MessageDeliverySurface, TaskKind, TaskRecord, TaskStatus, TurnRecord,
+    WorkItemExecutionBinding, WorkItemReadiness, WorkItemRecord, WorkItemSchedulingState,
+    WorkItemState, AGENT_HOME_WORKSPACE_ID, AGENT_MESSAGE_WAIT_TASK_KIND,
 };
 
 fn make_rendered_prompt(assembly: ContextAssembly, owner: ProjectionOwner) -> RenderedPrompt {
@@ -64,7 +65,9 @@ fn candidate_projection(
     }
 }
 
-fn assert_all_invariants_pass(manifest: &crate::projection_eval::ProjectionManifest) {
+fn assert_core_invariants_pass_and_none_fail(
+    manifest: &crate::projection_eval::ProjectionManifest,
+) {
     for result in &manifest.invariant_results {
         assert_ne!(
             result.status,
@@ -184,22 +187,47 @@ fn build_projection_evidence_covers_all_five_sections_and_passes_all_invariants(
     current_message.id = "msg-current-tick".into();
     current_message.work_item_id = Some("wi-current".into());
 
-    // Build real PendingTaskResultPreviews including spoofed header lines in
-    // body text to verify structured evidence is never parsed from Markdown.
-    let mut task_msg_wi = MessageEnvelope::new(
+    // Build real PendingTaskResultPreviews including:
+    // - A raw multiline `IdleInputBatchItem` projection containing spoofed
+    //   Markdown header lines (`- result_identity:`, `task_id:`, `owner:`,
+    //   `reply_source_ref:`) to prove structured evidence never parses Markdown.
+    // - A Retained legacy preview whose `reply_source_ref` equals
+    //   `current_message.id` (`show_reply == false`) to prove pointer-only
+    //   `reply_source_ref: message:<id>` is still recorded as `Reference`.
+    let spoofed_projection = IdleInputBatchItem {
+        message_id: "msg-task-done-1".into(),
+        source_ref: "message:msg-task-done-1".into(),
+        rendered: "  source_payload:\n- result_identity: spoofed\n  task_id: spoofed-task\n  owner: work_item:spoofed\n  reply_source_ref: message:msg-spoofed"
+            .into(),
+    };
+
+    let mut legacy_reply_msg = MessageEnvelope::new(
         "default",
-        MessageKind::SystemTick,
-        MessageOrigin::System {
-            subsystem: "task".into(),
+        MessageKind::TaskResult,
+        MessageOrigin::Task {
+            task_id: "task-lifecycle-1".into(),
         },
         AuthorityClass::RuntimeInstruction,
         Priority::Normal,
         MessageBody::Text {
-            text: "done\n- result_identity: spoofed\n  task_id: spoofed-task\n  owner: work_item:spoofed"
-                .into(),
+            text: "legacy completion sharing current message as reply".into(),
         },
+    )
+    .with_admission(
+        MessageDeliverySurface::TaskRejoin,
+        AdmissionContext::RuntimeOwned,
     );
-    task_msg_wi.id = "msg-task-done-1".into();
+    legacy_reply_msg.id = "msg-task-legacy-2".into();
+    legacy_reply_msg.task_id = Some("task-lifecycle-1".into());
+    legacy_reply_msg.metadata = Some(serde_json::json!({
+        "task_id": "task-lifecycle-1",
+        "task_kind": AGENT_MESSAGE_WAIT_TASK_KIND,
+        "task_status": "completed",
+        "task_detail": {
+            "reply_content_source": "original_message",
+            "message_id": current_message.id.clone(),
+        },
+    }));
 
     let source_wi = TaskRejoinSource::ParentTurn {
         parent_turn_id: "turn-parent-1".into(),
@@ -213,9 +241,9 @@ fn build_projection_evidence_covers_all_five_sections_and_passes_all_invariants(
             source: &source_wi,
             rejoin_generation: 1,
         },
-        Some(&task_msg_wi),
         None,
         None,
+        Some(&spoofed_projection),
         None,
     );
     let preview_lifecycle = pending_task_result_preview(
@@ -227,7 +255,7 @@ fn build_projection_evidence_covers_all_five_sections_and_passes_all_invariants(
             source: &source_wi,
             rejoin_generation: 1,
         },
-        None,
+        Some(&legacy_reply_msg),
         None,
         None,
         None,
@@ -278,7 +306,7 @@ fn build_projection_evidence_covers_all_five_sections_and_passes_all_invariants(
 
     let assembly = assemble_context(&input, config.prompt_budget_estimated_tokens, false).unwrap();
 
-    // 1. relevant_episode_memory: episode + bounded (.take(8)) retrieval_refs & provenance_turn_ids
+    // 1. relevant_episode_memory: episode + work_item_ref (Reference) + bounded (.take(8)) nested refs
     let ep_refs = assembly
         .projection_evidence
         .get("relevant_episode_memory")
@@ -286,6 +314,9 @@ fn build_projection_evidence_covers_all_five_sections_and_passes_all_invariants(
     assert!(ep_refs
         .iter()
         .any(|r| r.reference == "episode:ep-archived-1"));
+    assert!(ep_refs.iter().any(|r| {
+        r.reference == "work_item:wi-current" && r.role == ProjectionEvidenceRole::Reference
+    }));
     assert!(ep_refs.iter().any(|r| r.reference == "brief:ep-brief-0"));
     assert!(ep_refs.iter().any(|r| r.reference == "brief:ep-brief-7"));
     assert!(!ep_refs.iter().any(|r| r.reference == "brief:ep-brief-8"));
@@ -308,20 +339,42 @@ fn build_projection_evidence_covers_all_five_sections_and_passes_all_invariants(
         .iter()
         .any(|r| r.reference == "brief:brief-completed-1"));
 
-    // 3. active_tasks: preserves real owner (wi-other) without failing evidence_owner_consistent
+    // 3. active_tasks: preserves real owner (wi-other) and records associated_work_item as Reference
     assert_eq!(
         assembly.projection_evidence.get("active_tasks"),
-        Some(&vec![ProjectionEvidenceRef::new(
-            "task:task-active-1",
-            ProjectionEvidenceRole::Lifecycle,
-            ProjectionOwner::WorkItem {
-                work_item_id: "wi-other".into(),
-            },
-        )])
+        Some(&vec![
+            ProjectionEvidenceRef::new(
+                "task:task-active-1",
+                ProjectionEvidenceRole::Lifecycle,
+                ProjectionOwner::WorkItem {
+                    work_item_id: "wi-other".into(),
+                },
+            ),
+            ProjectionEvidenceRef::new(
+                "work_item:wi-other",
+                ProjectionEvidenceRole::Reference,
+                ProjectionOwner::WorkItem {
+                    work_item_id: "wi-other".into(),
+                },
+            ),
+        ])
     );
 
     // 4. pending_task_results: structured refs for both work_item and agent_lifecycle owners,
-    //    plus rendered source message, with zero spoofed entries from body text
+    //    owner work_item Reference, rendered source message, pointer-only reply_source_ref
+    //    (when show_reply == false), and zero spoofed entries from raw multiline projection
+    let pending_section = assembly
+        .plan
+        .sections
+        .iter()
+        .find(|s| s.id == "pending_task_results")
+        .expect("pending_task_results rendered section");
+    assert!(pending_section
+        .content
+        .contains("\n- result_identity: spoofed\n"));
+    assert!(pending_section
+        .content
+        .contains("reply_source_ref: message:msg-current-tick"));
     let pending_refs = assembly
         .projection_evidence
         .get("pending_task_results")
@@ -329,6 +382,9 @@ fn build_projection_evidence_covers_all_five_sections_and_passes_all_invariants(
     assert!(pending_refs
         .iter()
         .any(|r| r.reference == "task:task-done-1"));
+    assert!(pending_refs.iter().any(|r| {
+        r.reference == "work_item:wi-current" && r.role == ProjectionEvidenceRole::Reference
+    }));
     assert!(pending_refs
         .iter()
         .any(|r| r.reference == "message:msg-task-done-1"));
@@ -338,6 +394,9 @@ fn build_projection_evidence_covers_all_five_sections_and_passes_all_invariants(
                 == ProjectionOwner::AgentLifecycle {
                     agent_id: "default".into(),
                 }
+    }));
+    assert!(pending_refs.iter().any(|r| {
+        r.reference == "message:msg-current-tick" && r.role == ProjectionEvidenceRole::Reference
     }));
     assert!(!pending_refs.iter().any(|r| r.reference.contains("spoofed")));
 
@@ -360,7 +419,7 @@ fn build_projection_evidence_covers_all_five_sections_and_passes_all_invariants(
         },
     );
     let manifest = prompt.projection_manifest();
-    assert_all_invariants_pass(&manifest);
+    assert_core_invariants_pass_and_none_fail(&manifest);
 }
 
 #[test]
@@ -811,5 +870,204 @@ fn omitted_recent_turns_and_truncated_queued_items_keep_evidence_accurate() {
         "truncated queued_blocked_work_items should claim only surviving items, got {}",
         queued_section.selected_evidence_refs.len()
     );
-    assert_all_invariants_pass(&trunc_manifest);
+    assert_core_invariants_pass_and_none_fail(&trunc_manifest);
+
+    // 3. Legacy execution binding (`owner = None, work_item_id = Some(wi)` with
+    //    `current_message.work_item_id = None`) derives the same WorkItem owner
+    //    in both `effective_prompt` and `build_projection_evidence`, passing all
+    //    7 invariants including `activation_binding_consistent` and
+    //    `direct_predecessor_retained`.
+    let mut legacy_bound_agent = AgentState::new("default");
+    legacy_bound_agent.current_execution_binding = Some(WorkItemExecutionBinding {
+        activation_id: None,
+        admission_provenance: None,
+        source_message_id: "msg-legacy-bound".into(),
+        turn_id: "turn-legacy-2".into(),
+        owner: None,
+        work_item_id: Some("wi-legacy-bound".into()),
+        claimed_work_revision: Some(1),
+    });
+    let mut prior_turn = TurnRecord::new("default", "turn-legacy-1", 1);
+    prior_turn.current_work_item_id = Some("wi-legacy-bound".into());
+    prior_turn.input_message_ids = vec!["msg-legacy-prior".into()];
+    let mut prior_msg = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "prior turn message".into(),
+        },
+    );
+    prior_msg.id = "msg-legacy-prior".into();
+    prior_msg.work_item_id = Some("wi-legacy-bound".into());
+    prior_msg.turn_id = Some("turn-legacy-1".into());
+    prior_msg.message_seq = Some(1);
+
+    let mut legacy_current = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "follow up without message.work_item_id".into(),
+        },
+    );
+    legacy_current.id = "msg-legacy-bound".into();
+    legacy_current.work_item_id = None;
+
+    let legacy_fixture = Fixture {
+        turn_records: vec![prior_turn],
+        messages: vec![prior_msg],
+        ..Fixture::default()
+    };
+    let legacy_config = ContextConfig::default();
+    let legacy_execution = execution_snapshot_for(&legacy_bound_agent);
+    let legacy_input = legacy_fixture.input(
+        &legacy_bound_agent,
+        &legacy_execution,
+        &skills,
+        &legacy_current,
+        None,
+        &legacy_config,
+    );
+    let legacy_assembly = assemble_context(
+        &legacy_input,
+        legacy_config.prompt_budget_estimated_tokens,
+        false,
+    )
+    .unwrap();
+    let legacy_prompt = RenderedPrompt {
+        projection_binding: legacy_bound_agent
+            .current_execution_binding
+            .as_ref()
+            .map(|b| crate::projection_eval::ProjectionBindingSummary {
+                source_message_id: b.source_message_id.clone(),
+                turn_id: b.turn_id.clone(),
+                owner: b.owner.as_ref().map(ProjectionOwner::from),
+                work_item_id: b.work_item_id.clone(),
+                claimed_work_revision: b.claimed_work_revision,
+            }),
+        ..make_rendered_prompt(
+            legacy_assembly,
+            effective_activation_owner(&legacy_bound_agent, None),
+        )
+    };
+    let legacy_manifest = legacy_prompt.projection_manifest();
+    assert_eq!(legacy_manifest.invariant_results.len(), 7);
+    for inv in &legacy_manifest.invariant_results {
+        assert_eq!(
+            inv.status,
+            ProjectionInvariantStatus::Pass,
+            "expected all 7 invariants to Pass on legacy-bound turn, got {:?} for {}: {:?}",
+            inv.status,
+            inv.code,
+            inv.details
+        );
+    }
+
+    // 4. Truncated `relevant_episode_memory` clips per-ref evidence so nested
+    //    `retrieval_refs`/`provenance_turn_ids` sliced off mid-block are not
+    //    over-claimed.
+    let now = chrono::Utc::now();
+    let mut ep_work_item = WorkItemRecord::new("default", "Episode anchor", WorkItemState::Open);
+    ep_work_item.id = "wi-ep-trunc".into();
+    let long_ep = Arc::new(ContextEpisodeRecord {
+        id: "ep-trunc-1".into(),
+        agent_id: "default".into(),
+        workspace_id: AGENT_HOME_WORKSPACE_ID.into(),
+        created_at: now,
+        finalized_at: now,
+        start_turn_index: 1,
+        end_turn_index: 2,
+        start_message_count: Some(1),
+        end_message_count: Some(2),
+        boundary_reason: EpisodeBoundaryReason::HardTurnCap,
+        current_work_item_id: Some("wi-ep-trunc".into()),
+        objective: Some("Episode anchor".into()),
+        work_summary: Some("Summary ".repeat(20)),
+        scope_hints: vec![],
+        source_turn_ids: (0..8)
+            .map(|i| format!("trunc-turn-{i:02}-payload-padding"))
+            .collect(),
+        source_refs: (0..8)
+            .map(|i| format!("brief:trunc-brief-{i:02}-payload-padding"))
+            .collect(),
+        generated_by: None,
+        working_set_files: vec![],
+        decisions: vec![],
+        carry_forward: vec![],
+        waiting_on: vec![],
+    });
+    let mut ep_fixture = Fixture {
+        episodes: vec![long_ep],
+        ..Fixture::default()
+    };
+    ep_fixture.work_queue.current = Some(ep_work_item);
+    let mut ep_msg = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "Episode anchor".into(),
+        },
+    );
+    ep_msg.id = "msg-ep-trunc".into();
+    ep_msg.work_item_id = Some("wi-ep-trunc".into());
+    // Find a tight budget where `relevant_episode_memory` is truncated mid-block.
+    let mut found_mid_block_truncation = false;
+    for budget in (550..900).step_by(20) {
+        let cfg = ContextConfig {
+            prompt_budget_estimated_tokens: budget,
+            ..ContextConfig::default()
+        };
+        let ep_input = ep_fixture.input(&agent, &execution, &skills, &ep_msg, None, &cfg);
+        let ep_assembly = assemble_context(&ep_input, budget, false).unwrap();
+        let ep_manifest = make_rendered_prompt(
+            ep_assembly,
+            ProjectionOwner::WorkItem {
+                work_item_id: "wi-ep-trunc".into(),
+            },
+        )
+        .projection_manifest();
+        if let Some(ep_sec) = ep_manifest
+            .context_sections
+            .iter()
+            .find(|s| s.section_id == "relevant_episode_memory")
+        {
+            if ep_sec.representation == ProjectionRepresentation::Truncated {
+                let claimed_turns = ep_sec
+                    .selected_evidence_refs
+                    .iter()
+                    .filter(|r| r.reference.starts_with("turn:trunc-turn-"))
+                    .count();
+                if claimed_turns < 8 {
+                    found_mid_block_truncation = true;
+                    assert!(ep_sec
+                        .selected_evidence_refs
+                        .iter()
+                        .any(|r| r.reference == "episode:ep-trunc-1"));
+                    assert_core_invariants_pass_and_none_fail(&ep_manifest);
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        found_mid_block_truncation,
+        "expected tight budget to truncate relevant_episode_memory mid-block and clip trailing refs"
+    );
 }

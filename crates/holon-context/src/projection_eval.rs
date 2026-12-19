@@ -316,6 +316,12 @@ pub enum ProjectionEvidenceRole {
     WaitState,
     Lifecycle,
     Supporting,
+    /// Lightweight cross-reference or ownership pointer (for example
+    /// `work_item_ref`, `associated_work_item`, `owner: work_item:*`, or a
+    /// pointer-only `reply_source_ref`) that names a canonical entity without
+    /// projecting its body. Recorded for observability while excluded from
+    /// cross-section duplication checks in `canonical_evidence_unique`.
+    Reference,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -912,7 +918,10 @@ fn direct_predecessor_is_retained(manifest: &ProjectionManifest) -> ProjectionIn
 
 fn canonical_evidence_is_unique(manifest: &ProjectionManifest) -> ProjectionInvariantResult {
     let mut counts = BTreeMap::<String, usize>::new();
-    for evidence in manifest.active_evidence() {
+    for evidence in manifest
+        .active_evidence()
+        .filter(|evidence| evidence.role != ProjectionEvidenceRole::Reference)
+    {
         *counts.entry(evidence.reference.clone()).or_default() += 1;
     }
     let duplicates = counts

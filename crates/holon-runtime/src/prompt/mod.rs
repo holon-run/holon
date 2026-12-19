@@ -173,6 +173,14 @@ impl EffectivePrompt {
         Some(prompt)
     }
 
+    /// Export the canonical `ProjectionManifest` for this runtime/debug prompt,
+    /// including `diagnostics.prompt_diagnostics` (stable prefix and
+    /// multibyte/CJK ratio metrics) for the prompt's active history selector.
+    pub fn projection_manifest(&self) -> crate::projection_eval::ProjectionManifest {
+        self.rendered
+            .projection_manifest_for_selector(self.frozen_history_selection.selector)
+    }
+
     pub fn render_dump(&self) -> String {
         self.rendered.render_dump(
             &self.agent_home,

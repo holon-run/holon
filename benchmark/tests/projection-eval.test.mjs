@@ -122,47 +122,51 @@ test("evaluateProjectionCase matches frozen Rust baseline manifest and preserves
     expectedEntry.prompt_diagnostics.stable_prefix_char_ratio
   );
 
-  // Real production `ProjectionManifest` with `diagnostics.prompt_diagnostics`
-  // emitted by Rust `manifest_from_input`: all 10 diagnostic fields and the 4
-  // rubric ratio metrics flow through identically.
-  const productionManifest = {
-    ...baselineManifest,
-    projector: "context_sections_v1",
-    diagnostics: {
-      schema_version: 1,
-      history_selector: "recent_turns",
-      selection_reason: "agent_recent_selector",
-      current_work_item_id: null,
-      input_message_count: 1,
-      input_estimated_tokens: 30,
-      input_chars: expectedEntry.prompt_diagnostics.total_rendered_chars,
-      fallback_reason: null,
-      policy_version: "history_selector_v1",
-      prompt_diagnostics: expectedEntry.prompt_diagnostics
-    }
-  };
+  // Real Rust-emitted `ProjectionManifest` fixture (`projection_manifest_for_selector`,
+  // verified byte-identical in `crates/holon-context/tests/projection_eval.rs`):
+  // all 10 embedded diagnostic fields and all 4 rubric ratio metrics flow through
+  // with zero hand-crafted spread or fallback.
+  const productionManifest = JSON.parse(
+    await fs.readFile(path.join(fixturesDir, "production-manifest.json"), "utf8")
+  );
+  const expectedProdDiag = productionManifest.diagnostics.prompt_diagnostics;
+  assert.equal(expectedProdDiag.total_rendered_chars, 10);
+  assert.equal(expectedProdDiag.total_rendered_bytes, 19);
+  assert.equal(expectedProdDiag.cjk_chars, 4);
+
   const prodResult = evaluateProjectionCase({
-    caseId: "issue-2512-short-reference-need",
+    caseId: "rust-production-manifest-cjk",
     assertions: { schema_version: 1 },
     baselineManifest: productionManifest
   });
-  assert.deepEqual(prodResult.diagnostics.baseline, expectedEntry.prompt_diagnostics);
-  assert.equal(
-    prodResult.metrics.baseline.stable_prefix_char_ratio,
-    expectedEntry.prompt_diagnostics.stable_prefix_char_ratio
-  );
+  assert.deepEqual(prodResult.diagnostics.baseline, expectedProdDiag);
+  assert.equal(prodResult.metrics.baseline.stable_prefix_char_ratio, 0.6);
   assert.equal(
     prodResult.metrics.baseline.stable_prefix_byte_ratio,
-    expectedEntry.prompt_diagnostics.stable_prefix_byte_ratio
+    expectedProdDiag.stable_prefix_byte_ratio
   );
-  assert.equal(
-    prodResult.metrics.baseline.multibyte_char_ratio,
-    expectedEntry.prompt_diagnostics.multibyte_char_ratio
-  );
-  assert.equal(
-    prodResult.metrics.baseline.cjk_char_ratio,
-    expectedEntry.prompt_diagnostics.cjk_char_ratio
-  );
+  assert.equal(prodResult.metrics.baseline.multibyte_char_ratio, 0.5);
+  assert.equal(prodResult.metrics.baseline.cjk_char_ratio, 0.4);
+
+  // Incomplete embedded `prompt_diagnostics` objects must be rejected strictly
+  // rather than silently inventing partial nulls or recomputed ratios.
+  const malformedManifest = {
+    ...productionManifest,
+    diagnostics: {
+      ...productionManifest.diagnostics,
+      prompt_diagnostics: {
+        total_rendered_chars: 10,
+        stable_prefix_chars: 6
+      }
+    }
+  };
+  const malformedResult = evaluateProjectionCase({
+    caseId: "malformed-embedded-diagnostics-falls-back-cleanly",
+    assertions: { schema_version: 1 },
+    baselineManifest: malformedManifest
+  });
+  assert.equal(malformedResult.diagnostics.baseline.total_rendered_bytes, null);
+  assert.equal(malformedResult.diagnostics.baseline.cjk_char_ratio, null);
 });
 
 test("projection-eval CLI writes summary, scorecard, and per-case artifacts", async () => {
