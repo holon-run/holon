@@ -2374,6 +2374,216 @@ class DockerE2ERunnerTests(unittest.TestCase):
         self.assertEqual(runner.memory_value({"memory": memory}), memory)
         self.assertEqual(runner.memory_value(memory), memory)
 
+    def test_memory_search_result_matches_marker_with_fts5_highlights(self) -> None:
+        marker = "MEMORY-PERSISTENCE-17b4826a4f07-记忆"
+        self.assertEqual(
+            runner.unhighlight_memory_snippet(
+                "# Self Memory\n\n\n[MEMORY-PERSISTENCE-17b4826a4f07]-[记忆]"
+            ),
+            f"# Self Memory\n\n\n{marker}",
+        )
+        self.assertTrue(
+            runner.memory_search_result_matches_marker(
+                {
+                    "source_ref": "agent_memory:self",
+                    "snippet": "# Self Memory\n\n\n[MEMORY-PERSISTENCE-17b4826a4f07]-[记忆]",
+                },
+                marker,
+            )
+        )
+        self.assertTrue(
+            runner.memory_search_result_matches_marker(
+                {
+                    "source_ref": "agent_memory:self",
+                    "snippet": f"# Self Memory\n\n\n{marker}",
+                },
+                marker,
+            )
+        )
+        self.assertFalse(
+            runner.memory_search_result_matches_marker(
+                {
+                    "source_ref": "agent_memory:self",
+                    "snippet": "# Self Memory\n\n\n[MEMORY-PERSISTENCE-17b4826a4f07]",
+                },
+                marker,
+            )
+        )
+        self.assertFalse(
+            runner.memory_search_result_matches_marker(
+                {
+                    "source_ref": "agent_memory:self",
+                    "snippet": "# Self Memory\n\n\n[MEMORY-PERSISTENCE-deadbeef0000]-[记忆]",
+                },
+                marker,
+            )
+        )
+
+    def test_has_cjk_bigram_leak_detects_v2_pollution_without_false_positives(
+        self,
+    ) -> None:
+        marker = "MEMORY-PERSISTENCE-17b4826a4f07-记忆"
+        self.assertFalse(
+            runner.has_cjk_bigram_leak(
+                f"# Self Memory\n\n\n{marker}",
+                marker,
+            )
+        )
+        self.assertFalse(
+            runner.has_cjk_bigram_leak(
+                f"# Self Memory\n\n记忆 持久化\n{marker}",
+                marker,
+            )
+        )
+        self.assertTrue(
+            runner.has_cjk_bigram_leak(
+                "本地索引升级测试一\n本地 地索 索引 引升 升级",
+                marker,
+            )
+        )
+        self.assertTrue(
+            runner.has_cjk_bigram_leak(
+                f"# Self Memory\n\n\n{marker}\n记忆",
+                marker,
+            )
+        )
+        self.assertTrue(
+            runner.has_cjk_bigram_leak(
+                f"# Self Memory\n\n\n{marker} 记忆",
+                marker,
+            )
+        )
+
+    def test_run_memory_case_accepts_highlighted_snippet_and_rejects_leaks(
+        self,
+    ) -> None:
+        import re
+
+        case = next(
+            c for c in self.manifest["cases"] if c["id"] == "memory-agent-home-persistence"
+        )
+
+        def run_with_search_result(
+            make_results: Any,
+        ) -> None:
+            with tempfile.TemporaryDirectory() as directory:
+                harness = runner.CaseHarness(
+                    case_id="memory-agent-home-persistence",
+                    image="holon:test",
+                    model="deepseek/deepseek-v4-flash",
+                    credential_envs=[],
+                    env_file=None,
+                    runtime_env={},
+                    evidence_root=Path(directory),
+                    timeout_seconds=10,
+                    keep=False,
+                )
+                harness.agent_id = "main"
+                captured: dict[str, str] = {}
+
+                def fake_prompt(label: str, text: str):
+                    if label == "memory-search":
+                        match = re.search(r"MEMORY-PERSISTENCE-[0-9a-f]+-记忆", text)
+                        assert match is not None, text
+                        captured["marker"] = match.group(0)
+                    return 1, {}
+
+                def fake_assert_tools(label: str, *_args, **_kwargs):
+                    if label == "memory-search":
+                        return [
+                            {"payload": {"tool_name": "MemorySearch", "tool_id": "s1"}},
+                            {"payload": {"tool_name": "MemoryGet", "tool_id": "g1"}},
+                        ]
+                    return [
+                        {"payload": {"tool_name": "MemoryGet", "tool_id": "g2"}},
+                    ]
+
+                def fake_tool_detail(event: dict[str, Any], _label: str):
+                    marker = captured["marker"]
+                    tool_name = event["payload"]["tool_name"]
+                    if tool_name == "MemorySearch":
+                        return {
+                            "output": {
+                                "envelope": {
+                                    "result": {
+                                        "query": marker,
+                                        "results": make_results(marker),
+                                    }
+                                }
+                            }
+                        }
+                    return {
+                        "output": {
+                            "envelope": {
+                                "result": {
+                                    "memory": {
+                                        "source_ref": "agent_memory:self",
+                                        "content": f"# Self Memory\n\n\n{marker}\n",
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                with (
+                    patch.object(harness, "initialize_workspace"),
+                    patch.object(harness, "start"),
+                    patch.object(harness, "restart"),
+                    patch.object(harness, "docker"),
+                    patch.object(harness, "prompt", side_effect=fake_prompt),
+                    patch.object(
+                        harness,
+                        "prompt_scope",
+                        return_value={"message_id": "msg_1"},
+                    ),
+                    patch.object(harness, "assert_tools", side_effect=fake_assert_tools),
+                    patch.object(harness, "tool_detail", side_effect=fake_tool_detail),
+                ):
+                    runner.run_memory_case(harness, case)
+
+        # Highlighted Schema v3 snippet passes.
+        run_with_search_result(
+            lambda marker: [
+                {
+                    "source_ref": "agent_memory:self",
+                    "snippet": f"# Self Memory\n\n\n[{marker[:-3]}]-[{marker[-2:]}]",
+                }
+            ]
+        )
+
+        # Leaked internal FTS5 sentinel fails.
+        with self.assertRaisesRegex(AssertionError, "internal highlight sentinels"):
+            run_with_search_result(
+                lambda marker: [
+                    {
+                        "source_ref": "agent_memory:self",
+                        "snippet": f"# Self Memory \ue000sentinel\ue001\n\n[{marker[:-3]}]-[{marker[-2:]}]",
+                    }
+                ]
+            )
+
+        # Leaked v2 CJK bigram fails.
+        with self.assertRaisesRegex(AssertionError, "leaked CJK bigrams"):
+            run_with_search_result(
+                lambda marker: [
+                    {
+                        "source_ref": "agent_memory:self",
+                        "snippet": f"# Self Memory\n\n\n[{marker[:-3]}]-[{marker[-2:]}]\n记忆",
+                    }
+                ]
+            )
+
+        # Non-agent_memory:self top hit fails.
+        with self.assertRaisesRegex(AssertionError, "agent_memory:self"):
+            run_with_search_result(
+                lambda marker: [
+                    {
+                        "source_ref": "message:msg_echo",
+                        "snippet": f"Call MemorySearch with [{marker[:-3]}]-[{marker[-2:]}]",
+                    }
+                ]
+            )
+
     def test_evidence_redacts_callback_capability(self) -> None:
         value = {"url": "http://localhost/api/callbacks/wake/cb_secret-capability"}
         redacted = runner.redact_evidence(value)

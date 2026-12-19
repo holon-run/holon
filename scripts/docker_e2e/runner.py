@@ -4915,13 +4915,27 @@ def run_memory_case(harness: CaseHarness, case: dict[str, Any]) -> None:
     matches = [
         result
         for result in search_result.get("results", [])
-        if marker in json.dumps(result, ensure_ascii=False)
+        if memory_search_result_matches_marker(result, marker)
     ]
     require(matches, f"MemorySearch did not return marker {marker}: {search_result}")
-    source_ref = matches[0].get("source_ref")
+    matched_result = matches[0]
+    source_ref = matched_result.get("source_ref")
     require(
-        isinstance(source_ref, str) and source_ref,
-        f"MemorySearch result omitted source_ref: {matches[0]}",
+        isinstance(source_ref, str) and source_ref == "agent_memory:self",
+        f"MemorySearch top matching result was not agent_memory:self: {matched_result}",
+    )
+    snippet = matched_result.get("snippet")
+    require(
+        isinstance(snippet, str) and snippet,
+        f"MemorySearch result omitted snippet: {matched_result}",
+    )
+    require(
+        not any(sentinel in snippet for sentinel in MEMORY_SNIPPET_SENTINELS),
+        f"MemorySearch snippet leaked internal highlight sentinels: {matched_result}",
+    )
+    require(
+        not has_cjk_bigram_leak(unhighlight_memory_snippet(snippet), marker),
+        f"MemorySearch snippet leaked CJK bigrams: {matched_result}",
     )
     get_event = next(
         event for event in events if event["payload"].get("tool_name") == "MemoryGet"
@@ -8501,6 +8515,43 @@ def quarantine_secret_findings(
                 )
         except OSError:
             continue
+
+
+MEMORY_SNIPPET_HIGHLIGHT_RE = re.compile(r"\[([^\[\]]+)\]")
+MEMORY_SNIPPET_SENTINELS = ("\ue000", "\ue001")
+MEMORY_CJK_RUN_RE = re.compile(r"[\u3400-\u9fff]{2,}")
+MEMORY_CJK_BIGRAM_LEAK_RE = re.compile(
+    r"(?<![\u3400-\u9fff])([\u3400-\u9fff])([\u3400-\u9fff]) \2([\u3400-\u9fff])(?![\u3400-\u9fff])"
+)
+
+
+def unhighlight_memory_snippet(snippet: str) -> str:
+    """Strip FTS5 `[term]` match highlights while keeping surrounding text."""
+    return MEMORY_SNIPPET_HIGHLIGHT_RE.sub(r"\1", snippet)
+
+
+def memory_search_result_matches_marker(
+    result: dict[str, Any], marker: str
+) -> bool:
+    if not isinstance(result, dict):
+        return False
+    snippet = result.get("snippet")
+    if isinstance(snippet, str) and marker in unhighlight_memory_snippet(snippet):
+        return True
+    return marker in json.dumps(result, ensure_ascii=False)
+
+
+def has_cjk_bigram_leak(text: str, marker: str = "") -> bool:
+    if MEMORY_CJK_BIGRAM_LEAK_RE.search(text):
+        return True
+    if marker:
+        for run in MEMORY_CJK_RUN_RE.findall(marker):
+            first_bigram = run[:2]
+            if re.search(
+                rf"{re.escape(marker)}\s+{re.escape(first_bigram)}(?:\s|$)", text
+            ):
+                return True
+    return False
 
 
 def memory_value(result: dict[str, Any]) -> dict[str, Any]:
