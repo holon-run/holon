@@ -10,6 +10,13 @@ use crate::{
     history::{is_trusted_operator_input, runtime_continuation_label},
 };
 
+pub(crate) struct RenderedContinuationAnchor<'a> {
+    pub full: String,
+    pub compact: String,
+    pub anchored_operator: Option<&'a MessageEnvelope>,
+    pub embeds_full_body: bool,
+}
+
 pub fn render_continuation_anchor(
     historical_operator: Option<&MessageEnvelope>,
     current_message: &MessageEnvelope,
@@ -17,6 +24,54 @@ pub fn render_continuation_anchor(
     current_work_item: Option<&WorkItemRecord>,
     budget: usize,
 ) -> Option<String> {
+    render_continuation_anchor_inner(
+        historical_operator,
+        current_message,
+        continuation,
+        current_work_item,
+        budget,
+    )
+    .map(|(rendered, _, _)| rendered)
+}
+
+pub(crate) fn render_continuation_anchor_with_decision<'a>(
+    historical_operator: Option<&'a MessageEnvelope>,
+    current_message: &'a MessageEnvelope,
+    continuation: Option<&ContinuationResolution>,
+    current_work_item: Option<&WorkItemRecord>,
+    full_budget: usize,
+    compact_budget: usize,
+) -> Option<RenderedContinuationAnchor<'a>> {
+    let (full, anchored_operator, embeds_full_body) = render_continuation_anchor_inner(
+        historical_operator,
+        current_message,
+        continuation,
+        current_work_item,
+        full_budget,
+    )?;
+    let (compact, _, _) = render_continuation_anchor_inner(
+        historical_operator,
+        current_message,
+        continuation,
+        current_work_item,
+        compact_budget,
+    )
+    .expect("full continuation anchor implies compact continuation anchor");
+    Some(RenderedContinuationAnchor {
+        full,
+        compact,
+        anchored_operator,
+        embeds_full_body,
+    })
+}
+
+fn render_continuation_anchor_inner<'a>(
+    historical_operator: Option<&'a MessageEnvelope>,
+    current_message: &'a MessageEnvelope,
+    continuation: Option<&ContinuationResolution>,
+    current_work_item: Option<&WorkItemRecord>,
+    budget: usize,
+) -> Option<(String, Option<&'a MessageEnvelope>, bool)> {
     let latest_operator =
         resolve_latest_trusted_operator_input(historical_operator, current_message);
     let relation = current_input_relation(current_message, latest_operator);
@@ -25,10 +80,13 @@ pub fn render_continuation_anchor(
     }
 
     let mut lines = vec!["Continuation anchor:".to_string()];
+    let mut anchored_operator = None;
+    let mut embeds_full_body = false;
     if let Some(operator) = latest_operator {
         if same_message_identity(current_message, operator) {
             lines.push("Latest trusted operator input: current_input.".to_string());
         } else if current_work_item.is_some() {
+            anchored_operator = Some(operator);
             lines.push(format!(
                 "Latest trusted operator input: {}.",
                 operator
@@ -37,6 +95,8 @@ pub fn render_continuation_anchor(
                     .unwrap_or_else(|| operator.id.clone())
             ));
         } else if continuation_needs_full_anchor(continuation) {
+            anchored_operator = Some(operator);
+            embeds_full_body = true;
             let prefix = "Latest trusted operator input:\n";
             let reserved = estimate_text_tokens("Continuation anchor:\nCurrent input relation:");
             let body_budget = budget.saturating_sub(reserved).max(32);
@@ -47,6 +107,7 @@ pub fn render_continuation_anchor(
                 Some("\n[truncated trusted operator input]"),
             ));
         } else {
+            anchored_operator = Some(operator);
             lines.push(format!(
                 "Latest trusted operator input: {}.",
                 operator
@@ -67,7 +128,7 @@ pub fn render_continuation_anchor(
         );
     }
 
-    Some(lines.join("\n"))
+    Some((lines.join("\n"), anchored_operator, embeds_full_body))
 }
 
 fn is_self_enqueued_followup(message: &MessageEnvelope) -> bool {

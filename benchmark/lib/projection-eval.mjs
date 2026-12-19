@@ -6,7 +6,7 @@ export async function loadProjectionEvalSuite(filePath) {
   return validateProjectionEvalSuite(JSON.parse(content), { filePath });
 }
 
-function projectionMetrics(manifest) {
+function projectionMetrics(manifest, promptDiagnostics) {
   const source = manifest.metrics ?? manifest;
   const metrics = {};
   for (const key of [
@@ -15,13 +15,113 @@ function projectionMetrics(manifest) {
     "tokens",
     "rounds",
     "tool_calls",
-    "duration_ms"
+    "duration_ms",
+    "stable_prefix_char_ratio",
+    "stable_prefix_byte_ratio",
+    "multibyte_char_ratio",
+    "cjk_char_ratio"
   ]) {
     if (key in source) {
       metrics[key] = source[key];
     }
   }
+  if (promptDiagnostics) {
+    for (const key of [
+      "stable_prefix_char_ratio",
+      "stable_prefix_byte_ratio",
+      "multibyte_char_ratio",
+      "cjk_char_ratio"
+    ]) {
+      if (!(key in metrics) && typeof promptDiagnostics[key] === "number") {
+        metrics[key] = promptDiagnostics[key];
+      }
+    }
+  }
   return metrics;
+}
+
+function roundRatio(numerator, denominator) {
+  if (!denominator) {
+    return 0;
+  }
+  return Math.round((numerator / denominator) * 1_000_000) / 1_000_000;
+}
+
+const EMBEDDED_PROMPT_DIAGNOSTIC_FIELDS = [
+  "total_rendered_chars",
+  "total_rendered_bytes",
+  "stable_prefix_chars",
+  "stable_prefix_bytes",
+  "stable_prefix_char_ratio",
+  "stable_prefix_byte_ratio",
+  "multibyte_chars",
+  "multibyte_char_ratio",
+  "cjk_chars",
+  "cjk_char_ratio"
+];
+
+function normalizeEmbeddedPromptDiagnostics(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const normalized = {};
+  for (const field of EMBEDDED_PROMPT_DIAGNOSTIC_FIELDS) {
+    if (typeof raw[field] !== "number" || !Number.isFinite(raw[field])) {
+      return null;
+    }
+    normalized[field] = raw[field];
+  }
+  return normalized;
+}
+
+export function computeManifestPromptDiagnostics(manifest) {
+  if (!manifest || typeof manifest !== "object") {
+    return null;
+  }
+  // Prefer the canonical `PromptRatioDiagnostics` produced by Rust
+  // `manifest_from_input` (`manifest.diagnostics.prompt_diagnostics`) so Rust
+  // and JS scorecards share one exact 10-field schema with zero drift.
+  const embedded = normalizeEmbeddedPromptDiagnostics(
+    manifest.diagnostics?.prompt_diagnostics ?? manifest.prompt_diagnostics
+  );
+  if (embedded) {
+    return embedded;
+  }
+
+  // Fallback for frozen legacy Phase 0/1 manifests that predate
+  // `diagnostics.prompt_diagnostics` and record only per-section `rendered_chars`
+  // and `stability`.
+  const sections = [
+    ...(Array.isArray(manifest.system_sections) ? manifest.system_sections : []),
+    ...(Array.isArray(manifest.context_sections) ? manifest.context_sections : [])
+  ].filter((section) => section && section.representation !== "omitted");
+
+  if (sections.length === 0) {
+    return null;
+  }
+
+  let totalChars = 0;
+  let stablePrefixChars = 0;
+  for (const section of sections) {
+    const chars = Number(section.rendered_chars ?? 0);
+    totalChars += chars;
+    if (section.stability === "stable" || section.stability === "agent_scoped") {
+      stablePrefixChars += chars;
+    }
+  }
+
+  return {
+    total_rendered_chars: totalChars,
+    total_rendered_bytes: null,
+    stable_prefix_chars: stablePrefixChars,
+    stable_prefix_bytes: null,
+    stable_prefix_char_ratio: roundRatio(stablePrefixChars, totalChars),
+    stable_prefix_byte_ratio: null,
+    multibyte_chars: null,
+    multibyte_char_ratio: null,
+    cjk_chars: null,
+    cjk_char_ratio: null
+  };
 }
 
 export function validateProjectionEvalSuite(suite, { filePath = "<memory>" } = {}) {
@@ -152,6 +252,10 @@ export function evaluateProjectionCase({
           total_assertions: totalAssertions
         };
 
+  const baselinePromptDiagnostics = computeManifestPromptDiagnostics(baselineManifest);
+  const candidatePromptDiagnostics =
+    candidateManifest === null ? null : computeManifestPromptDiagnostics(candidateManifest);
+
   return {
     schema_version: 1,
     case_id: caseId,
@@ -159,8 +263,15 @@ export function evaluateProjectionCase({
     baseline,
     candidate,
     metrics: {
-      baseline: projectionMetrics(baselineManifest),
-      candidate: candidateManifest === null ? null : projectionMetrics(candidateManifest)
+      baseline: projectionMetrics(baselineManifest, baselinePromptDiagnostics),
+      candidate:
+        candidateManifest === null
+          ? null
+          : projectionMetrics(candidateManifest, candidatePromptDiagnostics)
+    },
+    diagnostics: {
+      baseline: baselinePromptDiagnostics,
+      candidate: candidatePromptDiagnostics
     },
     delta:
       candidateManifest === null

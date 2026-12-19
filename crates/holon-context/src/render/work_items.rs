@@ -165,15 +165,42 @@ fn work_item_plan_status_label(status: holon_domain::WorkItemPlanStatus) -> &'st
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RenderedWorkItemCandidateEvidence {
+    pub start_byte: usize,
+    pub work_item_id: String,
+    pub completion_brief_id: Option<String>,
+    pub completion_brief_start_byte: Option<usize>,
+}
+
 pub fn render_work_item_candidates<'a>(
     projection: &'a ContextWorkQueue,
     displayed_work_item_id: Option<&str>,
     completion_reports: impl Fn(&'a WorkItemRecord) -> Option<CompletionReport<'a>>,
     plan_observations: &dyn PlanArtifactLookup,
 ) -> Option<String> {
+    render_work_item_candidates_with_evidence(
+        projection,
+        displayed_work_item_id,
+        completion_reports,
+        plan_observations,
+    )
+    .map(|(rendered, _)| rendered)
+}
+
+pub(crate) fn render_work_item_candidates_with_evidence<'a>(
+    projection: &'a ContextWorkQueue,
+    displayed_work_item_id: Option<&str>,
+    completion_reports: impl Fn(&'a WorkItemRecord) -> Option<CompletionReport<'a>>,
+    plan_observations: &dyn PlanArtifactLookup,
+) -> Option<(String, Vec<RenderedWorkItemCandidateEvidence>)> {
     let mut lines = vec!["Work item candidates by scheduler ranking:".to_string()];
+    let mut rendered_bytes = lines[0].len();
+    let mut evidence = Vec::new();
     append_candidate_group(
         &mut lines,
+        &mut rendered_bytes,
+        &mut evidence,
         "Triggered work items:",
         &projection.triggered_blocked,
         displayed_work_item_id,
@@ -182,6 +209,8 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_bytes,
+        &mut evidence,
         "Focused runnable work items:",
         projection.current_runnable.as_slice(),
         displayed_work_item_id,
@@ -190,6 +219,8 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_bytes,
+        &mut evidence,
         "Queued runnable work items:",
         &projection.queued_runnable,
         displayed_work_item_id,
@@ -198,6 +229,8 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_bytes,
+        &mut evidence,
         "Parked/Yielded work items:",
         &projection.yielded,
         displayed_work_item_id,
@@ -206,6 +239,8 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_bytes,
+        &mut evidence,
         "Waiting for operator:",
         &projection.waiting_for_operator,
         displayed_work_item_id,
@@ -214,6 +249,8 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_bytes,
+        &mut evidence,
         "Blocked work items:",
         &projection.blocked,
         displayed_work_item_id,
@@ -222,6 +259,8 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_bytes,
+        &mut evidence,
         "Completing work items:",
         &projection.completing,
         displayed_work_item_id,
@@ -230,6 +269,8 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_bytes,
+        &mut evidence,
         "Recently completed work items:",
         &projection.completed_recent,
         displayed_work_item_id,
@@ -239,11 +280,14 @@ pub fn render_work_item_candidates<'a>(
     if lines.len() == 1 {
         return None;
     }
-    Some(lines.join("\n"))
+    Some((lines.join("\n"), evidence))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_candidate_group<'a>(
     lines: &mut Vec<String>,
+    rendered_bytes: &mut usize,
+    evidence: &mut Vec<RenderedWorkItemCandidateEvidence>,
     title: &str,
     items: &'a [WorkItemSchedulingProjection],
     displayed_work_item_id: Option<&str>,
@@ -261,6 +305,12 @@ fn append_candidate_group<'a>(
         return;
     }
     let mut title_pushed = false;
+    let push_line = |lines: &mut Vec<String>, rendered_bytes: &mut usize, line: String| -> usize {
+        let start = *rendered_bytes + 1;
+        *rendered_bytes = start + line.len();
+        lines.push(line);
+        start
+    };
     for item in items {
         let record = item.record();
         let completion_report = if record.state == holon_domain::WorkItemState::Completed {
@@ -273,7 +323,7 @@ fn append_candidate_group<'a>(
             None
         };
         if !title_pushed {
-            lines.push(title.to_string());
+            push_line(lines, rendered_bytes, title.to_string());
             title_pushed = true;
         }
         let view = match item.candidate_class {
@@ -302,21 +352,39 @@ fn append_candidate_group<'a>(
                 bounded_inline(&wait.waiting_for, 180)
             ));
         }
-        lines.push(summary);
+        let start_byte = push_line(lines, rendered_bytes, summary);
+        let completion_brief_id = completion_report
+            .and_then(|report| report.brief_id)
+            .map(str::to_owned);
+        let mut completion_brief_start_byte = None;
         if let Some(report) = completion_report {
             if let Some(brief_id) = report.brief_id {
-                lines.push(format!("  - Result ref: brief:{brief_id}"));
+                completion_brief_start_byte = Some(push_line(
+                    lines,
+                    rendered_bytes,
+                    format!("  - Result ref: brief:{brief_id}"),
+                ));
             }
-            lines.push(format!(
-                "  - Completion summary: {}",
-                truncate_text(
-                    &report.text.replace('\n', " "),
-                    COMPLETION_SUMMARY_CHAR_LIMIT
-                )
-            ));
+            push_line(
+                lines,
+                rendered_bytes,
+                format!(
+                    "  - Completion summary: {}",
+                    truncate_text(
+                        &report.text.replace('\n', " "),
+                        COMPLETION_SUMMARY_CHAR_LIMIT
+                    )
+                ),
+            );
         }
+        evidence.push(RenderedWorkItemCandidateEvidence {
+            start_byte,
+            work_item_id: record.id.clone(),
+            completion_brief_id,
+            completion_brief_start_byte,
+        });
         if let Some(plan_ref) = render_work_item_plan_ref(record, plan_observations) {
-            lines.push(format!("  - {plan_ref}"));
+            push_line(lines, rendered_bytes, format!("  - {plan_ref}"));
         }
     }
 }

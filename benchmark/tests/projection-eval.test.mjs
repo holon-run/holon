@@ -68,6 +68,107 @@ test("evaluateProjectionCase reports assertion improvements between baseline and
   assert.equal(result.delta.regressed_assertions, 0);
 });
 
+test("evaluateProjectionCase matches frozen Rust baseline manifest and preserves embedded prompt_diagnostics", async () => {
+  const baselineManifest = JSON.parse(
+    await fs.readFile(
+      path.join(
+        repoRoot,
+        "benchmarks",
+        "projection-eval",
+        "baseline",
+        "manifests",
+        "issue-2512-short-reference-need-2048.json"
+      ),
+      "utf8"
+    )
+  );
+  const baselineScorecard = JSON.parse(
+    await fs.readFile(
+      path.join(
+        repoRoot,
+        "benchmarks",
+        "projection-eval",
+        "baseline",
+        "legacy-phase-0-scorecard.json"
+      ),
+      "utf8"
+    )
+  );
+  const expectedEntry = baselineScorecard.entries.find(
+    (entry) => entry.case_id === "issue-2512-short-reference-need" && entry.budget === 2048
+  );
+
+  // Real frozen Phase 0 manifest (no synthetic `content` field): JS computes
+  // the exact same `stable_prefix_char_ratio` as the Rust scorecard.
+  const frozenResult = evaluateProjectionCase({
+    caseId: "issue-2512-short-reference-need",
+    assertions: { schema_version: 1 },
+    baselineManifest
+  });
+  assert.equal(
+    frozenResult.diagnostics.baseline.total_rendered_chars,
+    expectedEntry.prompt_diagnostics.total_rendered_chars
+  );
+  assert.equal(
+    frozenResult.diagnostics.baseline.stable_prefix_chars,
+    expectedEntry.prompt_diagnostics.stable_prefix_chars
+  );
+  assert.equal(
+    frozenResult.diagnostics.baseline.stable_prefix_char_ratio,
+    expectedEntry.prompt_diagnostics.stable_prefix_char_ratio
+  );
+  assert.equal(
+    frozenResult.metrics.baseline.stable_prefix_char_ratio,
+    expectedEntry.prompt_diagnostics.stable_prefix_char_ratio
+  );
+
+  // Real Rust-emitted `ProjectionManifest` fixture (`projection_manifest_for_selector`,
+  // verified byte-identical in `crates/holon-context/tests/projection_eval.rs`):
+  // all 10 embedded diagnostic fields and all 4 rubric ratio metrics flow through
+  // with zero hand-crafted spread or fallback.
+  const productionManifest = JSON.parse(
+    await fs.readFile(path.join(fixturesDir, "production-manifest.json"), "utf8")
+  );
+  const expectedProdDiag = productionManifest.diagnostics.prompt_diagnostics;
+  assert.equal(expectedProdDiag.total_rendered_chars, 10);
+  assert.equal(expectedProdDiag.total_rendered_bytes, 19);
+  assert.equal(expectedProdDiag.cjk_chars, 4);
+
+  const prodResult = evaluateProjectionCase({
+    caseId: "rust-production-manifest-cjk",
+    assertions: { schema_version: 1 },
+    baselineManifest: productionManifest
+  });
+  assert.deepEqual(prodResult.diagnostics.baseline, expectedProdDiag);
+  assert.equal(prodResult.metrics.baseline.stable_prefix_char_ratio, 0.6);
+  assert.equal(
+    prodResult.metrics.baseline.stable_prefix_byte_ratio,
+    expectedProdDiag.stable_prefix_byte_ratio
+  );
+  assert.equal(prodResult.metrics.baseline.multibyte_char_ratio, 0.5);
+  assert.equal(prodResult.metrics.baseline.cjk_char_ratio, 0.4);
+
+  // Incomplete embedded `prompt_diagnostics` objects must be rejected strictly
+  // rather than silently inventing partial nulls or recomputed ratios.
+  const malformedManifest = {
+    ...productionManifest,
+    diagnostics: {
+      ...productionManifest.diagnostics,
+      prompt_diagnostics: {
+        total_rendered_chars: 10,
+        stable_prefix_chars: 6
+      }
+    }
+  };
+  const malformedResult = evaluateProjectionCase({
+    caseId: "malformed-embedded-diagnostics-falls-back-cleanly",
+    assertions: { schema_version: 1 },
+    baselineManifest: malformedManifest
+  });
+  assert.equal(malformedResult.diagnostics.baseline.total_rendered_bytes, null);
+  assert.equal(malformedResult.diagnostics.baseline.cjk_char_ratio, null);
+});
+
 test("projection-eval CLI writes summary, scorecard, and per-case artifacts", async () => {
   const label = `projection-eval-test-${Date.now()}`;
   const suitePath = path.join(fixturesDir, "suite.json");

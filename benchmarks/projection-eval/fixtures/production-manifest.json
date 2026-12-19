@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "projector": "context_sections_v1",
+  "activation_owner": {
+    "kind": "legacy_unbound",
+    "agent_id": "agent-1"
+  },
+  "activation_binding": {
+    "source_message_id": "message:2512-need",
+    "turn_id": "turn-3",
+    "work_item_id": null,
+    "claimed_work_revision": null
+  },
+  "turn_id": "turn-3",
+  "prompt_budget_estimated_tokens": 4096,
+  "allocated_estimated_tokens": 21,
+  "diagnostics": {
+    "schema_version": 1,
+    "history_selector": "recent_turns",
+    "selection_reason": "agent_recent_selector",
+    "current_work_item_id": null,
+    "input_message_count": 2,
+    "input_estimated_tokens": 24,
+    "input_chars": 4,
+    "fallback_reason": null,
+    "policy_version": "history_selector_v1",
+    "prompt_diagnostics": {
+      "total_rendered_chars": 10,
+      "total_rendered_bytes": 19,
+      "stable_prefix_chars": 6,
+      "stable_prefix_bytes": 14,
+      "stable_prefix_char_ratio": 0.6,
+      "stable_prefix_byte_ratio": 0.736842,
+      "multibyte_chars": 5,
+      "multibyte_char_ratio": 0.5,
+      "cjk_chars": 4,
+      "cjk_char_ratio": 0.4
+    }
+  },
+  "system_sections": [
+    {
+      "order": 0,
+      "section_id": "identity",
+      "section_name": "identity",
+      "stability": "stable",
+      "representation": "full",
+      "reason": "system_section",
+      "requested_estimated_tokens": 3,
+      "allocated_estimated_tokens": 3,
+      "rendered_chars": 4,
+      "content_sha256": "dde704f7de5a59fc39b9ec1085778baa60a837730576adf068a470bd356080b1",
+      "selected_evidence_refs": [],
+      "omitted_evidence_refs": []
+    }
+  ],
+  "context_sections": [
+    {
+      "order": 0,
+      "section_id": "message:2512-plan",
+      "section_name": "message:2512-plan",
+      "stability": "turn_scoped",
+      "representation": "compact",
+      "reason": "selected_compact_for_budget",
+      "requested_estimated_tokens": 9,
+      "allocated_estimated_tokens": 11,
+      "rendered_chars": 0,
+      "content_sha256": null,
+      "selected_evidence_refs": [
+        {
+          "reference": "message:2512-plan",
+          "role": "input",
+          "owner": {
+            "kind": "legacy_unbound",
+            "agent_id": "agent-1"
+          }
+        }
+      ],
+      "omitted_evidence_refs": []
+    },
+    {
+      "order": 1,
+      "section_id": "brief:2512-plan",
+      "section_name": "brief:2512-plan",
+      "stability": "turn_scoped",
+      "representation": "full",
+      "reason": "selected_full",
+      "requested_estimated_tokens": 8,
+      "allocated_estimated_tokens": 8,
+      "rendered_chars": 0,
+      "content_sha256": null,
+      "selected_evidence_refs": [
+        {
+          "reference": "brief:2512-plan",
+          "role": "result",
+          "owner": {
+            "kind": "legacy_unbound",
+            "agent_id": "agent-1"
+          }
+        }
+      ],
+      "omitted_evidence_refs": []
+    },
+    {
+      "order": 2,
+      "section_id": "message:2512-need",
+      "section_name": "message:2512-need",
+      "stability": "turn_scoped",
+      "representation": "full",
+      "reason": "selected_full",
+      "requested_estimated_tokens": 2,
+      "allocated_estimated_tokens": 2,
+      "rendered_chars": 0,
+      "content_sha256": null,
+      "selected_evidence_refs": [
+        {
+          "reference": "message:2512-need",
+          "role": "current_input",
+          "owner": {
+            "kind": "legacy_unbound",
+            "agent_id": "agent-1"
+          }
+        }
+      ],
+      "omitted_evidence_refs": []
+    }
+  ],
+  "invariant_results": [
+    {
+      "code": "prompt_budget_respected",
+      "status": "pass",
+      "details": []
+    },
+    {
+      "code": "activation_binding_consistent",
+      "status": "pass",
+      "details": []
+    },
+    {
+      "code": "current_input_retained",
+      "status": "pass",
+      "details": []
+    },
+    {
+      "code": "direct_predecessor_retained",
+      "status": "not_applicable",
+      "details": [
+        "fixture does not identify a direct predecessor"
+      ]
+    },
+    {
+      "code": "canonical_evidence_unique",
+      "status": "pass",
+      "details": []
+    },
+    {
+      "code": "evidence_owner_consistent",
+      "status": "pass",
+      "details": []
+    },
+    {
+      "code": "section_representation_exclusive",
+      "status": "pass",
+      "details": []
+    }
+  ]
+}

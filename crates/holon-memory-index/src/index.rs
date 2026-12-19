@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -26,7 +27,35 @@ pub const INDEX_FILENAME: &str = "memory.v2.sqlite3";
 
 const SEARCH_LIMIT_MAX: usize = 50;
 
-const MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION: i64 = 2;
+const SEARCH_QUERY_MAX_TERMS: usize = 16;
+
+const SEARCH_CANDIDATE_LIMIT_MULTIPLIER: usize = 3;
+
+const SEARCH_CANDIDATE_LIMIT_MIN: usize = 24;
+
+const SEARCH_SNIPPET_TOKENS: i64 = 32;
+
+const SEARCH_SNIPPET_FALLBACK_MAX_CHARS: usize = 240;
+
+const SEARCH_SNIPPET_START_SENTINEL: &str = "\u{E000}";
+
+const SEARCH_SNIPPET_END_SENTINEL: &str = "\u{E001}";
+
+const SEARCH_PHASE_A_WEIGHT: f64 = 1.0;
+
+const SEARCH_PHASE_B_WEIGHT: f64 = 0.75;
+
+const SEARCH_SOURCE_WEIGHT_AGENT_MEMORY: f64 = 1.35;
+
+const SEARCH_SOURCE_WEIGHT_STRUCTURED: f64 = 1.15;
+
+const SEARCH_SOURCE_WEIGHT_DEFAULT: f64 = 1.00;
+
+const SEARCH_RECENCY_DECAY_ALPHA: f64 = 0.05;
+
+const SECONDS_PER_DAY: f64 = 86_400.0;
+
+const MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION: i64 = 3;
 
 const MEMORY_INDEX_DOCUMENT_PROJECTION_VERSION: i64 = 1;
 
@@ -125,6 +154,27 @@ pub struct MemoryDocument {
 enum MemoryIndexAccess {
     Reader,
     Writer,
+}
+
+struct RawSearchCandidate {
+    document_key: String,
+    kind: String,
+    source_ref: String,
+    scope_kind: String,
+    workspace_id: Option<String>,
+    agent_id: String,
+    source_path: Option<String>,
+    title: String,
+    snippet: String,
+    raw_bm25: f64,
+    phase_weight: f64,
+    parsed_updated_at: Option<DateTime<Utc>>,
+    metadata: Value,
+}
+
+struct ScoredSearchCandidate {
+    document_key: String,
+    result: MemorySearchResult,
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +327,12 @@ fn apply_prepared_pending_source_tx(
             );
             if needs_projection_refresh {
                 upsert_document_tx(connection, document)?;
+            } else {
+                mark_document_seen_in_active_rebuild_tx(
+                    connection,
+                    &document.agent_id,
+                    &source.document_key,
+                )?;
             }
             upsert_source_state_tx(connection, document, &source.source_id)
         }
@@ -309,11 +365,31 @@ fn upsert_cursor_tx(
     Ok(())
 }
 
+fn mark_document_seen_in_active_rebuild_tx(
+    connection: &Connection,
+    agent_id: &str,
+    document_key: &str,
+) -> Result<()> {
+    // Record concurrent live writes under any active rebuild generation so the
+    // rebuild's prune phase cannot delete documents written or updated after
+    // scan passed their key.
+    connection.execute(
+        "INSERT OR IGNORE INTO memory_index_rebuild_seen (agent_id, generation, document_key)
+         SELECT agent_id, generation, ?2
+         FROM memory_index_rebuild_jobs
+         WHERE agent_id = ?1",
+        params![agent_id, document_key],
+    )?;
+    Ok(())
+}
+
 fn upsert_document_tx(connection: &Connection, document: &MemoryDocument) -> Result<()> {
     let metadata_json = serde_json::to_string(&document.metadata)?;
     let hash = projection_hash(document)?;
     let document_key = document_key(document);
-    let search_text = indexed_text(&bounded_search_text(&document.body));
+    let body_clean = bounded_search_text(&document.body);
+    let fts_body_clean = sanitize_snippet_sentinels(&body_clean);
+    let cjk_grams = index_cjk_grams(&document.title, &body_clean);
     let source_path = document
         .source_path
         .as_ref()
@@ -348,7 +424,7 @@ fn upsert_document_tx(connection: &Connection, document: &MemoryDocument) -> Res
             document.agent_id,
             source_path,
             document.title,
-            search_text,
+            body_clean,
             document.sanitized_excerpt,
             metadata_json,
             hash,
@@ -356,13 +432,8 @@ fn upsert_document_tx(connection: &Connection, document: &MemoryDocument) -> Res
         ],
     )?;
     connection.execute(
-        "INSERT INTO memory_documents_fts(document_key, title, body, sanitized_excerpt) VALUES (?1, ?2, ?3, ?4)",
-        params![
-            document_key,
-            indexed_text(&document.title),
-            indexed_text(&bounded_search_text(&document.body)),
-            indexed_text(&document.sanitized_excerpt)
-        ],
+        "INSERT INTO memory_documents_fts(title, body_clean, cjk_grams, document_key) VALUES (?1, ?2, ?3, ?4)",
+        params![document.title, fts_body_clean, cjk_grams, document_key],
     )?;
     connection.execute(
         "INSERT INTO memory_documents_fts_rows (document_key, fts_rowid)
@@ -370,6 +441,7 @@ fn upsert_document_tx(connection: &Connection, document: &MemoryDocument) -> Res
          ON CONFLICT(document_key) DO UPDATE SET fts_rowid=excluded.fts_rowid",
         params![document_key, connection.last_insert_rowid()],
     )?;
+    mark_document_seen_in_active_rebuild_tx(connection, &document.agent_id, &document_key)?;
     Ok(())
 }
 
@@ -785,37 +857,274 @@ pub fn excerpt(text: &str) -> String {
         .join(" ")
 }
 
-fn indexed_text(text: &str) -> String {
-    let mut expanded = String::with_capacity(text.len() * 2);
-    expanded.push_str(text);
-    expanded.push('\n');
-    expanded.push_str(&mixed_cjk_bigrams(text));
-    expanded
+fn is_non_cjk_term_char(ch: char) -> bool {
+    !is_cjk(ch) && (ch.is_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.' | '/'))
 }
 
-fn search_query(query: &str) -> String {
-    let expanded = indexed_text(query);
-    expanded
-        .split_whitespace()
-        .filter(|term| !term.is_empty())
-        .map(escape_fts_term)
+fn trim_non_cjk_term(raw: &str) -> &str {
+    raw.trim_matches(|ch: char| matches!(ch, '-' | ':' | '.' | '/'))
+}
+
+fn append_cjk_segment_grams(segment: &[char], out: &mut Vec<String>) {
+    match segment.len() {
+        0 => {}
+        1 => out.push(segment[0].to_string()),
+        _ => {
+            for window in segment.windows(2) {
+                out.push(window.iter().collect());
+            }
+        }
+    }
+}
+
+fn index_cjk_grams(title: &str, body_clean: &str) -> String {
+    let mut grams = Vec::new();
+    for text in [title, body_clean] {
+        let chars: Vec<char> = text.chars().collect();
+        let mut idx = 0;
+        while idx < chars.len() {
+            if is_cjk(chars[idx]) {
+                let start = idx;
+                while idx < chars.len() && is_cjk(chars[idx]) {
+                    idx += 1;
+                }
+                append_cjk_segment_grams(&chars[start..idx], &mut grams);
+            } else if is_non_cjk_term_char(chars[idx]) {
+                let start = idx;
+                while idx < chars.len() && is_non_cjk_term_char(chars[idx]) {
+                    idx += 1;
+                }
+                // SQLite unicode61 merges ASCII/digits glued directly to CJK
+                // characters into a single opaque token in `body_clean`.
+                // Emit only CJK-adjacent non-CJK tokens here so mixed runs like
+                // "升级FTS5索引" stay searchable without double-weighting
+                // ordinary space-separated non-CJK words.
+                let touches_cjk = (start > 0 && is_cjk(chars[start - 1]))
+                    || (idx < chars.len() && is_cjk(chars[idx]));
+                if touches_cjk {
+                    let raw: String = chars[start..idx].iter().collect();
+                    let trimmed = trim_non_cjk_term(&raw);
+                    if trimmed.chars().any(|ch| ch.is_alphanumeric()) {
+                        grams.push(trimmed.to_owned());
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    grams.join(" ")
+}
+
+fn extract_query_terms(query: &str) -> Vec<String> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut raw_terms = Vec::new();
+    let mut idx = 0;
+    while idx < chars.len() {
+        if is_cjk(chars[idx]) {
+            let start = idx;
+            while idx < chars.len() && is_cjk(chars[idx]) {
+                idx += 1;
+            }
+            // Drop unsplit CJK runs of length >= 3; emit overlapping bigrams
+            // (and single-char CJK runs as-is) so AND queries match inside
+            // longer continuous Chinese spans.
+            append_cjk_segment_grams(&chars[start..idx], &mut raw_terms);
+        } else if is_non_cjk_term_char(chars[idx]) {
+            let start = idx;
+            while idx < chars.len() && is_non_cjk_term_char(chars[idx]) {
+                idx += 1;
+            }
+            let raw: String = chars[start..idx].iter().collect();
+            let trimmed = trim_non_cjk_term(&raw);
+            if trimmed.chars().any(|ch| ch.is_alphanumeric()) {
+                raw_terms.push(trimmed.to_owned());
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for term in raw_terms {
+        let key = term.to_lowercase();
+        if seen.insert(key) {
+            deduped.push(term);
+            if deduped.len() >= SEARCH_QUERY_MAX_TERMS {
+                break;
+            }
+        }
+    }
+    deduped
+}
+
+fn build_fts_match_query(terms: &[String], operator: &str) -> String {
+    terms
+        .iter()
+        .map(|term| escape_fts_term(term))
         .collect::<Vec<_>>()
-        .join(" OR ")
+        .join(operator)
 }
 
 fn escape_fts_term(term: &str) -> String {
     format!("\"{}\"", term.replace('"', "\"\""))
 }
 
-fn mixed_cjk_bigrams(text: &str) -> String {
-    let chars = text.chars().collect::<Vec<_>>();
-    let mut grams = Vec::new();
-    for window in chars.windows(2) {
-        if window.iter().all(|ch| is_cjk(*ch)) {
-            grams.push(window.iter().collect::<String>());
+fn source_weight_for_kind(source_kind: &str) -> f64 {
+    match source_kind {
+        "agent_memory_markdown" => SEARCH_SOURCE_WEIGHT_AGENT_MEMORY,
+        "work_item" | "brief" | "context_episode" => SEARCH_SOURCE_WEIGHT_STRUCTURED,
+        _ => SEARCH_SOURCE_WEIGHT_DEFAULT,
+    }
+}
+
+fn recency_decay_for_timestamp(updated_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> f64 {
+    let Some(updated_at) = updated_at else {
+        return 1.0;
+    };
+    if updated_at.timestamp() <= 0 {
+        return 1.0;
+    }
+    let age_days = ((now - updated_at).num_milliseconds() as f64) / (SECONDS_PER_DAY * 1000.0);
+    if !age_days.is_finite() {
+        return 1.0;
+    }
+    1.0 / (1.0 + SEARCH_RECENCY_DECAY_ALPHA * (1.0 + age_days.max(0.0)).ln())
+}
+
+fn compute_final_score(
+    raw_bm25: f64,
+    phase_weight: f64,
+    source_kind: &str,
+    updated_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> f64 {
+    let relevance = if raw_bm25.is_finite() {
+        (-raw_bm25).max(0.0)
+    } else {
+        0.0
+    };
+    relevance
+        * phase_weight
+        * source_weight_for_kind(source_kind)
+        * recency_decay_for_timestamp(updated_at, now)
+}
+
+fn sanitize_snippet_sentinels(text: &str) -> String {
+    if !text.contains(SEARCH_SNIPPET_START_SENTINEL) && !text.contains(SEARCH_SNIPPET_END_SENTINEL)
+    {
+        return text.to_owned();
+    }
+    text.replace(SEARCH_SNIPPET_START_SENTINEL, " ")
+        .replace(SEARCH_SNIPPET_END_SENTINEL, " ")
+}
+
+fn resolve_search_snippet(
+    fts_snippet: &str,
+    body_clean: &str,
+    sanitized_excerpt: &str,
+    terms: &[String],
+) -> String {
+    if fts_snippet.contains(SEARCH_SNIPPET_START_SENTINEL) {
+        return fts_snippet
+            .replace(SEARCH_SNIPPET_START_SENTINEL, "[")
+            .replace(SEARCH_SNIPPET_END_SENTINEL, "]")
+            .trim()
+            .to_owned();
+    }
+    if let Some(window) = extract_unicode_match_window(body_clean, terms) {
+        return window;
+    }
+    let fallback_source = if !body_clean.trim().is_empty() {
+        excerpt(body_clean)
+    } else {
+        sanitized_excerpt.trim().to_owned()
+    };
+    truncate_snippet_chars(&fallback_source, SEARCH_SNIPPET_FALLBACK_MAX_CHARS)
+}
+
+fn extract_unicode_match_window(body_clean: &str, terms: &[String]) -> Option<String> {
+    if body_clean.is_empty() || terms.is_empty() {
+        return None;
+    }
+    let char_offsets: Vec<(usize, char)> = body_clean.char_indices().collect();
+    let total_chars = char_offsets.len();
+    if total_chars == 0 {
+        return None;
+    }
+    // Fold each Unicode scalar via `to_lowercase()` while mapping every folded
+    // char back to its original character index in `body_clean` so non-ASCII
+    // case-insensitive matches stay Unicode-boundary safe.
+    let mut folded_chars = Vec::with_capacity(total_chars);
+    let mut folded_to_orig_char = Vec::with_capacity(total_chars);
+    for (orig_idx, &(_, ch)) in char_offsets.iter().enumerate() {
+        for lower in ch.to_lowercase() {
+            folded_chars.push(lower);
+            folded_to_orig_char.push(orig_idx);
         }
     }
-    grams.join(" ")
+    let mut earliest_match: Option<usize> = None;
+    for term in terms {
+        let needle: Vec<char> = term.chars().flat_map(char::to_lowercase).collect();
+        if needle.is_empty() || needle.len() > folded_chars.len() {
+            continue;
+        }
+        if let Some(pos) = folded_chars
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+        {
+            let orig_char_idx = folded_to_orig_char[pos];
+            earliest_match = Some(match earliest_match {
+                Some(current) => current.min(orig_char_idx),
+                None => orig_char_idx,
+            });
+        }
+    }
+    let match_char_idx = earliest_match?;
+
+    if total_chars <= SEARCH_SNIPPET_FALLBACK_MAX_CHARS {
+        return Some(body_clean.trim().to_owned());
+    }
+
+    let leading_context = SEARCH_SNIPPET_FALLBACK_MAX_CHARS / 3;
+    let mut start = match_char_idx.saturating_sub(leading_context);
+    let mut end = (start + SEARCH_SNIPPET_FALLBACK_MAX_CHARS).min(total_chars);
+    if end == total_chars {
+        start = total_chars.saturating_sub(SEARCH_SNIPPET_FALLBACK_MAX_CHARS);
+    }
+
+    let has_prefix = start > 0;
+    let has_suffix = end < total_chars;
+    let prefix = if has_prefix { "… " } else { "" };
+    let suffix = if has_suffix { " …" } else { "" };
+    let ellipsis_chars = prefix.chars().count() + suffix.chars().count();
+    let content_budget = SEARCH_SNIPPET_FALLBACK_MAX_CHARS.saturating_sub(ellipsis_chars);
+    if end - start > content_budget {
+        let excess = (end - start) - content_budget;
+        let trim_left = (excess / 2).min(match_char_idx.saturating_sub(start));
+        start += trim_left;
+        end = (start + content_budget).min(total_chars);
+    }
+
+    let start_byte = char_offsets[start].0;
+    let end_byte = if end < total_chars {
+        char_offsets[end].0
+    } else {
+        body_clean.len()
+    };
+    let slice = body_clean[start_byte..end_byte].trim();
+    Some(format!("{prefix}{slice}{suffix}"))
+}
+
+fn truncate_snippet_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let total_chars = trimmed.chars().count();
+    if total_chars <= max_chars {
+        return trimmed.to_owned();
+    }
+    let keep = max_chars.saturating_sub(2);
+    let prefix: String = trimmed.chars().take(keep).collect();
+    format!("{} …", prefix.trim_end())
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -828,6 +1137,7 @@ fn is_cjk(ch: char) -> bool {
             | 0x2A700..=0x2B73F
             | 0x2B740..=0x2B81F
             | 0x2B820..=0x2CEAF
+            | 0x30000..=0x323AF
     )
 }
 
@@ -947,6 +1257,8 @@ impl IndexStore {
     fn schema_is_ready(&self) -> Result<bool> {
         Ok(self.table_exists("memory_documents")?
             && self.table_exists("memory_documents_fts")?
+            && self.table_has_column("memory_documents_fts", "body_clean")?
+            && self.table_has_column("memory_documents_fts", "cjk_grams")?
             && self.table_exists("memory_documents_fts_rows")?
             && self.table_exists("memory_index_pending_sources")?
             && self.table_has_column("memory_index_pending_sources", "revision")?
@@ -1349,6 +1661,9 @@ impl IndexStore {
                 },
             )?;
         }
+        let needs_v2_to_v3_migration = self.table_exists("memory_documents_fts")?
+            && (!self.table_has_column("memory_documents_fts", "body_clean")?
+                || !self.table_has_column("memory_documents_fts", "cjk_grams")?);
         self.run_retryable_write_until("memory_index.ensure_schema.create", deadline, || {
             self.connection.execute_batch(
                 r#"
@@ -1367,8 +1682,6 @@ impl IndexStore {
                 content_hash TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
-            CREATE VIRTUAL TABLE IF NOT EXISTS memory_documents_fts
-            USING fts5(document_key UNINDEXED, title, body, sanitized_excerpt, tokenize='unicode61');
             CREATE TABLE IF NOT EXISTS memory_index_pending_sources (
                 document_key TEXT PRIMARY KEY,
                 source_ref TEXT NOT NULL,
@@ -1443,27 +1756,14 @@ impl IndexStore {
                     ON memory_index_rebuild_seen(agent_id, generation);
                 "#,
             )?;
+            if !needs_v2_to_v3_migration {
+                self.connection.execute_batch(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS memory_documents_fts
+                     USING fts5(title, body_clean, cjk_grams, document_key UNINDEXED, tokenize='unicode61');",
+                )?;
+            }
             Ok(())
         })?;
-        if !self.table_exists("memory_documents_fts_rows")? {
-            self.run_immediate_transaction_until(
-                "memory_index.ensure_schema.create_fts_rows",
-                deadline,
-                |transaction| {
-                    transaction.execute_batch(
-                        r#"
-                        CREATE TABLE memory_documents_fts_rows (
-                            document_key TEXT PRIMARY KEY,
-                            fts_rowid INTEGER NOT NULL UNIQUE
-                        );
-                        INSERT INTO memory_documents_fts_rows (document_key, fts_rowid)
-                            SELECT document_key, rowid FROM memory_documents_fts;
-                        "#,
-                    )?;
-                    Ok(())
-                },
-            )?;
-        }
         if !self.table_has_column("memory_index_source_state", "projection_version")? {
             self.run_retryable_write_until(
                 "memory_index.ensure_schema.add_projection_version",
@@ -1490,6 +1790,130 @@ impl IndexStore {
                 },
             )?;
         }
+        if self.table_exists("memory_index_meta")? {
+            let max_schema_version: Option<i64> = self
+                .connection
+                .query_row(
+                    "SELECT MAX(schema_version) FROM memory_index_meta",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(version) = max_schema_version {
+                anyhow::ensure!(
+                    version <= MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION,
+                    "memory index schema version {version} is newer than supported version {MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION}"
+                );
+            }
+        }
+        if needs_v2_to_v3_migration {
+            let migrated_agents = self.run_immediate_transaction_until(
+                "memory_index.ensure_schema.migrate_v2_to_v3",
+                deadline,
+                |transaction| {
+                    // Re-check inside the IMMEDIATE write transaction so two
+                    // processes opening an old v2 database concurrently cannot
+                    // both run migration and wipe FTS/jobs/checkpoints twice.
+                    if table_has_column_tx(transaction, "memory_documents_fts", "body_clean")?
+                        && table_has_column_tx(transaction, "memory_documents_fts", "cjk_grams")?
+                    {
+                        return Ok(None);
+                    }
+                    let mut agent_ids = BTreeSet::new();
+                    for table in [
+                        "memory_documents",
+                        "memory_index_source_state",
+                        "memory_index_meta",
+                        "memory_index_checkpoints",
+                        "memory_index_cursors",
+                        "memory_index_pending_sources",
+                        "memory_index_rebuild_jobs",
+                    ] {
+                        let mut statement =
+                            transaction.prepare(&format!("SELECT DISTINCT agent_id FROM {table}"))?;
+                        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+                        for row in rows {
+                            let agent_id = row?;
+                            if !agent_id.trim().is_empty() {
+                                agent_ids.insert(agent_id);
+                            }
+                        }
+                    }
+                    transaction.execute_batch(
+                        r#"
+                        DROP TABLE IF EXISTS memory_documents_fts_rows;
+                        DROP TABLE IF EXISTS memory_documents_fts;
+                        CREATE VIRTUAL TABLE memory_documents_fts
+                        USING fts5(title, body_clean, cjk_grams, document_key UNINDEXED, tokenize='unicode61');
+                        CREATE TABLE memory_documents_fts_rows (
+                            document_key TEXT PRIMARY KEY,
+                            fts_rowid INTEGER NOT NULL UNIQUE
+                        );
+                        DELETE FROM memory_index_rebuild_jobs;
+                        DELETE FROM memory_index_rebuild_seen;
+                        DELETE FROM memory_index_checkpoints;
+                        "#,
+                    )?;
+                    let now = Utc::now().to_rfc3339();
+                    for agent_id in &agent_ids {
+                        let source_ref = rebuild_intent_source_ref(agent_id);
+                        let document_key = document_key_for(agent_id, &source_ref);
+                        transaction.execute(
+                            r#"
+                            INSERT INTO memory_index_pending_sources (
+                                document_key, source_ref, agent_id, source_kind, source_id, operation,
+                                source_updated_at, reason, enqueued_at, attempts, last_error
+                            ) VALUES (?1, ?2, ?3, ?4, ?5, 'rebuild', NULL, 'schema_v3_migration', ?6, 0, NULL)
+                            ON CONFLICT(document_key) DO UPDATE SET
+                                source_ref=excluded.source_ref,
+                                agent_id=excluded.agent_id,
+                                source_kind=excluded.source_kind,
+                                source_id=excluded.source_id,
+                                operation=excluded.operation,
+                                reason=excluded.reason,
+                                enqueued_at=excluded.enqueued_at,
+                                revision=memory_index_pending_sources.revision + 1
+                            "#,
+                            params![
+                                document_key,
+                                source_ref,
+                                agent_id,
+                                MEMORY_INDEX_REBUILD_SOURCE_KIND,
+                                MEMORY_INDEX_REBUILD_SOURCE_ID,
+                                now,
+                            ],
+                        )?;
+                    }
+                    Ok(Some(agent_ids.len()))
+                },
+            )?;
+            if let Some(migrated_agents) = migrated_agents {
+                tracing::info!(
+                    migrated_agents,
+                    "migrated memory index FTS schema from v2 to v3 and scheduled background rebuild"
+                );
+            }
+        }
+        if !self.table_exists("memory_documents_fts_rows")? {
+            self.run_immediate_transaction_until(
+                "memory_index.ensure_schema.create_fts_rows",
+                deadline,
+                |transaction| {
+                    transaction.execute_batch(
+                        r#"
+                        CREATE TABLE memory_documents_fts_rows (
+                            document_key TEXT PRIMARY KEY,
+                            fts_rowid INTEGER NOT NULL UNIQUE
+                        );
+                        INSERT INTO memory_documents_fts_rows (document_key, fts_rowid)
+                            SELECT document_key, rowid FROM memory_documents_fts;
+                        "#,
+                    )?;
+                    Ok(())
+                },
+            )?;
+        }
         Ok(())
     }
 
@@ -1506,18 +1930,22 @@ impl IndexStore {
     }
 
     fn table_has_column(&self, table: &str, column: &str) -> Result<bool> {
-        let mut statement = self
-            .connection
-            .prepare(&format!("PRAGMA table_info({table})"))?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
-        for row in rows {
-            if row? == column {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        table_has_column_tx(&self.connection, table, column)
     }
+}
 
+fn table_has_column_tx(connection: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for row in rows {
+        if row? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+impl IndexStore {
     pub fn prune_rebuild_slice(&mut self, job: &RebuildJob, slice_limit: usize) -> Result<usize> {
         self.run_maintenance_write_transaction("memory_index.rebuild_prune", |transaction| {
                 if !rebuild_job_matches_tx(transaction, job)? {
@@ -2131,31 +2559,127 @@ impl IndexStore {
         active_workspace_id: Option<&str>,
         include_all_workspaces: bool,
     ) -> Result<Vec<MemorySearchResult>> {
-        let query = search_query(query);
+        let terms = extract_query_terms(query);
+        if terms.is_empty() || agent_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let limit = limit.clamp(1, SEARCH_LIMIT_MAX);
-        let agent_filter = if agent_ids.is_empty() {
-            "0".to_string()
-        } else {
-            std::iter::repeat_n("?", agent_ids.len())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let candidate_limit =
+            (limit * SEARCH_CANDIDATE_LIMIT_MULTIPLIER).max(SEARCH_CANDIDATE_LIMIT_MIN);
+
+        let phase_a_query = build_fts_match_query(&terms, " AND ");
+        let mut raw_candidates = self.search_phase(
+            &phase_a_query,
+            &terms,
+            SEARCH_PHASE_A_WEIGHT,
+            candidate_limit,
+            agent_ids,
+            source_kinds,
+            active_workspace_id,
+            include_all_workspaces,
+        )?;
+
+        if raw_candidates.len() < limit && terms.len() > 1 {
+            let phase_a_keys: HashSet<String> = raw_candidates
+                .iter()
+                .map(|candidate| candidate.document_key.clone())
+                .collect();
+            let phase_b_query = build_fts_match_query(&terms, " OR ");
+            let phase_b_candidates = self.search_phase(
+                &phase_b_query,
+                &terms,
+                SEARCH_PHASE_B_WEIGHT,
+                candidate_limit,
+                agent_ids,
+                source_kinds,
+                active_workspace_id,
+                include_all_workspaces,
+            )?;
+            raw_candidates.extend(
+                phase_b_candidates
+                    .into_iter()
+                    .filter(|candidate| !phase_a_keys.contains(&candidate.document_key)),
+            );
+        }
+
+        // Anchor recency decay to the newest valid candidate timestamp rather
+        // than wall-clock `Utc::now()` so repeated identical searches against
+        // the same index snapshot return bit-for-bit identical scores.
+        let reference_now = raw_candidates
+            .iter()
+            .filter_map(|candidate| candidate.parsed_updated_at)
+            .filter(|timestamp| timestamp.timestamp() > 0)
+            .max()
+            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+
+        let mut candidates: Vec<ScoredSearchCandidate> = raw_candidates
+            .into_iter()
+            .map(|candidate| {
+                let score = compute_final_score(
+                    candidate.raw_bm25,
+                    candidate.phase_weight,
+                    &candidate.kind,
+                    candidate.parsed_updated_at,
+                    reference_now,
+                );
+                ScoredSearchCandidate {
+                    document_key: candidate.document_key,
+                    result: MemorySearchResult {
+                        kind: candidate.kind,
+                        source_ref: candidate.source_ref,
+                        scope_kind: candidate.scope_kind,
+                        workspace_id: candidate.workspace_id,
+                        agent_id: candidate.agent_id,
+                        source_path: candidate.source_path,
+                        title: candidate.title,
+                        snippet: candidate.snippet,
+                        score,
+                        updated_at: candidate.parsed_updated_at.unwrap_or(reference_now),
+                        metadata: candidate.metadata,
+                    },
+                }
+            })
+            .collect();
+
+        candidates.sort_by(|left, right| {
+            right
+                .result
+                .score
+                .total_cmp(&left.result.score)
+                .then_with(|| right.result.updated_at.cmp(&left.result.updated_at))
+                .then_with(|| left.document_key.cmp(&right.document_key))
+        });
+        candidates.truncate(limit);
+        Ok(candidates
+            .into_iter()
+            .map(|candidate| candidate.result)
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_phase(
+        &self,
+        fts_query: &str,
+        terms: &[String],
+        phase_weight: f64,
+        candidate_limit: usize,
+        agent_ids: &[String],
+        source_kinds: &[String],
+        active_workspace_id: Option<&str>,
+        include_all_workspaces: bool,
+    ) -> Result<Vec<RawSearchCandidate>> {
+        let agent_filter = std::iter::repeat_n("?", agent_ids.len())
+            .collect::<Vec<_>>()
+            .join(", ");
         let non_memory_filter = non_memory_source_kind_placeholders();
-        let source_kind_filter = if source_kinds.is_empty() {
-            None
+        let source_kind_clause = if source_kinds.is_empty() {
+            String::new()
         } else {
-            Some(
-                std::iter::repeat_n("?", source_kinds.len())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )
+            let filter = std::iter::repeat_n("?", source_kinds.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("AND d.source_kind IN ({filter})")
         };
-        let source_kind_clause = source_kind_filter
-            .as_ref()
-            // Bare placeholders continue after MATCH ?1 and the agent filter,
-            // matching the order used to build sql_params below.
-            .map(|filter| format!("AND d.source_kind IN ({filter})"))
-            .unwrap_or_default();
         let workspace_filter = if include_all_workspaces {
             None
         } else {
@@ -2166,31 +2690,36 @@ impl IndexStore {
             r#"
             WITH candidates AS (
                 SELECT d.document_key, d.updated_at,
-                       bm25(memory_documents_fts) AS score
+                       bm25(memory_documents_fts, 5.0, 1.0, 0.8, 0.0) AS raw_bm25,
+                       snippet(memory_documents_fts, 1, ?, ?, ' … ', ?) AS fts_snippet
                 FROM memory_documents_fts
                 JOIN memory_documents d ON d.document_key = memory_documents_fts.document_key
-                WHERE memory_documents_fts MATCH ?1
+                WHERE memory_documents_fts MATCH ?
                   AND d.agent_id IN ({agent_filter})
                   AND d.source_kind NOT IN ({non_memory_filter})
                   {source_kind_clause}
                   AND (? OR d.scope_kind = 'agent' OR (? IS NOT NULL AND d.workspace_id = ?))
-                ORDER BY score ASC, d.updated_at DESC
+                ORDER BY raw_bm25 ASC, d.updated_at DESC
                 LIMIT ?
             )
-            SELECT d.source_ref, d.source_kind, d.scope_kind, d.workspace_id, d.agent_id,
-                   d.source_path, d.title, d.sanitized_excerpt, d.metadata_json,
-                   candidates.updated_at, candidates.score
+            SELECT d.document_key, d.source_ref, d.source_kind, d.scope_kind, d.workspace_id,
+                   d.agent_id, d.source_path, d.title, d.body, d.sanitized_excerpt,
+                   d.metadata_json, candidates.updated_at, candidates.raw_bm25,
+                   candidates.fts_snippet
             FROM candidates
             JOIN memory_documents d ON d.document_key = candidates.document_key
-            ORDER BY candidates.score ASC, candidates.updated_at DESC
+            ORDER BY candidates.raw_bm25 ASC, candidates.updated_at DESC
             "#,
         );
         let workspace_value = workspace_filter
             .as_ref()
             .map(|value| SqlValue::Text(value.clone()))
             .unwrap_or(SqlValue::Null);
-        let mut sql_params = Vec::with_capacity(agent_ids.len() + source_kinds.len() + 8);
-        sql_params.push(SqlValue::Text(query));
+        let mut sql_params = Vec::with_capacity(agent_ids.len() + source_kinds.len() + 12);
+        sql_params.push(SqlValue::Text(SEARCH_SNIPPET_START_SENTINEL.to_owned()));
+        sql_params.push(SqlValue::Text(SEARCH_SNIPPET_END_SENTINEL.to_owned()));
+        sql_params.push(SqlValue::Integer(SEARCH_SNIPPET_TOKENS));
+        sql_params.push(SqlValue::Text(fts_query.to_owned()));
         sql_params.extend(agent_ids.iter().cloned().map(SqlValue::Text));
         sql_params.extend(
             NON_MEMORY_SOURCE_KINDS
@@ -2201,24 +2730,35 @@ impl IndexStore {
         sql_params.push(SqlValue::Integer(include_all_workspaces));
         sql_params.push(workspace_value.clone());
         sql_params.push(workspace_value);
-        sql_params.push(SqlValue::Integer(limit as i64));
+        sql_params.push(SqlValue::Integer(candidate_limit as i64));
         let mut statement = self.connection.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(sql_params), |row| {
-            let metadata_json: String = row.get(8)?;
-            let updated_at: String = row.get(9)?;
-            Ok(MemorySearchResult {
-                kind: row.get(1)?,
-                source_ref: row.get(0)?,
-                scope_kind: row.get(2)?,
-                workspace_id: row.get(3)?,
-                agent_id: row.get(4)?,
-                source_path: row.get(5)?,
-                title: row.get(6)?,
-                snippet: row.get(7)?,
-                score: row.get(10)?,
-                updated_at: DateTime::parse_from_rfc3339(&updated_at)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
+            let document_key: String = row.get(0)?;
+            let source_kind: String = row.get(2)?;
+            let body_clean: String = row.get(8)?;
+            let sanitized_excerpt: String = row.get(9)?;
+            let metadata_json: String = row.get(10)?;
+            let updated_at_raw: String = row.get(11)?;
+            let raw_bm25: f64 = row.get(12)?;
+            let fts_snippet: String = row.get(13)?;
+            let parsed_updated_at = DateTime::parse_from_rfc3339(&updated_at_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .ok();
+            let snippet =
+                resolve_search_snippet(&fts_snippet, &body_clean, &sanitized_excerpt, terms);
+            Ok(RawSearchCandidate {
+                document_key,
+                kind: source_kind,
+                source_ref: row.get(1)?,
+                scope_kind: row.get(3)?,
+                workspace_id: row.get(4)?,
+                agent_id: row.get(5)?,
+                source_path: row.get(6)?,
+                title: row.get(7)?,
+                snippet,
+                raw_bm25,
+                phase_weight,
+                parsed_updated_at,
                 metadata: serde_json::from_str(&metadata_json).unwrap_or(Value::Null),
             })
         })?;

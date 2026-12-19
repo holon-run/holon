@@ -2644,12 +2644,13 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
     /// Project a search result onto the fields that are stable across the
     /// independent HTTP and CLI snapshots.
     ///
-    /// `score` is the raw SQLite FTS5 `bm25()` value: its IDF and document
-    /// length normalization depend on whole-corpus statistics, so background
-    /// index writes between the two requests can shift it without changing
-    /// which documents match or their order. Compare every other field
-    /// strictly and assert `score` only through finite-value and
-    /// ordering-direction invariants.
+    /// `score` is the Schema v3 non-negative weighted composite relevance score
+    /// (`(-bm25).max(0.0) * phase_weight * source_weight * recency_decay`):
+    /// its BM25 component depends on whole-corpus statistics, so background
+    /// writes between the two requests can shift it without changing which
+    /// documents match or their order. Compare every other field strictly and
+    /// assert `score` only through finite/non-negative and descending-order
+    /// invariants.
     fn stable_result_fields(label: &str, side: &str, result: &Value) -> Value {
         let object = result
             .as_object()
@@ -2672,18 +2673,17 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
                     .as_f64()
                     .unwrap_or_else(|| panic!("{label} {side} score should be a number: {result}"));
                 assert!(
-                    score.is_finite(),
-                    "{label} {side} score should be finite: {result}"
+                    score.is_finite() && score >= 0.0,
+                    "{label} {side} score should be finite and non-negative: {result}"
                 );
                 score
             })
             .collect::<Vec<_>>();
-        // FTS5 `bm25()` returns lower-is-better values and the query orders by
-        // `score ASC, updated_at DESC`; ties keep the same stable order on both
-        // sides because updated_at is part of the compared stable fields.
+        // Schema v3 returns higher-is-better weighted composite relevance
+        // scores and orders by `score DESC, updated_at DESC, document_key ASC`.
         assert!(
-            scores.windows(2).all(|pair| pair[0] <= pair[1]),
-            "{label} {side} scores should be in ascending bm25 order: {results:?}"
+            scores.windows(2).all(|pair| pair[0] >= pair[1]),
+            "{label} {side} scores should be in descending relevance order: {results:?}"
         );
     }
 

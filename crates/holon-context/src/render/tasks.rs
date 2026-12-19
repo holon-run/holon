@@ -9,19 +9,40 @@ pub const ACTIVE_TASKS_CONTEXT_LIMIT: usize = 5;
 const ACTIVE_TASK_SUMMARY_CHAR_BUDGET: usize = 240;
 const ACTIVE_TASK_CMD_PREVIEW_CHAR_BUDGET: usize = 240;
 
+#[derive(Debug, Clone)]
+pub(crate) struct RenderedActiveTaskEvidence {
+    pub start_byte: usize,
+    pub task_id: String,
+    pub work_item_id: Option<String>,
+    pub work_item_ref_start_byte: Option<usize>,
+}
+
 pub fn render_active_tasks(
     tasks: &[TaskRecord],
     total_count: usize,
     redacted_command_preview: fn(&str) -> String,
 ) -> String {
+    render_active_tasks_with_evidence(tasks, total_count, redacted_command_preview).0
+}
+
+pub(crate) fn render_active_tasks_with_evidence(
+    tasks: &[TaskRecord],
+    total_count: usize,
+    redacted_command_preview: fn(&str) -> String,
+) -> (String, Vec<RenderedActiveTaskEvidence>) {
     let mut lines = vec![format!(
         "Active managed tasks (bounded to {ACTIVE_TASKS_CONTEXT_LIMIT}; use ListTasks for the full list):"
     )];
+    let mut rendered_bytes = lines[0].len();
+    let mut evidence = Vec::new();
 
     for task in tasks
         .iter()
         .filter(|task| is_active_task_status(&task.status))
     {
+        let start_byte = rendered_bytes + 1;
+        let line_count_before = lines.len();
+        let mut work_item_ref_line_idx = None;
         let task_id = sanitize_inline(&task.id);
         lines.push(format!("- task_id: {task_id}"));
         lines.push(format!("  task_ref: task:{task_id}"));
@@ -37,6 +58,7 @@ pub fn render_active_tasks(
             ));
         }
         if let Some(work_item_id) = task.effective_work_item_id() {
+            work_item_ref_line_idx = Some(lines.len());
             lines.push(format!(
                 "  associated_work_item: {}",
                 sanitize_inline(work_item_id)
@@ -85,6 +107,21 @@ pub fn render_active_tasks(
             "    completion: use WaitFor(wake=task_result, resource={}) and result re-entry when only completion remains",
             task_id
         ));
+
+        let mut work_item_ref_start_byte = None;
+        for (offset, added) in lines[line_count_before..].iter().enumerate() {
+            let line_start = rendered_bytes + 1;
+            if work_item_ref_line_idx == Some(line_count_before + offset) {
+                work_item_ref_start_byte = Some(line_start);
+            }
+            rendered_bytes = line_start + added.len();
+        }
+        evidence.push(RenderedActiveTaskEvidence {
+            start_byte,
+            task_id: task.id.clone(),
+            work_item_id: task.effective_work_item_id().map(str::to_owned),
+            work_item_ref_start_byte,
+        });
     }
 
     if total_count > tasks.len() {
@@ -94,7 +131,7 @@ pub fn render_active_tasks(
         ));
     }
 
-    lines.join("\n")
+    (lines.join("\n"), evidence)
 }
 
 fn render_active_task_command(

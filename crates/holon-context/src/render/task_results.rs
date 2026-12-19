@@ -1,7 +1,10 @@
 //! Formatting and exact capacity trials for admitted terminal Task results.
 
 use holon_domain::task_result_settlement::TaskResultSettlementRecord;
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::BTreeSet,
+    fmt::{self, Write as _},
+};
 
 use holon_domain::{
     agent_message_reply_reference, execution_protocol::TaskRejoinSource, IdleInputBatchItem,
@@ -44,10 +47,60 @@ pub const PENDING_TASK_RESULT_PREVIEW_LINES: usize = 11;
 pub struct PendingTaskResultPreview {
     lines: Vec<String>,
     result_identity: String,
+    task_id: String,
+    work_item_id: Option<String>,
     source_id: Option<String>,
     source_lines: std::ops::Range<usize>,
     reply_id: Option<String>,
+    reply_ref_line: Option<usize>,
     reply_lines: std::ops::Range<usize>,
+}
+
+/// Structured canonical evidence emitted directly while rendering
+/// `pending_task_results` (never parsed back from Markdown).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTaskResultEvidence {
+    pub start_byte: usize,
+    pub result_identity: String,
+    pub task_id: String,
+    pub work_item_id: Option<String>,
+    pub work_item_ref_start_byte: Option<usize>,
+    pub rendered_source_message_id: Option<String>,
+    pub source_start_byte: Option<usize>,
+    pub rendered_reply_message_id: Option<String>,
+    pub reply_start_byte: Option<usize>,
+    pub rendered_reply_ref_message_id: Option<String>,
+    pub reply_ref_start_byte: Option<usize>,
+}
+
+struct CountingWriter<'a, W> {
+    inner: &'a mut W,
+    bytes: usize,
+}
+
+impl<W: fmt::Write> fmt::Write for CountingWriter<'_, W> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.inner.write_str(s)?;
+        self.bytes += s.len();
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct EntryByteOffsets {
+    start_byte: usize,
+    work_item_ref_start_byte: Option<usize>,
+    source_start_byte: Option<usize>,
+    reply_start_byte: Option<usize>,
+    reply_ref_start_byte: Option<usize>,
+}
+
+/// Rendered `pending_task_results` text paired with its structured canonical
+/// evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedPendingTaskResults {
+    pub content: String,
+    pub evidence: Vec<PendingTaskResultEvidence>,
 }
 
 struct PendingTaskResultInline<'a>(&'a str);
@@ -127,6 +180,20 @@ impl<'a> PendingTaskResultPreviewEntry<'a> {
         }
     }
 
+    fn task_id(self) -> &'a str {
+        match self {
+            Self::Retained(preview) => &preview.task_id,
+            Self::Projected { record, .. } => record.task_id,
+        }
+    }
+
+    fn work_item_id(self) -> Option<&'a str> {
+        match self {
+            Self::Retained(preview) => preview.work_item_id.as_deref(),
+            Self::Projected { record, .. } => record.work_item_id,
+        }
+    }
+
     fn source_id(self) -> Option<&'a str> {
         match self {
             Self::Retained(preview) => preview.source_id.as_deref(),
@@ -141,18 +208,41 @@ impl<'a> PendingTaskResultPreviewEntry<'a> {
         }
     }
 
-    fn write(
+    fn write<W: std::fmt::Write>(
         self,
-        writer: &mut impl std::fmt::Write,
+        writer: &mut CountingWriter<'_, W>,
         show_source: bool,
         show_reply: bool,
-    ) -> std::fmt::Result {
+    ) -> Result<EntryByteOffsets, std::fmt::Error> {
+        let mut offsets = EntryByteOffsets {
+            start_byte: writer.bytes + 1,
+            ..EntryByteOffsets::default()
+        };
         match self {
             Self::Retained(preview) => {
                 for (index, line) in preview.lines.iter().enumerate() {
                     if (show_reply || !preview.reply_lines.contains(&index))
                         && (show_source || !preview.source_lines.contains(&index))
                     {
+                        let line_start = writer.bytes + 1;
+                        if index == 3 && preview.work_item_id.is_some() {
+                            offsets.work_item_ref_start_byte = Some(line_start);
+                        }
+                        if preview.reply_ref_line == Some(index) {
+                            offsets.reply_ref_start_byte = Some(line_start);
+                        }
+                        if show_source
+                            && offsets.source_start_byte.is_none()
+                            && preview.source_lines.contains(&index)
+                        {
+                            offsets.source_start_byte = Some(line_start);
+                        }
+                        if show_reply
+                            && offsets.reply_start_byte.is_none()
+                            && preview.reply_lines.contains(&index)
+                        {
+                            offsets.reply_start_byte = Some(line_start);
+                        }
                         write!(writer, "\n{line}")?;
                     }
                 }
@@ -162,18 +252,28 @@ impl<'a> PendingTaskResultPreviewEntry<'a> {
                 source,
                 reply,
             } => {
-                let mut line = |line: std::fmt::Arguments<'_>| write!(writer, "\n{line}");
+                let mut line_index = 0usize;
+                let mut line = |args: std::fmt::Arguments<'_>| {
+                    let line_start = writer.bytes + 1;
+                    if line_index == 3 && record.work_item_id.is_some() {
+                        offsets.work_item_ref_start_byte = Some(line_start);
+                    }
+                    line_index += 1;
+                    write!(writer, "\n{args}")
+                };
                 write_pending_task_result_header(record, &mut line)?;
                 write_pending_task_result_projection_header(record, &mut line)?;
                 if show_source {
-                    line(format_args!("{}", source.rendered))?;
+                    offsets.source_start_byte = Some(writer.bytes + 1);
+                    write!(writer, "\n{}", source.rendered)?;
                 }
                 if let Some(reply) = reply.filter(|_| show_reply) {
-                    line(format_args!("{}", reply.rendered))?;
+                    offsets.reply_start_byte = Some(writer.bytes + 1);
+                    write!(writer, "\n{}", reply.rendered)?;
                 }
             }
         }
-        Ok(())
+        Ok(offsets)
     }
 }
 
@@ -208,15 +308,20 @@ pub fn pending_task_result_preview(
         return PendingTaskResultPreview {
             lines,
             result_identity: record.result_identity.to_owned(),
+            task_id: record.task_id.to_owned(),
+            work_item_id: record.work_item_id.map(str::to_owned),
             source_id: Some(projection.message_id.clone()),
             source_lines,
             reply_id: reply_projection.map(|reply| reply.message_id.clone()),
+            reply_ref_line: None,
             reply_lines,
         };
     }
     let mut reply_lines = 0..0;
+    let mut reply_ref_line = None;
     let reply_id = message.and_then(agent_message_reply_reference);
     if let Some(id) = reply_id {
+        reply_ref_line = Some(lines.len());
         lines.push(format!(
             "  reply_source_ref: message:{}",
             sanitize_inline(id)
@@ -259,9 +364,12 @@ pub fn pending_task_result_preview(
     PendingTaskResultPreview {
         lines,
         result_identity: record.result_identity.to_owned(),
+        task_id: record.task_id.to_owned(),
+        work_item_id: record.work_item_id.map(str::to_owned),
         source_id: message.map(|message| message.id.clone()),
         source_lines,
         reply_id: reply_id.map(str::to_owned),
+        reply_ref_line,
         reply_lines,
     }
 }
@@ -272,6 +380,7 @@ fn write_pending_task_result_previews<'a>(
     count: usize,
     current_message: &MessageEnvelope,
     excluded_messages: &BTreeSet<String>,
+    evidence_out: Option<&mut Vec<PendingTaskResultEvidence>>,
 ) -> std::fmt::Result {
     write_pending_task_result_preview_entries(
         writer,
@@ -279,6 +388,7 @@ fn write_pending_task_result_previews<'a>(
         count,
         current_message,
         excluded_messages,
+        evidence_out,
     )
 }
 
@@ -288,11 +398,16 @@ fn write_pending_task_result_preview_entries<'a>(
     count: usize,
     current_message: &MessageEnvelope,
     excluded_messages: &BTreeSet<String>,
+    mut evidence_out: Option<&mut Vec<PendingTaskResultEvidence>>,
 ) -> std::fmt::Result {
     if count == 0 {
         return Ok(());
     }
-    write!(writer, "Previously received terminal task results admitted to this execution (each result identity appears once):")?;
+    let mut counting = CountingWriter {
+        inner: writer,
+        bytes: 0,
+    };
+    write!(counting, "Previously received terminal task results admitted to this execution (each result identity appears once):")?;
     // Revisit borrowed fragments instead of allocating dedup trees for each
     // capacity trial. Duplicate identities must not introduce new Message IDs.
     let unique = pending.clone().enumerate().filter(|(index, entry)| {
@@ -324,7 +439,35 @@ fn write_pending_task_result_preview_entries<'a>(
                 && !seen(id)
                 && !(show_source && entry.source_id() == Some(id))
         });
-        entry.write(writer, show_source, show_reply)?;
+        let offsets = entry.write(&mut counting, show_source, show_reply)?;
+        if let Some(evidence) = evidence_out.as_deref_mut() {
+            let rendered_reply_message_id = show_reply
+                .then(|| entry.reply_id().map(str::to_owned))
+                .flatten();
+            let rendered_reply_ref_message_id =
+                if rendered_reply_message_id.is_none() && offsets.reply_ref_start_byte.is_some() {
+                    entry.reply_id().map(str::to_owned)
+                } else {
+                    None
+                };
+            evidence.push(PendingTaskResultEvidence {
+                start_byte: offsets.start_byte,
+                result_identity: entry.result_identity().to_owned(),
+                task_id: entry.task_id().to_owned(),
+                work_item_id: entry.work_item_id().map(str::to_owned),
+                work_item_ref_start_byte: offsets.work_item_ref_start_byte,
+                rendered_source_message_id: show_source
+                    .then(|| entry.source_id().map(str::to_owned))
+                    .flatten(),
+                source_start_byte: show_source.then_some(offsets.source_start_byte).flatten(),
+                rendered_reply_message_id,
+                reply_start_byte: show_reply
+                    .then_some(offsets.reply_start_byte.or(offsets.reply_ref_start_byte))
+                    .flatten(),
+                rendered_reply_ref_message_id,
+                reply_ref_start_byte: offsets.reply_ref_start_byte,
+            });
+        }
     }
     Ok(())
 }
@@ -341,20 +484,34 @@ pub fn render_pending_task_result_previews_excluding<'a>(
     current_message: &MessageEnvelope,
     excluded_messages: &BTreeSet<String>,
 ) -> Option<String> {
+    render_pending_task_result_previews_with_evidence(pending, current_message, excluded_messages)
+        .map(|rendered| rendered.content)
+}
+
+pub fn render_pending_task_result_previews_with_evidence<'a>(
+    pending: impl ExactSizeIterator<Item = &'a PendingTaskResultPreview> + Clone,
+    current_message: &MessageEnvelope,
+    excluded_messages: &BTreeSet<String>,
+) -> Option<RenderedPendingTaskResults> {
     let count = pending.len();
     if count == 0 {
         return None;
     }
     let mut rendered = String::new();
+    let mut evidence = Vec::new();
     write_pending_task_result_previews(
         &mut rendered,
         pending,
         count,
         current_message,
         excluded_messages,
+        Some(&mut evidence),
     )
     .expect("String formatting cannot fail");
-    Some(rendered)
+    Some(RenderedPendingTaskResults {
+        content: rendered,
+        evidence,
+    })
 }
 
 pub fn pending_task_results_preview_bytes<'a>(
@@ -420,6 +577,7 @@ fn pending_task_result_preview_entries_measure<'a>(
         count,
         current_message,
         &BTreeSet::new(),
+        None,
     ) {
         Ok(()) => (text.0, text.1),
         Err(_) => (usize::MAX, usize::MAX),

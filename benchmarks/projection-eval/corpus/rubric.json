@@ -27,6 +27,10 @@
     "rounds",
     "tool_calls",
     "duration_ms",
+    "stable_prefix_char_ratio",
+    "stable_prefix_byte_ratio",
+    "multibyte_char_ratio",
+    "cjk_char_ratio",
     "llm_pairwise_judgment"
   ],
   "llm_judge_policy": "diagnostic_only"

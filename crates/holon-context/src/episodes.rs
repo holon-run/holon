@@ -1,4 +1,6 @@
 //! Select archived context episodes and render bounded anchor previews.
+use std::collections::BTreeSet;
+
 use holon_domain::{
     AgentState, ContextConfig, ContextEpisodeRecord, MessageEnvelope, TodoItemState, TurnRecord,
     WorkItemRecord, WorkItemRefStatus,
@@ -8,6 +10,21 @@ use holon_system::utf8::truncate_text;
 use crate::budget::estimate_text_tokens;
 use crate::render::{body_preview, enum_label, turn_section};
 use crate::PromptSection;
+
+#[derive(Debug, Clone)]
+pub(crate) struct RenderedEpisodeRefSpan {
+    pub reference: String,
+    pub start_byte: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RenderedEpisodeBlockEvidence {
+    pub start_byte: usize,
+    pub episode_id: String,
+    pub work_item_id: Option<String>,
+    pub work_item_ref_start_byte: Option<usize>,
+    pub nested_refs: Vec<RenderedEpisodeRefSpan>,
+}
 
 #[derive(Debug, Clone)]
 struct EpisodeSelectionAnchor<'a> {
@@ -29,6 +46,30 @@ pub fn build_relevant_episode_memory_section(
     budget: usize,
     recent_turn_window_start: Option<u64>,
 ) -> Option<PromptSection> {
+    select_and_render_relevant_episode_memory_section(
+        episodes,
+        _agent,
+        current_work_item,
+        current_message,
+        config,
+        budget,
+        recent_turn_window_start,
+    )
+    .map(|(section, _)| section)
+}
+
+pub(crate) fn select_and_render_relevant_episode_memory_section<E>(
+    episodes: &[E],
+    _agent: &AgentState,
+    current_work_item: Option<&WorkItemRecord>,
+    current_message: &MessageEnvelope,
+    config: &ContextConfig,
+    budget: usize,
+    recent_turn_window_start: Option<u64>,
+) -> Option<(PromptSection, Vec<RenderedEpisodeBlockEvidence>)>
+where
+    E: std::borrow::Borrow<ContextEpisodeRecord>,
+{
     if episodes.is_empty() || config.max_relevant_episodes == 0 || budget == 0 {
         return None;
     }
@@ -108,16 +149,33 @@ pub fn build_relevant_episode_memory_section(
             .then_with(|| right.1.cmp(&left.1))
     });
 
-    let section_overhead = estimate_text_tokens("Archived episode anchors:");
+    let header = "Archived episode anchors:";
+    let section_overhead = estimate_text_tokens(header);
     let mut remaining = budget.saturating_sub(section_overhead);
     let mut blocks = Vec::new();
+    let mut evidence = Vec::new();
+    let mut cursor_byte = header.len();
     for (_, _, episode) in ranked.into_iter().take(config.max_relevant_episodes) {
-        let block = render_episode_anchor_block(episode);
+        let (block, work_item_ref_rel_byte, mut nested_refs) =
+            render_episode_anchor_block_with_refs(episode);
         let cost = estimate_text_tokens(&block);
         if cost > remaining && !blocks.is_empty() {
             break;
         }
         remaining = remaining.saturating_sub(cost);
+        // Each block is preceded by a single '\n' byte when joined below.
+        let start_byte = cursor_byte + 1;
+        cursor_byte = start_byte + block.len();
+        for span in &mut nested_refs {
+            span.start_byte += start_byte;
+        }
+        evidence.push(RenderedEpisodeBlockEvidence {
+            start_byte,
+            episode_id: episode.id.clone(),
+            work_item_id: episode.current_work_item_id.clone(),
+            work_item_ref_start_byte: work_item_ref_rel_byte.map(|offset| start_byte + offset),
+            nested_refs,
+        });
         blocks.push(block);
     }
 
@@ -125,9 +183,12 @@ pub fn build_relevant_episode_memory_section(
         return None;
     }
 
-    Some(turn_section(
-        "relevant_episode_memory",
-        format!("Archived episode anchors:\n{}", blocks.join("\n")),
+    Some((
+        turn_section(
+            "relevant_episode_memory",
+            format!("{header}\n{}", blocks.join("\n")),
+        ),
+        evidence,
     ))
 }
 
@@ -148,42 +209,78 @@ fn episode_is_before_recent_turn_window(
         .unwrap_or(true)
 }
 
-fn render_episode_anchor_block(episode: &ContextEpisodeRecord) -> String {
+fn render_episode_anchor_block_with_refs(
+    episode: &ContextEpisodeRecord,
+) -> (String, Option<usize>, Vec<RenderedEpisodeRefSpan>) {
     let mut lines = vec![format!("- episode_ref: episode:{}", episode.id)];
-    lines.push(format!(
+    let mut block_bytes = lines[0].len();
+    let mut work_item_ref_rel_byte = None;
+    let mut nested_refs = Vec::new();
+    let mut seen_nested = BTreeSet::new();
+    let mut push_line = |line: String| -> usize {
+        let start = block_bytes + 1;
+        block_bytes = start + line.len();
+        lines.push(line);
+        start
+    };
+    push_line(format!(
         "  - turns: {}-{}",
         episode.start_turn_index, episode.end_turn_index
     ));
-    lines.push(format!(
+    push_line(format!(
         "  - boundary: {}",
         enum_label(&episode.boundary_reason)
     ));
     if let Some(work_item_id) = episode.current_work_item_id.as_deref() {
-        lines.push(format!("  - work_item_ref: work_item:{work_item_id}"));
+        let offset = push_line(format!("  - work_item_ref: work_item:{work_item_id}"));
+        work_item_ref_rel_byte = Some(offset);
     }
     if !episode.source_refs.is_empty() {
-        lines.push(format!(
-            "  - retrieval_refs: {}",
-            episode
-                .source_refs
-                .iter()
-                .take(8)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        let rendered_refs = episode
+            .source_refs
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>();
+        let prefix = "  - retrieval_refs: ";
+        let line_start = push_line(format!("{prefix}{}", rendered_refs.join(", ")));
+        let mut ref_offset = line_start + prefix.len();
+        for (idx, source_ref) in rendered_refs.iter().enumerate() {
+            if idx > 0 {
+                ref_offset += 2; // ", "
+            }
+            if seen_nested.insert(source_ref.clone()) {
+                nested_refs.push(RenderedEpisodeRefSpan {
+                    reference: source_ref.clone(),
+                    start_byte: ref_offset,
+                });
+            }
+            ref_offset += source_ref.len();
+        }
     }
     if !episode.source_turn_ids.is_empty() {
-        lines.push(format!(
-            "  - provenance_turn_ids: {}",
-            episode
-                .source_turn_ids
-                .iter()
-                .take(8)
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        let rendered_turn_ids = episode
+            .source_turn_ids
+            .iter()
+            .take(8)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let prefix = "  - provenance_turn_ids: ";
+        let line_start = push_line(format!("{prefix}{}", rendered_turn_ids.join(", ")));
+        let mut turn_offset = line_start + prefix.len();
+        for (idx, turn_id) in rendered_turn_ids.iter().enumerate() {
+            if idx > 0 {
+                turn_offset += 2; // ", "
+            }
+            let turn_ref = format!("turn:{turn_id}");
+            if seen_nested.insert(turn_ref.clone()) {
+                nested_refs.push(RenderedEpisodeRefSpan {
+                    reference: turn_ref,
+                    start_byte: turn_offset,
+                });
+            }
+            turn_offset += turn_id.len();
+        }
     }
     if let Some(objective) = episode.objective.as_deref() {
         lines.push(format!(
@@ -256,7 +353,7 @@ fn render_episode_anchor_block(episode: &ContextEpisodeRecord) -> String {
         "  - retrieval_hint: use MemoryGet with episode_ref or retrieval_refs for exact evidence"
             .to_string(),
     );
-    lines.join("\n")
+    (lines.join("\n"), work_item_ref_rel_byte, nested_refs)
 }
 
 fn episode_relevance_score(

@@ -14,7 +14,19 @@
       "manifest": "issue-2512-short-reference-need-2048.json",
       "sha256": "cbbf09835d27812464039b81f1c20057edba6bdd31da6a8034d8475845d95a32",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 99,
+        "total_rendered_bytes": 133,
+        "stable_prefix_chars": 97,
+        "stable_prefix_bytes": 127,
+        "stable_prefix_char_ratio": 0.979798,
+        "stable_prefix_byte_ratio": 0.954887,
+        "multibyte_chars": 17,
+        "multibyte_char_ratio": 0.171717,
+        "cjk_chars": 17,
+        "cjk_char_ratio": 0.171717
+      }
     },
     {
       "case_id": "issue-2512-short-reference-need",
@@ -22,7 +34,19 @@
       "manifest": "issue-2512-short-reference-need-4096.json",
       "sha256": "e4b4184ea388b45571da1368c4629ae4e2d6064906572358c9cd4baa5da49b90",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 87,
+        "total_rendered_bytes": 121,
+        "stable_prefix_chars": 85,
+        "stable_prefix_bytes": 115,
+        "stable_prefix_char_ratio": 0.977011,
+        "stable_prefix_byte_ratio": 0.950413,
+        "multibyte_chars": 17,
+        "multibyte_char_ratio": 0.195402,
+        "cjk_chars": 17,
+        "cjk_char_ratio": 0.195402
+      }
     },
     {
       "case_id": "issue-2512-short-reference-need",
@@ -30,7 +54,19 @@
       "manifest": "issue-2512-short-reference-need-16384.json",
       "sha256": "fa9a07db50e6e99378dcacc29fa3c61b0166eb3cff8e1ac7bf29cb7ad96bb874",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 77,
+        "total_rendered_bytes": 111,
+        "stable_prefix_chars": 75,
+        "stable_prefix_bytes": 105,
+        "stable_prefix_char_ratio": 0.974026,
+        "stable_prefix_byte_ratio": 0.945946,
+        "multibyte_chars": 17,
+        "multibyte_char_ratio": 0.220779,
+        "cjk_chars": 17,
+        "cjk_char_ratio": 0.220779
+      }
     },
     {
       "case_id": "issue-2512-short-reference-can",
@@ -38,7 +74,19 @@
       "manifest": "issue-2512-short-reference-can-2048.json",
       "sha256": "fb787f9f53b64bec884000cdad8438faef8b00a7069bb1b96582c7553bf280cd",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 103,
+        "total_rendered_bytes": 155,
+        "stable_prefix_chars": 101,
+        "stable_prefix_bytes": 149,
+        "stable_prefix_char_ratio": 0.980583,
+        "stable_prefix_byte_ratio": 0.96129,
+        "multibyte_chars": 26,
+        "multibyte_char_ratio": 0.252427,
+        "cjk_chars": 26,
+        "cjk_char_ratio": 0.252427
+      }
     },
     {
       "case_id": "issue-2512-short-reference-can",
@@ -46,7 +94,19 @@
       "manifest": "issue-2512-short-reference-can-4096.json",
       "sha256": "d397c67b7273619dd2e2ef786dd46717283cf709d56d017d3ca3dc16c61393b9",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 89,
+        "total_rendered_bytes": 141,
+        "stable_prefix_chars": 87,
+        "stable_prefix_bytes": 135,
+        "stable_prefix_char_ratio": 0.977528,
+        "stable_prefix_byte_ratio": 0.957447,
+        "multibyte_chars": 26,
+        "multibyte_char_ratio": 0.292135,
+        "cjk_chars": 26,
+        "cjk_char_ratio": 0.292135
+      }
     },
     {
       "case_id": "issue-2512-short-reference-can",
@@ -54,7 +114,19 @@
       "manifest": "issue-2512-short-reference-can-16384.json",
       "sha256": "36da985ab72665f9a2edb3813f6b0ae6599e813095d5af82d0daf3326f77eb32",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 69,
+        "total_rendered_bytes": 121,
+        "stable_prefix_chars": 67,
+        "stable_prefix_bytes": 115,
+        "stable_prefix_char_ratio": 0.971014,
+        "stable_prefix_byte_ratio": 0.950413,
+        "multibyte_chars": 26,
+        "multibyte_char_ratio": 0.376812,
+        "cjk_chars": 26,
+        "cjk_char_ratio": 0.376812
+      }
     },
     {
       "case_id": "issue-2512-ordinal-reference",
@@ -62,7 +134,19 @@
       "manifest": "issue-2512-ordinal-reference-2048.json",
       "sha256": "f90790f2f27d5a88a99cfaf08670ef6ec0539375b7358c3b6af935cdee049b83",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 121,
+        "total_rendered_bytes": 185,
+        "stable_prefix_chars": 115,
+        "stable_prefix_bytes": 167,
+        "stable_prefix_char_ratio": 0.950413,
+        "stable_prefix_byte_ratio": 0.902703,
+        "multibyte_chars": 32,
+        "multibyte_char_ratio": 0.264463,
+        "cjk_chars": 30,
+        "cjk_char_ratio": 0.247934
+      }
     },
     {
       "case_id": "issue-2512-ordinal-reference",
@@ -70,7 +154,19 @@
       "manifest": "issue-2512-ordinal-reference-4096.json",
       "sha256": "b50449c372b21cfb9190dd45e47ec7cf83b9b630f19cc941c8102a485f5a05f6",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 105,
+        "total_rendered_bytes": 169,
+        "stable_prefix_chars": 99,
+        "stable_prefix_bytes": 151,
+        "stable_prefix_char_ratio": 0.942857,
+        "stable_prefix_byte_ratio": 0.893491,
+        "multibyte_chars": 32,
+        "multibyte_char_ratio": 0.304762,
+        "cjk_chars": 30,
+        "cjk_char_ratio": 0.285714
+      }
     },
     {
       "case_id": "issue-2512-ordinal-reference",
@@ -78,7 +174,19 @@
       "manifest": "issue-2512-ordinal-reference-16384.json",
       "sha256": "7a1a35ad60ee85a87ce3addd3fcc98412fc91bc27cfcb339b769dc07b41883fc",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 75,
+        "total_rendered_bytes": 139,
+        "stable_prefix_chars": 69,
+        "stable_prefix_bytes": 121,
+        "stable_prefix_char_ratio": 0.92,
+        "stable_prefix_byte_ratio": 0.870504,
+        "multibyte_chars": 32,
+        "multibyte_char_ratio": 0.426667,
+        "cjk_chars": 30,
+        "cjk_char_ratio": 0.4
+      }
     },
     {
       "case_id": "continuity-10-turns",
@@ -86,7 +194,19 @@
       "manifest": "continuity-10-turns-2048.json",
       "sha256": "34813093f6e225e0518b718729f5d83c8304884e13d5954520cb74db76bd022c",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 502,
+        "total_rendered_bytes": 502,
+        "stable_prefix_chars": 469,
+        "stable_prefix_bytes": 469,
+        "stable_prefix_char_ratio": 0.934263,
+        "stable_prefix_byte_ratio": 0.934263,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "continuity-10-turns",
@@ -94,7 +214,19 @@
       "manifest": "continuity-10-turns-4096.json",
       "sha256": "7a2352ddcf0b9e926a2ebfc32c8ca71124705f273a9edccdb1908e953d74a605",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 476,
+        "total_rendered_bytes": 476,
+        "stable_prefix_chars": 443,
+        "stable_prefix_bytes": 443,
+        "stable_prefix_char_ratio": 0.930672,
+        "stable_prefix_byte_ratio": 0.930672,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "continuity-10-turns",
@@ -102,7 +234,19 @@
       "manifest": "continuity-10-turns-16384.json",
       "sha256": "6494ed83b3deb8a28b0790a272f946f2d9b0bb19145d56700a1e81e2a4fb32f6",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 396,
+        "total_rendered_bytes": 396,
+        "stable_prefix_chars": 363,
+        "stable_prefix_bytes": 363,
+        "stable_prefix_char_ratio": 0.916667,
+        "stable_prefix_byte_ratio": 0.916667,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "continuity-20-turns",
@@ -110,7 +254,19 @@
       "manifest": "continuity-20-turns-2048.json",
       "sha256": "5292707976b2fb4e8042e1c81e07fc56eb68ca762fc445b0b372ff608f775d98",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 989,
+        "total_rendered_bytes": 989,
+        "stable_prefix_chars": 956,
+        "stable_prefix_bytes": 956,
+        "stable_prefix_char_ratio": 0.966633,
+        "stable_prefix_byte_ratio": 0.966633,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "continuity-20-turns",
@@ -118,7 +274,19 @@
       "manifest": "continuity-20-turns-4096.json",
       "sha256": "dab90b2d3953301192db9b2076f33323c91e35f226c02f67f29f07e18da45bda",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 956,
+        "total_rendered_bytes": 956,
+        "stable_prefix_chars": 923,
+        "stable_prefix_bytes": 923,
+        "stable_prefix_char_ratio": 0.965481,
+        "stable_prefix_byte_ratio": 0.965481,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "continuity-20-turns",
@@ -126,7 +294,19 @@
       "manifest": "continuity-20-turns-16384.json",
       "sha256": "ac5210df61af1ca8b6c2987c486fba1e1cbe3f41bc7574f67595afed52bd1602",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 766,
+        "total_rendered_bytes": 766,
+        "stable_prefix_chars": 733,
+        "stable_prefix_bytes": 733,
+        "stable_prefix_char_ratio": 0.956919,
+        "stable_prefix_byte_ratio": 0.956919,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "continuity-40-turns",
@@ -134,7 +314,19 @@
       "manifest": "continuity-40-turns-2048.json",
       "sha256": "ae0f24a5765181f4717bf95dd590d2655ea344c39e86d5d2c899c238822cf48b",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 1957,
+        "total_rendered_bytes": 1957,
+        "stable_prefix_chars": 1924,
+        "stable_prefix_bytes": 1924,
+        "stable_prefix_char_ratio": 0.983137,
+        "stable_prefix_byte_ratio": 0.983137,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "continuity-40-turns",
@@ -142,7 +334,19 @@
       "manifest": "continuity-40-turns-4096.json",
       "sha256": "0873b77897b4f2e0c97c80ceea804e800db5586da8b43139d2a979d8c272fa14",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 1886,
+        "total_rendered_bytes": 1886,
+        "stable_prefix_chars": 1853,
+        "stable_prefix_bytes": 1853,
+        "stable_prefix_char_ratio": 0.982503,
+        "stable_prefix_byte_ratio": 0.982503,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "continuity-40-turns",
@@ -150,7 +354,19 @@
       "manifest": "continuity-40-turns-16384.json",
       "sha256": "0375b5b1928d133c68eb2ba8e65d96f92f2974959e569fcea22905b2b949a412",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 1506,
+        "total_rendered_bytes": 1506,
+        "stable_prefix_chars": 1473,
+        "stable_prefix_bytes": 1473,
+        "stable_prefix_char_ratio": 0.978088,
+        "stable_prefix_byte_ratio": 0.978088,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "new-topic-no-false-carry-over",
@@ -158,7 +374,19 @@
       "manifest": "new-topic-no-false-carry-over-2048.json",
       "sha256": "515a7dbbce215c331838028757b448e91f81ef03c69f8076791004537152111f",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 284,
+        "total_rendered_bytes": 284,
+        "stable_prefix_chars": 260,
+        "stable_prefix_bytes": 260,
+        "stable_prefix_char_ratio": 0.915493,
+        "stable_prefix_byte_ratio": 0.915493,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "new-topic-no-false-carry-over",
@@ -166,7 +394,19 @@
       "manifest": "new-topic-no-false-carry-over-4096.json",
       "sha256": "994fd5f8400b578246abaf416b43fd69bc4ef94e35b0ff8a4eb74127a33b4f44",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 256,
+        "total_rendered_bytes": 256,
+        "stable_prefix_chars": 232,
+        "stable_prefix_bytes": 232,
+        "stable_prefix_char_ratio": 0.90625,
+        "stable_prefix_byte_ratio": 0.90625,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "new-topic-no-false-carry-over",
@@ -174,7 +414,19 @@
       "manifest": "new-topic-no-false-carry-over-16384.json",
       "sha256": "04b8fb64dfac596e1cf8e4a1077cd788b13046172a038b13b2de4df4ec128452",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 216,
+        "total_rendered_bytes": 216,
+        "stable_prefix_chars": 192,
+        "stable_prefix_bytes": 192,
+        "stable_prefix_char_ratio": 0.888889,
+        "stable_prefix_byte_ratio": 0.888889,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "return-to-old-topic",
@@ -182,7 +434,19 @@
       "manifest": "return-to-old-topic-2048.json",
       "sha256": "06519b4c9bf2b31b4268b3fd80ca3466eacd5233af5983017c4518c70d3d40f6",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 120,
+        "total_rendered_bytes": 120,
+        "stable_prefix_chars": 102,
+        "stable_prefix_bytes": 102,
+        "stable_prefix_char_ratio": 0.85,
+        "stable_prefix_byte_ratio": 0.85,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "return-to-old-topic",
@@ -190,7 +454,19 @@
       "manifest": "return-to-old-topic-4096.json",
       "sha256": "6db3fc561bc1be7699d9e5b0c0d1dda0201ee592d016bf120a2bd1d0775f2ccd",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 108,
+        "total_rendered_bytes": 108,
+        "stable_prefix_chars": 90,
+        "stable_prefix_bytes": 90,
+        "stable_prefix_char_ratio": 0.833333,
+        "stable_prefix_byte_ratio": 0.833333,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "return-to-old-topic",
@@ -198,7 +474,19 @@
       "manifest": "return-to-old-topic-16384.json",
       "sha256": "55ccde1584f44bab400b3d7419845f67a0bd9314ce467f5f630b4d63259fefc8",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 125,
+        "total_rendered_bytes": 125,
+        "stable_prefix_chars": 107,
+        "stable_prefix_bytes": 107,
+        "stable_prefix_char_ratio": 0.856,
+        "stable_prefix_byte_ratio": 0.856,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "work-item-switch-return",
@@ -206,7 +494,19 @@
       "manifest": "work-item-switch-return-2048.json",
       "sha256": "1da3c9711765646c3e77b053930b0ae87eeda4bc31c62168b324eb9b8eb13f4d",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 69,
+        "total_rendered_bytes": 69,
+        "stable_prefix_chars": 43,
+        "stable_prefix_bytes": 43,
+        "stable_prefix_char_ratio": 0.623188,
+        "stable_prefix_byte_ratio": 0.623188,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "work-item-switch-return",
@@ -214,7 +514,19 @@
       "manifest": "work-item-switch-return-4096.json",
       "sha256": "fd88d49299fc6cdb20afab23e5f6b1280adf966fab83907125b6bd13e3192b9c",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 128,
+        "total_rendered_bytes": 128,
+        "stable_prefix_chars": 102,
+        "stable_prefix_bytes": 102,
+        "stable_prefix_char_ratio": 0.796875,
+        "stable_prefix_byte_ratio": 0.796875,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "work-item-switch-return",
@@ -224,7 +536,19 @@
       "invariants_pass": false,
       "failed_invariants": [
         "evidence_owner_consistent"
-      ]
+      ],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 169,
+        "total_rendered_bytes": 169,
+        "stable_prefix_chars": 143,
+        "stable_prefix_bytes": 143,
+        "stable_prefix_char_ratio": 0.846154,
+        "stable_prefix_byte_ratio": 0.846154,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "work-item-wait-task-result-recovery",
@@ -232,7 +556,19 @@
       "manifest": "work-item-wait-task-result-recovery-2048.json",
       "sha256": "ba621c04c59a4d645bcba316aa4efb9725fa1a944d515e1d95a9330bd625bb2d",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 64,
+        "total_rendered_bytes": 64,
+        "stable_prefix_chars": 43,
+        "stable_prefix_bytes": 43,
+        "stable_prefix_char_ratio": 0.671875,
+        "stable_prefix_byte_ratio": 0.671875,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "work-item-wait-task-result-recovery",
@@ -240,7 +576,19 @@
       "manifest": "work-item-wait-task-result-recovery-4096.json",
       "sha256": "600c738e9d65a31bbb39bfc493961353952a47783faca8fbdf0affc6dbbd3321",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 156,
+        "total_rendered_bytes": 156,
+        "stable_prefix_chars": 135,
+        "stable_prefix_bytes": 135,
+        "stable_prefix_char_ratio": 0.865385,
+        "stable_prefix_byte_ratio": 0.865385,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "work-item-wait-task-result-recovery",
@@ -250,7 +598,19 @@
       "invariants_pass": false,
       "failed_invariants": [
         "evidence_owner_consistent"
-      ]
+      ],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 150,
+        "total_rendered_bytes": 150,
+        "stable_prefix_chars": 129,
+        "stable_prefix_bytes": 129,
+        "stable_prefix_char_ratio": 0.86,
+        "stable_prefix_byte_ratio": 0.86,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "discussion-interleaved-runtime-wakes",
@@ -258,7 +618,19 @@
       "manifest": "discussion-interleaved-runtime-wakes-2048.json",
       "sha256": "9f060ba978102d32fddb2924a2afd8c164818ed5a7bb12cab40204bfa2706ca6",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 108,
+        "total_rendered_bytes": 108,
+        "stable_prefix_chars": 79,
+        "stable_prefix_bytes": 79,
+        "stable_prefix_char_ratio": 0.731481,
+        "stable_prefix_byte_ratio": 0.731481,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "discussion-interleaved-runtime-wakes",
@@ -266,7 +638,19 @@
       "manifest": "discussion-interleaved-runtime-wakes-4096.json",
       "sha256": "023f5194bd2104ea8e11bd063d30d280ca61986efb3335112254d65d5b81e7b0",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 98,
+        "total_rendered_bytes": 98,
+        "stable_prefix_chars": 69,
+        "stable_prefix_bytes": 69,
+        "stable_prefix_char_ratio": 0.704082,
+        "stable_prefix_byte_ratio": 0.704082,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "discussion-interleaved-runtime-wakes",
@@ -274,7 +658,19 @@
       "manifest": "discussion-interleaved-runtime-wakes-16384.json",
       "sha256": "14bf662e46722a38e95d97ea096c3117905beee2aad5042c3e07a40bdacd4624",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 156,
+        "total_rendered_bytes": 156,
+        "stable_prefix_chars": 127,
+        "stable_prefix_bytes": 127,
+        "stable_prefix_char_ratio": 0.814103,
+        "stable_prefix_byte_ratio": 0.814103,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "restart-compaction-equivalence",
@@ -282,7 +678,19 @@
       "manifest": "restart-compaction-equivalence-2048.json",
       "sha256": "23f54bca16b5fbc5ef97f5e129ff0819af47f9e9bffa7572777fed2653678c88",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 1991,
+        "total_rendered_bytes": 1991,
+        "stable_prefix_chars": 1958,
+        "stable_prefix_bytes": 1958,
+        "stable_prefix_char_ratio": 0.983425,
+        "stable_prefix_byte_ratio": 0.983425,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "restart-compaction-equivalence",
@@ -290,7 +698,19 @@
       "manifest": "restart-compaction-equivalence-4096.json",
       "sha256": "9b498aa262d7d899380b83cb234c49ec2cb143ec1f9fcbbc652d2fae8a061f29",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 1910,
+        "total_rendered_bytes": 1910,
+        "stable_prefix_chars": 1877,
+        "stable_prefix_bytes": 1877,
+        "stable_prefix_char_ratio": 0.982723,
+        "stable_prefix_byte_ratio": 0.982723,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     },
     {
       "case_id": "restart-compaction-equivalence",
@@ -298,7 +718,19 @@
       "manifest": "restart-compaction-equivalence-16384.json",
       "sha256": "4785fb4a1e92b008218354541ab85101dee83ab069735b141083586e1706bf1d",
       "invariants_pass": true,
-      "failed_invariants": []
+      "failed_invariants": [],
+      "prompt_diagnostics": {
+        "total_rendered_chars": 1530,
+        "total_rendered_bytes": 1530,
+        "stable_prefix_chars": 1497,
+        "stable_prefix_bytes": 1497,
+        "stable_prefix_char_ratio": 0.978431,
+        "stable_prefix_byte_ratio": 0.978431,
+        "multibyte_chars": 0,
+        "multibyte_char_ratio": 0.0,
+        "cjk_chars": 0,
+        "cjk_char_ratio": 0.0
+      }
     }
   ]
 }

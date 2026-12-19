@@ -230,8 +230,8 @@ fn maintenance_prune_bounds_seen_candidates_and_resumes_repair() -> Result<()> {
         [&keys[139]],
     )?;
     index.connection.execute(
-        "INSERT INTO memory_documents_fts (document_key, title, body, sanitized_excerpt)
-         VALUES (?1, 'duplicate', 'duplicate', 'duplicate')",
+        "INSERT INTO memory_documents_fts (title, body_clean, cjk_grams, document_key)
+         VALUES ('duplicate', 'duplicate', '', ?1)",
         [&keys[139]],
     )?;
     assert_eq!(index.prune_rebuild_slice(&job, 3)?, 3);

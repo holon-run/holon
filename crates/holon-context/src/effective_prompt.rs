@@ -17,9 +17,9 @@ use crate::{
     },
     planner::ContextPlanEvidence,
     projection_eval::{
-        compare_history_selectors, legacy_manifest_from_input, manifest_from_input,
-        HistorySelector, ProjectionBindingSummary, ProjectionEvidenceIndex, ProjectionEvidenceRef,
-        ProjectionManifest, ProjectionManifestInput, ProjectionOwner, ProjectionScorecard,
+        legacy_manifest_from_input, manifest_from_input, HistorySelector, ProjectionBindingSummary,
+        ProjectionEvidenceIndex, ProjectionEvidenceRef, ProjectionManifest,
+        ProjectionManifestInput, ProjectionOwner,
     },
     render_sections, section, shared_prefix_len,
     system_prompt::{build_system_sections, describe_agents_md_source},
@@ -315,13 +315,6 @@ impl RenderedPrompt {
         manifest_from_input(self.manifest_input(), selector, estimate_text_tokens)
     }
 
-    pub fn compare_history_selectors(&self) -> serde_json::Result<ProjectionScorecard> {
-        compare_history_selectors(
-            &self.projection_manifest_for_selector(HistorySelector::RecentTurns),
-            &self.projection_manifest_for_selector(HistorySelector::WorkItemScoped),
-        )
-    }
-
     pub fn cache_scope_diagnostics(&self) -> PromptCacheScopeDiagnostics {
         prompt_cache_scope_diagnostics(&self.system_sections, &self.context_sections)
     }
@@ -532,23 +525,7 @@ fn prompt_cache_scope_label(stability: PromptStability) -> &'static str {
 }
 
 fn built_context_owner(session: &AgentState) -> ProjectionOwner {
-    session
-        .current_execution_binding
-        .as_ref()
-        .and_then(|binding| binding.owner.as_ref())
-        .map(ProjectionOwner::from)
-        .or_else(|| {
-            session
-                .current_execution_binding
-                .as_ref()
-                .and_then(|binding| binding.work_item_id.as_ref())
-                .map(|work_item_id| ProjectionOwner::WorkItem {
-                    work_item_id: work_item_id.clone(),
-                })
-        })
-        .unwrap_or_else(|| ProjectionOwner::LegacyUnbound {
-            agent_id: session.id.clone(),
-        })
+    crate::assembly::effective_activation_owner(session, None)
 }
 
 #[cfg(test)]

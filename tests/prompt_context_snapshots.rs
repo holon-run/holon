@@ -729,6 +729,15 @@ fn owner_centered_projection_preserves_multi_turn_continuity() -> Result<()> {
             ProjectionInvariantStatus::Pass | ProjectionInvariantStatus::NotApplicable
         )
     }));
+    let prompt_diag = manifest
+        .diagnostics
+        .as_ref()
+        .and_then(|diagnostics| diagnostics.prompt_diagnostics.as_ref())
+        .expect("EffectivePrompt::projection_manifest must include diagnostics.prompt_diagnostics");
+    assert!(prompt_diag.total_rendered_chars > 0);
+    assert!(prompt_diag.total_rendered_bytes >= prompt_diag.total_rendered_chars);
+    assert!(prompt_diag.stable_prefix_char_ratio > 0.0);
+    assert!(prompt_diag.stable_prefix_byte_ratio > 0.0);
     Ok(())
 }
 

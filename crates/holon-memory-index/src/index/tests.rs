@@ -5,6 +5,7 @@ use std::sync::{mpsc, Barrier};
 use tempfile::tempdir;
 
 mod non_memory_kinds;
+mod schema_v3_search;
 
 #[test]
 fn outbox_cursor_failure_rolls_back_the_document_and_source_state() -> Result<()> {
@@ -89,8 +90,8 @@ fn maintenance_delete_is_sliced_retryable_and_repairs_broken_maps() -> Result<()
         params![peer_rowid, keys[1]],
     )?;
     index.connection.execute(
-        "INSERT INTO memory_documents_fts (document_key, title, body, sanitized_excerpt)
-             VALUES (?1, 'duplicate', 'duplicate', 'duplicate')",
+        "INSERT INTO memory_documents_fts (title, body_clean, cjk_grams, document_key)
+             VALUES ('duplicate', 'duplicate', '', ?1)",
         [&keys[2]],
     )?;
     let next = index.delete_agent_documents_slice("deleted", "")?.unwrap();
@@ -475,8 +476,8 @@ fn fts_row_map_schema_creation_rolls_back_after_population_failure() -> Result<(
     let document_key = document_key(&document);
     index.connection.execute(
         "INSERT INTO memory_documents_fts
-                 (document_key, title, body, sanitized_excerpt)
-             SELECT document_key, title, body, sanitized_excerpt
+                 (title, body_clean, cjk_grams, document_key)
+             SELECT title, body_clean, cjk_grams, document_key
              FROM memory_documents_fts
              WHERE document_key = ?1",
         [&document_key],

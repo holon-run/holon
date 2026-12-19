@@ -12,8 +12,9 @@ use holon_context::{
     effective_prompt::RenderedPrompt,
     planner::{ContextPlanDecision, ContextPlanEvidence, ContextPlanOutcome, ContextPlanReason},
     projection_eval::{
-        HistorySelector, ProjectionBindingSummary, ProjectionEvidenceIndex, ProjectionEvidenceRef,
-        ProjectionEvidenceRole, ProjectionManifest, ProjectionOwner,
+        compare_history_selectors, compute_prompt_ratio_diagnostics, HistorySelector,
+        ProjectionBindingSummary, ProjectionEvidenceIndex, ProjectionEvidenceRef,
+        ProjectionEvidenceRole, ProjectionManifest, ProjectionOwner, PromptRatioDiagnostics,
     },
     PromptCacheIdentity, PromptLayout, PromptSection, PromptStability,
 };
@@ -307,6 +308,7 @@ pub struct BaselineScorecardEntry {
     pub sha256: String,
     pub invariants_pass: bool,
     pub failed_invariants: Vec<String>,
+    pub prompt_diagnostics: PromptRatioDiagnostics,
 }
 
 /// Deterministic scorecard for all 36 baseline manifests.
@@ -334,6 +336,7 @@ pub struct Phase1ScorecardEntry {
     pub provider_sections_byte_identical: bool,
     pub invariants_pass: bool,
     pub failed_invariants: Vec<String>,
+    pub prompt_diagnostics: PromptRatioDiagnostics,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -385,10 +388,14 @@ fn provider_sections_byte_identical(
 
 /// Generate the deterministic baseline scorecard.
 pub fn generate_scorecard() -> BaselineScorecard {
-    let manifests = generate_all_manifests();
-    let entries: Vec<_> = manifests
-        .iter()
-        .map(|(case_id, budget, manifest)| {
+    let specs = baseline_case_specs();
+    let mut entries = Vec::with_capacity(specs.len() * BASELINE_BUDGETS.len());
+    for spec in &specs {
+        for &budget in BASELINE_BUDGETS {
+            let prompt = build_baseline_prompt(spec, budget);
+            let prompt_diagnostics =
+                compute_prompt_ratio_diagnostics(&prompt.system_sections, &prompt.context_sections);
+            let manifest = prompt.projection_manifest();
             let sha = manifest.byte_sha256().unwrap_or_default();
             let failed: Vec<String> = manifest
                 .invariant_results
@@ -398,16 +405,17 @@ pub fn generate_scorecard() -> BaselineScorecard {
                 })
                 .map(|r| r.code.clone())
                 .collect();
-            BaselineScorecardEntry {
-                case_id: case_id.clone(),
-                budget: *budget,
-                manifest: manifest_filename(case_id, *budget),
+            entries.push(BaselineScorecardEntry {
+                case_id: spec.case_id.clone(),
+                budget,
+                manifest: manifest_filename(&spec.case_id, budget),
                 sha256: sha,
                 invariants_pass: failed.is_empty(),
                 failed_invariants: failed,
-            }
-        })
-        .collect();
+                prompt_diagnostics,
+            });
+        }
+    }
     BaselineScorecard {
         schema_version: 1,
         baseline_id: "legacy-context-sections-v1-phase-0".into(),
@@ -422,40 +430,43 @@ pub fn generate_scorecard() -> BaselineScorecard {
 }
 
 pub fn generate_phase_1_scorecard() -> Phase1Scorecard {
-    let baseline = generate_all_manifests();
-    let candidate = generate_all_phase_1_manifests();
-    let entries = baseline
-        .iter()
-        .zip(&candidate)
-        .map(
-            |((baseline_case, baseline_budget, baseline), (case_id, budget, candidate))| {
-                assert_eq!((baseline_case, baseline_budget), (case_id, budget));
-                let provider_sections_byte_identical =
-                    provider_sections_byte_identical(baseline, candidate);
-                let failed_invariants = candidate
-                    .invariant_results
-                    .iter()
-                    .filter(|result| {
-                        result.status
-                            == holon_context::projection_eval::ProjectionInvariantStatus::Fail
-                    })
-                    .map(|result| result.code.clone())
-                    .collect::<Vec<_>>();
-                Phase1ScorecardEntry {
-                    case_id: case_id.clone(),
-                    budget: *budget,
-                    manifest: manifest_filename(case_id, *budget),
-                    baseline_sha256: baseline.byte_sha256().unwrap_or_default(),
-                    candidate_sha256: candidate.byte_sha256().unwrap_or_default(),
-                    activation_owner_changed: baseline.activation_owner
-                        != candidate.activation_owner,
-                    provider_sections_byte_identical,
-                    invariants_pass: failed_invariants.is_empty(),
-                    failed_invariants,
-                }
-            },
-        )
-        .collect::<Vec<_>>();
+    let baseline_specs = baseline_case_specs();
+    let candidate_specs = phase_1_case_specs();
+    let mut entries = Vec::with_capacity(baseline_specs.len() * BASELINE_BUDGETS.len());
+    for (baseline_spec, candidate_spec) in baseline_specs.iter().zip(&candidate_specs) {
+        assert_eq!(baseline_spec.case_id, candidate_spec.case_id);
+        for &budget in BASELINE_BUDGETS {
+            let baseline = generate_manifest(baseline_spec, budget);
+            let candidate_prompt = build_baseline_prompt(candidate_spec, budget);
+            let prompt_diagnostics = compute_prompt_ratio_diagnostics(
+                &candidate_prompt.system_sections,
+                &candidate_prompt.context_sections,
+            );
+            let candidate = candidate_prompt.projection_manifest();
+            let provider_sections_byte_identical =
+                provider_sections_byte_identical(&baseline, &candidate);
+            let failed_invariants = candidate
+                .invariant_results
+                .iter()
+                .filter(|result| {
+                    result.status == holon_context::projection_eval::ProjectionInvariantStatus::Fail
+                })
+                .map(|result| result.code.clone())
+                .collect::<Vec<_>>();
+            entries.push(Phase1ScorecardEntry {
+                case_id: candidate_spec.case_id.clone(),
+                budget,
+                manifest: manifest_filename(&candidate_spec.case_id, budget),
+                baseline_sha256: baseline.byte_sha256().unwrap_or_default(),
+                candidate_sha256: candidate.byte_sha256().unwrap_or_default(),
+                activation_owner_changed: baseline.activation_owner != candidate.activation_owner,
+                provider_sections_byte_identical,
+                invariants_pass: failed_invariants.is_empty(),
+                failed_invariants,
+                prompt_diagnostics,
+            });
+        }
+    }
     Phase1Scorecard {
         schema_version: 1,
         candidate_id: "activation-turn-owner-identity-phase-1".into(),
@@ -648,6 +659,89 @@ mod tests {
         let json2 = serde_json::to_string_pretty(&sc2).unwrap();
         assert_eq!(json1, json2, "scorecard must be deterministic");
         assert_eq!(sc1.manifest_count, 36);
+        for entry in &sc1.entries {
+            let diag = &entry.prompt_diagnostics;
+            assert!(diag.total_rendered_chars > 0);
+            assert!(diag.total_rendered_bytes >= diag.total_rendered_chars);
+            assert!(diag.stable_prefix_char_ratio > 0.0 && diag.stable_prefix_char_ratio <= 1.0);
+            assert!(diag.stable_prefix_byte_ratio > 0.0 && diag.stable_prefix_byte_ratio <= 1.0);
+            assert!(diag.multibyte_char_ratio >= 0.0 && diag.multibyte_char_ratio <= 1.0);
+            assert!(diag.cjk_char_ratio >= 0.0 && diag.cjk_char_ratio <= 1.0);
+        }
+
+        let committed_baseline =
+            fs::read_to_string(benchmark_path("baseline/legacy-phase-0-scorecard.json")).unwrap();
+        assert_eq!(
+            format!("{json1}\n"),
+            committed_baseline,
+            "committed baseline scorecard drifted (regenerate with REGEN_BASELINE=1)"
+        );
+    }
+
+    #[test]
+    fn scorecard_prompt_diagnostics_computes_stable_prefix_and_cjk_ratios() {
+        let spec = baseline_case_specs().into_iter().next().unwrap();
+        let mut prompt = build_baseline_prompt(&spec, BUDGET_MEDIUM);
+        prompt.system_sections = vec![PromptSection {
+            layout: PromptLayout::ScopedSuffix,
+            name: "identity".into(),
+            id: "identity".into(),
+            content: "中文系统".into(), // 4 chars, 12 bytes, 4 multibyte, 4 CJK, Stable
+            stability: PromptStability::Stable,
+        }];
+        prompt.context_sections = vec![
+            PromptSection {
+                layout: PromptLayout::ScopedSuffix,
+                name: "agent".into(),
+                id: "agent".into(),
+                content: "ab".into(), // 2 chars, 2 bytes, AgentScoped
+                stability: PromptStability::AgentScoped,
+            },
+            PromptSection {
+                layout: PromptLayout::ScopedSuffix,
+                name: "current_input".into(),
+                id: "current_input".into(),
+                content: "cdé!".into(), // 4 chars, 5 bytes, 1 multibyte (é), 0 CJK, TurnScoped
+                stability: PromptStability::TurnScoped,
+            },
+        ];
+
+        let diag =
+            compute_prompt_ratio_diagnostics(&prompt.system_sections, &prompt.context_sections);
+        assert_eq!(diag.total_rendered_chars, 10);
+        assert_eq!(diag.total_rendered_bytes, 19);
+        assert_eq!(diag.stable_prefix_chars, 6);
+        assert_eq!(diag.stable_prefix_bytes, 14);
+        assert_eq!(diag.stable_prefix_char_ratio, 0.6);
+        assert!((diag.stable_prefix_byte_ratio - (14.0_f64 / 19.0)).abs() < 1e-6);
+        assert_eq!(diag.multibyte_chars, 5);
+        assert_eq!(diag.multibyte_char_ratio, 0.5);
+        assert_eq!(diag.cjk_chars, 4);
+        assert_eq!(diag.cjk_char_ratio, 0.4);
+
+        // Production selector manifests embed the exact same diagnostics object.
+        let selector_manifest =
+            prompt.projection_manifest_for_selector(HistorySelector::RecentTurns);
+        assert_eq!(
+            selector_manifest
+                .diagnostics
+                .as_ref()
+                .and_then(|d| d.prompt_diagnostics.as_ref()),
+            Some(&diag)
+        );
+
+        // Verify the committed JS golden fixture stays byte-identical to Rust's
+        // canonical `projection_manifest_for_selector` JSON output.
+        let fixture_path = benchmark_path("fixtures/production-manifest.json");
+        let canonical = selector_manifest.canonical_json().unwrap();
+        if std::env::var_os("REGEN_PRODUCTION_FIXTURE").is_some() {
+            fs::write(&fixture_path, &canonical).unwrap();
+        }
+        let committed = fs::read_to_string(&fixture_path).unwrap();
+        assert_eq!(
+            canonical, committed,
+            "committed fixtures/production-manifest.json drifted (regenerate with REGEN_PRODUCTION_FIXTURE=1)"
+        );
     }
 
     #[test]
@@ -663,6 +757,13 @@ mod tests {
             .entries
             .iter()
             .any(|entry| entry.activation_owner_changed));
+        let committed_phase_1 =
+            fs::read_to_string(benchmark_path("candidate-phase-1/scorecard.json")).unwrap();
+        assert_eq!(
+            format!("{}\n", serde_json::to_string_pretty(&scorecard).unwrap()),
+            committed_phase_1,
+            "committed Phase 1 scorecard drifted (regenerate with REGEN_PHASE1_CANDIDATE=1)"
+        );
     }
 
     #[test]
@@ -676,7 +777,7 @@ mod tests {
         let scoped =
             generate_manifest_for_selector(&spec, BUDGET_MEDIUM, HistorySelector::WorkItemScoped);
         let mut prompt = build_baseline_prompt(&spec, BUDGET_MEDIUM);
-        let scorecard = prompt.compare_history_selectors().unwrap();
+        let scorecard = compare_history_selectors(&recent, &scoped).unwrap();
 
         assert!(scorecard.passed);
         assert_eq!(
