@@ -17,9 +17,9 @@ use crate::{
     },
     planner::ContextPlanEvidence,
     projection_eval::{
-        compare_history_selectors, legacy_manifest_from_input, manifest_from_input,
-        HistorySelector, ProjectionBindingSummary, ProjectionEvidenceIndex, ProjectionEvidenceRef,
-        ProjectionManifest, ProjectionManifestInput, ProjectionOwner, ProjectionScorecard,
+        legacy_manifest_from_input, manifest_from_input, HistorySelector, ProjectionBindingSummary,
+        ProjectionEvidenceIndex, ProjectionEvidenceRef, ProjectionManifest,
+        ProjectionManifestInput, ProjectionOwner,
     },
     render_sections, section, shared_prefix_len,
     system_prompt::{build_system_sections, describe_agents_md_source},
@@ -313,13 +313,6 @@ impl RenderedPrompt {
         selector: HistorySelector,
     ) -> ProjectionManifest {
         manifest_from_input(self.manifest_input(), selector, estimate_text_tokens)
-    }
-
-    pub fn compare_history_selectors(&self) -> serde_json::Result<ProjectionScorecard> {
-        compare_history_selectors(
-            &self.projection_manifest_for_selector(HistorySelector::RecentTurns),
-            &self.projection_manifest_for_selector(HistorySelector::WorkItemScoped),
-        )
     }
 
     pub fn cache_scope_diagnostics(&self) -> PromptCacheScopeDiagnostics {

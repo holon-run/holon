@@ -15,13 +15,136 @@ function projectionMetrics(manifest) {
     "tokens",
     "rounds",
     "tool_calls",
-    "duration_ms"
+    "duration_ms",
+    "stable_prefix_char_ratio",
+    "stable_prefix_byte_ratio",
+    "multibyte_char_ratio",
+    "cjk_char_ratio"
   ]) {
     if (key in source) {
       metrics[key] = source[key];
     }
   }
   return metrics;
+}
+
+function roundRatio(numerator, denominator) {
+  if (!denominator) {
+    return 0;
+  }
+  return Math.round((numerator / denominator) * 1_000_000) / 1_000_000;
+}
+
+function isCjkCodePoint(codePoint) {
+  return (
+    (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
+    (codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
+    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+    (codePoint >= 0x20000 && codePoint <= 0x2a6df) ||
+    (codePoint >= 0x2a700 && codePoint <= 0x2b73f) ||
+    (codePoint >= 0x2b740 && codePoint <= 0x2b81f) ||
+    (codePoint >= 0x2b820 && codePoint <= 0x2ceaf)
+  );
+}
+
+function countTextStats(text) {
+  let chars = 0;
+  let multibyteChars = 0;
+  let cjkChars = 0;
+  for (const ch of text) {
+    chars += 1;
+    const cp = ch.codePointAt(0);
+    if (cp > 0x7f) {
+      multibyteChars += 1;
+    }
+    if (isCjkCodePoint(cp)) {
+      cjkChars += 1;
+    }
+  }
+  return {
+    chars,
+    bytes: Buffer.byteLength(text, "utf8"),
+    multibyteChars,
+    cjkChars
+  };
+}
+
+export function computeManifestPromptDiagnostics(manifest) {
+  if (!manifest || typeof manifest !== "object") {
+    return null;
+  }
+  const sections = [
+    ...(Array.isArray(manifest.system_sections) ? manifest.system_sections : []),
+    ...(Array.isArray(manifest.context_sections) ? manifest.context_sections : [])
+  ].filter((section) => section && section.representation !== "omitted");
+
+  if (sections.length === 0) {
+    return null;
+  }
+
+  let totalChars = 0;
+  let stablePrefixChars = 0;
+  let totalBytes = 0;
+  let stablePrefixBytes = 0;
+  let hasAllBytes = true;
+  let multibyteChars = 0;
+  let cjkChars = 0;
+  let hasContentText = false;
+
+  for (const section of sections) {
+    const isStablePrefix = section.stability === "stable" || section.stability === "agent_scoped";
+    let chars = 0;
+    let bytes = null;
+    if (typeof section.content === "string") {
+      hasContentText = true;
+      const stats = countTextStats(section.content);
+      chars = stats.chars;
+      bytes = stats.bytes;
+      multibyteChars += stats.multibyteChars;
+      cjkChars += stats.cjkChars;
+    } else {
+      chars = Number(section.rendered_chars ?? 0);
+      if (typeof section.rendered_bytes === "number") {
+        bytes = section.rendered_bytes;
+      } else {
+        hasAllBytes = false;
+      }
+    }
+    totalChars += chars;
+    if (isStablePrefix) {
+      stablePrefixChars += chars;
+    }
+    if (bytes !== null) {
+      totalBytes += bytes;
+      if (isStablePrefix) {
+        stablePrefixBytes += bytes;
+      }
+    }
+  }
+
+  if (!hasContentText) {
+    const fallbackTexts = [manifest.rendered_system_prompt, manifest.rendered_context_attachment]
+      .filter((value) => typeof value === "string" && value.length > 0);
+    if (fallbackTexts.length > 0) {
+      hasContentText = true;
+      for (const text of fallbackTexts) {
+        const stats = countTextStats(text);
+        multibyteChars += stats.multibyteChars;
+        cjkChars += stats.cjkChars;
+      }
+    }
+  }
+
+  return {
+    total_rendered_chars: totalChars,
+    total_rendered_bytes: hasAllBytes ? totalBytes : null,
+    stable_prefix_chars: stablePrefixChars,
+    stable_prefix_bytes: hasAllBytes ? stablePrefixBytes : null,
+    stable_prefix_char_ratio: roundRatio(stablePrefixChars, totalChars),
+    stable_prefix_byte_ratio: hasAllBytes ? roundRatio(stablePrefixBytes, totalBytes) : null,
+    multibyte_char_ratio: hasContentText ? roundRatio(multibyteChars, totalChars) : null,
+    cjk_char_ratio: hasContentText ? roundRatio(cjkChars, totalChars) : null
+  };
 }
 
 export function validateProjectionEvalSuite(suite, { filePath = "<memory>" } = {}) {
@@ -161,6 +284,11 @@ export function evaluateProjectionCase({
     metrics: {
       baseline: projectionMetrics(baselineManifest),
       candidate: candidateManifest === null ? null : projectionMetrics(candidateManifest)
+    },
+    diagnostics: {
+      baseline: computeManifestPromptDiagnostics(baselineManifest),
+      candidate:
+        candidateManifest === null ? null : computeManifestPromptDiagnostics(candidateManifest)
     },
     delta:
       candidateManifest === null

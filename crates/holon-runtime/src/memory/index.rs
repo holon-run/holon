@@ -1611,7 +1611,7 @@ mod tests {
             .iter()
             .any(|result| result.agent_id == "beta"
                 && result.source_ref == "agent_memory:self"
-                && result.snippet.contains("beta initial slice")));
+                && result.snippet.contains("beta [initial] slice")));
 
         beta.append_brief(&brief_with_workspace(
             "beta",
@@ -1633,14 +1633,14 @@ mod tests {
             .iter()
             .any(|result| result.agent_id == "alpha"
                 && result.source_ref == "agent_memory:self"
-                && result.snippet.contains("alpha rebuild")));
+                && result.snippet.contains("alpha [rebuild]")));
         refresh_memory_index_bounded(&beta, Some("ws-beta"), 10).unwrap();
         assert!(search_memory(&beta, "fresh", 10, Some("ws-beta"), true)
             .unwrap()
             .iter()
             .any(|result| result.agent_id == "beta"
                 && result.kind == "brief"
-                && result.snippet.contains("fresh dirty marker")));
+                && result.snippet.contains("[fresh] dirty marker")));
     }
 
     #[test]
@@ -2769,9 +2769,12 @@ mod tests {
             .iter()
             .find(|result| result.source_ref == "message:msg-memory-search")
             .expect("message memory result");
-        assert_eq!(
-            message_result.snippet,
-            "searchable operator message sentinel1879"
+        assert!(
+            message_result
+                .snippet
+                .contains("searchable operator message [sentinel1879]"),
+            "unexpected snippet: {}",
+            message_result.snippet
         );
         assert!(!message_result.snippet.contains("message_ref:"));
         let results = search_memory(&storage, "checksum", 10, Some("ws-holon"), false).unwrap();
@@ -3330,7 +3333,7 @@ mod tests {
             .test_connection()
             .execute(
                 "UPDATE memory_documents
-                 SET sanitized_excerpt = 'stale schema version projection'
+                 SET title = 'stale schema version projection'
                  WHERE agent_id = ?1",
                 ["default"],
             )
@@ -3361,7 +3364,7 @@ mod tests {
             .find(|result| result.kind == "brief")
             .expect("stale projection remains searchable before bounded refresh");
         assert_eq!(stale_response.index_status.freshness, "stale");
-        assert_eq!(stale_result.snippet, "stale schema version projection");
+        assert_eq!(stale_result.title, "stale schema version projection");
         assert!(!MemoryIndex::open(&storage)
             .unwrap()
             .store
@@ -3383,7 +3386,7 @@ mod tests {
             .iter()
             .find(|result| result.kind == "brief")
             .expect("bounded refresh should keep the document searchable");
-        assert_ne!(refreshed_result.snippet, "stale schema version projection");
+        assert_ne!(refreshed_result.title, "stale schema version projection");
         assert!(MemoryIndex::open(&storage)
             .unwrap()
             .store

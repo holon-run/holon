@@ -9,12 +9,3 @@ pub use holon_context::projection_eval::{
     HISTORY_SELECTOR_SCHEMA_VERSION, PROJECTION_MANIFEST_SCHEMA_VERSION,
     PROJECTION_SCORECARD_SCHEMA_VERSION,
 };
-
-use crate::prompt::EffectivePrompt;
-
-/// Evaluate both history selectors from an already prepared prompt.
-pub fn compare_prompt_history_selectors(
-    prompt: &EffectivePrompt,
-) -> serde_json::Result<ProjectionScorecard> {
-    prompt.compare_history_selectors()
-}

@@ -22,13 +22,37 @@ struct EpisodeSelectionAnchor<'a> {
 
 pub fn build_relevant_episode_memory_section(
     episodes: &[impl std::borrow::Borrow<ContextEpisodeRecord>],
-    _agent: &AgentState,
+    agent: &AgentState,
     current_work_item: Option<&WorkItemRecord>,
     current_message: &MessageEnvelope,
     config: &ContextConfig,
     budget: usize,
     recent_turn_window_start: Option<u64>,
 ) -> Option<PromptSection> {
+    select_and_render_relevant_episode_memory_section(
+        episodes,
+        agent,
+        current_work_item,
+        current_message,
+        config,
+        budget,
+        recent_turn_window_start,
+    )
+    .map(|(section, _)| section)
+}
+
+pub(crate) fn select_and_render_relevant_episode_memory_section<'a, E>(
+    episodes: &'a [E],
+    _agent: &AgentState,
+    current_work_item: Option<&WorkItemRecord>,
+    current_message: &MessageEnvelope,
+    config: &ContextConfig,
+    budget: usize,
+    recent_turn_window_start: Option<u64>,
+) -> Option<(PromptSection, Vec<&'a ContextEpisodeRecord>)>
+where
+    E: std::borrow::Borrow<ContextEpisodeRecord>,
+{
     if episodes.is_empty() || config.max_relevant_episodes == 0 || budget == 0 {
         return None;
     }
@@ -111,6 +135,7 @@ pub fn build_relevant_episode_memory_section(
     let section_overhead = estimate_text_tokens("Archived episode anchors:");
     let mut remaining = budget.saturating_sub(section_overhead);
     let mut blocks = Vec::new();
+    let mut selected = Vec::new();
     for (_, _, episode) in ranked.into_iter().take(config.max_relevant_episodes) {
         let block = render_episode_anchor_block(episode);
         let cost = estimate_text_tokens(&block);
@@ -119,15 +144,19 @@ pub fn build_relevant_episode_memory_section(
         }
         remaining = remaining.saturating_sub(cost);
         blocks.push(block);
+        selected.push(episode);
     }
 
     if blocks.is_empty() {
         return None;
     }
 
-    Some(turn_section(
-        "relevant_episode_memory",
-        format!("Archived episode anchors:\n{}", blocks.join("\n")),
+    Some((
+        turn_section(
+            "relevant_episode_memory",
+            format!("Archived episode anchors:\n{}", blocks.join("\n")),
+        ),
+        selected,
     ))
 }
 

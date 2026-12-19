@@ -70,6 +70,24 @@ pub fn render_continuation_anchor(
     Some(lines.join("\n"))
 }
 
+/// Returns `(operator, embeds_full_body)` when `render_continuation_anchor`
+/// anchors on a historical operator message distinct from `current_message`.
+pub(crate) fn continuation_anchor_projected_operator<'a>(
+    historical_operator: Option<&'a MessageEnvelope>,
+    current_message: &'a MessageEnvelope,
+    continuation: Option<&ContinuationResolution>,
+    current_work_item: Option<&WorkItemRecord>,
+) -> Option<(&'a MessageEnvelope, bool)> {
+    let latest_operator =
+        resolve_latest_trusted_operator_input(historical_operator, current_message)?;
+    if same_message_identity(current_message, latest_operator) {
+        return None;
+    }
+    let embeds_full_body =
+        current_work_item.is_none() && continuation_needs_full_anchor(continuation);
+    Some((latest_operator, embeds_full_body))
+}
+
 fn is_self_enqueued_followup(message: &MessageEnvelope) -> bool {
     matches!(
         &message.origin,

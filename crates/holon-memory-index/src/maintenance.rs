@@ -229,7 +229,7 @@ impl IndexStore {
             tracing::debug!(
                 agent_id,
                 active_workspace_id,
-                "memory index remains dirty; search returns bounded stale v2 projection"
+                "memory index remains dirty; search returns bounded stale projection"
             );
         }
         Ok(())

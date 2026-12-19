@@ -68,6 +68,34 @@ test("evaluateProjectionCase reports assertion improvements between baseline and
   assert.equal(result.delta.regressed_assertions, 0);
 });
 
+test("evaluateProjectionCase reports stable prefix and multibyte/CJK diagnostic ratios", () => {
+  const result = evaluateProjectionCase({
+    caseId: "cjk-prefix-diagnostics",
+    assertions: { continuity: true },
+    baselineManifest: {
+      results: { continuity: true },
+      system_sections: [
+        { stability: "stable", representation: "full", content: "中文系统" }
+      ],
+      context_sections: [
+        { stability: "agent_scoped", representation: "full", content: "ab" },
+        { stability: "turn_scoped", representation: "full", content: "cdé!" },
+        { stability: "turn_scoped", representation: "omitted", content: "omitted" }
+      ]
+    }
+  });
+
+  const diag = result.diagnostics.baseline;
+  assert.equal(diag.total_rendered_chars, 10);
+  assert.equal(diag.total_rendered_bytes, 19);
+  assert.equal(diag.stable_prefix_chars, 6);
+  assert.equal(diag.stable_prefix_bytes, 14);
+  assert.equal(diag.stable_prefix_char_ratio, 0.6);
+  assert.equal(diag.stable_prefix_byte_ratio, Math.round((14 / 19) * 1_000_000) / 1_000_000);
+  assert.equal(diag.multibyte_char_ratio, 0.5);
+  assert.equal(diag.cjk_char_ratio, 0.4);
+});
+
 test("projection-eval CLI writes summary, scorecard, and per-case artifacts", async () => {
   const label = `projection-eval-test-${Date.now()}`;
   const suitePath = path.join(fixturesDir, "suite.json");

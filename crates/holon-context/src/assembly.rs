@@ -5,16 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 use holon_domain::{
     execution_protocol::ExecutionAttempt, execution_types::ExecutionSnapshot,
-    work_item_scheduling::WorkItemSchedulingProjection, AgentState, ContextConfig,
-    ContextEpisodeRecord, ContinuationResolution, IdleInputBatchItem, LiveInputBatchRecord,
-    MessageEnvelope, SkillsRuntimeView, TaskRecord, TurnRecord, WaitConditionRecord,
-    WorkItemRecord, WorkItemRefStatus,
+    is_active_task_status, work_item_scheduling::WorkItemSchedulingProjection, AgentState,
+    ContextConfig, ContextEpisodeRecord, ContinuationResolution, IdleInputBatchItem,
+    LiveInputBatchRecord, MessageEnvelope, SkillsRuntimeView, TaskRecord, TurnRecord,
+    WaitConditionRecord, WorkItemRecord, WorkItemRefStatus,
 };
 use holon_system::execution_policy_summary_lines;
 
 use crate::{
     budget::estimate_section_tokens,
-    episodes::{build_relevant_episode_memory_section, recent_turn_window_start},
+    episodes::{recent_turn_window_start, select_and_render_relevant_episode_memory_section},
     history::{
         compare_message_recency, latest_trusted_operator_input, render_captured_turns,
         CapturedHistory,
@@ -29,17 +29,18 @@ use crate::{
     records::CapturedRecords,
     render::{
         continuation::{
-            continuation_context, render_continuation_anchor, render_message_body_for_anchor,
-            render_wake_hint_context,
+            continuation_anchor_projected_operator, continuation_context,
+            render_continuation_anchor, render_message_body_for_anchor, render_wake_hint_context,
         },
         input_batches::{render_batch, BATCH_HEADER},
         message_body_text, message_header, render_current_input_section, section,
+        task_results::extract_pending_task_result_evidence_entries,
         tasks::render_active_tasks,
         turn_section,
         work_items::{
             render_compact_current_work_item, render_current_work_item, render_current_work_refs,
-            render_empty_current_work_item, render_work_item_candidates, CompletionReport,
-            ContextWorkQueue, PlanArtifactLookup,
+            render_empty_current_work_item, render_work_item_candidates_with_records,
+            CompletionReport, ContextWorkQueue, PlanArtifactLookup,
         },
     },
     PromptSection,
@@ -261,7 +262,8 @@ pub fn assemble_context(
     }
 
     let recent_turn_window_start = recent_turn_window_start(turn_records.iter());
-    if let Some(section) = build_relevant_episode_memory_section(
+    let mut selected_episodes = Vec::new();
+    if let Some((section, episodes)) = select_and_render_relevant_episode_memory_section(
         episodes,
         agent,
         current_work_item,
@@ -270,15 +272,18 @@ pub fn assemble_context(
         config.prompt_budget_estimated_tokens,
         recent_turn_window_start,
     ) {
+        selected_episodes = episodes;
         candidates.push(context_candidate(section, None, false));
     }
 
-    if let Some(content) = render_work_item_candidates(
+    let mut queued_work_items = Vec::new();
+    if let Some((content, records)) = render_work_item_candidates_with_records(
         work_queue_projection,
         current_work_item.map(|item| item.id.as_str()),
         data.completion_report,
         plan_observations,
     ) {
+        queued_work_items = records;
         candidates.push(context_candidate(
             turn_section("queued_blocked_work_items", content),
             None,
@@ -378,6 +383,7 @@ pub fn assemble_context(
         false,
     ));
 
+    let mut continuation_anchor_rendered = false;
     if let Some(source) = recovery_source {
         let root = &source.root_message;
         let root_projection = source
@@ -409,6 +415,7 @@ pub fn assemble_context(
             root.id,
             root_content,
         );
+        continuation_anchor_rendered = true;
         candidates.push(context_candidate(
             turn_section("continuation_anchor", anchor.clone()),
             Some(turn_section("continuation_anchor", anchor)),
@@ -429,6 +436,7 @@ pub fn assemble_context(
             48,
         )
         .expect("full continuation anchor implies compact continuation anchor");
+        continuation_anchor_rendered = true;
         candidates.push(context_candidate(
             turn_section("continuation_anchor", anchor),
             Some(turn_section("continuation_anchor", compact_anchor)),
@@ -440,13 +448,6 @@ pub fn assemble_context(
         .prompt_budget_estimated_tokens
         .min(config.turn_projection_budget());
     let recent_turns_compact_budget = recent_turns_budget.min(128);
-    let projection_evidence = build_projection_evidence(
-        data.history,
-        agent,
-        current_message,
-        current_work_item,
-        data.max_active_work_refs,
-    );
     if let Some(content) = render_captured_turns(
         observations,
         turn_records,
@@ -482,10 +483,27 @@ pub fn assemble_context(
     let wake_hint_fallback = (!continuation_present)
         .then(|| render_wake_hint_context(current_message))
         .flatten();
-    if let Some(content) = (data.render_pending_task_results)() {
-        let section = turn_section("pending_task_results", content);
+    let pending_task_results_content = (data.render_pending_task_results)();
+    if let Some(content) = pending_task_results_content.as_ref() {
+        let section = turn_section("pending_task_results", content.clone());
         candidates.push(context_candidate(section.clone(), Some(section), true));
     }
+    let projection_evidence = build_projection_evidence(
+        data.history,
+        agent,
+        current_message,
+        current_work_item,
+        data.max_active_work_refs,
+        &selected_episodes,
+        &queued_work_items,
+        active_task_count,
+        active_tasks,
+        pending_task_results_content.as_deref(),
+        continuation_anchor_rendered,
+        recovery_source,
+        continuation_anchor_operator,
+        continuation,
+    );
     let batch = current_turn
         .and_then(|turn| turn.idle_input_batch.as_ref())
         .filter(|batch| batch.anchor_message_id == current_message.id);
@@ -794,12 +812,22 @@ fn context_candidate_policy(id: &str, pinned: bool) -> ContextCandidatePolicy {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_projection_evidence(
     history: CapturedHistory<'_>,
     agent: &AgentState,
     current_message: &MessageEnvelope,
     current_work_item: Option<&WorkItemRecord>,
     max_active_work_refs: usize,
+    selected_episodes: &[&ContextEpisodeRecord],
+    queued_work_items: &[&WorkItemRecord],
+    active_task_count: usize,
+    active_tasks: &[TaskRecord],
+    pending_task_results_content: Option<&str>,
+    continuation_anchor_rendered: bool,
+    recovery_source: Option<RecoveryContext<'_>>,
+    continuation_anchor_operator: Option<&MessageEnvelope>,
+    continuation: Option<&ContinuationResolution>,
 ) -> ProjectionEvidenceIndex {
     let CapturedHistory {
         observations,
@@ -847,6 +875,115 @@ fn build_projection_evidence(
             .collect::<Vec<_>>();
         if !work_refs.is_empty() {
             evidence.insert("current_work_refs".into(), work_refs);
+        }
+    }
+
+    if !selected_episodes.is_empty() {
+        let mut episode_refs = selected_episodes
+            .iter()
+            .map(|episode| {
+                ProjectionEvidenceRef::new(
+                    format!("episode:{}", episode.id),
+                    ProjectionEvidenceRole::Supporting,
+                    projection_owner(episode.current_work_item_id.as_deref(), &agent.id),
+                )
+            })
+            .collect::<Vec<_>>();
+        episode_refs.sort();
+        evidence.insert("relevant_episode_memory".into(), episode_refs);
+    }
+
+    if !queued_work_items.is_empty() {
+        let mut queued_refs = queued_work_items
+            .iter()
+            .map(|item| {
+                ProjectionEvidenceRef::new(
+                    format!("work_item:{}", item.id),
+                    ProjectionEvidenceRole::WorkItemState,
+                    projection_owner(Some(&item.id), &agent.id),
+                )
+            })
+            .collect::<Vec<_>>();
+        queued_refs.sort();
+        evidence.insert("queued_blocked_work_items".into(), queued_refs);
+    }
+
+    if active_task_count > 0 {
+        let mut active_task_refs = active_tasks
+            .iter()
+            .filter(|task| is_active_task_status(&task.status))
+            .map(|task| {
+                ProjectionEvidenceRef::new(
+                    format!("task:{}", task.id),
+                    ProjectionEvidenceRole::Lifecycle,
+                    projection_owner(task.effective_work_item_id(), &agent.id),
+                )
+            })
+            .collect::<Vec<_>>();
+        active_task_refs.sort();
+        if !active_task_refs.is_empty() {
+            evidence.insert("active_tasks".into(), active_task_refs);
+        }
+    }
+
+    if let Some(rendered) = pending_task_results_content {
+        let mut pending_refs = extract_pending_task_result_evidence_entries(rendered)
+            .into_iter()
+            .map(|entry| {
+                let reference = entry
+                    .task_id
+                    .as_deref()
+                    .map(|task_id| format!("task:{task_id}"))
+                    .unwrap_or_else(|| format!("task_result:{}", entry.result_identity));
+                let owner = entry
+                    .work_item_id
+                    .map(|work_item_id| ProjectionOwner::WorkItem { work_item_id })
+                    .unwrap_or_else(|| ProjectionOwner::AgentLifecycle {
+                        agent_id: agent.id.clone(),
+                    });
+                ProjectionEvidenceRef::new(reference, ProjectionEvidenceRole::Result, owner)
+            })
+            .collect::<Vec<_>>();
+        pending_refs.sort();
+        if !pending_refs.is_empty() {
+            evidence.insert("pending_task_results".into(), pending_refs);
+        }
+    }
+
+    if continuation_anchor_rendered {
+        let history_message_ids: BTreeSet<&str> =
+            messages.iter().map(|message| message.id.as_str()).collect();
+        let mut anchor_refs = Vec::new();
+        if let Some(source) = recovery_source {
+            let root = &source.root_message;
+            if root.id != current_message.id {
+                anchor_refs.push(ProjectionEvidenceRef::new(
+                    format!("message:{}", root.id),
+                    ProjectionEvidenceRole::Supporting,
+                    projection_owner(root.work_item_id.as_deref(), &agent.id),
+                ));
+            }
+        } else if let Some((operator, embeds_full_body)) = continuation_anchor_projected_operator(
+            continuation_anchor_operator,
+            current_message,
+            continuation,
+            current_work_item,
+        ) {
+            // Full body projection always records canonical evidence so
+            // `canonical_evidence_unique` flags cross-section duplication with
+            // `recent_turns`. Lightweight `message_seq` pointers record
+            // evidence only when the referenced message is outside `recent_turns`.
+            if embeds_full_body || !history_message_ids.contains(operator.id.as_str()) {
+                anchor_refs.push(ProjectionEvidenceRef::new(
+                    format!("message:{}", operator.id),
+                    ProjectionEvidenceRole::Supporting,
+                    projection_owner(operator.work_item_id.as_deref(), &agent.id),
+                ));
+            }
+        }
+        anchor_refs.sort();
+        if !anchor_refs.is_empty() {
+            evidence.insert("continuation_anchor".into(), anchor_refs);
         }
     }
 

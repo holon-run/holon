@@ -12,6 +12,7 @@ use std::{path::PathBuf, sync::Arc};
 
 mod episodes;
 mod history;
+mod projection_evidence;
 mod tasks;
 
 #[derive(Default)]

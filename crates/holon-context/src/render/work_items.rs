@@ -171,9 +171,26 @@ pub fn render_work_item_candidates<'a>(
     completion_reports: impl Fn(&'a WorkItemRecord) -> Option<CompletionReport<'a>>,
     plan_observations: &dyn PlanArtifactLookup,
 ) -> Option<String> {
+    render_work_item_candidates_with_records(
+        projection,
+        displayed_work_item_id,
+        completion_reports,
+        plan_observations,
+    )
+    .map(|(rendered, _)| rendered)
+}
+
+pub(crate) fn render_work_item_candidates_with_records<'a>(
+    projection: &'a ContextWorkQueue,
+    displayed_work_item_id: Option<&str>,
+    completion_reports: impl Fn(&'a WorkItemRecord) -> Option<CompletionReport<'a>>,
+    plan_observations: &dyn PlanArtifactLookup,
+) -> Option<(String, Vec<&'a WorkItemRecord>)> {
     let mut lines = vec!["Work item candidates by scheduler ranking:".to_string()];
+    let mut rendered_records = Vec::new();
     append_candidate_group(
         &mut lines,
+        &mut rendered_records,
         "Triggered work items:",
         &projection.triggered_blocked,
         displayed_work_item_id,
@@ -182,6 +199,7 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_records,
         "Focused runnable work items:",
         projection.current_runnable.as_slice(),
         displayed_work_item_id,
@@ -190,6 +208,7 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_records,
         "Queued runnable work items:",
         &projection.queued_runnable,
         displayed_work_item_id,
@@ -198,6 +217,7 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_records,
         "Parked/Yielded work items:",
         &projection.yielded,
         displayed_work_item_id,
@@ -206,6 +226,7 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_records,
         "Waiting for operator:",
         &projection.waiting_for_operator,
         displayed_work_item_id,
@@ -214,6 +235,7 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_records,
         "Blocked work items:",
         &projection.blocked,
         displayed_work_item_id,
@@ -222,6 +244,7 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_records,
         "Completing work items:",
         &projection.completing,
         displayed_work_item_id,
@@ -230,6 +253,7 @@ pub fn render_work_item_candidates<'a>(
     );
     append_candidate_group(
         &mut lines,
+        &mut rendered_records,
         "Recently completed work items:",
         &projection.completed_recent,
         displayed_work_item_id,
@@ -239,11 +263,12 @@ pub fn render_work_item_candidates<'a>(
     if lines.len() == 1 {
         return None;
     }
-    Some(lines.join("\n"))
+    Some((lines.join("\n"), rendered_records))
 }
 
 fn append_candidate_group<'a>(
     lines: &mut Vec<String>,
+    rendered_records: &mut Vec<&'a WorkItemRecord>,
     title: &str,
     items: &'a [WorkItemSchedulingProjection],
     displayed_work_item_id: Option<&str>,
@@ -276,6 +301,7 @@ fn append_candidate_group<'a>(
             lines.push(title.to_string());
             title_pushed = true;
         }
+        rendered_records.push(record);
         let view = match item.candidate_class {
             WorkItemCandidateClass::TriggeredBlocked => "triggered_blocked",
             WorkItemCandidateClass::QueuedRunnable => "queued_runnable",

@@ -467,5 +467,50 @@ pub fn task_result_header(record: &TaskResultSettlementRecord) -> TaskResultHead
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingTaskResultEvidenceEntry {
+    pub result_identity: String,
+    pub task_id: Option<String>,
+    pub work_item_id: Option<String>,
+}
+
+/// Extract canonical identity fields rendered by `write_pending_task_result_header`.
+pub(crate) fn extract_pending_task_result_evidence_entries(
+    rendered: &str,
+) -> Vec<PendingTaskResultEvidenceEntry> {
+    let mut entries: Vec<PendingTaskResultEvidenceEntry> = Vec::new();
+    for line in rendered.lines() {
+        if let Some(identity) = line.strip_prefix("- result_identity: ") {
+            let identity = identity.trim();
+            if !identity.is_empty() {
+                entries.push(PendingTaskResultEvidenceEntry {
+                    result_identity: identity.to_owned(),
+                    task_id: None,
+                    work_item_id: None,
+                });
+            }
+            continue;
+        }
+        let Some(current) = entries.last_mut() else {
+            continue;
+        };
+        if let Some(task_id) = line.strip_prefix("  task_id: ") {
+            let task_id = task_id.trim();
+            if !task_id.is_empty() && current.task_id.is_none() {
+                current.task_id = Some(task_id.to_owned());
+            }
+        } else if let Some(owner) = line.strip_prefix("  owner: ") {
+            let owner = owner.trim();
+            if let Some(work_item_id) = owner.strip_prefix("work_item:") {
+                let work_item_id = work_item_id.trim();
+                if !work_item_id.is_empty() && current.work_item_id.is_none() {
+                    current.work_item_id = Some(work_item_id.to_owned());
+                }
+            }
+        }
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests;
