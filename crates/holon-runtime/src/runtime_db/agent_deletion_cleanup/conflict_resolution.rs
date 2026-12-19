@@ -5,7 +5,9 @@
 //! or disk. Only proven references belonging to the stopped target are released
 //! during handoff, and only when all remaining resources can be safely handed off.
 use super::handoff::{
-    conflict_evidence_digest, plan_handoff_tx, policy_tx, reverify_evidence_digest,
+    conflict_evidence_digest, plan_handoff_tx, policy_migration_evidence_digest, policy_tx,
+    reverify_evidence_digest, sync_handoff_identity_state_tx,
+    CURRENT_DELETION_HANDOFF_POLICY_VERSION, LEGACY_DELETION_HANDOFF_POLICY_VERSION,
 };
 use super::*;
 use crate::host::RuntimeHost;
@@ -15,7 +17,8 @@ use crate::runtime_db::{
 };
 use holon_domain::{
     AgentDeletionAbandonCleanup, AgentDeletionFailureKind, AgentDeletionMode,
-    AgentDeletionRequiredInput, AuditEvent, ForceDeleteRecoveryDecisionSummary,
+    AgentDeletionRequiredInput, AuditEvent, DeletionPolicyMigrationDecision,
+    DeletionPolicyMigrationPreflight, ForceDeleteRecoveryDecisionSummary,
     RetainedConflictRootDecision, WorkspaceReverifyDecision,
 };
 use serde_json::json;
@@ -72,6 +75,7 @@ fn checkpoint_job_tx(tx: &Transaction<'_>, job: &AgentDeletionJob) -> Result<()>
         )? == 1,
         "lost deletion checkpoint"
     );
+    sync_handoff_identity_state_tx(tx, job)?;
     Ok(())
 }
 
@@ -417,14 +421,14 @@ impl RuntimeHost {
                 current_job.deletion_id
             );
 
-            let Some((policy_incarnation, handed_off)) = policy_tx(tx, &current_job)? else {
+            let Some(policy) = policy_tx(tx, &current_job)? else {
                 bail!(
                     "job {} has no versioned deletion_handoffs policy; cannot reconstruct legacy workspace occupancy handoff false-positive",
                     current_job.deletion_id
                 );
             };
             ensure!(
-                policy_incarnation == incarnation && !handed_off,
+                policy.incarnation == incarnation && !policy.handed_off,
                 "workspace handoff policy mismatch or handoff already completed for job {}",
                 current_job.deletion_id
             );
@@ -598,4 +602,466 @@ impl RuntimeHost {
             Ok((next, cleanup_summary(tx, &job)?))
         })
     }
+
+    /// Read-only preflight for explicit handoff policy migration
+    /// (`policy_version 1 -> 2`) on a paused pre-handoff Workspace job (#5602).
+    /// Performs zero database writes, wakes, runtime loads, or Git mutations.
+    pub(crate) fn preflight_migrate_handoff_policy_sync(
+        &self,
+        identity: &AgentIdentityRecord,
+        incarnation: u64,
+        deletion_id: &str,
+        target_policy_version: u32,
+        runtime_absent: bool,
+    ) -> Result<DeletionPolicyMigrationPreflight> {
+        let agent = &identity.agent_id;
+        let db = self.runtime_db();
+        db.with_read(|connection| {
+            let tx = connection.unchecked_transaction()?;
+            let current_identity = identity_tx(&tx, agent)?;
+            let job = exact_job(&tx, agent, deletion_id)?;
+            let policy = policy_tx(&tx, &job)?;
+            let current_policy_version = policy.map(|p| p.policy_version);
+            let handed_off = policy.is_some_and(|p| p.handed_off);
+
+            let reject = |reason_code: &str,
+                          message: String,
+                          missing_evidence: Vec<String>,
+                          next_steps: Vec<String>| {
+                DeletionPolicyMigrationPreflight {
+                    agent_id: agent.clone(),
+                    deletion_id: deletion_id.to_owned(),
+                    incarnation,
+                    identity_status: current_identity.status,
+                    job_status: job.status,
+                    job_phase: job.phase,
+                    current_policy_version,
+                    target_policy_version,
+                    handed_off,
+                    eligible: false,
+                    reason_code: reason_code.into(),
+                    message,
+                    confirmation_token: None,
+                    missing_evidence,
+                    next_steps,
+                }
+            };
+
+            if !runtime_absent {
+                return Ok(reject(
+                    "runtime_still_loaded",
+                    format!(
+                        "policy migration refused for job {deletion_id}: runtime for agent {agent} is still loaded"
+                    ),
+                    vec!["unloaded_runtime_absent".into()],
+                    vec![format!("inspect agent activity (`holon agent status {agent}`) and wait for target exit")],
+                ));
+            }
+            if current_identity.incarnation != incarnation
+                || current_identity.status != AgentRegistryStatus::Deleting
+            {
+                return Ok(reject(
+                    "incarnation_or_status_mismatch",
+                    format!(
+                        "policy migration requires Deleting incarnation {incarnation}, found {:?} incarnation {}",
+                        current_identity.status, current_identity.incarnation
+                    ),
+                    vec!["deleting_target_incarnation".into()],
+                    vec![format!("inspect `holon agent status {agent}` read-only")],
+                ));
+            }
+            if job.mode == AgentDeletionMode::CleanupRepair
+                || job.completed_at.is_some()
+                || job.status != AgentDeletionStatus::NeedsAttention
+                || job.phase != AgentDeletionPhase::Workspace
+            {
+                return Ok(reject(
+                    "job_not_paused_pre_handoff",
+                    format!(
+                        "policy migration requires an incomplete non-repair job parked in needs_attention at phase Workspace (found status={:?}, phase={:?})",
+                        job.status, job.phase
+                    ),
+                    vec!["paused_workspace_job".into()],
+                    vec![format!("inspect `holon agent deletions --deletion-id {deletion_id}` read-only")],
+                ));
+            }
+            let Some(policy) = policy else {
+                return Ok(reject(
+                    "unversioned_policy",
+                    format!(
+                        "policy migration refused for job {deletion_id}: job has no identifiable deletion_handoffs policy version"
+                    ),
+                    vec!["deletion_handoffs_policy_version".into()],
+                    vec![format!(
+                        "unversioned legacy jobs keep their original recovery rules; inspect `holon agent deletions --deletion-id {deletion_id}` read-only"
+                    )],
+                ));
+            };
+            if policy.incarnation != incarnation {
+                return Ok(reject(
+                    "policy_incarnation_mismatch",
+                    format!(
+                        "policy migration refused for job {deletion_id}: deletion_handoffs incarnation {} does not match {incarnation}",
+                        policy.incarnation
+                    ),
+                    vec!["matching_handoff_incarnation".into()],
+                    vec![format!("inspect `holon agent deletions --deletion-id {deletion_id}` read-only")],
+                ));
+            }
+            if policy.handed_off || policy.completed {
+                return Ok(reject(
+                    "already_handed_off",
+                    format!(
+                        "policy migration refused for job {deletion_id}: workspace handoff is already recorded"
+                    ),
+                    vec!["pre_handoff_state".into()],
+                    vec![format!(
+                        "inspect handed-off resources read-only with `holon agent deletions --resources --include-incomplete --deletion-id {deletion_id} --incarnation {incarnation}`"
+                    )],
+                ));
+            }
+            if policy.policy_version != LEGACY_DELETION_HANDOFF_POLICY_VERSION
+                || target_policy_version != CURRENT_DELETION_HANDOFF_POLICY_VERSION
+            {
+                return Ok(reject(
+                    "unsupported_policy_version_transition",
+                    format!(
+                        "policy migration only supports policy_version {} -> {} (found current={}, requested target={})",
+                        LEGACY_DELETION_HANDOFF_POLICY_VERSION,
+                        CURRENT_DELETION_HANDOFF_POLICY_VERSION,
+                        policy.policy_version,
+                        target_policy_version
+                    ),
+                    vec!["supported_policy_version_transition".into()],
+                    vec![format!("inspect `holon agent deletions --deletion-id {deletion_id}` read-only")],
+                ));
+            }
+            if !proof_tx(&tx, agent)?
+                .is_some_and(|p| p.incarnation == incarnation && p.settled && !p.purged)
+            {
+                return Ok(reject(
+                    "missing_settlement_evidence",
+                    format!(
+                        "policy migration refused for job {deletion_id}: missing current execution settlement proof for incarnation {incarnation}"
+                    ),
+                    vec!["execution_settlement_proof".into()],
+                    vec![format!("inspect `holon agent status {agent}` read-only")],
+                ));
+            }
+            if let Err(error) = assert_execution_settled_tx(&tx, agent) {
+                return Ok(reject(
+                    "execution_not_settled",
+                    format!("policy migration refused for job {deletion_id}: {error:#}"),
+                    vec!["settled_execution_state".into()],
+                    vec![format!("inspect `holon agent status {agent}` read-only")],
+                ));
+            }
+            let plan = match plan_handoff_tx(&tx, &current_identity, &job, None, None) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    return Ok(reject(
+                        "handoff_evidence_unresolved",
+                        format!(
+                            "policy migration refused for job {deletion_id}: workspace handoff preflight failed ({error:#})"
+                        ),
+                        vec![format!("{error:#}")],
+                        vec![
+                            format!("inspect `holon agent deletions --deletion-id {deletion_id}` and `holon workspace reconcile` read-only"),
+                            "resolve missing or conflicting evidence before re-running policy migration preflight".into(),
+                        ],
+                    ));
+                }
+            };
+            if is_reverify_5597_recovery_candidate(&job, &plan) {
+                return Ok(reject(
+                    "use_reverify_workspace_5597",
+                    format!(
+                        "policy migration refused for job {deletion_id}: job belongs to the #5597 legacy released_at occupancy recovery flow and must not bypass reverify-workspace"
+                    ),
+                    vec!["independent_5597_reverify_flow_required".into()],
+                    vec![format!(
+                        "holon agent delete {agent} --resolve reverify-workspace --expected-incarnation {incarnation} --deletion-id {deletion_id}"
+                    )],
+                ));
+            }
+            let token = policy_migration_evidence_digest(
+                &current_identity,
+                &job,
+                job.updated_at,
+                policy.policy_version,
+                target_policy_version,
+                &plan,
+            )?;
+            Ok(DeletionPolicyMigrationPreflight {
+                agent_id: agent.clone(),
+                deletion_id: deletion_id.to_owned(),
+                incarnation,
+                identity_status: current_identity.status,
+                job_status: job.status,
+                job_phase: job.phase,
+                current_policy_version: Some(policy.policy_version),
+                target_policy_version,
+                handed_off: false,
+                eligible: true,
+                reason_code: "eligible".into(),
+                message: format!(
+                    "job {deletion_id} is eligible for explicit handoff policy migration {} -> {} (will re-run Workspace under policy v{} without skipping phases)",
+                    policy.policy_version, target_policy_version, target_policy_version
+                ),
+                confirmation_token: Some(token.clone()),
+                missing_evidence: Vec::new(),
+                next_steps: vec![format!(
+                    "holon agent delete {agent} --resolve migrate-handoff-policy --expected-incarnation {incarnation} --deletion-id {deletion_id} --reason \"<reason>\" --confirmation-token {token}"
+                )],
+            })
+        })
+    }
+
+    /// Explicitly migrate a paused pre-handoff Workspace deletion job from an
+    /// identifiable handoff policy version (`1`) to `2` after read-only
+    /// preflight confirmation (#5602).
+    pub(crate) fn migrate_handoff_policy(
+        &self,
+        identity: &AgentIdentityRecord,
+        incarnation: u64,
+        deletion_id: &str,
+        expected_from_policy_version: u32,
+        target_policy_version: u32,
+        reason: &str,
+        confirmation_token: &str,
+        operator: &str,
+    ) -> Result<(AgentDeletionJob, AgentDeletionAbandonCleanup)> {
+        ensure!(
+            identity.incarnation == incarnation
+                && !operator.trim().is_empty()
+                && !deletion_id.is_empty()
+                && !reason.trim().is_empty()
+                && !confirmation_token.trim().is_empty(),
+            "missing or mismatched migrate_handoff_policy scope (requires non-empty reason and preflight confirmation_token)"
+        );
+        ensure!(
+            expected_from_policy_version == LEGACY_DELETION_HANDOFF_POLICY_VERSION
+                && target_policy_version == CURRENT_DELETION_HANDOFF_POLICY_VERSION,
+            "migrate_handoff_policy only supports policy_version {} -> {}",
+            LEGACY_DELETION_HANDOFF_POLICY_VERSION,
+            CURRENT_DELETION_HANDOFF_POLICY_VERSION
+        );
+        let db = self.runtime_db();
+        let agent = &identity.agent_id;
+
+        db.transaction(|tx| {
+            let current_job = exact_job(tx, agent, deletion_id)?;
+
+            // Idempotent replay for the exact same migration decision while
+            // active (consumed, or Pending/Running/Completed).
+            if let Some(previous) = &current_job.policy_migration {
+                let receipt_active = previous.invalidated_at.is_none()
+                    && (previous.consumed_at.is_some()
+                        || current_job.status != AgentDeletionStatus::NeedsAttention);
+                if receipt_active {
+                    if previous.incarnation == incarnation
+                        && previous.from_policy_version == expected_from_policy_version
+                        && previous.to_policy_version == target_policy_version
+                        && previous.evidence_sha256 == confirmation_token
+                    {
+                        return Ok((current_job.clone(), cleanup_summary(tx, &current_job)?));
+                    }
+                    bail!(
+                        "conflicting previous policy migration decision recorded for job {}",
+                        current_job.deletion_id
+                    );
+                }
+            }
+
+            let current_identity = fenced_identity_tx(tx, agent, incarnation)?;
+            ensure!(
+                current_identity == *identity,
+                "identity changed during policy migration"
+            );
+            ensure!(
+                current_identity.status == AgentRegistryStatus::Deleting
+                    && current_job.mode != AgentDeletionMode::CleanupRepair
+                    && current_job.completed_at.is_none()
+                    && current_job.status == AgentDeletionStatus::NeedsAttention
+                    && current_job.phase == AgentDeletionPhase::Workspace,
+                "migrate_handoff_policy requires an incomplete Deleting non-repair job parked in needs_attention at phase Workspace"
+            );
+
+            let Some(policy) = policy_tx(tx, &current_job)? else {
+                bail!(
+                    "unversioned_policy: job {} has no identifiable deletion_handoffs policy version; refusing migration",
+                    current_job.deletion_id
+                );
+            };
+            ensure!(
+                policy.incarnation == incarnation,
+                "policy_incarnation_mismatch: deletion_handoffs incarnation {} does not match {incarnation}",
+                policy.incarnation
+            );
+            ensure!(
+                !policy.handed_off && !policy.completed,
+                "already_handed_off: job {} has already completed Workspace handoff; refusing migration",
+                current_job.deletion_id
+            );
+            ensure!(
+                policy.policy_version == expected_from_policy_version,
+                "policy_version_mismatch: job {} has policy_version {}, expected {}",
+                current_job.deletion_id,
+                policy.policy_version,
+                expected_from_policy_version
+            );
+            ensure!(
+                proof_tx(tx, agent)?
+                    .is_some_and(|p| p.incarnation == incarnation && p.settled && !p.purged),
+                "missing_settlement_evidence: missing current execution settlement proof for incarnation {incarnation}"
+            );
+            assert_execution_settled_tx(tx, agent)?;
+
+            let plan = plan_handoff_tx(tx, &current_identity, &current_job, None, None).map_err(
+                |error| {
+                    anyhow::anyhow!(
+                        "handoff_evidence_unresolved: policy migration preflight failed for job {} ({error:#})",
+                        current_job.deletion_id
+                    )
+                },
+            )?;
+            ensure!(
+                !is_reverify_5597_recovery_candidate(&current_job, &plan),
+                "use_reverify_workspace_5597: job {} belongs to the #5597 legacy released_at recovery flow; use reverify-workspace instead of policy migration",
+                current_job.deletion_id
+            );
+
+            let stop = current_job.updated_at;
+            let live_digest = policy_migration_evidence_digest(
+                &current_identity,
+                &current_job,
+                stop,
+                expected_from_policy_version,
+                target_policy_version,
+                &plan,
+            )?;
+            ensure!(
+                live_digest == confirmation_token,
+                "migration_evidence_changed: workspace or job evidence changed since read-only preflight; re-run preflight before confirming migration"
+            );
+
+            let now = Utc::now();
+            let updated_handoff = tx.execute(
+                "UPDATE deletion_handoffs
+                 SET policy_version = ?2,
+                     previous_policy_version = ?3,
+                     migrated_at = ?4,
+                     migrated_by = ?5,
+                     migration_reason = ?6,
+                     identity_status = 'pending',
+                     identity_phase = 'workspace',
+                     identity_blocker = NULL
+                 WHERE deletion_id = ?1
+                   AND agent_id = ?7
+                   AND incarnation = ?8
+                   AND policy_version = ?3
+                   AND handed_off_at IS NULL
+                   AND completed_at IS NULL",
+                params![
+                    deletion_id,
+                    target_policy_version,
+                    expected_from_policy_version,
+                    timestamp(now),
+                    operator.trim(),
+                    reason.trim(),
+                    agent,
+                    incarnation,
+                ],
+            )?;
+            ensure!(
+                updated_handoff == 1,
+                "migration_handoff_state_changed: deletion_handoffs row changed before migration commit"
+            );
+
+            let decision = DeletionPolicyMigrationDecision {
+                incarnation,
+                from_policy_version: expected_from_policy_version,
+                to_policy_version: target_policy_version,
+                operator: operator.trim().to_owned(),
+                reason: reason.trim().to_owned(),
+                stopped_at: stop,
+                migrated_at: now,
+                evidence_sha256: live_digest,
+                consumed_at: None,
+                invalidated_at: None,
+            };
+
+            let mut next = current_job.clone();
+            next.policy_migration = Some(decision.clone());
+            next.workspace_conflict = None;
+            next.status = AgentDeletionStatus::Pending;
+            // Never skip Workspace; re-run Workspace handoff under the migrated policy.
+            next.phase = AgentDeletionPhase::Workspace;
+            next.failure_kind = None;
+            next.required_input = None;
+            next.last_error = None;
+            next.next_attempt_at = None;
+            next.updated_at = now;
+            checkpoint_job_tx(tx, &next)?;
+
+            append_audit_event_tx(
+                tx,
+                None,
+                &AuditEvent::legacy(
+                    "agent_deletion_policy_migrated",
+                    json!({
+                        "operator": decision.operator,
+                        "reason": decision.reason,
+                        "agent_id": agent,
+                        "incarnation": incarnation,
+                        "deletion_id": deletion_id,
+                        "from_policy_version": expected_from_policy_version,
+                        "to_policy_version": target_policy_version,
+                        "evidence_sha256": decision.evidence_sha256,
+                        "migrated_at": now,
+                        "attempts_preserved": next.attempts,
+                        "git_mutated": false,
+                        "disk_mutated": false,
+                    }),
+                ),
+            )?;
+            record_force_delete_recovery_decision_tx(
+                tx,
+                deletion_id,
+                &next,
+                ForceDeleteRecoveryDecisionSummary {
+                    decision: "migrate_handoff_policy".into(),
+                    operator: decision.operator.clone(),
+                    decided_at: now,
+                    execution_root_id: None,
+                },
+            )?;
+            Ok((next, cleanup_summary(tx, &current_job)?))
+        })
+    }
+}
+
+fn is_reverify_5597_recovery_candidate(
+    job: &AgentDeletionJob,
+    plan: &super::handoff::HandoffPlan,
+) -> bool {
+    if plan.legacy_released_at_occupancy_ids.is_empty() {
+        return false;
+    }
+    let legacy_retry_exhausted = job.failure_kind
+        == Some(AgentDeletionFailureKind::RetryBudgetExhausted)
+        && job.required_input == Some(AgentDeletionRequiredInput::AbandonDecision)
+        && job
+            .last_error
+            .as_deref()
+            .is_some_and(|err| err.contains("inconsistent workspace occupancy"));
+    let occupancy_conflict = job.failure_kind == Some(AgentDeletionFailureKind::TerminalInvariant)
+        && job.required_input == Some(AgentDeletionRequiredInput::OwnershipResolution)
+        && job.workspace_conflict.as_ref().is_some_and(|c| {
+            matches!(
+                c.conflict_type.as_str(),
+                "workspace_occupancy_conflict" | "workspace_reverify_evidence_changed"
+            )
+        });
+    legacy_retry_exhausted || occupancy_conflict
 }

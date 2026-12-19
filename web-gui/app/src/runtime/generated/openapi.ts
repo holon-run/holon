@@ -1130,13 +1130,13 @@ export interface paths {
         };
         /**
          * List deletion resources
-         * @description Authenticated operator only. Lists unresolved resources after identity completion. Supply both original deletion_id and incarnation for history, including settled roots.
+         * @description Authenticated operator only. Lists unresolved resources after identity completion by default. Supply both original deletion_id and incarnation for history, including settled roots. Pass include_incomplete=true to include handed-off records before identity completion read-only (disposal remains forbidden until identity completion), and optional execution_root_id to filter one resource.
          */
         get: operations["listDeletionResources"];
         put?: never;
         /**
          * Retry one retained root
-         * @description Authenticated operator only. Accept one versioned retry for a retryable retained root. Never forces removal or reopens identity deletion.
+         * @description Authenticated operator only. Accept one versioned retry for an eligible retryable retained root after identity completion. Never forces removal or reopens identity deletion.
          */
         post: operations["retryDeletionResource"];
         delete?: never;
@@ -1154,7 +1154,7 @@ export interface paths {
         };
         /**
          * Get durable agent deletion record
-         * @description Read a durable deletion record by deletion_id, including its agent_force_delete_requested audit, linked terminal status, recovery decisions, and resource counts. Survives AgentHome removal, runtime-history GC, and same-ID reincarnation.
+         * @description Read a durable deletion record by deletion_id, including its agent_force_delete_requested audit, handoff policy/migration metadata, linked terminal status, recovery decisions, and resource counts. Survives AgentHome removal, runtime-history GC, and same-ID reincarnation.
          */
         get: operations["getAgentDeletionRecord"];
         put?: never;
@@ -1529,6 +1529,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/deletion/migrate-policy-preflight": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Preflight deletion handoff policy migration
+         * @description Read-only preflight for explicitly migrating a paused pre-handoff Workspace deletion job from an identifiable policy_version (1) to 2 without skipping Workspace or bypassing #5597 reverify-workspace.
+         */
+        get: operations["preflightDeletionPolicyMigration"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/deletion/resolve": {
         parameters: {
             query?: never;
@@ -1540,7 +1560,7 @@ export interface paths {
         put?: never;
         /**
          * Resolve stopped agent deletion
-         * @description Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Reverify-workspace re-verifies a stopped Workspace occupancy conflict or legacy released_at format false-positive on the original job against current evidence without skipping phases or resetting the retry budget. Retry-archive retries a failed archive phase without changing the archive destination.
+         * @description Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Reverify-workspace re-verifies a stopped Workspace occupancy conflict or legacy released_at format false-positive on the original job against current evidence without skipping phases or resetting the retry budget. Migrate-handoff-policy explicitly migrates a paused pre-handoff Workspace job from policy_version 1 to 2 after read-only preflight confirmation. Retry-archive retries a failed archive phase without changing the archive destination.
          */
         post: operations["resolveAgentDeletion"];
         delete?: never;
@@ -4420,6 +4440,31 @@ export interface components {
                     next_attempt_at?: string | null;
                     /** @enum {string} */
                     phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /**
+                     * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                     *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                     *      Bound strictly to the original job, incarnation, policy versions, and live
+                     *      evidence digest from read-only preflight; never skips Workspace.
+                     */
+                    policy_migration?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        evidence_sha256: string;
+                        /** Format: uint32 */
+                        from_policy_version: number;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        migrated_at: string;
+                        operator: string;
+                        reason: string;
+                        /** Format: date-time */
+                        stopped_at: string;
+                        /** Format: uint32 */
+                        to_policy_version: number;
+                    } | null;
                     requested_by: string;
                     /** @description Explicit operator input required to continue a stopped job. */
                     required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -4635,6 +4680,31 @@ export interface components {
                 next_attempt_at?: string | null;
                 /** @enum {string} */
                 phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /**
+                 * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                 *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                 *      Bound strictly to the original job, incarnation, policy versions, and live
+                 *      evidence digest from read-only preflight; never skips Workspace.
+                 */
+                policy_migration?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    evidence_sha256: string;
+                    /** Format: uint32 */
+                    from_policy_version: number;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    migrated_at: string;
+                    operator: string;
+                    reason: string;
+                    /** Format: date-time */
+                    stopped_at: string;
+                    /** Format: uint32 */
+                    to_policy_version: number;
+                } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
                 required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -4787,6 +4857,9 @@ export interface components {
                     /** Format: uint64 */
                     target_incarnation: number;
                 } | null;
+                /** Format: date-time */
+                handed_off_at?: string | null;
+                identity_blocker?: string | null;
                 /** Format: uint64 */
                 incarnation: number;
                 job?: {
@@ -4886,6 +4959,31 @@ export interface components {
                     next_attempt_at?: string | null;
                     /** @enum {string} */
                     phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /**
+                     * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                     *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                     *      Bound strictly to the original job, incarnation, policy versions, and live
+                     *      evidence digest from read-only preflight; never skips Workspace.
+                     */
+                    policy_migration?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        evidence_sha256: string;
+                        /** Format: uint32 */
+                        from_policy_version: number;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        migrated_at: string;
+                        operator: string;
+                        reason: string;
+                        /** Format: date-time */
+                        stopped_at: string;
+                        /** Format: uint32 */
+                        to_policy_version: number;
+                    } | null;
                     requested_by: string;
                     /** @description Explicit operator input required to continue a stopped job. */
                     required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -4970,6 +5068,19 @@ export interface components {
                 } | null;
                 /** @enum {string} */
                 phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /** @description Durable audit summary of an explicit handoff policy migration (#5602). */
+                policy_migration?: {
+                    /** Format: uint32 */
+                    from_policy_version: number;
+                    /** Format: date-time */
+                    migrated_at: string;
+                    migrated_by: string;
+                    reason: string;
+                    /** Format: uint32 */
+                    to_policy_version: number;
+                } | null;
+                /** Format: uint32 */
+                policy_version?: number | null;
                 /** @default [] */
                 recovery_decisions: {
                     /** Format: date-time */
@@ -5135,6 +5246,31 @@ export interface components {
                 next_attempt_at?: string | null;
                 /** @enum {string} */
                 phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /**
+                 * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                 *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                 *      Bound strictly to the original job, incarnation, policy versions, and live
+                 *      evidence digest from read-only preflight; never skips Workspace.
+                 */
+                policy_migration?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    evidence_sha256: string;
+                    /** Format: uint32 */
+                    from_policy_version: number;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    migrated_at: string;
+                    operator: string;
+                    reason: string;
+                    /** Format: date-time */
+                    stopped_at: string;
+                    /** Format: uint32 */
+                    to_policy_version: number;
+                } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
                 required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -5347,6 +5483,31 @@ export interface components {
                 next_attempt_at?: string | null;
                 /** @enum {string} */
                 phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /**
+                 * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                 *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                 *      Bound strictly to the original job, incarnation, policy versions, and live
+                 *      evidence digest from read-only preflight; never skips Workspace.
+                 */
+                policy_migration?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    evidence_sha256: string;
+                    /** Format: uint32 */
+                    from_policy_version: number;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    migrated_at: string;
+                    operator: string;
+                    reason: string;
+                    /** Format: date-time */
+                    stopped_at: string;
+                    /** Format: uint32 */
+                    to_policy_version: number;
+                } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
                 required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -5567,6 +5728,31 @@ export interface components {
                 next_attempt_at?: string | null;
                 /** @enum {string} */
                 phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /**
+                 * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                 *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                 *      Bound strictly to the original job, incarnation, policy versions, and live
+                 *      evidence digest from read-only preflight; never skips Workspace.
+                 */
+                policy_migration?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    evidence_sha256: string;
+                    /** Format: uint32 */
+                    from_policy_version: number;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    migrated_at: string;
+                    operator: string;
+                    reason: string;
+                    /** Format: date-time */
+                    stopped_at: string;
+                    /** Format: uint32 */
+                    to_policy_version: number;
+                } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
                 required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -5940,6 +6126,31 @@ export interface components {
                 next_attempt_at?: string | null;
                 /** @enum {string} */
                 phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                /**
+                 * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                 *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                 *      Bound strictly to the original job, incarnation, policy versions, and live
+                 *      evidence digest from read-only preflight; never skips Workspace.
+                 */
+                policy_migration?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    evidence_sha256: string;
+                    /** Format: uint32 */
+                    from_policy_version: number;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    /** Format: date-time */
+                    migrated_at: string;
+                    operator: string;
+                    reason: string;
+                    /** Format: date-time */
+                    stopped_at: string;
+                    /** Format: uint32 */
+                    to_policy_version: number;
+                } | null;
                 requested_by: string;
                 /** @description Explicit operator input required to continue a stopped job. */
                 required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -10644,11 +10855,51 @@ export interface components {
             /** @description Required explicit reason when executing `force` delete. */
             reason?: string | null;
         };
+        /** DeletionPolicyMigrationPreflightResponse */
+        DeletionPolicyMigrationPreflightResponse: {
+            ok: boolean;
+            /**
+             * @description Structured read-only preflight result for explicit deletion handoff policy
+             *      migration (`policy_version 1 -> 2`) on a paused pre-handoff Workspace job
+             *      (#5602). Performs zero writes, wakes, or runtime loads.
+             */
+            preflight: {
+                agent_id: string;
+                confirmation_token?: string | null;
+                /** Format: uint32 */
+                current_policy_version?: number | null;
+                deletion_id: string;
+                eligible: boolean;
+                handed_off: boolean;
+                /** @enum {string} */
+                identity_status: "active" | "deleting" | "deleted";
+                /** Format: uint64 */
+                incarnation: number;
+                /** @enum {string} */
+                job_phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                job_status: ("pending" | "running" | "retryable_failed" | "completed") | "needs_attention" | "abandoned";
+                message: string;
+                missing_evidence?: string[];
+                next_steps?: string[];
+                reason_code: string;
+                /** Format: uint32 */
+                target_policy_version: number;
+            };
+        };
         /** Array_of_DeletionResource */
         DeletionResources: {
+            agent_id?: string | null;
             attempt_id?: string | null;
             deletion_id: string;
+            /** @default false */
+            disposal_allowed: boolean;
+            evidence_basis?: string | null;
             execution_root_id: string;
+            identity_blocker?: string | null;
+            /** @default false */
+            identity_completed: boolean;
+            identity_phase?: string | null;
+            identity_status?: string | null;
             /** Format: uint64 */
             incarnation: number;
             next_step: string;
@@ -10977,6 +11228,31 @@ export interface components {
                     next_attempt_at?: string | null;
                     /** @enum {string} */
                     phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /**
+                     * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                     *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                     *      Bound strictly to the original job, incarnation, policy versions, and live
+                     *      evidence digest from read-only preflight; never skips Workspace.
+                     */
+                    policy_migration?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        evidence_sha256: string;
+                        /** Format: uint32 */
+                        from_policy_version: number;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        migrated_at: string;
+                        operator: string;
+                        reason: string;
+                        /** Format: date-time */
+                        stopped_at: string;
+                        /** Format: uint32 */
+                        to_policy_version: number;
+                    } | null;
                     requested_by: string;
                     /** @description Explicit operator input required to continue a stopped job. */
                     required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -13350,6 +13626,31 @@ export interface components {
                     next_attempt_at?: string | null;
                     /** @enum {string} */
                     phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
+                    /**
+                     * @description Durable receipt for explicitly migrating a paused pre-handoff Workspace
+                     *      deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+                     *      Bound strictly to the original job, incarnation, policy versions, and live
+                     *      evidence digest from read-only preflight; never skips Workspace.
+                     */
+                    policy_migration?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        evidence_sha256: string;
+                        /** Format: uint32 */
+                        from_policy_version: number;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        /** Format: date-time */
+                        migrated_at: string;
+                        operator: string;
+                        reason: string;
+                        /** Format: date-time */
+                        stopped_at: string;
+                        /** Format: uint32 */
+                        to_policy_version: number;
+                    } | null;
                     requested_by: string;
                     /** @description Explicit operator input required to continue a stopped job. */
                     required_input?: ("ownership_resolution" | "abandon_decision" | "unclassified") | null;
@@ -13826,6 +14127,18 @@ export interface components {
                     deletion_id: string;
                     /** Format: uint64 */
                     incarnation: number;
+                };
+            } | {
+                migrate_handoff_policy: {
+                    confirmation_token: string;
+                    deletion_id: string;
+                    /** Format: uint32 */
+                    expected_from_policy_version: number;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    reason: string;
+                    /** Format: uint32 */
+                    target_policy_version: number;
                 };
             };
         };
@@ -18501,6 +18814,8 @@ export interface operations {
             query?: {
                 deletion_id?: string;
                 incarnation?: number;
+                include_incomplete?: boolean;
+                execution_root_id?: string;
             };
             header?: never;
             path?: never;
@@ -19434,6 +19749,54 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentDeletionStatusResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    preflightDeletionPolicyMigration: {
+        parameters: {
+            query: {
+                /** @description Exact target identity incarnation to check against durable runtime state. */
+                expected_incarnation: number;
+                /** @description Original paused pre-handoff deletion job ID. */
+                deletion_id: string;
+                /** @description Target handoff policy version (defaults to 2). */
+                target_policy_version?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletionPolicyMigrationPreflightResponse"];
                 };
             };
             /** @description Client error JSON response. */

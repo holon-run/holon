@@ -44,53 +44,235 @@ fn retryable(reason: Option<&str>) -> bool {
     )
 }
 
+fn outcome_evidence_basis(status: &str, reason: Option<&str>) -> &'static str {
+    match (status, reason) {
+        ("removed", _) => "worktree_removed_and_archived",
+        ("resolved_elsewhere", _) => "root_already_removed_and_double_absent",
+        ("retained", Some("dirty")) => "worktree_has_uncommitted_or_untracked_changes",
+        ("retained", Some("locked")) => "worktree_is_git_locked",
+        ("retained", Some("shared")) => "worktree_shared_with_other_holders_or_intent",
+        ("retained", Some("in_use")) => "worktree_currently_occupied_or_leased",
+        ("retained", Some("task_retained")) => "task_retained_for_review",
+        ("retained", Some("timeout")) => "git_inspection_timed_out_before_removal_intent",
+        ("retained", Some("git_failed")) => "git_inspection_failed_before_removal_intent",
+        ("retained", Some("workspace_unknown")) => "workspace_entry_missing",
+        ("retained", Some("path_missing")) => "checkout_path_absent_on_disk",
+        ("retained", Some("generation_unproven")) => "checkout_generation_mismatch_or_unproven",
+        ("retained", Some("ownership_unproven")) => "original_ownership_or_generation_unproven",
+        ("retained", Some("registration_missing")) => "associated_without_root_registration",
+        ("retained", Some("registration_changed")) => "registration_or_path_changed_since_handoff",
+        ("retained", Some("registration_unreadable")) => "root_registration_unreadable",
+        ("retained", Some("existing_intent")) => "existing_worktree_removal_intent",
+        ("retained", Some("removal_unconfirmed")) => {
+            "git_removal_outcome_unconfirmed_manual_verification_required"
+        }
+        ("retained", Some(r)) if r == handoff::REGISTRATION_CONFLICT_RETAINED_REASON => {
+            "registration_conflict_isolated_by_operator"
+        }
+        ("retained", _) => "retained_for_independent_inspection",
+        _ => "pending_post_completion_reclaim",
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DeletionResourcesFilter<'a> {
+    pub original: Option<(&'a str, u64)>,
+    pub include_incomplete: bool,
+    pub execution_root_id: Option<&'a str>,
+}
+
 impl RuntimeHost {
     pub fn operator_deletion_resources(
         &self,
         original: Option<(&str, u64)>,
     ) -> Result<Vec<DeletionResource>> {
-        self.runtime_db().with_read(|db|{
-            let mut query=db.prepare(
-                "SELECT deletion_id,incarnation,execution_root_id,status,reason,version,attempt_id,updated_at
-                 FROM deletion_resources JOIN deletion_handoffs USING(deletion_id,incarnation)
-                 WHERE completed_at IS NOT NULL AND ((?1 IS NULL AND status IN ('pending','checking','retained'))
-                    OR (deletion_id=?1 AND incarnation=?2))
-                 ORDER BY deletion_id,incarnation,execution_root_id")?;
-            let rows=query.query_map(params![original.map(|x|x.0),original.map(|x|x.1)],|r|{
-                let status:String=r.get(3)?;
-                let reason:Option<String>=r.get(4)?;
-                let retryable=status=="retained" && retryable(reason.as_deref());
-                let next_step=match status.as_str(){
-                    "retained" if retryable=>"resolve the blocker and explicitly retry this version",
-                    "retained" if reason.as_deref()==Some("task_retained")=>"use the owning task's review workflow",
-                    "retained" if reason.as_deref()==Some(handoff::REGISTRATION_CONFLICT_RETAINED_REASON)=>
-                        "registration conflict preserved untouched (no Git or disk mutation); inspect registration and checkout read-only before manual cleanup",
-                    "retained"=>"inspect independently; do not infer ownership from the path",
-                    "pending"|"checking"=>"wait for this attempt",
-                    _=>"none",
-                }.to_owned();
-                Ok(DeletionResource{deletion_id:r.get(0)?,incarnation:r.get(1)?,execution_root_id:r.get(2)?,
-                    status,reason,version:r.get(5)?,attempt_id:r.get(6)?,updated_at:r.get(7)?,retryable,next_step})
-            })?;
+        self.operator_deletion_resources_filtered(&DeletionResourcesFilter {
+            original,
+            include_incomplete: false,
+            execution_root_id: None,
+        })
+    }
+
+    pub fn operator_deletion_resources_filtered(
+        &self,
+        filter: &DeletionResourcesFilter<'_>,
+    ) -> Result<Vec<DeletionResource>> {
+        self.runtime_db().with_read(|db| {
+            let mut query = db.prepare(
+                "SELECT r.deletion_id,
+                        r.incarnation,
+                        r.execution_root_id,
+                        r.status,
+                        r.reason,
+                        r.version,
+                        r.attempt_id,
+                        r.updated_at,
+                        r.evidence_basis,
+                        (r.registration_hash IS NOT NULL
+                         AND r.generation_token IS NOT NULL
+                         AND r.intent_at IS NULL) AS has_retry_evidence,
+                        h.agent_id,
+                        h.completed_at IS NOT NULL AS identity_completed,
+                        COALESCE(
+                            j.status,
+                            h.identity_status,
+                            CASE WHEN h.completed_at IS NOT NULL THEN 'completed' ELSE 'unknown' END
+                        ) AS identity_status,
+                        COALESCE(
+                            j.phase,
+                            h.identity_phase,
+                            CASE WHEN h.completed_at IS NOT NULL THEN 'finalize' ELSE NULL END
+                        ) AS identity_phase,
+                        COALESCE(
+                            CASE WHEN j.deletion_id IS NOT NULL AND json_valid(j.payload_json)
+                                 THEN json_extract(j.payload_json, '$.last_error')
+                                 ELSE NULL END,
+                            h.identity_blocker
+                        ) AS identity_blocker
+                 FROM deletion_resources r
+                 JOIN deletion_handoffs h USING(deletion_id, incarnation)
+                 LEFT JOIN agent_deletion_jobs j
+                   ON j.agent_id = h.agent_id AND j.deletion_id = h.deletion_id
+                 WHERE h.handed_off_at IS NOT NULL
+                   AND (?3 = 1 OR h.completed_at IS NOT NULL)
+                   AND ((?1 IS NULL AND r.status IN ('pending','checking','retained'))
+                        OR (r.deletion_id = ?1 AND r.incarnation = ?2))
+                   AND (?4 IS NULL OR r.execution_root_id = ?4)
+                 ORDER BY r.deletion_id, r.incarnation, r.execution_root_id",
+            )?;
+            let rows = query.query_map(
+                params![
+                    filter.original.map(|x| x.0),
+                    filter.original.map(|x| x.1),
+                    i64::from(filter.include_incomplete),
+                    filter.execution_root_id,
+                ],
+                |r| {
+                    let status: String = r.get(3)?;
+                    let reason: Option<String> = r.get(4)?;
+                    let stored_basis: Option<String> = r.get(8)?;
+                    let has_retry_evidence: bool = r.get(9)?;
+                    let agent_id: String = r.get(10)?;
+                    let identity_completed: bool = r.get(11)?;
+                    let identity_status: Option<String> = r.get(12)?;
+                    let identity_phase: Option<String> = r.get(13)?;
+                    let identity_blocker: Option<String> = r.get(14)?;
+                    let retryable = identity_completed
+                        && status == "retained"
+                        && has_retry_evidence
+                        && retryable(reason.as_deref());
+                    let disposal_allowed = retryable;
+                    let evidence_basis = stored_basis
+                        .or_else(|| Some(outcome_evidence_basis(&status, reason.as_deref()).to_owned()));
+                    let next_step = if !identity_completed {
+                        "wait for identity deletion to complete before resource disposal"
+                    } else {
+                        match status.as_str() {
+                            "retained" if retryable => {
+                                "resolve the blocker and explicitly retry this version"
+                            }
+                            "retained" if reason.as_deref() == Some("task_retained") => {
+                                "use the owning task's review workflow"
+                            }
+                            "retained"
+                                if reason.as_deref()
+                                    == Some(handoff::REGISTRATION_CONFLICT_RETAINED_REASON) =>
+                            {
+                                "registration conflict preserved untouched (no Git or disk mutation); inspect registration and checkout read-only before manual cleanup"
+                            }
+                            "retained" if reason.as_deref() == Some("removal_unconfirmed") => {
+                                "Git removal outcome was unconfirmed; inspect checkout and `git worktree list --porcelain` read-only before manual cleanup (never blindly replay remove)"
+                            }
+                            "retained" => {
+                                "inspect independently; do not infer ownership from the path"
+                            }
+                            "pending" | "checking" => "wait for this attempt",
+                            _ => "none",
+                        }
+                    }
+                    .to_owned();
+                    Ok(DeletionResource {
+                        deletion_id: r.get(0)?,
+                        incarnation: r.get(1)?,
+                        execution_root_id: r.get(2)?,
+                        status,
+                        reason,
+                        version: r.get(5)?,
+                        attempt_id: r.get(6)?,
+                        updated_at: r.get(7)?,
+                        retryable,
+                        next_step,
+                        agent_id: Some(agent_id),
+                        identity_status,
+                        identity_phase,
+                        identity_blocker,
+                        identity_completed,
+                        evidence_basis,
+                        disposal_allowed,
+                    })
+                },
+            )?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 
     pub fn retry_deletion_resource(&self, request: &RetryDeletionResource) -> Result<bool> {
-        let accepted=self.runtime_db().transaction(|tx|{
-            let key=params![request.deletion_id,request.incarnation,request.execution_root_id,request.expected_version];
-            let reason=tx.query_row(
-                "SELECT reason FROM deletion_resources JOIN deletion_handoffs USING(deletion_id,incarnation)
-                 WHERE deletion_id=?1 AND incarnation=?2 AND execution_root_id=?3 AND version=?4
-                     AND status='retained' AND policy_version=1 AND completed_at IS NOT NULL",
-                key,|r|r.get::<_,String>(0)).optional()?;
-            if !retryable(reason.as_deref()) {return Ok(false)}
+        let accepted = self.runtime_db().transaction(|tx| {
+            let key = params![
+                request.deletion_id,
+                request.incarnation,
+                request.execution_root_id,
+                request.expected_version
+            ];
+            let candidate = tx
+                .query_row(
+                    "SELECT r.reason,
+                            (r.registration_hash IS NOT NULL
+                             AND r.generation_token IS NOT NULL
+                             AND r.intent_at IS NULL)
+                     FROM deletion_resources r
+                     JOIN deletion_handoffs h USING(deletion_id, incarnation)
+                     WHERE r.deletion_id = ?1
+                       AND r.incarnation = ?2
+                       AND r.execution_root_id = ?3
+                       AND r.version = ?4
+                       AND r.status = 'retained'
+                       AND h.policy_version IN (1, 2)
+                       AND h.completed_at IS NOT NULL",
+                    key,
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?)),
+                )
+                .optional()?;
+            let Some((reason, has_retry_evidence)) = candidate else {
+                return Ok(false);
+            };
+            if !has_retry_evidence || !retryable(reason.as_deref()) {
+                return Ok(false);
+            }
             Ok(tx.execute(
-                "UPDATE deletion_resources SET status='pending',reason=NULL,attempt_id=NULL,intent_at=NULL,
-                    updated_at=?5,version=version+1
-                 WHERE deletion_id=?1 AND incarnation=?2 AND execution_root_id=?3 AND version=?4 AND status='retained'",
-                params![request.deletion_id,request.incarnation,request.execution_root_id,request.expected_version,
-                    Utc::now().to_rfc3339()])?==1)
+                "UPDATE deletion_resources
+                 SET status = 'pending',
+                     reason = NULL,
+                     attempt_id = NULL,
+                     evidence_basis = 'operator_retry_requested',
+                     updated_at = ?5,
+                     version = version + 1
+                 WHERE deletion_id = ?1
+                   AND incarnation = ?2
+                   AND execution_root_id = ?3
+                   AND version = ?4
+                   AND status = 'retained'
+                   AND registration_hash IS NOT NULL
+                   AND generation_token IS NOT NULL
+                   AND intent_at IS NULL",
+                params![
+                    request.deletion_id,
+                    request.incarnation,
+                    request.execution_root_id,
+                    request.expected_version,
+                    Utc::now().to_rfc3339()
+                ],
+            )? == 1)
         })?;
         if accepted {
             self.dispatch_deletion_resources(Some(request.deletion_id.clone()));
@@ -128,20 +310,30 @@ impl RuntimeHost {
                 "SELECT d.deletion_id,h.agent_id,d.incarnation,d.execution_root_id,d.registration_hash,
                         d.generation_token,d.reason,d.version,d.attempt_id,d.intent_at IS NOT NULL
                  FROM deletion_resources d JOIN deletion_handoffs h USING(deletion_id,incarnation)
-                 WHERE h.completed_at IS NOT NULL AND h.policy_version=1
+                 WHERE h.completed_at IS NOT NULL AND h.policy_version IN (1, 2)
                    AND ((?1 IS NULL AND d.status IN ('pending','checking'))
                        OR (d.deletion_id=?1 AND d.status='pending'))
-                 ORDER BY d.deletion_id,d.execution_root_id")?;
-            let rows=query.query_map([deletion],|r|Ok(Attempt {
-                deletion:r.get(0)?,agent:r.get(1)?,incarnation:r.get(2)?,root:r.get(3)?,
-                registration:r.get(4)?,generation:r.get(5)?,reason:r.get(6)?,version:r.get(7)?,
-                attempt_id:r.get(8)?,intent:r.get(9)?,
-            }))?;
+                 ORDER BY d.deletion_id,d.execution_root_id",
+            )?;
+            let rows = query.query_map([deletion], |r| {
+                Ok(Attempt {
+                    deletion: r.get(0)?,
+                    agent: r.get(1)?,
+                    incarnation: r.get(2)?,
+                    root: r.get(3)?,
+                    registration: r.get(4)?,
+                    generation: r.get(5)?,
+                    reason: r.get(6)?,
+                    version: r.get(7)?,
+                    attempt_id: r.get(8)?,
+                    intent: r.get(9)?,
+                })
+            })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         for attempt in attempts {
             if let Err(error) = attempt.run(self) {
-                warn!(%error,"deletion resource checkpoint incomplete");
+                warn!(%error, "deletion resource checkpoint incomplete");
             }
         }
         Ok(())
@@ -156,13 +348,31 @@ impl Attempt {
             .attempt_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let claimed = host.runtime_db().transaction(|tx| Ok(tx.execute(
-            "UPDATE deletion_resources SET status='checking',version=version+1,attempt_id=?5,updated_at=?6,
-                 checking_owner=?7
-             WHERE deletion_id=?1 AND incarnation=?2 AND execution_root_id=?3 AND version=?4
-               AND (status='pending' OR (status='checking' AND attempt_id=?5 AND checking_owner IS NOT ?7))",
-            params![self.deletion,self.incarnation,self.root,self.version,id,Utc::now().to_rfc3339(),
-                host.inner.deletion_worker_epoch])?==1))?;
+        let claimed = host.runtime_db().transaction(|tx| {
+            Ok(tx.execute(
+                "UPDATE deletion_resources
+                 SET status = 'checking',
+                     version = version + 1,
+                     attempt_id = ?5,
+                     updated_at = ?6,
+                     checking_owner = ?7
+                 WHERE deletion_id = ?1
+                   AND incarnation = ?2
+                   AND execution_root_id = ?3
+                   AND version = ?4
+                   AND (status = 'pending'
+                        OR (status = 'checking' AND attempt_id = ?5 AND checking_owner IS NOT ?7))",
+                params![
+                    self.deletion,
+                    self.incarnation,
+                    self.root,
+                    self.version,
+                    id,
+                    Utc::now().to_rfc3339(),
+                    host.inner.deletion_worker_epoch
+                ],
+            )? == 1)
+        })?;
         if !claimed {
             return Ok(());
         }
@@ -176,16 +386,42 @@ impl Attempt {
             Ok(status) => (status, None),
             Err(reason) => ("retained", Some(reason)),
         };
+        let evidence_basis = outcome_evidence_basis(status, reason);
         host.runtime_db().transaction(|tx| {
-            ensure!(tx.execute(
-                "UPDATE deletion_resources SET status=?5,reason=?6,version=version+1,updated_at=?7,checking_owner=NULL,
-                    registration_hash=CASE WHEN ?5='retained' THEN registration_hash END,
-                    generation_token=CASE WHEN ?5='retained' THEN generation_token END
-                 WHERE deletion_id=?1 AND incarnation=?2 AND execution_root_id=?3
-                   AND attempt_id=?4 AND status='checking' AND checking_owner=?8",
-                params![self.deletion,self.incarnation,self.root,id,status,reason,Utc::now().to_rfc3339(),
-                    host.inner.deletion_worker_epoch])?==1,
-                "cleanup attempt changed");
+            ensure!(
+                tx.execute(
+                    "UPDATE deletion_resources
+                     SET status = ?5,
+                         reason = ?6,
+                         evidence_basis = COALESCE(
+                             CASE WHEN ?6 = 'ownership_unproven' THEN evidence_basis ELSE NULL END,
+                             ?9
+                         ),
+                         version = version + 1,
+                         updated_at = ?7,
+                         checking_owner = NULL,
+                         registration_hash = CASE WHEN ?5 = 'retained' THEN registration_hash END,
+                         generation_token = CASE WHEN ?5 = 'retained' THEN generation_token END
+                     WHERE deletion_id = ?1
+                       AND incarnation = ?2
+                       AND execution_root_id = ?3
+                       AND attempt_id = ?4
+                       AND status = 'checking'
+                       AND checking_owner = ?8",
+                    params![
+                        self.deletion,
+                        self.incarnation,
+                        self.root,
+                        id,
+                        status,
+                        reason,
+                        Utc::now().to_rfc3339(),
+                        host.inner.deletion_worker_epoch,
+                        evidence_basis,
+                    ]
+                )? == 1,
+                "cleanup attempt changed"
+            );
             Ok(())
         })
     }
@@ -235,6 +471,24 @@ impl Attempt {
         {
             return Err("task_retained");
         }
+        let path_reused_by_sibling = db
+            .with_read(|conn| {
+                let path = root.filesystem_path.to_str().unwrap_or_default();
+                Ok(conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM execution_root_entries
+                        WHERE execution_root_id != ?1
+                          AND removed_at IS NULL
+                          AND filesystem_path = ?2
+                    )",
+                    params![root.execution_root_id, path],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })
+            .map_err(|_| "registration_unreadable")?;
+        if path_reused_by_sibling {
+            return Err("registration_changed");
+        }
         roots
             .check_worktree_retirable(&root)
             .map_err(|_| "in_use")?;
@@ -273,13 +527,23 @@ impl Attempt {
                 .filesystem_path
                 .to_str()
                 .ok_or("registration_changed")?;
-            let result = evidence::run_git(
+            let git_outcome = evidence::run_git(
                 &workspace.workspace_anchor,
                 &["worktree", "remove", "--", path],
-            )
-            .map_err(git_error)?;
-            if !result.status.success() {
-                return Err("git_failed");
+            );
+            match git_outcome {
+                Ok(result) if result.status.success() => {}
+                Ok(_) | Err(_) => {
+                    // Git outcome is unknown or failed after `intent_at` was
+                    // committed. Verify disk + fresh Git absence first; never
+                    // blindly replay `git worktree remove` (#5602).
+                    if evidence::require_double_absent(&workspace, &root).is_ok() {
+                        evidence::archive_absent(db, &workspace, &root)
+                            .map_err(|_| "removal_unconfirmed")?;
+                        return Ok("removed");
+                    }
+                    return Err("removal_unconfirmed");
+                }
             }
         }
         // A pre-existing intent may only reconcile absence. Never replay remove.

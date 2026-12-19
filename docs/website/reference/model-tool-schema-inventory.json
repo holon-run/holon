@@ -1377,6 +1377,71 @@
                   ],
                   "type": "string"
                 },
+                "policy_migration": {
+                  "description": "Durable receipt for explicitly migrating a paused pre-handoff Workspace\n deletion job from an identifiable handoff policy version (v1) to v2 (#5602).\n Bound strictly to the original job, incarnation, policy versions, and live\n evidence digest from read-only preflight; never skips Workspace.",
+                  "properties": {
+                    "consumed_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "evidence_sha256": {
+                      "type": "string"
+                    },
+                    "from_policy_version": {
+                      "format": "uint32",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    "incarnation": {
+                      "format": "uint64",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    "invalidated_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "migrated_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "operator": {
+                      "type": "string"
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "stopped_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "to_policy_version": {
+                      "format": "uint32",
+                      "minimum": 0.0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "incarnation",
+                    "from_policy_version",
+                    "to_policy_version",
+                    "operator",
+                    "reason",
+                    "stopped_at",
+                    "migrated_at",
+                    "evidence_sha256"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "requested_by": {
                   "type": "string"
                 },
@@ -1963,6 +2028,71 @@
                         "finalize"
                       ],
                       "type": "string"
+                    },
+                    "policy_migration": {
+                      "description": "Durable receipt for explicitly migrating a paused pre-handoff Workspace\n deletion job from an identifiable handoff policy version (v1) to v2 (#5602).\n Bound strictly to the original job, incarnation, policy versions, and live\n evidence digest from read-only preflight; never skips Workspace.",
+                      "properties": {
+                        "consumed_at": {
+                          "format": "date-time",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "evidence_sha256": {
+                          "type": "string"
+                        },
+                        "from_policy_version": {
+                          "format": "uint32",
+                          "minimum": 0.0,
+                          "type": "integer"
+                        },
+                        "incarnation": {
+                          "format": "uint64",
+                          "minimum": 0.0,
+                          "type": "integer"
+                        },
+                        "invalidated_at": {
+                          "format": "date-time",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "migrated_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "operator": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "stopped_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "to_policy_version": {
+                          "format": "uint32",
+                          "minimum": 0.0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "incarnation",
+                        "from_policy_version",
+                        "to_policy_version",
+                        "operator",
+                        "reason",
+                        "stopped_at",
+                        "migrated_at",
+                        "evidence_sha256"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
                     },
                     "requested_by": {
                       "type": "string"

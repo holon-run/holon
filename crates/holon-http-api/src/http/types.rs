@@ -7,9 +7,10 @@ pub use holon_client::wire::{
     ClearAgentModelRequest, ClearAgentTimezoneRequest, ControlPromptAttachment,
     ControlPromptFileAttachment, ControlPromptImageAttachment, ControlPromptRequest,
     ControlRequest, CreateAgentRequest, CreateTimerRequest, DebugPromptRequest, DeleteAgentRequest,
-    DetachWorkspaceRequest, ExitWorkspaceRequest, ForceDeletePreviewResponse, PromoteAgentRequest,
-    PromoteAgentResponse, RenameAgentRequest, RepairWorkspaceRequest, ResolveAgentDeletionRequest,
-    SetAgentModelRequest, SetAgentTimezoneRequest, TaskInputRequest, TaskStopRequest,
+    DeletionPolicyMigrationPreflightResponse, DetachWorkspaceRequest, ExitWorkspaceRequest,
+    ForceDeletePreviewResponse, PromoteAgentRequest, PromoteAgentResponse, RenameAgentRequest,
+    RepairWorkspaceRequest, ResolveAgentDeletionRequest, SetAgentModelRequest,
+    SetAgentTimezoneRequest, TaskInputRequest, TaskStopRequest,
 };
 
 use super::*;

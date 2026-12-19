@@ -458,6 +458,9 @@ pub enum DeletionResolveDecision {
     /// Re-verify a stopped Workspace occupancy conflict / legacy occupancy timestamp
     /// false-positive on the original job without skipping phases or resetting budget.
     ReverifyWorkspace,
+    /// Explicitly migrate a paused pre-handoff Workspace job from policy v1 to v2
+    /// after read-only preflight confirmation (--dry-run, then --reason + --confirmation-token).
+    MigrateHandoffPolicy,
     /// Retry a failed Archive phase on the original job without changing its destination.
     RetryArchive,
 }
@@ -2354,10 +2357,11 @@ pub enum AgentCommands {
         #[arg(short = 'y', long)]
         yes: bool,
         /// Run a read-only preview without writing, fencing, or waking the target
-        /// (safe cleanup preflight by default; force-delete impact preview with --force)
+        /// (safe cleanup preflight by default; force-delete impact preview with --force;
+        /// policy-migration preflight with --resolve migrate-handoff-policy)
         #[arg(
             long,
-            conflicts_with_all = ["resolve", "wait", "timeout"]
+            conflicts_with_all = ["wait", "timeout"]
         )]
         dry_run: bool,
         /// Explicitly force-delete a currently supervised private ephemeral child via
@@ -2366,24 +2370,30 @@ pub enum AgentCommands {
         /// agent_force_delete_requested audit record. Refuses active runs/commands.
         #[arg(long, conflicts_with = "resolve")]
         force: bool,
-        /// Explicit reason required when executing --force delete
-        #[arg(long, value_name = "REASON", requires = "force")]
+        /// Explicit reason required when executing --force delete or --resolve migrate-handoff-policy
+        #[arg(long, value_name = "REASON")]
         reason: Option<String>,
-        /// Optional preview-scope binding token from `--force --dry-run`; rejects
-        /// submission if descendants or pending cancellation impact widened since preview
-        #[arg(long, value_name = "TOKEN", requires = "force")]
+        /// Preview-scope binding token from `--force --dry-run` or `--resolve migrate-handoff-policy --dry-run`
+        #[arg(long, value_name = "TOKEN")]
         confirmation_token: Option<String>,
+        /// Source handoff policy version expected for --resolve migrate-handoff-policy (default: 1)
+        #[arg(long, value_name = "V", requires = "resolve")]
+        from_policy_version: Option<u32>,
+        /// Target handoff policy version for --resolve migrate-handoff-policy (default: 2)
+        #[arg(long, value_name = "V", requires = "resolve")]
+        target_policy_version: Option<u32>,
         /// Opt out of default deliverable archival for --force delete
         #[arg(long, requires = "force", conflicts_with = "archive")]
         no_archive: bool,
         /// Target incarnation for safe cleanup, --force delete (required in non-interactive
-        /// mode), or --resolve resume-workspace / retain-conflicting-root / reverify-workspace / retry-archive
+        /// mode), or --resolve resume-workspace / retain-conflicting-root / reverify-workspace / migrate-handoff-policy / retry-archive
         #[arg(
             long,
             value_name = "N",
             required_if_eq("resolve", "resume-workspace"),
             required_if_eq("resolve", "retain-conflicting-root"),
             required_if_eq("resolve", "reverify-workspace"),
+            required_if_eq("resolve", "migrate-handoff-policy"),
             required_if_eq("resolve", "retry-archive")
         )]
         expected_incarnation: Option<u64>,
@@ -2402,13 +2412,14 @@ pub enum AgentCommands {
         /// Explicitly resolve a stopped deletion instead of starting a new one
         #[arg(long, value_enum, value_name = "DECISION")]
         resolve: Option<DeletionResolveDecision>,
-        /// Original deletion job for --resolve resume-workspace, retain-conflicting-root, reverify-workspace, or retry-archive.
+        /// Original deletion job for --resolve resume-workspace, retain-conflicting-root, reverify-workspace, migrate-handoff-policy, or retry-archive.
         #[arg(
             long,
             requires = "resolve",
             required_if_eq("resolve", "resume-workspace"),
             required_if_eq("resolve", "retain-conflicting-root"),
             required_if_eq("resolve", "reverify-workspace"),
+            required_if_eq("resolve", "migrate-handoff-policy"),
             required_if_eq("resolve", "retry-archive")
         )]
         deletion_id: Option<String>,
@@ -2432,6 +2443,13 @@ pub enum AgentCommands {
         /// List unresolved resources, or select a historical deletion by id and incarnation
         #[arg(long, conflicts_with = "status")]
         resources: bool,
+        /// Explicit read-only filter to include handed-off resources whose identity deletion
+        /// has not yet completed (never enables disposal before identity completion)
+        #[arg(long, requires = "resources")]
+        include_incomplete: bool,
+        /// Optional exact execution_root_id filter when inspecting `--resources`
+        #[arg(long, requires = "resources", value_name = "ROOT")]
+        execution_root_id: Option<String>,
         /// Inspect one durable deletion record (including force-delete audit), or filter
         /// `--resources` history when combined with `--resources --incarnation`
         #[arg(long)]

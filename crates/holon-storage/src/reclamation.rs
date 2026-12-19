@@ -60,6 +60,10 @@ pub(crate) fn ensure_tree_admission_for_root_tx(
     tree: &holon_domain::WorktreeArtifactMetadata,
 ) -> Result<()> {
     for agent_id in &tree.authorized_agent_ids {
+        // Conflict-retention rows alone are never revocation proof and must not
+        // widen the narrow #5574 explicit-disposition exemption (#5602): require
+        // a matching approved, consumed, non-invalidated conflict-resolution
+        // receipt on the original deletion job alongside the retained record.
         let isolated_for_root = if let Some(root_id) = root_id {
             tx.query_row(
                 "SELECT EXISTS(
@@ -72,6 +76,11 @@ pub(crate) fn ensure_tree_admission_for_root_tx(
                       AND r.execution_root_id = ?2
                       AND r.status = 'retained'
                       AND r.reason = 'registration_conflict_retained'
+                      AND json_valid(j.payload_json)
+                      AND json_extract(j.payload_json, '$.workspace_conflict_resolution.execution_root_id') = ?2
+                      AND json_extract(j.payload_json, '$.workspace_conflict_resolution.incarnation') = h.incarnation
+                      AND json_extract(j.payload_json, '$.workspace_conflict_resolution.consumed_at') IS NOT NULL
+                      AND json_extract(j.payload_json, '$.workspace_conflict_resolution.invalidated_at') IS NULL
                 )",
                 rusqlite::params![agent_id, root_id],
                 |r| r.get::<_, bool>(0),

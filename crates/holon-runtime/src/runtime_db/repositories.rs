@@ -2276,6 +2276,7 @@ fn ensure_agent_deletion_inner_tx(
         workspace_conflict: None,
         workspace_conflict_resolution: None,
         workspace_reverify: None,
+        policy_migration: None,
         force_delete_audit: None,
     };
     if identity.status == AgentRegistryStatus::Active {
@@ -2304,9 +2305,17 @@ fn ensure_agent_deletion_inner_tx(
     insert_agent_deletion_job_tx(tx, &job)?;
     if job.mode != AgentDeletionMode::CleanupRepair {
         tx.execute(
-            "INSERT INTO deletion_handoffs(deletion_id,agent_id,incarnation,policy_version)
-             VALUES (?1,?2,?3,1)",
-            params![job.deletion_id, agent_id, identity.incarnation],
+            "INSERT INTO deletion_handoffs(
+                deletion_id, agent_id, incarnation, policy_version, identity_status, identity_phase
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                job.deletion_id,
+                agent_id,
+                identity.incarnation,
+                super::agent_deletion_cleanup::handoff::CURRENT_DELETION_HANDOFF_POLICY_VERSION,
+                enum_string(&job.status)?,
+                enum_string(&job.phase)?,
+            ],
         )?;
     }
     crate::runtime_db::agent_message_delivery::cancel_active_deliveries_for_target_tx(
@@ -2776,6 +2785,7 @@ impl AgentDeletionRepository<'_> {
                     execution_root_id: None,
                 },
             )?;
+            super::agent_deletion_cleanup::handoff::sync_handoff_identity_state_tx(tx, &job)?;
 
             identity.status = AgentRegistryStatus::Active;
             identity.revision = identity.revision.saturating_add(1);
@@ -3028,6 +3038,7 @@ impl AgentDeletionRepository<'_> {
                         job.deletion_id,
                     ],
                 )?;
+                super::agent_deletion_cleanup::handoff::sync_handoff_identity_state_tx(tx, &job)?;
             }
             Ok(recovered)
         })
@@ -3083,9 +3094,95 @@ impl AgentDeletionRepository<'_> {
                 )
                 .optional()?;
 
-            if current_job.is_none() && audit_row.is_none() {
+            let handoff_row: Option<(
+                String,
+                u64,
+                u32,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<u32>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )> = connection
+                .query_row(
+                    "SELECT agent_id, incarnation, policy_version, handed_off_at, completed_at,
+                            identity_status, identity_phase, identity_blocker,
+                            previous_policy_version, migrated_at, migrated_by, migration_reason
+                     FROM deletion_handoffs
+                     WHERE deletion_id = ?1",
+                    [deletion_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                            row.get(9)?,
+                            row.get(10)?,
+                            row.get(11)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            if current_job.is_none() && audit_row.is_none() && handoff_row.is_none() {
                 return Ok(None);
             }
+
+            let (
+                handoff_policy_version,
+                handoff_handed_off_at,
+                handoff_identity_blocker,
+                handoff_policy_migration,
+            ) = if let Some((
+                _,
+                _,
+                policy_version,
+                handed_off_at,
+                _,
+                _,
+                _,
+                identity_blocker,
+                prev_version,
+                migrated_at,
+                migrated_by,
+                migration_reason,
+            )) = &handoff_row
+            {
+                let handed_off = handed_off_at
+                    .as_deref()
+                    .map(parse_timestamp)
+                    .transpose()?;
+                let migration = match (prev_version, migrated_at, migrated_by, migration_reason) {
+                    (Some(from), Some(at), Some(by), Some(reason)) => {
+                        Some(crate::types::DeletionPolicyMigrationSummary {
+                            from_policy_version: *from,
+                            to_policy_version: *policy_version,
+                            migrated_at: parse_timestamp(at)?,
+                            migrated_by: by.clone(),
+                            reason: reason.clone(),
+                        })
+                    }
+                    _ => None,
+                };
+                (
+                    Some(*policy_version),
+                    handed_off,
+                    identity_blocker.clone(),
+                    migration,
+                )
+            } else {
+                (None, None, None, None)
+            };
 
             let (
                 agent_id,
@@ -3141,15 +3238,10 @@ impl AgentDeletionRepository<'_> {
                         decisions,
                     )
                 }
-            } else {
-                let job = current_job.as_ref().expect("checked non-none");
-                let incarnation: u64 = connection
-                    .query_row(
-                        "SELECT incarnation FROM deletion_handoffs WHERE deletion_id = ?1",
-                        [deletion_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?
+            } else if let Some(job) = &current_job {
+                let incarnation: u64 = handoff_row
+                    .as_ref()
+                    .map(|row| row.1)
                     .or_else(|| {
                         connection
                             .query_row(
@@ -3172,7 +3264,66 @@ impl AgentDeletionRepository<'_> {
                     job.force_delete_audit.clone(),
                     Vec::new(),
                 )
+            } else {
+                // Durable fallback via `deletion_handoffs` after `agent_deletion_jobs`
+                // has been replaced by a later same-ID incarnation (#5602).
+                let (
+                    h_agent_id,
+                    h_incarnation,
+                    _,
+                    _,
+                    h_completed_at,
+                    h_status,
+                    h_phase,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                ) = handoff_row.as_ref().expect("checked non-none");
+                let completed_at = h_completed_at
+                    .as_deref()
+                    .map(parse_timestamp)
+                    .transpose()?;
+                let status = if let Some(raw_status) = h_status.as_deref() {
+                    serde_json::from_value(serde_json::Value::String(raw_status.to_owned()))
+                        .unwrap_or(if completed_at.is_some() {
+                            AgentDeletionStatus::Completed
+                        } else {
+                            AgentDeletionStatus::Pending
+                        })
+                } else if completed_at.is_some() {
+                    AgentDeletionStatus::Completed
+                } else {
+                    AgentDeletionStatus::Pending
+                };
+                let phase = if let Some(raw_phase) = h_phase.as_deref() {
+                    serde_json::from_value(serde_json::Value::String(raw_phase.to_owned()))
+                        .unwrap_or(if completed_at.is_some() {
+                            AgentDeletionPhase::Finalize
+                        } else {
+                            AgentDeletionPhase::Workspace
+                        })
+                } else if completed_at.is_some() {
+                    AgentDeletionPhase::Finalize
+                } else {
+                    AgentDeletionPhase::Workspace
+                };
+                (
+                    h_agent_id.clone(),
+                    *h_incarnation,
+                    status,
+                    phase,
+                    completed_at,
+                    None,
+                    Vec::new(),
+                )
             };
+
+            let identity_blocker = current_job
+                .as_ref()
+                .and_then(|job| job.last_error.clone())
+                .or(handoff_identity_blocker);
 
             Ok(Some(crate::types::AgentDeletionRecordView {
                 deletion_id: deletion_id.to_owned(),
@@ -3185,6 +3336,10 @@ impl AgentDeletionRepository<'_> {
                 force_delete_audit,
                 recovery_decisions,
                 resources: None,
+                policy_version: handoff_policy_version,
+                handed_off_at: handoff_handed_off_at,
+                identity_blocker,
+                policy_migration: handoff_policy_migration,
             }))
         })
     }
@@ -3205,6 +3360,7 @@ pub(crate) fn sync_force_delete_audit_job_state_tx(
             job.deletion_id,
         ],
     )?;
+    super::agent_deletion_cleanup::handoff::sync_handoff_identity_state_tx(tx, job)?;
     Ok(())
 }
 

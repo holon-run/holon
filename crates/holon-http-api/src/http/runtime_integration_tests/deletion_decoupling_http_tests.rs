@@ -1,0 +1,460 @@
+//! HTTP contract tests for #5602:
+//! - Default vs explicit `include_incomplete=true` + `execution_root_id` query separation
+//!   preserving authenticated-operator permission gates;
+//! - Read-only visibility after handoff before identity completion without enabling disposal;
+//! - Post-completion resource retention & failure leaving identity terminal state unchanged;
+//! - Post-purge and post-reincarnation durable verification of both original identity conclusion
+//!   and unresolved/settled resources via `/control/agent-deletions/{deletion_id}` and
+//!   `/control/agent-deletions/resources`;
+//! - Peer control-plane matrix for `/control/agents/{agent_id}/deletion/migrate-policy-preflight`
+//!   and `POST /control/agents/{agent_id}/deletion/resolve` (`migrate_handoff_policy`).
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{Request, StatusCode},
+};
+use chrono::Utc;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use super::*;
+use crate::config::ControlAuthMode;
+use crate::system::{WorkspaceAccessMode, WorkspaceProjectionKind};
+use crate::types::{
+    AgentDeletionFailureKind, AgentDeletionPhase, AgentDeletionStatus, AgentRegistryStatus,
+    ExecutionRootEntry, WorkspaceOccupancyRecord, HOLON_CALLER_AGENT_ID_HEADER,
+};
+
+async fn send_json(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    caller: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(caller) = caller {
+        builder = builder.header(HOLON_CALLER_AGENT_ID_HEADER, caller);
+    }
+    let req = if let Some(body) = body {
+        builder
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let response = app.clone().oneshot(req).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let json: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    (status, json)
+}
+
+fn auth_host_and_apps() -> (
+    tempfile::TempDir,
+    crate::host::RuntimeHost,
+    axum::Router,
+    axum::Router,
+) {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )
+    .unwrap();
+    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    config.control_token = Some("op-secret-5602".into());
+    config.control_auth_mode = ControlAuthMode::Required;
+    let host = crate::host::RuntimeHost::new_with_provider(
+        config,
+        std::sync::Arc::new(crate::provider::StubProvider::new("ok")),
+    )
+    .unwrap();
+    host.ensure_default_agent_identity().unwrap();
+    let tcp_app = crate::http::router(crate::http::AppState::for_tcp(host.clone()));
+    let mut local_tcp_state = crate::http::AppState::for_tcp(host.clone());
+    local_tcp_state.require_control_token = false;
+    let local_tcp_app = crate::http::router(local_tcp_state);
+    (home, host, tcp_app, local_tcp_app)
+}
+
+#[tokio::test]
+async fn deletion_resources_http_contract_default_vs_incomplete_and_reincarnation() {
+    let (_home, host, tcp_app, unix_app) = auth_host_and_apps();
+    let db = host.runtime_db();
+    let parent = host.config().default_agent_id.clone();
+    let agent_id = "subagent_http_5602".to_string();
+    let child = fixture::seed_supervised_ephemeral_child(&host, &parent, &agent_id).unwrap();
+
+    // Seed an occupancy-only worktree root (missing worktree metadata -> ownership_unproven).
+    let root = ExecutionRootEntry {
+        execution_root_id: "er-http-5602".into(),
+        workspace_id: "ws-http-5602".into(),
+        filesystem_path: std::path::PathBuf::from("/tmp/er-http-5602"),
+        root_kind: WorkspaceProjectionKind::GitWorktreeRoot,
+        created_at: Utc::now() - chrono::Duration::seconds(5),
+        removed_at: None,
+        worktree: None,
+    };
+    db.execution_root_entries().upsert(&root).unwrap();
+    db.workspace_occupancies()
+        .upsert(&WorkspaceOccupancyRecord {
+            occupancy_id: "occ-http-5602".into(),
+            execution_root_id: "er-http-5602".into(),
+            workspace_id: "ws-http-5602".into(),
+            holder_agent_id: agent_id.clone(),
+            access_mode: WorkspaceAccessMode::ExclusiveWrite,
+            acquired_at: Utc::now(),
+            released_at: None,
+        })
+        .unwrap();
+
+    // Begin deletion, run through handoff, then park at Home BEFORE completion.
+    let (_, job, _) = host
+        .begin_public_agent_deletion(&agent_id, false, "operator")
+        .await
+        .unwrap();
+    let del_id = job.deletion_id.clone();
+    // Drive Workspace handoff through real pipeline by parking Home via symlink first.
+    let home_dir = host.agent_data_dir(&agent_id);
+    if home_dir.exists() {
+        std::fs::remove_dir_all(&home_dir).unwrap();
+    }
+    if let Some(parent) = home_dir.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let symlink_target = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(symlink_target.path(), &home_dir).unwrap();
+        let _ = fixture::execute_deletion_job_for_agent(&host, &agent_id).await;
+        std::fs::remove_file(&home_dir).unwrap();
+    }
+
+    // 1. Permission gates unchanged: unauthenticated TCP gets 401 and local
+    //    unauthenticated TCP (`ControlAdmission::Local`) gets 403 even with
+    //    `include_incomplete=true`!
+    let (status, _) = send_json(
+        &tcp_app,
+        "GET",
+        "/api/control/agent-deletions/resources?include_incomplete=true",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = send_json(
+        &unix_app,
+        "GET",
+        "/api/control/agent-deletions/resources?include_incomplete=true",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 2. Default query hides handed-off incomplete identity (preserves default contract!).
+    let (status, body) = send_json(
+        &tcp_app,
+        "GET",
+        "/api/control/agent-deletions/resources",
+        Some("op-secret-5602"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]));
+
+    // 3. Explicit read-only `include_incomplete=true` + exact keys exposes separated
+    //    identity phase/blocker vs resource status/version/reason/basis/next_step,
+    //    with `identity_completed: false` and `disposal_allowed: false`!
+    let uri = format!(
+        "/api/control/agent-deletions/resources?deletion_id={del_id}&incarnation={}&include_incomplete=true&execution_root_id=er-http-5602",
+        child.incarnation
+    );
+    let (status, body) = send_json(&tcp_app, "GET", &uri, Some("op-secret-5602"), None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body.as_array().unwrap();
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["deletion_id"], del_id);
+    assert_eq!(items[0]["incarnation"], child.incarnation);
+    assert_eq!(items[0]["execution_root_id"], "er-http-5602");
+    assert_eq!(items[0]["identity_completed"], false);
+    assert_eq!(items[0]["identity_phase"], "home");
+    assert!(items[0]["identity_blocker"].is_string());
+    assert_eq!(items[0]["disposal_allowed"], false);
+    assert_eq!(items[0]["retryable"], false);
+    assert_eq!(items[0]["reason"], "ownership_unproven");
+    assert_eq!(
+        items[0]["evidence_basis"],
+        "occupancy_only_missing_worktree_metadata"
+    );
+
+    // 4. Attempting resource disposal (POST retry) before identity completion -> 409 Conflict!
+    let (status, _) = send_json(
+        &tcp_app,
+        "POST",
+        "/api/control/agent-deletions/resources",
+        Some("op-secret-5602"),
+        None,
+        Some(json!({
+            "deletion_id": del_id,
+            "incarnation": child.incarnation,
+            "execution_root_id": "er-http-5602",
+            "expected_version": items[0]["version"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 5. Complete identity deletion (make Home retryable/due and run to Finalize).
+    let (_, mut blocked_job) = host.operator_agent_deletion_status(&agent_id).unwrap();
+    let blocked_job = blocked_job.as_mut().unwrap();
+    blocked_job.status = AgentDeletionStatus::Pending;
+    blocked_job.next_attempt_at = None;
+    db.agent_deletions().update(blocked_job).unwrap();
+    fixture::execute_deletion_job_for_agent(&host, &agent_id)
+        .await
+        .unwrap();
+
+    // Wait for post-completion worker to settle `er-http-5602` to retained.
+    let settled = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (status, body) = send_json(
+                &tcp_app,
+                "GET",
+                "/api/control/agent-deletions/resources",
+                Some("op-secret-5602"),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let arr = body.as_array().unwrap().clone();
+            if arr.len() == 1 && arr[0]["status"] == "retained" {
+                return arr;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(settled[0]["identity_completed"], true);
+    assert_eq!(settled[0]["identity_status"], "completed");
+    assert_eq!(settled[0]["identity_phase"], "finalize");
+    assert_eq!(settled[0]["reason"], "ownership_unproven");
+    assert_eq!(settled[0]["disposal_allowed"], false);
+
+    // Non-retryable resource disposal attempt returns 409 and does NOT alter identity terminal state!
+    let (status, _) = send_json(
+        &tcp_app,
+        "POST",
+        "/api/control/agent-deletions/resources",
+        Some("op-secret-5602"),
+        None,
+        Some(json!({
+            "deletion_id": del_id,
+            "incarnation": child.incarnation,
+            "execution_root_id": "er-http-5602",
+            "expected_version": settled[0]["version"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (id_check, job_check) = host.operator_agent_deletion_status(&agent_id).unwrap();
+    assert_eq!(id_check.status, AgentRegistryStatus::Deleted);
+    assert_eq!(job_check.unwrap().status, AgentDeletionStatus::Completed);
+
+    // 6. Recreate same agent_id (incarnation 2) and delete incarnation 2 so `agent_deletion_jobs`
+    //    is replaced — incarnation 1's record & resources MUST remain independently queryable!
+    let recreated = host
+        .create_public_named_agent(&agent_id, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(recreated.identity.incarnation, child.incarnation + 1);
+    host.begin_public_agent_deletion(&agent_id, false, "operator")
+        .await
+        .unwrap();
+    fixture::execute_deletion_job_for_agent(&host, &agent_id)
+        .await
+        .unwrap();
+
+    // Durable deletion record by incarnation 1 deletion_id still works without force-delete audit!
+    let (status, rec_body) = send_json(
+        &tcp_app,
+        "GET",
+        &format!("/api/control/agent-deletions/{del_id}"),
+        Some("op-secret-5602"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rec_body}");
+    assert_eq!(rec_body["record"]["deletion_id"], del_id);
+    assert_eq!(rec_body["record"]["incarnation"], child.incarnation);
+    assert_eq!(rec_body["record"]["status"], "completed");
+    assert_eq!(rec_body["record"]["phase"], "finalize");
+    assert_eq!(rec_body["record"]["policy_version"], 2);
+    assert_eq!(rec_body["record"]["resources"]["retained"], 1);
+
+    // Incarnation 1 resources still queryable by exact key!
+    let (status, hist_body) = send_json(
+        &tcp_app,
+        "GET",
+        &format!(
+            "/api/control/agent-deletions/resources?deletion_id={del_id}&incarnation={}",
+            child.incarnation
+        ),
+        Some("op-secret-5602"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{hist_body}");
+    assert_eq!(hist_body.as_array().unwrap().len(), 1);
+    assert_eq!(hist_body[0]["identity_status"], "completed");
+    assert_eq!(hist_body[0]["status"], "retained");
+
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_migration_http_preflight_and_resolve_respects_peer_control_plane() {
+    let (_home, host, tcp_app, _) = auth_host_and_apps();
+    let db = host.runtime_db();
+    let parent_a = host.config().default_agent_id.clone();
+
+    // Peer control-plane matrix: no declaration, caller A, caller B all work with real auth.
+    for (idx, caller) in [None, Some(parent_a.as_str()), Some("mig-http-2")]
+        .into_iter()
+        .enumerate()
+    {
+        let agent_id = format!("mig-http-{idx}");
+        let child = fixture::seed_supervised_ephemeral_child(&host, &parent_a, &agent_id).unwrap();
+        let (_, mut job, _) = host
+            .begin_public_agent_deletion(&agent_id, false, "operator")
+            .await
+            .unwrap();
+        // Settle via real pipeline up to Workspace then park as v1 pre-handoff.
+        let now = Utc::now();
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                rusqlite::params![
+                    format!("agent_deletion_cleanup:{agent_id}"),
+                    json!({"incarnation": child.incarnation, "settled": true, "purged": false})
+                        .to_string(),
+                    now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                ],
+            )?;
+            tx.execute(
+                "UPDATE deletion_handoffs SET policy_version = 1 WHERE deletion_id = ?1",
+                [&job.deletion_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        job.phase = AgentDeletionPhase::Workspace;
+        job.park_for_attention(
+            AgentDeletionFailureKind::TerminalInvariant,
+            "v1 parked pre-handoff".into(),
+            now,
+        );
+        db.agent_deletions().update(&job).unwrap();
+
+        let preflight_uri = format!(
+            "/api/control/agents/{agent_id}/deletion/migrate-policy-preflight?expected_incarnation={}&deletion_id={}",
+            child.incarnation, job.deletion_id
+        );
+        // Missing auth -> 401
+        let (status, _) = send_json(&tcp_app, "GET", &preflight_uri, None, caller, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Authorized read-only preflight -> 200 OK with confirmation_token
+        let (status, pf_body) = send_json(
+            &tcp_app,
+            "GET",
+            &preflight_uri,
+            Some("op-secret-5602"),
+            caller,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pf_body}");
+        assert_eq!(pf_body["ok"], true);
+        assert_eq!(pf_body["preflight"]["eligible"], true);
+        assert_eq!(pf_body["preflight"]["current_policy_version"], 1);
+        assert_eq!(pf_body["preflight"]["target_policy_version"], 2);
+        let token = pf_body["preflight"]["confirmation_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Wrong token -> 409 Conflict
+        let (status, _) = send_json(
+            &tcp_app,
+            "POST",
+            &format!("/api/control/agents/{agent_id}/deletion/resolve"),
+            Some("op-secret-5602"),
+            caller,
+            Some(json!({
+                "decision": {
+                    "migrate_handoff_policy": {
+                        "incarnation": child.incarnation,
+                        "deletion_id": job.deletion_id,
+                        "expected_from_policy_version": 1,
+                        "target_policy_version": 2,
+                        "reason": "migrate to v2",
+                        "confirmation_token": "wrong-token"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Valid token -> 200 OK, Pending at Workspace with policy_migration receipt
+        let (status, res_body) = send_json(
+            &tcp_app,
+            "POST",
+            &format!("/api/control/agents/{agent_id}/deletion/resolve"),
+            Some("op-secret-5602"),
+            caller,
+            Some(json!({
+                "decision": {
+                    "migrate_handoff_policy": {
+                        "incarnation": child.incarnation,
+                        "deletion_id": job.deletion_id,
+                        "expected_from_policy_version": 1,
+                        "target_policy_version": 2,
+                        "reason": "migrate to v2",
+                        "confirmation_token": token
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res_body}");
+        assert_eq!(res_body["ok"], true);
+        assert_eq!(res_body["job"]["status"], "pending");
+        assert_eq!(res_body["job"]["phase"], "workspace");
+        assert_eq!(
+            res_body["job"]["policy_migration"]["from_policy_version"],
+            1
+        );
+        assert_eq!(res_body["job"]["policy_migration"]["to_policy_version"], 2);
+    }
+
+    host.shutdown().await.unwrap();
+}

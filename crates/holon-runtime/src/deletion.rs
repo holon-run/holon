@@ -23,12 +23,13 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::host::RuntimeHost;
-mod resources;
+pub mod resources;
 use crate::runtime::join_once::JoinOnce;
 use crate::system::WorkspaceProjectionKind;
 use crate::types::deletion_failure::{classify_deletion_failure, deletion_failure_message};
 use crate::types::deletion_failure::{mark_ownership_unresolved, DeletionFailureClass};
 use crate::types::*;
+pub use resources::DeletionResourcesFilter;
 
 #[path = "deletion_archive.rs"]
 mod archive;
@@ -1216,8 +1217,13 @@ impl RuntimeHost {
                     .deletion_phase_workspace(&job, AgentDeletionPolicy::from(job.mode))
                     .await
                 {
-                    Ok((conflict_consumed_at, reverify_consumed_at))
-                        if conflict_consumed_at.is_some() || reverify_consumed_at.is_some() =>
+                    Ok((
+                        conflict_consumed_at,
+                        reverify_consumed_at,
+                        policy_migration_consumed_at,
+                    )) if conflict_consumed_at.is_some()
+                        || reverify_consumed_at.is_some()
+                        || policy_migration_consumed_at.is_some() =>
                     {
                         let mut updated = job.clone();
                         if let Some(consumed_at) = conflict_consumed_at {
@@ -1227,6 +1233,11 @@ impl RuntimeHost {
                         }
                         if let Some(consumed_at) = reverify_consumed_at {
                             if let Some(receipt) = &mut updated.workspace_reverify {
+                                receipt.consumed_at = Some(consumed_at);
+                            }
+                        }
+                        if let Some(consumed_at) = policy_migration_consumed_at {
+                            if let Some(receipt) = &mut updated.policy_migration {
                                 receipt.consumed_at = Some(consumed_at);
                             }
                         }
@@ -1337,6 +1348,11 @@ impl RuntimeHost {
                             }
                         }
                         if let Some(receipt) = &mut job.workspace_reverify {
+                            if receipt.consumed_at.is_none() && receipt.invalidated_at.is_none() {
+                                receipt.invalidated_at = Some(now);
+                            }
+                        }
+                        if let Some(receipt) = &mut job.policy_migration {
                             if receipt.consumed_at.is_none() && receipt.invalidated_at.is_none() {
                                 receipt.invalidated_at = Some(now);
                             }
@@ -2020,7 +2036,11 @@ impl RuntimeHost {
         &self,
         job: &AgentDeletionJob,
         policy: AgentDeletionPolicy,
-    ) -> Result<(Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>)> {
+    ) -> Result<(
+        Option<chrono::DateTime<Utc>>,
+        Option<chrono::DateTime<Utc>>,
+        Option<chrono::DateTime<Utc>>,
+    )> {
         let agent_id = job.agent_id.as_str();
         if self.has_resource_policy(job)? {
             anyhow::ensure!(
@@ -2034,7 +2054,14 @@ impl RuntimeHost {
                 crate::runtime_db::agent_deletion_cleanup::handoff::HandoffOutcome::Completed {
                     conflict_resolution_consumed_at,
                     reverify_consumed_at,
-                } => return Ok((conflict_resolution_consumed_at, reverify_consumed_at)),
+                    policy_migration_consumed_at,
+                } => {
+                    return Ok((
+                        conflict_resolution_consumed_at,
+                        reverify_consumed_at,
+                        policy_migration_consumed_at,
+                    ))
+                }
                 crate::runtime_db::agent_deletion_cleanup::handoff::HandoffOutcome::Unversioned => {
                     anyhow::bail!("missing deletion handoff");
                 }
@@ -2079,7 +2106,7 @@ impl RuntimeHost {
             self.process_relatable_worktree(agent_id, root, Some(job))
                 .await?;
         }
-        Ok((None, None))
+        Ok((None, None, None))
     }
 
     async fn deletion_phase_archive(&self, agent_id: &str, job: &AgentDeletionJob) -> Result<()> {
@@ -3623,6 +3650,7 @@ mod tests {
             workspace_conflict: None,
             workspace_conflict_resolution: None,
             workspace_reverify: None,
+            policy_migration: None,
             force_delete_audit: None,
         }
     }

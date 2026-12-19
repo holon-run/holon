@@ -235,6 +235,13 @@
         "required": false
       },
       {
+        "long": "from-policy-version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "json",
         "short": null,
         "default_value": null,
@@ -271,8 +278,16 @@
           "resume-workspace",
           "retain-conflicting-root",
           "reverify-workspace",
+          "migrate-handoff-policy",
           "retry-archive"
         ],
+        "required": false
+      },
+      {
+        "long": "target-policy-version",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
         "required": false
       },
       {
@@ -317,6 +332,13 @@
         "required": false
       },
       {
+        "long": "execution-root-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "expected-version",
         "short": null,
         "default_value": null,
@@ -328,6 +350,16 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "include-incomplete",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
         "required": false
       },
       {

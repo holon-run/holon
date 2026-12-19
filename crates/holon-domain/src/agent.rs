@@ -800,6 +800,17 @@ pub enum AgentDeletionResolution {
         incarnation: u64,
         deletion_id: String,
     },
+    /// Explicitly migrate a paused pre-handoff Workspace deletion job from an
+    /// identifiable handoff policy version (v1) to v2 after read-only preflight
+    /// confirmation (#5602). Never skips Workspace and never bypasses #5597.
+    MigrateHandoffPolicy {
+        incarnation: u64,
+        deletion_id: String,
+        expected_from_policy_version: u32,
+        target_policy_version: u32,
+        reason: String,
+        confirmation_token: String,
+    },
 }
 
 /// Cleanup scope reported when an operator abandons a stopped deletion.
@@ -917,6 +928,62 @@ pub struct WorkspaceReverifyDecision {
     pub legacy_occupancy_ids: Vec<String>,
     pub consumed_at: Option<DateTime<Utc>>,
     pub invalidated_at: Option<DateTime<Utc>>,
+}
+
+/// Durable receipt for explicitly migrating a paused pre-handoff Workspace
+/// deletion job from an identifiable handoff policy version (v1) to v2 (#5602).
+/// Bound strictly to the original job, incarnation, policy versions, and live
+/// evidence digest from read-only preflight; never skips Workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DeletionPolicyMigrationDecision {
+    pub incarnation: u64,
+    pub from_policy_version: u32,
+    pub to_policy_version: u32,
+    pub operator: String,
+    pub reason: String,
+    pub stopped_at: DateTime<Utc>,
+    pub migrated_at: DateTime<Utc>,
+    pub evidence_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_at: Option<DateTime<Utc>>,
+}
+
+/// Durable audit summary of an explicit handoff policy migration (#5602).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DeletionPolicyMigrationSummary {
+    pub from_policy_version: u32,
+    pub to_policy_version: u32,
+    pub migrated_at: DateTime<Utc>,
+    pub migrated_by: String,
+    pub reason: String,
+}
+
+/// Structured read-only preflight result for explicit deletion handoff policy
+/// migration (`policy_version 1 -> 2`) on a paused pre-handoff Workspace job
+/// (#5602). Performs zero writes, wakes, or runtime loads.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DeletionPolicyMigrationPreflight {
+    pub agent_id: String,
+    pub deletion_id: String,
+    pub incarnation: u64,
+    pub identity_status: AgentRegistryStatus,
+    pub job_status: AgentDeletionStatus,
+    pub job_phase: AgentDeletionPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_policy_version: Option<u32>,
+    pub target_policy_version: u32,
+    pub handed_off: bool,
+    pub eligible: bool,
+    pub reason_code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -1089,6 +1156,14 @@ pub struct AgentDeletionRecordView {
     pub recovery_decisions: Vec<ForceDeleteRecoveryDecisionSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<DeletionResourceCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_off_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_blocker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_migration: Option<DeletionPolicyMigrationSummary>,
 }
 
 #[derive(Debug, Clone, JsonSchema, PartialEq, Eq)]
@@ -1129,6 +1204,8 @@ pub struct AgentDeletionJob {
     pub workspace_conflict_resolution: Option<RetainedConflictRootDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_reverify: Option<WorkspaceReverifyDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_migration: Option<DeletionPolicyMigrationDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_delete_audit: Option<AgentForceDeleteAudit>,
 }
@@ -1173,6 +1250,8 @@ struct AgentDeletionJobSer<'a> {
     workspace_conflict_resolution: &'a Option<RetainedConflictRootDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_reverify: &'a Option<WorkspaceReverifyDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_migration: &'a Option<DeletionPolicyMigrationDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     force_delete_audit: &'a Option<AgentForceDeleteAudit>,
 }
@@ -1219,6 +1298,8 @@ struct AgentDeletionJobDe {
     #[serde(default)]
     workspace_reverify: Option<WorkspaceReverifyDecision>,
     #[serde(default)]
+    policy_migration: Option<DeletionPolicyMigrationDecision>,
+    #[serde(default)]
     force_delete_audit: Option<AgentForceDeleteAudit>,
 }
 
@@ -1249,6 +1330,7 @@ impl Serialize for AgentDeletionJob {
             workspace_conflict: &self.workspace_conflict,
             workspace_conflict_resolution: &self.workspace_conflict_resolution,
             workspace_reverify: &self.workspace_reverify,
+            policy_migration: &self.policy_migration,
             force_delete_audit: &self.force_delete_audit,
         }
         .serialize(serializer)
@@ -1294,6 +1376,7 @@ impl<'de> Deserialize<'de> for AgentDeletionJob {
             workspace_conflict: raw.workspace_conflict,
             workspace_conflict_resolution: raw.workspace_conflict_resolution,
             workspace_reverify: raw.workspace_reverify,
+            policy_migration: raw.policy_migration,
             force_delete_audit: raw.force_delete_audit,
         })
     }

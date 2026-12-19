@@ -1207,7 +1207,17 @@
         "required": false
       },
       {
+        "name": "execution_root_id",
+        "location": "query",
+        "required": false
+      },
+      {
         "name": "incarnation",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "include_incomplete",
         "location": "query",
         "required": false
       }
@@ -1389,6 +1399,43 @@
         "name": "agent_id",
         "location": "path",
         "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/deletion/migrate-policy-preflight",
+    "handler": "preflight_deletion_policy_migration",
+    "operation_id": "preflightDeletionPolicyMigration",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "deletion_id",
+        "location": "query",
+        "required": true
+      },
+      {
+        "name": "expected_incarnation",
+        "location": "query",
+        "required": true
+      },
+      {
+        "name": "target_policy_version",
+        "location": "query",
+        "required": false
       }
     ],
     "request_schema": null,

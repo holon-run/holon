@@ -525,20 +525,30 @@ The authenticated operator control plane exposes:
   decision: `abandon`, `quarantine_worktree`, `resume_workspace`,
   `retain_conflicting_root` (`{"decision":{"retain_conflicting_root":{"incarnation":1,"deletion_id":"job","execution_root_id":"root"}}}`),
   `reverify_workspace` (`{"decision":{"reverify_workspace":{"incarnation":1,"deletion_id":"job"}}}`),
+  `migrate_handoff_policy` (`{"decision":{"migrate_handoff_policy":{"incarnation":1,"deletion_id":"job","expected_from_policy_version":1,"target_policy_version":2,"reason":"...","confirmation_token":"..."}}}`),
   or `retry_archive` (`{"decision":{"retry_archive":{"incarnation":1,"deletion_id":"job"}}}`);
+- `GET /api/control/agents/{agent_id}/deletion/migrate-policy-preflight?expected_incarnation=<n>&deletion_id=<job>`
+  for read-only preflight of explicit policy migration (`policy_version 1 -> 2`)
+  on a paused pre-handoff `Workspace` job;
 - `GET /api/control/agents/{agent_id}/delete-status` to read identity and job;
 - `GET /api/control/agent-deletions?status=needs_attention` to list parked jobs;
 - `GET /api/control/agent-deletions/{deletion_id}` to read a durable deletion
-  record (including `agent_force_delete_requested` audit, terminal state,
-  recovery decisions, and resource counts) even after AgentHome deletion,
-  runtime-history GC, or same-ID reincarnation;
+  record (including `agent_force_delete_requested` audit, handoff policy and
+  migration metadata, terminal identity status, recovery decisions, and
+  resource counts) even after AgentHome deletion, runtime-history GC, or
+  same-ID reincarnation;
 - `GET /api/control/agent-deletions/resources` to list unresolved resources
   after identity completion, or supply both `deletion_id` and `incarnation`
-  to include settled roots for that deletion. Treat the ID as an opaque query
-  value, including IDs such as `deletion:child-terminal:lease_1`;
+  to include settled roots for that deletion; optional read-only filters
+  `include_incomplete=true` (to include handed-off records before identity
+  completion without enabling disposal) and `execution_root_id=<root>` narrow
+  or widen read-only inspection while keeping defaults and operator auth
+  unchanged. Treat the ID as an opaque query value, including IDs such as
+  `deletion:child-terminal:lease_1`;
 - `POST /api/control/agent-deletions/resources` to retry one eligible retained
   root at its observed version (`202 Accepted` for admission, `409 Conflict`
-  for a stale version or ineligible root). This does not reopen deletion.
+  for a stale version, incomplete identity, missing original evidence, prior
+  removal intent, or ineligible root). This does not reopen deletion.
 
 Status semantics are:
 
@@ -777,29 +787,130 @@ exclusive source. Persisted job modes remain compatible.
 Both policies reject symlinked homes, paths outside the runtime agents root
 and removal of a Home that would also discard a protected checkout.
 
-### External resource handoff (v1)
+### External resource handoff (v1 → v2, #5602)
 
-New deletion jobs, including cascaded jobs, persist the policy version and
-target incarnation at admission. Existing jobs and historical cleanup repair
-keep their original rules, including on replay and manual resolution. Never
-infer a policy from the job phase, identity revision or daemon version.
+New deletion jobs, including cascaded and force-delete jobs, persist the
+current handoff policy version (`policy_version = 2`) and target incarnation
+at admission. Existing `policy_version = 1` jobs, unversioned legacy jobs, and
+historical cleanup repairs keep their original rules by default, including on
+replay and upgrade; upgrading never auto-unparks `needs_attention` jobs. Never
+infer a policy from the job phase, identity revision, or daemon version.
 
-After fencing and verified exit, Workspace atomically snapshots associations
-(including occupancy alone), detaches bindings and passive projections,
-revokes authorization and releases only this incarnation's occupancies. A
-failed handoff blocks completion. Canonical and ordinary roots only detach.
-Missing ownership evidence is a reason to retain, not a reason to keep the
-identity alive. The identity can be recreated after `Completed`, without
-waiting for Git. Neither a retained root nor a later retry changes that fact.
+#### Decoupled deletion decision table (v2)
 
-Each linked root has a separate record keyed by deletion ID, incarnation and
-execution root ID. These survive private-history purge, Home removal and
-replacement of the current identity's job. Retain minimal content-free audit
-with the tombstone: no path snapshots, file contents or Git output. Completion
-dispatches one bounded attempt per root. Startup only resumes unfinished
-attempts for completed jobs; no periodic retries, including when a dirty tree
-later becomes clean. See the [registry](workspace-execution-root-registry.md)
-for the physical removal boundary.
+Identity deletion proves that the old identity has lost access and that
+unresolved external resources are durably recorded; it does not require
+repairing or reclaiming every Workspace before identity deletion completes.
+Workspace evaluates all association sources for the original job and target
+incarnation—including roots associated by occupancy alone—before mutating any
+state:
+
+| Verifiable evidence | Identity deletion | Resource & observable outcome |
+| --- | --- | --- |
+| Released, semantically consistent (canonical or #5597 legacy UTC `released_at` matching column/payload parity), proven unrelated historical occupancy (`released_at < job.created_at`) or proven unrelated root | Continue | Counted in minimal handoff audit without rewriting history; mere presence of `released_at` (for example `released_at >= job.created_at`) never excludes current-incarnation association |
+| Shared, dirty, or unclear-ownership root where target exit is confirmed, revocation succeeds, and generational isolation is proven | Continue after durable handoff | Preserved untouched with structured `reason`, `evidence_basis`, and allowed `next_step`; other holders stay untouched; retention grants no deletion authority |
+| Active execution remains, active holders cannot be distinguished (for example undecodable/mismatched occupancy or unproven active occupancy incarnation), or revocation / same-ID new-incarnation non-inheritance cannot be proven | Park at safety boundary (`needs_attention`), listing missing evidence and next step | No speculative release, no mutation of other holders' occupancies, no destructive operation |
+| Failure writing revocation, pending/retained `deletion_resources`, minimal handoff audit, or `handed_off_at` | Roll back the handoff transaction; do not advance phase or report `Completed` | Classify error to retry or park on the original job; never delegate revocation to the resource worker |
+
+#### Handoff transaction and crash recovery
+
+1. Fence old-incarnation admission and confirm target exit first. Inside one
+   SQLite transaction, re-verify the original job, incarnation, settlement
+   proof, and holding evidence; revoke target bindings, passive projections,
+   `authorized_agent_ids`, and current-incarnation occupancies; write pending
+   or retained `deletion_resources` rows with structured `evidence_basis`;
+   append a minimal content-free `agent_deletion_workspace_handed_off` audit
+   event (including counts of released occupancies, handed-off resources, and
+   counted unrelated history—never path snapshots, file contents, or Git
+   output); re-verify every admission path no longer grants old authority; and
+   set `deletion_handoffs.handed_off_at` last. A conflict-retention record
+   alone is never revocation proof and never widens existing explicit
+   `retain_conflicting_root` exemptions (which remain strictly scoped to the
+   job's approved, consumed `workspace_conflict_resolution` receipt). No Git
+   cleanup executes inside the handoff transaction.
+2. On a crash before commit, recovery re-verifies from scratch. On a crash
+   after commit, recovery re-verifies by original key, `handed_off_at`, and
+   live revocation/receipt evidence without duplicating handoff rows or audit
+   entries; contradictions between the marker and live evidence park in
+   `needs_attention`. `Archive`, `Index`, `Home`, and `Finalize` must all
+   succeed before reporting `Completed`.
+
+#### Separation of read-only query and post-completion disposal
+
+Each linked root has a separate record keyed by `(deletion_id, incarnation,
+execution_root_id)` linked to `deletion_handoffs`. Both tables survive
+private-history purge, Home removal, and `agent_deletion_jobs` row replacement
+at same-ID reincarnation. `deletion_handoffs` also tracks the durable
+`identity_status`, `identity_phase`, and `identity_blocker`, so both
+`GET /api/control/agent-deletions/{deletion_id}` and
+`GET /api/control/agent-deletions/resources` remain independently verifiable
+after identity completion, history purge, and same-ID recreation without
+relying on logs.
+
+- **Read-only queries** preserve default behavior and authenticated-operator
+  permissions:
+  - Default `GET /api/control/agent-deletions/resources` (and
+    `holon agent deletions --resources`) returns unresolved resources only
+    after identity completion (`completed_at IS NOT NULL`).
+  - Passing `include_incomplete=true` (`--include-incomplete`) explicitly
+    includes handed-off records whose identity deletion has not yet completed
+    (`handed_off_at IS NOT NULL AND completed_at IS NULL`), strictly read-only
+    with `identity_completed = false`, `disposal_allowed = false`, and
+    `retryable = false`.
+  - Passing `deletion_id`, `incarnation`, and optional `execution_root_id`
+    (`--execution-root-id`) locates exact records and displays identity
+    status/phase/blocker separately from resource status, version, reason,
+    `evidence_basis`, and allowed `next_step`.
+- **Resource disposal** is allowed only after identity completion
+  (`completed_at IS NOT NULL`). Resource failure never reopens the deletion
+  job or alters the identity's terminal `Deleted` status. Completion
+  dispatches one bounded attempt per pending root; startup resumes only
+  unfinished attempts for completed jobs with no periodic retries.
+  - Only temporary blockers carrying original registration and checkout
+    generation evidence (`registration_hash IS NOT NULL AND generation_token
+    IS NOT NULL AND intent_at IS NULL`) are retryable via explicit versioned
+    retry (`POST /api/control/agent-deletions/resources`). Ownership conflicts,
+    task-retained roots, missing/changed registrations, replacement checkouts,
+    isolated conflicts, and unconfirmed Git removals stay retained and follow
+    explicit operator inspection/disposal paths.
+  - Every disposal step uses optimistic resource-version conditional updates
+    and per-root exclusive `intent_at` (`idx_deletion_resource_intent`),
+    re-checking original ownership, registration hash, active same-path
+    registrations, checkout generation, live holders, and worktree cleanliness.
+    Evidence changes reject stale operations; concurrent duplicates take effect
+    at most once; when `git worktree remove` returns an unknown or failed
+    outcome after `intent_at` is committed, the worker verifies disk + fresh
+    Git absence first and settles to `removed` only if double-absent is
+    confirmed—otherwise it settles to non-retryable `retained`
+    (`removal_unconfirmed`) without blindly replaying removal. See the
+    [registry](workspace-execution-root-registry.md) for the physical removal
+    boundary.
+
+#### Explicit policy migration for paused pre-handoff jobs (`policy_version 1 -> 2`)
+
+Upgrading never auto-migrates or auto-unparks existing jobs. Only a paused
+(`needs_attention`), pre-handoff (`handed_off_at IS NULL`) `Workspace` job
+with an identifiable `policy_version = 1` row in `deletion_handoffs` may be
+migrated to `policy_version = 2` via a two-step explicit operator flow:
+
+1. **Read-only preflight**: `GET /api/control/agents/{agent_id}/deletion/migrate-policy-preflight?expected_incarnation=<n>&deletion_id=<id>`
+   (or `holon agent delete <agent> --resolve migrate-handoff-policy --expected-incarnation <n> --deletion-id <id> --dry-run`)
+   verifies unloaded runtime, original `Deleting` incarnation, `Workspace`
+   stop, identifiable `policy_version = 1`, `handed_off_at IS NULL`,
+   settlement proof, execution quiescence, non-bypass of #5597's independent
+   `reverify_workspace` flow, and full v2 handoff readiness without writing,
+   waking, or mutating state, returning an evidence-bound `confirmation_token`.
+2. **Confirmed migration**: `POST /api/control/agents/{agent_id}/deletion/resolve`
+   with `decision.migrate_handoff_policy` (or CLI `--resolve migrate-handoff-policy --reason <reason> --confirmation-token <token>`)
+   atomically re-verifies version, phase, incarnation, and live evidence digest
+   against `confirmation_token`, updates `deletion_handoffs` (`1 -> 2` with
+   `previous_policy_version`, `migrated_at`, `migrated_by`, `migration_reason`),
+   records an `agent_deletion_policy_migrated` audit event and a durable
+   `policy_migration` receipt on the original job, and transitions the job to
+   `Pending` at `phase = Workspace` (never skipping `Workspace`). Unversioned
+   jobs, missing evidence, post-preflight evidence drift, already-handed-off
+   jobs, and #5597 legacy `released_at` false-positive jobs are rejected with
+   `409 Conflict`.
 
 Acceptance is not completion. Authorized parent receipts report counts and
 whether operator action is needed, never historical details. Only an

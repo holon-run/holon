@@ -900,6 +900,47 @@ impl RuntimeHost {
             .contains_key(agent_id)
     }
 
+    /// Read-only preflight for explicit handoff policy migration
+    /// (`policy_version 1 -> 2`) on a paused pre-handoff Workspace deletion
+    /// job (#5602). Zero writes, wakes, or runtime loads.
+    pub async fn preflight_deletion_policy_migration(
+        &self,
+        agent_id: &str,
+        expected_incarnation: u64,
+        deletion_id: &str,
+        target_policy_version: Option<u32>,
+    ) -> std::result::Result<holon_domain::DeletionPolicyMigrationPreflight, PublicAgentError> {
+        self.validate_agent_id(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        let identity = self
+            .agent_identity_record(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .ok_or_else(|| PublicAgentError::NotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        let runtime_absent = self.deletion_runtime_absent(agent_id).await;
+        let host = self.clone();
+        let deletion_id = deletion_id.to_owned();
+        let target_version = target_policy_version.unwrap_or(
+            crate::runtime_db::agent_deletion_cleanup::handoff::CURRENT_DELETION_HANDOFF_POLICY_VERSION,
+        );
+        tokio::task::spawn_blocking(move || {
+            host.preflight_migrate_handoff_policy_sync(
+                &identity,
+                expected_incarnation,
+                &deletion_id,
+                target_version,
+                runtime_absent,
+            )
+        })
+        .await
+        .map_err(|error| PublicAgentError::Runtime(error.into()))?
+        .map_err(|error| PublicAgentError::DeleteForbidden {
+            agent_id: agent_id.to_string(),
+            reason: format!("{error:#}"),
+        })
+    }
+
     /// Operator-scoped explicit resolution for a stopped deletion job.
     ///
     /// Only a `NeedsAttention` job is resolvable. Abandoning returns the
@@ -966,6 +1007,7 @@ impl RuntimeHost {
                 AgentDeletionResolution::ResumeWorkspace { .. }
                     | AgentDeletionResolution::RetainConflictingRoot { .. }
                     | AgentDeletionResolution::ReverifyWorkspace { .. }
+                    | AgentDeletionResolution::MigrateHandoffPolicy { .. }
             ) && !self.deletion_runtime_absent(agent_id).await
             {
                 return Err(PublicAgentError::DeleteForbidden {
@@ -1016,6 +1058,23 @@ impl RuntimeHost {
                         incarnation,
                         deletion_id,
                     } => host.retry_deletion_archive(&identity, incarnation, &deletion_id, &operator),
+                    AgentDeletionResolution::MigrateHandoffPolicy {
+                        incarnation,
+                        deletion_id,
+                        expected_from_policy_version,
+                        target_policy_version,
+                        reason,
+                        confirmation_token,
+                    } => host.migrate_handoff_policy(
+                        &identity,
+                        incarnation,
+                        &deletion_id,
+                        expected_from_policy_version,
+                        target_policy_version,
+                        &reason,
+                        &confirmation_token,
+                        &operator,
+                    ),
                     AgentDeletionResolution::Abandon => unreachable!(),
                 };
                 result.map(|(job, cleanup)| (identity, job, cleanup))

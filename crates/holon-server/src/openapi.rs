@@ -153,11 +153,12 @@ const ROUTES: &[RouteSpec] = &[
     route_with_response("delete", "/control/agents/{agent_id}", "deleteAgent", "control", "Delete agent", "Fence an agent and create or return its durable deletion job. Supplying expected_incarnation without force selects the shared safe cleanup admission for ephemeral supervision-attached children. Supplying force=true previews (dry_run=true) or executes (confirm=true, expected_incarnation, reason) explicit control-plane force delete for a currently supervised private ephemeral child, archiving user deliverables by default and recording a durable agent_force_delete_requested audit.", Some("DeleteAgentRequest"), "AgentDeletionResponse", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/cleanup-preflight", "preflightAgentCleanup", "control", "Preflight safe agent cleanup", "Run a read-only safe cleanup preflight for an explicit agent_id and expected_incarnation without writing, fencing, or waking the target runtime.", None, "AgentCleanupPreflightResponse", AuthKind::Control),
     route_with_response("get", "/control/agent-deletions", "listAgentDeletions", "control", "List agent deletions needing attention", "List deletion jobs parked in needs_attention with full diagnostics (deletion_id, agent_id, phase, attempts, failure_kind, last_error, workspace_conflict) for operator triage. The status filter currently accepts only needs_attention; resolving a job stays on the per-agent resolve endpoint.", None, "AgentDeletionListResponse", AuthKind::Control),
-    route_with_response("get", "/control/agent-deletions/resources", "listDeletionResources", "control", "List deletion resources", "Authenticated operator only. Lists unresolved resources after identity completion. Supply both original deletion_id and incarnation for history, including settled roots.", None, "DeletionResources", AuthKind::Control),
-    route("post", "/control/agent-deletions/resources", "retryDeletionResource", "control", "Retry one retained root", "Authenticated operator only. Accept one versioned retry for a retryable retained root. Never forces removal or reopens identity deletion.", Some("RetryDeletionResource"), AuthKind::Control),
-    route_with_response("get", "/control/agent-deletions/{deletion_id}", "getAgentDeletionRecord", "control", "Get durable agent deletion record", "Read a durable deletion record by deletion_id, including its agent_force_delete_requested audit, linked terminal status, recovery decisions, and resource counts. Survives AgentHome removal, runtime-history GC, and same-ID reincarnation.", None, "AgentDeletionRecordResponse", AuthKind::Control),
+    route_with_response("get", "/control/agent-deletions/resources", "listDeletionResources", "control", "List deletion resources", "Authenticated operator only. Lists unresolved resources after identity completion by default. Supply both original deletion_id and incarnation for history, including settled roots. Pass include_incomplete=true to include handed-off records before identity completion read-only (disposal remains forbidden until identity completion), and optional execution_root_id to filter one resource.", None, "DeletionResources", AuthKind::Control),
+    route("post", "/control/agent-deletions/resources", "retryDeletionResource", "control", "Retry one retained root", "Authenticated operator only. Accept one versioned retry for an eligible retryable retained root after identity completion. Never forces removal or reopens identity deletion.", Some("RetryDeletionResource"), AuthKind::Control),
+    route_with_response("get", "/control/agent-deletions/{deletion_id}", "getAgentDeletionRecord", "control", "Get durable agent deletion record", "Read a durable deletion record by deletion_id, including its agent_force_delete_requested audit, handoff policy/migration metadata, linked terminal status, recovery decisions, and resource counts. Survives AgentHome removal, runtime-history GC, and same-ID reincarnation.", None, "AgentDeletionRecordResponse", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/delete-status", "agentDeleteStatus", "control", "Agent deletion status", "Return the identity tombstone and current or completed deletion job. Resource counts settle separately from identity completion.", None, "AgentDeletionStatusResponse", AuthKind::Control),
-    route_with_response("post", "/control/agents/{agent_id}/deletion/resolve", "resolveAgentDeletion", "control", "Resolve stopped agent deletion", "Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Reverify-workspace re-verifies a stopped Workspace occupancy conflict or legacy released_at format false-positive on the original job against current evidence without skipping phases or resetting the retry budget. Retry-archive retries a failed archive phase without changing the archive destination.", Some("ResolveAgentDeletionRequest"), "AgentDeletionResolveResponse", AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/deletion/migrate-policy-preflight", "preflightDeletionPolicyMigration", "control", "Preflight deletion handoff policy migration", "Read-only preflight for explicitly migrating a paused pre-handoff Workspace deletion job from an identifiable policy_version (1) to 2 without skipping Workspace or bypassing #5597 reverify-workspace.", None, "DeletionPolicyMigrationPreflightResponse", AuthKind::Control),
+    route_with_response("post", "/control/agents/{agent_id}/deletion/resolve", "resolveAgentDeletion", "control", "Resolve stopped agent deletion", "Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Reverify-workspace re-verifies a stopped Workspace occupancy conflict or legacy released_at format false-positive on the original job against current evidence without skipping phases or resetting the retry budget. Migrate-handoff-policy explicitly migrates a paused pre-handoff Workspace job from policy_version 1 to 2 after read-only preflight confirmation. Retry-archive retries a failed archive phase without changing the archive destination.", Some("ResolveAgentDeletionRequest"), "AgentDeletionResolveResponse", AuthKind::Control),
     route("post", "/control/agents/{agent_id}/reset-callback", "resetCallback", "control", "Reset external trigger callback", "Revoke the current external trigger and provision a fresh one with a new token.", None, AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/status", "getInboxStatus", "control", "Get inbox status", "Returns the watermarks, unread counters, wake hold and binding health for the target agent. Does not start the agent or modify its inbox.", None, "InboxAgentStatus", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/entries", "listInboxEntries", "control", "Read inbox entries", "Reads a bounded page of entry metadata without acknowledging entries. Grouping applies within the page only.", None, "InboxReadPage", AuthKind::Control),
@@ -890,6 +891,33 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
         parameters.extend([
             json!({"name":"deletion_id","in":"query","schema":{"type":"string"}}),
             json!({"name":"incarnation","in":"query","schema":{"type":"integer","minimum":0}}),
+            json!({"name":"include_incomplete","in":"query","schema":{"type":"boolean"}}),
+            json!({"name":"execution_root_id","in":"query","schema":{"type":"string"}}),
+        ]);
+    }
+    if spec.operation_id == "preflightDeletionPolicyMigration" {
+        parameters.extend([
+            json!({
+                "name": "expected_incarnation",
+                "in": "query",
+                "required": true,
+                "description": "Exact target identity incarnation to check against durable runtime state.",
+                "schema": {"type": "integer", "format": "uint64", "minimum": 0}
+            }),
+            json!({
+                "name": "deletion_id",
+                "in": "query",
+                "required": true,
+                "description": "Original paused pre-handoff deletion job ID.",
+                "schema": {"type": "string"}
+            }),
+            json!({
+                "name": "target_policy_version",
+                "in": "query",
+                "required": false,
+                "description": "Target handoff policy version (defaults to 2).",
+                "schema": {"type": "integer", "format": "uint32", "minimum": 1}
+            }),
         ]);
     }
     let mut op = json!({
