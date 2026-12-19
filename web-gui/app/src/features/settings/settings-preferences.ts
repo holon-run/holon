@@ -11,6 +11,7 @@ export const SETTINGS_TABS = [
   "credentials",
   "skills",
   "templates",
+  "connectorCatalog",
   "advanced",
 ] as const;
 export type SettingsTabKey = typeof SETTINGS_TABS[number];
@@ -27,6 +28,7 @@ export const SETTINGS_TAB_LABEL_KEYS: Record<SettingsTabKey, string> = {
   credentials: "settings.tabCredentials",
   skills: "settings.tabSkills",
   templates: "settings.tabTemplates",
+  connectorCatalog: "settings.tabConnectorCatalog",
   advanced: "settings.tabAdvanced",
 };
 
