@@ -22,17 +22,17 @@ use crate::http::{
     ConversationActivityResponse, ConversationLocateRequest, ConversationLocateResponse,
     ConversationReadQuery, ConversationShadowQuery, ConversationStreamMessage,
     ConversationSummaryResponse, CreateContentReportRequest, CreateContentReportResponse,
-    CreateTimerRequest, CurrentUserResponse, DeleteAgentRequest, DesktopCapabilities,
-    EnqueueResponse, ExternalTriggerEnsureResponse, ExternalTriggerListResponse,
-    ExternalTriggerRevokeRequest, ExternalTriggerRevokeResponse, ForceDeletePreviewResponse,
-    HandshakeResponse, MarkBriefReadRequest, MemoryGetRequest, ModelConfigMigrationRequest,
-    NativeSessionResponse, PairingIssueResponse, PairingRedeemRequest, PickWorkItemRequest,
-    PickWorkItemResponse, ResolveAgentDeletionRequest, ResolveFileReferencesRequest,
-    ResolveFileReferencesResponse, RevealFileRequest, RuntimeConfigReadResponse,
-    RuntimeConfigUpdateRequest, RuntimeConfigUpdateResponse, RuntimeDecisionTestRequest,
-    RuntimeDecisionTestResponse, SearchRequest, SearchResponse, SessionExchangeRequest,
-    SessionResponse, TailscaleServeStatus, UpdateWorkItemRequest,
-    CONVERSATION_SHADOW_DEFAULT_LIMIT,
+    CreateTimerRequest, CurrentUserResponse, DeleteAgentRequest,
+    DeletionPolicyMigrationPreflightResponse, DesktopCapabilities, EnqueueResponse,
+    ExternalTriggerEnsureResponse, ExternalTriggerListResponse, ExternalTriggerRevokeRequest,
+    ExternalTriggerRevokeResponse, ForceDeletePreviewResponse, HandshakeResponse,
+    MarkBriefReadRequest, MemoryGetRequest, ModelConfigMigrationRequest, NativeSessionResponse,
+    PairingIssueResponse, PairingRedeemRequest, PickWorkItemRequest, PickWorkItemResponse,
+    ResolveAgentDeletionRequest, ResolveFileReferencesRequest, ResolveFileReferencesResponse,
+    RevealFileRequest, RuntimeConfigReadResponse, RuntimeConfigUpdateRequest,
+    RuntimeConfigUpdateResponse, RuntimeDecisionTestRequest, RuntimeDecisionTestResponse,
+    SearchRequest, SearchResponse, SessionExchangeRequest, SessionResponse, TailscaleServeStatus,
+    UpdateWorkItemRequest, CONVERSATION_SHADOW_DEFAULT_LIMIT,
 };
 use holon_client::wire::{
     AckDeadLetterRequest, QueueDispositionsPage, SetRuntimeCredentialRequest,
@@ -579,6 +579,10 @@ fn component_schemas() -> Map<String, Value> {
     schemas.insert(
         "AgentDeletionRecordResponse".into(),
         component_schema::<AgentDeletionRecordResponse>(),
+    );
+    schemas.insert(
+        "DeletionPolicyMigrationPreflightResponse".into(),
+        component_schema::<DeletionPolicyMigrationPreflightResponse>(),
     );
     schemas.insert(
         "DeletionResources".into(),

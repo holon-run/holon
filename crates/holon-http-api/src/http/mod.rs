@@ -721,6 +721,11 @@ pub fn router(state: AppState) -> Router {
             get(control::agent_deletion_status),
         )
         .route(
+            "/control/agents/{agent_id}/deletion/migrate-policy-preflight",
+            get(control::preflight_deletion_policy_migration)
+                .layer(map_response(prevent_agent_read_caching)),
+        )
+        .route(
             "/control/agents/{agent_id}/deletion/resolve",
             post(control::resolve_agent_deletion),
         )

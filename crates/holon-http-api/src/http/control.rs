@@ -2224,6 +2224,9 @@ fn require_resource_operator(
 pub struct ResourceQuery {
     deletion_id: Option<String>,
     incarnation: Option<u64>,
+    #[serde(default)]
+    include_incomplete: Option<bool>,
+    execution_root_id: Option<String>,
 }
 
 pub async fn deletion_resources(
@@ -2234,15 +2237,77 @@ pub async fn deletion_resources(
     require_resource_operator(&headers, &state)?;
     let original = match (query.deletion_id.as_deref(), query.incarnation) {
         (None, None) => None,
-        (Some(id), Some(n)) => Some((id, n)),
+        (Some(id), Some(n)) if !id.is_empty() => Some((id, n)),
         _ => return Err(bad_request("provide both deletion_id and incarnation")),
+    };
+    let execution_root_id = match query.execution_root_id.as_deref() {
+        None => None,
+        Some(root) if !root.is_empty() => Some(root),
+        Some(_) => return Err(bad_request("execution_root_id must not be empty")),
+    };
+    let filter = crate::deletion::DeletionResourcesFilter {
+        original,
+        include_incomplete: query.include_incomplete.unwrap_or(false),
+        execution_root_id,
     };
     Ok(Json(
         state
             .host
-            .operator_deletion_resources(original)
+            .operator_deletion_resources_filtered(&filter)
             .map_err(error_response)?,
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeletionPolicyMigrationPreflightQuery {
+    pub expected_incarnation: u64,
+    pub deletion_id: String,
+    pub target_policy_version: Option<u32>,
+}
+
+/// Read-only preflight for explicit deletion handoff policy migration
+/// (`policy_version 1 -> 2`) on a paused pre-handoff Workspace job (#5602).
+pub async fn preflight_deletion_policy_migration(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    query: Result<
+        Query<DeletionPolicyMigrationPreflightQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
+    let Query(query) = query.map_err(|_| {
+        http_error(
+            StatusCode::BAD_REQUEST,
+            HttpErrorEnvelope::new(
+                "invalid_argument",
+                "expected_incarnation and deletion_id query parameters are required; unknown query fields are not allowed",
+            ),
+        )
+    })?;
+    if query.deletion_id.trim().is_empty() {
+        return Err(http_error(
+            StatusCode::BAD_REQUEST,
+            HttpErrorEnvelope::new("invalid_argument", "deletion_id must not be empty"),
+        ));
+    }
+    let preflight = state
+        .host
+        .preflight_deletion_policy_migration(
+            &agent_id,
+            query.expected_incarnation,
+            &query.deletion_id,
+            query.target_policy_version,
+        )
+        .await
+        .map_err(agent_access_error)?;
+    Ok(Json(DeletionPolicyMigrationPreflightResponse {
+        ok: true,
+        preflight,
+    }))
 }
 
 pub async fn retry_deletion_resource(

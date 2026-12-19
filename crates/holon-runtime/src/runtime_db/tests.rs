@@ -7389,7 +7389,7 @@ CREATE TABLE storage_domains (
             )?;
         assert_eq!(
             (count, id, incarnation, policy),
-            (1, new_job.deletion_id, new.incarnation, 1)
+            (1, new_job.deletion_id, new.incarnation, 2)
         );
         assert_eq!(
             reopened.agent_deletions().latest_for_agent("legacy")?,

@@ -1133,8 +1133,44 @@ impl LocalClient {
         &self,
         original: Option<(&str, u64)>,
     ) -> Result<Vec<wire::DeletionResource>> {
-        self.get_control_json(&deletion_resources_path(original)?)
+        self.deletion_resources_filtered(original, false, None)
             .await
+    }
+
+    pub async fn deletion_resources_filtered(
+        &self,
+        original: Option<(&str, u64)>,
+        include_incomplete: bool,
+        execution_root_id: Option<&str>,
+    ) -> Result<Vec<wire::DeletionResource>> {
+        self.get_control_json(&deletion_resources_path_filtered(
+            original,
+            include_incomplete,
+            execution_root_id,
+        )?)
+        .await
+    }
+
+    pub async fn preflight_deletion_policy_migration(
+        &self,
+        agent_id: &str,
+        expected_incarnation: u64,
+        deletion_id: &str,
+        target_policy_version: Option<u32>,
+    ) -> Result<wire::DeletionPolicyMigrationPreflightResponse> {
+        holon_domain::ids::validate_agent_id_format(agent_id)?;
+        anyhow::ensure!(!deletion_id.trim().is_empty(), "invalid deletion id");
+        let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+        encoded.append_pair("expected_incarnation", &expected_incarnation.to_string());
+        encoded.append_pair("deletion_id", deletion_id);
+        if let Some(target) = target_policy_version {
+            encoded.append_pair("target_policy_version", &target.to_string());
+        }
+        let query = encoded.finish();
+        self.get_control_json(&format!(
+            "/control/agents/{agent_id}/deletion/migrate-policy-preflight?{query}"
+        ))
+        .await
     }
 
     pub async fn retry_deletion_resource(
@@ -2475,16 +2511,37 @@ struct ErrorPayload {
     correlation: Box<RuntimeErrorContext>,
 }
 
+#[cfg(test)]
 fn deletion_resources_path(original: Option<(&str, u64)>) -> Result<String> {
+    deletion_resources_path_filtered(original, false, None)
+}
+
+fn deletion_resources_path_filtered(
+    original: Option<(&str, u64)>,
+    include_incomplete: bool,
+    execution_root_id: Option<&str>,
+) -> Result<String> {
     let mut path = "/control/agent-deletions/resources".to_owned();
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    let mut has_query = false;
     if let Some((id, incarnation)) = original {
         anyhow::ensure!(!id.is_empty(), "invalid deletion id");
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("deletion_id", id)
-            .append_pair("incarnation", &incarnation.to_string())
-            .finish();
+        serializer.append_pair("deletion_id", id);
+        serializer.append_pair("incarnation", &incarnation.to_string());
+        has_query = true;
+    }
+    if include_incomplete {
+        serializer.append_pair("include_incomplete", "true");
+        has_query = true;
+    }
+    if let Some(root) = execution_root_id {
+        anyhow::ensure!(!root.is_empty(), "invalid execution root id");
+        serializer.append_pair("execution_root_id", root);
+        has_query = true;
+    }
+    if has_query {
         path.push('?');
-        path.push_str(&query);
+        path.push_str(&serializer.finish());
     }
     Ok(path)
 }

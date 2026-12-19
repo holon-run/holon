@@ -988,6 +988,105 @@ fn apply_acp_thinking_level_support_transaction(
     Ok(())
 }
 
+fn migrate_deletion_handoff_policy_v2(
+    connection: &mut Connection,
+    migration: &Migration,
+) -> Result<()> {
+    connection.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let result = (|| -> Result<()> {
+        let transaction = begin_migration_transaction(connection)?;
+        if table_exists_internal(&transaction, "deletion_handoffs")? {
+            let columns = transaction
+                .prepare("PRAGMA table_info(deletion_handoffs)")?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if !columns.iter().any(|column| column == "identity_status") {
+                transaction.execute_batch(
+                    r#"
+CREATE TABLE deletion_handoffs_v2 (
+    deletion_id TEXT PRIMARY KEY NOT NULL,
+    agent_id TEXT NOT NULL,
+    incarnation INTEGER NOT NULL,
+    policy_version INTEGER NOT NULL CHECK(policy_version IN (1, 2)),
+    handed_off_at TEXT,
+    completed_at TEXT,
+    identity_status TEXT,
+    identity_phase TEXT,
+    identity_blocker TEXT,
+    previous_policy_version INTEGER,
+    migrated_at TEXT,
+    migrated_by TEXT,
+    migration_reason TEXT,
+    UNIQUE (deletion_id, incarnation),
+    CHECK(completed_at IS NULL OR handed_off_at IS NOT NULL)
+);
+INSERT INTO deletion_handoffs_v2 (
+    deletion_id,
+    agent_id,
+    incarnation,
+    policy_version,
+    handed_off_at,
+    completed_at,
+    identity_status,
+    identity_phase
+)
+SELECT
+    deletion_id,
+    agent_id,
+    incarnation,
+    policy_version,
+    handed_off_at,
+    completed_at,
+    CASE WHEN completed_at IS NOT NULL THEN 'completed' ELSE NULL END,
+    CASE WHEN completed_at IS NOT NULL THEN 'finalize' ELSE NULL END
+FROM deletion_handoffs;
+DROP TABLE deletion_handoffs;
+ALTER TABLE deletion_handoffs_v2 RENAME TO deletion_handoffs;
+CREATE INDEX idx_deletion_handoff_owner ON deletion_handoffs(agent_id, incarnation);
+"#,
+                )?;
+            }
+        }
+        if table_exists_internal(&transaction, "deletion_resources")? {
+            let columns = transaction
+                .prepare("PRAGMA table_info(deletion_resources)")?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if !columns.iter().any(|column| column == "evidence_basis") {
+                transaction.execute_batch(
+                    "ALTER TABLE deletion_resources ADD COLUMN evidence_basis TEXT;",
+                )?;
+            }
+        }
+        record_migration(&transaction, migration)?;
+        transaction.commit()?;
+        Ok(())
+    })();
+    connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+    result?;
+    if table_exists_on_connection(connection, "deletion_resources")? {
+        let violations: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_check('deletion_resources')",
+            [],
+            |row| row.get(0),
+        )?;
+        if violations != 0 {
+            bail!(
+                "deletion_handoff_policy_v2 left {violations} foreign-key violations on deletion_resources"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn table_exists_on_connection(connection: &Connection, name: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
 fn migrate_wait_trigger_identity(connection: &mut Connection, migration: &Migration) -> Result<()> {
     let transaction = begin_migration_transaction(connection)?;
     apply_wait_trigger_identity_transaction(&transaction, migration)?;
@@ -5208,6 +5307,11 @@ ALTER TABLE acp_profile_model_choices ADD COLUMN thinking_choices_json TEXT;
         name: "agent_force_delete_audits",
         sql: include_str!("agent_force_delete_audits.sql"),
     },
+    Migration {
+        version: DELETION_HANDOFF_POLICY_V2_VERSION,
+        name: "deletion_handoff_policy_v2",
+        sql: "",
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5215,6 +5319,7 @@ pub const TRANSCRIPT_TOOL_RESULT_REFS_VERSION: i64 = 144;
 pub const RETIRED_REDUNDANT_RECEIPTS_CLEANUP_VERSION: i64 = 145;
 pub const ACP_THINKING_LEVEL_SUPPORT_VERSION: i64 = 146;
 pub const AGENT_FORCE_DELETE_AUDITS_VERSION: i64 = 147;
+pub const DELETION_HANDOFF_POLICY_V2_VERSION: i64 = 148;
 
 pub const RETIRED_DEAD_LEGACY_TABLES: &[&str] = &[
     "input_evidence_ownership_audit",
@@ -5882,6 +5987,9 @@ fn apply_migration_observed(
         }
         if migration.name == "acp_thinking_level_support" {
             return migrate_acp_thinking_level_support(connection, migration);
+        }
+        if migration.name == "deletion_handoff_policy_v2" {
+            return migrate_deletion_handoff_policy_v2(connection, migration);
         }
 
         let transaction = begin_migration_transaction(connection)?;

@@ -168,6 +168,20 @@ If the checkout was removed but final archival failed, retry removal by root
 ID with branch policy `keep`, or use workspace reconciliation. A registry-only
 retry never deletes a branch; verify and handle any leftover branch separately.
 
+During decoupled agent-deletion handoff (#5602), physical Git removal never
+runs inside the identity deletion transaction and never runs before identity
+completion. Post-completion resource disposal uses per-resource version
+conditional updates and per-root exclusive `intent_at`, re-checking original
+ownership, registration hash, absence of sibling active registrations sharing
+the same `filesystem_path`, checkout generation, live holders, and worktree
+cleanliness before setting `intent_at` and again before invoking Git. If
+`git worktree remove` returns a timeout or error after `intent_at` is recorded,
+the worker verifies disk and fresh Git absence before settling and never
+blindly replays `git worktree remove` (nor does an explicit resource retry
+clear a previously recorded `intent_at`). A recreated agent with the same ID
+never inherits old-incarnation worktree registrations, authorizations, or
+occupancies.
+
 If the active worktree root itself is missing, the scheduler may switch the
 agent to its own AgentHome without requiring repository identity evidence.
 It still requires a matching durable root registration; cold startup does not

@@ -712,6 +712,71 @@
                     ],
                     "type": "string"
                   },
+                  "policy_migration": {
+                    "description": "Durable receipt for explicitly migrating a paused pre-handoff Workspace\n deletion job from an identifiable handoff policy version (v1) to v2 (#5602).\n Bound strictly to the original job, incarnation, policy versions, and live\n evidence digest from read-only preflight; never skips Workspace.",
+                    "properties": {
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "from_policy_version": {
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "migrated_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "operator": {
+                        "type": "string"
+                      },
+                      "reason": {
+                        "type": "string"
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "to_policy_version": {
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "from_policy_version",
+                      "to_policy_version",
+                      "operator",
+                      "reason",
+                      "stopped_at",
+                      "migrated_at",
+                      "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "requested_by": {
                     "type": "string"
                   },
@@ -1422,6 +1487,71 @@
                   ],
                   "type": "string"
                 },
+                "policy_migration": {
+                  "description": "Durable receipt for explicitly migrating a paused pre-handoff Workspace\n deletion job from an identifiable handoff policy version (v1) to v2 (#5602).\n Bound strictly to the original job, incarnation, policy versions, and live\n evidence digest from read-only preflight; never skips Workspace.",
+                  "properties": {
+                    "consumed_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "evidence_sha256": {
+                      "type": "string"
+                    },
+                    "from_policy_version": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "incarnation": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "invalidated_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "migrated_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "operator": {
+                      "type": "string"
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "stopped_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "to_policy_version": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "incarnation",
+                    "from_policy_version",
+                    "to_policy_version",
+                    "operator",
+                    "reason",
+                    "stopped_at",
+                    "migrated_at",
+                    "evidence_sha256"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "requested_by": {
                   "type": "string"
                 },
@@ -1875,6 +2005,19 @@
                   "null"
                 ]
               },
+              "handed_off_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "identity_blocker": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "incarnation": {
                 "format": "uint64",
                 "minimum": 0,
@@ -2187,6 +2330,71 @@
                     ],
                     "type": "string"
                   },
+                  "policy_migration": {
+                    "description": "Durable receipt for explicitly migrating a paused pre-handoff Workspace\n deletion job from an identifiable handoff policy version (v1) to v2 (#5602).\n Bound strictly to the original job, incarnation, policy versions, and live\n evidence digest from read-only preflight; never skips Workspace.",
+                    "properties": {
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "from_policy_version": {
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "migrated_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "operator": {
+                        "type": "string"
+                      },
+                      "reason": {
+                        "type": "string"
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "to_policy_version": {
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "from_policy_version",
+                      "to_policy_version",
+                      "operator",
+                      "reason",
+                      "stopped_at",
+                      "migrated_at",
+                      "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "requested_by": {
                     "type": "string"
                   },
@@ -2468,6 +2676,50 @@
                   "finalize"
                 ],
                 "type": "string"
+              },
+              "policy_migration": {
+                "description": "Durable audit summary of an explicit handoff policy migration (#5602).",
+                "properties": {
+                  "from_policy_version": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "migrated_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "migrated_by": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "to_policy_version": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "from_policy_version",
+                  "to_policy_version",
+                  "migrated_at",
+                  "migrated_by",
+                  "reason"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "policy_version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "recovery_decisions": {
                 "default": [],
@@ -2997,6 +3249,71 @@
                   "finalize"
                 ],
                 "type": "string"
+              },
+              "policy_migration": {
+                "description": "Durable receipt for explicitly migrating a paused pre-handoff Workspace\n deletion job from an identifiable handoff policy version (v1) to v2 (#5602).\n Bound strictly to the original job, incarnation, policy versions, and live\n evidence digest from read-only preflight; never skips Workspace.",
+                "properties": {
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "from_policy_version": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "migrated_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "operator": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "to_policy_version": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "from_policy_version",
+                  "to_policy_version",
+                  "operator",
+                  "reason",
+                  "stopped_at",
+                  "migrated_at",
+                  "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "requested_by": {
                 "type": "string"
@@ -3654,6 +3971,71 @@
                   "finalize"
                 ],
                 "type": "string"
+              },
+              "policy_migration": {
+                "description": "Durable receipt for explicitly migrating a paused pre-handoff Workspace\n deletion job from an identifiable handoff policy version (v1) to v2 (#5602).\n Bound strictly to the original job, incarnation, policy versions, and live\n evidence digest from read-only preflight; never skips Workspace.",
+                "properties": {
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "from_policy_version": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "migrated_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "operator": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "to_policy_version": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "from_policy_version",
+                  "to_policy_version",
+                  "operator",
+                  "reason",
+                  "stopped_at",
+                  "migrated_at",
+                  "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "requested_by": {
                 "type": "string"
@@ -4346,6 +4728,71 @@
                   "finalize"
                 ],
                 "type": "string"
+              },
+              "policy_migration": {
+                "description": "Durable receipt for explicitly migrating a paused pre-handoff Workspace\n deletion job from an identifiable handoff policy version (v1) to v2 (#5602).\n Bound strictly to the original job, incarnation, policy versions, and live\n evidence digest from read-only preflight; never skips Workspace.",
+                "properties": {
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "from_policy_version": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "migrated_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "operator": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "to_policy_version": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "from_policy_version",
+                  "to_policy_version",
+                  "operator",
+                  "reason",
+                  "stopped_at",
+                  "migrated_at",
+                  "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "requested_by": {
                 "type": "string"
@@ -5642,6 +6089,71 @@
                   "finalize"
                 ],
                 "type": "string"
+              },
+              "policy_migration": {
+                "description": "Durable receipt for explicitly migrating a paused pre-handoff Workspace\n deletion job from an identifiable handoff policy version (v1) to v2 (#5602).\n Bound strictly to the original job, incarnation, policy versions, and live\n evidence digest from read-only preflight; never skips Workspace.",
+                "properties": {
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "from_policy_version": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "migrated_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "operator": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "to_policy_version": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "from_policy_version",
+                  "to_policy_version",
+                  "operator",
+                  "reason",
+                  "stopped_at",
+                  "migrated_at",
+                  "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "requested_by": {
                 "type": "string"
@@ -22448,9 +22960,146 @@
         "title": "DeleteAgentRequest",
         "type": "object"
       },
+      "DeletionPolicyMigrationPreflightResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "preflight": {
+            "description": "Structured read-only preflight result for explicit deletion handoff policy\n migration (`policy_version 1 -> 2`) on a paused pre-handoff Workspace job\n (#5602). Performs zero writes, wakes, or runtime loads.",
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "confirmation_token": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "current_policy_version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "deletion_id": {
+                "type": "string"
+              },
+              "eligible": {
+                "type": "boolean"
+              },
+              "handed_off": {
+                "type": "boolean"
+              },
+              "identity_status": {
+                "enum": [
+                  "active",
+                  "deleting",
+                  "deleted"
+                ],
+                "type": "string"
+              },
+              "incarnation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "job_phase": {
+                "enum": [
+                  "fence",
+                  "quiesce",
+                  "ingress",
+                  "scheduler",
+                  "workspace",
+                  "archive",
+                  "index",
+                  "home",
+                  "finalize"
+                ],
+                "type": "string"
+              },
+              "job_status": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "pending",
+                      "running",
+                      "retryable_failed",
+                      "completed"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "const": "needs_attention",
+                    "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "abandoned",
+                    "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                    "type": "string"
+                  }
+                ]
+              },
+              "message": {
+                "type": "string"
+              },
+              "missing_evidence": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "next_steps": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "reason_code": {
+                "type": "string"
+              },
+              "target_policy_version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "agent_id",
+              "deletion_id",
+              "incarnation",
+              "identity_status",
+              "job_status",
+              "job_phase",
+              "target_policy_version",
+              "handed_off",
+              "eligible",
+              "reason_code",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "ok",
+          "preflight"
+        ],
+        "title": "DeletionPolicyMigrationPreflightResponse",
+        "type": "object"
+      },
       "DeletionResources": {
         "items": {
           "properties": {
+            "agent_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "attempt_id": {
               "type": [
                 "string",
@@ -22460,8 +23109,40 @@
             "deletion_id": {
               "type": "string"
             },
+            "disposal_allowed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "evidence_basis": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "execution_root_id": {
               "type": "string"
+            },
+            "identity_blocker": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "identity_completed": {
+              "default": false,
+              "type": "boolean"
+            },
+            "identity_phase": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "identity_status": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "incarnation": {
               "format": "uint64",
@@ -23522,6 +24203,71 @@
                       "finalize"
                     ],
                     "type": "string"
+                  },
+                  "policy_migration": {
+                    "description": "Durable receipt for explicitly migrating a paused pre-handoff Workspace\n deletion job from an identifiable handoff policy version (v1) to v2 (#5602).\n Bound strictly to the original job, incarnation, policy versions, and live\n evidence digest from read-only preflight; never skips Workspace.",
+                    "properties": {
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "from_policy_version": {
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "migrated_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "operator": {
+                        "type": "string"
+                      },
+                      "reason": {
+                        "type": "string"
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "to_policy_version": {
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "from_policy_version",
+                      "to_policy_version",
+                      "operator",
+                      "reason",
+                      "stopped_at",
+                      "migrated_at",
+                      "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
                   },
                   "requested_by": {
                     "type": "string"
@@ -31233,6 +31979,71 @@
                     ],
                     "type": "string"
                   },
+                  "policy_migration": {
+                    "description": "Durable receipt for explicitly migrating a paused pre-handoff Workspace\n deletion job from an identifiable handoff policy version (v1) to v2 (#5602).\n Bound strictly to the original job, incarnation, policy versions, and live\n evidence digest from read-only preflight; never skips Workspace.",
+                    "properties": {
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "from_policy_version": {
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "migrated_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "operator": {
+                        "type": "string"
+                      },
+                      "reason": {
+                        "type": "string"
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "to_policy_version": {
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "from_policy_version",
+                      "to_policy_version",
+                      "operator",
+                      "reason",
+                      "stopped_at",
+                      "migrated_at",
+                      "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "requested_by": {
                     "type": "string"
                   },
@@ -32786,6 +33597,53 @@
                 },
                 "required": [
                   "retry_archive"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Explicitly migrate a paused pre-handoff Workspace deletion job from an\n identifiable handoff policy version (v1) to v2 after read-only preflight\n confirmation (#5602). Never skips Workspace and never bypasses #5597.",
+                "properties": {
+                  "migrate_handoff_policy": {
+                    "properties": {
+                      "confirmation_token": {
+                        "type": "string"
+                      },
+                      "deletion_id": {
+                        "type": "string"
+                      },
+                      "expected_from_policy_version": {
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "reason": {
+                        "type": "string"
+                      },
+                      "target_policy_version": {
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "deletion_id",
+                      "expected_from_policy_version",
+                      "target_policy_version",
+                      "reason",
+                      "confirmation_token"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "migrate_handoff_policy"
                 ],
                 "type": "object"
               }
@@ -44936,7 +45794,7 @@
     },
     "/api/control/agent-deletions/resources": {
       "get": {
-        "description": "Authenticated operator only. Lists unresolved resources after identity completion. Supply both original deletion_id and incarnation for history, including settled roots.",
+        "description": "Authenticated operator only. Lists unresolved resources after identity completion by default. Supply both original deletion_id and incarnation for history, including settled roots. Pass include_incomplete=true to include handed-off records before identity completion read-only (disposal remains forbidden until identity completion), and optional execution_root_id to filter one resource.",
         "operationId": "listDeletionResources",
         "parameters": [
           {
@@ -44952,6 +45810,20 @@
             "schema": {
               "minimum": 0,
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_incomplete",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "execution_root_id",
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -44998,7 +45870,7 @@
         ]
       },
       "post": {
-        "description": "Authenticated operator only. Accept one versioned retry for a retryable retained root. Never forces removal or reopens identity deletion.",
+        "description": "Authenticated operator only. Accept one versioned retry for an eligible retryable retained root after identity completion. Never forces removal or reopens identity deletion.",
         "operationId": "retryDeletionResource",
         "parameters": [],
         "requestBody": {
@@ -45074,7 +45946,7 @@
     },
     "/api/control/agent-deletions/{deletion_id}": {
       "get": {
-        "description": "Read a durable deletion record by deletion_id, including its agent_force_delete_requested audit, linked terminal status, recovery decisions, and resource counts. Survives AgentHome removal, runtime-history GC, and same-ID reincarnation.",
+        "description": "Read a durable deletion record by deletion_id, including its agent_force_delete_requested audit, handoff policy/migration metadata, linked terminal status, recovery decisions, and resource counts. Survives AgentHome removal, runtime-history GC, and same-ID reincarnation.",
         "operationId": "getAgentDeletionRecord",
         "parameters": [],
         "responses": {
@@ -46368,9 +47240,98 @@
         ]
       }
     },
+    "/api/control/agents/{agent_id}/deletion/migrate-policy-preflight": {
+      "get": {
+        "description": "Read-only preflight for explicitly migrating a paused pre-handoff Workspace deletion job from an identifiable policy_version (1) to 2 without skipping Workspace or bypassing #5597 reverify-workspace.",
+        "operationId": "preflightDeletionPolicyMigration",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exact target identity incarnation to check against durable runtime state.",
+            "in": "query",
+            "name": "expected_incarnation",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Original paused pre-handoff deletion job ID.",
+            "in": "query",
+            "name": "deletion_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Target handoff policy version (defaults to 2).",
+            "in": "query",
+            "name": "target_policy_version",
+            "required": false,
+            "schema": {
+              "format": "uint32",
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletionPolicyMigrationPreflightResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preflight deletion handoff policy migration",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/control/agents/{agent_id}/deletion/resolve": {
       "post": {
-        "description": "Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Reverify-workspace re-verifies a stopped Workspace occupancy conflict or legacy released_at format false-positive on the original job against current evidence without skipping phases or resetting the retry budget. Retry-archive retries a failed archive phase without changing the archive destination.",
+        "description": "Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Reverify-workspace re-verifies a stopped Workspace occupancy conflict or legacy released_at format false-positive on the original job against current evidence without skipping phases or resetting the retry budget. Migrate-handoff-policy explicitly migrates a paused pre-handoff Workspace job from policy_version 1 to 2 after read-only preflight confirmation. Retry-archive retries a failed archive phase without changing the archive destination.",
         "operationId": "resolveAgentDeletion",
         "parameters": [
           {

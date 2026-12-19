@@ -74,6 +74,27 @@ fn deletion_resource_history_preserves_opaque_ids() {
             ]
         );
     }
+    let filtered = super::deletion_resources_path_filtered(
+        Some(("deletion:child-terminal:lease_1", 3)),
+        true,
+        Some("er_shared_1"),
+    )
+    .unwrap();
+    let url = url::Url::parse(&format!("http://localhost{filtered}")).unwrap();
+    assert_eq!(url.path(), path);
+    assert_eq!(
+        url.query_pairs().into_owned().collect::<Vec<_>>(),
+        [
+            (
+                "deletion_id".into(),
+                "deletion:child-terminal:lease_1".into()
+            ),
+            ("incarnation".into(), "3".into()),
+            ("include_incomplete".into(), "true".into()),
+            ("execution_root_id".into(), "er_shared_1".into()),
+        ]
+    );
+    assert!(super::deletion_resources_path_filtered(None, true, Some("")).is_err());
 }
 
 #[test]

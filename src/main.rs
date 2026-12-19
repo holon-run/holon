@@ -8447,6 +8447,8 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             force,
             reason,
             confirmation_token,
+            from_policy_version,
+            target_policy_version,
             no_archive,
             expected_incarnation,
             cascade_supervised_children,
@@ -8466,6 +8468,8 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                 force,
                 reason,
                 confirmation_token,
+                from_policy_version,
+                target_policy_version,
                 no_archive,
                 expected_incarnation,
                 cascade_supervised_children,
@@ -8483,6 +8487,8 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             status,
             json,
             resources,
+            include_incomplete,
+            execution_root_id,
             deletion_id,
             incarnation,
             retry_root,
@@ -8511,20 +8517,34 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                 );
             }
             let resources = client
-                .deletion_resources(deletion_id.as_deref().zip(incarnation))
+                .deletion_resources_filtered(
+                    deletion_id.as_deref().zip(incarnation),
+                    include_incomplete,
+                    execution_root_id.as_deref(),
+                )
                 .await?;
             if json {
                 return print_json(&serde_json::to_value(resources)?);
             }
             for entry in resources {
                 eprintln!(
-                    "{} incarnation={} root={} version={} {} {}: {}",
+                    "{} incarnation={} root={} version={} status={} reason={} basis={} identity={}/{} completed={} disposal_allowed={}{} next: {}",
                     entry.deletion_id,
                     entry.incarnation,
                     entry.execution_root_id,
                     entry.version,
                     entry.status,
                     entry.reason.as_deref().unwrap_or("-"),
+                    entry.evidence_basis.as_deref().unwrap_or("-"),
+                    entry.identity_status.as_deref().unwrap_or("unknown"),
+                    entry.identity_phase.as_deref().unwrap_or("-"),
+                    entry.identity_completed,
+                    entry.disposal_allowed,
+                    entry
+                        .identity_blocker
+                        .as_deref()
+                        .map(|b| format!(" identity_blocker={b}"))
+                        .unwrap_or_default(),
                     entry.next_step
                 );
             }
@@ -9122,6 +9142,8 @@ async fn handle_agent_delete(
     force: bool,
     reason: Option<String>,
     confirmation_token: Option<String>,
+    from_policy_version: Option<u32>,
+    target_policy_version: Option<u32>,
     no_archive: bool,
     expected_incarnation: Option<u64>,
     cascade_supervised_children: bool,
@@ -9138,12 +9160,22 @@ async fn handle_agent_delete(
             config,
             agent_id,
             decision,
+            dry_run,
+            reason,
+            confirmation_token,
+            from_policy_version,
+            target_policy_version,
             expected_incarnation,
             deletion_id,
             execution_root_id,
             json,
         )
         .await;
+    }
+    if !force && (reason.is_some() || confirmation_token.is_some()) {
+        anyhow::bail!(
+            "--reason and --confirmation-token require --force or --resolve migrate-handoff-policy"
+        );
     }
     // Fail closed on a malformed ambient caller context before any control
     // request leaves this process (#4845). The declaration is advisory and
@@ -9473,10 +9505,16 @@ async fn supervised_child_incarnation(client: &LocalClient, agent_id: &str) -> R
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_agent_deletion_resolution(
     config: &AppConfig,
     agent_id: &str,
     decision: DeletionResolveDecision,
+    dry_run: bool,
+    reason: Option<String>,
+    confirmation_token: Option<String>,
+    from_policy_version: Option<u32>,
+    target_policy_version: Option<u32>,
     expected_incarnation: Option<u64>,
     deletion_id: Option<String>,
     execution_root_id: Option<String>,
@@ -9484,21 +9522,93 @@ async fn handle_agent_deletion_resolution(
 ) -> Result<()> {
     let client = LocalClient::new(config.clone())?
         .with_caller_agent_id(cli_invocation_context()?.map(|context| context.caller_agent_id))?;
+    if dry_run && decision != DeletionResolveDecision::MigrateHandoffPolicy {
+        anyhow::bail!("--dry-run with --resolve is only supported for migrate-handoff-policy");
+    }
+    if decision != DeletionResolveDecision::MigrateHandoffPolicy
+        && (reason.is_some()
+            || confirmation_token.is_some()
+            || from_policy_version.is_some()
+            || target_policy_version.is_some())
+    {
+        anyhow::bail!(
+            "--reason, --confirmation-token, --from-policy-version, and --target-policy-version \
+             with --resolve require --resolve migrate-handoff-policy"
+        );
+    }
     if !matches!(
         decision,
         DeletionResolveDecision::ResumeWorkspace
             | DeletionResolveDecision::RetainConflictingRoot
             | DeletionResolveDecision::ReverifyWorkspace
+            | DeletionResolveDecision::MigrateHandoffPolicy
             | DeletionResolveDecision::RetryArchive
     ) && deletion_id.is_some()
     {
         anyhow::bail!(
-            "--deletion-id requires --resolve resume-workspace, retain-conflicting-root, reverify-workspace, or retry-archive"
+            "--deletion-id requires --resolve resume-workspace, retain-conflicting-root, reverify-workspace, migrate-handoff-policy, or retry-archive"
         );
+    }
+    if decision == DeletionResolveDecision::MigrateHandoffPolicy && dry_run {
+        if execution_root_id.is_some() {
+            anyhow::bail!(
+                "--execution-root-id is not accepted with --resolve migrate-handoff-policy"
+            );
+        }
+        if reason.is_some() || confirmation_token.is_some() {
+            anyhow::bail!(
+                "--reason and --confirmation-token are for confirmed submission, not --dry-run preflight"
+            );
+        }
+        let incarnation = expected_incarnation.context("missing --expected-incarnation")?;
+        let deletion_id = deletion_id.context("missing --deletion-id")?;
+        let response = client
+            .preflight_deletion_policy_migration(
+                agent_id,
+                incarnation,
+                &deletion_id,
+                target_policy_version,
+            )
+            .await?;
+        if let Some(expected_from) = from_policy_version {
+            if response.preflight.current_policy_version != Some(expected_from) {
+                anyhow::bail!(
+                    "preflight current_policy_version ({:?}) does not match --from-policy-version {expected_from}",
+                    response.preflight.current_policy_version
+                );
+            }
+        }
+        if json {
+            return print_json(&serde_json::to_value(&response)?);
+        }
+        let p = &response.preflight;
+        eprintln!(
+            "Policy migration preflight for {} (agent {}, incarnation {}): eligible={}, reason_code={}, current_policy={:?}, target_policy={}, handed_off={}",
+            p.deletion_id,
+            p.agent_id,
+            p.incarnation,
+            p.eligible,
+            p.reason_code,
+            p.current_policy_version,
+            p.target_policy_version,
+            p.handed_off
+        );
+        eprintln!("  {}", p.message);
+        if let Some(token) = &p.confirmation_token {
+            eprintln!("  confirmation_token: {token}");
+        }
+        if !p.missing_evidence.is_empty() {
+            eprintln!("  missing_evidence: {}", p.missing_evidence.join(", "));
+        }
+        for step in &p.next_steps {
+            eprintln!("  next: {step}");
+        }
+        return Ok(());
     }
     let decision = match decision {
         DeletionResolveDecision::Abandon
         | DeletionResolveDecision::ReverifyWorkspace
+        | DeletionResolveDecision::MigrateHandoffPolicy
         | DeletionResolveDecision::RetryArchive
             if execution_root_id.is_some() =>
         {
@@ -9528,6 +9638,20 @@ async fn handle_agent_deletion_resolution(
             incarnation: expected_incarnation.context("missing --expected-incarnation")?,
             deletion_id: deletion_id.context("missing --deletion-id")?,
         },
+        DeletionResolveDecision::MigrateHandoffPolicy => {
+            AgentDeletionResolution::MigrateHandoffPolicy {
+                incarnation: expected_incarnation.context("missing --expected-incarnation")?,
+                deletion_id: deletion_id.context("missing --deletion-id")?,
+                expected_from_policy_version: from_policy_version.unwrap_or(1),
+                target_policy_version: target_policy_version.unwrap_or(2),
+                reason: reason.context(
+                    "missing --reason (run --resolve migrate-handoff-policy --dry-run first)",
+                )?,
+                confirmation_token: confirmation_token.context(
+                    "missing --confirmation-token from --resolve migrate-handoff-policy --dry-run",
+                )?,
+            }
+        }
         DeletionResolveDecision::RetryArchive => AgentDeletionResolution::RetryArchive {
             incarnation: expected_incarnation.context("missing --expected-incarnation")?,
             deletion_id: deletion_id.context("missing --deletion-id")?,
@@ -9541,6 +9665,10 @@ async fn handle_agent_deletion_resolution(
     );
     let is_reverify_workspace =
         matches!(decision, AgentDeletionResolution::ReverifyWorkspace { .. });
+    let is_policy_migration = matches!(
+        decision,
+        AgentDeletionResolution::MigrateHandoffPolicy { .. }
+    );
     let response = client.resolve_agent_deletion(agent_id, decision).await?;
     if json {
         return print_json(&serde_json::to_value(&response)?);
@@ -9562,6 +9690,13 @@ async fn handle_agent_deletion_resolution(
     if is_reverify_workspace {
         eprintln!(
             "Workspace re-verification recorded for {} ({:?}); original job continues at Workspace without skipping phases or resetting retry budget.",
+            response.job.deletion_id, response.job.status
+        );
+        return Ok(());
+    }
+    if is_policy_migration {
+        eprintln!(
+            "Handoff policy migration recorded for {} ({:?}); original job re-runs Workspace under the migrated policy without skipping phases.",
             response.job.deletion_id, response.job.status
         );
         return Ok(());
@@ -9772,6 +9907,25 @@ async fn handle_agent_deletion_record(
     );
     if let Some(completed_at) = record.completed_at {
         eprintln!("  completed_at: {}", completed_at.to_rfc3339());
+    }
+    if let Some(policy_version) = record.policy_version {
+        eprintln!("  handoff_policy_version: {policy_version}");
+    }
+    if let Some(handed_off_at) = record.handed_off_at {
+        eprintln!("  handed_off_at: {}", handed_off_at.to_rfc3339());
+    }
+    if let Some(blocker) = &record.identity_blocker {
+        eprintln!("  identity_blocker: {blocker}");
+    }
+    if let Some(migration) = &record.policy_migration {
+        eprintln!(
+            "  policy_migration: v{} -> v{} by {} at {} (reason={})",
+            migration.from_policy_version,
+            migration.to_policy_version,
+            migration.migrated_by,
+            migration.migrated_at.to_rfc3339(),
+            migration.reason
+        );
     }
     if let Some(audit) = &record.force_delete_audit {
         eprintln!(

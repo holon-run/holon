@@ -163,6 +163,12 @@ pub struct AgentCleanupPreflightResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DeletionPolicyMigrationPreflightResponse {
+    pub ok: bool,
+    pub preflight: holon_domain::DeletionPolicyMigrationPreflight,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AgentDeletionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<holon_domain::DeletionResourceCounts>,
@@ -197,6 +203,20 @@ pub struct DeletionResource {
     pub version: u64,
     pub attempt_id: Option<String>,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_blocker: Option<String>,
+    #[serde(default)]
+    pub identity_completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_basis: Option<String>,
+    #[serde(default)]
+    pub disposal_allowed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

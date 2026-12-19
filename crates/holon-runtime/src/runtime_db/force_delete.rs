@@ -1289,6 +1289,7 @@ fn fence_single_force_delete_tx(
         workspace_conflict: None,
         workspace_conflict_resolution: None,
         workspace_reverify: None,
+        policy_migration: None,
         force_delete_audit: Some(audit.clone()),
     };
 
@@ -1305,9 +1306,17 @@ fn fence_single_force_delete_tx(
     )?;
     insert_agent_deletion_job_tx(tx, &job)?;
     tx.execute(
-        "INSERT INTO deletion_handoffs(deletion_id, agent_id, incarnation, policy_version)
-         VALUES (?1, ?2, ?3, 1)",
-        params![deletion_id, agent_id, identity.incarnation],
+        "INSERT INTO deletion_handoffs(
+            deletion_id, agent_id, incarnation, policy_version, identity_status, identity_phase
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            deletion_id,
+            agent_id,
+            identity.incarnation,
+            crate::runtime_db::agent_deletion_cleanup::handoff::CURRENT_DELETION_HANDOFF_POLICY_VERSION,
+            enum_string(&job.status)?,
+            enum_string(&job.phase)?,
+        ],
     )?;
     crate::runtime_db::agent_message_delivery::cancel_active_deliveries_for_target_tx(
         tx, &agent_id,

@@ -565,6 +565,7 @@ fn original_task_cleanup_cannot_bypass_parent_cleanup_admission_fence() -> Resul
                 workspace_conflict: None,
                 workspace_conflict_resolution: None,
                 workspace_reverify: None,
+                policy_migration: None,
                 force_delete_audit: None,
             },
         )?;
