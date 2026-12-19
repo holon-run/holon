@@ -54,6 +54,46 @@ SCHEDULER_COVERAGE_REPORT_SCHEMA_VERSION = 1
 SCHEDULER_LIVE_CANARY_REPORT_SCHEMA_VERSION = 1
 SCHEDULER_ENGINES = ("canonical",)
 TERMINAL_STATUSES = {"awake_idle", "asleep", "awaiting_task"}
+# Mirror of crates/holon-tools/src/tool/names.rs (`HIDDEN_FROM_MODEL_TOOLS` and
+# `SHELL_HIDDEN_MODEL_TOOLS`). Kept synchronized by tests/test_docker_e2e_runner.py
+# so live manifest drift is caught in main CI before release E2E runs.
+HIDDEN_FROM_MODEL_TOOLS = frozenset(
+    {
+        "ListModelProviders",
+        "ListProviderModels",
+        "ListSubagentCleanup",
+        "ListWebFetchProviders",
+        "ListWebSearchProviders",
+        "Sleep",
+        "TaskList",
+        "UseWorkspace",
+    }
+)
+SHELL_HIDDEN_MODEL_TOOLS = frozenset(
+    {
+        # Timer (5)
+        "CreateTimer",
+        "ListTimers",
+        "GetTimer",
+        "EditTimerContent",
+        "CancelTimer",
+        # Workspace & Worktree (6)
+        "GetWorkspaceState",
+        "AttachWorkspace",
+        "DetachWorkspace",
+        "SwitchWorkspace",
+        "CreateWorktree",
+        "RemoveWorktree",
+        # Agent introspection & low-frequency identity lifecycle (4)
+        "GetAgent",
+        "ListSubagents",
+        "CreateAgent",
+        "DeleteAgent",
+    }
+)
+LIVE_SHELL_UNEXPOSED_MODEL_TOOLS = HIDDEN_FROM_MODEL_TOOLS | SHELL_HIDDEN_MODEL_TOOLS
+_ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_SHELL_SEPARATOR_CHARS = frozenset(";&|\n")
 RUNTIME_DB_COPY_TIMEOUT_SECONDS = 120
 DOCKER_CONTROL_TIMEOUT_SECONDS = 30
 DOCKER_CIRCUIT_BREAKER_THRESHOLD = 2
@@ -3576,6 +3616,189 @@ def phase_tools(phase: dict[str, Any]) -> tuple[list[str], list[str]]:
     return list(required), list(phase.get("forbidden_tools", []))
 
 
+def split_shell_commands(cmd: str) -> list[list[str]]:
+    """Split a shell command string into simple command argv lists."""
+    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        tokens = cmd.split()
+    commands: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens:
+        if token and all(ch in _SHELL_SEPARATOR_CHARS for ch in token):
+            if current:
+                commands.append(current)
+                current = []
+            continue
+        current.append(token)
+    if current:
+        commands.append(current)
+    return commands
+
+
+def strip_env_prefix(argv: list[str]) -> list[str]:
+    index = 0
+    while index < len(argv) and _ENV_ASSIGNMENT_RE.match(argv[index]):
+        index += 1
+    return argv[index:]
+
+
+def matches_holon_subcommand(argv: list[str], subcommand: tuple[str, ...]) -> bool:
+    """Return True when ``argv`` invokes ``holon <subcommand...>`` (excluding help)."""
+    args = strip_env_prefix(argv)
+    if not args or os.path.basename(args[0]) != "holon":
+        return False
+    rest = args[1:]
+    if len(rest) < len(subcommand):
+        return False
+    if tuple(rest[: len(subcommand)]) != subcommand:
+        return False
+    return not any(token in {"-h", "--help"} for token in rest[len(subcommand) :])
+
+
+def is_raw_git_worktree_command(argv: list[str]) -> bool:
+    """Return True when ``argv`` invokes raw ``git ... worktree ...``."""
+    args = strip_env_prefix(argv)
+    if not args or os.path.basename(args[0]) != "git":
+        return False
+    index = 1
+    while index < len(args):
+        token = args[index]
+        if token in {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return token == "worktree"
+    return False
+
+
+def extract_json_objects(text: str) -> list[dict[str, Any]]:
+    """Extract top-level JSON objects from command stdout text."""
+    decoder = json.JSONDecoder()
+    objects: list[dict[str, Any]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        start = text.find("{", index)
+        if start == -1:
+            break
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            index = start + 1
+            continue
+        if isinstance(value, dict):
+            objects.append(value)
+        index = end
+    return objects
+
+
+def exec_command_cmd(event: dict[str, Any], detail: dict[str, Any]) -> str:
+    payload = event.get("payload") or {}
+    cmd = (
+        (detail.get("input") or {}).get("cmd")
+        or payload.get("exec_command_cmd")
+        or (payload.get("input") or {}).get("cmd")
+        or ""
+    )
+    return cmd if isinstance(cmd, str) else ""
+
+
+def assert_holon_agent_get_cli(
+    harness: CaseHarness,
+    label: str,
+    tool_events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Assert a successful ``holon agent get`` ExecCommand returning the active agent."""
+    exec_details = [
+        (event, harness.tool_detail(event, label))
+        for event in tool_events
+        if event["payload"].get("tool_name") == "ExecCommand"
+    ]
+    observed_cmds: list[str] = []
+    for event, detail in exec_details:
+        cmd = exec_command_cmd(event, detail)
+        observed_cmds.append(cmd)
+        result = result_value(detail)
+        if result.get("exit_status") != 0:
+            continue
+        commands = split_shell_commands(cmd)
+        if not any(
+            matches_holon_subcommand(argv, ("agent", "get")) for argv in commands
+        ):
+            continue
+        stdout = result.get("stdout_preview") or ""
+        for obj in extract_json_objects(stdout):
+            identity = obj.get("identity") if isinstance(obj.get("identity"), dict) else {}
+            agent = obj.get("agent") if isinstance(obj.get("agent"), dict) else {}
+            if (
+                identity.get("agent_id") == harness.agent_id
+                or agent.get("id") == harness.agent_id
+                or obj.get("id") == harness.agent_id
+            ):
+                return obj
+    require(
+        False,
+        f"{label} missing successful `holon agent get` ExecCommand returning "
+        f"agent_id={harness.agent_id!r}; observed commands: {observed_cmds}",
+    )
+    raise AssertionError("unreachable")
+
+
+def inspect_holon_workspace_cli_phase(
+    harness: CaseHarness,
+    label: str,
+    tool_events: list[dict[str, Any]],
+    required_subcommands: list[tuple[str, ...]],
+) -> list[tuple[str, dict[str, Any], list[list[str]], list[dict[str, Any]]]]:
+    """Verify ``holon workspace`` CLI calls in a phase without raw ``git worktree``."""
+    exec_records: list[
+        tuple[str, dict[str, Any], list[list[str]], list[dict[str, Any]]]
+    ] = []
+    seen_subcommands: set[tuple[str, ...]] = set()
+    observed_cmds: list[str] = []
+    for event in tool_events:
+        if event["payload"].get("tool_name") != "ExecCommand":
+            continue
+        detail = harness.tool_detail(event, label)
+        cmd = exec_command_cmd(event, detail)
+        observed_cmds.append(cmd)
+        commands = split_shell_commands(cmd)
+        raw_git_worktree = [
+            argv for argv in commands if is_raw_git_worktree_command(argv)
+        ]
+        require(
+            not raw_git_worktree,
+            f"{label} invoked forbidden raw git worktree command: {cmd!r}",
+        )
+        result = result_value(detail)
+        if result.get("exit_status") != 0:
+            continue
+        stdout = result.get("stdout_preview") or ""
+        objects = extract_json_objects(stdout)
+        for subcommand in required_subcommands:
+            if any(matches_holon_subcommand(argv, subcommand) for argv in commands):
+                seen_subcommands.add(subcommand)
+        exec_records.append((cmd, result, commands, objects))
+
+    missing = [
+        "holon " + " ".join(subcommand)
+        for subcommand in required_subcommands
+        if subcommand not in seen_subcommands
+    ]
+    require(
+        not missing,
+        f"{label} missing successful CLI subcommands {missing}; "
+        f"observed commands: {observed_cmds}",
+    )
+    return exec_records
+
+
 def run_runtime_case(harness: CaseHarness, case: dict[str, Any]) -> None:
     harness.initialize_workspace()
     harness.start()
@@ -3614,13 +3837,14 @@ def run_runtime_case(harness: CaseHarness, case: dict[str, Any]) -> None:
         ),
     )
     required, forbidden = phase_tools(phase)
-    harness.assert_tools(
+    delivery_events = harness.assert_tools(
         "runtime-delivery",
         baseline,
         required,
         forbidden,
         message_id=harness.prompt_scope("runtime-delivery")["message_id"],
     )
+    assert_holon_agent_get_cli(harness, "runtime-delivery", delivery_events)
 
     events = harness.events("runtime-delivery-assert")
     provider_events = [
@@ -3839,13 +4063,14 @@ def run_runtime_bootstrap_first_task_case(
         ),
     )
     required, forbidden = phase_tools(phase)
-    harness.assert_tools(
+    first_task_events = harness.assert_tools(
         "bootstrap-first-task",
         baseline,
         required,
         forbidden,
         message_id=harness.prompt_scope("bootstrap-first-task")["message_id"],
     )
+    assert_holon_agent_get_cli(harness, "bootstrap-first-task", first_task_events)
     briefs = harness.request("GET", harness.agent_path("briefs?limit=20"))
     write_json(harness.evidence / "bootstrap-first-task-briefs.json", briefs)
     brief_rows = briefs if isinstance(briefs, list) else briefs.get("briefs", [])
@@ -4757,6 +4982,7 @@ def run_workspace_case(harness: CaseHarness, case: dict[str, Any]) -> None:
     branch = f"live-acceptance-{secrets.token_hex(4)}"
 
     create_phase = case["phases"][0]
+    create_cursor = harness.event_cursor()
     baseline, _ = harness.prompt(
         "workspace-create",
         create_phase["prompt"].format(
@@ -4773,17 +4999,75 @@ def run_workspace_case(harness: CaseHarness, case: dict[str, Any]) -> None:
         forbidden,
         message_id=harness.prompt_scope("workspace-create")["message_id"],
     )
-    create_event = next(
-        event
-        for event in create_events
-        if event["payload"].get("tool_name") == "CreateWorktree"
+    create_cli_records = inspect_holon_workspace_cli_phase(
+        harness,
+        "workspace-create",
+        create_events,
+        required_subcommands=[
+            ("workspace", "status"),
+            ("workspace", "switch"),
+            ("workspace", "worktree", "create"),
+        ],
     )
-    create_detail = harness.tool_detail(create_event, "workspace-create")
-    created = result_value(create_detail)
-    execution_root_id = created.get("execution_root_id")
+    created_candidates = [
+        obj
+        for _, _, commands, objects in create_cli_records
+        if any(
+            matches_holon_subcommand(argv, ("workspace", "worktree", "create"))
+            for argv in commands
+        )
+        for obj in objects
+        if isinstance(obj.get("execution_root_id"), str)
+        and obj.get("execution_root_id")
+        and (
+            "worktree_path" in obj
+            or obj.get("disposition") in {"created", "reused"}
+        )
+    ]
     require(
-        isinstance(execution_root_id, str) and execution_root_id,
-        f"CreateWorktree result missing execution_root_id: {created}",
+        created_candidates,
+        "workspace-create `holon workspace worktree create` result missing "
+        f"execution_root_id: {create_cli_records}",
+    )
+    created = created_candidates[-1]
+    execution_root_id = created["execution_root_id"]
+    require(
+        created.get("branch") == branch and created.get("activated") is True,
+        f"workspace-create worktree create JSON mismatch: {created}",
+    )
+    create_runtime_events = harness.events(
+        "workspace-create-assert", after_seq=create_cursor
+    )
+    require(
+        any(
+            event["type"] == "worktree_created"
+            and event["payload"].get("execution_root_id") == execution_root_id
+            and event["payload"].get("branch") == branch
+            and event["payload"].get("activated") is True
+            for event in create_runtime_events
+        ),
+        "workspace-create missing matching worktree_created runtime event for "
+        f"{execution_root_id}",
+    )
+    require(
+        any(
+            event["type"] == "worktree_create_requested"
+            and event["payload"].get("branch") == branch
+            and event["payload"].get("declared_caller") == harness.agent_id
+            for event in create_runtime_events
+        ),
+        "workspace-create missing worktree_create_requested runtime event for "
+        f"caller={harness.agent_id!r}",
+    )
+    require(
+        any(
+            event["type"] == "workspace_switch_requested"
+            and event["payload"].get("workspace_id") == workspace_id
+            and event["payload"].get("declared_caller") == harness.agent_id
+            for event in create_runtime_events
+        ),
+        "workspace-create missing workspace_switch_requested runtime event for "
+        f"workspace_id={workspace_id!r}",
     )
 
     harness.restart()
@@ -4795,6 +5079,7 @@ def run_workspace_case(harness: CaseHarness, case: dict[str, Any]) -> None:
     )
 
     recover_phase = case["phases"][1]
+    recover_cursor = harness.event_cursor()
     baseline, final_state = harness.prompt(
         "workspace-recover",
         recover_phase["prompt"].format(
@@ -4804,12 +5089,68 @@ def run_workspace_case(harness: CaseHarness, case: dict[str, Any]) -> None:
         ),
     )
     required, forbidden = phase_tools(recover_phase)
-    harness.assert_tools(
+    recover_events = harness.assert_tools(
         "workspace-recover",
         baseline,
         required,
         forbidden,
         message_id=harness.prompt_scope("workspace-recover")["message_id"],
+    )
+    recover_cli_records = inspect_holon_workspace_cli_phase(
+        harness,
+        "workspace-recover",
+        recover_events,
+        required_subcommands=[
+            ("workspace", "status"),
+            ("workspace", "switch"),
+            ("workspace", "worktree", "remove"),
+        ],
+    )
+    removed_candidates = [
+        obj
+        for _, _, commands, objects in recover_cli_records
+        if any(
+            matches_holon_subcommand(argv, ("workspace", "worktree", "remove"))
+            for argv in commands
+        )
+        for obj in objects
+        if obj.get("execution_root_id") == execution_root_id
+        and obj.get("removed") is True
+    ]
+    require(
+        removed_candidates,
+        "workspace-recover `holon workspace worktree remove` result did not "
+        f"confirm removal of {execution_root_id}: {recover_cli_records}",
+    )
+    require(
+        removed_candidates[-1].get("branch_deleted") is False,
+        "workspace-recover worktree remove did not honor branch_policy=keep: "
+        f"{removed_candidates[-1]}",
+    )
+    recover_runtime_events = harness.events(
+        "workspace-recover-assert", after_seq=recover_cursor
+    )
+    require(
+        any(
+            event["type"] == "workspace_switch_requested"
+            and event["payload"].get("execution_root_id") == execution_root_id
+            and event["payload"].get("declared_caller") == harness.agent_id
+            for event in recover_runtime_events
+        ),
+        "workspace-recover missing workspace_switch_requested event for "
+        f"persisted execution_root_id={execution_root_id!r}",
+    )
+    require(
+        any(
+            event["type"] == "worktree_remove_requested"
+            and event["payload"].get("execution_root_id") == execution_root_id
+            and event["payload"].get("removed") is True
+            and event["payload"].get("branch_deleted") is False
+            and event["payload"].get("declared_caller") == harness.agent_id
+            for event in recover_runtime_events
+        ),
+        "workspace-recover missing worktree_remove_requested runtime event for "
+        f"{execution_root_id!r}",
     )
     git_state = harness.docker(
         "exec",
@@ -8005,6 +8346,17 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
                 not set(required).intersection(forbidden),
                 f"{case_id}/{phase_id} has required/forbidden tool overlap",
             )
+            if provider_mode == "live" and case.get("requires_model", True):
+                unexposed = sorted(
+                    set(required).intersection(LIVE_SHELL_UNEXPOSED_MODEL_TOOLS)
+                )
+                require(
+                    not unexposed,
+                    f"{case_id}/{phase_id} live real-model case requires "
+                    f"shell-hidden or unexposed model tools {unexposed}; use "
+                    "the equivalent holon CLI via ExecCommand or mark "
+                    "provider_mode='stub' for replay-compat scenarios",
+                )
     known_case_ids = {case["id"] for case in cases}
     cases_by_id = {case["id"]: case for case in cases}
     known_coverage_ids = {
@@ -8031,6 +8383,17 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
                 not missing_stub_scenarios,
                 f"profile {profile_id} cases require stub_scenario: "
                 f"{missing_stub_scenarios}",
+            )
+        else:
+            stub_cases_in_live_profile = sorted(
+                case_id
+                for case_id in profile_case_ids
+                if cases_by_id[case_id].get("provider_mode", "live") == "stub"
+            )
+            require(
+                not stub_cases_in_live_profile,
+                f"live profile {profile_id} cannot include stub-only cases: "
+                f"{stub_cases_in_live_profile}",
             )
 
 

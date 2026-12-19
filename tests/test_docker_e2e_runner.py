@@ -6472,6 +6472,451 @@ class LiveAcceptanceEvidenceTests(unittest.TestCase):
             self.assertNotIn(secret, serialized)
 
 
+class ShellHiddenToolSurfaceAndCliOracleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.manifest = json.loads(runner.DEFAULT_MANIFEST.read_text())
+
+    @staticmethod
+    def _parse_rust_tool_const_array(const_name: str) -> frozenset[str]:
+        import re
+
+        domain_src = (ROOT / "crates/holon-domain/src/tool_names.rs").read_text()
+        const_map = dict(
+            re.findall(r'pub const ([A-Z0-9_]+): &str = "([^"]+)";', domain_src)
+        )
+        names_src = (ROOT / "crates/holon-tools/src/tool/names.rs").read_text()
+        match = re.search(
+            rf"pub const {const_name}: &\[&str\] = &\[(.*?)\];",
+            names_src,
+            re.DOTALL,
+        )
+        if match is None:
+            raise AssertionError(f"missing {const_name} in crates/holon-tools/src/tool/names.rs")
+        idents = re.findall(r"\b([A-Z][A-Z0-9_]+)\b", match.group(1))
+        unknown = [ident for ident in idents if ident not in const_map]
+        if unknown:
+            raise AssertionError(
+                f"unknown tool_names constants in {const_name}: {unknown}"
+            )
+        return frozenset(const_map[ident] for ident in idents)
+
+    def test_hidden_model_tool_sets_match_rust_catalog(self) -> None:
+        rust_hidden = self._parse_rust_tool_const_array("HIDDEN_FROM_MODEL_TOOLS")
+        rust_shell_hidden = self._parse_rust_tool_const_array(
+            "SHELL_HIDDEN_MODEL_TOOLS"
+        )
+        self.assertEqual(runner.HIDDEN_FROM_MODEL_TOOLS, rust_hidden)
+        self.assertEqual(runner.SHELL_HIDDEN_MODEL_TOOLS, rust_shell_hidden)
+        self.assertEqual(
+            runner.LIVE_SHELL_UNEXPOSED_MODEL_TOOLS,
+            rust_hidden | rust_shell_hidden,
+        )
+
+    def test_manifest_rejects_live_case_requiring_shell_hidden_tool(self) -> None:
+        invalid = copy.deepcopy(self.manifest)
+        runtime_case = next(
+            case for case in invalid["cases"] if case["id"] == "runtime-auth-model-delivery"
+        )
+        runtime_case["phases"][0]["required_tools"].append("GetAgent")
+        with self.assertRaisesRegex(
+            AssertionError,
+            "live real-model case requires shell-hidden or unexposed model tools.*GetAgent",
+        ):
+            runner.validate_manifest(invalid)
+
+    def test_manifest_rejects_live_case_requiring_unconditionally_hidden_tool(self) -> None:
+        invalid = copy.deepcopy(self.manifest)
+        workspace_case = next(
+            case for case in invalid["cases"] if case["id"] == "workspace-restart-lifecycle"
+        )
+        workspace_case["phases"][0]["required_tools"].append("Sleep")
+        with self.assertRaisesRegex(
+            AssertionError,
+            "live real-model case requires shell-hidden or unexposed model tools.*Sleep",
+        ):
+            runner.validate_manifest(invalid)
+
+    def test_manifest_allows_stub_case_requiring_shell_hidden_tools(self) -> None:
+        runner.validate_manifest(self.manifest)
+        for case_id in (
+            "runtime-shared-credential-delete",
+            "scheduler-multi-workitem-scheduling",
+            "scheduler-worktree-isolation",
+            "scheduler-timer-admission-recovery",
+            "scheduler-timer-online-admission",
+        ):
+            case = next(c for c in self.manifest["cases"] if c["id"] == case_id)
+            self.assertEqual(case.get("provider_mode"), "stub", case_id)
+
+    def test_manifest_rejects_live_profile_referencing_stub_case(self) -> None:
+        invalid = copy.deepcopy(self.manifest)
+        invalid["profiles"]["scheduler-live-canary"]["case_ids"].append(
+            "scheduler-worktree-isolation"
+        )
+        with self.assertRaisesRegex(
+            AssertionError,
+            "live profile scheduler-live-canary cannot include stub-only cases",
+        ):
+            runner.validate_manifest(invalid)
+
+    def test_split_shell_commands_and_subcommand_matching(self) -> None:
+        chained = (
+            "FOO=1 /usr/local/bin/holon workspace switch --workspace-id 'ws_1' && "
+            "holon workspace status --output json;\n"
+            "git -C /acceptance/repo worktree add /tmp/wt"
+        )
+        commands = runner.split_shell_commands(chained)
+        self.assertEqual(len(commands), 3)
+        self.assertTrue(
+            runner.matches_holon_subcommand(commands[0], ("workspace", "switch"))
+        )
+        self.assertTrue(
+            runner.matches_holon_subcommand(commands[1], ("workspace", "status"))
+        )
+        self.assertTrue(runner.is_raw_git_worktree_command(commands[2]))
+        self.assertFalse(
+            runner.matches_holon_subcommand(
+                ["holon", "agent", "get", "--help"], ("agent", "get")
+            )
+        )
+        self.assertFalse(
+            runner.is_raw_git_worktree_command(["git", "-C", "/repo", "status"])
+        )
+        self.assertFalse(
+            runner.is_raw_git_worktree_command(
+                ["holon", "workspace", "worktree", "create"]
+            )
+        )
+
+    def test_extract_json_objects_handles_single_and_chained_stdout(self) -> None:
+        stdout = (
+            "banner line\n"
+            '{"disposition": "switched", "workspace_id": "ws_1"}\n'
+            '{"disposition": "created", "execution_root_id": "git_worktree_root:ws_1:/wt"}\n'
+        )
+        objs = runner.extract_json_objects(stdout)
+        self.assertEqual(len(objs), 2)
+        self.assertEqual(objs[0]["workspace_id"], "ws_1")
+        self.assertEqual(objs[1]["execution_root_id"], "git_worktree_root:ws_1:/wt")
+
+    @staticmethod
+    def _exec_event_and_detail(
+        exec_id: str,
+        cmd: str,
+        stdout: str,
+        *,
+        exit_status: int = 0,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        event = {
+            "type": "tool_executed",
+            "payload": {
+                "tool_name": "ExecCommand",
+                "tool_execution_id": exec_id,
+                "exec_command_cmd": cmd,
+                "status": "success",
+            },
+        }
+        detail = {
+            "id": exec_id,
+            "tool_name": "ExecCommand",
+            "input": {"cmd": cmd},
+            "output": {
+                "envelope": {
+                    "result": {
+                        "disposition": "completed",
+                        "exit_status": exit_status,
+                        "stdout_preview": stdout,
+                    }
+                }
+            },
+        }
+        return event, detail
+
+    def test_assert_holon_agent_get_cli_accepts_compact_json_and_rejects_mismatches(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = runner.CaseHarness(
+                case_id="runtime-auth-model-delivery",
+                image="holon:test",
+                model="deepseek/deepseek-v4-flash",
+                credential_envs=[],
+                env_file=None,
+                runtime_env={},
+                evidence_root=Path(directory),
+                timeout_seconds=10,
+                keep=False,
+            )
+            harness.agent_id = "main"
+
+            ok_event, ok_detail = self._exec_event_and_detail(
+                "tool_ok",
+                "holon agent get",
+                json.dumps({"identity": {"agent_id": "main"}, "agent": {"id": "main"}}),
+            )
+            with patch.object(harness, "tool_detail", return_value=ok_detail):
+                parsed = runner.assert_holon_agent_get_cli(
+                    harness, "runtime-delivery", [ok_event]
+                )
+            self.assertEqual(parsed["identity"]["agent_id"], "main")
+
+            for name, cmd, stdout, exit_status in (
+                ("help-flag", "holon agent get --help", '{"identity":{"agent_id":"main"}}', 0),
+                ("wrong-agent", "holon agent get other", '{"identity":{"agent_id":"other"}}', 0),
+                ("non-zero-exit", "holon agent get", '{"identity":{"agent_id":"main"}}', 1),
+                ("other-cmd", "echo main", '{"identity":{"agent_id":"main"}}', 0),
+            ):
+                with self.subTest(case=name):
+                    ev, det = self._exec_event_and_detail(
+                        f"tool_{name}", cmd, stdout, exit_status=exit_status
+                    )
+                    with (
+                        patch.object(harness, "tool_detail", return_value=det),
+                        self.assertRaisesRegex(
+                            AssertionError, "missing successful `holon agent get`"
+                        ),
+                    ):
+                        runner.assert_holon_agent_get_cli(
+                            harness, "runtime-delivery", [ev]
+                        )
+
+    def test_run_workspace_case_accepts_holon_workspace_cli_and_runtime_events(
+        self,
+    ) -> None:
+        case = next(
+            c for c in self.manifest["cases"] if c["id"] == "workspace-restart-lifecycle"
+        )
+        workspace_id = "ws_dd99f26d04c2ab0"
+        with tempfile.TemporaryDirectory() as directory:
+            harness = runner.CaseHarness(
+                case_id="workspace-restart-lifecycle",
+                image="holon:test",
+                model="deepseek/deepseek-v4-flash",
+                credential_envs=[],
+                env_file=None,
+                runtime_env={},
+                evidence_root=Path(directory),
+                timeout_seconds=10,
+                keep=False,
+            )
+            harness.agent_id = "main"
+            captured: dict[str, str] = {}
+
+            def fake_prompt(label: str, text: str):
+                if label == "workspace-create":
+                    import re
+
+                    match = re.search(r"--branch (live-acceptance-[0-9a-f]+)", text)
+                    assert match is not None, text
+                    captured["branch"] = match.group(1)
+                    captured["execution_root_id"] = (
+                        f"git_worktree_root:{workspace_id}:/acceptance/.holon-worktrees-repo/{captured['branch']}-wt_1"
+                    )
+                    return 1, {}
+                return 2, {
+                    "workspace": {
+                        "workspaces": [
+                            {
+                                "workspace_id": workspace_id,
+                                "is_active": True,
+                                "worktree": None,
+                            }
+                        ]
+                    }
+                }
+
+            details_by_id: dict[str, dict[str, Any]] = {}
+
+            def fake_assert_tools(label: str, *_args, **_kwargs):
+                if label == "workspace-create":
+                    pairs = [
+                        self._exec_event_and_detail(
+                            "t1", "holon workspace status --output json", '{"active":{}}'
+                        ),
+                        self._exec_event_and_detail(
+                            "t2",
+                            f"holon workspace switch --workspace-id {workspace_id}",
+                            json.dumps({"disposition": "switched", "workspace_id": workspace_id}),
+                        ),
+                        self._exec_event_and_detail(
+                            "t3",
+                            f"holon workspace worktree create --workspace-id {workspace_id} --branch {captured['branch']} --base-ref main",
+                            json.dumps(
+                                {
+                                    "activated": True,
+                                    "branch": captured["branch"],
+                                    "created": True,
+                                    "disposition": "created",
+                                    "execution_root_id": captured["execution_root_id"],
+                                    "worktree_path": "/acceptance/.holon-worktrees-repo/wt_1",
+                                }
+                            ),
+                        ),
+                    ]
+                else:
+                    pairs = [
+                        self._exec_event_and_detail(
+                            "t4", "holon workspace status", '{"active":{}}'
+                        ),
+                        self._exec_event_and_detail(
+                            "t5",
+                            f"holon workspace switch --execution-root-id {captured['execution_root_id']}",
+                            json.dumps({"disposition": "switched"}),
+                        ),
+                        self._exec_event_and_detail(
+                            "t6",
+                            f"holon workspace worktree remove --execution-root-id {captured['execution_root_id']} --branch-policy keep",
+                            json.dumps(
+                                {
+                                    "execution_root_id": captured["execution_root_id"],
+                                    "disposition": "removed",
+                                    "removed": True,
+                                    "branch_deleted": False,
+                                }
+                            ),
+                        ),
+                    ]
+                for ev, det in pairs:
+                    details_by_id[ev["payload"]["tool_execution_id"]] = det
+                return [ev for ev, _ in pairs]
+
+            def fake_events(label: str, *, after_seq: int | None = None):
+                if label == "workspace-create-assert":
+                    return [
+                        {
+                            "type": "workspace_switch_requested",
+                            "payload": {
+                                "workspace_id": workspace_id,
+                                "declared_caller": "main",
+                            },
+                        },
+                        {
+                            "type": "worktree_created",
+                            "payload": {
+                                "execution_root_id": captured["execution_root_id"],
+                                "branch": captured["branch"],
+                                "activated": True,
+                            },
+                        },
+                        {
+                            "type": "worktree_create_requested",
+                            "payload": {
+                                "branch": captured["branch"],
+                                "declared_caller": "main",
+                            },
+                        },
+                    ]
+                return [
+                    {
+                        "type": "workspace_switch_requested",
+                        "payload": {
+                            "execution_root_id": captured["execution_root_id"],
+                            "declared_caller": "main",
+                        },
+                    },
+                    {
+                        "type": "worktree_remove_requested",
+                        "payload": {
+                            "execution_root_id": captured["execution_root_id"],
+                            "removed": True,
+                            "branch_deleted": False,
+                            "declared_caller": "main",
+                        },
+                    },
+                ]
+
+            with (
+                patch.object(harness, "initialize_workspace"),
+                patch.object(harness, "start"),
+                patch.object(harness, "restart"),
+                patch.object(harness, "event_cursor", side_effect=[10, 50]),
+                patch.object(
+                    harness, "request", return_value={"workspace_id": workspace_id}
+                ),
+                patch.object(harness, "prompt", side_effect=fake_prompt),
+                patch.object(
+                    harness, "prompt_scope", return_value={"message_id": "msg_1"}
+                ),
+                patch.object(harness, "assert_tools", side_effect=fake_assert_tools),
+                patch.object(
+                    harness,
+                    "tool_detail",
+                    side_effect=lambda ev, _lbl: details_by_id[
+                        ev["payload"]["tool_execution_id"]
+                    ],
+                ),
+                patch.object(harness, "events", side_effect=fake_events),
+                patch.object(
+                    harness,
+                    "state",
+                    return_value={
+                        "agent": {"agent": {"attached_workspaces": [workspace_id]}}
+                    },
+                ),
+                patch.object(
+                    harness,
+                    "docker",
+                    return_value=subprocess.CompletedProcess(
+                        [],
+                        0,
+                        "--- worktrees ---\nworktree /acceptance/repo\n",
+                        "",
+                    ),
+                ),
+            ):
+                runner.run_workspace_case(harness, case)
+
+    def test_inspect_holon_workspace_cli_phase_rejects_raw_git_worktree_and_missing_cli(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = runner.CaseHarness(
+                case_id="workspace-restart-lifecycle",
+                image="holon:test",
+                model="deepseek/deepseek-v4-flash",
+                credential_envs=[],
+                env_file=None,
+                runtime_env={},
+                evidence_root=Path(directory),
+                timeout_seconds=10,
+                keep=False,
+            )
+            bad_ev, bad_det = self._exec_event_and_detail(
+                "t_git",
+                "git -C /acceptance/repo worktree add /tmp/wt -b branch",
+                "",
+            )
+            with (
+                patch.object(harness, "tool_detail", return_value=bad_det),
+                self.assertRaisesRegex(
+                    AssertionError, "invoked forbidden raw git worktree command"
+                ),
+            ):
+                runner.inspect_holon_workspace_cli_phase(
+                    harness,
+                    "workspace-create",
+                    [bad_ev],
+                    [("workspace", "status"), ("workspace", "worktree", "create")],
+                )
+
+            status_ev, status_det = self._exec_event_and_detail(
+                "t_status", "holon workspace status", "{}"
+            )
+            with (
+                patch.object(harness, "tool_detail", return_value=status_det),
+                self.assertRaisesRegex(
+                    AssertionError,
+                    r"missing successful CLI subcommands \['holon workspace worktree create'\]",
+                ),
+            ):
+                runner.inspect_holon_workspace_cli_phase(
+                    harness,
+                    "workspace-create",
+                    [status_ev],
+                    [("workspace", "status"), ("workspace", "worktree", "create")],
+                )
+
+
 # The Makefile names this module explicitly rather than using discovery.
 from tests.test_docker_e2e_shared_credential_delete import SharedCredentialDeletionTests
 
