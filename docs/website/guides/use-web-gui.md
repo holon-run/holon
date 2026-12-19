@@ -313,8 +313,9 @@ between agents or run navigation commands from the keyboard:
 - Filter agents by name or workspace, or type `>` to filter commands (**Go to
   Dashboard**, **Search messages**, **Create new agent**, **Toggle left
   sidebar**, **Toggle right context panel**, **Open Settings**, **Settings ·
-  Model Providers**, **Settings · Language Models**, **Settings · Skills**,
-  **Settings · Agent Templates**, and **Keyboard shortcuts**).
+  Model Providers**, **Settings · Language Models**, **Settings · Connectors**,
+  **Settings · Skills**, **Settings · Agent Templates**, **Settings · Connector
+  Catalog**, and **Keyboard shortcuts**).
 - Results are grouped under **Needs attention & unread**, **Recent**,
   **Agents**, and **Commands**. Attention results and the previous/next unread
   or needs-attention shortcuts list agents with operator attention first, then
@@ -349,15 +350,16 @@ use `↑` / `↓` and `Enter` to select an agent.
 
 Configure Holon from the browser. Open **Settings** from the **Settings**
 button at the bottom of the left sidebar (gear icon, connection status dot, and
-chevron). That menu links directly to **Settings**, **Skills**, and **Agent
-Templates**, and includes a **Connection** panel with the current server
-address, connection health, **Retry connection**, and **Sign out** when signed
-in.
+chevron). That menu links directly to **Settings**, **Skills**, **Agent
+Templates**, and **Connector Catalog**, and includes a **Connection** panel
+with the current server address, connection health, **Retry connection**, and
+**Sign out** when signed in.
 
 Settings are grouped into **System & Access** (General, Access & Pairing),
 **Models & Capabilities** (Model Providers, Language Models, Image, Web Search,
-Decision, Connectors, Credentials), **Library** (Skills, Agent Templates), and
-**Advanced** (execution limits and diagnostics):
+Decision, Connectors, Credentials), **Library** (Skills, Agent Templates,
+Connector Catalog — showing the installed-package count), and **Advanced**
+(execution limits and diagnostics):
 
 - **Model Providers** — filter your configured model services, or click
   **Connect a service** to open a searchable catalog of built-in services with
@@ -374,18 +376,25 @@ Decision, Connectors, Credentials), **Library** (Skills, Agent Templates), and
   with arrows or drag-and-drop. For agents driven by Holon's native runtime, you
   can also override per-agent models and thinking effort directly from the agent
   conversation view. Agents driven by an external ACP harness omit Holon's
-  model, speed, and thinking selectors and instead show a **Model: \<name\>**
-  control in the composer. It opens the same model menu used for native agents,
-  listing **Default** and the models advertised by the active ACP session with
-  the current choice marked; if the session has not advertised models yet, the
-  menu notes that no models are available to choose yet.
-  Choosing a model saves a per-agent ACP model request that applies on the next
-  turn, and if a turn is running, the menu notes that the current reply will not
-  change. Choosing **Default** clears the request and falls back to the
-  profile's `model` setting or the harness default. The harness decides whether
-  to accept the request; if it fails, the composer shows an error with a
-  **Choose again** action, that turn's message is not sent to the model, and
-  Holon does not silently fall back to another model. See
+  native model and speed selectors and show a **Model: \<name\>** control in
+  the composer. It opens the same model menu used for native agents, listing
+  **Default** and the models advertised by the active ACP session with the
+  current choice marked; if the session has not advertised models yet, the menu
+  notes that no models are available to choose yet. Choosing a model saves a
+  per-agent ACP model request that applies on the next turn, and if a turn is
+  running, the menu notes that the current reply will not change. Choosing
+  **Default** clears the request and falls back to the profile's `model`
+  setting or the harness default. The harness decides whether to accept the
+  request; if it fails, the composer shows an error with a **Choose again**
+  action, that turn's message is not sent to the model, and Holon does not
+  silently fall back to another model. When the active ACP session advertises
+  thinking-level choices, the composer also displays a thinking-level selector
+  beside the model control. **Default** uses the harness default (or profile
+  `thinking_level` when configured); selecting a level sets an agent override.
+  If the harness
+  rejects a requested thinking level, the composer shows a failure banner with
+  a **Clear agent override** action, and the dropdown keeps the failure hint
+  until the selection changes or the override is cleared. See
   [Configure models](configure-models.md) for route details.
 - **Local provider discovery** — credential-free and anonymous-access local
   servers (such as Ollama, vLLM, and Magpie) are not probed automatically at
@@ -405,10 +414,16 @@ Decision, Connectors, Credentials), **Library** (Skills, Agent Templates), and
 - **Decision settings** — configure decision routes and providers directly from the browser. Switch between remote endpoints (such as TypeSafe Jev or OpenAI-compatible models) and zero-egress local ONNX presets, view decision telemetry, and toggle advisory tool access.
 - **Connectors** — manage host connectors from the browser under **Settings →
   Models & Capabilities → Connectors**:
-  - **Official catalog** — browse the host-trusted catalog, refresh it, install
-    an exact version, and view or uninstall installed packages (uninstalling
-    removes only that package version and never deletes credential profiles,
-    other instances, or other packages).
+  - **Official catalog** — opens the **Connector Catalog** library view under
+    **Settings → Library → Connector Catalog** (also available from the sidebar
+    footer menu, the Quick Switcher, or `/connector-catalog`). The page has
+    **Official catalog** and **Installed packages** segmented views plus
+    **Import custom package**. You can refresh the host-trusted catalog, install
+    an exact version, and view or uninstall
+    installed packages (uninstalling removes only that package version and
+    never deletes credential profiles, other instances, or other packages).
+    After registering an instance from the catalog, **Manage bindings** returns
+    to **Connectors** to configure agent bindings.
   - **Configure instance** — open from an installed package to review the
     package ID and version, pick a unique connector instance ID (existing
     instances are never taken over), fill typed configuration parameters

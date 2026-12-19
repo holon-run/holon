@@ -901,7 +901,7 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 | `events` | array | MCP 事件绑定列表；每项包含 `event_name`（string）、可选的 `allowed_arguments`（object）以及可选的 `allowed_delivery`（string list） |
 | `tools` | string_list | 该实例上允许调用的工具名称列表，或用 `"*"` 允许全部已暴露工具；创建绑定时省略 `--tool`（和 `--event`）等价于 `["*"]` |
 
-`allowed_arguments` 仅为兼容和操作者查看保留，不决定订阅准入或持续投递。订阅参数是否必填、是否合法，由事件源的 `inputSchema` 判断。已有绑定会保留其字段值，但升级后写入 `repo=A` 的绑定不再把该 Agent 限于 `A`（例如共享的安装级凭据能够读取 `B` 时，它可以订阅 `repo=B`）。省略 `allowed_delivery` 或留空时，同时允许 `poll` 和 `stream`。未绑定的事件与工具仍遵循 fail-closed 原则：没有匹配的绑定时，事件订阅和工具调用会直接被拒绝，不会访问连接器。若多个已绑定的 MCP 实例提供同一个 `event_name` 且调用方省略了 `connector_id`，宿主会返回 `ambiguous_source` 及候选实例 ID，不会隐式择一。
+`allowed_arguments` 仅为兼容和操作者查看保留，不决定订阅准入或持续投递。订阅参数是否必填、是否合法，由事件源的 `inputSchema` 判断。已有绑定会保留其字段值，但升级后写入 `repo=A` 的绑定不再把该 Agent 限于 `A`（例如共享的安装级凭据能够读取 `B` 时，它可以订阅 `repo=B`）。省略 `allowed_delivery` 或留空时，同时允许 `poll` 和流式投递（`stream` / `push`）。`push` 被接受为 `stream` 的标准别名；两者都表示 JSON-RPC `events/stream` 流式能力。未绑定的事件与工具仍遵循 fail-closed 原则：没有匹配的绑定时，事件订阅和工具调用会直接被拒绝，不会访问连接器。若多个已绑定的 MCP 实例提供同一个 `event_name` 且调用方省略了 `connector_id`，宿主会返回 `ambiguous_source` 及候选实例 ID，不会隐式择一。
 
 ### 示例
 
@@ -992,16 +992,16 @@ holon config credentials set --kind bearer_token --stdin team-events
 | `runtime.acp.profiles.<name>.env` | object | `{}` | 与宿主白名单环境变量一同注入托管进程的额外环境变量 |
 | `runtime.acp.profiles.<name>.role` | string | 未设置 | 通过托管进程 persona 通道下发的角色文本 |
 | `runtime.acp.profiles.<name>.model` | string | 未设置（由 Harness 选择） | 新建、加载或恢复 ACP 会话时使用的 Harness 模型 ID |
-| `runtime.acp.profiles.<name>.thinking_level` | string | 未设置（由 Harness 选择） | 思考强度覆盖项（`low`、`medium`、`high`、`extra` 或 `max`），仅通过 ACP 会话 `_meta` 下发；变更会重建常驻进程 |
+| `runtime.acp.profiles.<name>.thinking_level` | string | 未设置（由 Harness 选择） | 思考强度覆盖项（`low`、`medium`、`high`、`extra` 或 `max`）。在通告思考级别可选值的 Harness 上原地应用；否则通过 ACP 会话 `_meta` 下发，变更会重建常驻进程 |
 | `runtime.acp.profiles.<name>.mode` | string | 未设置（由 Harness 选择） | 非空的 Harness 执行模式标识，仅通过 ACP 会话 `_meta` 下发；变更会重建常驻进程 |
 | `runtime.acp.profiles.<name>.log_file` | string | 未设置 | 可选的非空诊断日志文件路径，透传给托管进程启动参数；变更会重建常驻进程 |
 | `runtime.acp.profiles.<name>.permission_mode` | string | `"unattended"` | `unattended` 直接按静态工作区策略裁决；`interactive` 通过 [HTTP 控制平面](/zh-CN/reference/http-control-plane.md) 处理权限审批与表单输入 |
 | `runtime.acp.profiles.<name>.disable_telemetry` | boolean | `true` | 通过传入 profile 声明的遥测开关抑制 Harness 自身的上游遥测；设为 `false` 可恢复上游遥测。未声明该开关的 profile 行为不变 |
 | `runtime.acp.profiles.<name>.dangerously_skip_permissions` | boolean | `unattended` 为 `true`，`interactive` 为 `false` | 传入 profile 声明的权限绕过开关（`antigravity` 为 `--dangerously-skip-permissions`）。`interactive` 默认关闭，因为该开关会让 Harness 自动批准所有权限请求、绕过人工审批；显式配置始终优先，设为 `false` 可恢复静态权限门禁。每次放开权限门的 turn 都会记录一条 `acp_permission_gate_disabled` 审计事件 |
 
-模型 ID 是否有效由 Harness 决定。设置 `model` 后，Holon 会把它作为会话元数据发送；若 Harness 未确认该模型，Holon 会在发送提示前尝试显式选择。如果 Harness 拒绝或无法启用所请求的模型，本轮会失败，错误会包含请求的模型 ID 和 Harness 的错误提示，不会静默回落到默认模型。未设置时，Holon 不下发模型覆盖，由 Harness 自行选择。若已知，`GetAgent` 会在 `agent.agent.acp_current_model` 中返回最近一次建立会话时 Harness 确认的模型，与 Holon 自身的 provider 路由无关。
+模型 ID 与思考级别可选值是否有效由 Harness 决定。设置 `model` 后，Holon 会把它作为会话元数据发送；若 Harness 未确认该模型，Holon 会在发送提示前尝试显式选择。如果 Harness 拒绝或无法启用所请求的模型或思考级别，本轮会失败，错误会包含请求的值和 Harness 的错误提示，不会静默回落。未设置时，Holon 不下发覆盖，由 Harness 自行选择。若已知，`GetAgent` 会在 `agent.agent.acp_current_model` 中返回最近一次建立会话时 Harness 确认的模型，与 Holon 自身的 provider 路由无关。
 
-操作者还可以在 Web GUI 的 **ACP 模型** 面板或通过 `POST /api/control/agents/:id/acp-model` 保存 Agent 级 ACP 模型请求。该请求会在后续轮次中优先于 profile 的 `model`；清除请求后会回退到 profile 配置值或 Harness 默认模型。
+操作者还可以在 Web GUI 输入栏控件、`holon agent acp-model` CLI 或 `POST /api/control/agents/:id/acp-model` 保存 Agent 级 ACP 模型和/或思考级别请求。Agent 级请求会在后续轮次中优先于 profile 的 `model` 或 `thinking_level`；清除后会回退到 profile 配置值或 Harness 默认值。当 Harness 在会话上通告思考级别可选值时，修改思考级别（或清回已知的 Harness 默认值）会直接应用到当前会话，无需重启；否则，修改 profile 的 `thinking_level` 会重建常驻会话。
 
 `holon config schema` 会列出规范键。`holon config get runtime.acp`、`holon config get runtime.acp.profiles.antigravity` 和对具体叶子键的读取都返回**持久化覆盖值**，而不是生效的默认值。未设置的叶子键返回 `null`。只有叶子键可写；`set` 会整体替换 `args` 或 `env` 的 JSON 值，`unset` 会清除覆盖项。例如：
 

@@ -535,7 +535,23 @@ operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
 
 **`DELETE /api/control/agents/:id`** — 永久删除 Agent
 
-调度异步删除 Agent 及其关联数据。在请求体中传入 `cascade_supervised_children: true`（兼容旧别名 `cascade_private_children`）可级联删除受监督依附的子 Agent（匹配 `Active | CleanupRequired` 监督关系与 `SupervisionAttached` 生命周期，不会误删保留血缘但已独立的 Agent）。在请求体中传入 `expected_incarnation` 时，会走与 `DeleteAgent` 工具统一的代际围栏安全清理路径，并可能返回提示性的 `caller_supervision_warning`。返回删除作业句柄。
+围栏化 Agent，并创建或返回其持久化删除作业（`AgentDeletionResponse`）。在请求体中传入
+`cascade_supervised_children: true`（兼容旧别名 `cascade_private_children`）可级联删除
+受监督依附的子 Agent（匹配 `Active | CleanupRequired` 监督关系与 `SupervisionAttached`
+生命周期，不会误删保留血缘但已独立的 Agent），传入 `archive: true` 可在清理前导出私有
+历史与 AgentHome。未加 `force` 时传入 `expected_incarnation` 会走与 `DeleteAgent` 工具
+统一的代际围栏安全清理路径，并可能返回提示性的 `caller_supervision_warning`。
+
+传入 `force: true` 可通过控制面准入指定当前受监管的私有临时子 Agent：
+
+- **预览**（`"force": true, "dry_run": true`，可选 `expected_incarnation`、
+  `cascade_supervised_children` 与 `no_archive`）：执行只读影响预览，零副作用，返回
+  `ForceDeletePreviewResponse`，其中包含绑定范围的 `confirmation_token`。
+- **执行**（`"force": true, "confirm": true, "expected_incarnation": <N>, "reason": "..."`
+  以及可选的 `confirmation_token`、`cascade_supervised_children` 与 `no_archive`）：默认
+  归档用户交付物（`no_archive: true` 可跳过），若存在活跃运行、活跃命令任务或无法证明的
+  正在运行状态则直接拒绝且不做部分删除，并记录一条持久化
+  `agent_force_delete_requested` 审计。
 
 **`GET /api/control/agents/:id/delete-status`** — 查询删除作业状态
 
@@ -545,12 +561,73 @@ operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
 
 **`POST /api/control/agents/:id/deletion/resolve`** — 处理已暂停的删除作业
 
-处理停在 `needs_attention` 的 Agent 删除作业。当前唯一支持的决策是 `"abandon"`，
-会将删除作业标记为 `abandoned`、把 Agent 身份恢复为 `Active`，并返回仍需手动清理的 `cleanup` 范围。
+处理停在 `needs_attention` 的 Agent 删除作业（针对 `quarantine_worktree` 还可处理删除
+完成后的残留）。支持的 `decision` 取值：
+
+- `"abandon"`：放弃本次删除，将作业标记为 `abandoned`，把 Agent 身份恢复为 `Active`，
+  并返回仍需手动清理的 `cleanup` 范围。
+- `{"quarantine_worktree": {"execution_root_id": "..."}}`：保留检出，解决某个确切的阻塞
+  注册，不改动文件或分支，并继续 Workspace 归属停止或释放删除完成后的残留。
+- `{"resume_workspace": {"incarnation": <N>, "deletion_id": "...", "execution_root_id": "..."}}`：
+  保留未归属的注册，并在确认磁盘与 Git 中均不存在检出后只继续指定的删除作业。
+- `{"retain_conflicting_root": {"incarnation": <N>, "deletion_id": "...", "execution_root_id": "..."}}`：
+  将冲突的根注册隔离为保留资源且不做改动，不改动 Git 或磁盘，只释放已证实属于已停止目标的
+  引用，使原作业可以继续。
+- `{"reverify_workspace": {"incarnation": <N>, "deletion_id": "..."}}`：对原作业重新核验
+  已停止的 Workspace 占用冲突或旧版 `released_at` 格式误报，不跳过阶段，也不重置重试预算。
+- `{"retry_archive": {"incarnation": <N>, "deletion_id": "..."}}`：重试原作业中失败的归档
+  阶段，不改变已封存的归档目标。
+- `{"migrate_handoff_policy": {"incarnation": <N>, "deletion_id": "...", "expected_from_policy_version": 1, "target_policy_version": 2, "reason": "...", "confirmation_token": "..."}}`：
+  在完成只读预检确认后，将暂停的移交前 Workspace 删除作业从 `policy_version` 1 迁移到 2，
+  不跳过 Workspace。
 
 ```json
 { "decision": "abandon" }
 ```
+
+**`GET /api/control/agents/:id/deletion/migrate-policy-preflight`** — 预检移交策略迁移
+
+对暂停的移交前 Workspace 删除作业从 `policy_version` 1 迁移到 2 进行只读预检。查询参数：
+必填 `expected_incarnation` 与 `deletion_id`，可选 `target_policy_version`（默认 `2`）。
+返回是否具备资格、原因码，以及 `decision.migrate_handoff_policy` 所需的基于证据的
+`confirmation_token`。
+
+**`GET /api/control/agent-deletions`** — 列出需要处理的删除作业
+
+列出停在 `needs_attention` 的删除作业及其诊断信息（`deletion_id`、`agent_id`、`phase`、
+`attempts`、`failure_kind`、`last_error`、`workspace_conflict`）。查询参数 `status` 当前
+只接受 `needs_attention`。
+
+**`GET /api/control/agent-deletions/{deletion_id}`** — 读取持久化删除记录
+
+返回持久化删除记录（`AgentDeletionRecordResponse`），包括 `agent_force_delete_requested`
+审计、移交策略与迁移元数据、最终身份状态、恢复决策与资源计数。在 AgentHome 移除、运行时
+历史 GC 与同名重建之后仍可查询。
+
+**`GET /api/control/agent-deletions/resources`** — 列出删除资源
+
+仅限已认证操作员。默认列出身份删除完成后的未结删除资源。查询参数：
+
+- `deletion_id` 与 `incarnation`（需同时提供）：返回该删除作业的历史资源，包括已结算的根。
+- `include_incomplete=true`：将只读视图扩大到身份删除完成前的已移交记录（身份删除完成前
+  仍禁止处置）。
+- `execution_root_id`：可选，按单个执行根精确过滤。
+
+**`POST /api/control/agent-deletions/resources`** — 重试一个保留的根
+
+仅限已认证操作员。对身份删除完成后符合条件且可重试的保留根接受一次带版本的重试：
+
+```json
+{
+  "deletion_id": "del-abc123",
+  "incarnation": 1,
+  "execution_root_id": "git_worktree_root:ws_1:/repo/path",
+  "expected_version": 2
+}
+```
+
+返回 `202 Accepted` 与 `{"accepted": true}`，版本过期或资源不符合条件时返回 `409 Conflict`。
+永不强制移除，也不会重新打开身份删除。
 
 **`POST /api/control/agents/:id/timers`** — 创建定时器
 
@@ -837,26 +914,48 @@ Worktree 与占用情况。返回与内置工具 `GetWorkspaceState` 一致的
 { "authority_class": "operator_instruction" }
 ```
 
-**`POST /api/control/agents/:id/acp-model`** — 设置或清除 ACP 模型请求
+**`POST /api/control/agents/:id/acp-model`** — 设置或清除 ACP 模型或思考级别请求
 
-为 `acp` 驱动的 Agent 保存或清除持久化的 Agent 级 harness 模型请求，不会激活处于休眠状态的
-Agent。需要标准控制平面认证。对非 ACP Agent 调用或传入格式错误的模型 ID 会返回
-`400 Bad Request`。
+为 `acp` 驱动的 Agent 保存或清除持久化的 Agent 级 harness 模型和/或思考级别请求，不会
+激活处于休眠状态的 Agent，也不会联系 harness。`200` 响应仅表示已保存。需要标准控制平面
+认证。对非 ACP Agent 调用、模型 ID 或思考级别格式错误时返回 `400 Bad Request`。
 
-请求体（`set` 或 `clear`）：
+请求体（`set` 至少需要 `model_id` 或 `thinking_level` 之一；省略的字段保留现有覆盖）：
 
 ```json
-{ "action": "set", "model_id": "claude-sonnet-4-6" }
+{ "action": "set", "model_id": "claude-sonnet-4-6", "thinking_level": "high" }
 ```
 
+`clear` 时 `target` 接受 `"all"`、`"model"` 或 `"thinking_level"`，省略时默认为 `"model"`
+（因此 `{"action": "clear"}` 只清除模型覆盖，保持向后兼容）：
+
 ```json
-{ "action": "clear" }
+{ "action": "clear", "target": "all" }
 ```
 
 响应：
 
 ```json
 { "ok": true, "agent_id": "main" }
+```
+
+**`POST /api/control/agents/:id/acp-model/refresh`** — 刷新 ACP 模型与思考级别可选值
+
+在隔离的只读进程中探测该 Agent 配置的 ACP harness profile，刷新缓存的模型与思考级别
+可选值，不激活该 Agent，也不改动其会话状态。需要标准控制平面认证。非 ACP Agent 返回
+`400 Bad Request`，Agent 不存在返回 `404 Not Found`，harness 探测失败返回
+`502 Bad Gateway`。
+
+响应：
+
+```json
+{
+  "ok": true,
+  "agent_id": "main",
+  "profile": "antigravity",
+  "choices": [ ... ],
+  "thinking_choices": [ ... ]
+}
 ```
 
 **`POST /api/control/agents/:id/external-triggers/ensure`** — 获取或按需创建默认外部触发器

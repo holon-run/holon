@@ -1076,8 +1076,10 @@ Required or invalid arguments are rejected by the event source's
 `inputSchema`. Existing bindings keep their values, but after upgrade a
 binding written with `repo=A` no longer limits that agent to `A` (for example,
 it may subscribe to `repo=B` when the shared installation credentials can read
-`B`). When `allowed_delivery` is omitted or empty, both `poll` and `stream` are
-allowed. Access is fail-closed for unbound events and tools: without a
+`B`). When `allowed_delivery` is omitted or empty, both `poll` and streaming
+(`stream` / `push`) are allowed. `push` is accepted as a standard alias for
+`stream`; both represent the JSON-RPC `events/stream` streaming capability.
+Access is fail-closed for unbound events and tools: without a
 matching binding, event subscriptions and tool calls are rejected without
 contacting the connector. If multiple bound MCP instances offer the same
 `event_name` and the caller omits `connector_id`, the host returns
@@ -1180,19 +1182,32 @@ Agents using the `acp` execution driver run model turns inside an external harne
 | `runtime.acp.profiles.<name>.env` | object | `{}` | Extra environment variables injected alongside the allowlisted host environment |
 | `runtime.acp.profiles.<name>.role` | string | unset | Role text delivered through the harness persona channel |
 | `runtime.acp.profiles.<name>.model` | string | unset (harness chooses) | Harness model ID for new, loaded, and resumed sessions |
-| `runtime.acp.profiles.<name>.thinking_level` | string | unset (harness chooses) | Harness thinking level (`low`, `medium`, `high`, `extra`, or `max`) sent only via ACP session `_meta`; changing it rebuilds the resident session |
+| `runtime.acp.profiles.<name>.thinking_level` | string | unset (harness chooses) | Harness thinking level (`low`, `medium`, `high`, `extra`, or `max`). Applied in place on harnesses that advertise thinking-level choices; otherwise sent via ACP session `_meta` and changing it rebuilds the resident session |
 | `runtime.acp.profiles.<name>.mode` | string | unset (harness chooses) | Non-empty harness-defined execution mode sent only via ACP session `_meta`; changing it rebuilds the resident session |
 | `runtime.acp.profiles.<name>.log_file` | string | unset | Optional non-empty log file path forwarded to the harness launch command for diagnostics; changing it rebuilds the resident session |
 | `runtime.acp.profiles.<name>.permission_mode` | string | `"unattended"` | `unattended` applies static workspace rules immediately; `interactive` routes permissions and elicitation prompts through the [HTTP Control Plane](/reference/http-control-plane.md) |
 | `runtime.acp.profiles.<name>.disable_telemetry` | boolean | `true` | Suppress the harness' own upstream telemetry by passing the profile's telemetry flag; set `false` to restore upstream telemetry. Profiles that declare no telemetry flag are unchanged |
 | `runtime.acp.profiles.<name>.dangerously_skip_permissions` | boolean | `true` for `unattended`, `false` for `interactive` | Pass the profile-declared permission-bypass flag (`--dangerously-skip-permissions` for `antigravity`). `interactive` defaults to `false` because the flag also auto-approves every permission request and would bypass operator approval; an explicit value always wins, and `false` restores the static permission gate. Each turn that opens the gate records one `acp_permission_gate_disabled` audit event |
 
-The harness determines which model IDs are valid. When `model` is set, Holon sends it as session metadata and, if the harness does not confirm it, attempts explicit session-level selection before prompting. If the harness rejects or cannot establish the requested model, the turn fails with the requested ID and the harness error; it does not silently use the default. When unset, Holon sends no model override and leaves selection to the harness. `GetAgent` exposes the last model the harness confirmed at session acquisition as `agent.agent.acp_current_model` when known, separate from Holon's provider routing.
+The harness determines which model IDs and thinking-level choices are valid.
+When `model` is set, Holon sends it as session metadata and, if the harness
+does not confirm it, attempts explicit session-level selection before
+prompting. If the harness rejects or cannot establish a requested model or
+thinking level, the turn fails with the requested value and the harness error;
+it does not silently fall back. When unset, Holon sends no override and leaves
+selection to the harness. `GetAgent` exposes the last model the harness
+confirmed at session acquisition as `agent.agent.acp_current_model` when known,
+separate from Holon's provider routing.
 
-Operators can also store a per-agent ACP model request from the Web GUI
-**ACP model** panel or `POST /api/control/agents/:id/acp-model`. The request
-takes precedence over the profile's `model` for subsequent turns; clearing it
-falls back to the profile value or the harness default.
+Operators can also store a per-agent ACP model and/or thinking-level request
+from the Web GUI composer controls, the `holon agent acp-model` CLI, or
+`POST /api/control/agents/:id/acp-model`. An agent-level request takes
+precedence over the profile's `model` or `thinking_level` for subsequent turns;
+clearing falls back to the profile value or the harness default. When the
+harness advertises thinking-level choices on the session, changing the thinking
+level (or clearing it back to a known harness default) applies to the live
+session without restarting it; otherwise, changing the profile's
+`thinking_level` rebuilds the resident session.
 
 `holon config schema` lists the canonical keys. `holon config get runtime.acp`, `holon config get runtime.acp.profiles.antigravity`, and leaf reads show **persisted overrides**, not effective defaults. An unset leaf returns `null`. Only leaves can be written. `set` replaces `args` and `env` as whole JSON values; `unset` removes the override. For example:
 

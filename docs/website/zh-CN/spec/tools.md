@@ -46,6 +46,20 @@ schema/分发对齐，以及结果信封约定。
 旧版 `CreateExternalTrigger` 与 `CancelExternalTrigger` 工具已退役，统一改由
 Event Inbox Webhook（`holon inbox webhook`）与 MCP 事件订阅（`holon inbox sub`）管理。
 
+### 启用 shell 时的工具面
+
+当 Agent profile 允许 shell 访问（`ToolCapabilityFamily::LocalEnvironment`）时，模型可见的
+工具面会省略 15 个由 CLI 支撑的管理工具，改用等价的 `holon` CLI 命令：
+
+| 领域 | 隐藏的工具 | 等价的 `holon` CLI 命令 |
+|--------|--------------|---------------------------------|
+| 定时器 | `CreateTimer`、`ListTimers`、`GetTimer`、`EditTimerContent`、`CancelTimer` | `holon timer create`、`list`、`get`、`edit`、`cancel` |
+| 工作区与工作树 | `GetWorkspaceState`、`AttachWorkspace`、`DetachWorkspace`、`SwitchWorkspace`、`CreateWorktree`、`RemoveWorktree` | `holon workspace status`、`attach`、`detach`、`switch`；`holon workspace worktree create`、`remove` |
+| Agent 检查与身份 | `GetAgent`、`ListSubagents`、`CreateAgent`、`DeleteAgent` | `holon agent get`、`list --parent self`、`create`、`delete` |
+
+没有 shell 访问的 profile 会保留其能力策略允许的原生工具。这 15 个工具仍在运行时中注册并
+可执行，以保持重放兼容；分发时仍会执行 Agent 的能力策略。
+
 ## 完整工具列表
 
 ### 工作项平面
