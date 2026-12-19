@@ -968,6 +968,9 @@ fn acquire_operator_inputs(
 }
 
 fn is_pre_work_item_agent_turn(turn: &TurnRecord, agent_id: &str) -> bool {
+    if turn.current_work_item_id.is_some() {
+        return false;
+    }
     match turn.effective_owner() {
         crate::types::TurnOwner::AgentLifecycle {
             agent_id: owner_agent,
@@ -1006,11 +1009,13 @@ fn acquire_selected_history(
         );
         if !turn_records.is_empty() {
             // Smooth 1-turn handoff right after WorkItem creation: when the
-            // active WorkItem has only its creation turn so far, include the
-            // immediately preceding agent-level discussion turn (turn_index - 1)
-            // without bleeding across other WorkItems.
+            // active WorkItem has only its creation turn so far (confirmed only
+            // when window_limit >= 2 so a 1-turn window truncation never false-
+            // triggers or exceeds window_limit), include the immediately
+            // preceding agent-level discussion turn (turn_index - 1) without
+            // bleeding across other WorkItems.
             let mut handoff_turn_id = None;
-            if turn_records.len() == 1 && turn_records[0].turn_index > 1 {
+            if window_limit >= 2 && turn_records.len() == 1 && turn_records[0].turn_index > 1 {
                 let target_turn_index = turn_records[0].turn_index - 1;
                 if let Some(predecessor) = read!(
                     "handoff_turn",

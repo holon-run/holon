@@ -986,7 +986,7 @@ fn context_input_evidence_request_for_plan(
     let mut windows = vec![
         InputWindowRequest {
             selector: InputWindowSelector::GlobalTurns,
-            limit: config.recent_messages + 1,
+            limit: config.recent_messages.max(2) + 1,
         },
         InputWindowRequest {
             selector: InputWindowSelector::RecentBriefs,

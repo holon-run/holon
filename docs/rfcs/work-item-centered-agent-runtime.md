@@ -484,7 +484,8 @@ For the current WorkItem, keep high-priority context:
 - active todo list;
 - blocker;
 - active or triggered waits;
-- recent process trace;
+- recent process trace (projected through WorkItem-scoped `recent_turns`, rather
+  than a separate `current_work_item_process_trace` section);
 - durable process notes.
 
 For queued WorkItems, keep compact candidate summaries:
@@ -728,8 +729,8 @@ multiple review comments, CI updates, or inbox entries.
 Model request context should be layered:
 
 - current WorkItem: full objective, plan artifact descriptor and preview, active
-  todos, blocker, active or triggered waits, recent process trace, and durable
-  process notes;
+  todos, blocker, active or triggered waits, WorkItem-scoped `recent_turns`
+  history, and durable process notes;
 - triggered candidates: compact top candidates;
 - queued runnable candidates: compact top candidates;
 - blocked candidates: count plus compact top candidates when relevant;

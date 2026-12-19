@@ -589,14 +589,33 @@ fn is_foldable_low_signal_turn(
         return false;
     }
 
+    let has_failed_tool = record.tool_execution_ids.iter().any(|id| {
+        match index.tools_by_id.get(id.as_str()).copied() {
+            Some(tool) if turn_record_owns_object(record, tool.turn_id.as_deref()) => {
+                matches!(
+                    tool.status,
+                    ToolExecutionStatus::Error | ToolExecutionStatus::Interrupted
+                ) || tool_execution_needs_old_turn_failure_count(tool)
+            }
+            _ => false,
+        }
+    });
+
     let trigger_message = resolve_trigger_message(observations, record, index);
-    let is_superseded_failure = record
+    let is_failure_terminal = record
         .terminal
         .as_ref()
-        .is_some_and(|terminal| terminal.kind.is_failure())
-        && superseded_turn_ids.contains(record.turn_id.as_str());
+        .is_some_and(|terminal| terminal.kind.is_failure());
+    let is_superseded_failure =
+        is_failure_terminal && superseded_turn_ids.contains(record.turn_id.as_str());
     if is_superseded_failure {
         return true;
+    }
+
+    // Unresolved failures and turns with failed read-only tools retain
+    // diagnostic evidence and must not be folded as routine ticks/waits.
+    if is_failure_terminal || has_failed_tool {
+        return false;
     }
 
     let is_trusted_operator = if let Some(message) = trigger_message {
@@ -698,10 +717,16 @@ pub(crate) fn render_captured_turns(
 
     let mut rendered_turns = Vec::new();
     let mut folded_run: Vec<&TurnRecord> = Vec::new();
-    for record in turn_records
-        .iter()
-        .filter(|record| continuation_turn_id != Some(record.turn_id.as_str()))
-    {
+    for record in turn_records.iter() {
+        if continuation_turn_id == Some(record.turn_id.as_str()) {
+            // The continuation turn is rendered separately at the end; flush
+            // any preceding folded run so [start..end] never spans across it.
+            if !folded_run.is_empty() {
+                rendered_turns.push(format_folded_turn_run(&folded_run));
+                folded_run.clear();
+            }
+            continue;
+        }
         let mode = recent_turn_projection_mode(record, continuity_turn_id, &nearby_turn_ids);
         if is_foldable_low_signal_turn(observations, record, &index, &superseded_turn_ids, mode) {
             folded_run.push(record);

@@ -168,7 +168,9 @@ pub(crate) trait ContextInputs {
         target_turn_index: u64,
         recent_limit: usize,
     ) -> Result<Option<ContextHistoryTurn>> {
-        let selected = self.turns(recent_limit.saturating_add(1))?;
+        // Reserve at least 3 slots so [predecessor, creation_turn, active_current_turn]
+        // all fit even when recent_messages is configured to 1.
+        let selected = self.turns(recent_limit.max(2).saturating_add(1))?;
         let found = selected.into_iter().find(|turn| {
             turn.turn_index == target_turn_index
                 && (turn.terminal.is_some()
@@ -1012,10 +1014,20 @@ impl ContextInputs for ResidentContextInputs<'_> {
         target_turn_index: u64,
         recent_limit: usize,
     ) -> Result<Option<ContextHistoryTurn>> {
-        let records = self.captured.window(
-            &InputWindowSelector::GlobalTurns,
-            recent_limit.saturating_add(1),
-        )?;
+        let preferred_limit = recent_limit.max(2).saturating_add(1);
+        let records = match self
+            .captured
+            .window(&InputWindowSelector::GlobalTurns, preferred_limit)
+        {
+            Ok(records) => records,
+            Err(
+                crate::runtime::resident_input_evidence::InputEvidenceReadError::WindowNotPrepared,
+            ) if preferred_limit != recent_limit.saturating_add(1) => self.captured.window(
+                &InputWindowSelector::GlobalTurns,
+                recent_limit.saturating_add(1),
+            )?,
+            Err(error) => return Err(error.into()),
+        };
         for evidence in &records {
             ensure!(
                 evidence.locator.scope == self.captured.scope

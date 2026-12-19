@@ -10635,6 +10635,18 @@ async fn complete_work_item_completion_brief_binds_transcript_entry_content_sour
         .await
         .unwrap();
 
+    let entry = crate::types::TranscriptEntry::new(
+        "default",
+        crate::types::TranscriptEntryKind::AssistantRound,
+        Some(1),
+        None,
+        serde_json::json!({
+            "turn_id": "turn-complete-1",
+            "blocks": [{"type": "text", "text": "All acceptance criteria verified."}]
+        }),
+    );
+    runtime.storage().append_transcript_entry(&entry).unwrap();
+
     let WorkItemCompletionDispatch::Prepared(prepared) = runtime
         .prepare_work_item_completion_with_report(
             work_item.id.clone(),
@@ -10645,7 +10657,7 @@ async fn complete_work_item_completion_brief_binds_transcript_entry_content_sour
             Some(1),
             Some("turn-complete-1".into()),
             Some("msg-complete-1".into()),
-            Some("transcript-round-1".into()),
+            Some(entry.id.clone()),
             Some("tool-complete-1".into()),
             "same_assistant_round_preceding_text",
             Vec::new(),
@@ -10658,14 +10670,19 @@ async fn complete_work_item_completion_brief_binds_transcript_entry_content_sour
 
     assert_eq!(
         prepared.brief.finalizes_assistant_round_id.as_deref(),
-        Some("transcript-round-1")
+        Some(entry.id.as_str())
     );
     assert_eq!(
         prepared.brief.content_source,
         crate::types::BriefContentSource::TranscriptEntry {
-            entry_id: "transcript-round-1".into(),
+            entry_id: entry.id.clone(),
             relation: crate::types::BriefContentSourceRelation::Finalizes,
         }
+    );
+    let resolver = crate::object_resolver::RuntimeObjectResolver::new(runtime.storage());
+    assert_eq!(
+        resolver.resolve_brief_content(&prepared.brief).unwrap(),
+        "All acceptance criteria verified."
     );
 }
 

@@ -938,3 +938,242 @@ fn continuity_final_reply_preserves_up_to_4800_chars_while_respecting_budget() {
         "tight budget must bound Continuity output:\n{tight}"
     );
 }
+
+#[test]
+fn unresolved_failed_system_tick_and_failed_readonly_tool_are_never_folded() {
+    let mut messages = Vec::new();
+    let mut tools = Vec::new();
+    let mut turns = Vec::new();
+
+    // Turn 1: unresolved failed SystemTick with no delivered brief.
+    let mut m1 = MessageEnvelope::new(
+        "default",
+        MessageKind::SystemTick,
+        MessageOrigin::System {
+            subsystem: "work_item_recheck".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "failed recheck".into(),
+        },
+    );
+    m1.turn_id = Some("turn-failed-tick".into());
+    m1.trigger_kind = Some(ContinuationTriggerKind::SystemTick);
+    let mut t1 = TurnRecord::new("default", "turn-failed-tick", 1);
+    t1.input_message_ids = vec![m1.id.clone()];
+    t1.trigger = Some(TurnTriggerSummary::from_message(&m1));
+    t1.terminal = Some(TurnTerminalSummary {
+        kind: TurnTerminalKind::Aborted,
+        reason: Some("early abort before brief".into()),
+        no_brief_reason: Some(TurnNoBriefReason::Aborted),
+        completed_at: chrono::Utc::now(),
+        duration_ms: 5,
+    });
+    messages.push(m1);
+    turns.push(t1);
+
+    // Turn 2: completed SystemTick whose read-only WebFetch tool failed.
+    let mut m2 = MessageEnvelope::new(
+        "default",
+        MessageKind::SystemTick,
+        MessageOrigin::System {
+            subsystem: "work_item_recheck".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "recheck with failed fetch".into(),
+        },
+    );
+    m2.turn_id = Some("turn-failed-readonly-tool".into());
+    m2.trigger_kind = Some(ContinuationTriggerKind::SystemTick);
+    let mut failed_fetch = fixture_tool(
+        "tool-failed-fetch",
+        "turn-failed-readonly-tool",
+        "WebFetch",
+        "HTTP 502 upstream error",
+    );
+    failed_fetch.status = ToolExecutionStatus::Error;
+    let mut t2 = TurnRecord::new("default", "turn-failed-readonly-tool", 2);
+    t2.input_message_ids = vec![m2.id.clone()];
+    t2.tool_execution_ids = vec![failed_fetch.id.clone()];
+    t2.trigger = Some(TurnTriggerSummary::from_message(&m2));
+    t2.terminal = Some(TurnTerminalSummary {
+        kind: TurnTerminalKind::Completed,
+        reason: None,
+        no_brief_reason: Some(TurnNoBriefReason::ToolOnlyWait),
+        completed_at: chrono::Utc::now(),
+        duration_ms: 10,
+    });
+    messages.push(m2);
+    tools.push(failed_fetch);
+    turns.push(t2);
+
+    // Turn 3: Continuity turn so Turns 1 & 2 are in Nearby.
+    let mut m3 = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "What failed?".into(),
+        },
+    );
+    m3.turn_id = Some("turn-latest".into());
+    let mut t3 = TurnRecord::new("default", "turn-latest", 3);
+    t3.input_message_ids = vec![m3.id.clone()];
+    t3.trigger = Some(TurnTriggerSummary::from_message(&m3));
+    messages.push(m3);
+    turns.push(t3);
+
+    let current = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "Inspect failures".into(),
+        },
+    );
+
+    let rendered = render_recent_turns_with_budget_from_snapshot(
+        &OwnedByMessageTurnId,
+        &turns,
+        &messages,
+        &[] as &[BriefRecord],
+        &tools,
+        &[] as &[TranscriptEntry],
+        &current,
+        None,
+        64_000,
+    )
+    .expect("recent turns should render");
+
+    assert!(!rendered.contains("Folded runtime turns"), "{rendered}");
+    assert!(rendered.contains("turn_id: turn-failed-tick"), "{rendered}");
+    assert!(
+        rendered.contains("turn_id: turn-failed-readonly-tool"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("HTTP 502 upstream error"), "{rendered}");
+}
+
+#[test]
+fn folded_runs_split_around_separately_rendered_continuation_turn() {
+    let mut messages = Vec::new();
+    let mut turns = Vec::new();
+
+    // Turn 2: foldable SystemTick before the operator continuation turn.
+    let mut m2 = MessageEnvelope::new(
+        "default",
+        MessageKind::SystemTick,
+        MessageOrigin::System {
+            subsystem: "work_item_recheck".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "tick before operator".into(),
+        },
+    );
+    m2.turn_id = Some("turn-tick-before".into());
+    m2.trigger_kind = Some(ContinuationTriggerKind::SystemTick);
+    let mut t2 = TurnRecord::new("default", "turn-tick-before", 2);
+    t2.input_message_ids = vec![m2.id.clone()];
+    t2.trigger = Some(TurnTriggerSummary::from_message(&m2));
+    messages.push(m2);
+    turns.push(t2);
+
+    // Turn 3: latest trusted operator turn (continuation_turn_id, rendered at end).
+    let mut m3 = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "Run full checks and report back".into(),
+        },
+    );
+    m3.turn_id = Some("turn-operator-anchor".into());
+    m3.message_seq = Some(3);
+    let mut t3 = TurnRecord::new("default", "turn-operator-anchor", 3);
+    t3.input_message_ids = vec![m3.id.clone()];
+    t3.trigger = Some(TurnTriggerSummary::from_message(&m3));
+    messages.push(m3);
+    turns.push(t3);
+
+    // Turn 4: foldable SystemTick after the operator continuation turn.
+    let mut m4 = MessageEnvelope::new(
+        "default",
+        MessageKind::SystemTick,
+        MessageOrigin::System {
+            subsystem: "work_item_recheck".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "tick after operator".into(),
+        },
+    );
+    m4.turn_id = Some("turn-tick-after".into());
+    m4.trigger_kind = Some(ContinuationTriggerKind::SystemTick);
+    let mut t4 = TurnRecord::new("default", "turn-tick-after", 4);
+    t4.input_message_ids = vec![m4.id.clone()];
+    t4.trigger = Some(TurnTriggerSummary::from_message(&m4));
+    messages.push(m4);
+    turns.push(t4);
+
+    // Current input is a task-result continuation (so Turn 3 is rendered separately at end).
+    let current = MessageEnvelope::new(
+        "default",
+        MessageKind::TaskResult,
+        MessageOrigin::System {
+            subsystem: "task".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "cargo test finished".into(),
+        },
+    );
+
+    let rendered = render_recent_turns_with_budget_from_snapshot(
+        &OwnedByMessageTurnId,
+        &turns,
+        &messages,
+        &[] as &[BriefRecord],
+        &[] as &[ToolContextProjection],
+        &[] as &[TranscriptEntry],
+        &current,
+        None,
+        64_000,
+    )
+    .expect("recent turns should render");
+
+    assert!(
+        rendered.contains("- Folded runtime turns [2..2]: 1 routine ticks/waits/retries omitted"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("- Folded runtime turns [4..4]: 1 routine ticks/waits/retries omitted"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("[2..4]"), "{rendered}");
+    assert!(
+        rendered.contains("turn_id: turn-operator-anchor"),
+        "{rendered}"
+    );
+}
