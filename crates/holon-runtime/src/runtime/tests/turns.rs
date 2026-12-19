@@ -2999,38 +2999,24 @@ async fn run_wait_for_final_report_test_with_compaction(
     runtime_task.abort();
     *provider.report_runtime.lock().await = None;
     if force_compaction {
-        assert!(
-            *compaction_provider.checkpoint_calls.lock().await > 0,
-            "no private checkpoint after {} ordinary responses; compactions: {:?}",
-            *compaction_provider.response_calls.lock().await,
-            runtime
-                .storage()
-                .read_recent_events(200)
-                .unwrap()
-                .into_iter()
-                .filter(|event| event.kind == "turn_local_compaction_applied")
-                .map(|event| (
-                    event.data["round"].clone(),
-                    event.data["checkpoint_request_id"].clone(),
-                    event.data["projected_estimated_tokens"].clone(),
-                    event.data["effective_budget_estimated_tokens"].clone(),
-                ))
-                .collect::<Vec<_>>()
+        let _ = checkpoint_output;
+        assert_eq!(
+            *compaction_provider.checkpoint_calls.lock().await,
+            0,
+            "synchronous private checkpoint round is retired and must not be requested"
         );
         let events = runtime.storage().read_recent_events(200).unwrap();
-        if checkpoint_output != Some(ReportCheckpointOutput::Text) {
-            assert!(events.iter().any(|event| {
-                event.kind == "turn_local_checkpoint_recorded"
-                    && event.data["checkpoint_recorded"] == false
-                    && event.data["text_char_count"] == 0
-            }));
-        }
-        assert!(events.iter().any(|event| {
+        assert!(
+            events.iter().any(|event| {
+                event.kind == "turn_local_compaction_applied" && event.data["cut_advanced"] == true
+            }),
+            "forced compaction must advance ActiveCompactionCut without extra checkpoint rounds"
+        );
+        assert!(!events.iter().any(|event| {
             event.kind == "assistant_round_recorded"
                 && event.data["round_purpose"] == "runtime_checkpoint"
-                && event.data["visibility"] == "runtime_private"
         }));
-        assert!(events
+        assert!(!events
             .iter()
             .any(|event| event.kind == "turn_local_checkpoint_resume_requested"));
     }
@@ -3957,14 +3943,12 @@ async fn turn_local_compaction_rewrites_older_rounds_into_runtime_recap() {
     assert_eq!(outcome.terminal_kind, TurnTerminalKind::Completed);
     assert_eq!(outcome.final_text, "Finished after compacted continuation.");
     assert!(outcome.final_text_source_assistant_round_id.is_some());
-    assert!(outcome.terminal.checkpoint.is_some());
+    assert!(outcome.terminal.checkpoint.is_none());
     assert_eq!(outcome.terminal.no_brief_reason, None);
-    assert_eq!(*provider.calls.lock().await, 6);
+    assert_eq!(*provider.calls.lock().await, 4);
 
     let requests = provider.requests.lock().await;
     let continuation_request = requests.get(3).expect("missing round 4 request");
-    let checkpoint_resume_request = requests.get(4).expect("missing round 5 request");
-    let pending_delivery_retry_request = requests.get(5).expect("missing round 6 request");
     let first_tool_schema = serde_json::to_value(&requests[0].tools).unwrap();
     assert!(
         requests
@@ -4054,158 +4038,84 @@ async fn turn_local_compaction_rewrites_older_rounds_into_runtime_recap() {
         round_four_assistant.data["prompt_cache_key"].as_str(),
         Some("default")
     );
-    let compaction_event = events.iter().find(|event| {
-        event.kind == "turn_local_compaction_applied"
-            && event.data["checkpoint_request_id"].as_str().is_some()
-    });
-    if let Some(compaction_event) = compaction_event {
-        assert!(
-            !serialized_conversation.contains("first-round-output-should-not-stay-exact"),
-            "older exact tool output should not survive after compaction: {serialized_conversation}"
-        );
-        let recap = continuation_request
-            .conversation
-            .iter()
-            .find_map(|message| match message {
-                ConversationMessage::UserText(text)
-                    if text.contains("Turn-local recap for older completed rounds") =>
-                {
-                    Some(text.clone())
-                }
-                _ => None,
-            })
-            .expect("missing deterministic recap after compaction");
-        assert!(recap.contains("Round 1"), "unexpected recap: {recap}");
-        assert!(
-            recap.contains("ExecCommand completed exit_status=0")
-                || recap.contains("ExecCommand promoted_to_task"),
-            "unexpected recap: {recap}"
-        );
-        assert!(!recap.contains("first-round-output-should-not-stay-exact"));
-        assert!(serialized_conversation.contains("second-round-output-should-remain-exact"));
-        assert!(serialized_conversation.contains("third-round-output-should-remain-exact"));
-        assert!(
-            compaction_event.data["compacted_rounds"]
-                .as_u64()
-                .unwrap_or_default()
-                >= 1
-        );
-        assert_eq!(
-            round_four_event.data["turn_local_compaction"]["trigger_reason"].as_str(),
-            Some("estimated_tokens_exceeded_trigger")
-        );
-        assert_eq!(
-            round_four_event.data["turn_local_compaction"]["compacted_rounds"],
-            compaction_event.data["compacted_rounds"]
-        );
-        let checkpoint_request_id = compaction_event.data["checkpoint_request_id"]
-            .as_str()
-            .expect("compaction event missing checkpoint_request_id");
-        let checkpoint_requested = events
-            .iter()
-            .find(|event| {
-                event.kind == "turn_local_checkpoint_requested"
-                    && event.data["checkpoint_request_id"].as_str() == Some(checkpoint_request_id)
-            })
-            .expect("missing structured checkpoint request event");
-        let checkpoint_recorded = events
-            .iter()
-            .find(|event| {
-                event.kind == "turn_local_checkpoint_recorded"
-                    && event.data["checkpoint_request_id"].as_str() == Some(checkpoint_request_id)
-            })
-            .expect("missing structured checkpoint recorded event");
-        let checkpoint_assistant_event = events
-            .iter()
-            .find(|event| {
-                event.kind == "assistant_round_recorded"
-                    && event.data["checkpoint_request_id"].as_str() == Some(checkpoint_request_id)
-            })
-            .expect("missing checkpoint assistant round event");
-        assert_eq!(
-            checkpoint_assistant_event.data["round_purpose"].as_str(),
-            Some("runtime_checkpoint")
-        );
-        assert_eq!(
-            checkpoint_assistant_event.data["visibility"].as_str(),
-            Some("runtime_private")
-        );
-        let checkpoint_assistant_round_id = checkpoint_assistant_event.data["assistant_round_id"]
-            .as_str()
-            .expect("checkpoint assistant round id");
-        assert_ne!(
-            outcome.final_text_source_assistant_round_id.as_deref(),
-            Some(checkpoint_assistant_round_id)
-        );
-        let checkpoint_transcript = transcript
-            .iter()
-            .find(|entry| entry.id == checkpoint_assistant_round_id)
-            .expect("missing checkpoint assistant transcript");
-        assert_eq!(
-            checkpoint_transcript.data["round_purpose"].as_str(),
-            Some("runtime_checkpoint")
-        );
-        assert_eq!(
-            Some(checkpoint_request_id),
-            checkpoint_requested.data["checkpoint_request_id"].as_str()
-        );
-        assert_eq!(
-            Some(checkpoint_request_id),
-            checkpoint_recorded.data["checkpoint_request_id"].as_str()
-        );
-        assert_eq!(
-            checkpoint_recorded.data["checkpoint_recorded"].as_bool(),
-            Some(true)
-        );
-        assert!(checkpoint_recorded.data["text_preview"].as_str().is_some());
-        assert!(events
-            .iter()
-            .any(|event| event.kind == "turn_local_checkpoint_resume_requested"));
-        assert!(events
-            .iter()
-            .any(|event| event.kind == "checkpoint_operator_delivery_retry"));
-        assert!(
-            format!("{:?}", checkpoint_resume_request.conversation)
-                .contains("Continue from the checkpoint's next goal-aligned action now"),
-            "checkpoint-only compaction response should continue inside the same turn"
-        );
-        assert!(
-            format!("{:?}", checkpoint_resume_request.conversation)
-                .contains("has not been delivered to the operator"),
-            "checkpoint continuation must state that private checkpoint content is undelivered"
-        );
-        assert!(
-            format!("{:?}", pending_delivery_retry_request.conversation)
-                .contains("has not been delivered to the operator"),
-            "an empty visible response must not complete pending checkpoint delivery"
-        );
-    } else {
-        assert!(serialized_conversation.contains("first-round-output-should-not-stay-exact"));
-        assert!(serialized_conversation.contains("second-round-output-should-remain-exact"));
-        assert!(serialized_conversation.contains("third-round-output-should-remain-exact"));
-    }
-    if let Some(checkpoint) = continuation_request
+    let compaction_event = events
+        .iter()
+        .find(|event| {
+            event.kind == "turn_local_compaction_applied" && event.data["cut_advanced"] == true
+        })
+        .expect("missing turn_local_compaction_applied event");
+    assert!(
+        !serialized_conversation.contains("first-round-output-should-not-stay-exact"),
+        "older exact tool output should not survive after compaction: {serialized_conversation}"
+    );
+    let recap = continuation_request
         .conversation
         .iter()
         .find_map(|message| match message {
-            ConversationMessage::UserText(text) if text.contains("progress checkpoint request") => {
+            ConversationMessage::UserText(text)
+                if text.contains("Turn-local recap for older completed rounds") =>
+            {
                 Some(text.clone())
             }
             _ => None,
         })
-    {
-        if checkpoint.contains("delta progress checkpoint request") {
-            assert!(checkpoint.contains("Base checkpoint preview"));
-            assert!(checkpoint.contains("whether the next bounded action changed"));
-        } else {
-            assert!(checkpoint.contains("current user goal"));
-            assert!(checkpoint.contains("what remains unknown"));
-            assert!(checkpoint.contains("next goal-aligned action"));
-            assert!(checkpoint.contains("Do not assume the task requires code changes"));
-        }
-        assert!(!checkpoint.contains("start editing"));
-        assert!(!checkpoint.contains("begin implementation"));
-    }
+        .expect("missing deterministic recap after compaction");
+    assert!(recap.contains("Round 1"), "unexpected recap: {recap}");
+    assert!(
+        recap.contains("ExecCommand completed exit_status=0")
+            || recap.contains("ExecCommand promoted_to_task"),
+        "unexpected recap: {recap}"
+    );
+    assert!(!recap.contains("first-round-output-should-not-stay-exact"));
+    assert!(serialized_conversation.contains("third-round-output-should-remain-exact"));
+    assert!(
+        compaction_event.data["compacted_rounds"]
+            .as_u64()
+            .unwrap_or_default()
+            >= 1
+    );
+    assert_eq!(compaction_event.data["compaction_epoch"].as_u64(), Some(1));
+    assert_eq!(
+        compaction_event.data["trigger_reason"].as_str(),
+        Some("estimated_tokens_exceeded_trigger")
+    );
+    let compaction_round = compaction_event.data["round"]
+        .as_u64()
+        .expect("compaction event round");
+    let compaction_round_event = events
+        .iter()
+        .find(|event| {
+            event.kind == "provider_round_completed"
+                && event.data["round"].as_u64() == Some(compaction_round)
+        })
+        .expect("missing provider_round_completed for compaction round");
+    assert_eq!(
+        compaction_round_event.data["turn_local_compaction"]["compaction_epoch"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        compaction_round_event.data["turn_local_compaction"]["compacted_rounds"],
+        compaction_event.data["compacted_rounds"]
+    );
+    assert!(!events.iter().any(|event| {
+        event.kind == "turn_local_checkpoint_requested"
+            || event.kind == "turn_local_checkpoint_recorded"
+            || event.kind == "turn_local_checkpoint_resume_requested"
+            || event.kind == "checkpoint_operator_delivery_retry"
+    }));
+    assert!(!events.iter().any(|event| {
+        event.kind == "assistant_round_recorded"
+            && event.data["round_purpose"].as_str() == Some("runtime_checkpoint")
+    }));
+    assert!(
+        !continuation_request.conversation.iter().any(|message| {
+            matches!(
+                message,
+                ConversationMessage::UserText(text) if text.contains("progress checkpoint request")
+            )
+        }),
+        "retired synchronous progress checkpoint prompt must not be injected"
+    );
 }
 
 #[tokio::test]

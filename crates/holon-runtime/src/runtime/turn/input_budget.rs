@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use crate::provider::{ProviderAttemptTimeline, ProviderTurnRequest, ProviderTurnResponse};
 use holon_provider::provider::ContextRetryPreview;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn request_budget_diagnostics(
     request_id: &str,
     round: usize,
@@ -32,6 +33,7 @@ pub(super) struct InputBudgetSample {
     model_ref: String,
     transport: Option<String>,
     template: [u8; 32],
+    compaction_epoch: u64,
     input: TurnInputCalibration,
 }
 
@@ -54,9 +56,9 @@ impl InputBudgetSample {
         model_ref: &str,
         transport: Option<&str>,
         template: [u8; 32],
-        compacted: bool,
+        current_epoch: u64,
     ) -> Option<TurnInputCalibration> {
-        (!compacted
+        (self.compaction_epoch == current_epoch
             && self.model_ref == model_ref
             && self.transport.as_deref() == transport
             && self.template == template)
@@ -67,6 +69,7 @@ impl InputBudgetSample {
         model_ref: &str,
         transport: Option<&str>,
         template: [u8; 32],
+        compaction_epoch: u64,
         estimate: ProjectionInputEstimate,
         response: &ProviderTurnResponse,
         timeline: Option<&ProviderAttemptTimeline>,
@@ -96,6 +99,7 @@ impl InputBudgetSample {
             model_ref: model_ref.to_owned(),
             transport: transport.map(str::to_owned),
             template,
+            compaction_epoch,
             input: TurnInputCalibration::new(estimate, actual_input_tokens),
         })
     }
@@ -110,66 +114,4 @@ pub(super) fn observed_input(response: &ProviderTurnResponse) -> Option<usize> {
 
 #[cfg(test)]
 #[cfg(holon_lib_test_shard = "a")]
-mod tests {
-    use super::*;
-    use holon_provider::provider::{AttemptTokenUsage, ProviderPromptFrame};
-
-    #[test]
-    fn input_budget_counts_cache_once_and_scopes_sample_to_route_and_template() {
-        let frame = ProviderPromptFrame::plain("baseline");
-        let template = fingerprint(&frame, &[]);
-        let estimate = ProjectionInputEstimate::new(&frame, &[], &[]);
-        let usage = [
-            AttemptTokenUsage::from_exclusive_input(500, 7_500, 0, 100, Some(50)),
-            AttemptTokenUsage::from_inclusive_input(8_000, 7_500, 0, 100, Some(50)),
-        ];
-        let mut response = ProviderTurnResponse {
-            blocks: Vec::new(),
-            stop_reason: None,
-            input_tokens: 500,
-            output_tokens: 100,
-            cache_usage: None,
-            normalized_token_usage: None,
-            provider_message_id: None,
-            provider_request_id: None,
-            request_diagnostics: None,
-        };
-        assert!(InputBudgetSample::observe(
-            "mock/a",
-            Some("chat"),
-            template,
-            estimate,
-            &response,
-            None
-        )
-        .is_none());
-        for normalized in usage {
-            response.normalized_token_usage = Some(normalized);
-            assert_eq!(observed_input(&response), Some(8_000));
-            let sample = InputBudgetSample::observe(
-                "mock/a",
-                Some("chat"),
-                template,
-                estimate,
-                &response,
-                None,
-            )
-            .expect("comparable usage");
-            let comparable = sample.for_request("mock/a", Some("chat"), template, false);
-            assert_eq!(estimate.estimate(comparable).0, 8_000);
-            assert!(sample
-                .for_request("mock/b", Some("chat"), template, false)
-                .is_none());
-            assert!(sample
-                .for_request("mock/a", Some("responses"), template, false)
-                .is_none());
-            let changed = fingerprint(&ProviderPromptFrame::plain("changed"), &[]);
-            assert!(sample
-                .for_request("mock/a", Some("chat"), changed, false)
-                .is_none());
-            assert!(sample
-                .for_request("mock/a", Some("chat"), template, true)
-                .is_none());
-        }
-    }
-}
+mod tests;

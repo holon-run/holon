@@ -706,8 +706,8 @@ fn runtime_model_catalog_resolves_codex_sol_to_builtin_budget() {
     let resolved = catalog.resolved_model_policy(&base_context, None);
     assert_eq!(resolved.model_ref.as_string(), "openai-codex/gpt-6-sol");
     assert_eq!(resolved.prompt_budget_estimated_tokens, 258_400);
-    assert_eq!(resolved.compaction_trigger_estimated_tokens, 232_560);
-    assert_eq!(resolved.compaction_keep_recent_estimated_tokens, 88_372);
+    assert_eq!(resolved.compaction_trigger_estimated_tokens, 219_640);
+    assert_eq!(resolved.compaction_keep_recent_estimated_tokens, 83_463);
     assert_eq!(
         resolved.source,
         holon_model_catalog::ModelMetadataSource::BuiltInCatalog

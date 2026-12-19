@@ -303,8 +303,6 @@ fn build_turn_local_projection_includes_runtime_reminder() {
         &prompt_frame,
         &[],
         &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
         4_000,
         4_000,
         120,
@@ -382,8 +380,6 @@ fn compacted_tool_result_projection_uses_canonical_recoverable_receipt() {
         &prompt_frame,
         &[round],
         &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-tool".into()),
         exact_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS + 100,
         compacted_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS,
         100,
@@ -505,8 +501,6 @@ fn compacted_tool_result_projection_fails_closed_when_minimum_receipt_cannot_fit
         &prompt_frame,
         &[round],
         &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-tool-fail".into()),
         exact_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS + 100,
         CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS + 10,
         100,
@@ -518,70 +512,6 @@ fn compacted_tool_result_projection_fails_closed_when_minimum_receipt_cannot_fit
         panic!("minimum compact receipt must fail closed");
     };
     assert_eq!(diagnostics.reason, "minimum_compact_tool_receipt_unfit");
-}
-
-#[test]
-fn build_turn_local_projection_checkpoint_modes_preserve_projection_boundaries() {
-    let rounds = vec![
-        fixture_round(1, &"huge ".repeat(300)),
-        fixture_round(2, &"compact ".repeat(30)),
-        fixture_round(3, &"compact ".repeat(30)),
-    ];
-    let prompt_frame = fixture_prompt_frame();
-    let mut exact_tail_conversation = vec![ConversationMessage::UserBlocks(
-        prompt_frame.context_blocks.clone(),
-    )];
-    exact_tail_conversation.extend(exact_round_messages(&rounds[1]));
-    exact_tail_conversation.extend(exact_round_messages(&rounds[2]));
-    let prompt_budget = estimate_projection_tokens(&prompt_frame, &exact_tail_conversation)
-        + estimate_text_tokens(COMPACTION_BOUNDARY_FULL_PROGRESS_CHECKPOINT_PROMPT)
-        + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS
-        - 1;
-
-    for (case, state, req_id, expected_mode, expected_prev_round) in [
-        (
-            "full_checkpoint",
-            TurnLocalCheckpointAnchor::default(),
-            "req-full",
-            TurnLocalCheckpointMode::Full,
-            None,
-        ),
-        (
-            "delta_checkpoint",
-            checkpoint_state_with_latest("continuation notes", 1, 0),
-            "req-delta",
-            TurnLocalCheckpointMode::Delta,
-            Some(1usize),
-        ),
-    ] {
-        let projection = build_turn_local_projection(
-            &prompt_frame,
-            &rounds,
-            &[],
-            &state,
-            Some(req_id.into()),
-            prompt_budget,
-            120,
-        );
-        let TurnLocalProjectionOutcome::Projection(projection) = projection else {
-            panic!("case={case}: expected projection outcome");
-        };
-        let compaction = projection.compaction.expect("expected compaction stats");
-        assert_eq!(
-            compaction.checkpoint_mode,
-            Some(expected_mode),
-            "case={case}"
-        );
-        assert_eq!(
-            compaction.previous_checkpoint_round, expected_prev_round,
-            "case={case}"
-        );
-        assert_eq!(
-            compaction.compacted_rounds + compaction.exact_tail_rounds,
-            rounds.len(),
-            "case={case}"
-        );
-    }
 }
 
 #[test]
@@ -670,43 +600,31 @@ fn build_compacted_round_recap_keeps_most_recent_rounds_in_ascending_order_and_o
 
 #[test]
 fn build_turn_local_projection_degraded_last_round_fits_when_exact_does_not() {
-    // Baseline fits, last exact round is oversized, but a trimmed version should fit.
+    // Baseline fits, last exact round has oversized AssistantBlock::Text and valid JSON tool output.
+    // Extreme degradation trims AssistantBlock::Text while preserving ToolResultBlock JSON intact.
+    let tool_json = serde_json::json!({
+        "tool_name": "ExecCommand",
+        "status": "success",
+        "result": { "exit_status": 0, "summary": "ok" }
+    })
+    .to_string();
     let rounds = vec![
         fixture_round(1, "short"),
-        fixture_round_with_large_tool_result(
-            2,
-            &"assistant text ".repeat(200),
-            &"tool output content ".repeat(400),
-        ),
+        fixture_round_with_large_tool_result(2, &"assistant text ".repeat(900), &tool_json),
     ];
     let prompt_frame = fixture_prompt_frame();
 
-    // Compute the baseline tokens the same way the production code does,
-    // so we can set prompt_budget to produce an exact degraded_available.
     let estimated_baseline = estimate_prompt_frame_tokens(&prompt_frame)
         + estimate_prompt_blocks_tokens(&prompt_frame.context_blocks);
 
-    // Choose a degraded budget and set prompt_budget so the code computes
-    // exactly the same degraded_available:
-    //   effective_budget = prompt_budget - CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS
-    //   degraded_available = effective_budget - estimated_baseline
-    //   => prompt_budget = degraded_budget + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS + estimated_baseline
     let degraded_budget = 2000;
     let prompt_budget =
         degraded_budget + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS + estimated_baseline;
 
     let (_degraded_messages, trimmed) = degraded_round_messages(&rounds[1], degraded_budget);
-    assert!(trimmed, "expected content to be trimmed");
+    assert!(trimmed, "expected assistant text to be trimmed");
 
-    let projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
-        prompt_budget,
-        120,
-    );
+    let projection = build_turn_local_projection(&prompt_frame, &rounds, &[], prompt_budget, 120);
 
     match projection {
         TurnLocalProjectionOutcome::Projection(proj) => {
@@ -717,7 +635,6 @@ fn build_turn_local_projection_degraded_last_round_fits_when_exact_does_not() {
             );
             assert_eq!(compaction.exact_tail_rounds, 1);
 
-            // Verify provenance markers are present.
             let has_provenance = proj.conversation.iter().any(|msg| match msg {
                 ConversationMessage::UserText(text) => text.contains("last turn content trimmed"),
                 _ => false,
@@ -727,20 +644,27 @@ fn build_turn_local_projection_degraded_last_round_fits_when_exact_does_not() {
                 "expected provenance marker in degraded projection"
             );
 
-            // Verify trimmed content markers are present.
-            let has_trimmed_marker = proj.conversation.iter().any(|msg| match msg {
+            let has_trimmed_assistant = proj.conversation.iter().any(|msg| match msg {
                 ConversationMessage::AssistantBlocks(blocks) => blocks.iter().any(
                     |b| matches!(b, ModelBlock::Text { text } if text.contains("trimmed from")),
                 ),
-                ConversationMessage::UserToolResults(results) => {
-                    results.iter().any(|r| r.content.contains("trimmed from"))
-                }
                 _ => false,
             });
             assert!(
-                has_trimmed_marker,
-                "expected trimmed content marker in degraded projection"
+                has_trimmed_assistant,
+                "expected trimmed assistant text marker in degraded projection"
             );
+
+            let projected_tool_result = proj
+                .conversation
+                .iter()
+                .find_map(|msg| match msg {
+                    ConversationMessage::UserToolResults(results) => results.first(),
+                    _ => None,
+                })
+                .expect("tool result must remain intact");
+            assert_eq!(projected_tool_result.content, tool_json);
+            assert!(serde_json::from_str::<Value>(&projected_tool_result.content).is_ok());
         }
         TurnLocalProjectionOutcome::BaselineOverBudget(diagnostics) => {
             panic!(
@@ -766,15 +690,7 @@ fn build_turn_local_projection_strict_fallback_preserves_one_exact_round() {
     let prompt_budget = estimate_projection_tokens(&prompt_frame, &minimum_viable_conversation)
         + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
 
-    let projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
-        prompt_budget,
-        120,
-    );
+    let projection = build_turn_local_projection(&prompt_frame, &rounds, &[], prompt_budget, 120);
 
     let TurnLocalProjectionOutcome::Projection(projection) = projection else {
         panic!("expected projection outcome");
@@ -795,146 +711,6 @@ fn build_turn_local_projection_strict_fallback_preserves_one_exact_round() {
 }
 
 #[test]
-fn build_turn_local_projection_emits_full_and_delta_checkpoint_prompts_on_compaction() {
-    let prompt_frame = fixture_prompt_frame();
-
-    let cases = [
-        (
-            "full_checkpoint_prompt",
-            vec![
-                fixture_round(1, &"alpha ".repeat(170)),
-                fixture_round(2, &"beta ".repeat(170)),
-                fixture_round(3, &"gamma ".repeat(170)),
-            ],
-            TurnLocalCheckpointAnchor::default(),
-            "req-1",
-            TurnLocalCheckpointMode::Full,
-            None,
-            None,
-            "progress checkpoint request",
-            &[
-                "current user goal",
-                "what remains unknown",
-                "next goal-aligned action",
-                "Do not assume the task requires code changes",
-            ][..],
-            &["start editing", "begin implementation"][..],
-        ),
-        (
-            "delta_checkpoint_prompt",
-            vec![
-                fixture_round(1, &"alpha ".repeat(170)),
-                fixture_round(2, &"beta ".repeat(170)),
-                fixture_round(
-                    3,
-                    &format!(
-                        "{} 普通回复，不包含 checkpoint 关键词。",
-                        "gamma ".repeat(170)
-                    ),
-                ),
-            ],
-            checkpoint_state_with_latest("结构化记录：继续处理 #495。", 2, 0),
-            "req-delta",
-            TurnLocalCheckpointMode::Delta,
-            Some(2usize),
-            Some(2usize),
-            "delta progress checkpoint request",
-            &["结构化记录"][..],
-            &[][..],
-        ),
-    ];
-
-    for (
-        case,
-        rounds,
-        checkpoint_state,
-        req_id,
-        expected_mode,
-        expected_base_round,
-        expected_prev_round,
-        prompt_marker,
-        expected_fragments,
-        forbidden_fragments,
-    ) in cases
-    {
-        let checkpoint_request =
-            build_turn_local_checkpoint_request(&checkpoint_state, Some(req_id.into()));
-        let mut checkpointed_minimum_conversation = vec![ConversationMessage::UserBlocks(
-            prompt_frame.context_blocks.clone(),
-        )];
-        checkpointed_minimum_conversation.extend(exact_round_messages(&rounds[2]));
-        checkpointed_minimum_conversation
-            .push(ConversationMessage::UserText(checkpoint_request.prompt));
-        let prompt_budget =
-            estimate_projection_tokens(&prompt_frame, &checkpointed_minimum_conversation)
-                + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
-
-        let projection = build_turn_local_projection(
-            &prompt_frame,
-            &rounds,
-            &[],
-            &checkpoint_state,
-            Some(req_id.into()),
-            prompt_budget,
-            120,
-        );
-
-        let TurnLocalProjectionOutcome::Projection(projection) = projection else {
-            panic!("case={case}: expected projection outcome");
-        };
-        let compaction = projection
-            .compaction
-            .as_ref()
-            .unwrap_or_else(|| panic!("case={case}: expected turn-local compaction"));
-        assert_eq!(
-            compaction.checkpoint_mode,
-            Some(expected_mode),
-            "case={case}"
-        );
-        assert_eq!(
-            compaction.checkpoint_request_id.as_deref(),
-            Some(req_id),
-            "case={case}"
-        );
-        assert_eq!(
-            compaction.checkpoint_anchor_generation,
-            Some(0),
-            "case={case}"
-        );
-        assert_eq!(
-            compaction.checkpoint_base_round, expected_base_round,
-            "case={case}"
-        );
-        assert_eq!(
-            compaction.previous_checkpoint_round, expected_prev_round,
-            "case={case}"
-        );
-        assert!(!compaction.anchor_changed_since_checkpoint, "case={case}");
-
-        let checkpoint = projection
-            .conversation
-            .iter()
-            .find_map(|message| match message {
-                ConversationMessage::UserText(text) if text.contains(prompt_marker) => Some(text),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("case={case}: missing checkpoint prompt ({prompt_marker})"));
-        for fragment in expected_fragments {
-            assert!(
-                checkpoint.contains(fragment),
-                "case={case}: missing {fragment:?}"
-            );
-        }
-        for fragment in forbidden_fragments {
-            assert!(
-                !checkpoint.contains(fragment),
-                "case={case}: unexpected {fragment:?}"
-            );
-        }
-    }
-}
-
-#[test]
 fn build_turn_local_projection_keeps_follow_up_prompt_final_during_compaction() {
     let follow_up = "Output token limit hit. Continue exactly where you left off. Do not restart.";
     let rounds = vec![
@@ -950,15 +726,7 @@ fn build_turn_local_projection_keeps_follow_up_prompt_final_during_compaction() 
     let prompt_budget = estimate_projection_tokens(&prompt_frame, &minimum_viable_conversation)
         + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
 
-    let projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
-        prompt_budget,
-        120,
-    );
+    let projection = build_turn_local_projection(&prompt_frame, &rounds, &[], prompt_budget, 120);
 
     let TurnLocalProjectionOutcome::Projection(projection) = projection else {
         panic!("expected projection outcome");
@@ -1081,10 +849,16 @@ fn degraded_round_messages_trims_oversized_text_and_tool_results_preserving_foll
         other => panic!("expected follow-up UserText, got {other:?}"),
     }
 
-    // 2. Oversized tool results are trimmed with tool output marker
-    let tool_round = fixture_round_with_large_tool_result(1, "short", &"output line\n".repeat(300));
+    // 2. Tool results are NEVER raw-truncated during extreme degradation (preserves JSON structure)
+    let raw_tool_payload = serde_json::json!({
+        "tool_name": "ExecCommand",
+        "status": "success",
+        "output": "output line\n".repeat(300)
+    })
+    .to_string();
+    let tool_round = fixture_round_with_large_tool_result(1, "short", &raw_tool_payload);
     let (messages, trimmed) = degraded_round_messages(&tool_round, 200);
-    assert!(trimmed, "case=large_tool_result");
+    assert!(!trimmed, "case=large_tool_result_never_raw_truncated");
     let results = messages
         .iter()
         .find_map(|m| match m {
@@ -1093,9 +867,8 @@ fn degraded_round_messages_trims_oversized_text_and_tool_results_preserving_foll
         })
         .expect("case=large_tool_result: should have tool results");
     assert_eq!(results.len(), 1);
-    assert!(results[0]
-        .content
-        .contains("[runtime: tool output trimmed from"));
+    assert_eq!(results[0].content, raw_tool_payload);
+    assert!(serde_json::from_str::<Value>(&results[0].content).is_ok());
 
     // 3. Non-trimmable ToolUse input tokens are deducted from available budget
     let deducted_round = fixture_round_with_tool(
@@ -1178,15 +951,7 @@ fn fold_repeated_tool_call_rounds_collapses_identical_rounds() {
     // The folded conversation replaces 2 of 3 rounds with a short marker.
     let tight_budget = exact_tokens.saturating_sub(50) + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
 
-    let projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-fold".into()),
-        tight_budget,
-        120,
-    );
+    let projection = build_turn_local_projection(&prompt_frame, &rounds, &[], tight_budget, 120);
 
     let TurnLocalProjectionOutcome::Projection(projection) = projection else {
         panic!("expected projection outcome, not baseline over budget");
@@ -1223,15 +988,7 @@ fn compacted_prefix_preserves_full_followups_before_paired_tail() {
         tool_round("tail-call", &["tail follow-up"]),
     ];
     let frame = prompt_frame();
-    let outcome = build_turn_local_projection(
-        &frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        None,
-        1800,
-        1,
-    );
+    let outcome = build_turn_local_projection(&frame, &rounds, &[], 1800, 1);
     let TurnLocalProjectionOutcome::Projection(projection) = outcome else {
         panic!("full follow-ups and paired tail fit the request budget");
     };
@@ -1260,15 +1017,7 @@ fn compacted_prefix_preserves_full_followups_before_paired_tail() {
 fn minimum_projection_fails_instead_of_discarding_prefix_followups() {
     let follow_up = "full pinned evidence".repeat(500);
     let rounds = [round("old", &[&follow_up]), round("tail", &[])];
-    let outcome = build_turn_local_projection(
-        &prompt_frame(),
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        None,
-        1024,
-        1,
-    );
+    let outcome = build_turn_local_projection(&prompt_frame(), &rounds, &[], 1024, 1);
     let TurnLocalProjectionOutcome::BaselineOverBudget(failure) = outcome else {
         panic!("prefix evidence cannot be dropped or truncated to fit");
     };
@@ -1294,15 +1043,7 @@ fn repeated_tool_round_folding_preserves_omitted_round_followups() {
         &first.follow_up_user_texts,
     );
     let rounds = [first, tool_round("last-call", &[])];
-    let outcome = build_turn_local_projection(
-        &prompt_frame(),
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        None,
-        1400,
-        1,
-    );
+    let outcome = build_turn_local_projection(&prompt_frame(), &rounds, &[], 1400, 1);
     let TurnLocalProjectionOutcome::Projection(projection) = outcome else {
         panic!("folded tools and full evidence fit");
     };
@@ -1379,8 +1120,6 @@ fn single_round_oversized_tool_output_enforces_tier_zero_budget_without_exact_by
             &prompt_frame,
             &[round],
             &[],
-            &TurnLocalCheckpointAnchor::default(),
-            Some("req-single-round-tier0".into()),
             request_prompt_budget,
             compaction_trigger_budget,
             1_000,

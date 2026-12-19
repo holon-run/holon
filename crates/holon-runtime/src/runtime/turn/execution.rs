@@ -47,10 +47,6 @@ use crate::types::{
 use crate::types::{BriefKind, BriefRecord};
 use holon_domain::conversation::{ModelRequestEvidence, ModelRequestStatus, ModelSwitchEvidence};
 
-use super::checkpoint::{
-    checkpoint_state_from_last_terminal, terminal_checkpoint_from_state, PendingCheckpointRequest,
-    TurnLocalCheckpointRecord, TurnLocalCheckpointState,
-};
 use super::completion::{
     command_batch_preview_field, command_cost_field, command_display_field, command_preview_field,
     completion_report_texts_by_tool_id, envelope_completes_work_item,
@@ -59,23 +55,24 @@ use super::completion::{
 };
 use super::context_management::{context_management_diagnostic, projection_diagnostic};
 use super::provider_attempt::{normalize_provider_attempt_timing, provider_attempt_model_state};
+use super::truncate_preview;
 use super::{
     render_operator_interjection_text, AgentLoopOutcome, LoopControlOptions,
     ProviderRecoveryDirective, TurnModelSelection, TurnRoundRecord, MAX_OUTPUT_RECOVERY_ATTEMPTS,
     ROUND_TEXT_PREVIEW_LIMIT,
 };
-use super::{truncate_preview, CHECKPOINT_RESUME_PROMPT};
 use crate::runtime::{
     combine_text_history, is_max_output_stop_reason, message_dispatch::message_text, scheduler,
     CurrentRunAborted, RuntimeHandle, WaitForWakeKind,
 };
 use holon_context::turn_local_projection::{
-    append_follow_up_user_texts, append_inference_time, build_checkpoint_resume_round,
-    build_round_estimated_tokens, build_round_estimated_tokens_with_controls,
-    build_turn_budget_warning, build_turn_local_projection_with_constraints,
-    estimate_tool_specs_tokens, recovery_tool_output_budget_ladder,
-    round_invalidates_checkpoint_anchor, ProjectionInputEstimate, TurnLocalCompactionConstraints,
-    TurnLocalCompactionStats, TurnLocalProjectionOutcome,
+    append_follow_up_user_texts, append_inference_time, build_round_estimated_tokens,
+    build_round_estimated_tokens_with_controls, build_turn_budget_warning,
+    build_turn_local_projection_with_hysteresis, estimate_round_post_response_tokens,
+    estimate_round_tokens, estimate_tool_specs_tokens, extract_state_anchor_from_round,
+    recovery_tool_output_budget_ladder, ActiveCompactionCut, ProjectionInputEstimate,
+    StateAnchorNoticeState, TurnLocalCompactionConstraints, TurnLocalCompactionStats,
+    TurnLocalProjectionOptions, TurnLocalProjectionOutcome,
 };
 
 fn live_input_budget(
@@ -85,25 +82,33 @@ fn live_input_budget(
     context_config: &crate::context::ContextConfig,
     tool_output_budget: usize,
     constraints: &TurnLocalCompactionConstraints,
+    active_cut: &ActiveCompactionCut,
 ) -> crate::runtime::input_consumption::projection::InputBudget {
     // Base remaining live-input headroom on the latest projected request rather
     // than summing uncompacted completed_rounds, so compacted long turns still
     // admit P2 live inputs into the real remaining window.
     let frame = build_provider_prompt_frame(prompt);
     let tool_overhead = estimate_tool_specs_tokens(tools);
-    let projected_baseline = match build_turn_local_projection_with_constraints(
+    let mut probe_cut = active_cut.clone();
+    let mut probe_notice = StateAnchorNoticeState::default();
+    let projected_baseline = match build_turn_local_projection_with_hysteresis(
         &frame,
         rounds,
         tools,
-        None,
-        None,
-        context_config.prompt_budget_estimated_tokens,
-        context_config.compaction_trigger_estimated_tokens,
-        context_config.compaction_keep_recent_estimated_tokens,
-        tool_output_budget,
+        TurnLocalProjectionOptions {
+            request_prompt_budget: context_config.prompt_budget_estimated_tokens,
+            compaction_trigger_budget: context_config.compaction_trigger_estimated_tokens,
+            keep_recent_budget: context_config.compaction_keep_recent_estimated_tokens,
+            tool_output_budget,
+            active_tail_tool_output_trigger: None,
+            allow_state_anchor_notice: false,
+            remote_window_effective_tokens: None,
+        },
         None,
         None,
         constraints,
+        &mut probe_cut,
+        &mut probe_notice,
         |estimate, _| estimate.original_tokens,
     ) {
         TurnLocalProjectionOutcome::Projection(projection) => {
@@ -120,6 +125,84 @@ fn live_input_budget(
             .saturating_sub(baseline),
         bytes: crate::runtime::input_consumption::INPUT_BATCH_BYTES,
     }
+}
+
+fn compaction_stats_to_json(compaction: &TurnLocalCompactionStats) -> serde_json::Value {
+    serde_json::json!({
+        "trigger_reason": compaction.trigger_reason,
+        "compaction_epoch": compaction.compaction_epoch,
+        "cut_advanced": compaction.cut_advanced,
+        "prompt_budget_estimated_tokens": compaction.prompt_budget_estimated_tokens,
+        "compaction_trigger_estimated_tokens": compaction.compaction_trigger_estimated_tokens,
+        "target_budget_estimated_tokens": compaction.target_budget_estimated_tokens,
+        "compaction_keep_recent_estimated_tokens": compaction.keep_recent_estimated_tokens,
+        "tool_output_truncation_estimated_tokens": compaction.tool_output_budget_estimated_tokens,
+        "active_tail_tool_output_estimated_tokens": compaction.active_tail_tool_output_estimated_tokens,
+        "active_tail_tool_output_trigger_estimated_tokens": compaction.active_tail_tool_output_trigger_estimated_tokens,
+        "pre_compaction_estimated_tokens": compaction.pre_compaction_estimated_tokens,
+        "compacted_rounds": compaction.compacted_rounds,
+        "exact_tail_rounds": compaction.exact_tail_rounds,
+        "degraded_rounds": compaction.degraded_rounds,
+        "projected_estimated_tokens": compaction.projected_estimated_tokens,
+        "effective_budget_estimated_tokens": compaction.effective_budget_estimated_tokens,
+        "tool_overhead_estimated_tokens": compaction.tool_overhead_estimated_tokens,
+        "compacted_tool_results": compaction.compacted_tool_results,
+        "preserved_artifact_refs": compaction.preserved_artifact_refs,
+        "trigger_budget_fallback_applied": compaction.trigger_budget_fallback_applied,
+        "strict_fallback_applied": compaction.strict_fallback_applied,
+        "state_anchor_source": compaction.state_anchor_source,
+        "last_round_degraded": compaction.last_round_degraded,
+    })
+}
+
+fn remote_compaction_failed_in_response(response: &ProviderTurnResponse) -> bool {
+    response
+        .request_diagnostics
+        .as_ref()
+        .and_then(|diagnostics| diagnostics.openai_remote_compaction.as_ref())
+        .is_some_and(|compaction| compaction.status != "compacted")
+}
+
+fn post_response_remote_compaction_effective_tokens(
+    response: &ProviderTurnResponse,
+) -> Option<usize> {
+    let diagnostics = response.request_diagnostics.as_ref()?;
+    let compaction = diagnostics.openai_remote_compaction.as_ref()?;
+    if compaction.status != "compacted" {
+        return None;
+    }
+    // Pre-send compaction sets `request_lowering_mode = "provider_window_compacted"`
+    // and updates `window.latest_input_tokens` from the actual `/responses` reply.
+    // Post-response compaction runs after `/responses`, leaving `latest_input_tokens == 0`
+    // and reporting the compacted provider window size in `remote_window_effective_tokens`.
+    if diagnostics.request_lowering_mode == "provider_window_compacted" {
+        return None;
+    }
+    compaction
+        .remote_window_effective_tokens
+        .and_then(|tokens| usize::try_from(tokens).ok())
+}
+
+fn remote_window_effective_tokens_for_next_round(
+    remote_state: holon_provider::provider::RemoteCompactionWindowState,
+    completed_rounds: &[TurnRoundRecord],
+    post_response_remote_compaction_tokens: Option<usize>,
+) -> Option<usize> {
+    if let Some(post_compact_tokens) = post_response_remote_compaction_tokens {
+        let delta = completed_rounds
+            .last()
+            .map(estimate_round_post_response_tokens)
+            .unwrap_or_default();
+        return Some(post_compact_tokens.saturating_add(delta));
+    }
+    let base = remote_state
+        .effective_input_tokens
+        .and_then(|tokens| usize::try_from(tokens).ok())?;
+    let delta = completed_rounds
+        .last()
+        .map(estimate_round_tokens)
+        .unwrap_or_default();
+    Some(base.saturating_add(delta))
 }
 
 enum OperatorInterjectionPlan {
@@ -182,9 +265,12 @@ enum ProviderRequestBuild<T> {
 // matches the original reverse local-declaration drop order.
 struct ProviderContinuationRequestResources {
     projection_compaction: Option<TurnLocalCompactionStats>,
+    candidate_cut: ActiveCompactionCut,
+    candidate_notice_state: StateAnchorNoticeState,
+    request_compaction_epoch: u64,
+    last_round_degraded: bool,
     tools: Vec<ToolSpec>,
     runtime_reminder: Option<String>,
-    _checkpoint_request_id: Option<String>,
     _turn_budget: Option<crate::types::TurnBudget>,
     context_config: crate::context::ContextConfig,
 }
@@ -520,6 +606,7 @@ struct PendingContextRetry {
     preview: holon_provider::provider::ContextRetryPreview,
     projection_compaction: Option<TurnLocalCompactionStats>,
     committed_constraints: TurnLocalCompactionConstraints,
+    committed_cut: ActiveCompactionCut,
     rejection: anyhow::Error,
     path: ContextRetryPath,
 }
@@ -630,6 +717,7 @@ fn prepare_initial_context_recovery_candidate(
                     preview,
                     projection_compaction: None,
                     committed_constraints: TurnLocalCompactionConstraints::default(),
+                    committed_cut: ActiveCompactionCut::default(),
                     rejection,
                     path: ContextRetryPath::RecentTurns {
                         previous: initial_budget,
@@ -661,6 +749,7 @@ fn prepare_continuation_context_recovery_candidate(
     context_config: &crate::context::ContextConfig,
     default_tool_output_budget: usize,
     current_constraints: &TurnLocalCompactionConstraints,
+    current_cut: &ActiveCompactionCut,
     previous_request: &ProviderTurnRequest,
     previous_input_tokens: usize,
     previous_wire_input_tokens: Option<usize>,
@@ -675,23 +764,30 @@ fn prepare_continuation_context_recovery_candidate(
         holon_provider::provider::ContextRetryPreview,
         Option<TurnLocalCompactionStats>,
         TurnLocalCompactionConstraints,
+        ActiveCompactionCut,
     )> {
         let prompt_frame = build_provider_prompt_frame(prompt);
-        let outcome = build_turn_local_projection_with_constraints(
+        let mut candidate_cut = current_cut.clone();
+        let mut candidate_notice = StateAnchorNoticeState::default();
+        let outcome = build_turn_local_projection_with_hysteresis(
             &prompt_frame,
             completed_rounds,
             request_tools,
-            // Compacting a rejected ordinary request must not turn its retry
-            // into a private checkpoint instead of an agent reply.
-            None,
-            None,
-            context_config.prompt_budget_estimated_tokens,
-            trigger_budget.min(context_config.prompt_budget_estimated_tokens),
-            keep_recent_budget,
-            default_tool_output_budget,
+            TurnLocalProjectionOptions {
+                request_prompt_budget: context_config.prompt_budget_estimated_tokens,
+                compaction_trigger_budget: trigger_budget
+                    .min(context_config.prompt_budget_estimated_tokens),
+                keep_recent_budget,
+                tool_output_budget: default_tool_output_budget,
+                active_tail_tool_output_trigger: Some(usize::MAX),
+                allow_state_anchor_notice: false,
+                remote_window_effective_tokens: None,
+            },
             runtime_reminder,
             Some(inference_time),
             candidate_constraints,
+            &mut candidate_cut,
+            &mut candidate_notice,
             |estimate, _| estimate.original_tokens,
         );
         let TurnLocalProjectionOutcome::Projection(projection) = outcome else {
@@ -724,7 +820,13 @@ fn prepare_continuation_context_recovery_candidate(
                 );
             }
         }
-        Some((candidate_request, preview, projection.compaction, committed))
+        Some((
+            candidate_request,
+            preview,
+            projection.compaction,
+            committed,
+            candidate_cut,
+        ))
     };
 
     let mut stage1_best: Option<(
@@ -732,6 +834,7 @@ fn prepare_continuation_context_recovery_candidate(
         holon_provider::provider::ContextRetryPreview,
         Option<TurnLocalCompactionStats>,
         TurnLocalCompactionConstraints,
+        ActiveCompactionCut,
     )> = None;
     let mut saw_any_projection_attempt = false;
 
@@ -779,6 +882,7 @@ fn prepare_continuation_context_recovery_candidate(
                             preview: candidate.1,
                             projection_compaction: candidate.2,
                             committed_constraints: candidate.3,
+                            committed_cut: candidate.4,
                             rejection,
                             path: ContextRetryPath::TurnLocal {
                                 compacted_rounds,
@@ -847,6 +951,7 @@ fn prepare_continuation_context_recovery_candidate(
                     preview: candidate.1,
                     projection_compaction: candidate.2,
                     committed_constraints: candidate.3,
+                    committed_cut: candidate.4,
                     rejection,
                     path: ContextRetryPath::TurnLocal {
                         compacted_rounds,
@@ -871,6 +976,7 @@ fn prepare_continuation_context_recovery_candidate(
                 preview: candidate.1,
                 projection_compaction: candidate.2,
                 committed_constraints: candidate.3,
+                committed_cut: candidate.4,
                 rejection,
                 path: ContextRetryPath::TurnLocal {
                     compacted_rounds,
@@ -903,6 +1009,7 @@ fn prepare_continuation_context_recovery_candidate(
                         preview: candidate.1,
                         projection_compaction: candidate.2,
                         committed_constraints: candidate.3,
+                        committed_cut: candidate.4,
                         rejection,
                         path: ContextRetryPath::RecentTurns {
                             previous: initial_budget,
@@ -1048,7 +1155,7 @@ impl RuntimeHandle {
         last_assistant_message: Option<String>,
         no_brief_reason: Option<TurnNoBriefReason>,
         duration_ms: u64,
-        checkpoint_state: Option<&'a TurnLocalCheckpointState>,
+        _checkpoint_state: Option<()>,
         persist: bool,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<TurnTerminalRecord>> + Send + 'a>>
     {
@@ -1057,7 +1164,7 @@ impl RuntimeHandle {
             last_assistant_message,
             no_brief_reason,
             duration_ms,
-            checkpoint_state,
+            None,
             persist,
             Vec::new(),
         )
@@ -1070,7 +1177,7 @@ impl RuntimeHandle {
         last_assistant_message: Option<String>,
         no_brief_reason: Option<TurnNoBriefReason>,
         duration_ms: u64,
-        checkpoint_state: Option<&'a TurnLocalCheckpointState>,
+        _checkpoint_state: Option<()>,
         persist: bool,
         terminal_tool_executions: Vec<ToolExecutionRecord>,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<TurnTerminalRecord>> + Send + 'a>>
@@ -1081,7 +1188,6 @@ impl RuntimeHandle {
             last_assistant_message,
             no_brief_reason,
             duration_ms,
-            checkpoint_state,
             persist,
             terminal_tool_executions,
         ))
@@ -1093,18 +1199,11 @@ impl RuntimeHandle {
         last_assistant_message: Option<String>,
         no_brief_reason: Option<TurnNoBriefReason>,
         duration_ms: u64,
-        checkpoint_state: Option<&TurnLocalCheckpointState>,
         persist: bool,
         terminal_tool_executions: Vec<ToolExecutionRecord>,
     ) -> Result<TurnTerminalRecord> {
         let record = {
             let guard = self.inner.agent.lock().await;
-            let checkpoint = if kind == TurnTerminalKind::Completed {
-                checkpoint_state
-                    .and_then(|state| terminal_checkpoint_from_state(state, guard.state.turn_index))
-            } else {
-                None
-            };
             let turn_id = guard
                 .state
                 .current_turn_id
@@ -1118,7 +1217,7 @@ impl RuntimeHandle {
                 reason: None,
                 last_assistant_message,
                 no_brief_reason,
-                checkpoint,
+                checkpoint: None,
                 completed_at: self.now(),
                 duration_ms,
             }
@@ -2248,6 +2347,7 @@ impl RuntimeHandle {
             &context_config,
             tool_output_budget,
             &TurnLocalCompactionConstraints::default(),
+            &ActiveCompactionCut::default(),
         );
         budget.tokens = budget
             .tokens
@@ -3902,7 +4002,8 @@ struct ProviderResponseState<'a> {
     last_assistant_round_id: &'a mut Option<String>,
     max_output_recovery_count: &'a mut usize,
     operator_output_recovery_chain: &'a mut bool,
-    checkpoint_state: &'a mut TurnLocalCheckpointState,
+    active_compaction_cut: &'a ActiveCompactionCut,
+    state_anchor_notice_state: &'a mut StateAnchorNoticeState,
 }
 
 struct ProviderResponseContext<'a> {
@@ -4003,7 +4104,8 @@ impl RuntimeHandle {
                 last_assistant_round_id,
                 max_output_recovery_count,
                 operator_output_recovery_chain,
-                checkpoint_state,
+                active_compaction_cut,
+                state_anchor_notice_state,
             } = state;
             let (
                 response,
@@ -4055,18 +4157,7 @@ impl RuntimeHandle {
             super::round_admission::admit_provider_round(round, &response.blocks)
                 .map_err(anyhow::Error::new)?;
             let assistant_blocks = response.blocks.clone();
-            let pending_checkpoint_metadata = checkpoint_state.pending.as_ref().map(|pending| {
-                (
-                    pending.request_id.clone(),
-                    pending.mode,
-                    pending.requested_at_round,
-                )
-            });
-            let round_purpose = if pending_checkpoint_metadata.is_some() {
-                AssistantRoundPurpose::RuntimeCheckpoint
-            } else {
-                AssistantRoundPurpose::AgentResponse
-            };
+            let round_purpose = AssistantRoundPurpose::AgentResponse;
             let mut tool_calls = Vec::new();
             let mut text_blocks = Vec::new();
             let mut citation_blocks = Vec::<Citation>::new();
@@ -4164,15 +4255,6 @@ impl RuntimeHandle {
                 }
             }
             let token_usage = TokenUsage::new(response.input_tokens, response.output_tokens);
-            let checkpoint_request_id = pending_checkpoint_metadata
-                .as_ref()
-                .map(|(request_id, _, _)| request_id.clone());
-            let checkpoint_mode = pending_checkpoint_metadata
-                .as_ref()
-                .map(|(_, mode, _)| mode.as_str());
-            let checkpoint_requested_at_round = pending_checkpoint_metadata
-                .as_ref()
-                .map(|(_, _, requested_at_round)| *requested_at_round);
 
             runtime.append_original_audit_event(AuditEvent::legacy(
                 "provider_round_completed",
@@ -4182,14 +4264,7 @@ impl RuntimeHandle {
                     "run_id": run_id,
                     "round": round,
                     "round_purpose": round_purpose.as_str(),
-                    "visibility": if round_purpose == AssistantRoundPurpose::RuntimeCheckpoint {
-                        "runtime_private"
-                    } else {
-                        "operator_visible"
-                    },
-                    "checkpoint_request_id": checkpoint_request_id.clone(),
-                    "checkpoint_mode": checkpoint_mode,
-                    "checkpoint_requested_at_round": checkpoint_requested_at_round,
+                    "visibility": "operator_visible",
                     "work_item_id": round_work_item_id.clone(),
                     "stop_reason": stop_reason,
                     "context_build_ms": context_build_ms,
@@ -4219,69 +4294,6 @@ impl RuntimeHandle {
                     "provider_attempt_timeline": attempt_timeline,
                 }),
             )).await?;
-            let max_output_recovery_pending = output_limit_recovery
-                && (*max_output_recovery_count) < MAX_OUTPUT_RECOVERY_ATTEMPTS;
-            let should_record_pending_checkpoint =
-                checkpoint_state
-                    .pending
-                    .as_mut()
-                    .is_some_and(|pending_checkpoint| {
-                        if !combined_text.trim().is_empty() {
-                            pending_checkpoint
-                                .text_fragments
-                                .push(combined_text.clone());
-                        }
-                        !max_output_recovery_pending
-                            && (!combined_text.trim().is_empty() || tool_calls.is_empty())
-                    });
-            if should_record_pending_checkpoint {
-                let pending_checkpoint = checkpoint_state
-                    .pending
-                    .take()
-                    .expect("pending checkpoint should exist when record flag is set");
-                let checkpoint_text = pending_checkpoint
-                    .text_fragments
-                    .iter()
-                    .map(|text| text.trim())
-                    .filter(|text| !text.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let checkpoint_recorded = !checkpoint_text.is_empty();
-                if checkpoint_recorded {
-                    checkpoint_state.latest = Some(TurnLocalCheckpointRecord {
-                        request_id: pending_checkpoint.request_id.clone(),
-                        requested_at_round: pending_checkpoint.requested_at_round,
-                        response_round: Some(round),
-                        source_turn_index: None,
-                        mode: pending_checkpoint.mode,
-                        text: checkpoint_text.clone(),
-                        anchor_generation: pending_checkpoint.anchor_generation,
-                    });
-                    checkpoint_state.mark_operator_delivery_pending();
-                }
-                runtime
-                    .append_original_audit_event(AuditEvent::legacy(
-                        "turn_local_checkpoint_recorded",
-                        serde_json::json!({
-                            "agent_id": agent_id,
-                            "round": round,
-                            "checkpoint_request_id": pending_checkpoint.request_id,
-                            "requested_at_round": pending_checkpoint.requested_at_round,
-                            "checkpoint_mode": pending_checkpoint.mode.as_str(),
-                            "checkpoint_anchor_generation": pending_checkpoint.anchor_generation,
-                            "checkpoint_response_round": round,
-                            "checkpoint_recorded": checkpoint_recorded,
-                            "text_char_count": checkpoint_text.chars().count(),
-                            "text_preview": if checkpoint_text.is_empty() {
-                                None::<String>
-                            } else {
-                                Some(truncate_preview(&checkpoint_text, ROUND_TEXT_PREVIEW_LIMIT))
-                            },
-                            "checkpoint_base_round": pending_checkpoint.base_round,
-                        }),
-                    ))
-                    .await?;
-            }
             let assistant_round_transcript_entry = TranscriptEntry {
                 stop_reason: stop_reason.clone(),
                 input_tokens: Some(response.input_tokens),
@@ -4295,14 +4307,7 @@ impl RuntimeHandle {
                         "blocks": &completed_round_assistant_blocks,
                         "turn_id": turn_id.clone(),
                         "round_purpose": round_purpose.as_str(),
-                        "visibility": if round_purpose == AssistantRoundPurpose::RuntimeCheckpoint {
-                            "runtime_private"
-                        } else {
-                            "operator_visible"
-                        },
-                        "checkpoint_request_id": checkpoint_request_id.clone(),
-                        "checkpoint_mode": checkpoint_mode,
-                        "checkpoint_requested_at_round": checkpoint_requested_at_round,
+                        "visibility": "operator_visible",
                         "work_item_id": round_work_item_id.clone(),
                         "token_usage": token_usage,
                         "provider_cache_usage": cache_usage,
@@ -4322,9 +4327,7 @@ impl RuntimeHandle {
             runtime
                 .persist_transcript_evidence(&assistant_round_transcript_entry)
                 .await?;
-            if round_purpose == AssistantRoundPurpose::AgentResponse
-                && current_round_has_assistant_text
-            {
+            if current_round_has_assistant_text {
                 *last_assistant_round_id = Some(assistant_round_id.clone());
             }
             runtime.append_original_audit_event(AuditEvent::legacy(
@@ -4336,14 +4339,7 @@ impl RuntimeHandle {
                     "run_id": run_id,
                     "round": round,
                     "round_purpose": round_purpose.as_str(),
-                    "visibility": if round_purpose == AssistantRoundPurpose::RuntimeCheckpoint {
-                        "runtime_private"
-                    } else {
-                        "operator_visible"
-                    },
-                    "checkpoint_request_id": checkpoint_request_id.clone(),
-                    "checkpoint_mode": checkpoint_mode,
-                    "checkpoint_requested_at_round": checkpoint_requested_at_round,
+                    "visibility": "operator_visible",
                     "work_item_id": round_work_item_id.clone(),
                     "stop_reason": stop_reason,
                     "text_block_count": text_blocks.len(),
@@ -4549,10 +4545,7 @@ impl RuntimeHandle {
                             reason: None,
                             last_assistant_message: Some(final_text.clone()),
                             no_brief_reason: None,
-                            checkpoint: terminal_checkpoint_from_state(
-                                &checkpoint_state,
-                                turn_index,
-                            ),
+                            checkpoint: None,
                             completed_at: runtime.now(),
                             duration_ms: turn_started_at.elapsed().as_millis() as u64,
                         };
@@ -4876,7 +4869,7 @@ impl RuntimeHandle {
                         reason: None,
                         last_assistant_message: Some(final_text.clone()),
                         no_brief_reason: None,
-                        checkpoint: terminal_checkpoint_from_state(&checkpoint_state, turn_index),
+                        checkpoint: None,
                         completed_at: runtime.now(),
                         duration_ms: turn_started_at.elapsed().as_millis() as u64,
                     };
@@ -4899,33 +4892,28 @@ impl RuntimeHandle {
             }
 
             if tool_calls.is_empty() {
-                runtime.append_original_audit_event(AuditEvent::legacy(
-                    "text_only_round_observed",
-                    serde_json::json!({
-                        "agent_id": agent_id,
-                        "turn_index": turn_index,
-                        "run_id": run_id,
-                        "round": round,
-                        "round_purpose": round_purpose.as_str(),
-                        "visibility": if round_purpose == AssistantRoundPurpose::RuntimeCheckpoint {
-                            "runtime_private"
-                        } else {
-                            "operator_visible"
-                        },
-                        "checkpoint_request_id": checkpoint_request_id,
-                        "checkpoint_mode": checkpoint_mode,
-                        "checkpoint_requested_at_round": checkpoint_requested_at_round,
-                        "stop_reason": stop_reason,
-                        "has_text": !combined_text.is_empty(),
-                        "text_preview": if combined_text.is_empty() {
-                            None::<String>
-                        } else {
-                            Some(truncate_preview(&combined_text, ROUND_TEXT_PREVIEW_LIMIT))
-                        },
-                        "triggered_recovery": is_max_output_stop_reason(stop_reason.as_deref()),
-                        "recovery_attempt": (*max_output_recovery_count),
-                    }),
-                )).await?;
+                runtime
+                    .append_original_audit_event(AuditEvent::legacy(
+                        "text_only_round_observed",
+                        serde_json::json!({
+                            "agent_id": agent_id,
+                            "turn_index": turn_index,
+                            "run_id": run_id,
+                            "round": round,
+                            "round_purpose": round_purpose.as_str(),
+                            "visibility": "operator_visible",
+                            "stop_reason": stop_reason,
+                            "has_text": !combined_text.is_empty(),
+                            "text_preview": if combined_text.is_empty() {
+                                None::<String>
+                            } else {
+                                Some(truncate_preview(&combined_text, ROUND_TEXT_PREVIEW_LIMIT))
+                            },
+                            "triggered_recovery": is_max_output_stop_reason(stop_reason.as_deref()),
+                            "recovery_attempt": (*max_output_recovery_count),
+                        }),
+                    ))
+                    .await?;
             }
 
             if tool_calls.is_empty() {
@@ -4979,6 +4967,7 @@ impl RuntimeHandle {
                         &context_config,
                         tool_output_budget_estimated_tokens,
                         &TurnLocalCompactionConstraints::default(),
+                        active_compaction_cut,
                     );
                     interjections.extend(
                         Box::pin(runtime.attach_live_inputs(
@@ -5008,9 +4997,8 @@ impl RuntimeHandle {
                         runtime_control_texts: Vec::new(),
                     };
                     append_follow_up_user_texts(&mut round_record, interjections);
-                    if round_invalidates_checkpoint_anchor(&round_record) {
-                        checkpoint_state.anchor_generation =
-                            checkpoint_state.anchor_generation.saturating_add(1);
+                    if extract_state_anchor_from_round(&round_record).is_some() {
+                        state_anchor_notice_state.record_extracted_round(round_record.round);
                     }
                     completed_rounds.push(round_record);
                     return Ok(ProviderResponseControl::Continue);
@@ -5121,7 +5109,7 @@ impl RuntimeHandle {
                         Some(failure_text.clone()),
                         None,
                         turn_started_at.elapsed().as_millis() as u64,
-                        Some(&checkpoint_state),
+                        None,
                         persist_terminal,
                     )
                     .await?;
@@ -5140,39 +5128,6 @@ impl RuntimeHandle {
                     provider_recovery_message: None,
                     terminal_tool_executions: Vec::new(),
                 }));
-            }
-
-            // Even an empty or reasoning-only private checkpoint must resume
-            // ordinary execution instead of becoming a deliverable terminal.
-            if tool_calls.is_empty() && round_purpose == AssistantRoundPurpose::RuntimeCheckpoint {
-                completed_rounds.push(build_checkpoint_resume_round(
-                    round,
-                    inference_time.clone(),
-                    completed_round_assistant_blocks,
-                    text_blocks,
-                ));
-                runtime
-                    .persist_transcript_evidence(&TranscriptEntry::new(
-                        agent_id.to_string(),
-                        TranscriptEntryKind::ContinuationPrompt,
-                        Some(round),
-                        None,
-                        serde_json::json!({
-                            "text": CHECKPOINT_RESUME_PROMPT,
-                            "reason": "turn_local_checkpoint",
-                        }),
-                    ))
-                    .await?;
-                runtime
-                    .append_original_audit_event(AuditEvent::legacy(
-                        "turn_local_checkpoint_resume_requested",
-                        serde_json::json!({
-                            "agent_id": agent_id,
-                            "round": round,
-                        }),
-                    ))
-                    .await?;
-                return Ok(ProviderResponseControl::Continue);
             }
 
             if let Some((tool_call_id, result, _record)) = pending_wait_report_error.take() {
@@ -5228,39 +5183,6 @@ impl RuntimeHandle {
             }
 
             if tool_calls.is_empty() {
-                if checkpoint_state.operator_delivery_pending() {
-                    if combined_text.is_empty() {
-                        completed_rounds.push(build_checkpoint_resume_round(
-                            round,
-                            inference_time.clone(),
-                            completed_round_assistant_blocks,
-                            text_blocks,
-                        ));
-                        runtime
-                            .persist_transcript_evidence(&TranscriptEntry::new(
-                                agent_id.to_string(),
-                                TranscriptEntryKind::ContinuationPrompt,
-                                Some(round),
-                                None,
-                                serde_json::json!({
-                                    "text": CHECKPOINT_RESUME_PROMPT,
-                                    "reason": "checkpoint_operator_delivery_pending",
-                                }),
-                            ))
-                            .await?;
-                        runtime
-                            .append_original_audit_event(AuditEvent::legacy(
-                                "checkpoint_operator_delivery_retry",
-                                serde_json::json!({
-                                    "agent_id": agent_id,
-                                    "round": round,
-                                }),
-                            ))
-                            .await?;
-                        return Ok(ProviderResponseControl::Continue);
-                    }
-                    checkpoint_state.clear_operator_delivery_pending();
-                }
                 let final_text = last_assistant_message.clone().unwrap_or_default();
                 let terminal = runtime
                     .persist_turn_terminal_record(
@@ -5268,7 +5190,7 @@ impl RuntimeHandle {
                         last_assistant_message.clone(),
                         None,
                         turn_started_at.elapsed().as_millis() as u64,
-                        Some(&checkpoint_state),
+                        None,
                         persist_terminal,
                     )
                     .await?;
@@ -6168,9 +6090,8 @@ impl RuntimeHandle {
                 follow_up_user_texts: interjections,
                 runtime_control_texts: Vec::new(),
             };
-            if round_invalidates_checkpoint_anchor(&round_record) {
-                checkpoint_state.anchor_generation =
-                    checkpoint_state.anchor_generation.saturating_add(1);
+            if extract_state_anchor_from_round(&round_record).is_some() {
+                state_anchor_notice_state.record_extracted_round(round_record.round);
             }
             completed_rounds.push(round_record);
 
@@ -6181,7 +6102,6 @@ impl RuntimeHandle {
             if prepared_work_item_completion.is_some()
                 || ((all_tool_results_should_sleep || terminal_tool_transition)
                     && (!has_operator_interjections || terminal_tool_transition)
-                    && !checkpoint_state.operator_delivery_pending()
                     && !wait_report_error_delivered)
             {
                 let terminal_assistant_message = if terminal_wait_without_text {
@@ -6196,7 +6116,7 @@ impl RuntimeHandle {
                         terminal_assistant_message,
                         terminal_wait_without_text.then_some(TurnNoBriefReason::ToolOnlyWait),
                         turn_started_at.elapsed().as_millis() as u64,
-                        Some(&checkpoint_state),
+                        None,
                         persist_terminal,
                     )
                     .await?;
@@ -6268,13 +6188,14 @@ impl<'a> TurnExecution<'a> {
         let mut context_length_recovery_attempts = 0usize;
         let mut context_length_recovery_state = ContextLengthRecoveryState::Unused;
         let mut compaction_constraints = TurnLocalCompactionConstraints::default();
+        let mut active_compaction_cut = ActiveCompactionCut::default();
+        let mut state_anchor_notice_state = StateAnchorNoticeState::default();
+        let mut remote_compaction_failed_last_round = false;
+        let mut last_round_remote_window_eligible = false;
+        let mut post_response_remote_compaction_tokens: Option<usize> = None;
         let mut input_budget_sample: Option<InputBudgetSample> = None;
         let decision_tool_calls = Arc::new(AtomicUsize::new(0));
         let provider_recovery = model_selection.recovery.clone();
-        let mut checkpoint_state = {
-            let guard = runtime.inner.agent.lock().await;
-            checkpoint_state_from_last_terminal(guard.state.last_turn_terminal.as_ref())
-        };
         let mut turn_model = if let Some(model) = effective_prompt
             ._resource_read_material
             .as_ref()
@@ -6439,6 +6360,7 @@ impl<'a> TurnExecution<'a> {
                     &context_config,
                     tool_output_budget,
                     &compaction_constraints,
+                    &active_compaction_cut,
                 );
                 let attached =
                     Box::pin(runtime.attach_live_inputs(agent_id, round, available_bytes, false))
@@ -6598,7 +6520,7 @@ impl<'a> TurnExecution<'a> {
                     let input_template = template_fingerprint(&request);
                     let (estimated_input_tokens, calibration_source) = projection_input.estimate(
                         input_budget_sample.as_ref().and_then(|sample| sample.for_request(
-                            &dispatch_model_ref, provider.transport_id(), input_template, false,
+                            &dispatch_model_ref, provider.transport_id(), input_template, active_compaction_cut.epoch,
                         )),
                     );
                     runtime
@@ -6641,8 +6563,18 @@ impl<'a> TurnExecution<'a> {
                     };
                     let observed = match &result {
                         ProviderRoundDispatch::Completed(Ok((response, timeline))) => {
+                            remote_compaction_failed_last_round =
+                                remote_compaction_failed_in_response(response);
+                            last_round_remote_window_eligible = response
+                                .request_diagnostics
+                                .as_ref()
+                                .and_then(|d| d.provider_transport.as_deref())
+                                == Some("openai_responses");
+                            post_response_remote_compaction_tokens =
+                                post_response_remote_compaction_effective_tokens(response);
                             input_budget_sample = InputBudgetSample::observe(
                                 &dispatch_model_ref, provider.transport_id(), input_template,
+                                active_compaction_cut.epoch,
                                 projection_input, response, timeline.as_ref(),
                             );
                             observed_input(response)
@@ -6723,6 +6655,9 @@ impl<'a> TurnExecution<'a> {
                     let result = match result {
                         ProviderRoundDispatch::Completed(result) => result,
                         ProviderRoundDispatch::Interjected(timeline) => {
+                            if let Some(committed) = context_retry_constraints.as_ref() {
+                                compaction_constraints.tighten_from(committed);
+                            }
                             // Carried into the next dispatch and recorded once
                             // with the terminal timeline. Recording here as well
                             // writes a second row for the same attempts.
@@ -6734,6 +6669,9 @@ impl<'a> TurnExecution<'a> {
                             if let Some(committed) = context_retry_constraints.as_ref() {
                                 compaction_constraints.tighten_from(committed);
                             }
+                            remote_compaction_failed_last_round = false;
+                            last_round_remote_window_eligible = false;
+                            post_response_remote_compaction_tokens = None;
                             reselected_attempts = timeline;
                             input_budget_sample = None;
                             let from_model = turn_model.model.effective_model.clone();
@@ -6869,6 +6807,9 @@ impl<'a> TurnExecution<'a> {
                             ))
                         }
                         Err(err) => {
+                            if let Some(committed) = context_retry_constraints.as_ref() {
+                                compaction_constraints.tighten_from(committed);
+                            }
                             if let Some(aborted) = err.downcast_ref::<CurrentRunAborted>() {
                                 runtime
                                     .persist_turn_aborted_record(
@@ -6998,33 +6939,10 @@ impl<'a> TurnExecution<'a> {
                         context_retry_constraints,
                     ) = if let Some(recovery) = pending_recovery {
                         let context_config = runtime.current_context_config().await;
-                        let turn_local_compaction = recovery.projection_compaction.as_ref().map(|compaction| {
-                            serde_json::json!({
-                                "trigger_reason": compaction.trigger_reason,
-                                "prompt_budget_estimated_tokens": compaction.prompt_budget_estimated_tokens,
-                                "compaction_trigger_estimated_tokens": compaction.compaction_trigger_estimated_tokens,
-                                "compaction_keep_recent_estimated_tokens": compaction.keep_recent_estimated_tokens,
-                                "tool_output_truncation_estimated_tokens": compaction.tool_output_budget_estimated_tokens,
-                                "pre_compaction_estimated_tokens": compaction.pre_compaction_estimated_tokens,
-                                "compacted_rounds": compaction.compacted_rounds,
-                                "exact_tail_rounds": compaction.exact_tail_rounds,
-                                "degraded_rounds": compaction.degraded_rounds,
-                                "projected_estimated_tokens": compaction.projected_estimated_tokens,
-                                "effective_budget_estimated_tokens": compaction.effective_budget_estimated_tokens,
-                                "tool_overhead_estimated_tokens": compaction.tool_overhead_estimated_tokens,
-                                "compacted_tool_results": compaction.compacted_tool_results,
-                                "preserved_artifact_refs": compaction.preserved_artifact_refs,
-                                "trigger_budget_fallback_applied": compaction.trigger_budget_fallback_applied,
-                                "strict_fallback_applied": compaction.strict_fallback_applied,
-                                "checkpoint_request_id": compaction.checkpoint_request_id,
-                                "checkpoint_mode": compaction.checkpoint_mode.map(|mode| mode.as_str()),
-                                "checkpoint_anchor_generation": compaction.checkpoint_anchor_generation,
-                                "checkpoint_base_round": compaction.checkpoint_base_round,
-                                "previous_checkpoint_round": compaction.previous_checkpoint_round,
-                                "anchor_changed_since_checkpoint": compaction.anchor_changed_since_checkpoint,
-                                "last_round_degraded": compaction.last_round_degraded,
-                            })
-                        });
+                        let turn_local_compaction = recovery
+                            .projection_compaction
+                            .as_ref()
+                            .map(compaction_stats_to_json);
                         if let Some(compaction_json) = turn_local_compaction.as_ref() {
                             let mut event_data = compaction_json.clone();
                             event_data["agent_id"] = agent_id.into();
@@ -7035,6 +6953,13 @@ impl<'a> TurnExecution<'a> {
                                     event_data,
                                 ))
                                 .await?;
+                        }
+                        if recovery.committed_cut.epoch > active_compaction_cut.epoch {
+                            if let Some(scope) =
+                                crate::provider::ContinuationScopeId::new(agent_id).as_ref()
+                            {
+                                provider.reset_remote_continuation_state(scope);
+                            }
                         }
                         let mut context_management =
                             context_management_diagnostic(provider.as_ref(), &recovery.request);
@@ -7059,12 +6984,20 @@ impl<'a> TurnExecution<'a> {
                         context_length_recovery_state = ContextLengthRecoveryState::InFlight;
                         next_dispatch_reason = ProviderDispatchReason::Retry;
                         let tools = recovery.request.tools.clone();
+                        let request_compaction_epoch = recovery.committed_cut.epoch;
+                        let last_round_degraded = recovery
+                            .projection_compaction
+                            .as_ref()
+                            .is_some_and(|stats| stats.last_round_degraded);
                         (
                             ProviderContinuationRequestResources {
                                 projection_compaction: recovery.projection_compaction,
+                                candidate_cut: recovery.committed_cut,
+                                candidate_notice_state: state_anchor_notice_state.clone(),
+                                request_compaction_epoch,
+                                last_round_degraded,
                                 tools,
                                 runtime_reminder: None,
-                                _checkpoint_request_id: None,
                                 _turn_budget: None,
                                 context_config,
                             },
@@ -7083,8 +7016,6 @@ impl<'a> TurnExecution<'a> {
                             let guard = runtime.inner.agent.lock().await;
                             (guard.state.turn_index, guard.state.turn_budget.clone())
                         };
-                        let checkpoint_request_id =
-                            Some(format!("turn-{turn_index}-round-{round}-checkpoint"));
                         let mut prompt_frame = build_provider_prompt_frame(&effective_prompt);
                         let budget_warning = if let Some(budget) = turn_budget.as_ref() {
                             let turns_elapsed = turn_index.saturating_sub(budget.run_start_turn_index);
@@ -7112,41 +7043,100 @@ impl<'a> TurnExecution<'a> {
                         let runtime_reminder = budget_warning;
                         let mut recent_turns_budget = effective_prompt.recent_turns_initial_budget();
                         let mut recent_turns_retry_attempts = 0usize;
-                        let request_tools = if pending_completion_report.is_some()
-                            || pending_wait_report.is_some()
-                        {
+                        let request_tools_narrowed_for_report =
+                            pending_completion_report.is_some() || pending_wait_report.is_some();
+                        let request_tools = if request_tools_narrowed_for_report {
                             report_tools(&available_tools)
                         } else {
                             available_tools.clone()
                         };
-                        let checkpoint_anchor = checkpoint_state.projection_anchor();
-                        let projection = loop {
+                        let continuation_scope = crate::provider::ContinuationScopeId::new(agent_id);
+                        let remote_window_state = if remote_compaction_failed_last_round
+                            || !last_round_remote_window_eligible
+                            || request_tools_narrowed_for_report
+                        {
+                            None
+                        } else {
+                            continuation_scope
+                                .as_ref()
+                                .and_then(|scope| provider.remote_compaction_window_state(scope))
+                                .filter(|state| state.active)
+                        };
+                        let (
+                            effective_compaction_trigger,
+                            active_tail_tool_output_trigger,
+                            allow_state_anchor_notice,
+                            remote_window_effective_tokens,
+                        ) = if let Some(remote_state) = remote_window_state {
+                            let hard_floor_trigger =
+                                holon_domain::default_openai_remote_local_fallback_trigger_estimated_tokens(
+                                    context_config.prompt_budget_estimated_tokens,
+                                );
+                            let remote_effective = remote_window_effective_tokens_for_next_round(
+                                remote_state,
+                                &completed_rounds,
+                                post_response_remote_compaction_tokens,
+                            );
+                            (
+                                hard_floor_trigger,
+                                Some(usize::MAX),
+                                false,
+                                remote_effective,
+                            )
+                        } else {
+                            (
+                                context_config.compaction_trigger_estimated_tokens,
+                                None,
+                                true,
+                                None,
+                            )
+                        };
+                        let (projection, candidate_cut, candidate_notice_state) = loop {
+                            let mut candidate_cut = active_compaction_cut.clone();
+                            let mut candidate_notice_state = state_anchor_notice_state.clone();
                             let template = fingerprint(&prompt_frame, &request_tools);
                             let candidate_model = turn_model.model.effective_model.as_string();
-                            match build_turn_local_projection_with_constraints(
+                            match build_turn_local_projection_with_hysteresis(
                                 &prompt_frame,
                                 &completed_rounds,
                                 &request_tools,
-                                Some(&checkpoint_anchor),
-                                checkpoint_request_id.clone(),
-                                // Turn-local continuation projection covers the complete provider request.
-                                // The bounded turn projection budget only applies to initial recent_turns.
-                                context_config.prompt_budget_estimated_tokens,
-                                context_config.compaction_trigger_estimated_tokens,
-                                context_config.compaction_keep_recent_estimated_tokens,
-                                turn_model.model
-                                    .resolved_policy
-                                    .tool_output_truncation_estimated_tokens,
+                                TurnLocalProjectionOptions {
+                                    // Turn-local continuation projection covers the complete provider request.
+                                    // The bounded turn projection budget only applies to initial recent_turns.
+                                    request_prompt_budget: context_config
+                                        .prompt_budget_estimated_tokens,
+                                    compaction_trigger_budget: effective_compaction_trigger,
+                                    keep_recent_budget: context_config
+                                        .compaction_keep_recent_estimated_tokens,
+                                    tool_output_budget: turn_model
+                                        .model
+                                        .resolved_policy
+                                        .tool_output_truncation_estimated_tokens,
+                                    active_tail_tool_output_trigger,
+                                    allow_state_anchor_notice,
+                                    remote_window_effective_tokens,
+                                },
                                 runtime_reminder.as_deref(),
                                 Some(&inference_time),
                                 &compaction_constraints,
-                                |projection_estimate, compacted| {
-                                    projection_estimate.estimate(input_budget_sample.as_ref().and_then(|sample| {
-                                        sample.for_request(&candidate_model, provider.transport_id(), template, compacted)
-                                    })).0
+                                &mut candidate_cut,
+                                &mut candidate_notice_state,
+                                |projection_estimate, epoch| {
+                                    projection_estimate
+                                        .estimate(input_budget_sample.as_ref().and_then(|sample| {
+                                            sample.for_request(
+                                                &candidate_model,
+                                                provider.transport_id(),
+                                                template,
+                                                epoch,
+                                            )
+                                        }))
+                                        .0
                                 },
                             ) {
-                                TurnLocalProjectionOutcome::Projection(projection) => break projection,
+                                TurnLocalProjectionOutcome::Projection(projection) => {
+                                    break (projection, candidate_cut, candidate_notice_state);
+                                }
                                 TurnLocalProjectionOutcome::BaselineOverBudget(diagnostics)
                                     if diagnostics.reason == "minimum_exact_round_unfit"
                                         && recent_turns_retry_attempts < RECENT_TURNS_RETRY_LIMIT
@@ -7246,93 +7236,29 @@ impl<'a> TurnExecution<'a> {
                                 }
                             }
                         };
-                        let turn_local_compaction = projection.compaction.as_ref().map(|compaction| {
-                        serde_json::json!({
-                            "trigger_reason": compaction.trigger_reason,
-                            "prompt_budget_estimated_tokens": compaction.prompt_budget_estimated_tokens,
-                            "compaction_trigger_estimated_tokens": compaction.compaction_trigger_estimated_tokens,
-                            "compaction_keep_recent_estimated_tokens": compaction.keep_recent_estimated_tokens,
-                            "tool_output_truncation_estimated_tokens": compaction.tool_output_budget_estimated_tokens,
-                            "pre_compaction_estimated_tokens": compaction.pre_compaction_estimated_tokens,
-                            "compacted_rounds": compaction.compacted_rounds,
-                            "exact_tail_rounds": compaction.exact_tail_rounds,
-                            "degraded_rounds": compaction.degraded_rounds,
-                            "projected_estimated_tokens": compaction.projected_estimated_tokens,
-                            "effective_budget_estimated_tokens": compaction.effective_budget_estimated_tokens,
-                            "tool_overhead_estimated_tokens": compaction.tool_overhead_estimated_tokens,
-                            "compacted_tool_results": compaction.compacted_tool_results,
-                            "preserved_artifact_refs": compaction.preserved_artifact_refs,
-                            "trigger_budget_fallback_applied": compaction.trigger_budget_fallback_applied,
-                            "strict_fallback_applied": compaction.strict_fallback_applied,
-                            "checkpoint_request_id": compaction.checkpoint_request_id,
-                            "checkpoint_mode": compaction.checkpoint_mode.map(|mode| mode.as_str()),
-                            "checkpoint_anchor_generation": compaction.checkpoint_anchor_generation,
-                            "checkpoint_base_round": compaction.checkpoint_base_round,
-                            "previous_checkpoint_round": compaction.previous_checkpoint_round,
-                            "anchor_changed_since_checkpoint": compaction.anchor_changed_since_checkpoint,
-                            "last_round_degraded": compaction.last_round_degraded,
-                        })
-                    });
-                        if let Some(compaction) = projection.compaction.as_ref() {
-                            runtime.append_original_audit_event(AuditEvent::legacy(
-                            "turn_local_compaction_applied",
-                            serde_json::json!({
-                                "agent_id": agent_id,
-                                "round": round,
-                                "trigger_reason": compaction.trigger_reason,
-                                "prompt_budget_estimated_tokens": compaction.prompt_budget_estimated_tokens,
-                                "compaction_trigger_estimated_tokens": compaction.compaction_trigger_estimated_tokens,
-                                "compaction_keep_recent_estimated_tokens": compaction.keep_recent_estimated_tokens,
-                                "tool_output_truncation_estimated_tokens": compaction.tool_output_budget_estimated_tokens,
-                                "pre_compaction_estimated_tokens": compaction.pre_compaction_estimated_tokens,
-                                "compacted_rounds": compaction.compacted_rounds,
-                                "exact_tail_rounds": compaction.exact_tail_rounds,
-                                "degraded_rounds": compaction.degraded_rounds,
-                                "projected_estimated_tokens": compaction.projected_estimated_tokens,
-                                "effective_budget_estimated_tokens": compaction.effective_budget_estimated_tokens,
-                                "tool_overhead_estimated_tokens": compaction.tool_overhead_estimated_tokens,
-                                "compacted_tool_results": compaction.compacted_tool_results,
-                                "preserved_artifact_refs": compaction.preserved_artifact_refs,
-                                "trigger_budget_fallback_applied": compaction.trigger_budget_fallback_applied,
-                                "strict_fallback_applied": compaction.strict_fallback_applied,
-                                "checkpoint_request_id": compaction.checkpoint_request_id,
-                                "checkpoint_mode": compaction.checkpoint_mode.map(|mode| mode.as_str()),
-                                "checkpoint_anchor_generation": compaction.checkpoint_anchor_generation,
-                                "checkpoint_base_round": compaction.checkpoint_base_round,
-                                "previous_checkpoint_round": compaction.previous_checkpoint_round,
-                                "anchor_changed_since_checkpoint": compaction.anchor_changed_since_checkpoint,
-                                "last_round_degraded": compaction.last_round_degraded,
-                            }),
-                        )).await?;
-                            if let (Some(request_id), Some(mode), Some(anchor_generation)) = (
-                                compaction.checkpoint_request_id.clone(),
-                                compaction.checkpoint_mode,
-                                compaction.checkpoint_anchor_generation,
-                            ) {
-                                checkpoint_state.pending = Some(PendingCheckpointRequest {
-                                    request_id: request_id.clone(),
-                                    mode,
-                                    requested_at_round: round,
-                                    anchor_generation,
-                                    base_round: compaction.checkpoint_base_round,
-                                    text_fragments: Vec::new(),
-                                });
-                                runtime.append_original_audit_event(AuditEvent::legacy(
-                                    "turn_local_checkpoint_requested",
-                                    serde_json::json!({
-                                        "agent_id": agent_id,
-                                        "round": round,
-                                        "checkpoint_request_id": request_id,
-                                        "checkpoint_mode": mode.as_str(),
-                                        "checkpoint_anchor_generation": anchor_generation,
-                                        "checkpoint_base_round": compaction.checkpoint_base_round,
-                                    }),
-                                )).await?;
+                        if projection.cut_advanced {
+                            if let Some(scope) = continuation_scope.as_ref() {
+                                provider.reset_remote_continuation_state(scope);
                             }
+                        }
+                        let turn_local_compaction = projection
+                            .compaction
+                            .as_ref()
+                            .map(compaction_stats_to_json);
+                        if let Some(compaction_json) = turn_local_compaction.as_ref() {
+                            let mut event_data = compaction_json.clone();
+                            event_data["agent_id"] = agent_id.into();
+                            event_data["round"] = round.into();
+                            runtime
+                                .append_original_audit_event(AuditEvent::legacy(
+                                    "turn_local_compaction_applied",
+                                    event_data,
+                                ))
+                                .await?;
                         }
                         let request_build_started_at = chrono::Utc::now();
                         let request = build_continuation_request(
-                            crate::provider::ContinuationScopeId::new(agent_id),
+                            continuation_scope,
                             Some(runtime.inner.provider_session_id.clone()),
                             prompt_frame,
                             projection.conversation,
@@ -7372,12 +7298,20 @@ impl<'a> TurnExecution<'a> {
                             round,
                             context_build_started_at,
                         );
+                        let request_compaction_epoch = projection.active_cut_epoch;
+                        let last_round_degraded = projection
+                            .compaction
+                            .as_ref()
+                            .is_some_and(|stats| stats.last_round_degraded);
                         Ok::<_, anyhow::Error>(ProviderRequestBuild::Ready((
                             ProviderContinuationRequestResources {
                                 projection_compaction: projection.compaction,
+                                candidate_cut,
+                                candidate_notice_state,
+                                request_compaction_epoch,
+                                last_round_degraded,
                                 tools: request_tools,
                                 runtime_reminder,
-                                _checkpoint_request_id: checkpoint_request_id,
                                 _turn_budget: turn_budget,
                                 context_config,
                             },
@@ -7424,7 +7358,10 @@ impl<'a> TurnExecution<'a> {
                     let input_template = template_fingerprint(&request);
                     let (estimated_input_tokens, calibration_source) = projection_input.estimate(
                         input_budget_sample.as_ref().and_then(|sample| sample.for_request(
-                            &dispatch_model_ref, provider.transport_id(), input_template, turn_local_compaction.is_some(),
+                            &dispatch_model_ref,
+                            provider.transport_id(),
+                            input_template,
+                            request_resources.request_compaction_epoch,
                         )),
                     );
                     runtime
@@ -7467,14 +7404,26 @@ impl<'a> TurnExecution<'a> {
                     };
                     let observed = match &result {
                         ProviderRoundDispatch::Completed(Ok((response, timeline))) => {
-                            // The next projection starts from the original rounds,
-                            // not from the compacted representation sent here.
-                            input_budget_sample = if turn_local_compaction.is_some() {
+                            remote_compaction_failed_last_round =
+                                remote_compaction_failed_in_response(response);
+                            last_round_remote_window_eligible = response
+                                .request_diagnostics
+                                .as_ref()
+                                .and_then(|d| d.provider_transport.as_deref())
+                                == Some("openai_responses");
+                            post_response_remote_compaction_tokens =
+                                post_response_remote_compaction_effective_tokens(response);
+                            input_budget_sample = if request_resources.last_round_degraded {
                                 None
                             } else {
                                 InputBudgetSample::observe(
-                                    &dispatch_model_ref, provider.transport_id(), input_template,
-                                    projection_input, response, timeline.as_ref(),
+                                    &dispatch_model_ref,
+                                    provider.transport_id(),
+                                    input_template,
+                                    request_resources.request_compaction_epoch,
+                                    projection_input,
+                                    response,
+                                    timeline.as_ref(),
                                 )
                             };
                             observed_input(response)
@@ -7555,6 +7504,20 @@ impl<'a> TurnExecution<'a> {
                     let result = match result {
                         ProviderRoundDispatch::Completed(result) => result,
                         ProviderRoundDispatch::Interjected(timeline) => {
+                            // Commit tightened recovery constraints and any
+                            // monotonically advanced cut so the post-interjection
+                            // rebuild cannot re-expand an already-compacted tail
+                            // or diverge from a reset remote continuation state.
+                            if let Some(committed) = context_retry_constraints.as_ref() {
+                                compaction_constraints.tighten_from(committed);
+                            }
+                            if request_resources.candidate_cut.cut_round
+                                > active_compaction_cut.cut_round
+                                || request_resources.candidate_cut.epoch
+                                    > active_compaction_cut.epoch
+                            {
+                                active_compaction_cut = request_resources.candidate_cut;
+                            }
                             // Carried into the next dispatch and recorded once
                             // with the terminal timeline. Recording here as well
                             // writes a second row for the same attempts.
@@ -7566,6 +7529,16 @@ impl<'a> TurnExecution<'a> {
                             if let Some(committed) = context_retry_constraints.as_ref() {
                                 compaction_constraints.tighten_from(committed);
                             }
+                            if request_resources.candidate_cut.cut_round
+                                > active_compaction_cut.cut_round
+                                || request_resources.candidate_cut.epoch
+                                    > active_compaction_cut.epoch
+                            {
+                                active_compaction_cut = request_resources.candidate_cut;
+                            }
+                            remote_compaction_failed_last_round = false;
+                            last_round_remote_window_eligible = false;
+                            post_response_remote_compaction_tokens = None;
                             reselected_attempts = timeline;
                             input_budget_sample = None;
                             let from_model = turn_model.model.effective_model.clone();
@@ -7643,6 +7616,8 @@ impl<'a> TurnExecution<'a> {
                             if let Some(committed) = context_retry_constraints.as_ref() {
                                 compaction_constraints.tighten_from(committed);
                             }
+                            active_compaction_cut = request_resources.candidate_cut;
+                            state_anchor_notice_state = request_resources.candidate_notice_state;
                             if context_retry_rejection.is_some()
                                 || matches!(
                                     context_length_recovery_state,
@@ -7684,6 +7659,16 @@ impl<'a> TurnExecution<'a> {
                             ))
                         }
                         Err(err) => {
+                            if let Some(committed) = context_retry_constraints.as_ref() {
+                                compaction_constraints.tighten_from(committed);
+                            }
+                            if request_resources.candidate_cut.cut_round
+                                > active_compaction_cut.cut_round
+                                || request_resources.candidate_cut.epoch
+                                    > active_compaction_cut.epoch
+                            {
+                                active_compaction_cut = request_resources.candidate_cut;
+                            }
                             if let Some(aborted) = err.downcast_ref::<CurrentRunAborted>() {
                                 runtime
                                     .persist_turn_aborted_record(
@@ -7732,6 +7717,7 @@ impl<'a> TurnExecution<'a> {
                                         .resolved_policy
                                         .tool_output_truncation_estimated_tokens,
                                     &compaction_constraints,
+                                    &active_compaction_cut,
                                     &request,
                                     projection_input.original_tokens,
                                     wire_budget.map(|budget| budget.candidate_input_tokens),
@@ -7855,7 +7841,8 @@ impl<'a> TurnExecution<'a> {
                         last_assistant_round_id: &mut last_assistant_round_id,
                         max_output_recovery_count: &mut max_output_recovery_count,
                         operator_output_recovery_chain: &mut operator_output_recovery_chain,
-                        checkpoint_state: &mut checkpoint_state,
+                        active_compaction_cut: &active_compaction_cut,
+                        state_anchor_notice_state: &mut state_anchor_notice_state,
                     },
                     provider_round,
                 )

@@ -591,6 +591,7 @@ fn live_input_budget_uses_projected_baseline_after_compaction() {
         &config,
         2_500,
         &TurnLocalCompactionConstraints::default(),
+        &holon_context::turn_local_projection::ActiveCompactionCut::default(),
     );
     assert!(
         budget.tokens > 0,

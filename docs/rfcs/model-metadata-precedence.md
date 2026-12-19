@@ -121,9 +121,9 @@ comparison. They are captured at configuration load, carried as non-persisted
 runtime policy, and preserved across runtime config reload; the resolver never
 reads the process environment.
 
-Absent explicit compression values, derive the trigger as `90%` of the resolved
+Absent explicit compression values, derive the trigger as `85%` of the resolved
 prompt budget and retention as `38%` of that trigger, rounding down at each step.
-The default tuple is `128000 / 115200 / 43776`. An explicit prompt budget alone
+The default tuple is `128000 / 108800 / 41344`. An explicit prompt budget alone
 therefore also changes both derived compression budgets. Explicit compression
 values retain their source and are narrowed only by hard budget limits.
 

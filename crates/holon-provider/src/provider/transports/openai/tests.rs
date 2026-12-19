@@ -1985,6 +1985,8 @@ async fn run_openai_compaction_final_admission(skip: bool) {
         None,
         "openai",
         "openai/test",
+        "gpt-test",
+        "",
         Some(&guard),
     )
     .await;
@@ -2029,6 +2031,8 @@ async fn run_openai_compaction_final_admission(skip: bool) {
         None,
         "openai",
         "openai/test",
+        "gpt-test",
+        "",
         Some(&guard),
     )
     .await;

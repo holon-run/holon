@@ -6499,23 +6499,11 @@ async fn assert_completion_report_cleanup_with_compaction(
         runtime_task.abort();
         settled.expect("completion report queue did not settle after checkpoint");
         if force_compaction {
-            assert!(
-                *compaction_provider.checkpoint_calls.lock().await > 0,
-                "no private checkpoint after {} ordinary responses; compactions: {:?}",
-                *compaction_provider.response_calls.lock().await,
-                runtime
-                    .storage()
-                    .read_recent_events(200)
-                    .unwrap()
-                    .into_iter()
-                    .filter(|event| event.kind == "turn_local_compaction_applied")
-                    .map(|event| (
-                        event.data["round"].clone(),
-                        event.data["checkpoint_request_id"].clone(),
-                        event.data["projected_estimated_tokens"].clone(),
-                        event.data["effective_budget_estimated_tokens"].clone(),
-                    ))
-                    .collect::<Vec<_>>()
+            let _ = checkpoint_output;
+            assert_eq!(
+                *compaction_provider.checkpoint_calls.lock().await,
+                0,
+                "synchronous private checkpoint round is retired and must not be requested"
             );
         }
     } else {
@@ -6596,19 +6584,17 @@ async fn assert_completion_report_cleanup_with_compaction(
 
     let events = runtime.storage().read_recent_events(200).unwrap();
     if force_compaction {
-        if checkpoint_output != Some(ReportCheckpointOutput::Text) {
-            assert!(events.iter().any(|event| {
-                event.kind == "turn_local_checkpoint_recorded"
-                    && event.data["checkpoint_recorded"] == false
-                    && event.data["text_char_count"] == 0
-            }));
-        }
-        assert!(events.iter().any(|event| {
+        assert!(
+            events.iter().any(|event| {
+                event.kind == "turn_local_compaction_applied" && event.data["cut_advanced"] == true
+            }),
+            "forced compaction must advance ActiveCompactionCut"
+        );
+        assert!(!events.iter().any(|event| {
             event.kind == "assistant_round_recorded"
                 && event.data["round_purpose"] == "runtime_checkpoint"
-                && event.data["visibility"] == "runtime_private"
         }));
-        assert!(events
+        assert!(!events
             .iter()
             .any(|event| event.kind == "turn_local_checkpoint_resume_requested"));
         assert_eq!(

@@ -157,8 +157,8 @@ async fn exercise_budget_lifecycle() -> Result<()> {
     let mut config = AppConfig::load()?;
     assert_eq!(config.home_dir, home);
     assert_eq!(config.prompt_budget_estimated_tokens, 128_000);
-    assert_eq!(config.compaction_trigger_estimated_tokens, 115_200);
-    assert_eq!(config.compaction_keep_recent_estimated_tokens, 43_776);
+    assert_eq!(config.compaction_trigger_estimated_tokens, 108_800);
+    assert_eq!(config.compaction_keep_recent_estimated_tokens, 41_344);
 
     // Synthetic metadata keeps this regression independent of catalog updates.
     let discovered = BuiltInModelMetadata {
@@ -440,8 +440,8 @@ async fn assert_unknown_budget(runtime: &RuntimeHandle) -> Result<()> {
     let policy = &summary.model.resolved_policy;
     assert_eq!(policy.context_window_tokens, None);
     assert_eq!(policy.prompt_budget_estimated_tokens, 128_000);
-    assert_eq!(policy.compaction_trigger_estimated_tokens, 115_200);
-    assert_eq!(policy.compaction_keep_recent_estimated_tokens, 43_776);
+    assert_eq!(policy.compaction_trigger_estimated_tokens, 108_800);
+    assert_eq!(policy.compaction_keep_recent_estimated_tokens, 41_344);
     assert_eq!(
         policy
             .evidence

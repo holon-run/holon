@@ -8,6 +8,7 @@ pub mod send;
 
 pub(super) use compaction::{
     maybe_compact_openai_provider_window, maybe_compact_openai_request_plan,
+    openai_window_remote_compaction_state,
 };
 #[cfg(test)]
 pub(super) use compaction::{

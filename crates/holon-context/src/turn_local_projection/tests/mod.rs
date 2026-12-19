@@ -1,8 +1,8 @@
 use super::*;
-use crate::checkpoint_prompts::COMPACTION_BOUNDARY_FULL_PROGRESS_CHECKPOINT_PROMPT;
 
 mod budget;
 mod checkpoint;
+mod hysteresis;
 mod messages;
 mod recovery_constraints;
 
@@ -15,8 +15,6 @@ fn project_with_inference_time(
         &fixture_prompt_frame(),
         rounds,
         &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("time-test".into()),
         budget,
         budget,
         120,
@@ -153,41 +151,6 @@ fn fixture_tool_only_round_with_result(round: usize, follow_up: &str) -> TurnRou
         tool_result_envelopes: Vec::new(),
         follow_up_user_texts,
         runtime_control_texts: Vec::new(),
-    }
-}
-
-fn fixture_round_with_tool_result(
-    round: usize,
-    text: &str,
-    tool_name: &str,
-    input: Value,
-    status: ToolResultStatus,
-) -> TurnRoundRecord {
-    let mut record = fixture_round_with_tool(round, text, tool_name, input);
-    record.tool_result_envelopes = vec![ToolResultEnvelope {
-        tool_name: tool_name.to_string(),
-        status,
-        summary_text: None,
-        input_coercion: None,
-        result: None,
-        error: None,
-    }];
-    record
-}
-
-fn checkpoint_state_with_latest(
-    text: &str,
-    response_round: usize,
-    anchor_generation: u64,
-) -> TurnLocalCheckpointAnchor<'_> {
-    TurnLocalCheckpointAnchor {
-        latest: Some(TurnLocalCheckpointSnapshot {
-            response_round: Some(response_round),
-            source_turn_index: None,
-            text,
-            anchor_generation,
-        }),
-        anchor_generation,
     }
 }
 

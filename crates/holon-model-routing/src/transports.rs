@@ -13,11 +13,11 @@ use holon_model_catalog::{
     ModelRuntimeOverride, ModelVerbosity, ResolvedAnthropicCachePolicy, ResolvedRuntimeModelPolicy,
 };
 use holon_provider::provider::{
-    AgentProvider, ContextRetryPreview, ProviderAttemptTimeline,
+    AgentProvider, ContextRetryPreview, ContinuationScopeId, ProviderAttemptTimeline,
     ProviderBuiltinWebSearchCapability, ProviderContextManagementPolicy,
     ProviderGenerateImageRequest, ProviderGenerateImageResponse, ProviderNativeSearchFailure,
     ProviderNativeSearchOutcome, ProviderNativeWebSearchRequest, ProviderPromptCapability,
-    ProviderQuotaIdentity, ProviderTurnRequest, ProviderTurnResponse,
+    ProviderQuotaIdentity, ProviderTurnRequest, ProviderTurnResponse, RemoteCompactionWindowState,
 };
 
 use crate::RoutingConfig;
@@ -37,6 +37,10 @@ macro_rules! delegate_provider {
                 request: ProviderTurnRequest,
             ) -> Result<ProviderTurnResponse> {
                 self.0.complete_turn(request).await
+            }
+
+            fn transport_id(&self) -> Option<&'static str> {
+                self.0.transport_id()
             }
 
             fn preview_context_retry(
@@ -100,6 +104,17 @@ macro_rules! delegate_provider {
                 self.0.context_management_policy()
             }
 
+            fn remote_compaction_window_state(
+                &self,
+                scope: &ContinuationScopeId,
+            ) -> Option<RemoteCompactionWindowState> {
+                self.0.remote_compaction_window_state(scope)
+            }
+
+            fn reset_remote_continuation_state(&self, scope: &ContinuationScopeId) {
+                self.0.reset_remote_continuation_state(scope);
+            }
+
             fn resolved_image_input_support(&self) -> Option<bool> {
                 self.0.resolved_image_input_support()
             }
@@ -137,7 +152,11 @@ impl OpenAiProvider {
             policy.context_window_tokens,
             config.home_dir,
             OpenAiCompactionPolicy {
-                trigger_input_tokens: policy.compaction_trigger_estimated_tokens as u64,
+                trigger_input_tokens:
+                    holon_domain::default_openai_remote_compaction_trigger_estimated_tokens(
+                        policy.prompt_budget_estimated_tokens,
+                    )
+                    .min(policy.compaction_trigger_estimated_tokens) as u64,
             },
         )
     }
@@ -157,7 +176,11 @@ impl OpenAiProvider {
             policy.context_window_tokens,
             trace_home_dir,
             OpenAiCompactionPolicy {
-                trigger_input_tokens: policy.compaction_trigger_estimated_tokens as u64,
+                trigger_input_tokens:
+                    holon_domain::default_openai_remote_compaction_trigger_estimated_tokens(
+                        policy.prompt_budget_estimated_tokens,
+                    )
+                    .min(policy.compaction_trigger_estimated_tokens) as u64,
             },
         )
     }
@@ -265,7 +288,11 @@ impl OpenAiCodexProvider {
             policy.context_window_tokens,
             config.home_dir,
             OpenAiCompactionPolicy {
-                trigger_input_tokens: policy.compaction_trigger_estimated_tokens as u64,
+                trigger_input_tokens:
+                    holon_domain::default_openai_remote_compaction_trigger_estimated_tokens(
+                        policy.prompt_budget_estimated_tokens,
+                    )
+                    .min(policy.compaction_trigger_estimated_tokens) as u64,
             },
             policy.verbosity,
             policy.capabilities.supports_reasoning,
@@ -288,7 +315,11 @@ impl OpenAiCodexProvider {
             policy.context_window_tokens,
             trace_home_dir,
             OpenAiCompactionPolicy {
-                trigger_input_tokens: policy.compaction_trigger_estimated_tokens as u64,
+                trigger_input_tokens:
+                    holon_domain::default_openai_remote_compaction_trigger_estimated_tokens(
+                        policy.prompt_budget_estimated_tokens,
+                    )
+                    .min(policy.compaction_trigger_estimated_tokens) as u64,
             },
             policy.verbosity,
             supports_reasoning,

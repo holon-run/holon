@@ -622,21 +622,20 @@ pub async fn repeated_turn_local_compaction_evolves_checkpoint_mode_and_keeps_la
             async move {
                 let events = runtime.storage().read_recent_events(5000)?;
                 let requests = provider.captured_requests().await;
-                let has_compaction = events
+                let compaction_count = events
                     .iter()
-                    .any(|event| event.kind == "turn_local_compaction_applied");
-                let has_full_checkpoint = requests
-                    .iter()
-                    .any(|request| request.has_full_checkpoint_request);
-                let has_delta_checkpoint = requests
-                    .iter()
-                    .any(|request| request.has_delta_checkpoint_request);
+                    .filter(|event| {
+                        event.kind == "turn_local_compaction_applied"
+                            && event.data["cut_advanced"] == true
+                    })
+                    .count();
+                let has_recap = requests.iter().any(|request| request.has_turn_local_recap);
                 let has_exact_tail = requests.iter().any(|request| {
                     request
                         .assistant_text_snapshot
                         .contains("checkpoint-ready continuation")
                 });
-                Ok(has_compaction && has_full_checkpoint && has_delta_checkpoint && has_exact_tail)
+                Ok(compaction_count >= 2 && has_recap && has_exact_tail)
             }
         }
     })
@@ -647,74 +646,34 @@ pub async fn repeated_turn_local_compaction_evolves_checkpoint_mode_and_keeps_la
     let events = runtime.recent_events(120).await?;
     let compaction_events: Vec<_> = events
         .iter()
-        .filter(|event| event.kind == "turn_local_compaction_applied")
+        .filter(|event| {
+            event.kind == "turn_local_compaction_applied" && event.data["cut_advanced"] == true
+        })
         .collect();
     assert!(
         compaction_events.len() >= 2,
-        "multiple compaction passes should occur in a long turn"
-    );
-
-    let checkpoint_modes = compaction_events
-        .iter()
-        .map(|event| {
-            event
-                .data
-                .get("checkpoint_mode")
-                .and_then(|value| value.as_str())
-        })
-        .collect::<Vec<_>>();
-    let first_full_mode = checkpoint_modes
-        .iter()
-        .position(|mode| *mode == Some("full"));
-    assert!(first_full_mode.is_some(), "first checkpoint should be full");
-    let later_delta_mode = checkpoint_modes
-        .iter()
-        .skip(first_full_mode.unwrap() + 1)
-        .any(|mode| *mode == Some("delta"));
-    assert!(
-        later_delta_mode,
-        "subsequent checkpoints should use delta after the first full"
-    );
-
-    let first_checkpoint_request = requests
-        .iter()
-        .find(|request| request.has_full_checkpoint_request)
-        .expect("should observe full checkpoint prompt in continuation request");
-    assert!(
-        first_checkpoint_request
-            .user_text_snapshot
-            .contains("current user goal"),
-        "full checkpoint prompt should include progress context"
-    );
-
-    let delta_checkpoint_request = requests
-        .iter()
-        .filter(|request| request.call_index > first_checkpoint_request.call_index)
-        .find(|request| request.has_delta_checkpoint_request)
-        .expect("should observe delta checkpoint after full checkpoint");
-    assert!(
-        delta_checkpoint_request
-            .user_text_snapshot
-            .contains("Base checkpoint round"),
-        "delta checkpoint should retain base checkpoint reference"
-    );
-
-    assert!(
-        delta_checkpoint_request
-            .assistant_text_snapshot
-            .contains("checkpoint-ready continuation"),
-        "latest exact tail should remain visible after repeated compaction"
-    );
-    assert!(
-        first_checkpoint_request
-            .user_text_snapshot
-            .contains("current user goal"),
-        "first checkpoint request should include progress prompt context"
+        "multiple compaction cut advances should occur in a long turn"
     );
 
     assert!(
         requests.iter().any(|request| request.has_turn_local_recap),
         "compacted request should retain deterministic recap markers"
+    );
+    assert!(
+        requests.iter().any(|request| {
+            request
+                .assistant_text_snapshot
+                .contains("checkpoint-ready continuation")
+        }),
+        "latest exact tail should remain visible after repeated compaction"
+    );
+    assert!(
+        !requests.iter().any(|request| {
+            request.has_full_checkpoint_request
+                || request.has_delta_checkpoint_request
+                || request.has_progress_checkpoint_request
+        }),
+        "retired synchronous progress checkpoint prompt must not be injected"
     );
 
     Ok(())
@@ -755,9 +714,7 @@ pub async fn max_output_recovery_followed_by_turn_local_compaction_preserves_pro
                 let has_compaction = events
                     .iter()
                     .any(|event| event.kind == "turn_local_compaction_applied");
-                let has_progress_checkpoint = requests
-                    .iter()
-                    .any(|request| request.has_progress_checkpoint_request);
+                let has_recap = requests.iter().any(|request| request.has_turn_local_recap);
                 let has_recovery_tail = requests.iter().any(|request| {
                     request
                         .assistant_text_snapshot
@@ -770,7 +727,7 @@ pub async fn max_output_recovery_followed_by_turn_local_compaction_preserves_pro
                 });
                 Ok(has_recovery
                     && has_compaction
-                    && has_progress_checkpoint
+                    && has_recap
                     && has_recovery_tail
                     && has_follow_up_tail)
             }
@@ -790,56 +747,28 @@ pub async fn max_output_recovery_followed_by_turn_local_compaction_preserves_pro
 
     let compaction_events: Vec<_> = events
         .iter()
-        .filter(|event| event.kind == "turn_local_compaction_applied")
+        .filter(|event| {
+            event.kind == "turn_local_compaction_applied" && event.data["cut_advanced"] == true
+        })
         .collect();
     assert!(
-        compaction_events.len() >= 2,
-        "max-output continuation should still support repeated turn-local compaction"
-    );
-
-    let checkpoint_modes = compaction_events
-        .iter()
-        .map(|event| {
-            event
-                .data
-                .get("checkpoint_mode")
-                .and_then(|value| value.as_str())
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        checkpoint_modes.iter().any(|mode| *mode == Some("full")),
-        "should transition to full checkpoint mode when compaction starts"
-    );
-    assert!(
-        checkpoint_modes.iter().any(|mode| *mode == Some("delta")),
-        "later compactions should use delta mode for unchanged anchors"
+        !compaction_events.is_empty(),
+        "max-output continuation should still support turn-local compaction"
     );
 
     let requests = provider.captured_requests().await;
     assert!(requests.len() >= 2);
-
-    let checkpoint_request = requests
-        .iter()
-        .find(|request| request.has_progress_checkpoint_request)
-        .expect("a progress checkpoint should be requested after compaction");
-
     assert!(
-        checkpoint_request
-            .user_text_snapshot
-            .contains("current work item objective, plan_status, plan, and todo_list state"),
-        "progress checkpoint should include work-item plan continuity"
+        requests.iter().any(|request| request.has_turn_local_recap),
+        "compacted continuation should include deterministic turn-local recap"
     );
     assert!(
-        checkpoint_request
-            .user_text_snapshot
-            .contains("what remains unknown"),
-        "progress checkpoint should include remaining uncertainty"
-    );
-    assert!(
-        checkpoint_request
-            .user_text_snapshot
-            .contains("next goal-aligned action"),
-        "progress checkpoint should include bounded next action"
+        !requests.iter().any(|request| {
+            request.has_full_checkpoint_request
+                || request.has_delta_checkpoint_request
+                || request.has_progress_checkpoint_request
+        }),
+        "retired synchronous progress checkpoint prompt must not be injected"
     );
 
     assert!(
@@ -986,31 +915,28 @@ pub async fn runtime_compaction_multi_pass_recovery_preserves_progress_and_artif
         "expected max-output recovery to be triggered"
     );
     if !compaction_events.is_empty() {
-        let checkpoint_modes: Vec<_> = compaction_events
-            .iter()
-            .filter_map(|event| event.data["checkpoint_mode"].as_str())
-            .collect();
         assert!(
-            !checkpoint_modes.is_empty(),
-            "expected at least one checkpointed compaction mode"
+            compaction_events
+                .iter()
+                .any(|event| event.data["compaction_epoch"].as_u64().unwrap_or(0) >= 1),
+            "expected compaction_epoch >= 1 when turn-local compaction is applied"
+        );
+        assert!(
+            requests.iter().any(|request| {
+                request
+                    .prompt_text
+                    .contains("Turn-local recap for older completed rounds")
+            }),
+            "expected deterministic frozen recap in compacted continuations"
         );
     }
 
-    let checkpoint_prompts: Vec<_> = requests
-        .iter()
-        .filter_map(|request| {
-            request
-                .prompt_text
-                .find("progress checkpoint request")
-                .map(|_| request.prompt_text.clone())
-        })
-        .collect();
-    if !compaction_events.is_empty() {
-        assert!(
-            !checkpoint_prompts.is_empty(),
-            "expected checkpoint prompt injection in subsequent turns"
-        );
-    }
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.prompt_text.contains("progress checkpoint request")),
+        "retired synchronous progress checkpoint prompt must not be injected"
+    );
 
     let tool_records = runtime.storage().read_recent_tool_executions(30)?;
     assert!(

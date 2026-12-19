@@ -81,6 +81,10 @@ pub use language::*;
 pub use memory::*;
 pub use message::*;
 pub use model::*;
+pub use model_values::{
+    default_openai_remote_compaction_trigger_estimated_tokens,
+    default_openai_remote_local_fallback_trigger_estimated_tokens,
+};
 pub use operator::*;
 pub use provider_events::*;
 pub use provider_input::*;
