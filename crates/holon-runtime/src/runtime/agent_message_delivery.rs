@@ -75,6 +75,10 @@ impl PreparedAgentMessageDelivery {
     pub fn message(&self) -> &MessageEnvelope {
         &self.message
     }
+
+    pub fn delivery_id(&self) -> &str {
+        &self.record.delivery_id
+    }
 }
 
 impl RuntimeHandle {

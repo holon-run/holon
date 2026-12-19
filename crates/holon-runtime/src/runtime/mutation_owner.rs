@@ -1993,6 +1993,24 @@ impl MutationReservation {
         Ok(())
     }
 
+    pub(crate) fn has_recoverable_pending_recovery(reservations: &[Self]) -> bool {
+        reservations.iter().any(|reservation| {
+            let publication = reservation
+                .owner
+                .slot
+                .publication
+                .lock()
+                .expect("publication poisoned");
+            publication.recovery.as_ref().is_some_and(|recovery| {
+                recovery.known.is_some()
+                    || recovery
+                        .witness
+                        .as_ref()
+                        .is_some_and(|witness| !witness.original_attempt_finished())
+            })
+        })
+    }
+
     pub(crate) fn validate_group_known(
         reservations: &[Self],
     ) -> Result<Vec<Option<KnownCommit>>, MutationOwnerError> {

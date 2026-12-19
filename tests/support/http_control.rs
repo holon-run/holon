@@ -5773,7 +5773,9 @@ pub async fn cors_preflight_allows_default_localhost_origins() -> Result<()> {
             .headers()
             .get("access-control-expose-headers")
             .and_then(|value| value.to_str().ok()),
-        Some("etag,x-holon-agent-id,x-holon-agent-incarnation,x-holon-event-contract-version")
+        Some(
+            "etag,x-request-id,x-holon-agent-id,x-holon-agent-incarnation,x-holon-event-contract-version"
+        )
     );
 
     server.abort();

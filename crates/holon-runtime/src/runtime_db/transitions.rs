@@ -112,13 +112,13 @@ pub(crate) enum TransitionFaultPoint {
     BeforeSchedulerNotification,
     #[cfg(test)]
     ToolResultCommitAckLost,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "http-test-support"))]
     BeforeCommitBusy,
     #[cfg(test)]
     TerminalBeginBusy,
     #[cfg(test)]
     TerminalWitnessBusy,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "http-test-support"))]
     BeforeCommitIndeterminate,
     #[cfg(test)]
     BeforeCommitStateConflict,

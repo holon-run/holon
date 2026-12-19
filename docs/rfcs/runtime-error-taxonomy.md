@@ -174,10 +174,24 @@ Typed status mapping is:
 | `not_found` | 404 |
 | `conflict` | 409 |
 | `policy` | 403 |
+| retryable `runtime` (e.g. `agent_reconciliation_pending`) | 503 |
 | retryable `storage` / `io` | 503 |
 | retryable `provider` | 503 |
 | non-retryable `provider` | 502 |
 | other / unknown | 500 |
+
+Every HTTP `5xx` response emits exactly one structured `ERROR` log event in the
+unified HTTP response layer (`holon::http`) and echoes a server-generated
+`x-request-id` correlation header. The `5xx` log records `request_id`,
+`method`, static `route` template (`MatchedPath` or `<unmatched>`), `status`,
+`elapsed_ms`, `stage`, `domain`, stable `reason_code`, `retryable`,
+`commit_state`, and allowlisted identity fields (`agent_id`,
+`identity_incarnation`, `message_id`, `delivery_id`). Upstream handlers attach
+sanitized metadata rather than emitting duplicate `ERROR` logs, and routes
+without metadata fall back to static safe defaults (`stage="unknown"`,
+`domain="unknown"`, `reason_code="unclassified_server_error"`,
+`retryable=false`, `commit_state="unknown"`). Raw URIs, query strings, bodies,
+credentials, attachment contents, and unfiltered error chains are never logged.
 
 Endpoint-specific existing statuses and codes remain valid. The generic
 boundary mapping is used where an `anyhow::Error` reaches `error_response`.

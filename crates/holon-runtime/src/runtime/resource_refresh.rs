@@ -548,7 +548,9 @@ impl RuntimeHandle {
     }
     pub(super) async fn prepare_summary_instruction_resources(&self) -> Result<()> {
         let captured = {
-            let root = self.observer_ready_root(&self.inner.runtime_db)?;
+            let root = self
+                .observer_ready_root_bounded(&self.inner.runtime_db)
+                .await?;
             let config = self.inner.config_snapshot.load_full();
             self.capture_instruction_resources(&root, &config)
         };
