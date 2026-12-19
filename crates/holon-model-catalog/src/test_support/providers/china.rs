@@ -422,7 +422,6 @@ const REVIEWED_QIANFAN_CHAT_MODELS: &[(&str, u32, bool, bool)] = &[
     ("deepseek-v4.1-flash", 393_216, true, false),
     ("deepseek-v4-pro-0813", 393_216, true, false),
     ("deepseek-v4-pro", 393_216, true, false),
-    ("deepseek-v4-flash-0731", 393_216, true, false),
     // Listing and output ceiling alone do not confirm optional capabilities.
     ("ernie-5.0-thinking-exp", 65_536, false, false),
     ("glm-5.3-flash", 131_072, false, false),
@@ -2128,6 +2127,7 @@ fn retired_qianfan_ids_do_not_leave_legacy_routes_or_defaults() {
         Some(ModelRouteRef::parse("qianfan@default/deepseek-v4.1-flash-1017").unwrap())
     );
     for id in [
+        "deepseek-v4-flash-0731",
         "ernie-5.0",
         "ernie-5.0-thinking-latest",
         "ernie-5.0-thinking-preview",
@@ -2159,7 +2159,6 @@ fn qianfan_reviewed_chat_ids_keep_context_and_output_defaults_unknown() {
                 "deepseek-v4.1-flash",
                 "deepseek-v4-pro-0813",
                 "deepseek-v4-pro",
-                "deepseek-v4-flash-0731",
             ],
             393_216,
         ),
@@ -2175,7 +2174,7 @@ fn qianfan_reviewed_chat_ids_keep_context_and_output_defaults_unknown() {
             65_536,
         ),
     ];
-    assert_eq!(REVIEWED_QIANFAN_CHAT_MODELS.len(), 15);
+    assert_eq!(REVIEWED_QIANFAN_CHAT_MODELS.len(), 14);
     for &(ids, ceiling) in groups {
         for id in ids {
             let model_ref = ModelRef::new(provider_id("qianfan"), *id);
