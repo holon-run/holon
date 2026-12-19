@@ -20,7 +20,6 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -59,7 +58,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -435,123 +433,6 @@ internal class ConversationTimelinePosition(val listState: LazyListState = LazyL
                 }
             },
         )
-    }
-}
-
-@Composable
-internal fun ModelPickerSheet(
-    state: HolonUiState,
-    onDismiss: () -> Unit,
-    onRefresh: () -> Unit,
-    onSelect: (String, String?) -> Unit,
-    onAuto: () -> Unit,
-) {
-    val agent = state.selectedAgent ?: return
-    var search by remember(agent.id) { mutableStateOf("") }
-    var showAll by remember(agent.id) { mutableStateOf(false) }
-    var pendingModel by remember(agent.id) { mutableStateOf<String?>(null) }
-    var effort by remember(agent.id, pendingModel) { mutableStateOf<String?>(null) }
-    val options = state.modelCatalog?.options.orEmpty()
-    val pickerOptions = modelPickerOptions(options, agent.effectiveModel)
-    val common = commonModelOptions(pickerOptions, state.agents, agent.effectiveModel)
-    val visibleOptions = if (search.isNotBlank()) pickerOptions.filter { it.model.contains(search, true) || it.displayName.contains(search, true) }
-        else if (showAll || common.isEmpty()) pickerOptions else common
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp).navigationBarsPadding(),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(ui("选择模型"), style = MaterialTheme.typography.titleLarge)
-                    Text(ui("当前生效：") + agent.effectiveModel, style = MaterialTheme.typography.bodySmall)
-                    Text(
-                        if (agent.modelSource == "agent_override") ui("Agent 自定义")
-                        else ui("Auto · 运行时默认"),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                IconButton(onClick = onRefresh, enabled = !state.modelBusy && state.online) {
-                    Icon(Icons.Default.Refresh, contentDescription = ui("刷新模型"))
-                }
-            }
-            state.modelError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            if (state.modelBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            OutlinedButton(
-                onClick = { onAuto(); pendingModel = null },
-                enabled = !state.modelBusy && state.online,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(ui("Auto · 恢复运行时默认"))
-            }
-            OutlinedTextField(
-                value = search,
-                onValueChange = { search = it },
-                label = { Text(ui("搜索模型")) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            if (options.isEmpty() && !state.modelBusy) {
-                Text(ui("暂无模型目录，请刷新后重试"), style = MaterialTheme.typography.bodySmall)
-            }
-            if (options.isNotEmpty() && pickerOptions.isEmpty() && !state.modelBusy) {
-                Text(ui("暂无可用模型，请配置凭证后刷新"), style = MaterialTheme.typography.bodySmall)
-            }
-            if (search.isBlank() && common.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(ui(if (showAll) "全部模型" else "常用模型"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                TextButton(onClick = { showAll = !showAll }) { Text(ui(if (showAll) "仅显示常用" else "查看全部")) }
-            }
-            LazyColumn(
-                Modifier.heightIn(max = 380.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                items(
-                    visibleOptions,
-                    key = { it.model },
-                ) { option ->
-                    OutlinedButton(
-                        onClick = { pendingModel = option.model; effort = null },
-                        enabled = option.available && state.online && !state.modelBusy,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) {
-                            Text(option.displayName)
-                            Text(option.model, style = MaterialTheme.typography.bodySmall)
-                            if (!option.available) {
-                                Text(option.unavailableReason ?: ui("当前不可用"), style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }
-                }
-            }
-            pendingModel?.let { model ->
-                val option = pickerOptions.firstOrNull { it.model == model }
-                Text(ui("待应用：") + model)
-                if (option?.supportsReasoningEffort == true) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        (listOf<String?>(null) + option.reasoningEffortOptions).forEach { value ->
-                            FilterChip(
-                                selected = effort == value,
-                                onClick = { effort = value },
-                                label = { Text(value ?: ui("默认")) },
-                            )
-                        }
-                    }
-                }
-                Button(
-                    onClick = { onSelect(model, effort); pendingModel = null },
-                    enabled = !state.modelBusy && state.online,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(ui("应用到此 Agent"))
-                }
-            }
-            Text(
-                ui("模型更改保存到此 Agent；运行中的任务不会被切换。"),
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Spacer(Modifier.height(8.dp))
-        }
     }
 }
 

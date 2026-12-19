@@ -275,6 +275,8 @@ internal object UiCopy {
         搜索模型|Search models
         暂无模型目录，请刷新后重试|No model catalog yet. Refresh and try again.
         暂无可用模型，请配置凭证后刷新|No usable models. Configure credentials and refresh.
+        返回模型列表|Back to model list
+        选择思考级别|Reasoning effort
         应用到此 Agent|Apply to this Agent
         待应用：|Pending: 
         当前不可用|Currently unavailable

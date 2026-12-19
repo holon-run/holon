@@ -129,6 +129,8 @@ class UiCopyTest {
         assertEquals("Auto · Runtime default", UiCopy.translate("Auto · 运行时默认", "en"))
         assertEquals("Auto · Reset to runtime default", UiCopy.translate("Auto · 恢复运行时默认", "en"))
         assertEquals("Refresh models", UiCopy.translate("刷新模型", "en"))
+        assertEquals("Back to model list", UiCopy.translate("返回模型列表", "en"))
+        assertEquals("Reasoning effort", UiCopy.translate("选择思考级别", "en"))
         assertEquals("Search models", UiCopy.translate("搜索模型", "en"))
         assertEquals("No model catalog yet. Refresh and try again.", UiCopy.translate("暂无模型目录，请刷新后重试", "en"))
         assertEquals("Apply to this Agent", UiCopy.translate("应用到此 Agent", "en"))

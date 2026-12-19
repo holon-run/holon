@@ -45,6 +45,37 @@ class AgentListPresentationTest {
         assertTrue(modelPickerOptions(options, "other").none { it.model == "missing" })
     }
 
+    @Test fun `model picker effort choices keep default first and drop blank duplicates`() {
+        val option = HolonModelOption(
+            "reasoning", "Reasoning", "provider",
+            supportsReasoningEffort = true,
+            reasoningEffortOptions = listOf(" low ", "", "high", "low"),
+        )
+        assertEquals(listOf(null, "low", "high"), modelPickerEffortChoices(option))
+    }
+
+    @Test fun `model picker skips the effort step when a model has no effort choices`() {
+        val plain = HolonModelOption("plain", "Plain", "provider")
+        val flagOnly = HolonModelOption("flag", "Flag", "provider", supportsReasoningEffort = true)
+        val reasoning = HolonModelOption("reasoning", "Reasoning", "provider", supportsReasoningEffort = true, reasoningEffortOptions = listOf("low", "high"))
+
+        assertFalse(modelPickerNeedsEffortStep(plain))
+        assertFalse(modelPickerNeedsEffortStep(flagOnly))
+        assertFalse(modelPickerNeedsEffortStep(null))
+        assertTrue(modelPickerNeedsEffortStep(reasoning))
+    }
+
+    @Test fun `model picker reopens the current agent override with its effort preselected`() {
+        val option = HolonModelOption("reasoning", "Reasoning", "provider", supportsReasoningEffort = true, reasoningEffortOptions = listOf("low", "high"))
+        val overridden = agent("reasoning").copy(modelSource = "agent_override", overrideReasoningEffort = "high")
+
+        assertEquals("high", initialModelEffort(overridden, "reasoning", option))
+        assertNull(initialModelEffort(overridden, "other", option))
+        assertNull(initialModelEffort(overridden.copy(modelSource = "runtime_default"), "reasoning", option))
+        assertNull(initialModelEffort(overridden.copy(overrideReasoningEffort = null), "reasoning", option))
+        assertNull(initialModelEffort(overridden.copy(overrideReasoningEffort = "stale"), "reasoning", option))
+    }
+
     @Test fun `inline turn and tool expansion are not navigation destinations`() {
         val state = HolonUiState(selectedAgent = agent(), selectedTurn = snapshot().turns.single())
         assertEquals(BackTarget.Agents, state.backTarget())
