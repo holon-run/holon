@@ -23,6 +23,8 @@ mod golden_db_fixture_tests;
 #[path = "listen_first_tests.rs"]
 mod listen_first_tests;
 #[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
+mod post_commit_startup_recovery_tests;
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 mod quarantine_tests;
 #[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
 #[path = "startup_dispatch_tests.rs"]

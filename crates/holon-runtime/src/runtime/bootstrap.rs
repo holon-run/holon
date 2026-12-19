@@ -1061,6 +1061,13 @@ impl RuntimeHandle {
                 recovered_timers: Mutex::new(Some(active_timers)),
                 bootstrap_result: StdMutex::new(None),
                 bootstrap_notify: Notify::new(),
+                in_startup_bootstrap: AtomicBool::new(false),
+                startup_rebuilt_commit_groups: StdMutex::new(std::collections::BTreeSet::new()),
+                startup_quarantine_fenced: AtomicBool::new(false),
+                #[cfg(any(test, feature = "http-test-support"))]
+                post_commit_fault_hooks: StdMutex::new(
+                    super::state_mutation::committed_publication::PostCommitFaultHooks::default(),
+                ),
                 autonomous_continuation_hook: Arc::new(
                     scheduler::StaticSemanticCandidateSelectionHook,
                 ),
@@ -2758,6 +2765,17 @@ pub(crate) struct AgentLocalMissingStart {
     pub incarnation: u64,
 }
 
+/// Distinct startup-recovery quarantine classifications. Pre-commit
+/// `DefinitelyNotCommitted` isolation and post-commit publication isolation
+/// are strictly separated and never conflated (#5593).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentStartupQuarantineKind {
+    PreCommitMissingStart,
+    PostCommitPublicationRequiresPreparation(
+        super::state_mutation::committed_publication::CommittedPublicationSanitizedSummary,
+    ),
+}
+
 /// Certified per-agent bootstrap isolation. Only this claim converts a late
 /// bootstrap failure into an agent quarantine; every other error stays fatal.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -2765,6 +2783,7 @@ pub(crate) struct AgentLocalMissingStart {
 pub(crate) struct AgentStartupQuarantine {
     pub agent_id: String,
     pub incarnation: u64,
+    pub kind: AgentStartupQuarantineKind,
 }
 
 /// `SQLITE_BUSY_SNAPSHOT` (517): a DEFERRED transaction's first write could

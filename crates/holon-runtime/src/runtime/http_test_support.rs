@@ -232,6 +232,12 @@ pub async fn restart_fixture_host(host: RuntimeHost) -> RuntimeHost {
 pub use crate::host::http_fixture::inject_constructor_error;
 
 #[cfg(feature = "http-test-support")]
+pub use super::state_mutation::committed_publication::{
+    CommittedPublicationDomainTag, PostCommitFaultHooks, PostCommitInjectedDomainFault,
+    PostCommitInjectedRebuildFault,
+};
+
+#[cfg(feature = "http-test-support")]
 pub fn reject_quarantined_constructor(host: &RuntimeHost, agent_id: &str) {
     let incarnation = active_identity(host, agent_id).unwrap().incarnation;
     inject_constructor_error(

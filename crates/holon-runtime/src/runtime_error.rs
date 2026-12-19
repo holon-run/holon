@@ -188,6 +188,53 @@ pub(crate) fn describe_message_error(error: &AnyhowError) -> RuntimeErrorDescrip
 }
 
 pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
+    if let Some(committed) = error.chain().find_map(|source| {
+        source.downcast_ref::<crate::runtime::state_mutation::committed_publication::CommittedPublicationRequiresPreparation>()
+    }) {
+        let mut safe_context = BTreeMap::from([
+            (
+                "commit_certainty".to_string(),
+                committed.commit_certainty.as_str().to_string(),
+            ),
+            ("phase".to_string(), committed.phase.as_str().to_string()),
+            ("domains".to_string(), committed.domains_csv()),
+            (
+                "rebuild_attempts".to_string(),
+                committed.rebuild_attempts.to_string(),
+            ),
+            (
+                "rebuild_outcome".to_string(),
+                committed.rebuild_outcome.as_str().to_string(),
+            ),
+            (
+                "obligations_preserved".to_string(),
+                committed.obligations_preserved.to_string(),
+            ),
+        ]);
+        if let Some(unsafe_reason) = committed.unsafe_reason {
+            safe_context.insert(
+                "hard_error_reason".to_string(),
+                unsafe_reason.as_str().to_string(),
+            );
+        }
+        return RuntimeErrorDescriptor {
+            domain: RuntimeErrorDomain::Storage,
+            code: "committed_publication_requires_preparation".to_string(),
+            retryable: false,
+            operator_message: "runtime mutation committed; input publication requires preparation"
+                .to_string(),
+            recovery_hint: Some(
+                "Inspect the quarantined agent diagnostics and run an explicit same-incarnation quarantine retry once derived domains can be prepared from authoritative storage"
+                    .to_string(),
+            ),
+            safe_context,
+            source_chain: committed
+                .reason_chain
+                .iter()
+                .map(|code| (*code).to_owned())
+                .collect(),
+        };
+    }
     if let Some(rejection) = error.downcast_ref::<IdleInputRecoveryRejection>() {
         // Do not copy outer error contexts that may contain rejected evidence.
         return rejection.descriptor();

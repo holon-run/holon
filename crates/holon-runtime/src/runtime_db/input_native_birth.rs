@@ -261,6 +261,10 @@ struct CommittedInputQueryPublication {
 }
 
 impl CommittedInputQueryAdvance {
+    pub(crate) fn scope(&self) -> &InputEvidenceScope {
+        &self.scope
+    }
+
     #[cfg(test)]
     pub(crate) fn oracle_facts(&self) -> Result<serde_json::Value> {
         let born = self

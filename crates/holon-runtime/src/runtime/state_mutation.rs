@@ -16,6 +16,9 @@ pub(in crate::runtime) fn work_read_incomplete(error: &anyhow::Error) -> bool {
     )
 }
 
+#[path = "state_mutation/committed_publication.rs"]
+pub(crate) mod committed_publication;
+
 #[path = "state_mutation/prepared_evidence.rs"]
 mod prepared_evidence;
 
@@ -2193,6 +2196,10 @@ impl RuntimeMutation {
         let mut cross_scope_detected = false;
         let primary_scope = self.input_evidence_scope();
         let primary_operation_id = keys[self.primary_index].operation_id.clone();
+        let mut domain_failures: Vec<committed_publication::CommittedDomainFailure> = Vec::new();
+        #[allow(unused_mut)]
+        let mut commit_certainty =
+            committed_publication::CommittedPublicationCertainty::ConfirmedCommitted;
         let mut acknowledged_queue = None;
         let changes_queue = committed.effects.changes_queue();
         let changes_events = !committed.effects.audit_events.is_empty();
@@ -2205,6 +2212,18 @@ impl RuntimeMutation {
                 if events.scope == primary_scope {
                     Some(events.facts)
                 } else {
+                    let safety = committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                        committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck,
+                    );
+                    domain_failures.push(committed_publication::CommittedDomainFailure {
+                        domain: committed_publication::CommittedPublicationDomain::SchedulerEvents,
+                        safety,
+                        reason_code: committed_publication::classify_domain_reason_code(
+                            committed_publication::CommittedPublicationDomain::SchedulerEvents,
+                            safety,
+                            None,
+                        ),
+                    });
                     cross_scope_detected = true;
                     invariant_violated = true;
                     failed_domains.push(DerivedPublicationDomain::Current);
@@ -2220,9 +2239,31 @@ impl RuntimeMutation {
             self.scheduler_events = acknowledged_events;
         }
         if let Some(mut current) = committed.effects.current_read_writes.take() {
+            let foreign_scope = current.has_foreign_scope(&primary_scope);
+            let mut binding_failed = false;
+            let mut notification_failed = false;
             let install: Result<()> = (|| {
-                current
-                    .validate_binding(&primary_scope, &self.runtime.inner.input_evidence_budget)?;
+                if let Err(error) = current
+                    .validate_binding(&primary_scope, &self.runtime.inner.input_evidence_budget)
+                {
+                    binding_failed = true;
+                    return Err(error);
+                }
+                // Qualify committed audit notifications BEFORE the stale-baseline
+                // check so any rebuildable baseline mismatch still preserves
+                // original `CommittedEventRead` qualification for live streams.
+                for event in &mut committed.effects.audit_events {
+                    if let Err(error) = current.qualify_notification(event) {
+                        notification_failed = true;
+                        return Err(error);
+                    }
+                    if current.has_event_address(&event.id) && event.current_record().is_none() {
+                        notification_failed = true;
+                        anyhow::bail!(
+                            "Current tracked audit event failed to qualify for live publication"
+                        );
+                    }
+                }
                 if let Some(publication) = &current.query_publication {
                     anyhow::ensure!(
                         self.current
@@ -2232,17 +2273,49 @@ impl RuntimeMutation {
                         "Current publication belongs to another baseline"
                     );
                 }
-                // Move only the original qualified record, not the installed
-                // query or its baseline, into the post-commit notification.
-                for event in &mut committed.effects.audit_events {
-                    current.qualify_notification(event)?;
-                }
                 Ok(())
             })();
             if let Err(error) = install {
                 // SQL is acknowledged. Fence this projection, then save Known
                 // responsibility with all other authoritative commit effects.
                 self.current = None;
+                let safety = if foreign_scope {
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                        committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck,
+                    )
+                } else if binding_failed {
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                        committed_publication::CommittedPublicationUnsafeReason::IdentityOrBindingMismatch,
+                    )
+                } else if notification_failed {
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                        committed_publication::CommittedPublicationUnsafeReason::ObligationOrNotificationIntegrity,
+                    )
+                } else if let Some(reason) =
+                    committed_publication::classify_error_unsafe_reason(&error)
+                {
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(reason)
+                } else {
+                    committed_publication::CommittedPublicationDomainSafety::RebuildableFromAuthoritativeFacts
+                };
+                if foreign_scope {
+                    cross_scope_detected = true;
+                }
+                if matches!(
+                    safety,
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(_)
+                ) {
+                    invariant_violated = true;
+                }
+                domain_failures.push(committed_publication::CommittedDomainFailure {
+                    domain: committed_publication::CommittedPublicationDomain::CurrentReadWrites,
+                    safety,
+                    reason_code: committed_publication::classify_domain_reason_code(
+                        committed_publication::CommittedPublicationDomain::CurrentReadWrites,
+                        safety,
+                        Some(&error),
+                    ),
+                });
                 failed_domains.push(DerivedPublicationDomain::Current);
                 projection_error.get_or_insert(error);
             } else {
@@ -2331,6 +2404,13 @@ impl RuntimeMutation {
             || !committed.effects.removed_context_episode_ids.is_empty()
         {
             if let Some(episodes) = self.episodes.as_ref() {
+                let foreign_episode = committed
+                    .effects
+                    .context_episodes
+                    .iter()
+                    .any(|record| record.agent_id != primary_scope.agent_id);
+                let identity_mismatch = !episodes
+                    .belongs_to(&primary_scope.agent_id, primary_scope.identity_incarnation);
                 match episodes.with_committed(
                     self.runtime.inner.identity_incarnation,
                     &committed.effects.context_episodes,
@@ -2339,6 +2419,39 @@ impl RuntimeMutation {
                     Ok(next) => self.episodes = next.map(Arc::new),
                     Err(error) => {
                         self.episodes = None;
+                        let safety = if foreign_episode {
+                            committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                                committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck,
+                            )
+                        } else if identity_mismatch {
+                            committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                                committed_publication::CommittedPublicationUnsafeReason::IdentityOrBindingMismatch,
+                            )
+                        } else if let Some(reason) =
+                            committed_publication::classify_error_unsafe_reason(&error)
+                        {
+                            committed_publication::CommittedPublicationDomainSafety::Unsafe(reason)
+                        } else {
+                            committed_publication::CommittedPublicationDomainSafety::RebuildableFromAuthoritativeFacts
+                        };
+                        if foreign_episode {
+                            cross_scope_detected = true;
+                        }
+                        if matches!(
+                            safety,
+                            committed_publication::CommittedPublicationDomainSafety::Unsafe(_)
+                        ) {
+                            invariant_violated = true;
+                        }
+                        domain_failures.push(committed_publication::CommittedDomainFailure {
+                            domain: committed_publication::CommittedPublicationDomain::Episodes,
+                            safety,
+                            reason_code: committed_publication::classify_domain_reason_code(
+                                committed_publication::CommittedPublicationDomain::Episodes,
+                                safety,
+                                Some(&error),
+                            ),
+                        });
                         failed_domains.push(DerivedPublicationDomain::Episodes);
                         projection_error.get_or_insert(error);
                     }
@@ -2362,24 +2475,71 @@ impl RuntimeMutation {
             invariant_violated = true;
         }
         if let Some(inputs) = self.input_evidence.as_ref() {
-            let next = runtime_input_mandatory_roots(
-                inputs,
-                &committed.effects.input_evidence_delta,
-                &self.candidate.state,
-            )
-            .and_then(|mandatory| {
-                if inputs.can_retain_after(&committed.effects.input_evidence_delta, &mandatory) {
-                    Ok(Some(Arc::clone(inputs)))
-                } else {
-                    inputs
-                        .with_committed(&committed.effects.input_evidence_delta, mandatory)
-                        .map(|next| next.map(Arc::new))
-                }
-            });
+            let delta = &committed.effects.input_evidence_delta;
+            let foreign_input_scope = delta
+                .records
+                .iter()
+                .any(|record| record.locator.scope != primary_scope)
+                || delta
+                    .removals
+                    .iter()
+                    .any(|removal| removal.scope != primary_scope)
+                || delta
+                    .output_recall_invalidation
+                    .as_ref()
+                    .is_some_and(|invalidation| !invalidation.belongs_to(&primary_scope))
+                || delta
+                    .query_advance
+                    .as_ref()
+                    .is_some_and(|advance| advance.scope() != &primary_scope);
+            let resident_scope_mismatch = !inputs.belongs_to(&primary_scope);
+            let next = runtime_input_mandatory_roots(inputs, delta, &self.candidate.state)
+                .and_then(|mandatory| {
+                    if inputs.can_retain_after(delta, &mandatory) {
+                        Ok(Some(Arc::clone(inputs)))
+                    } else {
+                        inputs
+                            .with_committed(delta, mandatory)
+                            .map(|next| next.map(Arc::new))
+                    }
+                });
             match next {
                 Ok(next) => self.input_evidence = next,
                 Err(error) => {
                     self.input_evidence = None;
+                    let safety = if foreign_input_scope {
+                        committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                            committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck,
+                        )
+                    } else if resident_scope_mismatch {
+                        committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                            committed_publication::CommittedPublicationUnsafeReason::IdentityOrBindingMismatch,
+                        )
+                    } else if let Some(reason) =
+                        committed_publication::classify_error_unsafe_reason(&error)
+                    {
+                        committed_publication::CommittedPublicationDomainSafety::Unsafe(reason)
+                    } else {
+                        committed_publication::CommittedPublicationDomainSafety::RebuildableFromAuthoritativeFacts
+                    };
+                    if foreign_input_scope {
+                        cross_scope_detected = true;
+                    }
+                    if matches!(
+                        safety,
+                        committed_publication::CommittedPublicationDomainSafety::Unsafe(_)
+                    ) {
+                        invariant_violated = true;
+                    }
+                    domain_failures.push(committed_publication::CommittedDomainFailure {
+                        domain: committed_publication::CommittedPublicationDomain::InputEvidence,
+                        safety,
+                        reason_code: committed_publication::classify_domain_reason_code(
+                            committed_publication::CommittedPublicationDomain::InputEvidence,
+                            safety,
+                            Some(&error),
+                        ),
+                    });
                     failed_domains.push(DerivedPublicationDomain::InputEvidence);
                     projection_error.get_or_insert(error);
                 }
@@ -2390,6 +2550,16 @@ impl RuntimeMutation {
             match fault {
                 PostCommitProjectionFault::RecoverableInputEvidence => {
                     self.input_evidence = None;
+                    let safety = committed_publication::CommittedPublicationDomainSafety::RebuildableFromAuthoritativeFacts;
+                    domain_failures.push(committed_publication::CommittedDomainFailure {
+                        domain: committed_publication::CommittedPublicationDomain::InputEvidence,
+                        safety,
+                        reason_code: committed_publication::classify_domain_reason_code(
+                            committed_publication::CommittedPublicationDomain::InputEvidence,
+                            safety,
+                            None,
+                        ),
+                    });
                     failed_domains.push(DerivedPublicationDomain::InputEvidence);
                     projection_error.get_or_insert_with(|| {
                         anyhow::anyhow!("injected recoverable input evidence projection fault")
@@ -2397,6 +2567,18 @@ impl RuntimeMutation {
                 }
                 PostCommitProjectionFault::CrossScopeInvariant => {
                     self.input_evidence = None;
+                    let safety = committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                        committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck,
+                    );
+                    domain_failures.push(committed_publication::CommittedDomainFailure {
+                        domain: committed_publication::CommittedPublicationDomain::InputEvidence,
+                        safety,
+                        reason_code: committed_publication::classify_domain_reason_code(
+                            committed_publication::CommittedPublicationDomain::InputEvidence,
+                            safety,
+                            None,
+                        ),
+                    });
                     cross_scope_detected = true;
                     invariant_violated = true;
                     failed_domains.push(DerivedPublicationDomain::InputEvidence);
@@ -2407,6 +2589,15 @@ impl RuntimeMutation {
             }
         }
         if let Some(delta) = &committed.effects.work_delta {
+            let foreign_work_scope = delta.scope != primary_scope
+                || delta.records.iter().any(|record| {
+                    record.scope != primary_scope
+                        || record.record.agent_id() != primary_scope.agent_id
+                });
+            let resident_scope_mismatch = self
+                .work
+                .as_ref()
+                .is_some_and(|work| work.scope() != &primary_scope);
             match self.install_committed_work_delta(
                 delta,
                 committed.effects.work_delta_requires_prepared_domain,
@@ -2414,31 +2605,313 @@ impl RuntimeMutation {
                 Ok(()) => {}
                 Err(error) => {
                     self.work = None;
+                    let safety = if foreign_work_scope {
+                        committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                            committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck,
+                        )
+                    } else if resident_scope_mismatch {
+                        committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                            committed_publication::CommittedPublicationUnsafeReason::IdentityOrBindingMismatch,
+                        )
+                    } else if let Some(reason) =
+                        committed_publication::classify_error_unsafe_reason(&error)
+                    {
+                        committed_publication::CommittedPublicationDomainSafety::Unsafe(reason)
+                    } else {
+                        committed_publication::CommittedPublicationDomainSafety::RebuildableFromAuthoritativeFacts
+                    };
+                    if foreign_work_scope {
+                        cross_scope_detected = true;
+                    }
+                    if matches!(
+                        safety,
+                        committed_publication::CommittedPublicationDomainSafety::Unsafe(_)
+                    ) {
+                        invariant_violated = true;
+                    }
+                    domain_failures.push(committed_publication::CommittedDomainFailure {
+                        domain: committed_publication::CommittedPublicationDomain::Work,
+                        safety,
+                        reason_code: committed_publication::classify_domain_reason_code(
+                            committed_publication::CommittedPublicationDomain::Work,
+                            safety,
+                            Some(&error),
+                        ),
+                    });
                     failed_domains.push(DerivedPublicationDomain::Work);
                     projection_error.get_or_insert(error);
                 }
             }
         }
         if let Some(delta) = &committed.effects.task_delta {
+            let foreign_task_scope = delta.scope != primary_scope
+                || delta
+                    .records
+                    .iter()
+                    .any(|record| record.locator.scope != primary_scope);
+            let resident_scope_mismatch = self
+                .tasks
+                .as_ref()
+                .is_some_and(|tasks| tasks.scope() != &primary_scope);
             if let Err(error) = self.install_committed_task_delta(delta) {
                 self.tasks = None;
+                let safety = if foreign_task_scope {
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                        committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck,
+                    )
+                } else if resident_scope_mismatch {
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                        committed_publication::CommittedPublicationUnsafeReason::IdentityOrBindingMismatch,
+                    )
+                } else if let Some(reason) =
+                    committed_publication::classify_error_unsafe_reason(&error)
+                {
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(reason)
+                } else {
+                    committed_publication::CommittedPublicationDomainSafety::RebuildableFromAuthoritativeFacts
+                };
+                if foreign_task_scope {
+                    cross_scope_detected = true;
+                }
+                if matches!(
+                    safety,
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(_)
+                ) {
+                    invariant_violated = true;
+                }
+                domain_failures.push(committed_publication::CommittedDomainFailure {
+                    domain: committed_publication::CommittedPublicationDomain::Task,
+                    safety,
+                    reason_code: committed_publication::classify_domain_reason_code(
+                        committed_publication::CommittedPublicationDomain::Task,
+                        safety,
+                        Some(&error),
+                    ),
+                });
                 failed_domains.push(DerivedPublicationDomain::Tasks);
                 projection_error.get_or_insert(error);
             }
         }
         if let Some(delta) = &committed.effects.scheduling_delta {
+            let foreign_scheduling_scope = delta.scope != primary_scope
+                || delta
+                    .records
+                    .values()
+                    .any(|record| record.locator.scope != primary_scope);
+            let resident_scope_mismatch = self
+                .scheduling
+                .as_ref()
+                .is_some_and(|scheduling| scheduling.scope() != &primary_scope);
             if let Err(error) = self.install_committed_scheduling_delta(delta) {
                 self.scheduling = None;
+                let safety = if foreign_scheduling_scope {
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                        committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck,
+                    )
+                } else if resident_scope_mismatch {
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                        committed_publication::CommittedPublicationUnsafeReason::IdentityOrBindingMismatch,
+                    )
+                } else if let Some(reason) =
+                    committed_publication::classify_error_unsafe_reason(&error)
+                {
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(reason)
+                } else {
+                    committed_publication::CommittedPublicationDomainSafety::RebuildableFromAuthoritativeFacts
+                };
+                if foreign_scheduling_scope {
+                    cross_scope_detected = true;
+                }
+                if matches!(
+                    safety,
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(_)
+                ) {
+                    invariant_violated = true;
+                }
+                domain_failures.push(committed_publication::CommittedDomainFailure {
+                    domain: committed_publication::CommittedPublicationDomain::Scheduling,
+                    safety,
+                    reason_code: committed_publication::classify_domain_reason_code(
+                        committed_publication::CommittedPublicationDomain::Scheduling,
+                        safety,
+                        Some(&error),
+                    ),
+                });
                 failed_domains.push(DerivedPublicationDomain::Scheduling);
                 projection_error.get_or_insert(error);
             }
         }
+        #[cfg(any(test, feature = "http-test-support"))]
+        {
+            let hook = self
+                .runtime
+                .inner
+                .post_commit_fault_hooks
+                .lock()
+                .unwrap()
+                .on_install
+                .clone();
+            if let Some(hook) = hook {
+                for injected in hook(&primary_scope, &keys[self.primary_index].operation_id) {
+                    match injected {
+                        committed_publication::PostCommitInjectedDomainFault::LocalDomain {
+                            domain,
+                            raw_error_message: _raw_error_message,
+                        } => {
+                            let domain: committed_publication::CommittedPublicationDomain =
+                                domain.into();
+                            self.clear_derived_domain(domain);
+                            if domain
+                                == committed_publication::CommittedPublicationDomain::CurrentReadWrites
+                            {
+                                // Simulate Current failing before event qualification so
+                                // in-place rebuild must re-qualify committed events.
+                                for event in &mut committed.effects.audit_events {
+                                    event.clear_current_record_for_test();
+                                }
+                            }
+                            let safety = if domain.is_rebuildable_domain() {
+                                committed_publication::CommittedPublicationDomainSafety::RebuildableFromAuthoritativeFacts
+                            } else {
+                                committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                                    committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck,
+                                )
+                            };
+                            domain_failures.push(committed_publication::CommittedDomainFailure {
+                                domain,
+                                safety,
+                                reason_code: committed_publication::classify_domain_reason_code(
+                                    domain, safety, None,
+                                ),
+                            });
+                        }
+                        committed_publication::PostCommitInjectedDomainFault::CrossScopeAck {
+                            domain,
+                            raw_error_message: _raw_error_message,
+                        } => {
+                            let domain: committed_publication::CommittedPublicationDomain =
+                                domain.into();
+                            self.clear_derived_domain(domain);
+                            let safety = committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                                committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck,
+                            );
+                            domain_failures.push(committed_publication::CommittedDomainFailure {
+                                domain,
+                                safety,
+                                reason_code: committed_publication::classify_domain_reason_code(
+                                    domain, safety, None,
+                                ),
+                            });
+                        }
+                        committed_publication::PostCommitInjectedDomainFault::UnknownCommitOutcome {
+                            raw_error_message: _raw_error_message,
+                        } => {
+                            commit_certainty =
+                                committed_publication::CommittedPublicationCertainty::Unknown;
+                            self.input_evidence = None;
+                            let safety = committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                                committed_publication::CommittedPublicationUnsafeReason::UnknownCommitOutcome,
+                            );
+                            domain_failures.push(committed_publication::CommittedDomainFailure {
+                                domain:
+                                    committed_publication::CommittedPublicationDomain::InputEvidence,
+                                safety,
+                                reason_code: committed_publication::classify_domain_reason_code(
+                                    committed_publication::CommittedPublicationDomain::InputEvidence,
+                                    safety,
+                                    None,
+                                ),
+                            });
+                        }
+                        committed_publication::PostCommitInjectedDomainFault::SharedStorageError {
+                            raw_error_message: _raw_error_message,
+                        } => {
+                            self.input_evidence = None;
+                            let safety = committed_publication::CommittedPublicationDomainSafety::Unsafe(
+                                committed_publication::CommittedPublicationUnsafeReason::SharedStorageOrSystemError,
+                            );
+                            domain_failures.push(committed_publication::CommittedDomainFailure {
+                                domain:
+                                    committed_publication::CommittedPublicationDomain::InputEvidence,
+                                safety,
+                                reason_code: committed_publication::classify_domain_reason_code(
+                                    committed_publication::CommittedPublicationDomain::InputEvidence,
+                                    safety,
+                                    None,
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let operation_id = primary_operation_id.clone();
+        let has_cross_scope_effects = !committed.effects.related_task_deltas.is_empty()
+            || committed.effects.agent_identities.iter().any(|identity| {
+                identity.agent_id != primary_scope.agent_id
+                    || identity.incarnation != primary_scope.identity_incarnation
+            })
+            || committed
+                .effects
+                .tasks
+                .iter()
+                .any(|task| task.agent_id != primary_scope.agent_id)
+            || committed
+                .effects
+                .agent_state
+                .as_ref()
+                .is_some_and(|state| state.record.id != primary_scope.agent_id);
+        let scope_evidence = committed_publication::CommittedPublicationScopeEvidence {
+            primary_agent_id: primary_scope.agent_id.clone(),
+            primary_incarnation: primary_scope.identity_incarnation,
+            owner_epoch: self.reservations[self.primary_index].owner_epoch(),
+            operation_id: operation_id.clone(),
+            reservation_count: self.reservations.len(),
+            has_cross_scope_effects,
+        };
         let facts = Arc::new(self.facts(committed.effects.as_ref().clone()));
         // Retain all authoritative installation facts before the first await
         // after SQL. Cancellation leaves a known commit for the next owner call.
-        if let Err(error) =
+        if let Err(record_error) =
             self.record_committed_facts(facts.clone(), &committed.effects, &prior_publications)
         {
+            if self.runtime.is_in_startup_bootstrap() {
+                let reason = committed_publication::classify_error_unsafe_reason(&record_error)
+                    .unwrap_or(
+                        committed_publication::CommittedPublicationUnsafeReason::ObligationOrNotificationIntegrity,
+                    );
+                let reason_chain = committed_publication::build_reason_chain(
+                    committed_publication::CommittedPublicationPhase::KnownGroupPublication,
+                    &domain_failures,
+                    committed_publication::CommittedPublicationRebuildOutcome::SkippedUnsafe,
+                    Some(reason),
+                    &["record_committed_facts_failed"],
+                );
+                let typed = committed_publication::CommittedPublicationRequiresPreparation {
+                    commit_certainty,
+                    phase: committed_publication::CommittedPublicationPhase::KnownGroupPublication,
+                    scope: scope_evidence,
+                    failures: domain_failures,
+                    rebuild_attempts: 0,
+                    rebuild_outcome:
+                        committed_publication::CommittedPublicationRebuildOutcome::SkippedUnsafe,
+                    unsafe_reason: Some(reason),
+                    obligations_preserved: false,
+                    reason_chain,
+                };
+                tracing::error!(
+                    agent_id = %primary_scope.agent_id,
+                    incarnation = primary_scope.identity_incarnation,
+                    operation_id = %operation_id,
+                    phase = typed.phase.as_str(),
+                    commit_certainty = typed.commit_certainty.as_str(),
+                    disposition = "hard_failure",
+                    hard_error_reason = reason.as_str(),
+                    reason_chain = ?typed.reason_chain,
+                    "failed to record committed runtime mutation facts"
+                );
+                return Err(anyhow::Error::new(typed));
+            }
             return Err(anyhow::Error::new(StateMutationPostCommitError {
                 commit_certainty: StateMutationCommitCertainty::Committed,
                 phase: StateMutationFailurePhase::CachePublication,
@@ -2451,30 +2924,272 @@ impl RuntimeMutation {
                 delivery_receipt: committed.delivery_receipt.clone(),
                 message: "runtime mutation committed but recovery record installation failed"
                     .into(),
-                source: Some(error),
+                source: Some(record_error),
             }));
         }
-        if let Some(error) = projection_error {
-            // SQL is acknowledged. Keep its exact state, queue and effects in
-            // Known recovery even if a derived domain must be prepared again.
-            failed_domains.sort();
-            failed_domains.dedup();
-            return Err(anyhow::Error::new(StateMutationPostCommitError {
-                commit_certainty: StateMutationCommitCertainty::Committed,
-                phase: StateMutationFailurePhase::DerivedProjection,
-                scope: primary_scope,
-                operation_id: primary_operation_id,
-                recoverable_derived_publication: !invariant_violated
-                    && !cross_scope_detected
-                    && !failed_domains.is_empty(),
-                failed_domains,
-                invariant_violated,
-                cross_scope_detected,
-                delivery_receipt: committed.delivery_receipt.clone(),
-                message: "runtime mutation committed; input publication requires preparation"
-                    .into(),
-                source: Some(error),
-            }));
+        let mut rebuild_attempts_used: u8 = 0;
+        let mut final_rebuild_outcome =
+            committed_publication::CommittedPublicationRebuildOutcome::NotAttempted;
+        if !domain_failures.is_empty() || projection_error.is_some() {
+            let mut unsafe_reason = if commit_certainty
+                != committed_publication::CommittedPublicationCertainty::ConfirmedCommitted
+            {
+                Some(committed_publication::CommittedPublicationUnsafeReason::UnknownCommitOutcome)
+            } else if self.reservations.len() != 1 || self.primary_index != 0 {
+                Some(
+                    committed_publication::CommittedPublicationUnsafeReason::MultiScopeReservationGroup,
+                )
+            } else if has_cross_scope_effects {
+                Some(committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck)
+            } else if self.reservations[self.primary_index].agent_id() != primary_scope.agent_id
+                || self.reservations[self.primary_index].identity_incarnation()
+                    != primary_scope.identity_incarnation
+            {
+                Some(
+                    committed_publication::CommittedPublicationUnsafeReason::IdentityOrBindingMismatch,
+                )
+            } else {
+                domain_failures.iter().find_map(|failure| match failure.safety {
+                    committed_publication::CommittedPublicationDomainSafety::Unsafe(reason) => {
+                        Some(reason)
+                    }
+                    committed_publication::CommittedPublicationDomainSafety::RebuildableFromAuthoritativeFacts => {
+                        if failure.domain.is_rebuildable_domain() {
+                            None
+                        } else {
+                            Some(committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck)
+                        }
+                    }
+                })
+            };
+
+            let mut rebuild_attempts: u8 = 0;
+            let mut rebuild_outcome =
+                committed_publication::CommittedPublicationRebuildOutcome::NotAttempted;
+            let mut failure_phase =
+                committed_publication::CommittedPublicationPhase::DerivedDomainInstall;
+            let mut extra_reason_codes: Vec<&'static str> = Vec::new();
+            let mut rebuilt_in_place = false;
+
+            if self.runtime.is_in_startup_bootstrap() {
+                if unsafe_reason.is_some() {
+                    rebuild_outcome =
+                        committed_publication::CommittedPublicationRebuildOutcome::SkippedUnsafe;
+                } else if !self
+                    .runtime
+                    .try_consume_startup_rebuild_budget(&operation_id)
+                {
+                    rebuild_outcome =
+                        committed_publication::CommittedPublicationRebuildOutcome::SkippedBudgetExhausted;
+                } else {
+                    rebuild_attempts = 1;
+                    failure_phase =
+                        committed_publication::CommittedPublicationPhase::DerivedDomainRebuild;
+                    let failed_set: std::collections::BTreeSet<_> = domain_failures
+                        .iter()
+                        .map(|failure| failure.domain)
+                        .collect();
+                    match self.rebuild_committed_derived_domains_in_place(
+                        &primary_scope,
+                        &operation_id,
+                        &failed_set,
+                        changes_queue,
+                        acknowledged_queue.is_some(),
+                        &mut committed.effects.audit_events,
+                    ) {
+                        Ok(synced_queue_pending) => {
+                            let rebuilt_facts =
+                                Arc::new(self.facts(committed.effects.as_ref().clone()));
+                            let rebuilt_known = KnownCommit::State {
+                                state: rebuilt_facts.state.clone(),
+                                episodes: rebuilt_facts.episodes.clone(),
+                                input_evidence: rebuilt_facts.input_evidence.clone(),
+                                work: rebuilt_facts.work.clone(),
+                                tasks: rebuilt_facts.tasks.clone(),
+                                scheduling: rebuilt_facts.scheduling.clone(),
+                                runtime: Some(rebuilt_facts),
+                            };
+                            match self.reservations[self.primary_index]
+                                .update_rebuilt_known_state(rebuilt_known, synced_queue_pending)
+                            {
+                                Ok(()) => {
+                                    rebuild_outcome = committed_publication::CommittedPublicationRebuildOutcome::Succeeded;
+                                    rebuild_attempts_used = rebuild_attempts;
+                                    final_rebuild_outcome = rebuild_outcome;
+                                    let domains_csv = failed_set
+                                        .iter()
+                                        .map(|d| d.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(",");
+                                    let reason_chain = committed_publication::build_reason_chain(
+                                        failure_phase,
+                                        &domain_failures,
+                                        rebuild_outcome,
+                                        None,
+                                        &[],
+                                    );
+                                    tracing::warn!(
+                                        agent_id = %primary_scope.agent_id,
+                                        incarnation = primary_scope.identity_incarnation,
+                                        operation_id = %operation_id,
+                                        phase = failure_phase.as_str(),
+                                        domains = %domains_csv,
+                                        commit_certainty = commit_certainty.as_str(),
+                                        rebuild_attempts,
+                                        rebuild_outcome = rebuild_outcome.as_str(),
+                                        disposition = "rebuilt_in_place",
+                                        reason_chain = ?reason_chain,
+                                        "rebuilt committed derived domains in place during startup recovery"
+                                    );
+                                    rebuilt_in_place = true;
+                                }
+                                Err(owner_error) => {
+                                    let err = anyhow::Error::new(owner_error);
+                                    unsafe_reason = committed_publication::classify_error_unsafe_reason(
+                                        &err,
+                                    )
+                                    .or(Some(
+                                        committed_publication::CommittedPublicationUnsafeReason::IdentityOrBindingMismatch,
+                                    ));
+                                    rebuild_outcome = committed_publication::CommittedPublicationRebuildOutcome::Failed;
+                                    extra_reason_codes.push("known_commit_update_failed");
+                                }
+                            }
+                        }
+                        Err(rebuild_error) => {
+                            rebuild_outcome =
+                                committed_publication::CommittedPublicationRebuildOutcome::Failed;
+                            if let Some(reason) =
+                                committed_publication::classify_error_unsafe_reason(&rebuild_error)
+                            {
+                                unsafe_reason = Some(reason);
+                                extra_reason_codes.push(reason.as_str());
+                            } else {
+                                extra_reason_codes.push("derived_domain_rebuild_local_failed");
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !rebuilt_in_place {
+                if self.runtime.is_in_startup_bootstrap() {
+                    let reason_chain = committed_publication::build_reason_chain(
+                        failure_phase,
+                        &domain_failures,
+                        rebuild_outcome,
+                        unsafe_reason,
+                        &extra_reason_codes,
+                    );
+                    let typed_error =
+                        committed_publication::CommittedPublicationRequiresPreparation {
+                            commit_certainty,
+                            phase: failure_phase,
+                            scope: scope_evidence,
+                            failures: domain_failures,
+                            rebuild_attempts,
+                            rebuild_outcome,
+                            unsafe_reason,
+                            obligations_preserved: true,
+                            reason_chain,
+                        };
+                    let domains_csv = typed_error.domains_csv();
+                    let disposition = if typed_error.is_post_commit_quarantine_eligible(
+                        &primary_scope.agent_id,
+                        primary_scope.identity_incarnation,
+                    ) {
+                        "post_commit_quarantine_eligible"
+                    } else {
+                        "hard_failure"
+                    };
+                    tracing::warn!(
+                        agent_id = %primary_scope.agent_id,
+                        incarnation = primary_scope.identity_incarnation,
+                        operation_id = %operation_id,
+                        phase = typed_error.phase.as_str(),
+                        domains = %domains_csv,
+                        commit_certainty = typed_error.commit_certainty.as_str(),
+                        rebuild_attempts = typed_error.rebuild_attempts,
+                        rebuild_outcome = typed_error.rebuild_outcome.as_str(),
+                        disposition,
+                        hard_error_reason = typed_error.unsafe_reason.map(|r| r.as_str()).unwrap_or("none"),
+                        reason_chain = ?typed_error.reason_chain,
+                        "committed runtime mutation requires derived-domain preparation"
+                    );
+                    // SQL is acknowledged. Keep its exact state, queue and effects in
+                    // Known recovery even if a derived domain must be prepared again.
+                    return Err(anyhow::Error::new(typed_error));
+                }
+                // SQL is acknowledged. Keep its exact state, queue and effects in
+                // Known recovery even if a derived domain must be prepared again.
+                if failed_domains.is_empty() {
+                    for failure in &domain_failures {
+                        failed_domains.push(match failure.domain {
+                            committed_publication::CommittedPublicationDomain::CurrentReadWrites
+                            | committed_publication::CommittedPublicationDomain::SchedulerEvents => {
+                                DerivedPublicationDomain::Current
+                            }
+                            committed_publication::CommittedPublicationDomain::Episodes => {
+                                DerivedPublicationDomain::Episodes
+                            }
+                            committed_publication::CommittedPublicationDomain::InputEvidence => {
+                                DerivedPublicationDomain::InputEvidence
+                            }
+                            committed_publication::CommittedPublicationDomain::Work => {
+                                DerivedPublicationDomain::Work
+                            }
+                            committed_publication::CommittedPublicationDomain::Task => {
+                                DerivedPublicationDomain::Tasks
+                            }
+                            committed_publication::CommittedPublicationDomain::Scheduling => {
+                                DerivedPublicationDomain::Scheduling
+                            }
+                        });
+                    }
+                }
+                failed_domains.sort();
+                failed_domains.dedup();
+                let non_bootstrap_commit_certainty = match commit_certainty {
+                    committed_publication::CommittedPublicationCertainty::ConfirmedCommitted => {
+                        StateMutationCommitCertainty::Committed
+                    }
+                    committed_publication::CommittedPublicationCertainty::Unknown => {
+                        StateMutationCommitCertainty::Unknown
+                    }
+                };
+                if unsafe_reason.is_some() {
+                    invariant_violated = true;
+                }
+                if has_cross_scope_effects
+                    || matches!(
+                        unsafe_reason,
+                        Some(
+                            committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck
+                        )
+                    )
+                {
+                    cross_scope_detected = true;
+                    invariant_violated = true;
+                }
+                return Err(anyhow::Error::new(StateMutationPostCommitError {
+                    commit_certainty: non_bootstrap_commit_certainty,
+                    phase: StateMutationFailurePhase::DerivedProjection,
+                    scope: primary_scope,
+                    operation_id: primary_operation_id,
+                    recoverable_derived_publication: non_bootstrap_commit_certainty
+                        == StateMutationCommitCertainty::Committed
+                        && !invariant_violated
+                        && !cross_scope_detected
+                        && !failed_domains.is_empty(),
+                    failed_domains,
+                    invariant_violated,
+                    cross_scope_detected,
+                    delivery_receipt: committed.delivery_receipt.clone(),
+                    message: "runtime mutation committed; input publication requires preparation"
+                        .into(),
+                    source: projection_error,
+                }));
+            }
         }
         if committed.effects.fault == Some(TransitionFaultPoint::BeforeCacheUpdate) {
             return Err(anyhow::Error::new(StateMutationPostCommitError {
@@ -2493,7 +3208,45 @@ impl RuntimeMutation {
                 source: None,
             }));
         }
-        if let Err(error) = self.runtime.install_known_group(&self.reservations).await {
+        if let Err(install_error) = self.runtime.install_known_group(&self.reservations).await {
+            if self.runtime.is_in_startup_bootstrap() {
+                let reason = committed_publication::classify_error_unsafe_reason(&install_error)
+                    .unwrap_or(
+                        committed_publication::CommittedPublicationUnsafeReason::ObligationOrNotificationIntegrity,
+                    );
+                let reason_chain = committed_publication::build_reason_chain(
+                    committed_publication::CommittedPublicationPhase::KnownGroupPublication,
+                    &domain_failures,
+                    final_rebuild_outcome,
+                    Some(reason),
+                    &["install_known_group_failed"],
+                );
+                let typed = committed_publication::CommittedPublicationRequiresPreparation {
+                    commit_certainty,
+                    phase: committed_publication::CommittedPublicationPhase::KnownGroupPublication,
+                    scope: scope_evidence,
+                    failures: domain_failures,
+                    rebuild_attempts: rebuild_attempts_used,
+                    rebuild_outcome: final_rebuild_outcome,
+                    unsafe_reason: Some(reason),
+                    obligations_preserved: true,
+                    reason_chain,
+                };
+                tracing::error!(
+                    agent_id = %primary_scope.agent_id,
+                    incarnation = primary_scope.identity_incarnation,
+                    operation_id = %operation_id,
+                    phase = typed.phase.as_str(),
+                    commit_certainty = typed.commit_certainty.as_str(),
+                    rebuild_attempts = typed.rebuild_attempts,
+                    rebuild_outcome = typed.rebuild_outcome.as_str(),
+                    disposition = "hard_failure",
+                    hard_error_reason = reason.as_str(),
+                    reason_chain = ?typed.reason_chain,
+                    "failed to install known committed mutation group during startup"
+                );
+                return Err(anyhow::Error::new(typed));
+            }
             return Err(anyhow::Error::new(StateMutationPostCommitError {
                 commit_certainty: StateMutationCommitCertainty::Committed,
                 phase: StateMutationFailurePhase::CachePublication,
@@ -2505,13 +3258,54 @@ impl RuntimeMutation {
                 cross_scope_detected: false,
                 delivery_receipt: committed.delivery_receipt.clone(),
                 message: "runtime mutation committed but cache installation failed".into(),
-                source: Some(error),
+                source: Some(install_error),
             }));
         }
         let observations = match MutationReservation::publish_all_known(&mut self.reservations) {
             Ok(observations) => observations,
-            Err(error) => {
-                let recoverable = matches!(error, mutation_owner::MutationOwnerError::Replaced);
+            Err(publish_error) => {
+                let recoverable =
+                    matches!(publish_error, mutation_owner::MutationOwnerError::Replaced);
+                let publish_error = anyhow::Error::new(publish_error);
+                if self.runtime.is_in_startup_bootstrap() {
+                    let reason = committed_publication::classify_error_unsafe_reason(&publish_error)
+                        .unwrap_or(
+                            committed_publication::CommittedPublicationUnsafeReason::IdentityOrBindingMismatch,
+                        );
+                    let reason_chain = committed_publication::build_reason_chain(
+                        committed_publication::CommittedPublicationPhase::KnownGroupPublication,
+                        &domain_failures,
+                        final_rebuild_outcome,
+                        Some(reason),
+                        &["publish_all_known_failed"],
+                    );
+                    let typed = committed_publication::CommittedPublicationRequiresPreparation {
+                        commit_certainty,
+                        phase:
+                            committed_publication::CommittedPublicationPhase::KnownGroupPublication,
+                        scope: scope_evidence,
+                        failures: domain_failures,
+                        rebuild_attempts: rebuild_attempts_used,
+                        rebuild_outcome: final_rebuild_outcome,
+                        unsafe_reason: Some(reason),
+                        obligations_preserved: true,
+                        reason_chain,
+                    };
+                    tracing::error!(
+                        agent_id = %primary_scope.agent_id,
+                        incarnation = primary_scope.identity_incarnation,
+                        operation_id = %operation_id,
+                        phase = typed.phase.as_str(),
+                        commit_certainty = typed.commit_certainty.as_str(),
+                        rebuild_attempts = typed.rebuild_attempts,
+                        rebuild_outcome = typed.rebuild_outcome.as_str(),
+                        disposition = "hard_failure",
+                        hard_error_reason = reason.as_str(),
+                        reason_chain = ?typed.reason_chain,
+                        "failed to publish known committed mutation group during startup"
+                    );
+                    return Err(anyhow::Error::new(typed));
+                }
                 return Err(anyhow::Error::new(StateMutationPostCommitError {
                     commit_certainty: StateMutationCommitCertainty::Committed,
                     phase: StateMutationFailurePhase::CachePublication,
@@ -2523,7 +3317,7 @@ impl RuntimeMutation {
                     cross_scope_detected: false,
                     delivery_receipt: committed.delivery_receipt.clone(),
                     message: "runtime mutation committed but publication failed".into(),
-                    source: Some(error.into()),
+                    source: Some(publish_error),
                 }));
             }
         };
@@ -2549,6 +3343,445 @@ impl RuntimeMutation {
         }
         self.measurement_started = crate::diagnostics::io_probe::start_timer();
         Ok(committed)
+    }
+
+    #[cfg(any(test, feature = "http-test-support"))]
+    fn clear_derived_domain(&mut self, domain: committed_publication::CommittedPublicationDomain) {
+        match domain {
+            committed_publication::CommittedPublicationDomain::SchedulerEvents => {
+                self.scheduler_events = None;
+            }
+            committed_publication::CommittedPublicationDomain::CurrentReadWrites => {
+                self.current = None;
+            }
+            committed_publication::CommittedPublicationDomain::Episodes => {
+                self.episodes = None;
+            }
+            committed_publication::CommittedPublicationDomain::InputEvidence => {
+                self.input_evidence = None;
+            }
+            committed_publication::CommittedPublicationDomain::Work => {
+                self.work = None;
+            }
+            committed_publication::CommittedPublicationDomain::Task => {
+                self.tasks = None;
+            }
+            committed_publication::CommittedPublicationDomain::Scheduling => {
+                self.scheduling = None;
+            }
+        }
+    }
+
+    /// Rebuild only the failed derived domains in place from authoritative
+    /// SQLite facts within one read view, verifying identity, canonical state,
+    /// and scope consistency without replaying SQL or business commands (#5593).
+    /// Returns `Ok(true)` if `self.candidate.state.pending` was synchronized
+    /// from authoritative `queue_posture` after a queue-changing commit whose
+    /// `CurrentReadWrites` failed before supplying `acknowledged_queue`.
+    fn rebuild_committed_derived_domains_in_place(
+        &mut self,
+        scope: &super::resident_input_evidence::InputEvidenceScope,
+        operation_id: &str,
+        failed_domains: &std::collections::BTreeSet<
+            committed_publication::CommittedPublicationDomain,
+        >,
+        changes_queue: bool,
+        acknowledged_queue_present: bool,
+        committed_audit_events: &mut [crate::runtime_db::transitions::AuditEventAck],
+    ) -> Result<bool> {
+        use committed_publication::CommittedPublicationDomain as Domain;
+        let _ = operation_id;
+        if failed_domains
+            .iter()
+            .any(|domain| !domain.is_rebuildable_domain())
+        {
+            return Err(committed_publication::CommittedRebuildStateMismatch.into());
+        }
+        let need_input_or_episodes = failed_domains.contains(&Domain::InputEvidence)
+            || failed_domains.contains(&Domain::Episodes)
+            || failed_domains.contains(&Domain::CurrentReadWrites);
+        let need_current = failed_domains.contains(&Domain::CurrentReadWrites);
+        let need_work = failed_domains.contains(&Domain::Work);
+        let need_task = failed_domains.contains(&Domain::Task);
+        let need_scheduling = failed_domains.contains(&Domain::Scheduling);
+
+        let budget = self.runtime.inner.input_evidence_budget.clone();
+        let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
+        let scheduling_capture = super::resident_scheduling::SchedulingCaptureRequest::current();
+
+        let (input_request, recent_episode_limit, current_roles) = if need_input_or_episodes {
+            let version = self.runtime.inner.config_snapshot.load_full();
+            let config = if version.provider_reconfig.is_some() {
+                version.model_catalog.resolved_context_config(
+                    &version.base_context_config,
+                    self.candidate.state.model_override.as_ref(),
+                )
+            } else {
+                version.base_context_config.clone()
+            };
+            let model = version
+                .model_catalog
+                .effective_model(self.candidate.state.model_override.as_ref());
+            let history =
+                super::turn::context_history_preparation(&self.candidate.state.id, &model);
+            let (roots, req_records, req_bytes) = self.context_input_evidence_policy()?;
+            let mut request = super::context_capture::context_input_evidence_request(
+                &self.candidate.state,
+                None,
+                &config,
+                history,
+                roots,
+                req_records,
+                req_bytes,
+            )?;
+            super::scheduler::include_scheduler_brief_window(&mut request.windows);
+            let input_roles = self.owner_input_query_roles()?;
+            if request.query.is_some()
+                || input_roles.selection
+                    != super::resident_input_evidence::InputQuerySelection::default()
+            {
+                let query = request.query.get_or_insert_with(|| {
+                    super::resident_input_evidence::InputQueryRead {
+                        selection: Default::default(),
+                        ledger: budget.clone(),
+                    }
+                });
+                for key in &input_roles.selection.required_keys {
+                    query.selection.required_keys.insert(key.clone());
+                }
+                if let Some(after) = input_roles.selection.birth_after {
+                    query.selection.birth_after = Some(
+                        query
+                            .selection
+                            .birth_after
+                            .map_or(after, |old| old.min(after)),
+                    );
+                }
+            }
+            use super::resident_input_evidence::InputEvidenceFamily as Family;
+            if let Some(turn) = &self.candidate.state.current_turn_id {
+                request.insert_admitted_root(Family::Turn, turn)?;
+            }
+            if let Some(binding) = &self.candidate.state.current_execution_binding {
+                request.insert_admitted_root(Family::Message, &binding.source_message_id)?;
+                request.insert_admitted_root(Family::Turn, &binding.turn_id)?;
+                if let Some(attempt) = &binding.activation_id {
+                    request.insert_admitted_root(Family::Attempt, attempt)?;
+                }
+                if let Some(work) = &binding.work_item_id {
+                    request.insert_admitted_root(Family::WorkExecution, work)?;
+                }
+            }
+            let current_roles = self.runtime.inner.current_queries.snapshot(
+                scope,
+                self.reservations[self.primary_index].owner_epoch(),
+                None,
+                &budget,
+            )?;
+            (
+                Some(request),
+                config.recent_episode_candidates,
+                Some(current_roles),
+            )
+        } else {
+            (None, 0, None)
+        };
+
+        let work_request = need_work
+            .then(|| self.owner_work_load_request())
+            .transpose()?;
+        let task_request = need_task
+            .then(|| self.owner_task_load_request().map(|(req, _material)| req))
+            .transpose()?;
+        let scheduling_request = (need_scheduling && !need_input_or_episodes).then(|| {
+            crate::runtime_db::scheduling_snapshot::SchedulingDomainLoadRequest {
+                capture: scheduling_capture.clone(),
+                record_limit,
+                byte_limit,
+            }
+        });
+
+        let candidate_state = &self.candidate.state;
+        let sync_pending = changes_queue && !acknowledged_queue_present;
+        let (
+            rebuilt_input,
+            rebuilt_current,
+            rebuilt_work,
+            rebuilt_task,
+            rebuilt_scheduling,
+            authoritative_queue_posture,
+        ) = self.runtime.inner.runtime_db.read_for_preparation(|tx| {
+            let durable =
+                crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &scope.agent_id)
+                    .scope_facts()?;
+            let Some(identity) = durable.identity.as_ref() else {
+                return Err(RuntimeMutationIdentityRetired {
+                    agent_id: scope.agent_id.clone(),
+                    expected_incarnation: scope.identity_incarnation,
+                    actual_incarnation: 0,
+                    status: crate::types::AgentRegistryStatus::Deleted,
+                }
+                .into());
+            };
+            if identity.agent_id != scope.agent_id
+                || identity.incarnation != scope.identity_incarnation
+                || identity.status != crate::types::AgentRegistryStatus::Active
+            {
+                return Err(RuntimeMutationIdentityRetired {
+                    agent_id: scope.agent_id.clone(),
+                    expected_incarnation: scope.identity_incarnation,
+                    actual_incarnation: identity.incarnation,
+                    status: identity.status.clone(),
+                }
+                .into());
+            }
+            let durable_state = durable
+                .state
+                .as_ref()
+                .ok_or(committed_publication::CommittedRebuildStateMismatch)?;
+            if durable.control_revision.is_none() {
+                return Err(committed_publication::CommittedRebuildStateMismatch.into());
+            }
+            let queue_posture =
+                crate::runtime_db::current_query::queue_posture_tx(tx, &scope.agent_id)?;
+            let state_matches = if sync_pending {
+                let mut expected = candidate_state.clone();
+                expected.pending = queue_posture.pending;
+                durable_state.as_ref() == &expected
+            } else {
+                durable_state.as_ref() == candidate_state
+            };
+            if !state_matches {
+                return Err(committed_publication::CommittedRebuildStateMismatch.into());
+            }
+
+            #[cfg(any(test, feature = "http-test-support"))]
+            {
+                let hook = self
+                    .runtime
+                    .inner
+                    .post_commit_fault_hooks
+                    .lock()
+                    .unwrap()
+                    .on_rebuild
+                    .clone();
+                if let Some(hook) = hook {
+                    match hook(scope, operation_id, 1) {
+                        committed_publication::PostCommitInjectedRebuildFault::AllowRebuild => {}
+                        committed_publication::PostCommitInjectedRebuildFault::LocalRebuildFailure {
+                            raw_error_message,
+                        } => {
+                            return Err(anyhow::anyhow!("{raw_error_message}"));
+                        }
+                        committed_publication::PostCommitInjectedRebuildFault::SharedStorageFailure {
+                            raw_error_message,
+                        } => {
+                            return Err(anyhow::Error::new(rusqlite::Error::SqliteFailure(
+                                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                                Some(raw_error_message),
+                            )));
+                        }
+                        committed_publication::PostCommitInjectedRebuildFault::IdentityMismatchFailure {
+                            raw_error_message,
+                        } => {
+                            return Err(anyhow::Error::new(RuntimeMutationIdentityRetired {
+                                agent_id: scope.agent_id.clone(),
+                                expected_incarnation: scope.identity_incarnation,
+                                actual_incarnation: scope.identity_incarnation + 1,
+                                status: crate::types::AgentRegistryStatus::Active,
+                            })
+                            .context(raw_error_message));
+                        }
+                    }
+                }
+            }
+
+            let rebuilt_input = if let Some(request) = input_request.as_ref() {
+                let prepared =
+                    crate::runtime_db::input_preparation::load_input_with_scheduling_tx(
+                        tx,
+                        scope,
+                        durable_state.as_ref(),
+                        request,
+                        recent_episode_limit,
+                        &budget,
+                        &scheduling_capture,
+                        super::versioned_domain::ScopeLiveness::ActiveOnly,
+                    )?;
+                if prepared.facts.identity != durable.identity
+                    || prepared.facts.state != durable.state
+                    || prepared.facts.control_revision != durable.control_revision
+                {
+                    return Err(committed_publication::CommittedRebuildStateMismatch.into());
+                }
+                Some(prepared)
+            } else {
+                None
+            };
+
+            let rebuilt_current = if let (Some(request), Some(roles)) =
+                (input_request.as_ref(), current_roles.as_ref())
+            {
+                if need_current || roles.has_live_roles() {
+                    let query = crate::runtime_db::current_query::prepare(
+                        tx,
+                        scope,
+                        Some(roles.selection()),
+                        &budget,
+                        (request.byte_limit, request.record_limit),
+                    )?;
+                    Some(Arc::new(
+                        crate::runtime_db::current_read_writes::CommittedCurrentWrites::prepared_query(
+                            query,
+                        ),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if need_current {
+                for event in committed_audit_events.iter_mut() {
+                    if let Err(err) = crate::runtime_db::current_read_writes::CommittedCurrentWrites::qualify_committed_event_from_tx(
+                        tx,
+                        scope,
+                        &budget,
+                        event,
+                    ) {
+                        if committed_publication::classify_error_unsafe_reason(&err).is_some() {
+                            return Err(err);
+                        }
+                        return Err(
+                            committed_publication::CommittedNotificationQualificationMismatch
+                                .into(),
+                        );
+                    }
+                }
+            }
+
+            let rebuilt_work = if let Some(request) = work_request.as_ref() {
+                let prepared = crate::runtime_db::work_snapshot::load_work_domain_snapshot_tx(
+                    tx, scope, request,
+                )?
+                .require_current()?;
+                if prepared.facts.identity != durable.identity
+                    || prepared.facts.state != durable.state
+                    || prepared.facts.control_revision != durable.control_revision
+                {
+                    return Err(committed_publication::CommittedRebuildStateMismatch.into());
+                }
+                Some(prepared.resident.with_budget(budget.clone())?)
+            } else {
+                None
+            };
+
+            let rebuilt_task = if let Some(request) = task_request.as_ref() {
+                let prepared = crate::runtime_db::task_snapshot::load_task_domain_snapshot_tx(
+                    tx, scope, request,
+                )?
+                .require_current()?;
+                if prepared.facts.identity != durable.identity
+                    || prepared.facts.state != durable.state
+                    || prepared.facts.control_revision != durable.control_revision
+                {
+                    return Err(committed_publication::CommittedRebuildStateMismatch.into());
+                }
+                Some(prepared.resident.with_budget(budget.clone())?)
+            } else {
+                None
+            };
+
+            let rebuilt_scheduling = if let Some(request) = scheduling_request.as_ref() {
+                let prepared =
+                    crate::runtime_db::scheduling_snapshot::load_scheduling_domain_snapshot_tx(
+                        tx, scope, request, &budget,
+                    )?
+                    .require_current()?;
+                if prepared.facts.identity != durable.identity
+                    || prepared.facts.state != durable.state
+                    || prepared.facts.control_revision != durable.control_revision
+                {
+                    return Err(committed_publication::CommittedRebuildStateMismatch.into());
+                }
+                Some(prepared.resident)
+            } else {
+                None
+            };
+
+            Ok((
+                rebuilt_input,
+                rebuilt_current,
+                rebuilt_work,
+                rebuilt_task,
+                rebuilt_scheduling,
+                queue_posture,
+            ))
+        })?;
+
+        if let Some(prepared) = rebuilt_input {
+            let inputs = Arc::new(prepared.inputs.with_budget(budget.clone())?);
+            let mut queue = prepared
+                .queue
+                .ok_or(committed_publication::CommittedRebuildStateMismatch)?;
+            queue.retain_resident_envelopes(&self.candidate.queue);
+            self.episodes = Some(Arc::new(prepared.episodes));
+            self.input_evidence = Some(inputs);
+            self.scheduling = Some(prepared.scheduling);
+            self.queue_posture = Some(prepared.queue_posture);
+            if sync_pending {
+                self.candidate.state.pending = authoritative_queue_posture.pending;
+                self.candidate.queue = queue;
+            }
+        }
+        if let Some(current) = rebuilt_current {
+            self.current = Some(current);
+        }
+        if let Some(work) = rebuilt_work {
+            self.work = Some(Arc::new(work));
+        }
+        if let Some(tasks) = rebuilt_task {
+            self.tasks = Some(Arc::new(tasks));
+        }
+        if let Some(scheduling) = rebuilt_scheduling {
+            self.scheduling = Some(Arc::new(scheduling));
+        }
+
+        // Verify every rebuilt domain matches the committed `(agent_id, incarnation)`.
+        for domain in failed_domains {
+            let valid = match domain {
+                Domain::InputEvidence => self
+                    .input_evidence
+                    .as_ref()
+                    .is_some_and(|inputs| inputs.belongs_to(scope)),
+                Domain::Episodes => self.episodes.as_ref().is_some_and(|episodes| {
+                    episodes.belongs_to(&scope.agent_id, scope.identity_incarnation)
+                }),
+                Domain::Work => self.work.as_ref().is_some_and(|work| work.scope() == scope),
+                Domain::Task => self
+                    .tasks
+                    .as_ref()
+                    .is_some_and(|tasks| tasks.scope() == scope),
+                Domain::Scheduling => self
+                    .scheduling
+                    .as_ref()
+                    .is_some_and(|scheduling| scheduling.scope() == scope),
+                Domain::CurrentReadWrites => {
+                    self.current
+                        .as_ref()
+                        .is_none_or(|current| !current.has_foreign_scope(scope))
+                        && committed_audit_events
+                            .iter()
+                            .all(|event| event.current_record().is_some())
+                }
+                Domain::SchedulerEvents => false,
+            };
+            if !valid {
+                return Err(committed_publication::CommittedRebuildStateMismatch.into());
+            }
+        }
+        Ok(sync_pending)
     }
 
     pub(in crate::runtime) fn capture_published_root(
@@ -3377,7 +4610,8 @@ impl RuntimeHandle {
         tasks.resource_refresh.retain(|task| !task.is_finished());
         // Registration and closing share one gate. Shutdown cannot miss a task
         // spawned immediately after taking the previous handles to drain.
-        let task = tokio::spawn(mutation);
+        use tracing::instrument::WithSubscriber;
+        let task = tokio::spawn(mutation.with_current_subscriber());
         if resource_refresh {
             tasks.resource_refresh.push(task.abort_handle());
         }
@@ -3417,7 +4651,10 @@ impl RuntimeHandle {
             return Ok(false);
         }
         tasks.handles.retain(|task| !task.is_finished());
-        tasks.handles.push(tokio::spawn(mutation));
+        use tracing::instrument::WithSubscriber;
+        tasks
+            .handles
+            .push(tokio::spawn(mutation.with_current_subscriber()));
         Ok(true)
     }
 

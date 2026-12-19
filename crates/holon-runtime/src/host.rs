@@ -521,6 +521,15 @@ pub(crate) struct HostInner {
         feature = "http-test-support"
     ))]
     test_constructor_outcomes: Mutex<BTreeMap<String, anyhow::Error>>,
+    #[cfg(any(test, feature = "http-test-support"))]
+    post_commit_fault_hooks: Mutex<
+        BTreeMap<
+            String,
+            crate::runtime::state_mutation::committed_publication::PostCommitFaultHooks,
+        >,
+    >,
+    #[cfg(any(test, feature = "http-test-support"))]
+    post_commit_quarantine_fencing_faults: Mutex<BTreeMap<String, String>>,
     bootstrap_provider_active: AtomicBool,
     bootstrap_ready_notify: Notify,
     runtimes: RwLock<HostRuntimeRegistry>,
@@ -1392,6 +1401,45 @@ impl RuntimeHost {
             }
             None => {
                 hooks.remove(agent_id);
+            }
+        }
+    }
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl RuntimeHost {
+    pub fn set_post_commit_fault_hooks_for_test(
+        &self,
+        agent_id: &str,
+        hooks: Option<crate::runtime::state_mutation::committed_publication::PostCommitFaultHooks>,
+    ) {
+        let mut map = self.inner.post_commit_fault_hooks.lock().unwrap();
+        match hooks {
+            Some(hooks) => {
+                map.insert(agent_id.to_owned(), hooks);
+            }
+            None => {
+                map.remove(agent_id);
+            }
+        }
+    }
+
+    pub fn set_post_commit_quarantine_fencing_fault_for_test(
+        &self,
+        agent_id: &str,
+        reason: Option<String>,
+    ) {
+        let mut map = self
+            .inner
+            .post_commit_quarantine_fencing_faults
+            .lock()
+            .unwrap();
+        match reason {
+            Some(reason) => {
+                map.insert(agent_id.to_owned(), reason);
+            }
+            None => {
+                map.remove(agent_id);
             }
         }
     }
