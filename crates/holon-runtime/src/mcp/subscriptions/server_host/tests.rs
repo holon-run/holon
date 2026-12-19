@@ -56,19 +56,19 @@ const EVENTS_EXTENSION: &str = "io.modelcontextprotocol/events";
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-enum FakeStreamFrame {
+pub(super) enum FakeStreamFrame {
     Msg(EventStreamMessage),
     Err(StreamReadError),
     Eof,
 }
 
 #[derive(Debug, Clone)]
-struct OpenedStreamRecord {
-    conn_id: usize,
-    stream_id: usize,
-    name: String,
-    arguments: Map<String, Value>,
-    cursor: Option<String>,
+pub(super) struct OpenedStreamRecord {
+    pub(super) conn_id: usize,
+    pub(super) stream_id: usize,
+    pub(super) name: String,
+    pub(super) arguments: Map<String, Value>,
+    pub(super) cursor: Option<String>,
 }
 
 struct FakeStreamControl {
@@ -91,17 +91,17 @@ struct PollBarrier {
     armed: AtomicBool,
 }
 
-struct FakeServerState {
-    descriptors: Vec<EventDescriptor>,
-    events_capable: bool,
-    connect_delay: Duration,
-    connect_count: usize,
-    close_count: usize,
-    next_stream_id: usize,
-    opened_streams: Vec<OpenedStreamRecord>,
+pub(super) struct FakeServerState {
+    pub(super) descriptors: Vec<EventDescriptor>,
+    pub(super) events_capable: bool,
+    pub(super) connect_delay: Duration,
+    pub(super) connect_count: usize,
+    pub(super) close_count: usize,
+    pub(super) next_stream_id: usize,
+    pub(super) opened_streams: Vec<OpenedStreamRecord>,
     stream_controls: HashMap<usize, FakeStreamControl>,
     /// Optional per-call `open_stream` override errors (FIFO).
-    next_open_errors: VecDeque<EventTransportError>,
+    pub(super) next_open_errors: VecDeque<EventTransportError>,
     /// Recorded `events/poll` calls.
     poll_calls: Vec<RecordedPollCall>,
     /// Scripted `events/poll` responses (FIFO); falls back to a default page if empty.
@@ -113,7 +113,7 @@ struct FakeServerState {
 }
 
 impl FakeServerState {
-    fn new(descriptors: Vec<EventDescriptor>) -> Arc<Mutex<Self>> {
+    pub(super) fn new(descriptors: Vec<EventDescriptor>) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             descriptors,
             events_capable: true,
@@ -132,12 +132,12 @@ impl FakeServerState {
     }
 }
 
-struct FakeMultiplexedFactory {
+pub(super) struct FakeMultiplexedFactory {
     state: Arc<Mutex<FakeServerState>>,
 }
 
 impl FakeMultiplexedFactory {
-    fn new(state: Arc<Mutex<FakeServerState>>) -> Arc<Self> {
+    pub(super) fn new(state: Arc<Mutex<FakeServerState>>) -> Arc<Self> {
         Arc::new(Self { state })
     }
 }
@@ -311,7 +311,7 @@ impl EventStreamReader for FakeEventStreamReader {
     }
 }
 
-fn descriptor(name: &str, delivery: &[&str], meta: Option<Value>) -> EventDescriptor {
+pub(super) fn descriptor(name: &str, delivery: &[&str], meta: Option<Value>) -> EventDescriptor {
     serde_json::from_value(json!({
         "name": name,
         "delivery": delivery,
@@ -320,7 +320,7 @@ fn descriptor(name: &str, delivery: &[&str], meta: Option<Value>) -> EventDescri
     .unwrap()
 }
 
-fn make_event(event_id: &str, name: &str, cursor: Option<&str>) -> EventItem {
+pub(super) fn make_event(event_id: &str, name: &str, cursor: Option<&str>) -> EventItem {
     serde_json::from_value(json!({
         "eventId": event_id,
         "name": name,
@@ -340,6 +340,7 @@ pub(super) fn fast_tuning(queue_capacity: usize) -> ServerHostTuning {
         auth_recheck_interval: Duration::from_millis(40),
         isolation_context: DEFAULT_ISOLATION_CONTEXT.to_owned(),
         delivery_hook: None,
+        ..ServerHostTuning::default()
     }
 }
 
@@ -471,7 +472,11 @@ where
     }
 }
 
-fn send_frame(state: &Arc<Mutex<FakeServerState>>, stream_id: usize, frame: FakeStreamFrame) {
+pub(super) fn send_frame(
+    state: &Arc<Mutex<FakeServerState>>,
+    stream_id: usize,
+    frame: FakeStreamFrame,
+) {
     let guard = state.lock().unwrap();
     let ctrl = guard
         .stream_controls
@@ -2165,6 +2170,7 @@ async fn non_replayable_disconnect_and_cursor_expired_report_gap_without_resetti
         .next_open_errors
         .push_back(EventTransportError::CursorExpired {
             summary: "cursor out of replay window".to_owned(),
+            termination: None,
         });
     let b_expired = insert_persisted_binding(
         &host,
@@ -2728,8 +2734,8 @@ fn exclusive_sources_cannot_bypass_into_hosted_push_worker() {
         filters: None,
         exclusive: None,
     };
-    let err =
-        verify_hosted_descriptor(&discovery, &[excl_desc], &generic_inst, &sub_cfg).unwrap_err();
+    let err = verify_hosted_descriptor(&discovery, &[excl_desc], &generic_inst, &sub_cfg, false)
+        .unwrap_err();
     assert!(err.contains("exclusive single-consumer"));
 
     // Case 2: Known exclusive provider missing io.holon.consumption fails closed.
@@ -2741,8 +2747,14 @@ fn exclusive_sources_cannot_bypass_into_hosted_push_worker() {
         ..generic_inst
     };
     let undeclared_desc = descriptor("telegram.bot.updates", &["push"], None);
-    let err = verify_hosted_descriptor(&discovery, &[undeclared_desc], &known_tg_inst, &sub_cfg)
-        .unwrap_err();
+    let err = verify_hosted_descriptor(
+        &discovery,
+        &[undeclared_desc],
+        &known_tg_inst,
+        &sub_cfg,
+        false,
+    )
+    .unwrap_err();
     assert!(err.contains("io.holon.consumption"));
 }
 

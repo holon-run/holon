@@ -3,9 +3,9 @@
 
 use super::{
     credentials::build_connect_options, diagnosis, load_effective_mcp_config, ActiveWorker,
-    McpDeliveryPreference, McpHostError, McpSubscriptionAddRequest, McpSubscriptionAddResult,
-    McpSubscriptionDiagnosticItem, McpSubscriptionRemoveResult, McpSubscriptionSummary,
-    PersistedMcpSubscriptionConfig,
+    ExclusiveCollectionPath, McpDeliveryPreference, McpHostError, McpSubscriptionAddRequest,
+    McpSubscriptionAddResult, McpSubscriptionDiagnosticItem, McpSubscriptionRemoveResult,
+    McpSubscriptionSummary, PersistedExclusiveSubscriptionMetadata, PersistedMcpSubscriptionConfig,
 };
 use crate::host::RuntimeHost;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -41,6 +41,9 @@ const MAX_SUMMARY_CHARS: usize = 240;
 const MAX_LABEL_CHARS: usize = 128;
 
 mod exclusive_dispatch;
+pub mod exclusive_identity;
+pub mod exclusive_lease;
+pub mod exclusive_migration;
 mod replayable_stream;
 pub mod server_host;
 pub mod source_host;
@@ -65,6 +68,7 @@ pub(crate) async fn add_subscription(
     let installation = resolved.installation.clone();
     let trusted_provider = source_host::derive_trusted_provider_id(&installation);
     let known_exclusive = source_host::is_known_exclusive_provider(trusted_provider.as_deref());
+    let exclusive_push_policy = crate::mcp::effective_exclusive_push_admission(host);
 
     let canonical_args_json = canonical_json_object(&request.arguments);
     let binding_id = mcp_subscription_binding_id(
@@ -112,9 +116,42 @@ pub(crate) async fn add_subscription(
             )));
         }
         let descriptor = find_event_descriptor(&mut client, &request.event_name).await?;
-        let path = source_host::classify_consumption_declaration(&descriptor, known_exclusive)
-            .map_err(map_source_host_error)?;
+        let classified = source_host::classify_consumption_declaration(&descriptor, known_exclusive);
+        let exclusive_push_kind = match &classified {
+            Err(source_host::SourceHostError::MissingConsumptionDeclaration { .. })
+                if known_exclusive =>
+            {
+                let source_kind = exclusive_identity::classify_exclusive_push_source(
+                    trusted_provider.as_deref(),
+                    &request.event_name,
+                )
+                .map_err(|e| e.into_host_error())?;
+                match source_kind {
+                    Some(kind) if kind.is_admitted(exclusive_push_policy) => Some(kind),
+                    _ => {
+                        return Err(map_source_host_error(classified.unwrap_err()));
+                    }
+                }
+            }
+            _ => None,
+        };
         validate_arguments_against_schema(&request.arguments, descriptor.input_schema.as_ref())?;
+
+        if let Some(source_kind) = exclusive_push_kind {
+            if matches!(request.delivery, Some(McpDeliveryPreference::Poll)) {
+                return Err(McpHostError::UnsupportedCapability(
+                    "exclusive standard push source does not support poll delivery".to_owned(),
+                ));
+            }
+            let delivery_mode = select_delivery_mode(
+                &descriptor.delivery,
+                &resolved,
+                McpDeliveryPreference::Stream,
+            )?;
+            return Ok((delivery_mode, None, Some(source_kind), false));
+        }
+
+        let path = classified.map_err(map_source_host_error)?;
         let delivery_mode = match (
             &path,
             existing_active_delivery_mode.as_deref(),
@@ -177,14 +214,74 @@ pub(crate) async fn add_subscription(
             (
                 String,
                 Option<(String, source_host::ValidatedExclusiveSource)>,
+                Option<exclusive_identity::ExclusivePushSourceKind>,
                 bool,
             ),
             McpHostError,
-        >((delivery_mode, exclusive_validated, verified_replayable_stream))
+        >((
+            delivery_mode,
+            exclusive_validated,
+            None,
+            verified_replayable_stream,
+        ))
     }
     .await;
     let _ = client.close().await;
-    let (delivery_mode, exclusive_validated, verified_replayable_stream) = discovery_result?;
+    let (delivery_mode, exclusive_validated, exclusive_push_kind, verified_replayable_stream) =
+        discovery_result?;
+
+    // For explicitly admitted exclusive standard Push sources, verify upstream
+    // identity directly from trusted config + current-generation credentials
+    // and check shared exclusive lease compatibility BEFORE admitting binding.
+    let exclusive_push_metadata = if let Some(source_kind) = exclusive_push_kind {
+        let verified = exclusive_identity::verify_exclusive_push_identity(
+            &host.config().home_dir,
+            &connector_id,
+            &installation,
+            host.inner.mcp_host.credential_lock.clone(),
+            source_kind,
+            exclusive_push_policy,
+        )
+        .await
+        .map_err(|e| e.into_host_error())?;
+
+        let tuning = host.inner.mcp_host.server_host.tuning();
+        let spec = server_host::keys::derive_server_instance_spec(
+            &host.config().home_dir,
+            &cfg,
+            agent_id,
+            &connector_id,
+            &installation,
+            host.inner.mcp_host.credential_lock.clone(),
+            &tuning.isolation_context,
+        )
+        .await?;
+        if verified.credential_revision != spec.credential_revision {
+            return Err(McpHostError::SourceUnavailable(
+                "exclusive connector credentials rotated during verification; retry".to_owned(),
+            ));
+        }
+        host.inner
+            .mcp_host
+            .exclusive_coordinator
+            .check_standard_push_compatibility(&verified.exclusive_host_key, &spec.key)
+            .map_err(|err| McpHostError::SourceConflict(err.to_string()))?;
+
+        Some(PersistedExclusiveSubscriptionMetadata {
+            exclusive_host_key: verified.exclusive_host_key.as_str().to_owned(),
+            stream_key: format!(
+                "push:v1:{}:{}:{}",
+                verified.trusted_provider_id, verified.environment, verified.principal_id
+            ),
+            trusted_provider_id: verified.trusted_provider_id,
+            recovery_mode: source_kind.recovery_mode_label().to_owned(),
+            intake_scope_digest: "push".to_owned(),
+            collection_path: Some(ExclusiveCollectionPath::StandardPush),
+            pre_migration_poll_interval_secs: None,
+        })
+    } else {
+        None
+    };
 
     let installation_scope = Map::new();
     let compat_digest =
@@ -228,7 +325,8 @@ pub(crate) async fn add_subscription(
         filters: request.filters,
         exclusive: exclusive_validated
             .as_ref()
-            .map(|(_, v)| exclusive_dispatch::metadata_from_validated(v)),
+            .map(|(_, v)| exclusive_dispatch::metadata_from_validated(v))
+            .or(exclusive_push_metadata),
     };
     let config_value =
         serde_json::to_value(&persisted_cfg).map_err(|e| McpHostError::Storage(e.into()))?;
@@ -695,9 +793,10 @@ pub(crate) fn spawn_persisted_subscriptions(host: &RuntimeHost) {
             let trusted_provider = installation
                 .as_ref()
                 .and_then(source_host::derive_trusted_provider_id);
-            let is_exclusive = sub_cfg.exclusive.is_some()
-                || source_host::is_known_exclusive_provider(trusted_provider.as_deref());
-            if !is_exclusive {
+            let is_legacy_exclusive = !sub_cfg.is_exclusive_push()
+                && (sub_cfg.exclusive.is_some()
+                    || source_host::is_known_exclusive_provider(trusted_provider.as_deref()));
+            if !is_legacy_exclusive {
                 legacy_bindings.push(binding);
                 continue;
             }
@@ -870,16 +969,242 @@ pub(crate) async fn restart_connector_subscriptions_locked(
             stopped += 1;
         }
     }
-    host.inner
+    let stop_confirm_timeout = host
+        .inner
         .mcp_host
         .server_host
-        .evict_connector(connector_id)
+        .tuning()
+        .stop_confirm_timeout;
+    let (stop_confirmed, pending_instance_keys) = host
+        .inner
+        .mcp_host
+        .server_host
+        .evict_connector_confirmed_with_pending(connector_id, stop_confirm_timeout)
         .await;
 
     let bindings = host
         .with_inbox(|store| store.list_all_bindings_by_kind(BindingKind::McpSubscription))
         .await
         .map_err(McpHostError::Storage)?;
+
+    if !stop_confirmed {
+        let mut unconfirmed_keys = Vec::new();
+        for binding in &bindings {
+            if let Ok(parsed) = serde_json::from_value::<PersistedMcpSubscriptionConfig>(
+                binding.spec.config.clone(),
+            ) {
+                if parsed.connector_id == connector_id && parsed.is_exclusive_push() {
+                    if let Some(ref meta) = parsed.exclusive {
+                        if let Ok(host_key) =
+                            exclusive_migration::parse_host_key_for_stop(&meta.exclusive_host_key)
+                        {
+                            let last_gen = host
+                                .inner
+                                .mcp_host
+                                .exclusive_coordinator
+                                .last_generation(&host_key);
+                            if last_gen > 0
+                                && host
+                                    .inner
+                                    .mcp_host
+                                    .exclusive_coordinator
+                                    .mark_stop_unconfirmed(
+                                        &host_key,
+                                        last_gen,
+                                        exclusive_lease::ExclusiveCollectorMode::StandardPush,
+                                        None,
+                                    )
+                            {
+                                unconfirmed_keys.push((host_key, last_gen));
+                            }
+                        }
+                    }
+                    if matches!(
+                        binding.spec.status,
+                        BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
+                    ) {
+                        record_health_degraded(
+                            host,
+                            &binding.spec.owner_agent_id,
+                            &binding.spec.binding_id,
+                            binding.generation,
+                            "previous exclusive push instance stop is unconfirmed; refusing to restart connector subscription",
+                            Some(McpSubscriptionFailureKind::UpstreamConflict),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        if !unconfirmed_keys.is_empty() {
+            let bg_server_host = host.inner.mcp_host.server_host.clone();
+            let bg_coord = host.inner.mcp_host.exclusive_coordinator.clone();
+            let bg_shutdown = host.inner.mcp_host.shutdown_token.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = bg_shutdown.cancelled() => return,
+                        confirmed = bg_server_host.wait_stopping_keys_confirmed(
+                            &pending_instance_keys,
+                            stop_confirm_timeout,
+                        ) => {
+                            if confirmed {
+                                break;
+                            }
+                        }
+                    }
+                }
+                for (host_key, gen) in unconfirmed_keys {
+                    let _ = bg_coord
+                        .wait_until_confirmable_and_confirm(&host_key, gen, &bg_shutdown)
+                        .await;
+                }
+            });
+        }
+        return Err(McpHostError::SourceConflict(format!(
+            "failed to confirm stop for connector '{connector_id}'; refusing to restart subscriptions"
+        )));
+    }
+
+    // R4-B2 / R5-S1 / R5-S3 / R5-S4: When restarting an enabled connector
+    // (outside shutdown), reconcile and enforce any pre-existing
+    // `StopUnconfirmed` exclusive slot (Push or legacy Collect) before
+    // spawning replacement workers. Never mutate Paused/Revoked bindings.
+    if connector_enabled && !host.inner.mcp_host.shutdown_token.is_cancelled() {
+        let mut exclusive_host_keys = std::collections::BTreeSet::new();
+        for binding in &bindings {
+            if !matches!(
+                binding.spec.status,
+                BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
+            ) {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_value::<PersistedMcpSubscriptionConfig>(
+                binding.spec.config.clone(),
+            ) {
+                if parsed.connector_id == connector_id {
+                    if let Some(ref meta) = parsed.exclusive {
+                        if let Ok(host_key) =
+                            exclusive_migration::parse_host_key_for_stop(&meta.exclusive_host_key)
+                        {
+                            exclusive_host_keys.insert(host_key);
+                        }
+                    }
+                }
+            }
+        }
+        let mut unresolved_stop_keys = Vec::new();
+        for host_key in &exclusive_host_keys {
+            if host
+                .inner
+                .mcp_host
+                .exclusive_coordinator
+                .is_stop_unconfirmed(host_key)
+            {
+                let _ = host
+                    .inner
+                    .mcp_host
+                    .server_host
+                    .reconcile_exclusive_stop_unconfirmed(
+                        &host.inner.mcp_host.exclusive_coordinator,
+                        host_key,
+                        stop_confirm_timeout,
+                    )
+                    .await;
+            }
+            if host
+                .inner
+                .mcp_host
+                .exclusive_coordinator
+                .is_stop_unconfirmed(host_key)
+            {
+                if let Some(manager) = host.inner.mcp_host.exclusive.existing_manager() {
+                    manager.reconcile_host_stop(host_key).await;
+                }
+            }
+            if host
+                .inner
+                .mcp_host
+                .exclusive_coordinator
+                .is_stop_unconfirmed(host_key)
+            {
+                let last_gen = host
+                    .inner
+                    .mcp_host
+                    .exclusive_coordinator
+                    .last_generation(host_key);
+                unresolved_stop_keys.push((host_key.clone(), last_gen));
+            }
+        }
+        if !unresolved_stop_keys.is_empty() {
+            // R5-S4: ONLY for slots transiently in `StandardPush { holders > 0, unconfirmed_exits > 0 }`,
+            // spawn a shutdown-bounded watcher that first confirms its `instance_key`
+            // stopping tombstone exited, then waits for surviving holder guards to drop
+            // before clearing. Never blindly clears an already-`StopUnconfirmed` slot.
+            let draining_push_keys: Vec<_> = unresolved_stop_keys
+                .iter()
+                .filter_map(|(host_key, _)| {
+                    host.inner
+                        .mcp_host
+                        .exclusive_coordinator
+                        .draining_push_holders_info(host_key)
+                        .map(|(gen, inst_key)| (host_key.clone(), gen, inst_key))
+                })
+                .collect();
+            if !draining_push_keys.is_empty() {
+                let bg_server_host = host.inner.mcp_host.server_host.clone();
+                let bg_coord = host.inner.mcp_host.exclusive_coordinator.clone();
+                let bg_shutdown = host.inner.mcp_host.shutdown_token.clone();
+                tokio::spawn(async move {
+                    for (host_key, gen, inst_key) in draining_push_keys {
+                        let keys = [inst_key];
+                        loop {
+                            tokio::select! {
+                                _ = bg_shutdown.cancelled() => return,
+                                confirmed = bg_server_host.wait_stopping_keys_confirmed(
+                                    &keys,
+                                    stop_confirm_timeout,
+                                ) => {
+                                    if confirmed {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = bg_coord
+                            .wait_until_confirmable_and_confirm(&host_key, gen, &bg_shutdown)
+                            .await;
+                    }
+                });
+            }
+            for binding in &bindings {
+                if !matches!(
+                    binding.spec.status,
+                    BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
+                ) {
+                    continue;
+                }
+                if let Ok(parsed) = serde_json::from_value::<PersistedMcpSubscriptionConfig>(
+                    binding.spec.config.clone(),
+                ) {
+                    if parsed.connector_id == connector_id && parsed.exclusive.is_some() {
+                        record_health_degraded(
+                            host,
+                            &binding.spec.owner_agent_id,
+                            &binding.spec.binding_id,
+                            binding.generation,
+                            "previous exclusive collector stop is unconfirmed; refusing to restart connector subscription",
+                            Some(McpSubscriptionFailureKind::UpstreamConflict),
+                        )
+                        .await;
+                    }
+                }
+            }
+            return Err(McpHostError::SourceConflict(format!(
+                "previous exclusive collector stop is unconfirmed for connector '{connector_id}'; refusing to restart subscriptions"
+            )));
+        }
+    }
 
     let cfg = load_effective_mcp_config(host).ok();
     let installation = cfg
@@ -909,9 +1234,10 @@ pub(crate) async fn restart_connector_subscriptions_locked(
         if parsed.connector_id != connector_id {
             continue;
         }
-        let is_exclusive = parsed.exclusive.is_some()
-            || source_host::is_known_exclusive_provider(trusted_provider.as_deref());
-        if is_exclusive {
+        let is_legacy_exclusive = !parsed.is_exclusive_push()
+            && (parsed.exclusive.is_some()
+                || source_host::is_known_exclusive_provider(trusted_provider.as_deref()));
+        if is_legacy_exclusive {
             if connector_enabled && !host.inner.mcp_host.shutdown_token.is_cancelled() {
                 if let Some(ref inst) = installation {
                     match build_attach_request(&binding, &parsed, inst) {
@@ -1037,42 +1363,48 @@ async fn ensure_worker_running_locked_with_coalesce(
     let generation = binding.generation;
     let config_snapshot = binding.spec.config.clone();
 
-    // Route persisted exclusive subscriptions and known-exclusive installations
-    // strictly through `ExclusiveSourceHostManager` (never falling back to
-    // replayable streams or per-binding workers).
+    // Route persisted legacy exclusive Collect subscriptions strictly through
+    // `ExclusiveSourceHostManager`, while explicitly persisted exclusive
+    // StandardPush bindings run through `McpServerHost` (never `replayable_stream`).
+    let mut allow_coalesced = allow_coalesced;
     if let Some(sub_cfg) = parsed_cfg.as_ref() {
-        let cfg = load_effective_mcp_config(host).ok();
-        let installation = cfg
-            .as_ref()
-            .and_then(|c| c.instances.get(&sub_cfg.connector_id))
-            .cloned();
-        let trusted_provider = installation
-            .as_ref()
-            .and_then(source_host::derive_trusted_provider_id);
-        let is_exclusive = sub_cfg.exclusive.is_some()
-            || source_host::is_known_exclusive_provider(trusted_provider.as_deref());
-        if is_exclusive {
-            let existing = {
-                let mut workers = host.inner.mcp_host.workers.lock().unwrap();
-                workers.remove(&binding_id)
-            };
-            if let Some(existing) = existing {
-                existing.cancel.cancel();
-                let _ = existing.handle.await;
+        if sub_cfg.is_exclusive_push() {
+            allow_coalesced = false;
+        } else {
+            let cfg = load_effective_mcp_config(host).ok();
+            let installation = cfg
+                .as_ref()
+                .and_then(|c| c.instances.get(&sub_cfg.connector_id))
+                .cloned();
+            let trusted_provider = installation
+                .as_ref()
+                .and_then(source_host::derive_trusted_provider_id);
+            let is_legacy_exclusive = sub_cfg.exclusive.is_some()
+                || source_host::is_known_exclusive_provider(trusted_provider.as_deref());
+            if is_legacy_exclusive {
+                let existing = {
+                    let mut workers = host.inner.mcp_host.workers.lock().unwrap();
+                    workers.remove(&binding_id)
+                };
+                if let Some(existing) = existing {
+                    existing.cancel.cancel();
+                    let _ = existing.handle.await;
+                }
+                let Some(installation) = installation else {
+                    record_health_degraded(
+                        host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        "exclusive event source connector installation is missing",
+                        Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                    )
+                    .await;
+                    return false;
+                };
+                return attach_persisted_exclusive_binding(host, binding, sub_cfg, &installation)
+                    .await;
             }
-            let Some(installation) = installation else {
-                record_health_degraded(
-                    host,
-                    &owner_agent_id,
-                    &binding_id,
-                    generation,
-                    "exclusive event source connector installation is missing",
-                    Some(McpSubscriptionFailureKind::InvalidConfiguration),
-                )
-                .await;
-                return false;
-            };
-            return attach_persisted_exclusive_binding(host, binding, sub_cfg, &installation).await;
         }
     }
 
@@ -1582,8 +1914,9 @@ async fn commit_mcp_items(
                                 )?;
                                 return Ok(None);
                             }
-                            // Lock order: persisted config, credential store, inbox transaction.
-                            let _credential_guard =
+                            // Lock order: persisted config -> credential store
+                            // lock -> exclusive host-key commit fence -> SQLite tx.
+                            let (_credential_guard, _exclusive_commit_guard) =
                                 fence.lock_identity(&auth_host, &installation)?;
                             store.ingest_stream_batch_if_current(
                                 scope,
@@ -1832,6 +2165,33 @@ async fn record_health_degraded_with_gap(
             )
         })
         .await;
+}
+
+/// Durably persist a sanitized gap (`gap_detected = 1`, `status = degraded`,
+/// preserving old `remote_checkpoint`) and propagate any storage failure so
+/// callers NEVER skip gap recording or advance to a fresh baseline on DB error.
+pub(super) async fn persist_binding_gap(
+    host: &RuntimeHost,
+    owner_agent_id: &str,
+    binding_id: &str,
+    generation: u64,
+    error_message: &str,
+    evidence: Option<McpSubscriptionFailureKind>,
+) -> Result<(), anyhow::Error> {
+    let owner = owner_agent_id.to_string();
+    let bid = binding_id.to_string();
+    let sanitized = truncate_chars(error_message, 200);
+    host.with_inbox(move |store| {
+        let scope = BindingScope {
+            owner_agent_id: &owner,
+            binding_id: &bid,
+            generation,
+        };
+        store
+            .set_mcp_subscription_failure_with_gap(scope, &sanitized, evidence, true, Utc::now())
+            .map(|_| ())
+    })
+    .await
 }
 
 async fn retire_subscription(

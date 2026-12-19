@@ -13,6 +13,7 @@
 use super::{
     keys::ServerInstanceSpec, EventServerDiscovery, EventServerFactory, EventStreamReader,
     EventTransportError, MultiplexedEventConnection, PollTransportError, StreamReadError,
+    StructuredStreamErrorCode, StructuredStreamErrorScope, StructuredStreamTermination,
 };
 use crate::mcp::{
     credentials::build_connect_options_with_fingerprint,
@@ -30,12 +31,172 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
 use uxc_mcp::{
     EventStream, EventStreamEndReason, EventStreamMessage, ListEventsParams, ListEventsResult,
-    McpClient, McpError, PollEventsParams, PollEventsResult, StreamEventsParams,
+    McpClient, McpError, McpRemoteErrorScope, PollEventsParams, PollEventsResult,
+    StreamEventsParams,
 };
 
-const CURSOR_EXPIRED_CODES: &[&str] = &["CURSOR_EXPIRED", "OUT_OF_WINDOW"];
-const AUTH_ERROR_CODES: &[&str] = &["AUTHENTICATION_FAILED", "PERMISSION_DENIED"];
-const INVALID_REQUEST_CODES: &[&str] = &["INVALID_ARGUMENTS", "INVALID_CURSOR"];
+const MAX_RETRY_AFTER_MS: u64 = 600_000;
+const ALL_KNOWN_STRUCTURED_CODES: &[&str] = &[
+    "INVALID_CURSOR",
+    "CURSOR_EXPIRED",
+    "OUT_OF_WINDOW",
+    "GET_UPDATES_CONFLICT",
+    "AUTHENTICATION_FAILED",
+    "PERMISSION_DENIED",
+    "INVALID_ARGUMENTS",
+    "IDENTITY_UNAVAILABLE",
+    "UPSTREAM_UNAVAILABLE",
+    "RATE_LIMITED",
+    "UNSUPPORTED_CONTRACT_VERSION",
+];
+
+fn map_code_str(raw: &str) -> StructuredStreamErrorCode {
+    match raw {
+        "INVALID_CURSOR" => StructuredStreamErrorCode::InvalidCursor,
+        "CURSOR_EXPIRED" | "OUT_OF_WINDOW" => StructuredStreamErrorCode::CursorExpired,
+        "GET_UPDATES_CONFLICT" => StructuredStreamErrorCode::GetUpdatesConflict,
+        "AUTHENTICATION_FAILED" => StructuredStreamErrorCode::AuthenticationFailed,
+        "PERMISSION_DENIED" => StructuredStreamErrorCode::PermissionDenied,
+        "INVALID_ARGUMENTS" => StructuredStreamErrorCode::InvalidArguments,
+        "IDENTITY_UNAVAILABLE" => StructuredStreamErrorCode::IdentityUnavailable,
+        "UPSTREAM_UNAVAILABLE" => StructuredStreamErrorCode::UpstreamUnavailable,
+        "RATE_LIMITED" => StructuredStreamErrorCode::RateLimited,
+        "UNSUPPORTED_CONTRACT_VERSION" => StructuredStreamErrorCode::UnsupportedContractVersion,
+        _ => StructuredStreamErrorCode::Unknown,
+    }
+}
+
+fn default_retryable_for_code(code: StructuredStreamErrorCode) -> bool {
+    match code {
+        StructuredStreamErrorCode::InvalidCursor
+        | StructuredStreamErrorCode::CursorExpired
+        | StructuredStreamErrorCode::InvalidArguments
+        | StructuredStreamErrorCode::UnsupportedContractVersion
+        | StructuredStreamErrorCode::AuthenticationFailed
+        | StructuredStreamErrorCode::PermissionDenied => false,
+        StructuredStreamErrorCode::GetUpdatesConflict
+        | StructuredStreamErrorCode::IdentityUnavailable
+        | StructuredStreamErrorCode::UpstreamUnavailable
+        | StructuredStreamErrorCode::RateLimited
+        | StructuredStreamErrorCode::Unknown => true,
+    }
+}
+
+fn map_uxc_scope(scope: McpRemoteErrorScope) -> StructuredStreamErrorScope {
+    match scope {
+        McpRemoteErrorScope::Host => StructuredStreamErrorScope::Host,
+        McpRemoteErrorScope::Stream => StructuredStreamErrorScope::Stream,
+        McpRemoteErrorScope::Subscription => StructuredStreamErrorScope::Subscription,
+        McpRemoteErrorScope::Protocol => StructuredStreamErrorScope::Protocol,
+        _ => StructuredStreamErrorScope::Protocol,
+    }
+}
+
+/// Parse closed structured error fields (`code`, `scope`, `retryable`,
+/// `retryAfterMs`) from JSON-RPC `error.data`, never inspecting untrusted
+/// error message text.
+pub(super) fn parse_structured_termination(
+    json_rpc_code: Option<i64>,
+    data: Option<&Value>,
+) -> Option<StructuredStreamTermination> {
+    let obj = data?.as_object()?;
+    let raw_code = obj.get("code").and_then(Value::as_str)?;
+    let code = map_code_str(raw_code);
+    let scope = obj
+        .get("scope")
+        .and_then(Value::as_str)
+        .and_then(|s| match s {
+            "host" => Some(StructuredStreamErrorScope::Host),
+            "stream" => Some(StructuredStreamErrorScope::Stream),
+            "subscription" => Some(StructuredStreamErrorScope::Subscription),
+            "protocol" => Some(StructuredStreamErrorScope::Protocol),
+            _ => None,
+        });
+    let retryable = obj
+        .get("retryable")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| default_retryable_for_code(code));
+    let retry_after_ms = obj
+        .get("retryAfterMs")
+        .and_then(Value::as_u64)
+        .map(|ms| ms.min(MAX_RETRY_AFTER_MS));
+    Some(StructuredStreamTermination {
+        json_rpc_code,
+        code,
+        scope,
+        retryable,
+        retry_after_ms,
+    })
+}
+
+fn termination_from_mcp_error(err: &McpError) -> Option<StructuredStreamTermination> {
+    if let Some(structured) = err.structured_remote_error() {
+        let code = structured
+            .code(ALL_KNOWN_STRUCTURED_CODES)
+            .map(map_code_str)
+            .unwrap_or(StructuredStreamErrorCode::Unknown);
+        return Some(StructuredStreamTermination {
+            json_rpc_code: err.json_rpc_code(),
+            code,
+            scope: Some(map_uxc_scope(structured.scope)),
+            retryable: structured.retryable,
+            retry_after_ms: structured
+                .retry_after_ms
+                .map(|ms| ms.min(MAX_RETRY_AFTER_MS)),
+        });
+    }
+    if let Some(category) = err.remote_category(ALL_KNOWN_STRUCTURED_CODES) {
+        let code = map_code_str(category);
+        return Some(StructuredStreamTermination {
+            json_rpc_code: err.json_rpc_code(),
+            code,
+            scope: None,
+            retryable: default_retryable_for_code(code),
+            retry_after_ms: None,
+        });
+    }
+    None
+}
+
+fn failure_kind_for_code(
+    code: StructuredStreamErrorCode,
+    fallback: Option<McpSubscriptionFailureKind>,
+) -> Option<McpSubscriptionFailureKind> {
+    match code {
+        StructuredStreamErrorCode::InvalidCursor
+        | StructuredStreamErrorCode::CursorExpired
+        | StructuredStreamErrorCode::InvalidArguments
+        | StructuredStreamErrorCode::UnsupportedContractVersion => {
+            Some(McpSubscriptionFailureKind::InvalidConfiguration)
+        }
+        StructuredStreamErrorCode::AuthenticationFailed
+        | StructuredStreamErrorCode::PermissionDenied => {
+            Some(McpSubscriptionFailureKind::CredentialsUnavailable)
+        }
+        StructuredStreamErrorCode::GetUpdatesConflict => {
+            Some(McpSubscriptionFailureKind::UpstreamConflict)
+        }
+        StructuredStreamErrorCode::IdentityUnavailable
+        | StructuredStreamErrorCode::UpstreamUnavailable
+        | StructuredStreamErrorCode::RateLimited => {
+            Some(McpSubscriptionFailureKind::TemporaryNetworkFailure)
+        }
+        StructuredStreamErrorCode::Unknown => fallback,
+    }
+}
+
+fn sanitized_termination_summary(op: &str, term: &StructuredStreamTermination) -> String {
+    let code_str = term.code.as_str();
+    let scope_part = term
+        .scope
+        .map(|s| format!(", scope={}", s.as_str()))
+        .unwrap_or_default();
+    let rpc_part = term
+        .json_rpc_code
+        .map(|c| format!(" (JSON-RPC {c})"))
+        .unwrap_or_default();
+    format!("MCP {op} rejected{rpc_part}: code={code_str}{scope_part}")
+}
 
 /// Default production [`EventServerFactory`] backed by embedded `uxc_mcp::McpClient`.
 #[derive(Debug, Default)]
@@ -109,17 +270,18 @@ fn map_client_error(
     still_usable: bool,
 ) -> EventTransportError {
     let kind = diagnosis::client_failure(&err, transport_kind);
-    if err.remote_category(CURSOR_EXPIRED_CODES).is_some()
-        || err
-            .structured_remote_error()
-            .and_then(|e| e.code(CURSOR_EXPIRED_CODES))
-            .is_some()
-    {
-        return EventTransportError::CursorExpired {
-            summary: format!("MCP {op}: resume cursor expired or out of replay window"),
-        };
+    let termination = termination_from_mcp_error(&err);
+    if let Some(term) = termination.as_ref() {
+        if term.code == StructuredStreamErrorCode::CursorExpired {
+            return EventTransportError::CursorExpired {
+                summary: sanitized_termination_summary(op, term),
+                termination: Some(term.clone()),
+            };
+        }
     }
-    let summary = if transport_kind == "stdio" {
+    let summary = if let Some(term) = termination.as_ref() {
+        sanitized_termination_summary(op, term)
+    } else if transport_kind == "stdio" {
         stdio_poll_error_summary(op, &err)
     } else {
         err.to_string()
@@ -127,34 +289,35 @@ fn map_client_error(
     if err.is_disconnected() || !still_usable {
         return EventTransportError::ConnectionLost { summary, kind };
     }
-    if err.remote_category(INVALID_REQUEST_CODES).is_some()
-        || err
-            .structured_remote_error()
-            .and_then(|e| e.code(INVALID_REQUEST_CODES))
-            .is_some()
-        || matches!(err.json_rpc_code(), Some(-32601 | -32602))
-    {
+    if let Some(term) = termination {
+        let mapped_kind = failure_kind_for_code(term.code, kind);
+        let retryable = match term.code {
+            StructuredStreamErrorCode::InvalidCursor
+            | StructuredStreamErrorCode::InvalidArguments
+            | StructuredStreamErrorCode::UnsupportedContractVersion => false,
+            _ => term.retryable,
+        };
+        return EventTransportError::StreamRejected {
+            summary,
+            kind: mapped_kind,
+            retryable,
+            termination: Some(term),
+        };
+    }
+    if matches!(err.json_rpc_code(), Some(-32601 | -32602)) {
         return EventTransportError::StreamRejected {
             summary,
             kind: kind.or(Some(McpSubscriptionFailureKind::InvalidConfiguration)),
             retryable: false,
+            termination: None,
         };
     }
-    if err.remote_category(AUTH_ERROR_CODES).is_some()
-        || err
-            .structured_remote_error()
-            .and_then(|e| e.code(AUTH_ERROR_CODES))
-            .is_some()
-        || err.is_authentication()
-    {
-        let retryable = err
-            .structured_remote_error()
-            .map(|e| e.retryable)
-            .unwrap_or(true);
+    if err.is_authentication() {
         return EventTransportError::StreamRejected {
             summary,
             kind: Some(McpSubscriptionFailureKind::CredentialsUnavailable),
-            retryable,
+            retryable: true,
+            termination: None,
         };
     }
     match err {
@@ -163,23 +326,19 @@ fn map_client_error(
                 summary,
                 kind: kind.or(Some(McpSubscriptionFailureKind::InvalidConfiguration)),
                 retryable: false,
+                termination: None,
             }
         }
         McpError::Timeout
         | McpError::Protocol {
             json_rpc_code: None,
         } if op != "events/stream" => EventTransportError::ConnectionLost { summary, kind },
-        other => {
-            let retryable = other
-                .structured_remote_error()
-                .map(|e| e.retryable)
-                .unwrap_or(true);
-            EventTransportError::StreamRejected {
-                summary,
-                kind,
-                retryable,
-            }
-        }
+        _ => EventTransportError::StreamRejected {
+            summary,
+            kind,
+            retryable: true,
+            termination: None,
+        },
     }
 }
 
@@ -202,41 +361,28 @@ fn map_poll_error(transport_kind: &'static str, err: McpError) -> PollTransportE
 }
 
 /// Sanitize a mid-stream `EventStreamEndReason::Rejected` into a single-stream
-/// [`StreamReadError::StreamFailed`] without copying untrusted `message` or raw
-/// `data` fields.
+/// [`StreamReadError::StreamFailed`] carrying closed structured fields
+/// (`code`, `scope`, `retryable`, `retryAfterMs`) without copying untrusted
+/// `message` or raw `data` fields.
 pub(super) fn map_stream_rejected(code: i64, data: Option<&Value>) -> StreamReadError {
-    let raw_code = data
-        .and_then(Value::as_object)
-        .and_then(|obj| obj.get("code"))
-        .and_then(Value::as_str);
-    let structured_retryable = data
-        .and_then(Value::as_object)
-        .and_then(|obj| obj.get("retryable"))
-        .and_then(Value::as_bool);
-
-    if raw_code.is_some_and(|c| CURSOR_EXPIRED_CODES.contains(&c)) {
+    if let Some(term) = parse_structured_termination(Some(code), data) {
+        let cursor_expired = term.code == StructuredStreamErrorCode::CursorExpired;
+        let retryable = match term.code {
+            StructuredStreamErrorCode::InvalidCursor
+            | StructuredStreamErrorCode::CursorExpired
+            | StructuredStreamErrorCode::InvalidArguments
+            | StructuredStreamErrorCode::UnsupportedContractVersion => false,
+            _ => term.retryable,
+        };
         return StreamReadError::StreamFailed {
-            summary: format!(
-                "MCP events/stream rejected (JSON-RPC code: {code}): resume cursor expired or out of replay window"
-            ),
-            kind: Some(McpSubscriptionFailureKind::InvalidConfiguration),
-            retryable: false,
-            cursor_expired: true,
+            summary: sanitized_termination_summary("events/stream", &term),
+            kind: failure_kind_for_code(term.code, None),
+            retryable,
+            cursor_expired,
+            termination: Some(term),
         };
     }
-    if raw_code.is_some_and(|c| AUTH_ERROR_CODES.contains(&c)) {
-        return StreamReadError::StreamFailed {
-            summary: format!(
-                "MCP events/stream rejected (JSON-RPC code: {code}): authentication or permission failed"
-            ),
-            kind: Some(McpSubscriptionFailureKind::CredentialsUnavailable),
-            retryable: structured_retryable.unwrap_or(true),
-            cursor_expired: false,
-        };
-    }
-    if raw_code.is_some_and(|c| INVALID_REQUEST_CODES.contains(&c))
-        || matches!(code, -32601 | -32602)
-    {
+    if matches!(code, -32601 | -32602) {
         return StreamReadError::StreamFailed {
             summary: format!(
                 "MCP events/stream rejected (JSON-RPC code: {code}): invalid stream request"
@@ -244,13 +390,44 @@ pub(super) fn map_stream_rejected(code: i64, data: Option<&Value>) -> StreamRead
             kind: Some(McpSubscriptionFailureKind::InvalidConfiguration),
             retryable: false,
             cursor_expired: false,
+            termination: None,
         };
     }
+    let retryable = data
+        .and_then(|v| v.get("retryable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let retry_after_ms = data
+        .and_then(|v| v.get("retryAfterMs"))
+        .and_then(Value::as_u64)
+        .map(|ms| ms.min(MAX_RETRY_AFTER_MS));
+    let scope = data
+        .and_then(|v| v.get("scope"))
+        .and_then(Value::as_str)
+        .and_then(|s| match s {
+            "host" => Some(StructuredStreamErrorScope::Host),
+            "stream" => Some(StructuredStreamErrorScope::Stream),
+            "subscription" => Some(StructuredStreamErrorScope::Subscription),
+            "protocol" => Some(StructuredStreamErrorScope::Protocol),
+            _ => None,
+        });
+    let termination = if scope.is_some() || retry_after_ms.is_some() || !retryable {
+        Some(StructuredStreamTermination {
+            json_rpc_code: Some(code),
+            code: StructuredStreamErrorCode::Unknown,
+            scope,
+            retryable,
+            retry_after_ms,
+        })
+    } else {
+        None
+    };
     StreamReadError::StreamFailed {
         summary: format!("MCP events/stream rejected (JSON-RPC code: {code})"),
         kind: None,
-        retryable: structured_retryable.unwrap_or(true),
+        retryable,
         cursor_expired: false,
+        termination,
     }
 }
 

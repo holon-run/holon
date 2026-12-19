@@ -295,10 +295,11 @@ impl ExclusiveDispatcher {
             manager_ref: self.manager_ref.clone(),
         });
         let authorizer = Arc::new(RuntimeSubscriptionAuthorizer { host: host.clone() });
-        let created = Arc::new(ExclusiveSourceHostManager::new(
+        let created = Arc::new(ExclusiveSourceHostManager::with_coordinator(
             connector,
             progress_store,
             authorizer,
+            host.inner.mcp_host.exclusive_coordinator.clone(),
             SourceHostConfig::default(),
         ));
         let stored = self.manager.get_or_init(|| created.clone()).clone();
@@ -1820,6 +1821,8 @@ pub(crate) fn metadata_from_validated(
         trusted_provider_id: validated.trusted_provider_id.clone(),
         recovery_mode: wire_recovery_mode_label(validated.recovery_mode).to_owned(),
         intake_scope_digest: validated.intake_scope_digest.clone(),
+        collection_path: Some(crate::mcp::ExclusiveCollectionPath::ResolveCollect),
+        pre_migration_poll_interval_secs: None,
     }
 }
 

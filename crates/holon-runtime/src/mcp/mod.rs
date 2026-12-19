@@ -344,6 +344,13 @@ pub struct McpSubscriptionRemoveResult {
     pub generation: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExclusiveCollectionPath {
+    ResolveCollect,
+    StandardPush,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedExclusiveSubscriptionMetadata {
     pub exclusive_host_key: String,
@@ -351,6 +358,12 @@ pub(crate) struct PersistedExclusiveSubscriptionMetadata {
     pub trusted_provider_id: String,
     pub recovery_mode: String,
     pub intake_scope_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_path: Option<ExclusiveCollectionPath>,
+    /// Preserves any Telegram `pollIntervalSecs` stripped during Collect -> Push
+    /// migration so an explicit Push -> Collect rollback restores it cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_migration_poll_interval_secs: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +381,19 @@ pub(crate) struct PersistedMcpSubscriptionConfig {
     pub filters: Option<BindingFilters>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusive: Option<PersistedExclusiveSubscriptionMetadata>,
+}
+
+impl PersistedMcpSubscriptionConfig {
+    pub(crate) fn exclusive_collection_path(&self) -> Option<ExclusiveCollectionPath> {
+        self.exclusive.as_ref().map(|meta| {
+            meta.collection_path
+                .unwrap_or(ExclusiveCollectionPath::ResolveCollect)
+        })
+    }
+
+    pub(crate) fn is_exclusive_push(&self) -> bool {
+        self.exclusive_collection_path() == Some(ExclusiveCollectionPath::StandardPush)
+    }
 }
 
 fn default_true() -> bool {
@@ -393,7 +419,9 @@ pub(crate) struct McpHostState {
     pub(crate) workers: Mutex<HashMap<String, ActiveWorker>>,
     pub(crate) replayable_streams: subscriptions::ReplayableStreams,
     pub(crate) server_host: subscriptions::McpServerHost,
+    pub(crate) exclusive_coordinator: subscriptions::exclusive_lease::ExclusiveCollectorCoordinator,
     pub(crate) exclusive: subscriptions::ExclusiveDispatcher,
+    pub(crate) admission_lock: Mutex<()>,
     pub(crate) shutdown_token: CancellationToken,
     pub(crate) session_pool: McpSessionPool,
     pub(crate) session_reaper: Mutex<Option<JoinHandle<()>>>,
@@ -401,18 +429,109 @@ pub(crate) struct McpHostState {
 
 impl Default for McpHostState {
     fn default() -> Self {
+        Self::with_admission(
+            subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy::deny_all(),
+        )
+    }
+}
+
+impl McpHostState {
+    pub(crate) fn for_home(home_dir: &std::path::Path) -> Self {
+        let admission = load_persisted_exclusive_push_admission(home_dir)
+            .unwrap_or_else(subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy::deny_all);
+        Self::with_admission(admission)
+    }
+
+    fn with_admission(
+        admission: subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy,
+    ) -> Self {
+        let exclusive_coordinator =
+            subscriptions::exclusive_lease::ExclusiveCollectorCoordinator::default();
+        let mut tuning = subscriptions::server_host::ServerHostTuning::default();
+        tuning.exclusive_push_admission = admission;
+        let server_host = subscriptions::McpServerHost::with_exclusive_coordinator(
+            Arc::new(subscriptions::server_host::UxcEventServerFactory),
+            tuning,
+            exclusive_coordinator.clone(),
+        );
         Self {
             credential_lock: Arc::new(AsyncMutex::new(HashMap::new())),
             worker_lifecycle_lock: AsyncMutex::new(()),
             workers: Mutex::new(HashMap::new()),
             replayable_streams: Default::default(),
-            server_host: Default::default(),
+            server_host,
+            exclusive_coordinator,
             exclusive: Default::default(),
+            admission_lock: Mutex::new(()),
             shutdown_token: CancellationToken::new(),
             session_pool: McpSessionPool::new(),
             session_reaper: Mutex::new(None),
         }
     }
+}
+
+const EXCLUSIVE_PUSH_ADMISSION_FILE: &str = "mcp-exclusive-push-admission.json";
+
+pub(crate) fn exclusive_push_admission_path(home_dir: &std::path::Path) -> std::path::PathBuf {
+    home_dir.join(EXCLUSIVE_PUSH_ADMISSION_FILE)
+}
+
+/// Load the persisted opt-in exclusive Push admission policy from `$HOLON_HOME`.
+/// Returns `None` when the file does not exist; fails closed to `deny_all()` if
+/// the file exists but cannot be read or parsed.
+pub(crate) fn load_persisted_exclusive_push_admission(
+    home_dir: &std::path::Path,
+) -> Option<subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy> {
+    let path = exclusive_push_admission_path(home_dir);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str(&raw) {
+            Ok(policy) => Some(policy),
+            Err(_) => {
+                Some(subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy::deny_all())
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy::deny_all()),
+    }
+}
+
+/// Atomically persist the opt-in exclusive Push admission policy under
+/// `$HOLON_HOME` so migrated `StandardPush` bindings survive daemon restarts
+/// and live policy revocations take effect immediately.
+pub(crate) fn save_persisted_exclusive_push_admission(
+    home_dir: &std::path::Path,
+    policy: subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy,
+) -> Result<(), McpHostError> {
+    std::fs::create_dir_all(home_dir).map_err(|e| McpHostError::Storage(e.into()))?;
+    let path = exclusive_push_admission_path(home_dir);
+    let tmp = home_dir.join(format!(
+        ".{EXCLUSIVE_PUSH_ADMISSION_FILE}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let payload =
+        serde_json::to_vec_pretty(&policy).map_err(|e| McpHostError::Storage(e.into()))?;
+    std::fs::write(&tmp, payload).map_err(|e| McpHostError::Storage(e.into()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        McpHostError::Storage(e.into())
+    })?;
+    Ok(())
+}
+
+/// Return the authoritative in-process exclusive Push admission policy for
+/// `host`. Loaded once from `$HOLON_HOME/mcp-exclusive-push-admission.json` on
+/// host startup (defaulting fail-closed to `deny_all()`) and updated atomically
+/// by [`RuntimeHost::mcp_try_set_exclusive_push_admission`], avoiding hot-path
+/// disk reads on every stream commit and ensuring revocation stays fail-closed
+/// even when disk writes fail.
+pub(crate) fn effective_exclusive_push_admission(
+    host: &RuntimeHost,
+) -> subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy {
+    host.inner
+        .mcp_host
+        .server_host
+        .tuning()
+        .exclusive_push_admission
 }
 
 impl McpHostState {
@@ -564,6 +683,143 @@ impl RuntimeHost {
         &self,
     ) -> Result<holon_client::wire::ExclusiveEventSourcesStatus, McpHostError> {
         subscriptions::exclusive_source_diagnostics(self).await
+    }
+
+    /// Configure explicit opt-in admission policy for exclusive standard Push
+    /// sources (defaults to denying all; intended for isolated verification
+    /// and explicitly approved cutovers). Persists atomically under
+    /// `$HOLON_HOME` and fails closed on write errors: tightening/revocation
+    /// always takes immediate in-process effect while widening is refused if
+    /// persistence fails.
+    pub fn mcp_try_set_exclusive_push_admission(
+        &self,
+        policy: subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy,
+    ) -> Result<(), McpHostError> {
+        let _guard = self.inner.mcp_host.admission_lock.lock().unwrap();
+        match save_persisted_exclusive_push_admission(&self.config().home_dir, policy) {
+            Ok(()) => {
+                self.inner
+                    .mcp_host
+                    .server_host
+                    .set_exclusive_push_admission(policy);
+                Ok(())
+            }
+            Err(err) => {
+                // Fail-closed: always apply any tightening/revocation in-memory
+                // immediately, and never widen admission if persistence failed.
+                let current = self
+                    .inner
+                    .mcp_host
+                    .server_host
+                    .tuning()
+                    .exclusive_push_admission;
+                let tightened = subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy {
+                    allow_telegram: current.allow_telegram && policy.allow_telegram,
+                    allow_feishu: current.allow_feishu && policy.allow_feishu,
+                };
+                self.inner
+                    .mcp_host
+                    .server_host
+                    .set_exclusive_push_admission(tightened);
+                Err(err)
+            }
+        }
+    }
+
+    /// Persist the current authoritative in-memory exclusive Push admission
+    /// policy if (and only if) it still admits `source_kind`. Serialized under
+    /// `admission_lock` so a concurrent operator revocation/tightening can
+    /// never be overwritten by a stale preflight snapshot.
+    pub(crate) fn mcp_persist_exclusive_push_admission_if_allowed(
+        &self,
+        source_kind: subscriptions::exclusive_identity::ExclusivePushSourceKind,
+    ) -> Result<(), McpHostError> {
+        let _guard = self.inner.mcp_host.admission_lock.lock().unwrap();
+        let current = effective_exclusive_push_admission(self);
+        let allowed = match source_kind {
+            subscriptions::exclusive_identity::ExclusivePushSourceKind::Telegram => {
+                current.allows_telegram()
+            }
+            subscriptions::exclusive_identity::ExclusivePushSourceKind::Feishu => {
+                current.allows_feishu()
+            }
+        };
+        if !allowed {
+            return Err(McpHostError::GrantDenied(format!(
+                "exclusive Push admission for {} was revoked during migration",
+                source_kind.trusted_provider_id()
+            )));
+        }
+        save_persisted_exclusive_push_admission(&self.config().home_dir, current)
+    }
+
+    /// Convenience wrapper around [`Self::mcp_try_set_exclusive_push_admission`]
+    /// preserving the fail-closed in-process tightening semantics.
+    pub fn mcp_set_exclusive_push_admission(
+        &self,
+        policy: subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy,
+    ) {
+        let _ = self.mcp_try_set_exclusive_push_admission(policy);
+    }
+
+    /// Return a handle to the managed [`subscriptions::McpServerHost`] for
+    /// secret-free snapshots and isolated verification tuning.
+    pub fn mcp_server_host(&self) -> subscriptions::McpServerHost {
+        self.inner.mcp_host.server_host.clone()
+    }
+
+    /// Return a secret-free snapshot of the shared exclusive collector
+    /// coordinator (covering both legacy Collect and standard Push leases).
+    pub fn mcp_exclusive_coordinator_snapshot(
+        &self,
+    ) -> Vec<subscriptions::exclusive_lease::ExclusiveCoordinatorSlotSnapshot> {
+        self.inner.mcp_host.exclusive_coordinator.snapshot()
+    }
+
+    /// Return a clone of the shared exclusive collector coordinator (used in
+    /// isolated fault-injection and stop-unconfirmed verification).
+    pub fn mcp_exclusive_coordinator(
+        &self,
+    ) -> subscriptions::exclusive_lease::ExclusiveCollectorCoordinator {
+        self.inner.mcp_host.exclusive_coordinator.clone()
+    }
+
+    /// Explicitly establish a fresh live baseline (`cursor: None`) for a
+    /// degraded subscription ONLY after a sanitized gap has been durably
+    /// persisted in `inbox.db`.
+    pub async fn mcp_reestablish_subscription_baseline(
+        &self,
+        agent_id: &str,
+        binding_id: &str,
+    ) -> Result<McpSubscriptionSummary, McpHostError> {
+        subscriptions::exclusive_migration::reestablish_subscription_baseline(
+            self, agent_id, binding_id,
+        )
+        .await
+    }
+
+    /// Explicitly migrate legacy Resolve/Collect bindings for `connector_id`
+    /// to standard Push with confirmed stop, preserved pending deliveries,
+    /// identity/authorization recheck, and poll-parameter cleanup.
+    pub async fn mcp_migrate_exclusive_connector_to_push(
+        &self,
+        connector_id: &str,
+    ) -> Result<subscriptions::exclusive_migration::ExclusiveMigrationReport, McpHostError> {
+        subscriptions::exclusive_migration::migrate_exclusive_connector_to_push(self, connector_id)
+            .await
+    }
+
+    /// Explicitly roll back standard Push bindings for `connector_id` to a
+    /// matching legacy Resolve/Collect version after confirming Push stop.
+    pub async fn mcp_rollback_exclusive_connector_to_collect(
+        &self,
+        connector_id: &str,
+    ) -> Result<subscriptions::exclusive_migration::ExclusiveRollbackReport, McpHostError> {
+        subscriptions::exclusive_migration::rollback_exclusive_connector_to_collect(
+            self,
+            connector_id,
+        )
+        .await
     }
 
     /// Resume persisted non-revoked MCP subscriptions after host startup.

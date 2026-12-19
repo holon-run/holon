@@ -1338,6 +1338,38 @@ jobs:
           test -x "${bin_path}"
           echo "HOLON_TEST_FEISHU_MCP_BIN=${bin_path}" >> "${GITHUB_ENV}"
 
+      - name: Build pinned exclusive Push MCP plugins from agentinbox
+        if: matrix.shard == 'misc'
+        run: |
+          set -euo pipefail
+          pin_file="tests/mcp_event_plugin/fixtures/exclusive-push/plugin-pin.json"
+          repo_url="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sourceRepository"])' "${pin_file}")"
+          commit_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sourceCommit"])' "${pin_file}")"
+          tg_dir="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"]["telegram"]["directory"])' "${pin_file}")"
+          tg_entry="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"]["telegram"]["distEntry"])' "${pin_file}")"
+          fs_dir="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"]["feishu"]["directory"])' "${pin_file}")"
+          fs_entry="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"]["feishu"]["distEntry"])' "${pin_file}")"
+          build_dir="${RUNNER_TEMP}/agentinbox-exclusive-push"
+          rm -rf "${build_dir}"
+          mkdir -p "${build_dir}"
+          git -C "${build_dir}" init -q
+          git -C "${build_dir}" remote add origin "${repo_url}.git"
+          git -C "${build_dir}" fetch --depth 1 origin "${commit_sha}"
+          git -C "${build_dir}" checkout --detach FETCH_HEAD
+          test "$(git -C "${build_dir}" rev-parse HEAD)" = "${commit_sha}"
+          (
+            cd "${build_dir}"
+            npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+            npm --prefix "${tg_dir}" run build
+            npm --prefix "${fs_dir}" run build
+          )
+          tg_js="${build_dir}/${tg_entry}"
+          fs_js="${build_dir}/${fs_entry}"
+          test -f "${tg_js}"
+          test -f "${fs_js}"
+          echo "HOLON_TEST_TELEGRAM_PUSH_MCP_JS=${tg_js}" >> "${GITHUB_ENV}"
+          echo "HOLON_TEST_FEISHU_PUSH_MCP_JS=${fs_js}" >> "${GITHUB_ENV}"
+
       - name: Run test shard
         env:
           # Scope selection to this step so the RUST_* cache fingerprint stays stable.

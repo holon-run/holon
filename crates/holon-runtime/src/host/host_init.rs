@@ -450,6 +450,7 @@ impl RuntimeHost {
             ),
         );
         let (runtime_recovery_tx, runtime_recovery_rx) = mpsc::unbounded_channel();
+        let mcp_host = crate::mcp::McpHostState::for_home(&registry.config().home_dir);
         let host = Self {
             inner: Arc::new(HostInner {
                 registry,
@@ -460,7 +461,7 @@ impl RuntimeHost {
                 inbox_wake_notify: Arc::new(Notify::new()),
                 inbox_wake_token: CancellationToken::new(),
                 inbox_wake_handle: Mutex::new(None),
-                mcp_host: crate::mcp::McpHostState::default(),
+                mcp_host,
                 session_activity: Arc::new(Default::default()),
                 session_activity_token: CancellationToken::new(),
                 session_activity_handle: Mutex::new(None),
