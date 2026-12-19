@@ -4,6 +4,7 @@ use crate::checkpoint_prompts::COMPACTION_BOUNDARY_FULL_PROGRESS_CHECKPOINT_PROM
 mod budget;
 mod checkpoint;
 mod messages;
+mod recovery_constraints;
 
 fn project_with_inference_time(
     rounds: &[TurnRoundRecord],

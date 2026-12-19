@@ -1602,6 +1602,7 @@ fn anthropic_empty_completed_stream_is_retryable_and_preserves_usage() {
         &[],
         "anthropic/claude-test",
         "https://example.test",
+        true,
         None,
     )
     .expect_err("empty completed stream should fail");
@@ -1644,6 +1645,7 @@ fn anthropic_nonempty_unsupported_block_remains_fail_fast() {
         &[],
         "anthropic/claude-test",
         "https://example.test",
+        false,
         None,
     )
     .expect_err("unsupported block should fail");
@@ -1651,6 +1653,101 @@ fn anthropic_nonempty_unsupported_block_remains_fail_fast() {
     let classification = crate::provider::retry::classify_provider_error(&error);
     assert_eq!(classification.kind, ProviderFailureKind::InvalidResponse);
     assert_eq!(classification.disposition, RetryDisposition::FailFast);
+}
+
+#[test]
+fn anthropic_empty_stream_model_context_window_exceeded_maps_to_non_retryable_context_overflow() {
+    let parsed = MessagesResponse {
+        id: Some("msg_bigmodel_overflow".into()),
+        content: Vec::new(),
+        stop_reason: Some("model_context_window_exceeded".into()),
+        usage: Some(ApiUsage {
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            ..Default::default()
+        }),
+        context_management: None,
+    };
+    let request = ProviderTurnRequest::plain("system", Vec::new(), Vec::new());
+    let error = anthropic_messages_response_to_turn_response(
+        parsed,
+        None,
+        &request,
+        &[],
+        None,
+        &json!({}),
+        "bigmodel",
+        "glm-4.6v",
+        AnthropicCacheStrategy::MessagesNative,
+        &[],
+        "bigmodel@default/glm-4.6v",
+        "https://open.bigmodel.cn/api/anthropic/v1/messages",
+        true,
+        None,
+    )
+    .expect_err("empty model_context_window_exceeded stream must fail");
+
+    let classification = crate::provider::retry::classify_provider_error(&error);
+    assert_eq!(classification.kind, ProviderFailureKind::ContractError);
+    assert_eq!(classification.disposition, RetryDisposition::FailFast);
+    assert!(crate::provider::provider_error_is_context_length_exceeded(
+        &error
+    ));
+    assert!(
+        !crate::provider::provider_error_is_http_context_length_exceeded(&error),
+        "HTTP 200 SSE context overflow must not be treated as pre-stream HTTP 400/413"
+    );
+    let diagnostics = crate::provider::provider_transport_diagnostics(&error)
+        .expect("empty model_context_window_exceeded must carry diagnostics");
+    assert_eq!(diagnostics.status, Some(200));
+    assert_eq!(diagnostics.streaming, Some(true));
+    assert_eq!(diagnostics.response_stream_started, Some(true));
+}
+
+#[test]
+fn anthropic_nonempty_stream_model_context_window_exceeded_preserves_output_semantics() {
+    let parsed = MessagesResponse {
+        id: Some("msg_partial_output".into()),
+        content: vec![ApiResponseBlock {
+            kind: "text".into(),
+            text: Some("Partial answer before hitting window limit.".into()),
+            ..Default::default()
+        }],
+        stop_reason: Some("model_context_window_exceeded".into()),
+        usage: Some(ApiUsage {
+            input_tokens: Some(12000),
+            output_tokens: Some(18),
+            ..Default::default()
+        }),
+        context_management: None,
+    };
+    let request = ProviderTurnRequest::plain("system", Vec::new(), Vec::new());
+    let response = anthropic_messages_response_to_turn_response(
+        parsed,
+        None,
+        &request,
+        &[],
+        None,
+        &json!({}),
+        "bigmodel",
+        "glm-4.6v",
+        AnthropicCacheStrategy::MessagesNative,
+        &[],
+        "bigmodel@default/glm-4.6v",
+        "https://open.bigmodel.cn/api/anthropic/v1/messages",
+        true,
+        None,
+    )
+    .expect("non-empty model_context_window_exceeded response must keep output semantics");
+
+    assert_eq!(
+        response.stop_reason.as_deref(),
+        Some("model_context_window_exceeded")
+    );
+    assert!(matches!(
+        response.blocks.as_slice(),
+        [ModelBlock::Text { text }] if text == "Partial answer before hitting window limit."
+    ));
 }
 
 #[test]

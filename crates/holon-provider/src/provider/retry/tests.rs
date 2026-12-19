@@ -851,25 +851,244 @@ fn http_400_auth_stays_terminal_even_if_context_overflow_is_mentioned() {
 
 #[test]
 fn http_400_quota_keeps_its_code_and_classification() {
-    for code in ["insufficient_quota", "quota_exceeded"] {
+    for status in [StatusCode::BAD_REQUEST, StatusCode::PAYLOAD_TOO_LARGE] {
+        for code in [
+            "insufficient_quota",
+            "quota_exceeded",
+            "rate_limit_exceeded",
+            "billing_hard_limit_reached",
+        ] {
+            let error = classify_status_error_with_trace(
+                "request failed",
+                "response_status",
+                None,
+                None,
+                None,
+                status,
+                serde_json::json!({"error": {"code": code, "message": "prompt is too long"}})
+                    .to_string(),
+                None,
+                None,
+            );
+            assert_eq!(crate::provider::provider_error_code(&error), Some(code));
+            assert_eq!(
+                classify_provider_error(&error).kind,
+                ProviderFailureKind::ContractError
+            );
+            assert!(
+                !crate::provider::provider_error_is_http_context_length_exceeded(&error),
+                "status={status} code={code}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pre_stream_http_400_and_413_provider_context_overflow_positive_and_negative_samples() {
+    use crate::provider::{
+        provider_error_code, provider_error_is_context_length_exceeded,
+        provider_error_is_http_context_length_exceeded,
+    };
+
+    // Sanitized positive samples: explicit input context overflow on HTTP 400 and 413.
+    for (label, status, body) in [
+        (
+            "minimax_2013_without_standalone_code",
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"invalid params, context window exceeds limit (2013)"}}"#,
+        ),
+        (
+            "deepseek_maximum_context_length_requested",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"This model's maximum context length is 1048576 tokens. However, you requested 1100000 tokens (1091808 in the messages, 8192 in the completion). Please reduce the length of the messages or completion."}}"#,
+        ),
+        (
+            "deepseek_maximum_context_length_messages_resulted",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"This model's maximum context length is 131072 tokens. However, your messages resulted in 140000 tokens. Please reduce the length of the messages."}}"#,
+        ),
+        (
+            "bigmodel_1210_with_explicit_combined_overflow_string_code",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"1210","message":"Input validation error: `inputs` tokens + `max_new_tokens` must be <= 16384"}}"#,
+        ),
+        (
+            "bigmodel_1210_with_explicit_combined_overflow_numeric_code",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":1210,"message":"Input validation error: `inputs` tokens + `max_new_tokens` must be <= 16384"}}"#,
+        ),
+        (
+            "dashscope_range_with_explicit_upper_bound_exceeded_got",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"InvalidParameter","message":"Range of input length should be [1, 32768], got 40000"}}"#,
+        ),
+        (
+            "dashscope_range_with_explicit_upper_bound_exceeded_current_length",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"InvalidParameter","message":"Range of input length should be [1, 32768], current length is 40000"}}"#,
+        ),
+        (
+            "dashscope_explicit_input_length_exceeds_maximum",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"InvalidParameter","message":"Input length 40000 exceeds maximum length 32768"}}"#,
+        ),
+        (
+            "http_413_explicit_prompt_too_long",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"#,
+        ),
+        (
+            "http_413_explicit_code_context_length_exceeded",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            r#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}"#,
+        ),
+    ] {
         let error = classify_status_error_with_trace(
             "request failed",
             "response_status",
             None,
             None,
             None,
-            StatusCode::BAD_REQUEST,
-            serde_json::json!({"error": {"code": code, "message": "prompt is too long"}})
-                .to_string(),
+            status,
+            body.into(),
             None,
             None,
         );
-        assert_eq!(crate::provider::provider_error_code(&error), Some(code));
         assert_eq!(
-            classify_provider_error(&error).kind,
-            ProviderFailureKind::ContractError
+            provider_error_code(&error),
+            Some("context_length_exceeded"),
+            "positive case failed: {label}"
         );
-        assert!(!crate::provider::provider_error_is_http_context_length_exceeded(&error));
+        assert!(
+            provider_error_is_context_length_exceeded(&error),
+            "positive case failed: {label}"
+        );
+        assert!(
+            provider_error_is_http_context_length_exceeded(&error),
+            "positive case failed: {label}"
+        );
+        let classification = classify_provider_error(&error);
+        assert_eq!(classification.kind, ProviderFailureKind::ContractError);
+        assert_eq!(
+            classification.disposition,
+            super::RetryDisposition::FailFast
+        );
+    }
+
+    // Negative counterexamples: ambiguous range, lower bound, bare error code,
+    // bare 413 status, ordinary parameter, auth, quota, and echoed request text
+    // must never normalize into context_length_exceeded.
+    for (label, status, body) in [
+        (
+            "dashscope_ambiguous_range_without_actual_length",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"InvalidParameter","message":"Range of input length should be [1, 32768]"}}"#,
+        ),
+        (
+            "dashscope_range_lower_bound_got_zero",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"InvalidParameter","message":"Range of input length should be [1, 32768], got 0"}}"#,
+        ),
+        (
+            "dashscope_lower_bound_minimum_length",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"InvalidParameter","message":"Input length 0 is less than minimum length 1"}}"#,
+        ),
+        (
+            "bigmodel_bare_1210_generic_message",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"1210","message":"API call parameter error"}}"#,
+        ),
+        (
+            "bigmodel_bare_1210_without_message",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"1210"}}"#,
+        ),
+        (
+            "minimax_bare_2013_without_overflow_phrase",
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"invalid params (2013)"}}"#,
+        ),
+        (
+            "bare_numeric_code_2013",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"2013","message":"invalid params"}}"#,
+        ),
+        (
+            "ordinary_parameter_max_new_tokens_only",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"1210","message":"Input validation error: `max_new_tokens` must be <= 4096"}}"#,
+        ),
+        (
+            "ordinary_parameter_lower_bound_inputs_tokens",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"1210","message":"Input validation error: `inputs` tokens must be >= 1"}}"#,
+        ),
+        (
+            "deepseek_context_length_mentioned_with_zero_requested",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"This model's maximum context length is 128000 tokens. However, you requested 0 tokens."}}"#,
+        ),
+        (
+            "deepseek_context_length_mentioned_with_ordinary_param_error",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"This model's maximum context length is 128000 tokens. Invalid parameter temperature."}}"#,
+        ),
+        (
+            "bare_http_413_json_payload_too_large",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            r#"{"error":{"message":"Request Entity Too Large"}}"#,
+        ),
+        (
+            "bare_http_413_plain_text_payload_too_large",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "413 Payload Too Large",
+        ),
+        (
+            "http_413_auth_error_mentioning_overflow",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            r#"{"error":{"code":"invalid_api_key","message":"Request not authenticated; prompt is too long."}}"#,
+        ),
+        (
+            "http_400_request_echo_non_error_field",
+            StatusCode::BAD_REQUEST,
+            r#"{"echoed_input":"invalid params, context window exceeds limit (2013)"}"#,
+        ),
+        (
+            "http_400_request_echo_double_quoted_in_message",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"invalid_request_error","message":"Invalid value \"prompt is too long\" for parameter query"}}"#,
+        ),
+        (
+            "http_400_request_echo_single_quoted_in_message",
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"invalid_request_error","message":"Unknown field 'context window exceeds limit (2013)'"}}"#,
+        ),
+    ] {
+        let error = classify_status_error_with_trace(
+            "request failed",
+            "response_status",
+            None,
+            None,
+            None,
+            status,
+            body.into(),
+            None,
+            None,
+        );
+        assert_ne!(
+            provider_error_code(&error),
+            Some("context_length_exceeded"),
+            "negative case must not normalize: {label}"
+        );
+        assert!(
+            !provider_error_is_context_length_exceeded(&error),
+            "negative case must not normalize: {label}"
+        );
+        assert!(
+            !provider_error_is_http_context_length_exceeded(&error),
+            "negative case must not trigger HTTP context retry: {label}"
+        );
     }
 }
 

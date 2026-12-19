@@ -40,7 +40,7 @@ mod timers;
 #[cfg(holon_lib_test_shard = "a")]
 mod tui_pipeline_e2e;
 #[cfg(holon_lib_test_shard = "a")]
-mod turns;
+pub(in crate::runtime) mod turns;
 #[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 mod wake_hints;
 #[cfg(holon_lib_test_shard = "a")]

@@ -382,8 +382,16 @@ impl AgentProvider for FallbackProvider {
                         attempt = attempt.saturating_add(1);
                         continue;
                     }
-                    // Content refusal is not an availability failure to route around.
-                    if provider_error_code(&error) == Some("gemini_content_blocked") {
+                    // Content refusal and already-opened stream context overflow are not
+                    // availability failures that may be replayed on another route.
+                    let stream_context_overflow = provider_error_code(&error)
+                        == Some("context_length_exceeded")
+                        && provider_transport_diagnostics(&error)
+                            .and_then(|diagnostics| diagnostics.response_stream_started)
+                            == Some(true);
+                    if provider_error_code(&error) == Some("gemini_content_blocked")
+                        || stream_context_overflow
+                    {
                         pending_fallback_model_ref = None;
                     }
                     pending_fallback_disposition = pending_fallback_model_ref

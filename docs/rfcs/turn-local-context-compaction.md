@@ -481,22 +481,74 @@ If implemented correctly, this should:
 - keep recap deterministic and testable
 - work especially well once command-family outputs are already standardized and
   bounded
-- on an explicit provider context rejection, recover within the same turn only
-  when the failed dispatch is known to have produced no output or tool effects.
-  Try compacting completed rounds first, then shrinking eligible recent history
-  if needed. Send at most one smaller, hard-limit-checked request, without
-  executing completed tools again. Compacting for the retry does not turn an
-  ordinary agent reply into a private checkpoint. Otherwise end the turn with
-  a handoff based on recorded results, not another model call.
-- Settle an explicit non-streaming HTTP 400 context rejection as a failed
+- on an explicit pre-stream HTTP 400/413 provider context rejection, recover
+  within the same turn only when safety conditions hold (see Section 17.1).
+  Try bounded local compaction (multi-round recap, stronger structured
+  tool-result receipts without raw JSON truncation, and eligible recent-history
+  trimming), send at most one smaller, full-request-preview-verified request
+  per turn without re-executing completed tools, and retain the resulting
+  compaction constraints for subsequent tool rounds in the same turn.
+  Compacting for the retry does not turn an ordinary agent reply into a private
+  checkpoint. Otherwise end the turn with a handoff based on recorded results,
+  not another model call.
+- Settle an explicit pre-stream HTTP 400/413 context rejection as a failed
   request, not a failed route. The dispatch still counts against its original
   episode budget, and any retry goes through ordinary admission. If admission
   refuses the retry, hand off from the recorded results without another
-  provider request. A canonical overflow from local preflight or a response
-  stream still gets the context-specific handoff but does not permit a retry.
+  provider request. A canonical overflow from local preflight or an already-opened
+  response stream (including HTTP 200 SSE empty output with
+  `stop_reason=model_context_window_exceeded`) still gets the context-specific
+  handoff without automatic replay or fallback retry.
 - Attach request budget counts and estimate provenance to the existing
   request-finished audit record, keyed by its request ID; do not emit a
   separate event or record prompt content.
+
+### 17.1 Context-Overflow Recovery Contract
+
+1. **Pre-stream normalization and safety gates.** Transport adapters normalize
+   only explicit pre-stream HTTP 400/413 input-context-overflow rejections into
+   canonical `context_length_exceeded` (e.g., Anthropic `prompt is too long`,
+   OpenAI/Codex `context_length_exceeded`, MiniMax `context window exceeds limit (2013)`
+   without a standalone `code`, DeepSeek explicit `maximum context length`
+   over-limit messages, BigModel `1210` paired with explicit combined
+   input+output token overflow, and DashScope messages proving actual input
+   length exceeds the upper bound). Adapters never normalize from status code,
+   bare numeric codes, ambiguous or lower-bound range messages, ordinary
+   parameter errors, auth/quota errors, or echoed request text. Recovery
+   requires single dispatched attempt, fail-fast contract outcome, confirmed
+   pre-stream state (`response_stream_started == false`), no provider message
+   ID, and zero output/reasoning tokens; incomplete evidence forbids retrying.
+2. **Mid-stream and 200 SSE overflow semantics.** Once a response stream has
+   started, Holon never replays or switches routes for context overflow. An
+   HTTP 200 SSE completion with empty content and
+   `stop_reason=model_context_window_exceeded` maps to fail-fast
+   `context_length_exceeded` (not retryable `empty_response`) so the turn emits
+   a context-overflow diagnostic and handoff with zero retries. When a 200 SSE
+   response with `stop_reason=model_context_window_exceeded` already carries
+   content blocks, existing output semantics are preserved without replay.
+3. **Bounded local shrinkage verified before dispatch.** Before sending a
+   recovery retry, the runtime runs a bounded local search across multi-round
+   recap folding, stronger structured tool-result receipts via
+   `semantic_projection` (never raw JSON truncation), and bounded `recent_turns`
+   reprojection—without re-executing tools and while preserving tool-call
+   pairing, references/citations, real operator follow-ups, and non-trimmable
+   blocks. Candidate acceptance requires same-metric full wire request preview
+   verification (`preview_context_retry`) proving strict shrinkage and fit
+   within the active route's budget; otherwise zero retry is sent.
+4. **Per-turn quota and turn-scoped constraint retention.** All tool rounds and
+   recovery entry points within one turn share at most one extra dispatch for
+   context-overflow recovery. Route reselection recalculates budgets for the
+   new route without resetting this quota. Once recovery succeeds, the turn
+   retains its in-memory compaction constraints—folded history boundary
+   (`min_compacted_rounds`), exact-tail cap (`max_exact_tail_rounds`),
+   per-round structured tool-output caps (`round_tool_output_budgets`), and any
+   reduced `recent_turns` projection—across subsequent tool rounds of that turn.
+   Subsequent rounds may compress further and may grow with new inputs, but
+   never re-expand already-compacted history. Durable history is never mutated
+   and constraints never carry over into the next turn. Terminal overflow
+   diagnostics distinguish `not_retried`, `recovery_retry_failed`, and
+   `post_recovery_overflow` (when recovery succeeded earlier in the turn and
+   later new input overflowed again).
 
 ## 18. Open Questions
 

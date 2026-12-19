@@ -13,6 +13,7 @@ use holon_tools::{
     ToolCall, ToolSpec,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
 use tracing::debug;
 
 use crate::{checkpoint_prompts::CHECKPOINT_RESUME_PROMPT, PromptStability};
@@ -179,6 +180,115 @@ pub struct TurnLocalCompactionStats {
 pub struct TurnLocalProjection {
     pub conversation: Vec<ConversationMessage>,
     pub compaction: Option<TurnLocalCompactionStats>,
+}
+
+/// Turn-scoped compaction constraints retained in memory after a successful
+/// context-overflow recovery (or further compaction within the same turn).
+/// Never persisted to durable history and never inherited by the next turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnLocalCompactionConstraints {
+    /// Minimum number of leading completed rounds that must remain folded into
+    /// the deterministic recap (monotonically non-decreasing within a turn).
+    pub min_compacted_rounds: usize,
+    /// Optional upper bound on how many recent completed rounds may remain in
+    /// the exact tail. When set, subsequent rounds stay within this tail bound
+    /// so already-compacted history cannot re-expand.
+    pub max_exact_tail_rounds: Option<usize>,
+    /// Per-round upper bound on structured tool-result projection tokens
+    /// (keyed by `TurnRoundRecord::round`), ensuring previously summarized
+    /// tool results stay compact while allowing new rounds to grow.
+    pub round_tool_output_budgets: BTreeMap<usize, usize>,
+}
+
+impl TurnLocalCompactionConstraints {
+    pub fn is_empty(&self) -> bool {
+        self.min_compacted_rounds == 0
+            && self.max_exact_tail_rounds.is_none()
+            && self.round_tool_output_budgets.is_empty()
+    }
+
+    pub fn effective_tool_output_budget_for_round(
+        &self,
+        round: usize,
+        default_budget: usize,
+    ) -> usize {
+        self.round_tool_output_budgets
+            .get(&round)
+            .copied()
+            .map_or(default_budget, |cap| cap.min(default_budget))
+    }
+
+    pub fn required_tail_start(&self, total_rounds: usize) -> usize {
+        if total_rounds < 2 {
+            return 0;
+        }
+        let by_folded_prefix = self.min_compacted_rounds.min(total_rounds - 1);
+        let by_tail_cap = self
+            .max_exact_tail_rounds
+            .filter(|&cap| cap > 0 && total_rounds > cap)
+            .map(|cap| total_rounds - cap)
+            .unwrap_or(0);
+        by_folded_prefix.max(by_tail_cap)
+    }
+
+    /// Tighten this constraint set monotonically with another constraint set.
+    pub fn tighten_from(&mut self, other: &Self) {
+        self.min_compacted_rounds = self.min_compacted_rounds.max(other.min_compacted_rounds);
+        if let Some(other_cap) = other.max_exact_tail_rounds {
+            self.max_exact_tail_rounds = Some(
+                self.max_exact_tail_rounds
+                    .map_or(other_cap, |existing| existing.min(other_cap)),
+            );
+        }
+        for (&round, &budget) in &other.round_tool_output_budgets {
+            self.round_tool_output_budgets
+                .entry(round)
+                .and_modify(|existing| *existing = (*existing).min(budget))
+                .or_insert(budget);
+        }
+    }
+}
+
+/// Build a bounded, strictly descending sequence of structured tool-result
+/// compaction budgets for the tail rounds (`rounds[tail_start..]`) during
+/// context-overflow recovery. Each budget is strictly smaller than the largest
+/// currently-projected compactable tool result in the tail so
+/// `semantic_projection::project` can emit a tighter valid JSON receipt
+/// without raw JSON truncation.
+pub fn recovery_tool_output_budget_ladder(
+    rounds: &[TurnRoundRecord],
+    tail_start: usize,
+    default_tool_output_budget: usize,
+    constraints: &TurnLocalCompactionConstraints,
+) -> Vec<usize> {
+    let tail = rounds.get(tail_start..).unwrap_or(&[]);
+    let mut max_compactable_tokens = 0usize;
+    for round in tail {
+        let round_cap = constraints
+            .effective_tool_output_budget_for_round(round.round, default_tool_output_budget);
+        for (index, result) in round.tool_results.iter().enumerate() {
+            if round.tool_result_envelopes.get(index).is_some() {
+                let effective_tokens = estimate_tool_result_block_tokens(result).min(round_cap);
+                max_compactable_tokens = max_compactable_tokens.max(effective_tokens);
+            }
+        }
+    }
+    if max_compactable_tokens <= 32 {
+        return Vec::new();
+    }
+    let mut ladder = Vec::new();
+    for &target in &[512usize, 256, 128, 64] {
+        if target < max_compactable_tokens {
+            ladder.push(target);
+        }
+    }
+    let half = max_compactable_tokens / 2;
+    if half >= 32 && half < max_compactable_tokens && half < 512 && !ladder.contains(&half) {
+        ladder.push(half);
+        ladder.sort_unstable_by(|a, b| b.cmp(a));
+    }
+    ladder.truncate(5);
+    ladder
 }
 
 #[derive(Debug, Clone)]
@@ -1080,6 +1190,40 @@ pub fn build_turn_local_projection_with_budget(
     current_time: Option<&str>,
     estimate_input: impl Fn(ProjectionInputEstimate, bool) -> usize,
 ) -> TurnLocalProjectionOutcome {
+    build_turn_local_projection_with_constraints(
+        prompt_frame,
+        rounds,
+        available_tools,
+        checkpoint_state,
+        checkpoint_request_id,
+        request_prompt_budget,
+        compaction_trigger_budget,
+        keep_recent_budget,
+        tool_output_budget,
+        runtime_reminder,
+        current_time,
+        &TurnLocalCompactionConstraints::default(),
+        estimate_input,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_turn_local_projection_with_constraints(
+    prompt_frame: &ProviderPromptFrame,
+    rounds: &[TurnRoundRecord],
+    available_tools: &[ToolSpec],
+    checkpoint_state: Option<&TurnLocalCheckpointAnchor<'_>>,
+    checkpoint_request_id: Option<String>,
+    request_prompt_budget: usize,
+    compaction_trigger_budget: usize,
+    keep_recent_budget: usize,
+    tool_output_budget: usize,
+    runtime_reminder: Option<&str>,
+    current_time: Option<&str>,
+    constraints: &TurnLocalCompactionConstraints,
+    estimate_input: impl Fn(ProjectionInputEstimate, bool) -> usize,
+) -> TurnLocalProjectionOutcome {
+    let required_tail_start = constraints.required_tail_start(rounds.len());
     let tool_overhead_estimated_tokens = estimate_tool_specs_tokens(available_tools);
     let system_prompt_estimated_tokens = estimate_prompt_frame_tokens(prompt_frame);
     let context_attachment_estimated_tokens =
@@ -1134,7 +1278,9 @@ pub fn build_turn_local_projection_with_budget(
     let mut tool_bounded_stats = ToolResultProjectionStats::default();
     let mut tool_bounded_projection_available = true;
     for round in rounds {
-        let Some((messages, round_stats)) = compacted_round_messages(round, tool_output_budget)
+        let round_tool_budget =
+            constraints.effective_tool_output_budget_for_round(round.round, tool_output_budget);
+        let Some((messages, round_stats)) = compacted_round_messages(round, round_tool_budget)
         else {
             tool_bounded_projection_available = false;
             break;
@@ -1157,7 +1303,9 @@ pub fn build_turn_local_projection_with_budget(
             tool_bounded_stats.compacted_tool_results > 0,
         )
         .saturating_sub(tool_overhead_estimated_tokens);
-        if soft_input_estimate <= trigger_effective_budget_estimated_tokens {
+        if required_tail_start == 0
+            && soft_input_estimate <= trigger_effective_budget_estimated_tokens
+        {
             let compaction = (tool_bounded_stats.compacted_tool_results > 0).then_some(
                 TurnLocalCompactionStats {
                     trigger_reason: "tool_output_budget_exceeded",
@@ -1198,28 +1346,32 @@ pub fn build_turn_local_projection_with_budget(
         trigger_effective_budget_estimated_tokens
     };
 
-    // Try folding consecutive identical tool-call rounds before more aggressive compaction.
-    let folded = fold_repeated_tool_call_rounds(
-        prompt_frame,
-        runtime_reminder,
-        current_time,
-        rounds,
-        exact_estimated_tokens,
-        request_prompt_budget,
-        compaction_trigger_budget,
-        keep_recent_budget,
-        tool_output_budget,
-        effective_budget_estimated_tokens,
-        tool_overhead_estimated_tokens,
-        trigger_budget_fallback_applied,
-    );
-    if let Some(outcome) = folded {
-        return outcome;
+    // Try folding consecutive identical tool-call rounds only when no folded
+    // history boundary constraint requires keeping earlier rounds in the recap.
+    if required_tail_start == 0 && constraints.round_tool_output_budgets.is_empty() {
+        let folded = fold_repeated_tool_call_rounds(
+            prompt_frame,
+            runtime_reminder,
+            current_time,
+            rounds,
+            exact_estimated_tokens,
+            request_prompt_budget,
+            compaction_trigger_budget,
+            keep_recent_budget,
+            tool_output_budget,
+            effective_budget_estimated_tokens,
+            tool_overhead_estimated_tokens,
+            trigger_budget_fallback_applied,
+        );
+        if let Some(outcome) = folded {
+            return outcome;
+        }
     }
 
     // A round recap cannot reduce a single-round history. When the tool-bounded
     // projection fits the hard request budget, return it so Tier-0 tool output
-    // limits are still enforced rather than bypassing back to exact_conversation.
+    // limits and per-round recovery constraints are enforced rather than
+    // bypassing back to exact_conversation.
     if rounds.len() < 2 && tool_bounded_projection_available {
         let projected_estimated_tokens =
             tool_bounded_estimated_tokens.expect("tool-bounded projection tokens were computed");
@@ -1282,8 +1434,10 @@ pub fn build_turn_local_projection_with_budget(
         // Prefer a recoverable projection from the canonical envelope before any
         // text degradation. If the compact receipt itself cannot fit, fail closed.
         if let Some(last_round) = rounds.last() {
+            let last_round_tool_budget = constraints
+                .effective_tool_output_budget_for_round(last_round.round, tool_output_budget);
             if let Some((compacted_messages, tool_stats)) =
-                compacted_round_messages(last_round, tool_output_budget)
+                compacted_round_messages(last_round, last_round_tool_budget)
             {
                 let mut compacted_conversation = vec![ConversationMessage::UserBlocks(
                     prompt_frame.context_blocks.clone(),
@@ -1310,7 +1464,7 @@ pub fn build_turn_local_projection_with_budget(
                             prompt_budget_estimated_tokens: request_prompt_budget,
                             compaction_trigger_estimated_tokens: compaction_trigger_budget,
                             keep_recent_estimated_tokens: keep_recent_budget,
-                            tool_output_budget_estimated_tokens: tool_output_budget,
+                            tool_output_budget_estimated_tokens: last_round_tool_budget,
                             effective_budget_estimated_tokens:
                                 hard_effective_budget_estimated_tokens,
                             tool_overhead_estimated_tokens,
@@ -1338,7 +1492,7 @@ pub fn build_turn_local_projection_with_budget(
             } else if last_round
                 .tool_results
                 .iter()
-                .any(|result| estimate_tool_result_block_tokens(result) > tool_output_budget)
+                .any(|result| estimate_tool_result_block_tokens(result) > last_round_tool_budget)
             {
                 return baseline_over_budget(
                     "minimum_compact_tool_receipt_unfit",
@@ -1400,7 +1554,10 @@ pub fn build_turn_local_projection_with_budget(
         );
     }
 
-    let preferred_tail_start = select_exact_tail_start(rounds, keep_recent_budget).max(1);
+    let preferred_tail_start = select_exact_tail_start(rounds, keep_recent_budget)
+        .max(1)
+        .max(required_tail_start);
+    let mut best_constrained_tail: Option<TurnLocalProjection> = None;
 
     'tail: for tail_start in preferred_tail_start..=minimum_tail_start {
         let mut conversation = vec![ConversationMessage::UserBlocks(
@@ -1411,7 +1568,9 @@ pub fn build_turn_local_projection_with_budget(
         let mut projected_exact_tail = Vec::new();
         let mut tool_stats = ToolResultProjectionStats::default();
         for round in exact_tail {
-            let Some((messages, round_stats)) = compacted_round_messages(round, tool_output_budget)
+            let round_tool_budget =
+                constraints.effective_tool_output_budget_for_round(round.round, tool_output_budget);
+            let Some((messages, round_stats)) = compacted_round_messages(round, round_tool_budget)
             else {
                 continue 'tail;
             };
@@ -1483,57 +1642,69 @@ pub fn build_turn_local_projection_with_budget(
 
         let projected_estimated_tokens = estimate_projection_tokens(prompt_frame, &conversation);
         let strict_fallback_applied = tail_start > preferred_tail_start;
+        let projection = TurnLocalProjection {
+            conversation,
+            compaction: Some(TurnLocalCompactionStats {
+                trigger_reason: "estimated_tokens_exceeded_trigger",
+                compacted_rounds: tail_start,
+                exact_tail_rounds: rounds.len().saturating_sub(tail_start),
+                degraded_rounds: 0,
+                pre_compaction_estimated_tokens: exact_estimated_tokens,
+                projected_estimated_tokens,
+                prompt_budget_estimated_tokens: request_prompt_budget,
+                compaction_trigger_estimated_tokens: compaction_trigger_budget,
+                keep_recent_estimated_tokens: keep_recent_budget,
+                tool_output_budget_estimated_tokens: tool_output_budget,
+                effective_budget_estimated_tokens,
+                tool_overhead_estimated_tokens,
+                compacted_tool_results: tool_stats.compacted_tool_results,
+                preserved_artifact_refs: tool_stats.preserved_artifact_refs,
+                trigger_budget_fallback_applied,
+                strict_fallback_applied,
+                checkpoint_request_id: checkpoint_request
+                    .as_ref()
+                    .and_then(|checkpoint| checkpoint.request_id.clone()),
+                checkpoint_mode: checkpoint_request
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.mode),
+                checkpoint_anchor_generation: checkpoint_request
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.anchor_generation),
+                checkpoint_base_round: checkpoint_request
+                    .as_ref()
+                    .and_then(|checkpoint| checkpoint.base_round),
+                previous_checkpoint_round: checkpoint_request
+                    .as_ref()
+                    .and_then(|checkpoint| checkpoint.previous_checkpoint_round),
+                anchor_changed_since_checkpoint: checkpoint_request
+                    .as_ref()
+                    .is_some_and(|checkpoint| checkpoint.anchor_changed_since_checkpoint),
+                last_round_degraded: false,
+            }),
+        };
         if projected_estimated_tokens <= effective_budget_estimated_tokens {
-            return TurnLocalProjectionOutcome::Projection(TurnLocalProjection {
-                conversation,
-                compaction: Some(TurnLocalCompactionStats {
-                    trigger_reason: "estimated_tokens_exceeded_trigger",
-                    compacted_rounds: tail_start,
-                    exact_tail_rounds: rounds.len().saturating_sub(tail_start),
-                    degraded_rounds: 0,
-                    pre_compaction_estimated_tokens: exact_estimated_tokens,
-                    projected_estimated_tokens,
-                    prompt_budget_estimated_tokens: request_prompt_budget,
-                    compaction_trigger_estimated_tokens: compaction_trigger_budget,
-                    keep_recent_estimated_tokens: keep_recent_budget,
-                    tool_output_budget_estimated_tokens: tool_output_budget,
-                    effective_budget_estimated_tokens,
-                    tool_overhead_estimated_tokens,
-                    compacted_tool_results: tool_stats.compacted_tool_results,
-                    preserved_artifact_refs: tool_stats.preserved_artifact_refs,
-                    trigger_budget_fallback_applied,
-                    strict_fallback_applied,
-                    checkpoint_request_id: checkpoint_request
-                        .as_ref()
-                        .and_then(|checkpoint| checkpoint.request_id.clone()),
-                    checkpoint_mode: checkpoint_request
-                        .as_ref()
-                        .map(|checkpoint| checkpoint.mode),
-                    checkpoint_anchor_generation: checkpoint_request
-                        .as_ref()
-                        .map(|checkpoint| checkpoint.anchor_generation),
-                    checkpoint_base_round: checkpoint_request
-                        .as_ref()
-                        .and_then(|checkpoint| checkpoint.base_round),
-                    previous_checkpoint_round: checkpoint_request
-                        .as_ref()
-                        .and_then(|checkpoint| checkpoint.previous_checkpoint_round),
-                    anchor_changed_since_checkpoint: checkpoint_request
-                        .as_ref()
-                        .is_some_and(|checkpoint| checkpoint.anchor_changed_since_checkpoint),
-                    last_round_degraded: false,
-                }),
-            });
+            return TurnLocalProjectionOutcome::Projection(projection);
+        }
+        if !constraints.is_empty()
+            && projected_estimated_tokens <= hard_effective_budget_estimated_tokens
+        {
+            best_constrained_tail = Some(projection);
         }
     }
 
+    if let Some(projection) = best_constrained_tail {
+        return TurnLocalProjectionOutcome::Projection(projection);
+    }
+
     if let Some(last_round) = rounds.last() {
+        let last_round_tool_budget = constraints
+            .effective_tool_output_budget_for_round(last_round.round, tool_output_budget);
         let oversized_tool_result = last_round
             .tool_results
             .iter()
-            .any(|result| estimate_tool_result_block_tokens(result) > tool_output_budget);
+            .any(|result| estimate_tool_result_block_tokens(result) > last_round_tool_budget);
         if oversized_tool_result
-            && compacted_round_messages(last_round, tool_output_budget).is_none()
+            && compacted_round_messages(last_round, last_round_tool_budget).is_none()
         {
             return baseline_over_budget(
                 "minimum_compact_tool_receipt_unfit",

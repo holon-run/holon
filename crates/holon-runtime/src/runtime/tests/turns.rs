@@ -4308,7 +4308,7 @@ async fn turn_local_compaction_fails_fast_when_baseline_exceeds_budget() {
 
 // History fixtures use the original owner and transaction, including actual
 // source sequence, canonical assignment, State projection and input publication.
-pub(super) fn publish_committed_history_fixture<'a>(
+pub(in crate::runtime) fn publish_committed_history_fixture<'a>(
     runtime: &'a RuntimeHandle,
     turn_id: &'a str,
     index: u64,

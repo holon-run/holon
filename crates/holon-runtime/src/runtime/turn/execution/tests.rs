@@ -1,7 +1,8 @@
 use super::{
-    attach_carried_provider_attempts, corrective_replay_blocks, live_input_budget,
-    merge_reselected_provider_attempts, provider_error_is_safe_for_context_recovery,
-    provider_quota_incident_identities_to_resolve, report_tool_allowed,
+    attach_carried_provider_attempts, context_length_exceeded_disposition,
+    corrective_replay_blocks, live_input_budget, merge_reselected_provider_attempts,
+    provider_error_is_safe_for_context_recovery, provider_quota_incident_identities_to_resolve,
+    report_tool_allowed, ContextLengthExceededPhase, ContextLengthRecoveryState,
 };
 use crate::context::ContextConfig;
 use crate::provider::{
@@ -15,7 +16,9 @@ use crate::tool::names;
 use crate::types::TokenUsage;
 use anyhow::anyhow;
 use chrono::Utc;
-use holon_context::turn_local_projection::build_round_estimated_tokens;
+use holon_context::turn_local_projection::{
+    build_round_estimated_tokens, TurnLocalCompactionConstraints,
+};
 use serde_json::json;
 
 #[test]
@@ -581,7 +584,14 @@ fn live_input_budget_uses_projected_baseline_after_compaction() {
         config.prompt_budget_estimated_tokens
     );
 
-    let budget = live_input_budget(&prompt, &rounds, &[], &config, 2_500);
+    let budget = live_input_budget(
+        &prompt,
+        &rounds,
+        &[],
+        &config,
+        2_500,
+        &TurnLocalCompactionConstraints::default(),
+    );
     assert!(
         budget.tokens > 0,
         "compacted long turn must still retain positive live_input_budget for P2 inputs, got 0"
@@ -591,5 +601,47 @@ fn live_input_budget_uses_projected_baseline_after_compaction() {
         "live_input_budget ({}) must deduct the projected baseline from prompt_budget ({})",
         budget.tokens,
         config.prompt_budget_estimated_tokens
+    );
+}
+
+#[test]
+fn context_length_exceeded_disposition_distinguishes_all_three_phases() {
+    let pre_stream_413 =
+        streaming_route_context_error(Some(413), Some(true), Some(false), None, None, None);
+    let mid_stream_200 =
+        streaming_route_context_error(Some(200), Some(true), Some(true), None, None, None);
+
+    assert_eq!(
+        context_length_exceeded_disposition(
+            &mid_stream_200,
+            false,
+            ContextLengthRecoveryState::Unused,
+        ),
+        (
+            ContextLengthExceededPhase::NotRetried,
+            "the response stream had already started and cannot be safely replayed",
+        )
+    );
+    assert_eq!(
+        context_length_exceeded_disposition(
+            &pre_stream_413,
+            true,
+            ContextLengthRecoveryState::InFlight,
+        ),
+        (
+            ContextLengthExceededPhase::RecoveryRetryFailed,
+            "the single recovery request was also rejected",
+        )
+    );
+    assert_eq!(
+        context_length_exceeded_disposition(
+            &pre_stream_413,
+            false,
+            ContextLengthRecoveryState::SucceededEarlierRound { recovered_round: 2 },
+        ),
+        (
+            ContextLengthExceededPhase::PostRecoveryOverflow,
+            "context overflow recurred after the turn's single recovery had already succeeded",
+        )
     );
 }
