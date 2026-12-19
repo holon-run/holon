@@ -4610,7 +4610,8 @@ impl RuntimeHandle {
         tasks.resource_refresh.retain(|task| !task.is_finished());
         // Registration and closing share one gate. Shutdown cannot miss a task
         // spawned immediately after taking the previous handles to drain.
-        let task = tokio::spawn(mutation);
+        use tracing::instrument::WithSubscriber;
+        let task = tokio::spawn(mutation.with_current_subscriber());
         if resource_refresh {
             tasks.resource_refresh.push(task.abort_handle());
         }
@@ -4650,7 +4651,10 @@ impl RuntimeHandle {
             return Ok(false);
         }
         tasks.handles.retain(|task| !task.is_finished());
-        tasks.handles.push(tokio::spawn(mutation));
+        use tracing::instrument::WithSubscriber;
+        tasks
+            .handles
+            .push(tokio::spawn(mutation.with_current_subscriber()));
         Ok(true)
     }
 
