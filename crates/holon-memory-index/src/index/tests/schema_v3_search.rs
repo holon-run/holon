@@ -1003,5 +1003,22 @@ fn weighted_reranking_prioritizes_source_weight_and_recency_decay() -> Result<()
     assert!(results[1].score > results[2].score);
     assert!(results[2].score > results[3].score);
     assert!(results[3].score > 0.0);
+
+    // Repeated searches separated by wall-clock time must return bit-for-bit
+    // identical scores for an unchanged index snapshot.
+    thread::sleep(Duration::from_millis(20));
+    let repeated = index.search(
+        "ranking_signal_token",
+        10,
+        &["default".to_string()],
+        &[],
+        None,
+        true,
+    )?;
+    assert_eq!(repeated.len(), results.len());
+    for (first, second) in results.iter().zip(repeated.iter()) {
+        assert_eq!(first.source_ref, second.source_ref);
+        assert_eq!(first.score.to_bits(), second.score.to_bits());
+    }
     Ok(())
 }

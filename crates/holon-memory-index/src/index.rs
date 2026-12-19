@@ -156,6 +156,22 @@ enum MemoryIndexAccess {
     Writer,
 }
 
+struct RawSearchCandidate {
+    document_key: String,
+    kind: String,
+    source_ref: String,
+    scope_kind: String,
+    workspace_id: Option<String>,
+    agent_id: String,
+    source_path: Option<String>,
+    title: String,
+    snippet: String,
+    raw_bm25: f64,
+    phase_weight: f64,
+    parsed_updated_at: Option<DateTime<Utc>>,
+    metadata: Value,
+}
+
 struct ScoredSearchCandidate {
     document_key: String,
     result: MemorySearchResult,
@@ -2550,10 +2566,9 @@ impl IndexStore {
         let limit = limit.clamp(1, SEARCH_LIMIT_MAX);
         let candidate_limit =
             (limit * SEARCH_CANDIDATE_LIMIT_MULTIPLIER).max(SEARCH_CANDIDATE_LIMIT_MIN);
-        let now = Utc::now();
 
         let phase_a_query = build_fts_match_query(&terms, " AND ");
-        let mut candidates = self.search_phase(
+        let mut raw_candidates = self.search_phase(
             &phase_a_query,
             &terms,
             SEARCH_PHASE_A_WEIGHT,
@@ -2562,11 +2577,10 @@ impl IndexStore {
             source_kinds,
             active_workspace_id,
             include_all_workspaces,
-            now,
         )?;
 
-        if candidates.len() < limit && terms.len() > 1 {
-            let phase_a_keys: HashSet<String> = candidates
+        if raw_candidates.len() < limit && terms.len() > 1 {
+            let phase_a_keys: HashSet<String> = raw_candidates
                 .iter()
                 .map(|candidate| candidate.document_key.clone())
                 .collect();
@@ -2580,14 +2594,52 @@ impl IndexStore {
                 source_kinds,
                 active_workspace_id,
                 include_all_workspaces,
-                now,
             )?;
-            candidates.extend(
+            raw_candidates.extend(
                 phase_b_candidates
                     .into_iter()
                     .filter(|candidate| !phase_a_keys.contains(&candidate.document_key)),
             );
         }
+
+        // Anchor recency decay to the newest valid candidate timestamp rather
+        // than wall-clock `Utc::now()` so repeated identical searches against
+        // the same index snapshot return bit-for-bit identical scores.
+        let reference_now = raw_candidates
+            .iter()
+            .filter_map(|candidate| candidate.parsed_updated_at)
+            .filter(|timestamp| timestamp.timestamp() > 0)
+            .max()
+            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+
+        let mut candidates: Vec<ScoredSearchCandidate> = raw_candidates
+            .into_iter()
+            .map(|candidate| {
+                let score = compute_final_score(
+                    candidate.raw_bm25,
+                    candidate.phase_weight,
+                    &candidate.kind,
+                    candidate.parsed_updated_at,
+                    reference_now,
+                );
+                ScoredSearchCandidate {
+                    document_key: candidate.document_key,
+                    result: MemorySearchResult {
+                        kind: candidate.kind,
+                        source_ref: candidate.source_ref,
+                        scope_kind: candidate.scope_kind,
+                        workspace_id: candidate.workspace_id,
+                        agent_id: candidate.agent_id,
+                        source_path: candidate.source_path,
+                        title: candidate.title,
+                        snippet: candidate.snippet,
+                        score,
+                        updated_at: candidate.parsed_updated_at.unwrap_or(reference_now),
+                        metadata: candidate.metadata,
+                    },
+                }
+            })
+            .collect();
 
         candidates.sort_by(|left, right| {
             right
@@ -2615,8 +2667,7 @@ impl IndexStore {
         source_kinds: &[String],
         active_workspace_id: Option<&str>,
         include_all_workspaces: bool,
-        now: DateTime<Utc>,
-    ) -> Result<Vec<ScoredSearchCandidate>> {
+    ) -> Result<Vec<RawSearchCandidate>> {
         let agent_filter = std::iter::repeat_n("?", agent_ids.len())
             .collect::<Vec<_>>()
             .join(", ");
@@ -2693,25 +2744,22 @@ impl IndexStore {
             let parsed_updated_at = DateTime::parse_from_rfc3339(&updated_at_raw)
                 .map(|dt| dt.with_timezone(&Utc))
                 .ok();
-            let score =
-                compute_final_score(raw_bm25, phase_weight, &source_kind, parsed_updated_at, now);
             let snippet =
                 resolve_search_snippet(&fts_snippet, &body_clean, &sanitized_excerpt, terms);
-            Ok(ScoredSearchCandidate {
+            Ok(RawSearchCandidate {
                 document_key,
-                result: MemorySearchResult {
-                    kind: source_kind,
-                    source_ref: row.get(1)?,
-                    scope_kind: row.get(3)?,
-                    workspace_id: row.get(4)?,
-                    agent_id: row.get(5)?,
-                    source_path: row.get(6)?,
-                    title: row.get(7)?,
-                    snippet,
-                    score,
-                    updated_at: parsed_updated_at.unwrap_or(now),
-                    metadata: serde_json::from_str(&metadata_json).unwrap_or(Value::Null),
-                },
+                kind: source_kind,
+                source_ref: row.get(1)?,
+                scope_kind: row.get(3)?,
+                workspace_id: row.get(4)?,
+                agent_id: row.get(5)?,
+                source_path: row.get(6)?,
+                title: row.get(7)?,
+                snippet,
+                raw_bm25,
+                phase_weight,
+                parsed_updated_at,
+                metadata: serde_json::from_str(&metadata_json).unwrap_or(Value::Null),
             })
         })?;
         let mut results = Vec::new();

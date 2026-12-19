@@ -2646,11 +2646,10 @@ fn memory_commands_support_output_formats_http_parity_and_structured_errors() {
     ///
     /// `score` is the Schema v3 non-negative weighted composite relevance score
     /// (`(-bm25).max(0.0) * phase_weight * source_weight * recency_decay`):
-    /// its BM25 component depends on whole-corpus statistics and its recency
-    /// decay depends on wall-clock time, so background writes or elapsed time
-    /// between the two requests can shift it without changing which documents
-    /// match or their order. Compare every other field strictly and assert
-    /// `score` only through finite/non-negative and descending-order
+    /// its BM25 component depends on whole-corpus statistics, so background
+    /// writes between the two requests can shift it without changing which
+    /// documents match or their order. Compare every other field strictly and
+    /// assert `score` only through finite/non-negative and descending-order
     /// invariants.
     fn stable_result_fields(label: &str, side: &str, result: &Value) -> Value {
         let object = result
