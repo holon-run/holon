@@ -117,21 +117,20 @@
       "tier": "core",
       "tags": ["runtime", "auth", "model", "delivery"],
       "timeout_seconds": 600,
-      "description": "Verify control authentication, the exact real model route, provider evidence, canonical tools, transcript, and brief delivery.",
+      "description": "Verify control authentication, the exact real model route, provider evidence, canonical tools and holon agent CLI introspection, transcript, and brief delivery.",
       "phases": [
         {
           "id": "delivery",
           "required_tools": [
-            "GetAgent",
+            "ExecCommand",
             "ListWorkItems",
             "ListTasks"
           ],
           "forbidden_tools": [
             "ApplyPatch",
-            "ExecCommand",
             "CreateWorkItem"
           ],
-          "prompt": "Release Docker E2E case {case_id}. Call GetAgent for the current agent. Call ListWorkItems, then call ListTasks using a small limit. Do not call mutation or shell tools. After all three tools succeed, answer with one concise sentence containing the literal marker {marker}."
+          "prompt": "Release Docker E2E case {case_id}. Run `holon agent get` via `ExecCommand` to inspect the current agent. Call `ListWorkItems`, then call `ListTasks` using a small limit. Do not modify files or create a WorkItem. After all three checks succeed, answer with one concise sentence containing the literal marker {marker}."
         }
       ]
     },
@@ -270,27 +269,23 @@
       "tier": "core",
       "tags": ["workspace", "worktree", "restart", "persistence"],
       "timeout_seconds": 600,
-      "description": "Create a managed worktree through a real model, restart holon serve, then recover and remove the persisted worktree.",
+      "description": "Create a managed worktree via the holon workspace CLI through a real model, restart holon serve, then recover and remove the persisted worktree.",
       "phases": [
         {
           "id": "create",
           "required_tools": [
-            "GetWorkspaceState",
-            "SwitchWorkspace",
-            "CreateWorktree"
+            "ExecCommand"
           ],
           "forbidden_tools": ["ApplyPatch"],
-          "prompt": "Live Docker acceptance case {case_id}. Use the named Holon tools, not shell git/worktree commands. First call GetWorkspaceState. Switch to workspace_id {workspace_id}. Create a linked worktree from base_ref main with branch {branch}, activate=true, and keep the returned execution_root_id. Call GetWorkspaceState while that worktree is active. Switch back to workspace_id {workspace_id}, call GetWorkspaceState again, and finish without removing the worktree. Do not modify files and do not create a WorkItem."
+          "prompt": "Live Docker acceptance case {case_id}. Use the `holon workspace` CLI via `ExecCommand`, not raw `git` or `git worktree` commands. First run `holon workspace status`. Switch to workspace_id {workspace_id} with `holon workspace switch --workspace-id {workspace_id}`. Create and activate a linked worktree with `holon workspace worktree create --workspace-id {workspace_id} --branch {branch} --base-ref main`, and keep the returned `execution_root_id`. Run `holon workspace status` while that worktree is active. Switch back to workspace_id {workspace_id} with `holon workspace switch --workspace-id {workspace_id}`, run `holon workspace status` again, and finish without removing the worktree. Do not modify files and do not create a WorkItem."
         },
         {
           "id": "recover",
           "required_tools": [
-            "GetWorkspaceState",
-            "SwitchWorkspace",
-            "RemoveWorktree"
+            "ExecCommand"
           ],
           "forbidden_tools": ["ApplyPatch"],
-          "prompt": "Continue live Docker acceptance case {case_id} after a real holon serve restart. Call GetWorkspaceState and confirm execution_root_id {execution_root_id} is still registered. Switch to that exact execution_root_id and call GetWorkspaceState. Switch back to canonical workspace_id {workspace_id}. Remove execution_root_id {execution_root_id} with branch_policy keep. Call GetWorkspaceState one final time and only then report completion. Do not use shell git/worktree commands and do not create a WorkItem."
+          "prompt": "Continue live Docker acceptance case {case_id} after a real holon serve restart. Use the `holon workspace` CLI via `ExecCommand`, not raw `git` or `git worktree` commands. Run `holon workspace status` and confirm execution_root_id {execution_root_id} is still registered. Switch to that exact execution_root_id with `holon workspace switch --execution-root-id {execution_root_id}` and run `holon workspace status`. Switch back to canonical workspace_id {workspace_id} with `holon workspace switch --workspace-id {workspace_id}`. Remove execution_root_id {execution_root_id} with `holon workspace worktree remove --execution-root-id {execution_root_id} --branch-policy keep`. Run `holon workspace status` one final time and only then report completion. Do not create a WorkItem."
         }
       ]
     },
@@ -339,9 +334,9 @@
       "phases": [
         {
           "id": "first-task",
-          "required_tools": ["GetAgent"],
-          "forbidden_tools": ["ApplyPatch", "ExecCommand", "CreateWorkItem"],
-          "prompt": "Browser-first bootstrap E2E case {case_id}. Call GetAgent for the current agent, then answer with one concise sentence containing the literal marker {marker}."
+          "required_tools": ["ExecCommand"],
+          "forbidden_tools": ["ApplyPatch", "CreateWorkItem"],
+          "prompt": "Browser-first bootstrap E2E case {case_id}. Run `holon agent get` via `ExecCommand` to inspect the current agent, do not modify files or create a WorkItem, then answer with one concise sentence containing the literal marker {marker}."
         }
       ]
     },
@@ -398,6 +393,7 @@
     {
       "id": "scheduler-multi-workitem-scheduling",
       "coverage_ids": ["scheduler-multi-workitem-scheduling"],
+      "provider_mode": "stub",
       "stub_scenario": "scheduler-multi",
       "tier": "extended",
       "tags": ["scheduler", "workitem", "multi", "priority", "e2e-tier-1"],
@@ -573,6 +569,7 @@
     {
       "id": "scheduler-worktree-isolation",
       "coverage_ids": ["scheduler-worktree-isolation"],
+      "provider_mode": "stub",
       "stub_scenario": "scheduler-worktree",
       "tier": "extended",
       "tags": ["scheduler", "workitem", "worktree", "isolation", "e2e-tier-2"],
