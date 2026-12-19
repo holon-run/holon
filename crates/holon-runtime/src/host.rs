@@ -1429,4 +1429,17 @@ pub(crate) mod http_fixture {
     pub async fn has_no_loaded_agents(host: &RuntimeHost) -> bool {
         host.inner.runtimes.read().await.agents.is_empty()
     }
+
+    pub fn claim_mutation_owner_reserved(
+        host: &RuntimeHost,
+        agent_id: &str,
+        incarnation: u64,
+    ) -> Result<(
+        crate::runtime::mutation_owner::MutationOwner,
+        crate::runtime::mutation_owner::MutationReservation,
+    )> {
+        host.inner
+            .mutation_owners
+            .claim_reserved(agent_id, incarnation, None)
+    }
 }

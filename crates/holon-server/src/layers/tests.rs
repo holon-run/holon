@@ -227,3 +227,287 @@ async fn two_in_flight_cancel_then_finish_reverse_order() {
     drop(first);
     assert_returns_to(&counter, 0);
 }
+
+#[derive(Debug, Clone)]
+struct CapturedEvent {
+    level: tracing::Level,
+    target: String,
+    fields: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Default)]
+struct CaptureSubscriber {
+    events: Arc<std::sync::Mutex<Vec<CapturedEvent>>>,
+}
+
+struct FieldRecorder(std::collections::BTreeMap<String, String>);
+
+impl tracing::field::Visit for FieldRecorder {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
+    }
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_owned(), value.to_owned());
+    }
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().to_owned(), value.to_string());
+    }
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.0.insert(field.name().to_owned(), value.to_string());
+    }
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.0.insert(field.name().to_owned(), value.to_string());
+    }
+}
+
+impl tracing::Subscriber for CaptureSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut recorder = FieldRecorder(std::collections::BTreeMap::new());
+        event.record(&mut recorder);
+        self.events.lock().unwrap().push(CapturedEvent {
+            level: *event.metadata().level(),
+            target: event.metadata().target().to_owned(),
+            fields: recorder.0,
+        });
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn unified_5xx_logging_covers_upstream_metadata_fallback_and_forbids_leaks() {
+    use crate::error::{
+        http_error, record_http_error_metadata, HttpErrorCommitState, HttpErrorEnvelope,
+        HttpServerErrorMetadata,
+    };
+    use axum::routing::post;
+    use holon_config::ApiCorsConfigFile;
+    use holon_domain::RuntimeErrorDomain;
+
+    let api = Router::new()
+        .route(
+            "/control/agents/{agent_id}/prompt",
+            post(|| async {
+                let resp = http_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    HttpErrorEnvelope::new(
+                        "runtime_invariant_violation",
+                        "committed but invariant failed",
+                    )
+                    .domain(RuntimeErrorDomain::Runtime)
+                    .retryable(false),
+                );
+                record_http_error_metadata(
+                    HttpServerErrorMetadata::new(
+                        "derived_publication",
+                        RuntimeErrorDomain::Runtime,
+                        "runtime_invariant_violation",
+                        false,
+                        HttpErrorCommitState::Committed,
+                    )
+                    .with_agent_id("agent-alpha")
+                    .with_identity_incarnation(3)
+                    .with_message_id("msg_abc123")
+                    .with_delivery_id("delivery1_xyz789"),
+                );
+                resp
+            }),
+        )
+        .route(
+            "/other/{item_id}",
+            get(|| async {
+                http_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    HttpErrorEnvelope::new("runtime_db_busy", "busy")
+                        .domain(RuntimeErrorDomain::Storage)
+                        .retryable(true)
+                        .context("stage", "storage_read")
+                        .context("commit_state", "definitely_not_committed"),
+                )
+            }),
+        )
+        .route(
+            "/bare-500/{secret_seg}",
+            get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        )
+        .route("/ok", get(|| async { StatusCode::OK }));
+
+    let app = super::apply_http_layers(
+        Router::new()
+            .nest("/api", api)
+            .fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        &ApiCorsConfigFile::default(),
+    );
+
+    let capture = CaptureSubscriber::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    // 1. Prompt route with rich upstream metadata + secret query/header/body
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/control/agents/agent-alpha/prompt?token=SECRET_QUERY_1")
+                .header("authorization", "Bearer SECRET_BEARER_1")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"text":"SECRET_PROMPT_BODY","attachments":[{"data_base64":"U0VDUkVUX0FUVEFDSA=="}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let req_id_1 = response
+        .headers()
+        .get("x-request-id")
+        .expect("x-request-id header must be set")
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Non-prompt route using http_error(503, ...)
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/api/other/SECRET_ITEM_SEG?k=SECRET_QUERY_2")
+                .header("authorization", "Bearer SECRET_BEARER_2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let req_id_2 = response
+        .headers()
+        .get("x-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // 3. Bare 500 (missing metadata fallback) on matched route
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/api/bare-500/SECRET_PATH_TOKEN?q=SECRET_QUERY_3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let req_id_3 = response
+        .headers()
+        .get("x-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // 4. Unmatched fallback returning bare 500
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/unmatched/SECRET_UNMATCHED_URI?k=SECRET_QUERY_4")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let req_id_4 = response
+        .headers()
+        .get("x-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // 5. 200 OK must NOT emit ERROR
+    let response = app.oneshot(get_request("/api/ok")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let events = capture.events.lock().unwrap().clone();
+    let errors: Vec<_> = events
+        .iter()
+        .filter(|event| event.level == tracing::Level::ERROR)
+        .collect();
+    assert_eq!(
+        errors.len(),
+        4,
+        "expected exactly one ERROR per 5xx response (4 total), got: {errors:#?}"
+    );
+
+    // Verify all 4 ERROR records
+    assert_eq!(errors[0].target, "holon::http");
+    assert_eq!(errors[0].fields["request_id"], req_id_1);
+    assert_eq!(errors[0].fields["method"], "POST");
+    assert_eq!(
+        errors[0].fields["route"],
+        "/api/control/agents/{agent_id}/prompt"
+    );
+    assert_eq!(errors[0].fields["status"], "500");
+    assert!(errors[0].fields.contains_key("elapsed_ms"));
+    assert_eq!(errors[0].fields["stage"], "derived_publication");
+    assert_eq!(errors[0].fields["domain"], "runtime");
+    assert_eq!(
+        errors[0].fields["reason_code"],
+        "runtime_invariant_violation"
+    );
+    assert_eq!(errors[0].fields["retryable"], "false");
+    assert_eq!(errors[0].fields["commit_state"], "committed");
+    assert_eq!(errors[0].fields["agent_id"], "agent-alpha");
+    assert_eq!(errors[0].fields["identity_incarnation"], "3");
+    assert_eq!(errors[0].fields["message_id"], "msg_abc123");
+    assert_eq!(errors[0].fields["delivery_id"], "delivery1_xyz789");
+
+    assert_eq!(errors[1].fields["request_id"], req_id_2);
+    assert_eq!(errors[1].fields["method"], "GET");
+    assert_eq!(errors[1].fields["route"], "/api/other/{item_id}");
+    assert_eq!(errors[1].fields["status"], "503");
+    assert_eq!(errors[1].fields["stage"], "storage_read");
+    assert_eq!(errors[1].fields["domain"], "storage");
+    assert_eq!(errors[1].fields["reason_code"], "runtime_db_busy");
+    assert_eq!(errors[1].fields["retryable"], "true");
+    assert_eq!(errors[1].fields["commit_state"], "definitely_not_committed");
+
+    assert_eq!(errors[2].fields["request_id"], req_id_3);
+    assert_eq!(errors[2].fields["route"], "/api/bare-500/{secret_seg}");
+    assert_eq!(errors[2].fields["stage"], "unknown");
+    assert_eq!(errors[2].fields["domain"], "unknown");
+    assert_eq!(errors[2].fields["reason_code"], "unclassified_server_error");
+    assert_eq!(errors[2].fields["retryable"], "false");
+    assert_eq!(errors[2].fields["commit_state"], "unknown");
+
+    assert_eq!(errors[3].fields["request_id"], req_id_4);
+    assert_eq!(errors[3].fields["route"], "<unmatched>");
+    assert_eq!(errors[3].fields["reason_code"], "unclassified_server_error");
+
+    let serialized_all = format!("{events:?}");
+    for forbidden in [
+        "SECRET_QUERY_1",
+        "SECRET_QUERY_2",
+        "SECRET_QUERY_3",
+        "SECRET_QUERY_4",
+        "SECRET_BEARER_1",
+        "SECRET_BEARER_2",
+        "SECRET_PROMPT_BODY",
+        "U0VDUkVUX0FUVEFDSA",
+        "SECRET_ITEM_SEG",
+        "SECRET_PATH_TOKEN",
+        "SECRET_UNMATCHED_URI",
+    ] {
+        assert!(
+            !serialized_all.contains(forbidden),
+            "5xx log leaked sensitive sample {forbidden}: {serialized_all}"
+        );
+    }
+}

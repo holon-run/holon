@@ -18,6 +18,7 @@ mod callback_discovery_tests;
 mod child_summary_ownership_tests;
 mod cold_scheduling_tests;
 mod complete_api_tests;
+mod control_prompt_delivery_tests;
 mod event_read_tests;
 mod event_stream_http_tests;
 mod observer_sync_http_tests;

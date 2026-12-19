@@ -340,7 +340,7 @@ pub(in crate::runtime_db) fn inject_fault(
     configured: Option<TransitionFaultPoint>,
     current: TransitionFaultPoint,
 ) -> Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "http-test-support"))]
     if current == TransitionFaultPoint::BeforeCommit {
         use db::persistence::{
             mark_persistence_failure, PersistenceCertainty, PersistenceFailurePhase,
@@ -362,6 +362,7 @@ pub(in crate::runtime_db) fn inject_fault(
                     Some("injected rollback outcome unknown".into()),
                 ));
             }
+            #[cfg(test)]
             Some(TransitionFaultPoint::BeforeCommitStateConflict) => {
                 return Err(db::RuntimeStateTransitionConflict::concurrent_mutation(
                     "turn_terminal",

@@ -117,7 +117,13 @@ pub(crate) use scheduling_output::project_selected_scheduling_records;
 pub(crate) use scheduling_output::{
     project_cold_scheduling_records, project_state_scheduling_records, SchedulingReadMaterial,
 };
+#[cfg(any(test, feature = "http-test-support"))]
+pub use state_mutation::PostCommitProjectionFault;
 pub(crate) use state_mutation::{derive_scheduler_read, ColdSchedulerFacts, SchedulerReadDomains};
+pub use state_mutation::{
+    DerivedPublicationDomain, RuntimeMutationIdentityRetired, StateMutationCommitCertainty,
+    StateMutationFailurePhase, StateMutationPostCommitError, StateMutationReconcileUnknownError,
+};
 pub(crate) use task_reads::scheduler_task_request;
 mod inbox_wake;
 pub(crate) mod resident_state;
@@ -922,6 +928,8 @@ struct RuntimeInner {
     original_loop_monitor: std::sync::OnceLock<tokio::task::AbortHandle>,
     execution_admission: execution_admission::ExecutionAdmission,
     transition_faults: StdMutex<std::collections::VecDeque<TransitionFaultPoint>>,
+    #[cfg(any(test, feature = "http-test-support"))]
+    post_commit_projection_faults: StdMutex<std::collections::VecDeque<PostCommitProjectionFault>>,
     #[cfg(test)]
     terminal_transition_faults: StdMutex<std::collections::VecDeque<TransitionFaultPoint>>,
     #[cfg(test)]
@@ -3569,6 +3577,34 @@ impl RuntimeHandle {
             .await
     }
 
+    #[cfg(any(test, feature = "http-test-support"))]
+    pub(crate) fn take_post_commit_projection_fault(&self) -> Option<PostCommitProjectionFault> {
+        self.inner
+            .post_commit_projection_faults
+            .lock()
+            .expect("post-commit projection fault plan lock poisoned")
+            .pop_front()
+    }
+
+    #[cfg(any(test, feature = "http-test-support"))]
+    pub(crate) fn inject_next_post_commit_projection_fault(
+        &self,
+        fault: PostCommitProjectionFault,
+    ) {
+        self.inner
+            .post_commit_projection_faults
+            .lock()
+            .expect("post-commit projection fault plan lock poisoned")
+            .push_back(fault);
+    }
+
+    /// Wake the runtime loop so a known post-commit mutation awaiting derived
+    /// publication reconciliation is installed and scheduled without re-submitting.
+    pub fn wake_for_post_commit_reconciliation(&self) {
+        self.inner.notify.notify_one();
+        self.inner.operator_interjection_notify.notify_waiters();
+    }
+
     fn take_transition_fault(&self) -> Option<TransitionFaultPoint> {
         self.inner
             .transition_faults
@@ -3692,7 +3728,10 @@ impl RuntimeHandle {
         guard.persist_state(&self.inner.storage).await
     }
 
-    fn inject_next_transition_fault_unchecked(&self, fault: TransitionFaultPoint) -> Result<()> {
+    pub(crate) fn inject_next_transition_fault_unchecked(
+        &self,
+        fault: TransitionFaultPoint,
+    ) -> Result<()> {
         let mut faults = self
             .inner
             .transition_faults

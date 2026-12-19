@@ -273,7 +273,7 @@ pub fn delete_turn_content(
         let removed_evidence = remove_exclusive_evidence(tx, agent_id, &target, &evidence, now)?;
         scrub_retained_payloads(tx, agent_id, &target)?;
         let invalidated_episodes = invalidate_episodes(tx, agent_id, &target, now)?;
-        update_agent_working_memory(tx, agent_id, &target)?;
+        update_agent_working_memory(tx, agent_id, &target, &evidence)?;
         enqueue_artifact_deletions(tx, agent_id, &artifact_paths, now)?;
 
         let deleted_at = holon_storage::codec::timestamp(now);
@@ -424,7 +424,27 @@ fn audit_deletion_conflicts(
             AND json_extract(payload_json, '$.turn_id') = ?2",
         &[agent_id, &target.turn_id],
     )?;
-    if !terminal || unsettled || queue_claimed || open_attempt {
+    let unfinished_dispatch_memory = exists(
+        tx,
+        "SELECT 1 FROM dispatch_memory_checkpoints
+          WHERE agent_id = ?1 AND turn_id = ?2 AND state <> 'done'",
+        &[agent_id, &target.turn_id],
+    )?;
+    let active_execution_binding = exists(
+        tx,
+        "SELECT 1 FROM agent_states
+          WHERE agent_id = ?1
+            AND json_extract(payload_json, '$.current_run_id') IS NOT NULL
+            AND json_extract(payload_json, '$.current_execution_binding.turn_id') = ?2",
+        &[agent_id, &target.turn_id],
+    )?;
+    if !terminal
+        || unsettled
+        || queue_claimed
+        || open_attempt
+        || unfinished_dispatch_memory
+        || active_execution_binding
+    {
         return Ok(Some(TurnContentDeletionConflict::ActiveExecution));
     }
 
@@ -759,6 +779,7 @@ fn update_agent_working_memory(
     tx: &Transaction<'_>,
     agent_id: &str,
     target: &TargetTurn,
+    evidence: &TurnEvidence,
 ) -> Result<()> {
     let epoch = tx
         .query_row(
@@ -794,6 +815,75 @@ fn update_agent_working_memory(
             "UPDATE agent_states
                 SET payload_json = json_remove(payload_json,
                       '$.working_memory.active_episode_builder')
+              WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+    }
+    clear_deleted_turn_agent_state_references(tx, agent_id, target, evidence)?;
+    Ok(())
+}
+
+/// Clear idle terminal `current_execution_binding` and `current_turn_id`
+/// pointers whose turn or source message was just deleted so subsequent
+/// activation/bootstrap and mandatory InputEvidence preparation do not try to
+/// load the erased turn or source message.
+fn clear_deleted_turn_agent_state_references(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    target: &TargetTurn,
+    evidence: &TurnEvidence,
+) -> Result<()> {
+    let refs: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = tx
+        .query_row(
+            "SELECT json_extract(payload_json, '$.current_run_id'),
+                    json_extract(payload_json, '$.current_turn_id'),
+                    json_extract(payload_json, '$.current_execution_binding.turn_id'),
+                    json_extract(payload_json, '$.current_execution_binding.source_message_id')
+             FROM agent_states WHERE agent_id = ?1",
+            params![agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((current_run_id, current_turn_id, binding_turn_id, binding_source_message_id)) = refs
+    else {
+        return Ok(());
+    };
+    if current_run_id.is_some() {
+        return Ok(());
+    }
+    let deleted_messages = evidence.ids_for("messages");
+    let clear_binding = binding_turn_id.as_deref() == Some(target.turn_id.as_str())
+        || binding_source_message_id
+            .as_deref()
+            .is_some_and(|message_id| deleted_messages.iter().any(|id| id == message_id));
+    let clear_turn_id = current_turn_id.as_deref() == Some(target.turn_id.as_str());
+    if clear_binding && clear_turn_id {
+        tx.execute(
+            "UPDATE agent_states
+                SET payload_json = json_remove(
+                      payload_json,
+                      '$.current_execution_binding',
+                      '$.current_turn_id'
+                    )
+              WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+    } else if clear_binding {
+        tx.execute(
+            "UPDATE agent_states
+                SET payload_json = json_remove(payload_json, '$.current_execution_binding')
+              WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+    } else if clear_turn_id {
+        tx.execute(
+            "UPDATE agent_states
+                SET payload_json = json_remove(payload_json, '$.current_turn_id')
               WHERE agent_id = ?1",
             params![agent_id],
         )?;

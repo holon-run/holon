@@ -32,7 +32,7 @@ pub(crate) use holon_server::credentials::{
 };
 pub(crate) use holon_server::error::{
     bad_request, forbidden, http_error, not_found, runtime_error_status, service_unavailable,
-    HttpErrorEnvelope,
+    HttpErrorCommitState, HttpErrorEnvelope, HttpServerErrorMetadata,
 };
 #[cfg(unix)]
 pub use holon_server::serve_unix;
@@ -1984,7 +1984,19 @@ fn agent_read_access_error(
                 .hint(hint)
                 .retryable(true)
                 .domain(RuntimeErrorDomain::Runtime);
-            return http_error(StatusCode::SERVICE_UNAVAILABLE, envelope);
+            let response = http_error(StatusCode::SERVICE_UNAVAILABLE, envelope);
+            holon_server::error::record_http_error_metadata(
+                HttpServerErrorMetadata::new(
+                    "read",
+                    RuntimeErrorDomain::Runtime,
+                    "agent_reconciliation_pending",
+                    true,
+                    HttpErrorCommitState::NotApplicable,
+                )
+                .with_agent_id(agent_id)
+                .with_identity_incarnation(key.identity_incarnation),
+            );
+            return response;
         }
     }
     agent_access_error(error)
@@ -2297,25 +2309,77 @@ fn remote_skill_install_failed_envelope(
 }
 
 pub(crate) fn error_response(error: anyhow::Error) -> (StatusCode, Json<Value>) {
-    if error
-        .downcast_ref::<crate::host::AgentQuarantined>()
-        .is_some()
-    {
-        return http_error(
+    error_response_with_context(error, "handler", None, None, None, None)
+}
+
+pub(crate) fn error_response_with_context(
+    error: anyhow::Error,
+    stage: &'static str,
+    commit_state_override: Option<HttpErrorCommitState>,
+    agent_id: Option<&str>,
+    identity_incarnation: Option<u64>,
+    delivery_id: Option<&str>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(quarantined) = error.downcast_ref::<crate::host::AgentQuarantined>() {
+        let response = http_error(
             StatusCode::SERVICE_UNAVAILABLE,
             HttpErrorEnvelope::new(
                 "agent_quarantined",
                 "target agent is temporarily unavailable",
             )
+            .domain(RuntimeErrorDomain::Runtime)
             .retryable(true),
         );
+        let mut metadata = HttpServerErrorMetadata::new(
+            stage,
+            RuntimeErrorDomain::Runtime,
+            "agent_quarantined",
+            true,
+            commit_state_override.unwrap_or(HttpErrorCommitState::DefinitelyNotCommitted),
+        )
+        .with_agent_id(&quarantined.agent_id)
+        .with_identity_incarnation(quarantined.incarnation);
+        if let Some(delivery_id) = delivery_id {
+            metadata = metadata.with_delivery_id(delivery_id);
+        }
+        holon_server::error::record_http_error_metadata(metadata);
+        return response;
     }
     if let Some(limit) = error.downcast_ref::<holon_github::client::RateLimit>() {
         return github_rate_limit_response(limit, "github_rate_limited");
     }
     let descriptor = describe_runtime_error(&error);
     let status = runtime_error_status(&descriptor);
-    http_error(status, HttpErrorEnvelope::from_descriptor(descriptor))
+    let envelope = HttpErrorEnvelope::from_descriptor(descriptor);
+    let mut metadata = status
+        .is_server_error()
+        .then(|| HttpServerErrorMetadata::from_envelope(&envelope));
+    let response = http_error(status, envelope);
+    if let Some(mut metadata) = metadata.take() {
+        if stage != "handler" || metadata.stage == "handler" {
+            metadata.stage = stage.to_owned();
+        }
+        if let Some(commit_state) = commit_state_override {
+            metadata.commit_state = commit_state;
+        }
+        if metadata.agent_id.is_none() {
+            if let Some(agent_id) = agent_id {
+                metadata = metadata.with_agent_id(agent_id);
+            }
+        }
+        if metadata.identity_incarnation.is_none() {
+            if let Some(incarnation) = identity_incarnation {
+                metadata = metadata.with_identity_incarnation(incarnation);
+            }
+        }
+        if metadata.delivery_id.is_none() {
+            if let Some(delivery_id) = delivery_id {
+                metadata = metadata.with_delivery_id(delivery_id);
+            }
+        }
+        holon_server::error::record_http_error_metadata(metadata);
+    }
+    response
 }
 
 fn github_rate_limit_response(

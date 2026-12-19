@@ -264,13 +264,24 @@ Runtime code must not mutate shared projection state before step 7.
 | validation or expected-state check | no writes | typed conflict or command error |
 | canonical write | full rollback | commit failed |
 | audit or outbox write | full rollback | commit failed |
-| SQLite commit | full rollback or SQLite-defined commit outcome | commit failed unless commit was confirmed |
-| cache update | commit remains authoritative | committed with post-commit warning |
+| SQLite commit | full rollback or SQLite-defined commit outcome | commit failed unless commit was confirmed; `Indeterminate` fails closed as non-retryable unknown outcome |
+| derived projection / cache update | commit remains authoritative (`KnownCommit` retained on slot) | typed `StateMutationPostCommitError` carrying commit certainty, phase, failed derived domains, scope, recoverability, and any authoritative `delivery_receipt` |
 | event publication | commit remains authoritative | committed with post-commit warning |
 | worker/scheduler notification | commit remains authoritative | committed with post-commit warning |
 
 Callers must not retry the business command merely because a post-commit
-effect failed. They may retry the effect or rebuild the projection.
+effect failed. They may retry the effect or rebuild the projection. When a
+post-commit failure is proven committed for the same `(agent_id, incarnation)`,
+carries an authoritative `Accepted` delivery receipt for the current request,
+and failed only in recoverable derived publication, the HTTP prompt boundary
+preserves `200` with the original `message_id`, emits a sanitized `WARN`, and
+wakes reconciliation so the accepted message is consumed once after recovery.
+Unknown commit outcomes and post-commit invariant or cross-scope violations
+remain non-retryable `500` errors that preserve commit-certainty evidence
+without disguising them as uncommitted or successful. Prior uncommitted
+reconciliation blocks (`NeedsReconcile` with an unfinished original attempt)
+stay distinct from unrecoverable unknown prior commits
+(`StateMutationReconcileUnknownError`).
 
 ## Fault Injection Contract
 

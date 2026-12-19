@@ -376,6 +376,29 @@ bearer 模式下，所有 `/api/control/*` 路由都要求 control token。
 { "text": "What is the current status?" }
 ```
 
+可选字段包括 `client_request_id`、`expected_incarnation`、`work_item_id` 与
+`attachments`。响应严格按本次请求的类型化提交事实分类：
+
+- `200 OK`：消息已持久接收（提供 `client_request_id` 时返回
+  `disposition: "accepted"` 或 `"duplicate"`）。若本次同代请求已在 SQL 权威
+  提交并取得 `Accepted` 回执、仅可恢复的派生投影/发布步骤失败，仍返回 `200` 与原
+  `message_id`，记录一条脱敏 `WARN` 并唤醒对账，确保恢复后仅消费一次、不重投。
+- `409 Conflict`：已证实本次未提交的瞬态 owner 冲突（`agent_mutation_busy`、
+  `agent_mutation_owner_replaced`）返回 `retryable: true`；身份冲突
+  （`agent_incarnation_mismatch`）与幂等冲突（`idempotency_conflict`）保持
+  `retryable: false`。
+- `503 Service Unavailable`：前序可恢复对账（`agent_reconciliation_pending`）或
+  隔离状态（`agent_quarantined`）在提交前阻止本次请求（`retryable: true`，附
+  `Retry-After: 1`）。
+- `500 Internal Server Error`：提交结果未知（`runtime_db_outcome_unknown`、
+  `runtime_commit_outcome_unknown`）或提交后不变量损坏
+  （`runtime_invariant_violation`），返回 `retryable: false` 并保留
+  `context.commit_state`。
+
+所有 HTTP 响应都会返回 `x-request-id` 关联头；统一响应层为每个 `5xx` 输出一条
+脱敏结构化 `ERROR` 日志（记录路由模板与安全原因/提交状态，不打印原始 URI、
+正文、凭据、附件内容或未过滤错误链）。
+
 **`POST /api/control/agents/:id/send-message`** — 发送 Agent 消息
 
 以路径中的 Agent 身份，通过共享的 Agent 消息服务与调用方权限上下文发送一条

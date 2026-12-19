@@ -73,13 +73,126 @@ mod work_transitions;
 #[error("prepared input operation already has its original receipt")]
 struct PreparedInputReplay(crate::runtime_db::input_mutation_receipts::InputMutationReceipt);
 
+/// Proven commit certainty of a state-mutation operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateMutationCommitCertainty {
+    DefinitelyNotCommitted,
+    Committed,
+    Unknown,
+}
+
+impl StateMutationCommitCertainty {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DefinitelyNotCommitted => "definitely_not_committed",
+            Self::Committed => "committed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Phase in which a state-mutation operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateMutationFailurePhase {
+    PreCommit,
+    PriorReconciliation,
+    SqlCommit,
+    DerivedProjection,
+    CachePublication,
+}
+
+impl StateMutationFailurePhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreCommit => "pre_commit",
+            Self::PriorReconciliation => "prior_reconciliation",
+            Self::SqlCommit => "sql_commit",
+            Self::DerivedProjection => "derived_projection",
+            Self::CachePublication => "cache_publication",
+        }
+    }
+}
+
+/// Derived runtime domain whose post-commit projection or publication failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DerivedPublicationDomain {
+    Current,
+    Episodes,
+    InputEvidence,
+    Work,
+    Tasks,
+    Scheduling,
+    CachePublication,
+}
+
+impl DerivedPublicationDomain {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Episodes => "episodes",
+            Self::InputEvidence => "input_evidence",
+            Self::Work => "work",
+            Self::Tasks => "tasks",
+            Self::Scheduling => "scheduling",
+            Self::CachePublication => "cache_publication",
+        }
+    }
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostCommitProjectionFault {
+    RecoverableInputEvidence,
+    CrossScopeInvariant,
+}
+
+/// Typed post-commit failure carrying commit certainty, phase, failed derived
+/// domains, scope evidence, recoverability, and the authoritative delivery
+/// receipt when this request's SQL commit produced one.
+#[derive(Debug)]
+pub struct StateMutationPostCommitError {
+    pub commit_certainty: StateMutationCommitCertainty,
+    pub phase: StateMutationFailurePhase,
+    pub scope: super::resident_input_evidence::InputEvidenceScope,
+    pub operation_id: String,
+    pub failed_domains: Vec<DerivedPublicationDomain>,
+    pub recoverable_derived_publication: bool,
+    pub invariant_violated: bool,
+    pub cross_scope_detected: bool,
+    pub delivery_receipt: Option<crate::types::AgentMessageDeliveryReceipt>,
+    pub message: String,
+    pub source: Option<anyhow::Error>,
+}
+
+impl std::fmt::Display for StateMutationPostCommitError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StateMutationPostCommitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|err| err as &(dyn std::error::Error + 'static))
+    }
+}
+
+/// Typed error when prior reconciliation cannot prove whether an older
+/// interrupted operation committed.
+#[derive(Debug, thiserror::Error)]
+#[error("runtime commit outcome is unknown; no durable receipt proves the original operation {}", key.operation_id)]
+pub struct StateMutationReconcileUnknownError {
+    pub key: mutation_owner::RecoveryKey,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("agent mutation identity incarnation is no longer current: agent {agent_id}, expected incarnation {expected_incarnation}, actual incarnation {actual_incarnation}, status {status:?}")]
-pub(super) struct RuntimeMutationIdentityRetired {
-    agent_id: String,
-    expected_incarnation: u64,
-    actual_incarnation: u64,
-    status: crate::types::AgentRegistryStatus,
+pub struct RuntimeMutationIdentityRetired {
+    pub agent_id: String,
+    pub expected_incarnation: u64,
+    pub actual_incarnation: u64,
+    pub status: crate::types::AgentRegistryStatus,
 }
 
 enum PrimaryIdentityCheck {
@@ -2075,6 +2188,11 @@ impl RuntimeMutation {
             self.control_cancellation = None;
         }
         let mut projection_error = None;
+        let mut failed_domains: Vec<DerivedPublicationDomain> = Vec::new();
+        let mut invariant_violated = false;
+        let mut cross_scope_detected = false;
+        let primary_scope = self.input_evidence_scope();
+        let primary_operation_id = keys[self.primary_index].operation_id.clone();
         let mut acknowledged_queue = None;
         let changes_queue = committed.effects.changes_queue();
         let changes_events = !committed.effects.audit_events.is_empty();
@@ -2084,9 +2202,12 @@ impl RuntimeMutation {
             .scheduler_events
             .as_ref()
             .and_then(|events| {
-                if events.scope == self.input_evidence_scope() {
+                if events.scope == primary_scope {
                     Some(events.facts)
                 } else {
+                    cross_scope_detected = true;
+                    invariant_violated = true;
+                    failed_domains.push(DerivedPublicationDomain::Current);
                     projection_error =
                         Some(anyhow::anyhow!("Event ACK belongs to another State scope"));
                     None
@@ -2100,10 +2221,8 @@ impl RuntimeMutation {
         }
         if let Some(mut current) = committed.effects.current_read_writes.take() {
             let install: Result<()> = (|| {
-                current.validate_binding(
-                    &self.input_evidence_scope(),
-                    &self.runtime.inner.input_evidence_budget,
-                )?;
+                current
+                    .validate_binding(&primary_scope, &self.runtime.inner.input_evidence_budget)?;
                 if let Some(publication) = &current.query_publication {
                     anyhow::ensure!(
                         self.current
@@ -2124,7 +2243,8 @@ impl RuntimeMutation {
                 // SQL is acknowledged. Fence this projection, then save Known
                 // responsibility with all other authoritative commit effects.
                 self.current = None;
-                projection_error = Some(error);
+                failed_domains.push(DerivedPublicationDomain::Current);
+                projection_error.get_or_insert(error);
             } else {
                 if let Some(queue_posture) = current.queue_posture {
                     self.queue_posture = Some(queue_posture);
@@ -2146,16 +2266,36 @@ impl RuntimeMutation {
             self.current = None;
         }
         if let Some(mutation) = committed.effects.agent_state.as_ref() {
-            anyhow::ensure!(
-                mutation.record.id == self.candidate.state.id,
-                "committed runtime state identity mismatch"
-            );
+            if mutation.record.id != self.candidate.state.id {
+                return Err(anyhow::Error::new(StateMutationPostCommitError {
+                    commit_certainty: StateMutationCommitCertainty::Committed,
+                    phase: StateMutationFailurePhase::DerivedProjection,
+                    scope: primary_scope,
+                    operation_id: primary_operation_id,
+                    failed_domains,
+                    recoverable_derived_publication: false,
+                    invariant_violated: true,
+                    cross_scope_detected: true,
+                    delivery_receipt: committed.delivery_receipt.clone(),
+                    message: "committed runtime state identity mismatch".into(),
+                    source: None,
+                }));
+            }
             self.candidate.state = mutation.record.as_ref().clone();
-        } else {
-            anyhow::ensure!(
-                &self.candidate.state == self.committed_state(),
-                "typed commit omitted a changed agent state"
-            );
+        } else if &self.candidate.state != self.committed_state() {
+            return Err(anyhow::Error::new(StateMutationPostCommitError {
+                commit_certainty: StateMutationCommitCertainty::Committed,
+                phase: StateMutationFailurePhase::DerivedProjection,
+                scope: primary_scope,
+                operation_id: primary_operation_id,
+                failed_domains,
+                recoverable_derived_publication: false,
+                invariant_violated: true,
+                cross_scope_detected: false,
+                delivery_receipt: committed.delivery_receipt.clone(),
+                message: "typed commit omitted a changed agent state".into(),
+                source: None,
+            }));
         }
         if let Some(queue) = acknowledged_queue {
             self.candidate.state.pending = queue.pending;
@@ -2199,10 +2339,27 @@ impl RuntimeMutation {
                     Ok(next) => self.episodes = next.map(Arc::new),
                     Err(error) => {
                         self.episodes = None;
+                        failed_domains.push(DerivedPublicationDomain::Episodes);
                         projection_error.get_or_insert(error);
                     }
                 }
             }
+        }
+        if committed
+            .effects
+            .input_evidence_delta
+            .records
+            .iter()
+            .any(|record| record.locator.scope != primary_scope)
+            || committed
+                .effects
+                .input_evidence_delta
+                .removals
+                .iter()
+                .any(|removal| removal.scope != primary_scope)
+        {
+            cross_scope_detected = true;
+            invariant_violated = true;
         }
         if let Some(inputs) = self.input_evidence.as_ref() {
             let next = runtime_input_mandatory_roots(
@@ -2223,7 +2380,29 @@ impl RuntimeMutation {
                 Ok(next) => self.input_evidence = next,
                 Err(error) => {
                     self.input_evidence = None;
+                    failed_domains.push(DerivedPublicationDomain::InputEvidence);
                     projection_error.get_or_insert(error);
+                }
+            }
+        }
+        #[cfg(any(test, feature = "http-test-support"))]
+        if let Some(fault) = self.runtime.take_post_commit_projection_fault() {
+            match fault {
+                PostCommitProjectionFault::RecoverableInputEvidence => {
+                    self.input_evidence = None;
+                    failed_domains.push(DerivedPublicationDomain::InputEvidence);
+                    projection_error.get_or_insert_with(|| {
+                        anyhow::anyhow!("injected recoverable input evidence projection fault")
+                    });
+                }
+                PostCommitProjectionFault::CrossScopeInvariant => {
+                    self.input_evidence = None;
+                    cross_scope_detected = true;
+                    invariant_violated = true;
+                    failed_domains.push(DerivedPublicationDomain::InputEvidence);
+                    projection_error.get_or_insert_with(|| {
+                        anyhow::anyhow!("injected cross-scope post-commit invariant fault")
+                    });
                 }
             }
         }
@@ -2235,6 +2414,7 @@ impl RuntimeMutation {
                 Ok(()) => {}
                 Err(error) => {
                     self.work = None;
+                    failed_domains.push(DerivedPublicationDomain::Work);
                     projection_error.get_or_insert(error);
                 }
             }
@@ -2242,34 +2422,111 @@ impl RuntimeMutation {
         if let Some(delta) = &committed.effects.task_delta {
             if let Err(error) = self.install_committed_task_delta(delta) {
                 self.tasks = None;
+                failed_domains.push(DerivedPublicationDomain::Tasks);
                 projection_error.get_or_insert(error);
             }
         }
         if let Some(delta) = &committed.effects.scheduling_delta {
             if let Err(error) = self.install_committed_scheduling_delta(delta) {
                 self.scheduling = None;
+                failed_domains.push(DerivedPublicationDomain::Scheduling);
                 projection_error.get_or_insert(error);
             }
         }
         let facts = Arc::new(self.facts(committed.effects.as_ref().clone()));
         // Retain all authoritative installation facts before the first await
         // after SQL. Cancellation leaves a known commit for the next owner call.
-        self.record_committed_facts(facts.clone(), &committed.effects, &prior_publications)?;
+        if let Err(error) =
+            self.record_committed_facts(facts.clone(), &committed.effects, &prior_publications)
+        {
+            return Err(anyhow::Error::new(StateMutationPostCommitError {
+                commit_certainty: StateMutationCommitCertainty::Committed,
+                phase: StateMutationFailurePhase::CachePublication,
+                scope: primary_scope,
+                operation_id: primary_operation_id,
+                failed_domains: vec![DerivedPublicationDomain::CachePublication],
+                recoverable_derived_publication: false,
+                invariant_violated: true,
+                cross_scope_detected,
+                delivery_receipt: committed.delivery_receipt.clone(),
+                message: "runtime mutation committed but recovery record installation failed"
+                    .into(),
+                source: Some(error),
+            }));
+        }
         if let Some(error) = projection_error {
             // SQL is acknowledged. Keep its exact state, queue and effects in
             // Known recovery even if a derived domain must be prepared again.
-            return Err(
-                error.context("runtime mutation committed; input publication requires preparation")
-            );
+            failed_domains.sort();
+            failed_domains.dedup();
+            return Err(anyhow::Error::new(StateMutationPostCommitError {
+                commit_certainty: StateMutationCommitCertainty::Committed,
+                phase: StateMutationFailurePhase::DerivedProjection,
+                scope: primary_scope,
+                operation_id: primary_operation_id,
+                recoverable_derived_publication: !invariant_violated
+                    && !cross_scope_detected
+                    && !failed_domains.is_empty(),
+                failed_domains,
+                invariant_violated,
+                cross_scope_detected,
+                delivery_receipt: committed.delivery_receipt.clone(),
+                message: "runtime mutation committed; input publication requires preparation"
+                    .into(),
+                source: Some(error),
+            }));
         }
         if committed.effects.fault == Some(TransitionFaultPoint::BeforeCacheUpdate) {
-            bail!(
-                "runtime mutation committed but publication requires reconciliation: {}",
-                keys[self.primary_index].operation_id
-            );
+            return Err(anyhow::Error::new(StateMutationPostCommitError {
+                commit_certainty: StateMutationCommitCertainty::Committed,
+                phase: StateMutationFailurePhase::CachePublication,
+                scope: primary_scope,
+                operation_id: primary_operation_id.clone(),
+                failed_domains: vec![DerivedPublicationDomain::CachePublication],
+                recoverable_derived_publication: true,
+                invariant_violated: false,
+                cross_scope_detected: false,
+                delivery_receipt: committed.delivery_receipt.clone(),
+                message: format!(
+                    "runtime mutation committed but publication requires reconciliation: {primary_operation_id}"
+                ),
+                source: None,
+            }));
         }
-        self.runtime.install_known_group(&self.reservations).await?;
-        let observations = MutationReservation::publish_all_known(&mut self.reservations)?;
+        if let Err(error) = self.runtime.install_known_group(&self.reservations).await {
+            return Err(anyhow::Error::new(StateMutationPostCommitError {
+                commit_certainty: StateMutationCommitCertainty::Committed,
+                phase: StateMutationFailurePhase::CachePublication,
+                scope: primary_scope,
+                operation_id: primary_operation_id,
+                failed_domains: vec![DerivedPublicationDomain::CachePublication],
+                recoverable_derived_publication: false,
+                invariant_violated: true,
+                cross_scope_detected: false,
+                delivery_receipt: committed.delivery_receipt.clone(),
+                message: "runtime mutation committed but cache installation failed".into(),
+                source: Some(error),
+            }));
+        }
+        let observations = match MutationReservation::publish_all_known(&mut self.reservations) {
+            Ok(observations) => observations,
+            Err(error) => {
+                let recoverable = matches!(error, mutation_owner::MutationOwnerError::Replaced);
+                return Err(anyhow::Error::new(StateMutationPostCommitError {
+                    commit_certainty: StateMutationCommitCertainty::Committed,
+                    phase: StateMutationFailurePhase::CachePublication,
+                    scope: primary_scope,
+                    operation_id: primary_operation_id,
+                    failed_domains: vec![DerivedPublicationDomain::CachePublication],
+                    recoverable_derived_publication: recoverable,
+                    invariant_violated: !recoverable,
+                    cross_scope_detected: false,
+                    delivery_receipt: committed.delivery_receipt.clone(),
+                    message: "runtime mutation committed but publication failed".into(),
+                    source: Some(error.into()),
+                }));
+            }
+        };
         for observation in observations.into_iter().flatten() {
             trace_publication(observation.token);
         }
@@ -3954,13 +4211,21 @@ impl RuntimeHandle {
                 runtime.as_ref(),
             )?;
         }
-        let known = MutationReservation::validate_group_known(reservations).map_err(|error| {
-            match error {
-                mutation_owner::MutationOwnerError::NeedsReconcile(key) => anyhow!(
-                    "runtime commit outcome is unknown; no durable receipt proves the original operation {}", key.operation_id),
-                other => other.into(),
-            }
-        })?;
+        let known =
+            MutationReservation::validate_group_known(reservations).map_err(
+                |error| match error {
+                    mutation_owner::MutationOwnerError::NeedsReconcile(key) => {
+                        if MutationReservation::has_recoverable_pending_recovery(reservations) {
+                            anyhow::Error::new(mutation_owner::MutationOwnerError::NeedsReconcile(
+                                key,
+                            ))
+                        } else {
+                            anyhow::Error::new(StateMutationReconcileUnknownError { key })
+                        }
+                    }
+                    other => anyhow::Error::new(other),
+                },
+            )?;
         if known.iter().all(Option::is_none) {
             return Ok(false);
         }

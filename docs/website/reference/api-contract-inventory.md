@@ -264,7 +264,7 @@ Breaking migration from the removed projection contract:
 
 | Method | Path | Request body | Success response | Stability | Notes |
 |--------|------|--------------|------------------|-----------|-------|
-| `POST` | `/api/control/agents/:agent_id/prompt` | `{ text }` | `{ ok, agent_id, message_id }` | Candidate stable | Enqueues a trusted operator prompt with `interject` priority. |
+| `POST` | `/api/control/agents/:agent_id/prompt` | `{ text, client_request_id?, expected_incarnation?, work_item_id?, attachments? }` | `{ ok, agent_id, message_id, disposition? }` | Candidate stable | Enqueues a trusted operator prompt with `interject` priority; classifies pre-commit contention (`409` retryable), prior recoverable reconciliation (`503` retryable), post-commit recoverable derived publication (`200` + `WARN`), and unknown/invariant failures (`500` non-retryable). |
 | `POST` | `/api/control/agents/:agent_id/wake` | `{ reason, source?, correlation_id?, causation_id? }` | `{ ok, agent_id, disposition }` | Candidate stable | Empty `reason` is rejected. Does not start a stopped agent. |
 | `POST` | `/api/control/agents/:agent_id/control` | `{ action, authority_class? }`; `action` is `start` or `stop`. | `{ ok }` | Candidate stable | `authority_class` is currently audit/provenance metadata only. |
 | `POST` | `/api/control/agents/:agent_id/current-run/abort` | `{ run_id?, mode?, authority_class? }` | `{ ok, aborted, agent_id, run_id, mode, admission_context, provided_trust }` | Candidate stable | `mode` defaults to `stop_after_abort`; deprecated alias `pause_after_abort` is accepted. |
