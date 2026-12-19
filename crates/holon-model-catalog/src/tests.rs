@@ -1847,7 +1847,6 @@ fn qianfan_catalog_tracks_current_v2_models_limits_and_modalities() {
     assert_eq!(
         model_ids,
         vec![
-            "deepseek-v4-flash-0731",
             "deepseek-v4-pro",
             "deepseek-v4-pro-0813",
             "deepseek-v4.1-flash",

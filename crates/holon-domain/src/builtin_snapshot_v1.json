@@ -4478,27 +4478,6 @@
       "source": "conservative_builtin"
     },
     {
-      "model_ref": "qianfan/deepseek-v4-flash-0731",
-      "display_name": "deepseek-v4-flash-0731",
-      "description": "Qianfan Chat deepseek-v4-flash-0731; exact context and output default unconfirmed.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": 393216,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
-    },
-    {
       "model_ref": "qianfan/deepseek-v4-pro",
       "display_name": "deepseek-v4-pro",
       "description": "Qianfan Chat deepseek-v4-pro; exact context and output default unconfirmed.",
@@ -11443,16 +11422,6 @@
       }
     },
     {
-      "route_ref": "qianfan@default/deepseek-v4-flash-0731",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
       "route_ref": "qianfan@default/deepseek-v4-pro",
       "policy": {
         "display_name": null,
@@ -15941,10 +15910,6 @@
     {
       "model_ref": "openrouter/auto",
       "route_ref": "openrouter@default/auto"
-    },
-    {
-      "model_ref": "qianfan/deepseek-v4-flash-0731",
-      "route_ref": "qianfan@default/deepseek-v4-flash-0731"
     },
     {
       "model_ref": "qianfan/deepseek-v4-pro",

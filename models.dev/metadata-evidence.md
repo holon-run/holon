@@ -5,6 +5,25 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Capacity review: 2026-12-20
+
+Pinned models.dev SHA-256
+`69e8f7b54cd0591fbe413f15e2fd8be15350fae22a7b734839d79821d60398cb`.
+Review the [endpoint decisions](endpoint-review.md#2026-12-20-endpoint-review)
+separately from the isolated refresh proposals. Coverage: 609 → 608 routes
+(one removal). The supplement ledger stays at 64 models and 16 routes.
+
+- `qianfan@default/deepseek-v4-flash-0731` leaves the baseline: Baidu
+  Qianfan's retirement table records it replaced by `deepseek-v4.1-flash-1017`
+  on 2026-12-04 and the official model table no longer lists it. The
+  replacement route keeps its reviewed 393,216 output ceiling with exact
+  context and output default unknown. The six Qianfan routes scheduled for
+  December 31, 2026 retirement stay until that date.
+- No other capacity fact changes: the December 19 Gemini Helium, Mistral 5 and
+  Ark Coze 2.2 Turbo facts stand, and the `openai/gpt-realtime-2.1`
+  MissingUpstream draft is declined again. The `openai-codex@default`
+  GPT-5.6 Sol/Terra picker retirement is rechecked after December 23.
+
 ## Capacity review: 2026-12-19
 
 Pinned models.dev SHA-256

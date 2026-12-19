@@ -9,6 +9,63 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-20: endpoint review
+
+The December 20 Beijing cycle pinned the live `models.dev` payload (SHA-256
+`69e8f7b54cd0591fbe413f15e2fd8be15350fae22a7b734839d79821d60398cb`,
+7,146,513 bytes, sampled **December 19, 2026 20:31 UTC**) against main
+`d6773129caab`. The pinned refresh (with `--supplement-path`) reported 14
+drafted, 63 retained, 1 removed, 135 deferred. All fourteen drafted entries
+repeat previously declined candidates (macaron international variants, OpenAI
+healthcare variants, `gemini-4-argon`, `stepaudio-3-chat`, Volcengine
+`glm-5-4-261123` and `kimi-k3-1-pro-261024`); the `openai/gpt-realtime-2.1`
+MissingUpstream removal is rejected a tenth time because the official OpenAI
+model index and model docs still list it.
+
+**Adopted this cycle.**
+
+- Remove `qianfan@default/deepseek-v4-flash-0731`: Baidu Qianfan's
+  [retirement mechanism page](https://cloud.baidu.com/doc/qianfan/s/zmh4stou3)
+  (updated December 3, 2026) records `2026-11-04 DeepSeek-V4-Flash-0731 →
+  2026-12-04 DeepSeek-V4.1-Flash-1017`, and the official
+  [model table](https://cloud.baidu.com/doc/qianfan/s/rmh4stp0j) no longer
+  lists the ID. The retirement date has passed and the replacement
+  `qianfan@default/deepseek-v4.1-flash-1017` is already registered. No other
+  endpoint's `deepseek-v4-flash-0731` route (DashScope default/token-plan,
+  Tencent TokenHub) changes.
+
+**Declined or deferred this cycle.**
+
+- Qianfan's six models with a December 31, 2026 retirement (`glm-5.1`,
+  `glm-5.2`, `qwen3.5-397b-a17b`, `qwen3.5-122b-a10b`, `qwen3.5-27b`,
+  `qwen3.5-35b-a3b`) remain until the announced date; the successor `glm-5.4`
+  and `ernie-5.5-flash-preview` routes are not registered yet.
+- DashScope's `glm-5.2-fast-preview` stays deferred: the Anthropic-compatible
+  Messages page (updated December 15, 2026) still omits it and that protocol
+  does not support `reasoning_effort`. The undated `deepseek-v4.1-flash` alias
+  still maps to `1017` with the announced December 22 switch to `1214`;
+  recheck that date.
+- StepFun's `step-router-v1` stays until its announced December 22, 2026 12:00
+  Beijing retirement. Moonshot's `kimi-k2.6` and `kimi-k2.7-code*` keep the
+  late-December-2026 deprecation notice without an exact shutdown date.
+- OpenAI Codex's [model list](https://developers.openai.com/codex/models)
+  states GPT-5.6 Sol and GPT-5.6 Terra were removed from the Codex model
+  picker on December 2, 2026, with automatic thread switching starting
+  December 23, 2026, while API-key sessions are unaffected. Keep
+  `openai-codex@default/gpt-5.6-sol` and `-terra` and recheck after
+  December 23.
+- OpenCode Go's official member listing confirms `deepseek-v4.1-flash-fast`
+  (Chat Completions) and `muse-ember-1.1` (Responses); both stay deferred
+  pending single-endpoint translation review, and no Zen-only route is added.
+  GitHub Copilot, Groq, Cerebras, Vertex Claude and OpenCode Zen changes fall
+  outside Holon's registered endpoint groups. xAI's `grok-imagine-image-quality`
+  redirect, OpenAI's `gpt-realtime-2.1` and `gpt-image-2` status, Moonshot,
+  MiniMax, Tencent Token Plan/TokenHub, Xiaomi, Volcengine, BytePlus, Zhipu,
+  Bailing, DeepSeek and the aggregators show no further confirmed route
+  change.
+- Retained-entry field drift is declined without independent endpoint
+  evidence.
+
 ## 2026-12-19: endpoint review
 
 The December 19 Beijing cycle pinned the live `models.dev` payload (SHA-256

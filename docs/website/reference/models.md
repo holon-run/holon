@@ -7,7 +7,7 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **405 static models**.
+across **54 endpoints** and **404 static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -327,7 +327,6 @@ and capabilities.
 | `openai-codex` | `gpt-daybreak-blue-latest` | `openai-codex/gpt-daybreak-blue-latest` | 272000 | — | ✅ | ✅ |
 | `openai-codex` | `gpt-daybreak-red-latest` | `openai-codex/gpt-daybreak-red-latest` | 372000 | — | ✅ | ✅ |
 | `openrouter` | `auto` | `openrouter/auto` | 2000000 | — | ✅ | ✅ |
-| `qianfan` | `deepseek-v4-flash-0731` | `qianfan/deepseek-v4-flash-0731` | — | — | ✅ | — |
 | `qianfan` | `deepseek-v4-pro` | `qianfan/deepseek-v4-pro` | — | — | ✅ | — |
 | `qianfan` | `deepseek-v4-pro-0813` | `qianfan/deepseek-v4-pro-0813` | — | — | ✅ | — |
 | `qianfan` | `deepseek-v4.1-flash` | `qianfan/deepseek-v4.1-flash` | — | — | ✅ | — |
