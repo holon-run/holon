@@ -1,17 +1,14 @@
-//! Production `uxc-mcp` adapter for [`super::McpServerHost`] (`#5582`).
+//! Production `uxc-mcp` adapter for [`super::McpServerHost`] (`#5582`, `#5609`).
 //!
-//! Integration boundary (`holon-run/uxc#517`):
+//! Integration boundary (`holon-run/uxc#517` / `#519`):
 //! - Holon does **not** parse MCP stdio framing directly or build a second
 //!   protocol multiplexer.
-//! - On the currently pinned `uxc-mcp` revision (`8c94b2a3a363`), `McpClient`
-//!   supports only one active `events/stream` handle per connection. This
-//!   adapter runs a single active stream directly through `McpClient` and fails
-//!   closed with [`EventTransportError::MultiplexingUnavailable`] on a second
-//!   concurrent stdio stream on the same connection (without silently spawning
-//!   a second child process); peers wait for slot release or `holon-run/uxc#517`.
-//! - Once `holon-run/uxc#517` provides multiplexed stream handles on
-//!   `McpClient`, only this adapter file needs updating to delegate concurrent
-//!   `open_stream` calls to the new `uxc-mcp` API.
+//! - One [`UxcMultiplexedConnection`] owns a single shared [`McpClient`] for
+//!   each [`super::ServerInstanceKey`] (for both stdio and Streamable HTTP).
+//! - Each [`McpClient::open_event_stream`] call returns an independent
+//!   [`EventStream`] whose [`EventStream::recv`] and [`EventStream::close`] do
+//!   not hold the client mutex, allowing concurrent streams and ordinary RPCs
+//!   (`events/poll`, `events/list`) to proceed independently on one connection.
 
 use super::{
     keys::ServerInstanceSpec, EventServerDiscovery, EventServerFactory, EventStreamReader,
@@ -23,23 +20,22 @@ use crate::mcp::{
     subscriptions::{is_get_updates_conflict, stdio_poll_error_summary},
 };
 use async_trait::async_trait;
-use holon_config::ConnectorInstanceConfigFile;
 use holon_inbox::McpSubscriptionFailureKind;
-use std::{
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+use serde_json::Value;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
-use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
 use uxc_mcp::{
-    EventStreamHandle, EventStreamMessage, ListEventsParams, ListEventsResult, McpClient, McpError,
-    PollEventsParams, PollEventsResult, StreamEventsParams,
+    EventStream, EventStreamEndReason, EventStreamMessage, ListEventsParams, ListEventsResult,
+    McpClient, McpError, PollEventsParams, PollEventsResult, StreamEventsParams,
 };
 
 const CURSOR_EXPIRED_CODES: &[&str] = &["CURSOR_EXPIRED", "OUT_OF_WINDOW"];
+const AUTH_ERROR_CODES: &[&str] = &["AUTHENTICATION_FAILED", "PERMISSION_DENIED"];
+const INVALID_REQUEST_CODES: &[&str] = &["INVALID_ARGUMENTS", "INVALID_CURSOR"];
 
 /// Default production [`EventServerFactory`] backed by embedded `uxc_mcp::McpClient`.
 #[derive(Debug, Default)]
@@ -82,23 +78,16 @@ impl EventServerFactory for UxcEventServerFactory {
             EventTransportError::ConnectionLost { summary, kind }
         })?;
         Ok(Box::new(UxcMultiplexedConnection {
-            home_dir: spec.home_dir.clone(),
-            connector_id: spec.connector_id.clone(),
             transport_kind: spec.transport_kind,
-            installation: spec.installation.clone(),
-            credential_lock: spec.credential_lock.clone(),
-            credential_revision: spec.credential_revision.clone(),
-            slot: Arc::new(AsyncMutex::new(PrimaryClientSlot::Idle(client))),
-            slot_notify: Arc::new(Notify::new()),
+            slot: Arc::new(AsyncMutex::new(ClientSlot::Connected(client))),
             closed: Arc::new(AtomicBool::new(false)),
             close_cancel: CancellationToken::new(),
         }))
     }
 }
 
-enum PrimaryClientSlot {
-    Idle(McpClient),
-    InUseByStream,
+enum ClientSlot {
+    Connected(McpClient),
     Broken {
         summary: String,
         kind: Option<McpSubscriptionFailureKind>,
@@ -107,14 +96,8 @@ enum PrimaryClientSlot {
 }
 
 struct UxcMultiplexedConnection {
-    home_dir: PathBuf,
-    connector_id: String,
     transport_kind: &'static str,
-    installation: ConnectorInstanceConfigFile,
-    credential_lock: crate::mcp::credentials::CredentialLock,
-    credential_revision: Option<String>,
-    slot: Arc<AsyncMutex<PrimaryClientSlot>>,
-    slot_notify: Arc<Notify>,
+    slot: Arc<AsyncMutex<ClientSlot>>,
     closed: Arc<AtomicBool>,
     close_cancel: CancellationToken,
 }
@@ -123,9 +106,15 @@ fn map_client_error(
     transport_kind: &'static str,
     op: &'static str,
     err: McpError,
+    still_usable: bool,
 ) -> EventTransportError {
     let kind = diagnosis::client_failure(&err, transport_kind);
-    if err.remote_category(CURSOR_EXPIRED_CODES).is_some() {
+    if err.remote_category(CURSOR_EXPIRED_CODES).is_some()
+        || err
+            .structured_remote_error()
+            .and_then(|e| e.code(CURSOR_EXPIRED_CODES))
+            .is_some()
+    {
         return EventTransportError::CursorExpired {
             summary: format!("MCP {op}: resume cursor expired or out of replay window"),
         };
@@ -135,12 +124,40 @@ fn map_client_error(
     } else {
         err.to_string()
     };
+    if err.is_disconnected() || !still_usable {
+        return EventTransportError::ConnectionLost { summary, kind };
+    }
+    if err.remote_category(INVALID_REQUEST_CODES).is_some()
+        || err
+            .structured_remote_error()
+            .and_then(|e| e.code(INVALID_REQUEST_CODES))
+            .is_some()
+        || matches!(err.json_rpc_code(), Some(-32601 | -32602))
+    {
+        return EventTransportError::StreamRejected {
+            summary,
+            kind: kind.or(Some(McpSubscriptionFailureKind::InvalidConfiguration)),
+            retryable: false,
+        };
+    }
+    if err.remote_category(AUTH_ERROR_CODES).is_some()
+        || err
+            .structured_remote_error()
+            .and_then(|e| e.code(AUTH_ERROR_CODES))
+            .is_some()
+        || err.is_authentication()
+    {
+        let retryable = err
+            .structured_remote_error()
+            .map(|e| e.retryable)
+            .unwrap_or(true);
+        return EventTransportError::StreamRejected {
+            summary,
+            kind: Some(McpSubscriptionFailureKind::CredentialsUnavailable),
+            retryable,
+        };
+    }
     match err {
-        McpError::Disconnected
-        | McpError::Timeout
-        | McpError::Protocol {
-            json_rpc_code: None,
-        } => EventTransportError::ConnectionLost { summary, kind },
         McpError::UnsupportedCapability | McpError::Configuration => {
             EventTransportError::StreamRejected {
                 summary,
@@ -148,102 +165,110 @@ fn map_client_error(
                 retryable: false,
             }
         }
-        _ => EventTransportError::StreamRejected {
-            summary,
-            kind,
-            retryable: true,
-        },
-    }
-}
-
-async fn return_or_close_primary(
-    slot: Arc<AsyncMutex<PrimaryClientSlot>>,
-    slot_notify: Arc<Notify>,
-    closed: Arc<AtomicBool>,
-    client: McpClient,
-    broken: Option<(String, Option<McpSubscriptionFailureKind>)>,
-) {
-    {
-        let mut guard = slot.lock().await;
-        if closed.load(Ordering::Acquire) || matches!(*guard, PrimaryClientSlot::Closed) {
-            *guard = PrimaryClientSlot::Closed;
-        } else if let Some((summary, kind)) = broken {
-            *guard = PrimaryClientSlot::Broken { summary, kind };
-        } else {
-            *guard = PrimaryClientSlot::Idle(client);
-            slot_notify.notify_waiters();
-            return;
+        McpError::Timeout
+        | McpError::Protocol {
+            json_rpc_code: None,
+        } if op != "events/stream" => EventTransportError::ConnectionLost { summary, kind },
+        other => {
+            let retryable = other
+                .structured_remote_error()
+                .map(|e| e.retryable)
+                .unwrap_or(true);
+            EventTransportError::StreamRejected {
+                summary,
+                kind,
+                retryable,
+            }
         }
     }
-    let _ = client.close().await;
-    slot_notify.notify_waiters();
 }
 
-async fn connect_secondary_http_client(
-    home_dir: PathBuf,
-    connector_id: String,
-    transport_kind: &'static str,
-    installation: ConnectorInstanceConfigFile,
-    credential_lock: crate::mcp::credentials::CredentialLock,
-    credential_revision: Option<String>,
-) -> Result<McpClient, EventTransportError> {
-    let (options, fresh_revision) = build_connect_options_with_fingerprint(
-        &home_dir,
-        &connector_id,
-        &installation,
-        credential_lock,
-    )
-    .await
-    .map_err(|err| EventTransportError::ConnectionLost {
-        summary: err.to_string(),
-        kind: diagnosis::host_failure(&err, transport_kind),
-    })?;
-    if fresh_revision != credential_revision {
-        return Err(EventTransportError::ConnectionLost {
-            summary: "MCP connector credential revision changed before stream open".to_owned(),
-            kind: Some(McpSubscriptionFailureKind::CredentialsUnavailable),
-        });
-    }
-    let mut client =
-        McpClient::connect(options)
-            .await
-            .map_err(|err| EventTransportError::ConnectionLost {
-                summary: err.to_string(),
-                kind: diagnosis::client_failure(&err, transport_kind),
-            })?;
-    let _ = client
-        .discover()
-        .await
-        .map_err(|err| map_client_error(transport_kind, "server/discover", err))?;
-    Ok(client)
-}
-
-impl UxcMultiplexedConnection {
-    fn map_poll_error(&self, err: McpError) -> PollTransportError {
-        if self.transport_kind == "stdio" && is_get_updates_conflict(&err) {
-            return PollTransportError::Conflict {
-                summary: stdio_poll_error_summary("events/poll", &err),
-            };
-        }
-        let kind = diagnosis::client_failure(&err, self.transport_kind);
-        let summary = if self.transport_kind == "stdio" {
-            stdio_poll_error_summary("events/poll", &err)
-        } else {
-            err.to_string()
+fn map_poll_error(transport_kind: &'static str, err: McpError) -> PollTransportError {
+    if transport_kind == "stdio" && is_get_updates_conflict(&err) {
+        return PollTransportError::Conflict {
+            summary: stdio_poll_error_summary("events/poll", &err),
         };
-        // Preserve existing poll retry semantics: only validated stdio
-        // GET_UPDATES_CONFLICT keeps the transport; other poll failures
-        // trigger unified connection recovery.
-        PollTransportError::ConnectionLost { summary, kind }
+    }
+    let kind = diagnosis::client_failure(&err, transport_kind);
+    let summary = if transport_kind == "stdio" {
+        stdio_poll_error_summary("events/poll", &err)
+    } else {
+        err.to_string()
+    };
+    // Preserve existing poll retry semantics: only validated stdio
+    // GET_UPDATES_CONFLICT keeps the transport; other poll failures
+    // trigger unified connection recovery.
+    PollTransportError::ConnectionLost { summary, kind }
+}
+
+/// Sanitize a mid-stream `EventStreamEndReason::Rejected` into a single-stream
+/// [`StreamReadError::StreamFailed`] without copying untrusted `message` or raw
+/// `data` fields.
+pub(super) fn map_stream_rejected(code: i64, data: Option<&Value>) -> StreamReadError {
+    let raw_code = data
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("code"))
+        .and_then(Value::as_str);
+    let structured_retryable = data
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("retryable"))
+        .and_then(Value::as_bool);
+
+    if raw_code.is_some_and(|c| CURSOR_EXPIRED_CODES.contains(&c)) {
+        return StreamReadError::StreamFailed {
+            summary: format!(
+                "MCP events/stream rejected (JSON-RPC code: {code}): resume cursor expired or out of replay window"
+            ),
+            kind: Some(McpSubscriptionFailureKind::InvalidConfiguration),
+            retryable: false,
+            cursor_expired: true,
+        };
+    }
+    if raw_code.is_some_and(|c| AUTH_ERROR_CODES.contains(&c)) {
+        return StreamReadError::StreamFailed {
+            summary: format!(
+                "MCP events/stream rejected (JSON-RPC code: {code}): authentication or permission failed"
+            ),
+            kind: Some(McpSubscriptionFailureKind::CredentialsUnavailable),
+            retryable: structured_retryable.unwrap_or(true),
+            cursor_expired: false,
+        };
+    }
+    if raw_code.is_some_and(|c| INVALID_REQUEST_CODES.contains(&c))
+        || matches!(code, -32601 | -32602)
+    {
+        return StreamReadError::StreamFailed {
+            summary: format!(
+                "MCP events/stream rejected (JSON-RPC code: {code}): invalid stream request"
+            ),
+            kind: Some(McpSubscriptionFailureKind::InvalidConfiguration),
+            retryable: false,
+            cursor_expired: false,
+        };
+    }
+    StreamReadError::StreamFailed {
+        summary: format!("MCP events/stream rejected (JSON-RPC code: {code})"),
+        kind: None,
+        retryable: structured_retryable.unwrap_or(true),
+        cursor_expired: false,
     }
 }
 
 #[async_trait]
 impl MultiplexedEventConnection for UxcMultiplexedConnection {
     async fn discover(&self) -> Result<EventServerDiscovery, EventTransportError> {
-        let mut guard = self.slot.lock().await;
+        let mut guard = tokio::select! {
+            biased;
+            _ = self.close_cancel.cancelled() => {
+                return Err(EventTransportError::ConnectionLost {
+                    summary: "MCP event connection is closed".to_owned(),
+                    kind: None,
+                });
+            }
+            guard = self.slot.lock() => guard,
+        };
         match &mut *guard {
-            PrimaryClientSlot::Idle(client) => match client.discover().await {
+            ClientSlot::Connected(client) => match client.discover().await {
                 Ok(discovery) => Ok(EventServerDiscovery {
                     events_capable: discovery.capabilities.events,
                     server_name: discovery.server_info.as_ref().map(|info| info.name.clone()),
@@ -253,36 +278,31 @@ impl MultiplexedEventConnection for UxcMultiplexedConnection {
                         .map(|info| info.version.clone()),
                 }),
                 Err(err) => {
-                    let mapped = map_client_error(self.transport_kind, "server/discover", err);
+                    let still_usable = client.is_usable();
+                    let mapped =
+                        map_client_error(self.transport_kind, "server/discover", err, still_usable);
                     if let EventTransportError::ConnectionLost { summary, kind } = &mapped {
                         let prev = std::mem::replace(
                             &mut *guard,
-                            PrimaryClientSlot::Broken {
+                            ClientSlot::Broken {
                                 summary: summary.clone(),
                                 kind: *kind,
                             },
                         );
                         drop(guard);
-                        if let PrimaryClientSlot::Idle(client) = prev {
+                        if let ClientSlot::Connected(client) = prev {
                             let _ = client.close().await;
                         }
-                        self.slot_notify.notify_waiters();
                     }
                     Err(mapped)
                 }
             },
-            PrimaryClientSlot::Broken { summary, kind } => {
-                Err(EventTransportError::ConnectionLost {
-                    summary: summary.clone(),
-                    kind: *kind,
-                })
-            }
-            PrimaryClientSlot::Closed => Err(EventTransportError::ConnectionLost {
-                summary: "MCP event connection is closed".to_owned(),
-                kind: None,
+            ClientSlot::Broken { summary, kind } => Err(EventTransportError::ConnectionLost {
+                summary: summary.clone(),
+                kind: *kind,
             }),
-            PrimaryClientSlot::InUseByStream => Err(EventTransportError::ConnectionLost {
-                summary: "MCP event connection is unavailable for discover".to_owned(),
+            ClientSlot::Closed => Err(EventTransportError::ConnectionLost {
+                summary: "MCP event connection is closed".to_owned(),
                 kind: None,
             }),
         }
@@ -292,41 +312,57 @@ impl MultiplexedEventConnection for UxcMultiplexedConnection {
         &self,
         params: ListEventsParams,
     ) -> Result<ListEventsResult, EventTransportError> {
-        let mut guard = self.slot.lock().await;
-        match &mut *guard {
-            PrimaryClientSlot::Idle(client) => match client.list_events_page(params).await {
-                Ok(page) => Ok(page),
-                Err(err) => {
-                    let mapped = map_client_error(self.transport_kind, "events/list", err);
-                    if let EventTransportError::ConnectionLost { summary, kind } = &mapped {
-                        let prev = std::mem::replace(
-                            &mut *guard,
-                            PrimaryClientSlot::Broken {
-                                summary: summary.clone(),
-                                kind: *kind,
-                            },
-                        );
-                        drop(guard);
-                        if let PrimaryClientSlot::Idle(client) = prev {
-                            let _ = client.close().await;
-                        }
-                        self.slot_notify.notify_waiters();
-                    }
-                    Err(mapped)
-                }
-            },
-            PrimaryClientSlot::Broken { summary, kind } => {
-                Err(EventTransportError::ConnectionLost {
-                    summary: summary.clone(),
-                    kind: *kind,
-                })
+        let mut guard = tokio::select! {
+            biased;
+            _ = self.close_cancel.cancelled() => {
+                return Err(EventTransportError::ConnectionLost {
+                    summary: "MCP event connection is closed".to_owned(),
+                    kind: None,
+                });
             }
-            PrimaryClientSlot::Closed => Err(EventTransportError::ConnectionLost {
-                summary: "MCP event connection is closed".to_owned(),
-                kind: None,
+            guard = self.slot.lock() => guard,
+        };
+        match &mut *guard {
+            ClientSlot::Connected(client) => {
+                let res = tokio::select! {
+                    biased;
+                    _ = self.close_cancel.cancelled() => {
+                        return Err(EventTransportError::ConnectionLost {
+                            summary: "MCP event connection is closed".to_owned(),
+                            kind: None,
+                        });
+                    }
+                    res = client.list_events_page(params) => res,
+                };
+                match res {
+                    Ok(page) => Ok(page),
+                    Err(err) => {
+                        let still_usable = client.is_usable();
+                        let mapped =
+                            map_client_error(self.transport_kind, "events/list", err, still_usable);
+                        if let EventTransportError::ConnectionLost { summary, kind } = &mapped {
+                            let prev = std::mem::replace(
+                                &mut *guard,
+                                ClientSlot::Broken {
+                                    summary: summary.clone(),
+                                    kind: *kind,
+                                },
+                            );
+                            drop(guard);
+                            if let ClientSlot::Connected(client) = prev {
+                                let _ = client.close().await;
+                            }
+                        }
+                        Err(mapped)
+                    }
+                }
+            }
+            ClientSlot::Broken { summary, kind } => Err(EventTransportError::ConnectionLost {
+                summary: summary.clone(),
+                kind: *kind,
             }),
-            PrimaryClientSlot::InUseByStream => Err(EventTransportError::ConnectionLost {
-                summary: "MCP event connection is unavailable for events/list".to_owned(),
+            ClientSlot::Closed => Err(EventTransportError::ConnectionLost {
+                summary: "MCP event connection is closed".to_owned(),
                 kind: None,
             }),
         }
@@ -342,80 +378,83 @@ impl MultiplexedEventConnection for UxcMultiplexedConnection {
                 kind: None,
             });
         }
-        // Serialize `events/poll` requests cleanly over the single shared
-        // `McpClient` connection (1 process, 1 connection, N independent polls,
-        // 0 streams — works immediately without `holon-run/uxc#517`).
-        let mut guard = self.slot.lock().await;
-        match &mut *guard {
-            PrimaryClientSlot::Idle(client) => match client.poll_events_once(params).await {
-                Ok(page) => return Ok(page),
-                Err(err) => {
-                    let mapped = self.map_poll_error(err);
-                    if let PollTransportError::ConnectionLost { summary, kind } = &mapped {
-                        let prev = std::mem::replace(
-                            &mut *guard,
-                            PrimaryClientSlot::Broken {
-                                summary: summary.clone(),
-                                kind: *kind,
-                            },
-                        );
-                        drop(guard);
-                        if let PrimaryClientSlot::Idle(client) = prev {
-                            let _ = client.close().await;
-                        }
-                        self.slot_notify.notify_waiters();
-                    }
-                    return Err(mapped);
+        // Run `poll_events_once` in a cancel-isolated task so dropping a single
+        // binding's poll future never leaves the shared `McpClient` marked
+        // unusable for peer bindings; connection shutdown still interrupts it
+        // immediately via `close_cancel`.
+        let slot = self.slot.clone();
+        let close_cancel = self.close_cancel.clone();
+        let transport_kind = self.transport_kind;
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut guard = tokio::select! {
+                biased;
+                _ = close_cancel.cancelled() => {
+                    let _ = tx.send(Err(PollTransportError::ConnectionLost {
+                        summary: "MCP event connection is closed".to_owned(),
+                        kind: None,
+                    }));
+                    return;
                 }
-            },
-            PrimaryClientSlot::Broken { summary, kind } => {
-                return Err(PollTransportError::ConnectionLost {
+                guard = slot.lock() => guard,
+            };
+            let result = match &mut *guard {
+                ClientSlot::Connected(client) => {
+                    let res = tokio::select! {
+                        biased;
+                        _ = close_cancel.cancelled() => {
+                            let _ = tx.send(Err(PollTransportError::ConnectionLost {
+                                summary: "MCP event connection is closed".to_owned(),
+                                kind: None,
+                            }));
+                            return;
+                        }
+                        res = client.poll_events_once(params) => res,
+                    };
+                    match res {
+                        Ok(page) => Ok(page),
+                        Err(err) => {
+                            let mapped = map_poll_error(transport_kind, err);
+                            let still_usable = client.is_usable();
+                            let mark_broken = match &mapped {
+                                PollTransportError::ConnectionLost { summary, kind } => {
+                                    Some((summary.clone(), *kind))
+                                }
+                                _ if !still_usable => {
+                                    Some(("MCP event connection became unusable".to_owned(), None))
+                                }
+                                _ => None,
+                            };
+                            if let Some((summary, kind)) = mark_broken {
+                                let prev = std::mem::replace(
+                                    &mut *guard,
+                                    ClientSlot::Broken { summary, kind },
+                                );
+                                drop(guard);
+                                if let ClientSlot::Connected(client) = prev {
+                                    let _ = client.close().await;
+                                }
+                            }
+                            Err(mapped)
+                        }
+                    }
+                }
+                ClientSlot::Broken { summary, kind } => Err(PollTransportError::ConnectionLost {
                     summary: summary.clone(),
                     kind: *kind,
-                });
-            }
-            PrimaryClientSlot::Closed => {
-                return Err(PollTransportError::ConnectionLost {
+                }),
+                ClientSlot::Closed => Err(PollTransportError::ConnectionLost {
                     summary: "MCP event connection is closed".to_owned(),
                     kind: None,
-                });
-            }
-            PrimaryClientSlot::InUseByStream => {}
-        }
-        drop(guard);
-
-        if self.transport_kind == "streamable_http" {
-            let mut secondary = connect_secondary_http_client(
-                self.home_dir.clone(),
-                self.connector_id.clone(),
-                self.transport_kind,
-                self.installation.clone(),
-                self.credential_lock.clone(),
-                self.credential_revision.clone(),
-            )
-            .await
-            .map_err(|err| match err {
-                EventTransportError::ConnectionLost { summary, kind } => {
-                    PollTransportError::ConnectionLost { summary, kind }
-                }
-                other => PollTransportError::RequestFailed {
-                    summary: other.to_string(),
-                    kind: None,
-                },
-            })?;
-            let result = secondary
-                .poll_events_once(params)
-                .await
-                .map_err(|err| self.map_poll_error(err));
-            let _ = secondary.close().await;
-            return result;
-        }
-
-        Err(PollTransportError::RequestFailed {
-            summary: "MCP event connection is currently occupied by an active stdio stream \
-                      (waiting for slot release or holon-run/uxc#517)"
-                .to_owned(),
-            kind: None,
+                }),
+            };
+            let _ = tx.send(result);
+        });
+        rx.await.unwrap_or_else(|_| {
+            Err(PollTransportError::ConnectionLost {
+                summary: "MCP event poll task exited unexpectedly".to_owned(),
+                kind: None,
+            })
         })
     }
 
@@ -429,191 +468,76 @@ impl MultiplexedEventConnection for UxcMultiplexedConnection {
                 kind: None,
             });
         }
-        // Take exclusive ownership of the single-stream `McpClient` for the
-        // duration of this stream. Once `holon-run/uxc#517` lands, `McpClient`
-        // will expose concurrent stream handles without moving the client.
-        //
-        // For stdio/package child processes, never silently spawn a second
-        // process — fail closed with `MultiplexingUnavailable`. For stateless
-        // Streamable HTTP endpoints (no child process), open a secondary HTTP
-        // stream client within the same verified credential revision so
-        // existing concurrent HTTP streams continue working until `uxc#517`.
-        //
-        // Both primary and secondary `open_event_stream` calls execute inside
-        // a spawned task so cancelling a single binding's `open_stream` future
-        // never drops the shared `McpClient` mid-handshake or strands the slot.
-        let primary_client = {
-            let mut guard = self.slot.lock().await;
-            match &*guard {
-                PrimaryClientSlot::Closed => {
-                    return Err(EventTransportError::ConnectionLost {
-                        summary: "MCP event connection is closed".to_owned(),
-                        kind: None,
-                    });
-                }
-                PrimaryClientSlot::Broken { summary, kind } => {
-                    return Err(EventTransportError::ConnectionLost {
-                        summary: summary.clone(),
-                        kind: *kind,
-                    });
-                }
-                PrimaryClientSlot::Idle(_) => {
-                    match std::mem::replace(&mut *guard, PrimaryClientSlot::InUseByStream) {
-                        PrimaryClientSlot::Idle(client) => Some(client),
-                        _ => unreachable!(),
-                    }
-                }
-                PrimaryClientSlot::InUseByStream => None,
+        // Acquire the client mutex only while opening the stream (`events/stream`
+        // request + initial `notifications/events/active`). `uxc_mcp::McpClient::
+        // open_event_stream` restores `usable = true` before awaiting and drops
+        // its `EventStream` (cancelling the route and sending `notifications/
+        // cancelled` on stdio or aborting the SSE reader on HTTP) if this future
+        // is cancelled mid-open. Once opened, the returned `EventStream` is read
+        // and closed completely independently without holding the client mutex.
+        let mut guard = tokio::select! {
+            biased;
+            _ = self.close_cancel.cancelled() => {
+                return Err(EventTransportError::ConnectionLost {
+                    summary: "MCP event connection is closed".to_owned(),
+                    kind: None,
+                });
             }
+            guard = self.slot.lock() => guard,
         };
-
-        let (tx, rx) = oneshot::channel();
-        if let Some(mut client) = primary_client {
-            let slot = self.slot.clone();
-            let slot_notify = self.slot_notify.clone();
-            let closed = self.closed.clone();
-            let close_cancel = self.close_cancel.clone();
-            let transport_kind = self.transport_kind;
-            tokio::spawn(async move {
-                let open_result = tokio::select! {
+        match &mut *guard {
+            ClientSlot::Connected(client) => {
+                let open_res = tokio::select! {
                     biased;
-                    _ = close_cancel.cancelled() => {
-                        return_or_close_primary(slot, slot_notify, closed, client, None).await;
-                        let _ = tx.send(Err(EventTransportError::ConnectionLost {
+                    _ = self.close_cancel.cancelled() => {
+                        return Err(EventTransportError::ConnectionLost {
                             summary: "MCP event connection is closed".to_owned(),
                             kind: None,
-                        }));
-                        return;
+                        });
                     }
                     res = client.open_event_stream(params) => res,
                 };
-                match open_result {
-                    Ok(handle) => {
-                        let reader: Box<dyn EventStreamReader> = Box::new(UxcEventStreamReader {
-                            client: Some(client),
-                            handle: Some(handle),
-                            return_slot: Some(slot),
-                            slot_notify: Some(slot_notify),
-                            closed,
-                        });
-                        if let Err(Ok(reader)) = tx.send(Ok(reader)) {
-                            // Caller cancelled `open_stream` while awaiting:
-                            // cleanly cancel the stream and return the primary
-                            // client to `Idle` without killing the process.
-                            let _ = reader.cancel().await;
-                        }
+                match open_res {
+                    Ok(stream) => {
+                        drop(guard);
+                        Ok(Box::new(UxcEventStreamReader {
+                            stream: Some(stream),
+                            transport_kind: self.transport_kind,
+                        }))
                     }
                     Err(err) => {
-                        let mapped = map_client_error(transport_kind, "events/stream", err);
-                        let broken = match &mapped {
-                            EventTransportError::ConnectionLost { summary, kind } => {
-                                Some((summary.clone(), *kind))
+                        let still_usable = client.is_usable();
+                        let mapped = map_client_error(
+                            self.transport_kind,
+                            "events/stream",
+                            err,
+                            still_usable,
+                        );
+                        if let EventTransportError::ConnectionLost { summary, kind } = &mapped {
+                            let prev = std::mem::replace(
+                                &mut *guard,
+                                ClientSlot::Broken {
+                                    summary: summary.clone(),
+                                    kind: *kind,
+                                },
+                            );
+                            drop(guard);
+                            if let ClientSlot::Connected(client) = prev {
+                                let _ = client.close().await;
                             }
-                            _ => None,
-                        };
-                        return_or_close_primary(slot, slot_notify, closed, client, broken).await;
-                        let _ = tx.send(Err(mapped));
-                    }
-                }
-            });
-            return rx.await.unwrap_or_else(|_| {
-                Err(EventTransportError::ConnectionLost {
-                    summary: "MCP event stream open task exited unexpectedly".to_owned(),
-                    kind: None,
-                })
-            });
-        }
-
-        if self.transport_kind == "streamable_http" {
-            let home_dir = self.home_dir.clone();
-            let connector_id = self.connector_id.clone();
-            let transport_kind = self.transport_kind;
-            let installation = self.installation.clone();
-            let credential_lock = self.credential_lock.clone();
-            let credential_revision = self.credential_revision.clone();
-            let closed = self.closed.clone();
-            let close_cancel = self.close_cancel.clone();
-            tokio::spawn(async move {
-                let connected = tokio::select! {
-                    biased;
-                    _ = close_cancel.cancelled() => {
-                        let _ = tx.send(Err(EventTransportError::ConnectionLost {
-                            summary: "MCP event connection is closed".to_owned(),
-                            kind: None,
-                        }));
-                        return;
-                    }
-                    res = connect_secondary_http_client(
-                        home_dir,
-                        connector_id,
-                        transport_kind,
-                        installation,
-                        credential_lock,
-                        credential_revision,
-                    ) => res,
-                };
-                let mut client = match connected {
-                    Ok(client) => client,
-                    Err(err) => {
-                        let _ = tx.send(Err(err));
-                        return;
-                    }
-                };
-                let open_result = tokio::select! {
-                    biased;
-                    _ = close_cancel.cancelled() => {
-                        let _ = client.close().await;
-                        let _ = tx.send(Err(EventTransportError::ConnectionLost {
-                            summary: "MCP event connection is closed".to_owned(),
-                            kind: None,
-                        }));
-                        return;
-                    }
-                    res = client.open_event_stream(params) => res,
-                };
-                match open_result {
-                    Ok(handle) => {
-                        let reader: Box<dyn EventStreamReader> = Box::new(UxcEventStreamReader {
-                            client: Some(client),
-                            handle: Some(handle),
-                            return_slot: None,
-                            slot_notify: None,
-                            closed,
-                        });
-                        if let Err(Ok(reader)) = tx.send(Ok(reader)) {
-                            let _ = reader.cancel().await;
                         }
+                        Err(mapped)
                     }
-                    Err(err) => {
-                        let mapped = map_client_error(transport_kind, "events/stream", err);
-                        let _ = client.close().await;
-                        let _ = tx.send(Err(mapped));
-                    }
-                }
-            });
-            return rx.await.unwrap_or_else(|_| {
-                Err(EventTransportError::ConnectionLost {
-                    summary: "MCP event stream open task exited unexpectedly".to_owned(),
-                    kind: None,
-                })
-            });
-        }
-
-        Err(EventTransportError::MultiplexingUnavailable)
-    }
-
-    async fn wait_slot_available(&self) {
-        loop {
-            let notified = self.slot_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let guard = self.slot.lock().await;
-                if !matches!(*guard, PrimaryClientSlot::InUseByStream) {
-                    return;
                 }
             }
-            notified.await;
+            ClientSlot::Broken { summary, kind } => Err(EventTransportError::ConnectionLost {
+                summary: summary.clone(),
+                kind: *kind,
+            }),
+            ClientSlot::Closed => Err(EventTransportError::ConnectionLost {
+                summary: "MCP event connection is closed".to_owned(),
+                kind: None,
+            }),
         }
     }
 
@@ -622,10 +546,9 @@ impl MultiplexedEventConnection for UxcMultiplexedConnection {
         self.close_cancel.cancel();
         let prev = {
             let mut guard = self.slot.lock().await;
-            std::mem::replace(&mut *guard, PrimaryClientSlot::Closed)
+            std::mem::replace(&mut *guard, ClientSlot::Closed)
         };
-        self.slot_notify.notify_waiters();
-        if let PrimaryClientSlot::Idle(client) = prev {
+        if let ClientSlot::Connected(client) = prev {
             let _ = client.close().await;
         }
         Ok(())
@@ -633,70 +556,58 @@ impl MultiplexedEventConnection for UxcMultiplexedConnection {
 }
 
 struct UxcEventStreamReader {
-    client: Option<McpClient>,
-    handle: Option<EventStreamHandle>,
-    return_slot: Option<Arc<AsyncMutex<PrimaryClientSlot>>>,
-    slot_notify: Option<Arc<Notify>>,
-    closed: Arc<AtomicBool>,
-}
-
-impl Drop for UxcEventStreamReader {
-    fn drop(&mut self) {
-        let Some(mut client) = self.client.take() else {
-            return;
-        };
-        let handle = self.handle.take();
-        let return_slot = self.return_slot.take();
-        let slot_notify = self.slot_notify.take();
-        let closed = self.closed.clone();
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                if let Some(handle) = handle {
-                    let _ = client.close_event_stream(handle).await;
-                }
-                if let (Some(slot), Some(notify)) = (return_slot, slot_notify) {
-                    return_or_close_primary(slot, notify, closed, client, None).await;
-                } else {
-                    let _ = client.close().await;
-                }
-            });
-        }
-    }
+    stream: Option<EventStream>,
+    transport_kind: &'static str,
 }
 
 #[async_trait]
 impl EventStreamReader for UxcEventStreamReader {
     async fn next(&mut self) -> Result<Option<EventStreamMessage>, StreamReadError> {
-        let (Some(client), Some(handle)) = (self.client.as_mut(), self.handle.as_mut()) else {
+        let Some(stream) = self.stream.as_mut() else {
             return Ok(None);
         };
-        match client.next_event_message(handle).await {
-            Some(msg) => Ok(Some(msg)),
-            None => Ok(None),
+        match stream.recv().await {
+            Some(EventStreamMessage::Ended { reason }) => {
+                self.stream = None;
+                match reason {
+                    EventStreamEndReason::Overflow => Err(StreamReadError::StreamOverflow),
+                    EventStreamEndReason::Disconnected => {
+                        if self.transport_kind == "stdio" {
+                            Err(StreamReadError::ConnectionLost {
+                                summary: "MCP stdio event connection disconnected".to_owned(),
+                                kind: None,
+                            })
+                        } else {
+                            // Streamable HTTP runs one SSE response per stream on the
+                            // shared client; a single response closing without a final
+                            // frame does not by itself prove the shared client/session
+                            // is dead. Reopen this stream cleanly; if the server or
+                            // session is actually gone, `open_stream` reports
+                            // `ConnectionLost` and triggers unified instance recovery.
+                            Ok(None)
+                        }
+                    }
+                    EventStreamEndReason::Rejected { code, data, .. } => {
+                        Err(map_stream_rejected(code, data.as_ref()))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            Some(EventStreamMessage::Terminated) => {
+                self.stream = None;
+                Ok(Some(EventStreamMessage::Terminated))
+            }
+            Some(other) => Ok(Some(other)),
+            None => {
+                self.stream = None;
+                Ok(None)
+            }
         }
     }
 
     async fn cancel(mut self: Box<Self>) -> Result<(), EventTransportError> {
-        if let Some(mut client) = self.client.take() {
-            let close_err = if let Some(handle) = self.handle.take() {
-                client.close_event_stream(handle).await.err()
-            } else {
-                None
-            };
-            let return_slot = self.return_slot.take();
-            let slot_notify = self.slot_notify.take();
-            if let (Some(slot), Some(notify)) = (return_slot, slot_notify) {
-                let broken = close_err.and_then(|err| match err {
-                    McpError::Disconnected | McpError::Timeout => Some((
-                        "MCP event connection lost while closing stream".to_owned(),
-                        None,
-                    )),
-                    _ => None,
-                });
-                return_or_close_primary(slot, notify, self.closed.clone(), client, broken).await;
-                return Ok(());
-            }
-            let _ = client.close().await;
+        if let Some(stream) = self.stream.take() {
+            stream.close();
         }
         Ok(())
     }

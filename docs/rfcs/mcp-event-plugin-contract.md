@@ -8,6 +8,7 @@ issue:
   - 5471
   - 5472
   - 5582
+  - 5609
 ---
 
 # RFC: MCP Event Plugin Contract and UXC Embedded Host
@@ -307,8 +308,7 @@ subscriptions reuse an MCP server process and event connection through
   dedup, ACK, and wake. `McpServerHost` never coalesces MCP `events/poll`
   requests or shares cursors across bindings; upstream request coalescing and
   short-lived caching belong to the plugin. Poll-only sources (such as GitHub)
-  stay on `events/poll` without opening `events/stream`, and Poll reuse works
-  independently of `holon-run/uxc#517`.
+  stay on `events/poll` without opening `events/stream`.
 - **Strict instance key**: Each `McpServerHost` instance is keyed by:
   1. Installation identity (`connector_id`),
   2. Resolved version digest (verified package lock/file digests or resolved
@@ -347,15 +347,22 @@ subscriptions reuse an MCP server process and event connection through
     restart per instance; upon reconnect, each attached binding independently
     rechecks authorization and resumes from its own last committed
     `remote_checkpoint`.
-- **Transport boundary**: Real multi-stream `events/stream` multiplexing over
-  one `McpClient` depends on `holon-run/uxc#517` (which is a merge prerequisite
-  for #5582, not a prerequisite for Poll reuse); Holon MUST NOT parse MCP stdio
-  framing itself or implement a second protocol multiplexer in Holon. Until
-  `holon-run/uxc#517` lands, a second concurrent stdio stream on the same
-  `ServerInstanceKey` stays fail-closed (no hidden second process) in a
-  recoverable degraded waiting state (not `InvalidConfiguration`, not
-  permanently stopped) and automatically resumes on the same instance once the
-  active stream slot is released.
+- **Transport boundary**: Multi-stream `events/stream` multiplexing over one
+  shared `McpClient` is provided by `uxc-mcp` (`EventStream`,
+  `holon-run/uxc#517` / `#519`) for both stdio and Streamable HTTP. Each
+  `open_event_stream` call returns an independent `EventStream` routed by
+  `io.modelcontextprotocol/subscriptionId` whose `recv()` and `close()` do not
+  hold the client lock, allowing concurrent streams and ordinary RPCs to run on
+  one connection without Holon parsing MCP stdio framing or implementing a
+  second protocol multiplexer. Streamable HTTP allows multiple concurrent SSE
+  responses on the same `McpClient` without requiring a single TCP socket.
+  Terminal states are scoped strictly: `Terminated` ends only the affected
+  stream normally; `Ended(Overflow)` and `Ended(Rejected)` affect only that
+  stream (without recording untrusted error messages or data); confirmed shared
+  connection loss triggers one unified backoff reconnect per instance, and each
+  binding recovers exclusively from its own transactionally committed
+  `remote_checkpoint` (never from `EventStream::latest_cursor()` or uncommitted
+  positions).
 
 ### 2. Optional Plugin Hints (`_meta` -> Wake Gate & Lifecycle)
 
@@ -1275,4 +1282,4 @@ python3 scripts/validate-exclusive-event-contract.py
 | **Local schema materialization** | `config mcp add/sync` produce `manifest.json`, `index.md`, and per-entry JSON with sanitized names and zero secret material; `remove` deletes the cache; sync failures never roll back the config write. |
 | **Granted prompt catalog** | Ungranted agents get no `connector_usage_contract`; granted agents see only granted entries, inline `<= 10` tools, folded indexes (pruned scoped index for partial event grants), byte-stable rebuilds, and sync hints instead of fabricated paths for unenumerated events. |
 | **Exclusive single-consumer contract (v1, #5471/#5472)** | Known exclusive sources require valid v1 `_meta["io.holon.consumption"]` and side-effect-free `events/resolve` (fail closed without legacy fallback); same verified upstream across connector aliases or shared-stream descriptors uses one `exclusive_host_key`/`stream_key`; bounded predicates fail closed on missing fields and respect full authorization intersection; collected envelopes never leak cross-subscription data or designate target agents; ordinary replayable sources (GitHub) continue on their existing path; offline vectors pass `make validate-exclusive-event-contract`. |
-| **Multiplexed `McpServerHost` & standard `push` (`#5582`)** | Same-boundary Poll bindings share 1 process and 1 connection with N independent `events/poll` requests and 0 streams (mutually exclusive with legacy `shared_poll`, working without `uxc#517`); same-boundary Push/Stream bindings share 1 process, 1 connection, and N independent streams with single-flight startup, ref-counted release, bounded per-stream isolation, unified crash backoff, per-binding grant recheck + independent cursor recovery, and transactional commit + fencing against late stream notifications and late poll responses after revocation/rotation; different credentials, grants, versions, or execution environments never share an instance; `push` / legacy `stream` / `poll` negotiation and persisted-mode recovery never auto-switch modes, relax poll-only grants, reset cursors, or bypass exclusive validation. |
+| **Multiplexed `McpServerHost` & standard `push` (`#5582`, `#5609`)** | Same-boundary Poll bindings share 1 process and 1 connection with N independent `events/poll` requests and 0 streams (mutually exclusive with legacy `shared_poll`); same-boundary Push/Stream bindings share 1 process, 1 connection, and N independent UXC `EventStream` handles (both stdio and Streamable HTTP) with single-flight startup, ref-counted release, bounded per-stream isolation (`Terminated`/`Overflow`/`Rejected` scoped to the affected stream without leaking untrusted error text or data), unified crash backoff, per-binding grant recheck + independent committed-checkpoint recovery (never via `EventStream::latest_cursor()`), and transactional commit + fencing against late stream notifications and late poll responses after revocation/rotation; different credentials, grants, versions, or execution environments never share an instance; `push` / legacy `stream` / `poll` negotiation and persisted-mode recovery never auto-switch modes, relax poll-only grants, reset cursors, or bypass exclusive validation. |
