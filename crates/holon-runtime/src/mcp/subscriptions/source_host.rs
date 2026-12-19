@@ -3007,6 +3007,10 @@ impl ExclusiveSourceHostManager {
                 unconfirmed.connection_stop_confirmed = true;
                 unconfirmed.connection = None;
                 unconfirmed.pending_loops.retain(|h| !h.is_finished());
+                // Once BOTH `connection.stop()` succeeded AND every stream loop
+                // task exited (`pending_loops.is_empty()`), no late batch can
+                // arrive from this generation even if an earlier `fence_stream`
+                // failed; matches `reconcile_unconfirmed_stop`.
                 if unconfirmed.pending_loops.is_empty() {
                     *slot = HostSlot::Empty;
                     true

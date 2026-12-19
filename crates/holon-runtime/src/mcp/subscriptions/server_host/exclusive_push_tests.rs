@@ -1214,7 +1214,22 @@ async fn restart_connector_refuses_when_exclusive_slot_is_stop_unconfirmed_witho
         None,
     )
     .await;
-    // Update the persisted binding with StandardPush exclusive metadata.
+    // Also insert a Paused binding with an explicit `stop_reason` on the SAME
+    // connector so R5-B1 proves restart refusal NEVER mutates Paused bindings
+    // into Degraded or clears their `stop_reason`!
+    let mut paused_args = Map::new();
+    paused_args.insert("chatId".to_owned(), json!(-999));
+    let paused_binding = insert_persisted_binding(
+        &host,
+        "default",
+        "tg-r4",
+        "telegram.bot.updates",
+        "push",
+        paused_args,
+        None,
+    )
+    .await;
+    // Update both persisted bindings with StandardPush exclusive metadata.
     let mut sub_cfg: PersistedMcpSubscriptionConfig =
         serde_json::from_value(binding.spec.config.clone()).unwrap();
     sub_cfg.exclusive = Some(PersistedExclusiveSubscriptionMetadata {
@@ -1227,8 +1242,14 @@ async fn restart_connector_refuses_when_exclusive_slot_is_stop_unconfirmed_witho
         pre_migration_poll_interval_secs: None,
     });
     let val = serde_json::to_value(&sub_cfg).unwrap();
+    let mut paused_cfg: PersistedMcpSubscriptionConfig =
+        serde_json::from_value(paused_binding.spec.config.clone()).unwrap();
+    paused_cfg.exclusive = sub_cfg.exclusive.clone();
+    let paused_val = serde_json::to_value(&paused_cfg).unwrap();
     let bid = binding.spec.binding_id.clone();
     let gen = binding.generation;
+    let p_bid = paused_binding.spec.binding_id.clone();
+    let p_gen = paused_binding.generation;
     host.with_inbox(move |store| {
         let scope = holon_inbox::BindingScope {
             owner_agent_id: "default",
@@ -1241,6 +1262,25 @@ async fn restart_connector_refuses_when_exclusive_slot_is_stop_unconfirmed_witho
             false,
             false,
             BindingStatus::Active,
+            chrono::Utc::now(),
+        )?;
+        let p_scope = holon_inbox::BindingScope {
+            owner_agent_id: "default",
+            binding_id: &p_bid,
+            generation: p_gen,
+        };
+        store.update_mcp_subscription_config_in_place(
+            p_scope,
+            &paused_val,
+            false,
+            false,
+            BindingStatus::Active,
+            chrono::Utc::now(),
+        )?;
+        store.retire_mcp_subscription_binding(
+            p_scope,
+            Some(holon_inbox::BindingStopReason::Expired),
+            None,
             chrono::Utc::now(),
         )?;
         Ok(())
@@ -1265,9 +1305,53 @@ async fn restart_connector_refuses_when_exclusive_slot_is_stop_unconfirmed_witho
     );
     let after = get_binding(&host, "default", &binding.spec.binding_id).await;
     assert_eq!(after.spec.status, BindingStatus::Degraded);
+    // R5-B1: Paused/Stopped binding MUST remain Paused with its original stop_reason!
+    let paused_after = get_binding(&host, "default", &paused_binding.spec.binding_id).await;
+    assert_eq!(paused_after.spec.status, BindingStatus::Paused);
+    assert_eq!(
+        paused_after.stop_reason,
+        Some(holon_inbox::BindingStopReason::Expired),
+        "restart refusal must never resurrect or strip stop_reason from Paused/Expired bindings"
+    );
     assert!(
         host.inner.mcp_host.workers.lock().unwrap().is_empty(),
         "restart must NOT spawn replacement workers while StopUnconfirmed"
+    );
+
+    // R5-S1: When connector is disabled, restart only stops workers and returns Ok
+    // even while StopUnconfirmed is present (never degrades or errors).
+    write_config(
+        tmp.path(),
+        json!({
+            "instances": {
+                "tg-r4": {
+                    "enabled": false,
+                    "transport": "stdio",
+                    "program": "fake-push-mcp",
+                    "args": []
+                }
+            },
+            "bindings": [{
+                "agent_id": "default",
+                "connector_id": "tg-r4",
+                "events": [{
+                    "event_name": "telegram.bot.updates",
+                    "allowed_delivery": ["push"]
+                }],
+                "tools": []
+            }]
+        }),
+    );
+    let disabled_res = host
+        .mcp_restart_connector_sessions("tg-r4")
+        .await
+        .expect("disabled connector restart must succeed without spawning workers");
+    assert_eq!(disabled_res.restarted_subscription_workers, 0);
+    let paused_still = get_binding(&host, "default", &paused_binding.spec.binding_id).await;
+    assert_eq!(paused_still.spec.status, BindingStatus::Paused);
+    assert_eq!(
+        paused_still.stop_reason,
+        Some(holon_inbox::BindingStopReason::Expired)
     );
 
     assert!(coord.confirm_unconfirmed_stop(&host_key, lease_gen));

@@ -311,7 +311,7 @@ fn distinct_bots_or_environments_do_not_conflict() {
     assert!(g3.release_confirmed());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_until_confirmable_and_confirm_waits_for_surviving_push_holders_before_clearing() {
     let coord = ExclusiveCollectorCoordinator::new();
     let bot = host_key("telegram-mcp", "api.telegram.org", "telegram_bot", "555555");

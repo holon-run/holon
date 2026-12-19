@@ -979,18 +979,24 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                 &sub_cfg.event_name,
                 &sub_cfg.arguments,
             )?;
-            match super::exclusive_dispatch::check_agent_alive(host, &binding.spec.owner_agent_id) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(McpHostError::GrantDenied(format!(
-                        "owner agent '{}' for binding '{}' is not active",
-                        binding.spec.owner_agent_id, binding.spec.binding_id
-                    )));
-                }
-                Err(()) => {
-                    return Err(McpHostError::SourceUnavailable(
-                        "subscription authorization check unavailable".into(),
-                    ));
+            let will_attach = binding.spec.status != BindingStatus::Paused;
+            if will_attach {
+                match super::exclusive_dispatch::check_agent_alive(
+                    host,
+                    &binding.spec.owner_agent_id,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(McpHostError::GrantDenied(format!(
+                            "owner agent '{}' for binding '{}' is not active",
+                            binding.spec.owner_agent_id, binding.spec.binding_id
+                        )));
+                    }
+                    Err(()) => {
+                        return Err(McpHostError::SourceUnavailable(
+                            "subscription authorization check unavailable".into(),
+                        ));
+                    }
                 }
             }
             let legacy_delivery = if descriptor_supports_mode(&descriptor.delivery, "poll")
@@ -1032,16 +1038,23 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                     ));
                 }
             }
-            let compat = source_host::installation_compatibility_digest(
-                &installation,
-                &serde_json::Map::new(),
-            );
-            host.inner
-                .mcp_host
-                .exclusive
-                .check_host_compatibility(host, &validated, &compat)
-                .await
-                .map_err(map_source_host_error)?;
+            if will_attach {
+                let compat = source_host::installation_compatibility_digest(
+                    &installation,
+                    &serde_json::Map::new(),
+                );
+                host.inner
+                    .mcp_host
+                    .exclusive
+                    .check_host_compatibility(host, &validated, &compat)
+                    .await
+                    .map_err(|err| match err {
+                        source_host::SourceHostError::StopConfirmationFailed => {
+                            McpHostError::SourceConflict(err.to_string())
+                        }
+                        other => map_source_host_error(other),
+                    })?;
+            }
             resolved_push_targets.push((binding, sub_cfg, legacy_delivery, validated));
         }
 
@@ -1066,18 +1079,24 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                 &sub_cfg.event_name,
                 &sub_cfg.arguments,
             )?;
-            match super::exclusive_dispatch::check_agent_alive(host, &binding.spec.owner_agent_id) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(McpHostError::GrantDenied(format!(
-                        "owner agent '{}' for binding '{}' is not active",
-                        binding.spec.owner_agent_id, binding.spec.binding_id
-                    )));
-                }
-                Err(()) => {
-                    return Err(McpHostError::SourceUnavailable(
-                        "subscription authorization check unavailable".into(),
-                    ));
+            let will_attach = binding.spec.status != BindingStatus::Paused;
+            if will_attach {
+                match super::exclusive_dispatch::check_agent_alive(
+                    host,
+                    &binding.spec.owner_agent_id,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(McpHostError::GrantDenied(format!(
+                            "owner agent '{}' for binding '{}' is not active",
+                            binding.spec.owner_agent_id, binding.spec.binding_id
+                        )));
+                    }
+                    Err(()) => {
+                        return Err(McpHostError::SourceUnavailable(
+                            "subscription authorization check unavailable".into(),
+                        ));
+                    }
                 }
             }
             let delivery_ok = descriptor_supports_mode(&descriptor.delivery, &sub_cfg.delivery_mode)
@@ -1118,8 +1137,43 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                 .exclusive
                 .check_host_compatibility(host, &validated, &compat)
                 .await
-                .map_err(map_source_host_error)?;
+                .map_err(|err| match err {
+                    source_host::SourceHostError::StopConfirmationFailed => {
+                        McpHostError::SourceConflict(err.to_string())
+                    }
+                    other => map_source_host_error(other),
+                })?;
             resolved_reattach_targets.push((binding, sub_cfg, validated));
+        }
+
+        // R5-S5: Cross-target consistency check across all targets that will
+        // be attached on rollback (detects conflicting intake metadata on the
+        // same stream_key BEFORE stopping Push or mutating inbox.db).
+        let mut seen_streams: BTreeMap<
+            source_host::StreamKey,
+            (uxc_mcp::EventRecoveryMode, String, String),
+        > = BTreeMap::new();
+        for validated in resolved_push_targets
+            .iter()
+            .filter(|(b, _, _, _)| b.spec.status != BindingStatus::Paused)
+            .map(|(_, _, _, v)| v)
+            .chain(resolved_reattach_targets.iter().map(|(_, _, v)| v))
+        {
+            let sig = (
+                validated.recovery_mode,
+                validated.intake_scope_digest.clone(),
+                validated.canonical_intake_arguments.clone(),
+            );
+            if let Some(prev) = seen_streams.get(&validated.stream_key) {
+                if prev != &sig {
+                    return Err(McpHostError::SourceConflict(format!(
+                        "rollback targets conflict on shared stream '{}' intake metadata",
+                        validated.stream_key
+                    )));
+                }
+            } else {
+                seen_streams.insert(validated.stream_key.clone(), sig);
+            }
         }
         Ok(())
     }

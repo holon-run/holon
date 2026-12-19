@@ -608,6 +608,28 @@ impl ExclusiveCollectorCoordinator {
             .map_or(0, |e| e.next_generation.saturating_sub(1))
     }
 
+    /// Returns `Some((generation, instance_key))` ONLY when `host_key` is in
+    /// `StandardPush` with `holders > 0 && unconfirmed_exits > 0` (waiting for
+    /// surviving holder tasks to drop before transitioning to `StopUnconfirmed`).
+    pub fn draining_push_holders_info(
+        &self,
+        host_key: &ExclusiveHostKey,
+    ) -> Option<(u64, ServerInstanceKey)> {
+        let slots = self.slots.lock().unwrap();
+        match slots.get(host_key).map(|e| &e.state) {
+            Some(SlotState::StandardPush {
+                generation,
+                instance_key,
+                holders,
+                unconfirmed_exits,
+                ..
+            }) if *holders > 0 && *unconfirmed_exits > 0 => {
+                Some((*generation, instance_key.clone()))
+            }
+            _ => None,
+        }
+    }
+
     /// Secret-free diagnostic snapshot of all tracked exclusive slots.
     pub fn snapshot(&self) -> Vec<ExclusiveCoordinatorSlotSnapshot> {
         let slots = self.slots.lock().unwrap();
