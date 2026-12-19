@@ -1,12 +1,12 @@
 //! Project captured history without storage or publication capabilities.
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use holon_domain::{
     command_output_source_ref, command_receipt_source_ref, provider_recovery_source_turn_id,
     AuthorityClass, BriefRecord, ContinuationTriggerKind, MessageEnvelope, MessageKind,
     MessageOrigin, ToolContextProjection, ToolExecutionStatus, TranscriptEntry,
-    TranscriptEntryKind, TurnRecord, WorkItemRecord,
+    TranscriptEntryKind, TurnNoBriefReason, TurnRecord, WorkItemRecord,
 };
 use holon_system::utf8::truncate_text;
 use serde_json::Value;
@@ -389,6 +389,269 @@ pub fn render_turn_records_with_budget_from_snapshot(
     )
 }
 
+struct HistoryRenderIndex<'a> {
+    messages_by_id: HashMap<&'a str, &'a MessageEnvelope>,
+    briefs_by_id: HashMap<&'a str, &'a BriefRecord>,
+    briefs_by_finalized_round: HashMap<&'a str, Vec<&'a BriefRecord>>,
+    tools_by_id: HashMap<&'a str, &'a ToolContextProjection>,
+    transcript_by_turn_id: HashMap<&'a str, Vec<&'a TranscriptEntry>>,
+}
+
+impl<'a> HistoryRenderIndex<'a> {
+    fn build(
+        messages: CapturedRecords<'a, MessageEnvelope>,
+        briefs: CapturedRecords<'a, BriefRecord>,
+        tools: CapturedRecords<'a, ToolContextProjection>,
+        transcript: CapturedRecords<'a, TranscriptEntry>,
+    ) -> Self {
+        let mut messages_by_id = HashMap::new();
+        for message in messages.iter() {
+            messages_by_id.entry(message.id.as_str()).or_insert(message);
+        }
+        let mut briefs_by_id = HashMap::new();
+        let mut briefs_by_finalized_round: HashMap<&'a str, Vec<&'a BriefRecord>> = HashMap::new();
+        for brief in briefs.iter() {
+            briefs_by_id.entry(brief.id.as_str()).or_insert(brief);
+            if let Some(round_id) = brief.finalizes_assistant_round_id.as_deref() {
+                briefs_by_finalized_round
+                    .entry(round_id)
+                    .or_default()
+                    .push(brief);
+            }
+        }
+        let mut tools_by_id = HashMap::new();
+        for tool in tools.iter() {
+            tools_by_id.entry(tool.id.as_str()).or_insert(tool);
+        }
+        let mut transcript_by_turn_id: HashMap<&'a str, Vec<&'a TranscriptEntry>> = HashMap::new();
+        for entry in transcript.iter() {
+            if let Some(turn_id) = entry.data.get("turn_id").and_then(Value::as_str) {
+                transcript_by_turn_id
+                    .entry(turn_id)
+                    .or_default()
+                    .push(entry);
+            }
+        }
+        Self {
+            messages_by_id,
+            briefs_by_id,
+            briefs_by_finalized_round,
+            tools_by_id,
+            transcript_by_turn_id,
+        }
+    }
+
+    fn turn_transcript<'b>(
+        &'b self,
+        record: &'b TurnRecord,
+    ) -> impl Iterator<Item = &'a TranscriptEntry> + 'b {
+        self.transcript_by_turn_id
+            .get(record.turn_id.as_str())
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |entry| entry.agent_id == record.agent_id)
+    }
+
+    fn finalizing_brief(&self, record: &TurnRecord, entry_id: &str) -> Option<&'a BriefRecord> {
+        self.briefs_by_finalized_round
+            .get(entry_id)?
+            .iter()
+            .copied()
+            .find(|brief| turn_record_owns_object(record, brief.turn_id.as_deref()))
+    }
+}
+
+fn resolve_trigger_message<'a>(
+    observations: &dyn TurnHistoryObservations,
+    record: &TurnRecord,
+    index: &HistoryRenderIndex<'a>,
+) -> Option<&'a MessageEnvelope> {
+    let trigger_message_id = record
+        .trigger
+        .as_ref()
+        .and_then(|trigger| trigger.message_id.as_ref());
+    let find_owned_message = |id: &String| {
+        index
+            .messages_by_id
+            .get(id.as_str())
+            .copied()
+            .filter(|message| observations.message_belongs_to_turn(record, &message.id))
+    };
+    match trigger_message_id {
+        Some(id) => find_owned_message(id),
+        // Legacy records lack an explicit anchor; live followers are never triggers.
+        None => record
+            .input_message_ids
+            .iter()
+            .filter(|id| {
+                !record
+                    .live_input_batches
+                    .iter()
+                    .flat_map(|batch| &batch.items)
+                    .any(|item| item.message_id == **id)
+            })
+            .find_map(find_owned_message),
+    }
+}
+
+fn is_non_mutating_tool(tool_name: &str) -> bool {
+    use holon_domain::tool_names as tn;
+    matches!(
+        tool_name,
+        tn::SLEEP
+            | tn::WAIT_FOR
+            | tn::GET_WORK_ITEM
+            | tn::LIST_WORK_ITEMS
+            | tn::GET_TIMER
+            | tn::LIST_TIMERS
+            | tn::GET_AGENT
+            | tn::LIST_SUBAGENTS
+            | tn::LIST_SUBAGENT_CLEANUP
+            | tn::GET_WORKSPACE_STATE
+            | tn::LIST_TASKS
+            | tn::TASK_LIST
+            | tn::TASK_STATUS
+            | tn::MEMORY_SEARCH
+            | tn::MEMORY_GET
+            | tn::LIST_MODEL_PROVIDERS
+            | tn::LIST_PROVIDER_MODELS
+            | tn::LIST_WEB_FETCH_PROVIDERS
+            | tn::LIST_WEB_SEARCH_PROVIDERS
+            | tn::WEB_SEARCH
+            | tn::WEB_FETCH
+            | tn::X_SEARCH
+            | tn::VIEW_IMAGE
+            | tn::ADVISORY_DECISION
+    )
+}
+
+fn collect_superseded_turn_ids<'a>(
+    observations: &dyn TurnHistoryObservations,
+    turn_records: CapturedRecords<'a, TurnRecord>,
+    index: &HistoryRenderIndex<'a>,
+) -> HashSet<&'a str> {
+    let mut seen_turn_ids = HashSet::new();
+    let mut superseded = HashSet::new();
+    for record in turn_records.iter() {
+        if let Some(replay) = &record.replay {
+            if seen_turn_ids.contains(replay.source_turn_id.as_str()) {
+                superseded.insert(replay.source_turn_id.as_str());
+            }
+        }
+        if let Some(trigger_message) = resolve_trigger_message(observations, record, index) {
+            if let Some(source_turn_id) = provider_recovery_source_turn_id(trigger_message) {
+                if seen_turn_ids.contains(source_turn_id) {
+                    superseded.insert(source_turn_id);
+                }
+            }
+        }
+        seen_turn_ids.insert(record.turn_id.as_str());
+    }
+    superseded
+}
+
+fn is_foldable_low_signal_turn(
+    observations: &dyn TurnHistoryObservations,
+    record: &TurnRecord,
+    index: &HistoryRenderIndex<'_>,
+    superseded_turn_ids: &HashSet<&str>,
+    mode: RecentTurnProjectionMode,
+) -> bool {
+    if mode == RecentTurnProjectionMode::Continuity {
+        return false;
+    }
+    if !record.completed_work_item_ids.is_empty() {
+        return false;
+    }
+    let has_delivered_brief = record.produced_brief_ids.iter().any(|id| {
+        match index.briefs_by_id.get(id.as_str()).copied() {
+            Some(brief) if turn_record_owns_object(record, brief.turn_id.as_deref()) => {
+                brief.kind != holon_domain::BriefKind::Ack
+            }
+            Some(_) => false,
+            None => true,
+        }
+    });
+    if has_delivered_brief {
+        return false;
+    }
+    let has_state_mutating_tool = record.tool_execution_ids.iter().any(|id| {
+        match index.tools_by_id.get(id.as_str()).copied() {
+            Some(tool) if turn_record_owns_object(record, tool.turn_id.as_deref()) => {
+                !is_non_mutating_tool(&tool.tool_name)
+            }
+            Some(_) => false,
+            None => true,
+        }
+    });
+    if has_state_mutating_tool {
+        return false;
+    }
+
+    let trigger_message = resolve_trigger_message(observations, record, index);
+    let is_superseded_failure = record
+        .terminal
+        .as_ref()
+        .is_some_and(|terminal| terminal.kind.is_failure())
+        && superseded_turn_ids.contains(record.turn_id.as_str());
+    if is_superseded_failure {
+        return true;
+    }
+
+    let is_trusted_operator = if let Some(message) = trigger_message {
+        is_trusted_operator_input(message)
+    } else if observations.trigger_summary_valid(record) {
+        record.trigger.as_ref().is_some_and(|trigger| {
+            trigger.effective_authority_class() == AuthorityClass::OperatorInstruction
+        })
+    } else {
+        false
+    };
+    if is_trusted_operator {
+        return false;
+    }
+
+    let is_system_tick = if let Some(message) = trigger_message {
+        message.kind == MessageKind::SystemTick
+            || message.trigger_kind == Some(ContinuationTriggerKind::SystemTick)
+    } else if observations.trigger_summary_valid(record) {
+        record.trigger.as_ref().is_some_and(|trigger| {
+            trigger.kind == MessageKind::SystemTick
+                || trigger.trigger_kind == Some(ContinuationTriggerKind::SystemTick)
+        })
+    } else {
+        false
+    };
+    if is_system_tick {
+        return true;
+    }
+
+    record
+        .terminal
+        .as_ref()
+        .is_some_and(|terminal| terminal.no_brief_reason == Some(TurnNoBriefReason::ToolOnlyWait))
+}
+
+fn format_folded_turn_run(run: &[&TurnRecord]) -> String {
+    debug_assert!(!run.is_empty());
+    let first = run[0];
+    let last = run[run.len() - 1];
+    let label = |record: &TurnRecord| {
+        if record.turn_index != 0 {
+            record.turn_index.to_string()
+        } else {
+            sanitize_inline(&record.turn_id)
+        }
+    };
+    format!(
+        "- Folded runtime turns [{}..{}]: {} routine ticks/waits/retries omitted",
+        label(first),
+        label(last),
+        run.len()
+    )
+}
+
 pub(crate) fn render_captured_turns(
     observations: &dyn TurnHistoryObservations,
     turn_records: CapturedRecords<'_, TurnRecord>,
@@ -404,78 +667,73 @@ pub(crate) fn render_captured_turns(
         return None;
     }
 
+    let index = HistoryRenderIndex::build(messages, briefs, tools, transcript);
+    let superseded_turn_ids = collect_superseded_turn_ids(observations, turn_records, &index);
     let recovery_turn_id = provider_recovery_source_turn_id(current_message);
     let latest_operator_for_continuation = (recovery_turn_id.is_none()
         && !is_trusted_operator_input(current_message))
     .then(|| latest_operator_input(messages.iter(), current_message))
     .flatten();
-    let continuation_turn_id = latest_operator_for_continuation
-        .and_then(|operator| {
-            turn_records
-                .iter()
-                .find(|record| observations.message_belongs_to_turn(record, &operator.id))
-        })
-        .map(|record| record.turn_id.clone());
+    let continuation_turn_record = latest_operator_for_continuation.and_then(|operator| {
+        turn_records
+            .iter()
+            .find(|record| observations.message_belongs_to_turn(record, &operator.id))
+    });
+    let continuation_turn_id = continuation_turn_record.map(|record| record.turn_id.as_str());
     let latest_previous_turn_id = turn_records
         .iter()
         .rev()
-        .map(|record| record.turn_id.clone())
+        .map(|record| record.turn_id.as_str())
         .next();
-    let continuity_turn_id = recovery_turn_id.map(str::to_owned).or_else(|| {
-        continuation_turn_id
-            .clone()
-            .or_else(|| latest_previous_turn_id.clone())
-    });
+    let continuity_turn_id = recovery_turn_id
+        .or(continuation_turn_id)
+        .or(latest_previous_turn_id);
     let nearby_turn_ids = turn_records
         .iter()
         .rev()
-        .filter(|record| continuity_turn_id.as_deref() != Some(record.turn_id.as_str()))
+        .filter(|record| continuity_turn_id != Some(record.turn_id.as_str()))
         .take(2)
         .map(|record| record.turn_id.as_str())
         .collect::<Vec<_>>();
 
-    let mut rendered_turns = turn_records
+    let mut rendered_turns = Vec::new();
+    let mut folded_run: Vec<&TurnRecord> = Vec::new();
+    for record in turn_records
         .iter()
-        .filter(|record| continuation_turn_id.as_deref() != Some(record.turn_id.as_str()))
-        .filter_map(|record| {
-            let mode = recent_turn_projection_mode(
-                record,
-                continuity_turn_id.as_deref(),
-                &nearby_turn_ids,
-            );
-            render_captured_turn(
-                observations,
-                record,
-                messages,
-                briefs,
-                tools,
-                transcript,
-                None,
-                mode,
-                budget,
-            )
-        })
-        .collect::<Vec<_>>();
-
-    if let Some(operator) = latest_operator_for_continuation {
-        if let Some(record) = turn_records
-            .iter()
-            .find(|record| observations.message_belongs_to_turn(record, &operator.id))
+        .filter(|record| continuation_turn_id != Some(record.turn_id.as_str()))
+    {
+        let mode = recent_turn_projection_mode(record, continuity_turn_id, &nearby_turn_ids);
+        if is_foldable_low_signal_turn(observations, record, &index, &superseded_turn_ids, mode) {
+            folded_run.push(record);
+            continue;
+        }
+        if !folded_run.is_empty() {
+            rendered_turns.push(format_folded_turn_run(&folded_run));
+            folded_run.clear();
+        }
+        if let Some(rendered) =
+            render_captured_turn(observations, record, &index, None, mode, budget)
         {
-            if let Some(rendered) = render_current_continuation_turn_record_projection_from_snapshot(
-                observations,
-                record,
-                current_message,
-                operator,
-                messages,
-                briefs,
-                tools,
-                transcript,
-                current_work_item,
-                budget,
-            ) {
-                rendered_turns.push(rendered);
-            }
+            rendered_turns.push(rendered);
+        }
+    }
+    if !folded_run.is_empty() {
+        rendered_turns.push(format_folded_turn_run(&folded_run));
+    }
+
+    if let (Some(operator), Some(record)) =
+        (latest_operator_for_continuation, continuation_turn_record)
+    {
+        if let Some(rendered) = render_current_continuation_turn_record_projection_from_snapshot(
+            observations,
+            record,
+            current_message,
+            operator,
+            &index,
+            current_work_item,
+            budget,
+        ) {
+            rendered_turns.push(rendered);
         }
     }
 
@@ -511,54 +769,24 @@ pub fn render_turn_record_projection_with_transcript_from_snapshot(
     mode: RecentTurnProjectionMode,
     budget: usize,
 ) -> Option<String> {
-    render_captured_turn(
-        observations,
-        record,
+    let index = HistoryRenderIndex::build(
         CapturedRecords::from_slice(&messages),
         CapturedRecords::from_slice(&briefs),
         CapturedRecords::from_slice(&tools),
         CapturedRecords::from_slice(&transcript),
-        continuation,
-        mode,
-        budget,
-    )
+    );
+    render_captured_turn(observations, record, &index, continuation, mode, budget)
 }
 
 fn render_captured_turn(
     observations: &dyn TurnHistoryObservations,
     record: &TurnRecord,
-    messages: CapturedRecords<'_, MessageEnvelope>,
-    briefs: CapturedRecords<'_, BriefRecord>,
-    tools: CapturedRecords<'_, ToolContextProjection>,
-    transcript: CapturedRecords<'_, TranscriptEntry>,
+    index: &HistoryRenderIndex<'_>,
     continuation: Option<&MessageEnvelope>,
     mode: RecentTurnProjectionMode,
     budget: usize,
 ) -> Option<String> {
-    let trigger_message_id = record
-        .trigger
-        .as_ref()
-        .and_then(|trigger| trigger.message_id.as_ref());
-    let find_owned_message = |id: &String| {
-        messages.iter().find(|message| {
-            message.id == *id && observations.message_belongs_to_turn(record, &message.id)
-        })
-    };
-    let trigger_message = match trigger_message_id {
-        Some(id) => find_owned_message(id),
-        // Legacy records lack an explicit anchor; live followers are never triggers.
-        None => record
-            .input_message_ids
-            .iter()
-            .filter(|id| {
-                !record
-                    .live_input_batches
-                    .iter()
-                    .flat_map(|batch| &batch.items)
-                    .any(|item| item.message_id == **id)
-            })
-            .find_map(find_owned_message),
-    };
+    let trigger_message = resolve_trigger_message(observations, record, index);
     let mut lines = vec![format!(
         "- Turn {}:",
         if record.turn_index != 0 {
@@ -623,91 +851,88 @@ fn render_captured_turn(
         lines.push(render_recent_turn_input_line(trigger_message, mode));
     }
 
-    let (execution_sequence, has_execution_sequence) =
-        render_captured_execution_sequence(record, briefs, tools, transcript, mode);
+    let (execution_sequence, has_execution_sequence, sequence_brief_ids) =
+        render_captured_execution_sequence(record, index, mode);
     if has_execution_sequence {
         lines.push("  - execution sequence:".to_string());
         lines.extend(execution_sequence);
     }
 
-    let mut related_briefs = Vec::new();
-    let mut brief_budget = budget.saturating_sub(estimate_text_tokens(&lines.join("\n")));
-    for brief in record.produced_brief_ids.iter().filter_map(|id| {
-        briefs.iter().find(|brief| {
-            brief.id == *id && turn_record_owns_object(record, brief.turn_id.as_deref())
-        })
-    }) {
-        if let Some(rendered) =
-            render_recent_turn_brief_line_from_snapshot(observations, brief, mode, brief_budget)
-        {
-            brief_budget = brief_budget.saturating_sub(estimate_text_tokens(&rendered));
-            related_briefs.push(rendered);
+    if !has_execution_sequence {
+        let mut related_briefs = Vec::new();
+        let mut brief_budget = budget.saturating_sub(estimate_text_tokens(&lines.join("\n")));
+        for brief in record.produced_brief_ids.iter().filter_map(|id| {
+            index
+                .briefs_by_id
+                .get(id.as_str())
+                .copied()
+                .filter(|brief| turn_record_owns_object(record, brief.turn_id.as_deref()))
+        }) {
+            if let Some(rendered) =
+                render_recent_turn_brief_line_from_snapshot(observations, brief, mode, brief_budget)
+            {
+                brief_budget = brief_budget.saturating_sub(estimate_text_tokens(&rendered));
+                related_briefs.push(rendered);
+            }
         }
-    }
-    if !related_briefs.is_empty() {
-        if !has_execution_sequence {
+        if !related_briefs.is_empty() {
             lines.push("  - produced briefs:".to_string());
             lines.extend(related_briefs);
-        } else {
-            let sequence_brief_ids = transcript
-                .iter()
-                .filter(|entry| {
-                    entry.agent_id == record.agent_id
-                        && entry
-                            .data
-                            .get("turn_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|turn_id| turn_id == record.turn_id)
-                        && is_projectable_assistant_round(entry)
-                })
-                .filter_map(|entry| {
-                    briefs
-                        .iter()
-                        .find(|brief| {
-                            brief.finalizes_assistant_round_id.as_deref() == Some(entry.id.as_str())
-                                && turn_record_owns_object(record, brief.turn_id.as_deref())
-                        })
-                        .map(|brief| brief.id.as_str())
-                })
-                .collect::<BTreeSet<_>>();
-            let fallback_refs = record
-                .produced_brief_ids
-                .iter()
-                .filter_map(|id| briefs.iter().find(|brief| &brief.id == id))
-                .filter(|brief| {
-                    turn_record_owns_object(record, brief.turn_id.as_deref())
-                        && !sequence_brief_ids.contains(brief.id.as_str())
-                })
-                .map(|brief| {
-                    format!(
-                        "    - result fallback: brief_ref=brief:{}",
-                        sanitize_inline(&brief.id)
-                    )
-                })
-                .collect::<Vec<_>>();
-            if !fallback_refs.is_empty() {
-                lines.push("  - retrieval fallbacks:".to_string());
-                lines.extend(fallback_refs);
-            }
+        }
+    } else {
+        let fallback_limit = match mode {
+            RecentTurnProjectionMode::Continuity => 1200,
+            RecentTurnProjectionMode::Nearby => 480,
+            RecentTurnProjectionMode::Older => 240,
+        };
+        let fallback_refs = record
+            .produced_brief_ids
+            .iter()
+            .filter_map(|id| index.briefs_by_id.get(id.as_str()).copied())
+            .filter(|brief| {
+                brief.kind != holon_domain::BriefKind::Ack
+                    && turn_record_owns_object(record, brief.turn_id.as_deref())
+                    && !sequence_brief_ids.contains(brief.id.as_str())
+            })
+            .map(|brief| {
+                let brief_ref = format!("brief:{}", sanitize_inline(&brief.id));
+                let summary = sanitize_inline(&truncate_text(
+                    &observations.brief_text(brief).replace('\n', " "),
+                    fallback_limit,
+                ));
+                if summary.is_empty() {
+                    format!("    - result fallback: brief_ref={brief_ref}")
+                } else {
+                    format!("    - result fallback: {summary} brief_ref={brief_ref}")
+                }
+            })
+            .collect::<Vec<_>>();
+        if !fallback_refs.is_empty() {
+            lines.push("  - retrieval fallbacks:".to_string());
+            lines.extend(fallback_refs);
         }
     }
 
-    let related_tools = record
-        .tool_execution_ids
-        .iter()
-        .filter_map(|id| {
-            tools.iter().find(|tool| {
-                tool.id == *id && turn_record_owns_object(record, tool.turn_id.as_deref())
+    if !has_execution_sequence {
+        let related_tools = record
+            .tool_execution_ids
+            .iter()
+            .filter_map(|id| {
+                index
+                    .tools_by_id
+                    .get(id.as_str())
+                    .copied()
+                    .filter(|tool| turn_record_owns_object(record, tool.turn_id.as_deref()))
             })
-        })
-        .collect::<Vec<_>>();
-    if !related_tools.is_empty() && !has_execution_sequence {
-        lines.push("  - tool executions:".to_string());
-        lines.extend(
-            render_recent_tool_execution_rollup(&related_tools)
-                .into_iter()
-                .map(|tool| format!("    {tool}")),
-        );
+            .collect::<Vec<_>>();
+        if !related_tools.is_empty() {
+            lines.push("  - tool executions:".to_string());
+            lines.extend(
+                render_recent_tool_execution_rollup(&related_tools)
+                    .into_iter()
+                    .map(|tool| format!("    {tool}")),
+            );
+        }
     }
 
     Some(lines.join("\n"))
@@ -720,46 +945,48 @@ pub fn render_turn_execution_sequence(
     transcript: &[impl std::borrow::Borrow<TranscriptEntry>],
     mode: RecentTurnProjectionMode,
 ) -> (Vec<String>, bool) {
-    render_captured_execution_sequence(
-        record,
+    let index = HistoryRenderIndex::build(
+        CapturedRecords::empty(),
         CapturedRecords::from_slice(&briefs),
         CapturedRecords::from_slice(&tools),
         CapturedRecords::from_slice(&transcript),
-        mode,
-    )
+    );
+    let (rendered, has_execution_sequence, _) =
+        render_captured_execution_sequence(record, &index, mode);
+    (rendered, has_execution_sequence)
 }
 
-fn render_captured_execution_sequence(
+fn render_captured_execution_sequence<'a>(
     record: &TurnRecord,
-    briefs: CapturedRecords<'_, BriefRecord>,
-    tools: CapturedRecords<'_, ToolContextProjection>,
-    transcript: CapturedRecords<'_, TranscriptEntry>,
+    index: &HistoryRenderIndex<'a>,
     mode: RecentTurnProjectionMode,
-) -> (Vec<String>, bool) {
+) -> (Vec<String>, bool, HashSet<&'a str>) {
     let mut rendered = Vec::new();
     let mut rendered_tool_ids = BTreeSet::new();
-    for entry in transcript.iter().filter(|entry| {
-        entry.agent_id == record.agent_id
-            && entry
-                .data
-                .get("turn_id")
-                .and_then(Value::as_str)
-                .is_some_and(|turn_id| turn_id == record.turn_id)
-    }) {
+    let mut sequence_brief_ids = HashSet::new();
+    let turn_entries = index.turn_transcript(record).collect::<Vec<_>>();
+    let last_projectable_assistant_round_id = turn_entries
+        .iter()
+        .rev()
+        .find(|entry| is_projectable_assistant_round(entry))
+        .map(|entry| entry.id.as_str());
+    for entry in turn_entries {
         match entry.kind {
-            TranscriptEntryKind::AssistantRound if is_projectable_assistant_round(&entry) => {
-                if let Some(text) = assistant_round_text_preview(&entry) {
+            TranscriptEntryKind::AssistantRound if is_projectable_assistant_round(entry) => {
+                if let Some(text) = assistant_round_text_preview(entry) {
+                    let finalizing_brief = index.finalizing_brief(record, &entry.id);
+                    if let Some(brief) = finalizing_brief {
+                        sequence_brief_ids.insert(brief.id.as_str());
+                    }
+                    let is_final_reply = finalizing_brief.is_some()
+                        || last_projectable_assistant_round_id == Some(entry.id.as_str());
                     let limit = match mode {
+                        RecentTurnProjectionMode::Continuity if is_final_reply => 4800,
                         RecentTurnProjectionMode::Continuity => 1200,
                         RecentTurnProjectionMode::Nearby => 480,
                         RecentTurnProjectionMode::Older => 240,
                     };
-                    let brief_ref = briefs
-                        .iter()
-                        .find(|brief| {
-                            brief.finalizes_assistant_round_id.as_deref() == Some(entry.id.as_str())
-                                && turn_record_owns_object(record, brief.turn_id.as_deref())
-                        })
+                    let brief_ref = finalizing_brief
                         .map(|brief| format!(" brief_ref=brief:{}", sanitize_inline(&brief.id)))
                         .unwrap_or_default();
                     rendered.push(format!(
@@ -784,10 +1011,11 @@ fn render_captured_execution_sequence(
                     else {
                         continue;
                     };
-                    let Some(tool) = tools.iter().find(|tool| {
-                        tool.id == tool_id
-                            && turn_record_owns_object(record, tool.turn_id.as_deref())
-                    }) else {
+                    let Some(tool) =
+                        index.tools_by_id.get(tool_id).copied().filter(|tool| {
+                            turn_record_owns_object(record, tool.turn_id.as_deref())
+                        })
+                    else {
                         continue;
                     };
                     if !rendered_tool_ids.insert(tool.id.as_str()) {
@@ -824,9 +1052,8 @@ fn render_captured_execution_sequence(
             .tool_execution_ids
             .iter()
             .filter_map(|id| {
-                tools.iter().find(|tool| {
-                    tool.id == *id
-                        && turn_record_owns_object(record, tool.turn_id.as_deref())
+                index.tools_by_id.get(id.as_str()).copied().filter(|tool| {
+                    turn_record_owns_object(record, tool.turn_id.as_deref())
                         && !rendered_tool_ids.contains(tool.id.as_str())
                 })
             })
@@ -845,7 +1072,7 @@ fn render_captured_execution_sequence(
             )
         }));
     }
-    (rendered, has_execution_sequence)
+    (rendered, has_execution_sequence, sequence_brief_ids)
 }
 
 fn render_current_continuation_turn_record_projection_from_snapshot(
@@ -853,20 +1080,14 @@ fn render_current_continuation_turn_record_projection_from_snapshot(
     record: &TurnRecord,
     current_message: &MessageEnvelope,
     operator: &MessageEnvelope,
-    messages: CapturedRecords<'_, MessageEnvelope>,
-    briefs: CapturedRecords<'_, BriefRecord>,
-    tools: CapturedRecords<'_, ToolContextProjection>,
-    transcript: CapturedRecords<'_, TranscriptEntry>,
+    index: &HistoryRenderIndex<'_>,
     current_work_item: Option<&WorkItemRecord>,
     budget: usize,
 ) -> Option<String> {
     let mut rendered = render_captured_turn(
         observations,
         record,
-        messages,
-        briefs,
-        tools,
-        transcript,
+        index,
         Some(current_message),
         RecentTurnProjectionMode::Continuity,
         budget,

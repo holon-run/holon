@@ -1105,7 +1105,7 @@ fn builtin_web_search_selection_diagnostics(
     }
 }
 
-fn bind_brief_to_assistant_round(brief: &mut BriefRecord, entry_id: Option<&str>) {
+pub(super) fn bind_brief_to_assistant_round(brief: &mut BriefRecord, entry_id: Option<&str>) {
     if let Some(entry_id) = entry_id {
         brief.finalizes_assistant_round_id = Some(entry_id.to_string());
         brief.content_source = crate::types::BriefContentSource::TranscriptEntry {

@@ -743,7 +743,7 @@ generation.
 ### Optional historical attachments at request preflight
 
 Markdown originals attached from the runtime-owned `recent_turns`,
-`relevant_episode_memory`, and `current_work_item_process_trace` sections are
+`recent_turns` and `relevant_episode_memory` sections are
 optional historical enhancements. This classification uses the section id,
 not text claiming to be historical or current. Current-input sections, unknown
 sections, and explicit `ViewImage` adapter requests remain required.

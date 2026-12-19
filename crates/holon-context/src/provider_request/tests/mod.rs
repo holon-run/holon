@@ -298,7 +298,6 @@ fn historical_images_are_optional_by_section_id_without_losing_text() {
     let cases = [
         ("current_input", "recent_turns", true),
         ("current_input", "relevant_episode_memory", true),
-        ("current_input", "current_work_item_process_trace", true),
         ("recent_turns", "current_input", false),
         ("recent_turns", "unknown_section", false),
     ];

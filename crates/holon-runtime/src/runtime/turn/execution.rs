@@ -57,10 +57,7 @@ use super::completion::{
     exec_command_disposition_field, exec_command_exit_status_field, exec_command_task_handle_field,
     rejects_truncated_mutation_tool_call, result_work_item_id, truncated_mutation_recovery_hint,
 };
-use super::context_management::{
-    context_management_diagnostic, projection_diagnostic,
-    projection_fallback_reason as provider_projection_fallback_reason,
-};
+use super::context_management::{context_management_diagnostic, projection_diagnostic};
 use super::provider_attempt::{normalize_provider_attempt_timing, provider_attempt_model_state};
 use super::{
     render_operator_interjection_text, AgentLoopOutcome, LoopControlOptions,
@@ -6261,12 +6258,6 @@ impl<'a> TurnExecution<'a> {
         ) = runtime
             .provider_tool_selection_for_turn(model_selection.fallback_model())
             .await?;
-        let history_policy = effective_prompt.history_policy();
-        let configured_selector = history_policy.selector;
-        let recent_message_limit = match effective_prompt.frozen_recent_message_limit() {
-            Some(limit) => limit,
-            None => runtime.current_context_config().await.recent_messages,
-        };
         let prepared_projection_budget = match effective_prompt.frozen_projection_budget() {
             Some(budget) => budget,
             None => runtime
@@ -6276,71 +6267,14 @@ impl<'a> TurnExecution<'a> {
         };
         let mut projection_budget =
             effective_prompt.history_reprojection_budget(prepared_projection_budget);
-        let scoped_window_limit = history_policy.work_item_scoped_window.unwrap_or(0);
-        let mut projection_selector = configured_selector;
-        let mut projection_fallback_reason =
-            provider_projection_fallback_reason(provider.as_ref(), configured_selector);
-        let mut projection_outcome = crate::projection_eval::ProjectionOutcome::Projected;
-        let mut history_window_scope =
-            if configured_selector == crate::projection_eval::HistorySelector::WorkItemScoped {
-                "work_item_owner"
-            } else {
-                "agent_recent"
-            };
-        let mut history_window_limit =
-            if configured_selector == crate::projection_eval::HistorySelector::WorkItemScoped {
-                scoped_window_limit
-            } else {
-                recent_message_limit
-            };
-        let mut history_window_source =
-            if configured_selector == crate::projection_eval::HistorySelector::WorkItemScoped {
-                history_policy.window_source
-            } else {
-                "context_config"
-            };
-        let mut history_window_turns_loaded = effective_prompt.recent_turn_count();
-        if configured_selector == crate::projection_eval::HistorySelector::WorkItemScoped {
-            if projection_fallback_reason.is_none() {
-                match effective_prompt.reproject_for_history_selector(
-                    projection_budget,
-                    &available_tools,
-                    configured_selector,
-                    scoped_window_limit,
-                )? {
-                    crate::prompt::HistoryReprojectionOutcome::Adopted {
-                        prompt,
-                        turns_loaded,
-                    } => {
-                        effective_prompt = prompt;
-                        history_window_turns_loaded = turns_loaded;
-                    }
-                    crate::prompt::HistoryReprojectionOutcome::IdenticalRenderNoop {
-                        prompt,
-                        turns_loaded,
-                    } => {
-                        effective_prompt = prompt;
-                        history_window_turns_loaded = turns_loaded;
-                        projection_outcome =
-                            crate::projection_eval::ProjectionOutcome::IdenticalRenderNoop;
-                    }
-                    crate::prompt::HistoryReprojectionOutcome::NoCurrentWorkItem => {
-                        projection_fallback_reason = Some("no_current_work_item");
-                    }
-                    crate::prompt::HistoryReprojectionOutcome::NoOwnedTurnRecords => {
-                        projection_fallback_reason = Some("no_owned_turn_records");
-                    }
-                }
-            }
-            if projection_fallback_reason.is_some() {
-                projection_selector = crate::projection_eval::HistorySelector::RecentTurns;
-                projection_outcome = crate::projection_eval::ProjectionOutcome::Fallback;
-                history_window_scope = "agent_recent";
-                history_window_limit = recent_message_limit;
-                history_window_source = "context_config";
-                history_window_turns_loaded = effective_prompt.recent_turn_count();
-            }
-        }
+        let history_selection = effective_prompt.history_selection();
+        let projection_selector = history_selection.selector;
+        let projection_fallback_reason = history_selection.fallback_reason;
+        let projection_outcome = history_selection.outcome;
+        let history_window_scope = history_selection.window_scope;
+        let history_window_limit = history_selection.window_limit;
+        let history_window_source = history_selection.window_source;
+        let history_window_turns_loaded = history_selection.turns_loaded;
         let allowed_tool_names = available_tools
             .iter()
             .map(|tool| tool.name.clone())
@@ -6764,9 +6698,6 @@ impl<'a> TurnExecution<'a> {
                             let context_config = runtime.current_context_config().await;
                             projection_budget = effective_prompt.history_reprojection_budget(
                                 context_config.turn_projection_budget(),
-                            );
-                            projection_fallback_reason = provider_projection_fallback_reason(
-                                provider.as_ref(), projection_selector,
                             );
                             provider_switch_ordinal += 1;
                             runtime
@@ -7599,9 +7530,6 @@ impl<'a> TurnExecution<'a> {
                             let context_config = runtime.current_context_config().await;
                             projection_budget = effective_prompt.history_reprojection_budget(
                                 context_config.turn_projection_budget(),
-                            );
-                            projection_fallback_reason = provider_projection_fallback_reason(
-                                provider.as_ref(), projection_selector,
                             );
                             provider_switch_ordinal += 1;
                             runtime

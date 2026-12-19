@@ -162,6 +162,23 @@ pub(crate) trait ContextInputs {
             .map(ContextHistoryTurn::owned)
             .collect()
     }
+    fn history_pre_work_item_handoff_turn(
+        &self,
+        current_message_id: &str,
+        target_turn_index: u64,
+        recent_limit: usize,
+    ) -> Result<Option<ContextHistoryTurn>> {
+        let selected = self.turns(recent_limit.saturating_add(1))?;
+        let found = selected.into_iter().find(|turn| {
+            turn.turn_index == target_turn_index
+                && (turn.terminal.is_some()
+                    || !turn
+                        .input_message_ids
+                        .iter()
+                        .any(|id| id == current_message_id))
+        });
+        found.map(ContextHistoryTurn::owned).transpose()
+    }
     fn turn_by_id(&self, id: &str) -> Result<Option<TurnRecord>>;
     fn history_turn_by_id(&self, id: &str) -> Result<Option<ContextHistoryTurn>> {
         self.turn_by_id(id)?
@@ -193,6 +210,13 @@ pub(crate) trait ContextInputs {
             .into_iter()
             .map(ContextHistoryTranscript::owned)
             .collect()
+    }
+    fn history_transcript_for_handoff_turn(
+        &self,
+        turn_id: &str,
+        _recent_limit: usize,
+    ) -> Result<Vec<ContextHistoryTranscript>> {
+        self.history_transcript_for_turns(&[turn_id.to_owned()])
     }
     fn transcript_by_id(&self, id: &str) -> Result<Option<TranscriptEntry>>;
     fn resolved_brief_text(&self, brief: &BriefRecord) -> Result<String> {
@@ -982,6 +1006,36 @@ impl ContextInputs for ResidentContextInputs<'_> {
             .map(ContextHistoryTurn::qualified)
             .collect()
     }
+    fn history_pre_work_item_handoff_turn(
+        &self,
+        current_message_id: &str,
+        target_turn_index: u64,
+        recent_limit: usize,
+    ) -> Result<Option<ContextHistoryTurn>> {
+        let records = self.captured.window(
+            &InputWindowSelector::GlobalTurns,
+            recent_limit.saturating_add(1),
+        )?;
+        for evidence in &records {
+            ensure!(
+                evidence.locator.scope == self.captured.scope
+                    && matches!(evidence.record, PreparedInputEvidence::Turn(_)),
+                "resident history Turn scope/family mismatch"
+            );
+        }
+        let found = records.into_iter().find(|evidence| match &evidence.record {
+            PreparedInputEvidence::Turn(turn) => {
+                turn.turn_index == target_turn_index
+                    && (turn.terminal.is_some()
+                        || !turn
+                            .input_message_ids
+                            .iter()
+                            .any(|id| id == current_message_id))
+            }
+            _ => unreachable!(),
+        });
+        found.map(ContextHistoryTurn::qualified).transpose()
+    }
     fn transcript(&self, limit: usize) -> Result<Vec<TranscriptEntry>> {
         self.records(
             self.captured
@@ -1018,6 +1072,26 @@ impl ContextInputs for ResidentContextInputs<'_> {
         ids: &[String],
     ) -> Result<Vec<ContextHistoryTranscript>> {
         self.history_records(self.captured.transcripts_for_turns(ids)?)
+    }
+    fn history_transcript_for_handoff_turn(
+        &self,
+        turn_id: &str,
+        recent_limit: usize,
+    ) -> Result<Vec<ContextHistoryTranscript>> {
+        if self.captured.turn_transcript_keys.contains_key(turn_id) {
+            return self.history_transcript_for_turns(&[turn_id.to_owned()]);
+        }
+        Ok(self
+            .history_transcript(recent_limit)?
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .data
+                    .get("turn_id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(turn_id)
+            })
+            .collect())
     }
     fn history_brief_text(&self, brief: &BriefRecord) -> Result<ContextHistoryBriefText> {
         let fallback = || {

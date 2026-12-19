@@ -18,22 +18,20 @@ pub(crate) use planner::{ContextPlanDecision, ContextPlanOutcome, ContextPlanRea
 pub(crate) use render::message_reply_expectation_context as render_message_reply_expectation_context;
 use render::sanitize_inline;
 use render::tasks::ACTIVE_TASKS_CONTEXT_LIMIT;
+use render::work_items::CompletionReport;
 pub(crate) use render::work_items::COMPLETION_SUMMARY_CHAR_LIMIT;
-use render::work_items::{render_current_work_item_process_trace, CompletionReport};
 use replay_reference::{classify_message_reference, MessageReferenceClass};
 use resources::PlanArtifactLookup;
-#[cfg(test)]
-pub(crate) use snapshot::prepare_work_item_scoped_history;
 pub(crate) use snapshot::{
     acquire_durable_context_with_work_queue, completion_work_item_ids, ContextAdmissionPlan,
     ContextHistoryPreparation, ContextSnapshotSkills, FilesystemContextResources,
-    PendingTaskResult,
+    HistorySelectionMetadata, PendingTaskResult,
 };
 pub use snapshot::{
     capture_context_from_storage, ContextAcquisitionReport, ContextReadStage, ContextSnapshot,
     ContextSourceDescriptor, ContextSourceKind,
 };
-use snapshot::{HistoryObservations, HistorySnapshot, PreparedScopedHistory};
+use snapshot::{HistoryObservations, HistorySnapshot};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -88,6 +86,7 @@ pub struct BuiltContext {
     pub(crate) projection_evidence: ProjectionEvidenceIndex,
     pub(crate) recent_turns_reprojection: Option<RecentTurnsReprojection>,
     pub(crate) history_policy: ContextHistoryPreparation,
+    pub(crate) history_selection: HistorySelectionMetadata,
     pub(crate) projection_budget: usize,
     pub(crate) recent_message_limit: usize,
 }
@@ -95,16 +94,11 @@ pub struct BuiltContext {
 #[derive(Debug, Clone)]
 pub(crate) struct RecentTurnsReprojection {
     history: std::sync::Arc<HistorySnapshot>,
-    agent_history: std::sync::Arc<HistorySnapshot>,
-    agent_evidence: Vec<ProjectionEvidenceRef>,
-    prepared_scoped: Option<PreparedScopedHistory>,
     current_message: MessageEnvelope,
     current_work_item: Option<WorkItemRecord>,
     initial_budget: usize,
     snapshot_id: u64,
 }
-
-pub(crate) use holon_context::history_reprojection::HistoryReprojection;
 
 impl RecentTurnsReprojection {
     pub(crate) fn snapshot_id(&self) -> u64 {
@@ -121,37 +115,6 @@ impl RecentTurnsReprojection {
         reprojection
     }
 
-    pub(crate) fn select_recent(&self) -> Self {
-        let mut selected = self.clone();
-        selected.history = selected.agent_history.clone();
-        selected
-    }
-
-    pub(crate) fn select_scoped(&self, window: usize) -> Result<Self> {
-        let history = holon_context::history_reprojection::prepared_history_window(
-            self.prepared_scoped
-                .as_ref()
-                .map(|scope| (scope.window_limit, &scope.history)),
-            window,
-        )?;
-        let mut selected = self.clone();
-        selected.history = history.clone();
-        Ok(selected)
-    }
-
-    pub(crate) fn captured(&self) -> holon_context::history_reprojection::CapturedReprojection<'_> {
-        holon_context::history_reprojection::CapturedReprojection {
-            recent: self.agent_history.captured(),
-            scoped: self
-                .prepared_scoped
-                .as_ref()
-                .map(|scope| (scope.window_limit, scope.history.captured())),
-            recent_evidence: &self.agent_evidence,
-            current_message: &self.current_message,
-            current_work_item: self.current_work_item.as_ref(),
-        }
-    }
-
     pub(crate) fn turn_count(&self) -> usize {
         self.history.turn_records.len()
     }
@@ -166,22 +129,6 @@ pub(crate) fn reproject_recent_turns(
         &reprojection.current_message,
         reprojection.current_work_item.as_ref(),
         budget,
-    )
-}
-
-#[cfg(test)]
-pub(crate) use holon_context::history_reprojection::HistoryReprojection as WorkItemScopedReprojection;
-
-#[cfg(test)]
-pub(crate) fn reproject_work_item_scoped_with_limit(
-    reprojection: &RecentTurnsReprojection,
-    budget: usize,
-    window_limit: usize,
-) -> Result<WorkItemScopedReprojection> {
-    reprojection.captured().project(
-        holon_context::projection_eval::HistorySelector::WorkItemScoped,
-        budget,
-        window_limit,
     )
 }
 
@@ -312,13 +259,6 @@ fn build_context_inner(
             .recent_turns_budget
             .map(|initial_budget| RecentTurnsReprojection {
                 history: data.history.clone(),
-                agent_history: data.history.clone(),
-                agent_evidence: assembly
-                    .projection_evidence
-                    .get("recent_turns")
-                    .cloned()
-                    .unwrap_or_default(),
-                prepared_scoped: data.scoped_history.clone(),
                 current_message: data.current_message.clone(),
                 current_work_item: data.current_work_item.clone(),
                 initial_budget,
@@ -331,6 +271,7 @@ fn build_context_inner(
             projection_evidence: assembly.projection_evidence,
             recent_turns_reprojection,
             history_policy: data.history_policy,
+            history_selection: data.history_selection,
             projection_budget: data.config.turn_projection_budget(),
             recent_message_limit: data.config.recent_messages,
         },
@@ -1395,29 +1336,39 @@ mod tests {
                 text: "continue current work item".into(),
             },
         );
-        let history = std::sync::Arc::new(HistorySnapshot::default());
-        let reprojection = RecentTurnsReprojection {
-            history: history.clone(),
-            agent_history: history,
-            agent_evidence: Vec::new(),
-            prepared_scoped: None,
-            current_message,
-            current_work_item: Some(work_item),
-            initial_budget: 64_000,
-            snapshot_id: 1,
-        };
-        let reprojection = prepare_work_item_scoped_history(&storage, &reprojection, 64).unwrap();
+        storage.append_work_item(&work_item).unwrap();
+        let mut agent = AgentState::new("default");
+        agent.current_work_item_id = Some(work_item.id.clone());
+        storage.write_agent_for_fixture(&agent).unwrap();
+        let built = build_context(
+            &storage,
+            &agent,
+            &execution_snapshot_for(&agent),
+            &SkillsRuntimeView::default(),
+            &current_message,
+            None,
+            &ContextConfig {
+                prompt_budget_estimated_tokens: 256_000,
+                ..ContextConfig::default()
+            },
+            dir.path(),
+        )
+        .unwrap();
+        let section = built
+            .sections
+            .iter()
+            .find(|section| section.name == "recent_turns")
+            .expect("owner-scoped projection should render");
+        let evidence = built
+            .projection_evidence
+            .get("recent_turns")
+            .expect("recent_turns evidence should be present");
 
-        let WorkItemScopedReprojection::Rendered {
-            section,
-            evidence,
-            turns_loaded,
-        } = reproject_work_item_scoped_with_limit(&reprojection, 64_000, 64).unwrap()
-        else {
-            panic!("owner-scoped projection should render");
-        };
-
-        assert_eq!(turns_loaded, 20);
+        assert_eq!(built.history_selection.turns_loaded, 20);
+        assert_eq!(
+            built.history_selection.selector,
+            crate::projection_eval::HistorySelector::WorkItemScoped
+        );
         assert!(section.content.contains("owned request 01"));
         assert!(section.content.contains("oldest owner assistant evidence"));
         assert!(section.content.contains("oldest owner tool evidence"));
@@ -3873,32 +3824,13 @@ mod tests {
             .content
             .contains("source_ref=tool_execution:tool-current:cmd"));
 
-        let trace_section = built
-            .sections
-            .iter()
-            .find(|section| section.name == "current_work_item_process_trace")
-            .expect("current_work_item_process_trace section should be present");
-        assert!(trace_section
-            .content
-            .contains("Bound brief captured current WorkItem evidence"));
-        assert!(trace_section
-            .content
-            .contains("Verified current WorkItem projection"));
-        assert!(trace_section
-            .content
-            .contains("Assistant summarized current WorkItem progress"));
-        assert!(!trace_section
-            .content
-            .contains("Provider thinking must not leak"));
-        assert!(!trace_section
-            .content
-            .contains("Other agent brief must not leak"));
-        assert!(!trace_section
-            .content
-            .contains("Other agent tool must not leak"));
-        assert!(!trace_section
-            .content
-            .contains("Other agent transcript must not leak"));
+        assert!(
+            built
+                .sections
+                .iter()
+                .all(|section| section.name != "current_work_item_process_trace"),
+            "current_work_item_process_trace should no longer be emitted"
+        );
     }
 
     #[cfg(holon_lib_test_shard = "d")]

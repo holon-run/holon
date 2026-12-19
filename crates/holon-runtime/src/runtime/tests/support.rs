@@ -546,6 +546,7 @@ pub(crate) fn test_effective_prompt() -> EffectivePrompt {
         loaded_agent_memory: LoadedAgentMemory::default().into(),
         recent_turns_reprojection: None,
         frozen_history_policy: crate::context::ContextHistoryPreparation::default(),
+        frozen_history_selection: crate::context::HistorySelectionMetadata::default(),
         frozen_projection_budget: None,
         frozen_recent_message_limit: None,
         _resource_read_material: None,

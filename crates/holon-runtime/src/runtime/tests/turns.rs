@@ -4527,7 +4527,12 @@ async fn prepared_scoped_prompt_and_budget_retry_survive_storage_removal() {
         "prepared prompt must display its actual execution WorkItem"
     );
     let prepared = original.clone();
-    let window = prepared.history_policy().work_item_scoped_window.unwrap();
+    assert!(prepared.history_policy().work_item_scoped_window > 0);
+    assert_eq!(
+        prepared.history_selection().selector,
+        crate::projection_eval::HistorySelector::WorkItemScoped
+    );
+    assert_eq!(prepared.history_selection().turns_loaded, 1);
     let prepared_id = prepared.context_snapshot_id();
     assert_eq!(prepared_id, original.context_snapshot_id());
     publish_committed_history_fixture(
@@ -4542,28 +4547,6 @@ async fn prepared_scoped_prompt_and_budget_retry_survive_storage_removal() {
     drop(dir);
     drop(workspace);
 
-    let outcome = prepared
-        .reproject_for_history_selector(
-            64_000,
-            &[],
-            crate::projection_eval::HistorySelector::WorkItemScoped,
-            window,
-        )
-        .unwrap();
-    let prompt = match outcome {
-        crate::prompt::HistoryReprojectionOutcome::Adopted {
-            prompt,
-            turns_loaded,
-        }
-        | crate::prompt::HistoryReprojectionOutcome::IdenticalRenderNoop {
-            prompt,
-            turns_loaded,
-        } => {
-            assert_eq!(turns_loaded, 1);
-            prompt
-        }
-        other => panic!("prepared owner history should render: {other:?}"),
-    };
     let history = |prompt: &crate::prompt::EffectivePrompt| {
         prompt
             .context_sections
@@ -4573,11 +4556,11 @@ async fn prepared_scoped_prompt_and_budget_retry_survive_storage_removal() {
             .content
             .clone()
     };
-    assert_eq!(prompt.context_snapshot_id(), prepared_id);
-    assert!(history(&prompt).contains("OWNER_SNAPSHOT_INPUT"));
-    assert!(!history(&prompt).contains("UNRELATED_RECENT_INPUT"));
-    assert!(!history(&prompt).contains("LATE_STORAGE_INPUT"));
-    let reduced = prompt
+    assert_eq!(prepared.context_snapshot_id(), prepared_id);
+    assert!(history(&prepared).contains("OWNER_SNAPSHOT_INPUT"));
+    assert!(!history(&prepared).contains("UNRELATED_RECENT_INPUT"));
+    assert!(!history(&prepared).contains("LATE_STORAGE_INPUT"));
+    let reduced = prepared
         .reproject_recent_turns(1_000, &[])
         .expect("fixture must contain reducible owner history");
     assert_eq!(reduced.context_snapshot_id(), prepared_id);

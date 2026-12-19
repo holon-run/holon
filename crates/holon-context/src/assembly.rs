@@ -20,8 +20,8 @@ use crate::{
         CapturedHistory,
     },
     planner::{
-        plan_context, ContextCandidate, ContextCandidatePolicy, ContextPlan, ContextPlanOutcome,
-        DropTier, RetentionPriority,
+        plan_context_with_compact_fallback, ContextCandidate, ContextCandidatePolicy, ContextPlan,
+        ContextPlanOutcome, DropTier, RetentionPriority,
     },
     projection_eval::{
         ProjectionEvidenceIndex, ProjectionEvidenceRef, ProjectionEvidenceRole, ProjectionOwner,
@@ -37,8 +37,7 @@ use crate::{
         tasks::render_active_tasks,
         turn_section,
         work_items::{
-            render_compact_current_work_item, render_current_work_item,
-            render_current_work_item_process_trace, render_current_work_refs,
+            render_compact_current_work_item, render_current_work_item, render_current_work_refs,
             render_empty_current_work_item, render_work_item_candidates, CompletionReport,
             ContextWorkQueue, PlanArtifactLookup,
         },
@@ -274,18 +273,6 @@ pub fn assemble_context(
         candidates.push(context_candidate(section, None, false));
     }
 
-    if let Some(work_item) = current_work_item {
-        if let Some(content) =
-            render_current_work_item_process_trace(work_item, briefs, tools, transcript)
-        {
-            candidates.push(context_candidate(
-                turn_section("current_work_item_process_trace", content),
-                None,
-                false,
-            ));
-        }
-    }
-
     if let Some(content) = render_work_item_candidates(
         work_queue_projection,
         current_work_item.map(|item| item.id.as_str()),
@@ -471,21 +458,11 @@ pub fn assemble_context(
         current_work_item,
         recent_turns_budget,
     ) {
-        let compact = render_captured_turns(
-            observations,
-            turn_records,
-            messages,
-            briefs,
-            tools,
-            transcript,
-            current_message,
-            current_work_item,
-            recent_turns_compact_budget,
-        )
-        .map(|content| turn_section("recent_turns", content));
+        // Render the compact (128-token) candidate lazily inside the planner
+        // only when the full recent_turns section does not fit remaining budget.
         candidates.push(context_candidate(
             turn_section("recent_turns", content),
-            compact,
+            None,
             false,
         ));
     }
@@ -591,7 +568,27 @@ pub fn assemble_context(
     let admission_tokens = config
         .prompt_budget_estimated_tokens
         .saturating_sub(pinned_tokens);
-    let plan = plan_context(candidates, config.prompt_budget_estimated_tokens)?;
+    let plan = plan_context_with_compact_fallback(
+        candidates,
+        config.prompt_budget_estimated_tokens,
+        |candidate_id| {
+            if candidate_id != "recent_turns" {
+                return None;
+            }
+            render_captured_turns(
+                observations,
+                turn_records,
+                messages,
+                briefs,
+                tools,
+                transcript,
+                current_message,
+                current_work_item,
+                recent_turns_compact_budget,
+            )
+            .map(|content| turn_section("recent_turns", content))
+        },
+    )?;
     if let Some((turn_section, later_non_turn)) =
         crate::first_stability_monotonicity_violation(&[], &plan.sections)
     {
@@ -643,32 +640,6 @@ pub fn reproject_recent_turns(
         budget,
     )
     .map(|content| turn_section("recent_turns", content))
-}
-
-pub struct ScopedHistoryProjection {
-    pub section: PromptSection,
-    pub evidence: Vec<ProjectionEvidenceRef>,
-    pub turns_loaded: usize,
-}
-
-pub fn reproject_work_item_history(
-    history: CapturedHistory<'_>,
-    current_message: &MessageEnvelope,
-    work_item: &WorkItemRecord,
-    budget: usize,
-) -> Option<ScopedHistoryProjection> {
-    let section = reproject_recent_turns(history, current_message, Some(work_item), budget)?;
-    let evidence = build_recent_turn_projection_evidence(
-        history,
-        ProjectionOwner::WorkItem {
-            work_item_id: work_item.id.clone(),
-        },
-    );
-    Some(ScopedHistoryProjection {
-        section,
-        evidence,
-        turns_loaded: history.turn_records.iter().len(),
-    })
 }
 
 fn context_candidate(
@@ -750,12 +721,6 @@ pub(crate) const KNOWN_CONTEXT_CANDIDATE_POLICIES: &[(&str, RetentionPriority, D
         RetentionPriority::Normal,
         DropTier::Normal,
         70,
-    ),
-    (
-        "current_work_item_process_trace",
-        RetentionPriority::Normal,
-        DropTier::Normal,
-        80,
     ),
     (
         "queued_blocked_work_items",

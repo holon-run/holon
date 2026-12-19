@@ -168,7 +168,7 @@ fn markdown_image_messages_from_sections(
         for section in sections.iter().filter(|section| {
             matches!(
                 section.id.as_str(),
-                "recent_turns" | "relevant_episode_memory" | "current_work_item_process_trace"
+                "recent_turns" | "relevant_episode_memory"
             ) == optional_history
         }) {
             for image in markdown_image_refs(&section.content) {

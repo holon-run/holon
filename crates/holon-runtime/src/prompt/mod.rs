@@ -25,10 +25,9 @@ use anyhow::Result;
 use crate::{
     context::{
         build_context, build_context_from_snapshot, reproject_recent_turns, BuiltContext,
-        ContextConfig, ContextHistoryPreparation, ContextSnapshot, HistoryReprojection,
+        ContextConfig, ContextHistoryPreparation, ContextSnapshot, HistorySelectionMetadata,
         RecentTurnsReprojection,
     },
-    projection_eval::{HistorySelector, ProjectionOwner},
     storage::AppStorage,
     system::ExecutionSnapshot,
     tool::{ApplyPatchSurface, ToolSpec},
@@ -60,6 +59,7 @@ pub struct EffectivePrompt {
     pub loaded_agent_memory: PromptResource<LoadedAgentMemory>,
     pub(crate) recent_turns_reprojection: Option<RecentTurnsReprojection>,
     pub(crate) frozen_history_policy: ContextHistoryPreparation,
+    pub(crate) frozen_history_selection: HistorySelectionMetadata,
     pub(crate) frozen_projection_budget: Option<usize>,
     pub(crate) frozen_recent_message_limit: Option<usize>,
     pub(crate) _resource_read_material: Option<ResourcePromptMaterial>,
@@ -90,9 +90,10 @@ impl Clone for EffectivePrompt {
             loaded_agents_md: self.loaded_agents_md.clone(),
             loaded_agent_memory: self.loaded_agent_memory.clone(),
             recent_turns_reprojection: self.recent_turns_reprojection.clone(),
-            frozen_history_policy: self.frozen_history_policy.clone(),
-            frozen_projection_budget: self.frozen_projection_budget.clone(),
-            frozen_recent_message_limit: self.frozen_recent_message_limit.clone(),
+            frozen_history_policy: self.frozen_history_policy,
+            frozen_history_selection: self.frozen_history_selection,
+            frozen_projection_budget: self.frozen_projection_budget,
+            frozen_recent_message_limit: self.frozen_recent_message_limit,
             _resource_read_material: material,
         }
     }
@@ -105,20 +106,6 @@ pub(crate) struct ResourcePromptMaterial {
     pub(crate) model: Option<std::sync::Arc<crate::runtime::PreparedAgentModelState>>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum HistoryReprojectionOutcome {
-    Adopted {
-        prompt: EffectivePrompt,
-        turns_loaded: usize,
-    },
-    NoCurrentWorkItem,
-    NoOwnedTurnRecords,
-    IdenticalRenderNoop {
-        prompt: EffectivePrompt,
-        turns_loaded: usize,
-    },
-}
-
 impl EffectivePrompt {
     pub(crate) fn with_media_tool_defaults(mut self, available_tools: &[ToolSpec]) -> Self {
         self.rendered
@@ -126,81 +113,30 @@ impl EffectivePrompt {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn history_policy(&self) -> ContextHistoryPreparation {
         self.frozen_history_policy
+    }
+
+    pub(crate) fn history_selection(&self) -> HistorySelectionMetadata {
+        self.frozen_history_selection
     }
 
     pub(crate) fn frozen_projection_budget(&self) -> Option<usize> {
         self.frozen_projection_budget
     }
 
+    #[cfg(test)]
     pub(crate) fn frozen_recent_message_limit(&self) -> Option<usize> {
         self.frozen_recent_message_limit
     }
 
-    /// Identity of the prepared history acquisition. Budget and selector rendering
-    /// preserve it. This is not an owner publication revision.
+    /// Identity of the prepared history acquisition. Budget retries preserve
+    /// it. This is not an owner publication revision.
     pub fn context_snapshot_id(&self) -> Option<u64> {
         self.recent_turns_reprojection
             .as_ref()
             .map(RecentTurnsReprojection::snapshot_id)
-    }
-
-    pub(crate) fn reproject_for_history_selector(
-        &self,
-        budget: usize,
-        available_tools: &[ToolSpec],
-        selector: HistorySelector,
-        work_item_scoped_window: usize,
-    ) -> Result<HistoryReprojectionOutcome> {
-        if selector == HistorySelector::WorkItemScoped
-            && !matches!(self.projection_owner, ProjectionOwner::WorkItem { .. })
-        {
-            return Ok(HistoryReprojectionOutcome::NoCurrentWorkItem);
-        }
-        let Some(reprojection) = self.recent_turns_reprojection.as_ref() else {
-            return Ok(HistoryReprojectionOutcome::NoOwnedTurnRecords);
-        };
-        let (replacement, replacement_evidence, turns_loaded) = match reprojection
-            .captured()
-            .project(selector, budget, work_item_scoped_window)?
-        {
-            HistoryReprojection::NoCurrentWorkItem => {
-                return Ok(HistoryReprojectionOutcome::NoCurrentWorkItem)
-            }
-            HistoryReprojection::NoOwnedTurnRecords => {
-                return Ok(HistoryReprojectionOutcome::NoOwnedTurnRecords)
-            }
-            HistoryReprojection::Rendered {
-                section,
-                evidence,
-                turns_loaded,
-            } => (section, evidence, turns_loaded),
-        };
-        let selected = match selector {
-            HistorySelector::RecentTurns => reprojection.select_recent(),
-            HistorySelector::WorkItemScoped => {
-                reprojection.select_scoped(work_item_scoped_window)?
-            }
-        };
-        let update = self.rendered.prepare_recent_turns_update(Some(replacement));
-        let mut prompt = self.clone();
-        prompt.recent_turns_reprojection = Some(selected);
-        if !prompt.rendered.apply_recent_turns_update(
-            update,
-            Some(replacement_evidence),
-            &prompt.execution,
-            available_tools,
-        ) {
-            return Ok(HistoryReprojectionOutcome::IdenticalRenderNoop {
-                prompt,
-                turns_loaded,
-            });
-        }
-        Ok(HistoryReprojectionOutcome::Adopted {
-            prompt,
-            turns_loaded,
-        })
     }
 
     pub(crate) fn recent_turns_initial_budget(&self) -> Option<usize> {
@@ -475,6 +411,7 @@ fn assemble_effective_prompt(
         rendered,
         recent_turns_reprojection: built_context.recent_turns_reprojection,
         frozen_history_policy: built_context.history_policy,
+        frozen_history_selection: built_context.history_selection,
         frozen_projection_budget: Some(built_context.projection_budget),
         frozen_recent_message_limit: Some(built_context.recent_message_limit),
         _resource_read_material: None,

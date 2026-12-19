@@ -939,10 +939,11 @@ fn context_input_evidence_request_for_plan(
     byte_limit: usize,
     admission: Option<ContextAdmissionPlan<'_>>,
 ) -> Result<InputEvidenceLoadRequest> {
-    for requested in [config.recent_messages, config.recent_briefs]
-        .into_iter()
-        .chain(history.work_item_scoped_window)
-    {
+    for requested in [
+        config.recent_messages,
+        config.recent_briefs,
+        history.work_item_scoped_window,
+    ] {
         if requested > LEGACY_INPUT_WINDOW {
             return Err(InputEvidenceSnapshotError::PolicyOutsideQualification {
                 requested,
@@ -952,9 +953,8 @@ fn context_input_evidence_request_for_plan(
         }
     }
     anyhow::ensure!(
-        history.selector != crate::projection_eval::HistorySelector::WorkItemScoped
-            || history.work_item_scoped_window.is_some(),
-        "work-item history policy requires a frozen window before acquisition"
+        history.work_item_scoped_window > 0,
+        "work-item history policy requires a positive frozen window before acquisition"
     );
     if let Some(message) = message {
         anyhow::ensure!(message.agent_id == state.id, "context input agent mismatch");
@@ -1014,14 +1014,14 @@ fn context_input_evidence_request_for_plan(
     } else {
         state.current_work_item_id.as_deref()
     };
-    if let (Some(work_item_id), Some(limit)) = (work_item_id, history.work_item_scoped_window) {
+    if let Some(work_item_id) = work_item_id {
         windows.push(InputWindowRequest {
             selector: InputWindowSelector::OwnerTurns {
                 owner: TurnOwner::WorkItem {
                     work_item_id: work_item_id.to_owned(),
                 },
             },
-            limit: limit + 1,
+            limit: history.work_item_scoped_window + 1,
         });
     }
     Ok(InputEvidenceLoadRequest {
@@ -1166,8 +1166,7 @@ mod tests {
             Some(&message),
             &context_config(),
             ContextHistoryPreparation {
-                selector: crate::projection_eval::HistorySelector::WorkItemScoped,
-                work_item_scoped_window: Some(8),
+                work_item_scoped_window: 8,
                 window_source: "test",
             },
             BTreeSet::new(),
@@ -1422,8 +1421,7 @@ mod tests {
             }),
         });
         let history = ContextHistoryPreparation {
-            selector: crate::projection_eval::HistorySelector::WorkItemScoped,
-            work_item_scoped_window: Some(64),
+            work_item_scoped_window: 64,
             window_source: "frozen-test-policy",
         };
         let config = context_config();
@@ -1475,9 +1473,7 @@ mod tests {
     #[test]
     fn input_request_rejects_public_policy_expansion_before_capture() {
         let state = AgentState::new("context-capture");
-        for (messages, briefs, owner_window) in
-            [(513, 8, None), (12, 513, None), (12, 8, Some(513))]
-        {
+        for (messages, briefs, owner_window) in [(513, 8, 64), (12, 513, 64), (12, 8, 513)] {
             let mut config = context_config();
             config.recent_messages = messages;
             config.recent_briefs = briefs;

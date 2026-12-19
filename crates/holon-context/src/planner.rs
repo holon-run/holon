@@ -177,8 +177,16 @@ struct Selection {
 }
 
 pub fn plan_context(
+    candidates: Vec<ContextCandidate>,
+    total_budget: usize,
+) -> Result<ContextPlan, ContextPlanningError> {
+    plan_context_with_compact_fallback(candidates, total_budget, |_| None)
+}
+
+pub fn plan_context_with_compact_fallback(
     mut candidates: Vec<ContextCandidate>,
     total_budget: usize,
+    mut compact_fallback: impl FnMut(&str) -> Option<PromptSection>,
 ) -> Result<ContextPlan, ContextPlanningError> {
     validate_candidates(&candidates)?;
     candidates.sort_by(selection_order);
@@ -238,14 +246,14 @@ pub fn plan_context(
 
     for candidate in candidates {
         let requested = estimate_section_tokens(&candidate.full);
-        let minimum = candidate
+        let eager_minimum = candidate
             .compact
             .as_ref()
             .map(estimate_section_tokens)
             .unwrap_or(0);
 
         if candidate.policy.pinned {
-            let additional = requested.saturating_sub(minimum);
+            let additional = requested.saturating_sub(eager_minimum);
             if additional <= remaining_budget {
                 remaining_budget = remaining_budget.saturating_sub(additional);
                 let selection = selections
@@ -259,46 +267,61 @@ pub fn plan_context(
             continue;
         }
 
-        let (section, allocated, outcome, reason) = if requested <= remaining_budget {
+        let (section, minimum, allocated, outcome, reason) = if requested <= remaining_budget {
             (
                 Some(candidate.full.clone()),
+                eager_minimum,
                 requested,
                 ContextPlanOutcome::Full,
                 ContextPlanReason::SelectedFull,
             )
-        } else if let Some(compact) = candidate
-            .compact
-            .clone()
-            .filter(|compact| estimate_section_tokens(compact) <= remaining_budget)
-        {
-            let allocated = estimate_section_tokens(&compact);
-            (
-                Some(compact),
-                allocated,
-                ContextPlanOutcome::Compact,
-                ContextPlanReason::SelectedCompactForBudget,
-            )
         } else {
-            let truncated = candidate
+            let compact = candidate
                 .compact
-                .is_none()
-                .then(|| fit_section_to_budget(candidate.full.clone(), remaining_budget))
-                .flatten();
-            if let Some(truncated) = truncated {
-                let allocated = estimate_section_tokens(&truncated);
+                .clone()
+                .or_else(|| compact_fallback(candidate.id()));
+            if let Some(compact) = compact.as_ref() {
+                if compact.id != candidate.id() {
+                    return Err(ContextPlanningError::CompactCandidateIdMismatch {
+                        candidate_id: candidate.id().to_string(),
+                    });
+                }
+            }
+            let minimum = compact.as_ref().map(estimate_section_tokens).unwrap_or(0);
+            if let Some(compact) = compact
+                .clone()
+                .filter(|compact| estimate_section_tokens(compact) <= remaining_budget)
+            {
+                let allocated = estimate_section_tokens(&compact);
                 (
-                    Some(truncated),
+                    Some(compact),
+                    minimum,
                     allocated,
-                    ContextPlanOutcome::Truncated,
-                    ContextPlanReason::TruncatedToRemainingBudget,
+                    ContextPlanOutcome::Compact,
+                    ContextPlanReason::SelectedCompactForBudget,
                 )
             } else {
-                let reason = if candidate.policy.drop_tier == DropTier::Early {
-                    ContextPlanReason::OmittedDropTier
+                let truncated = compact
+                    .is_none()
+                    .then(|| fit_section_to_budget(candidate.full.clone(), remaining_budget))
+                    .flatten();
+                if let Some(truncated) = truncated {
+                    let allocated = estimate_section_tokens(&truncated);
+                    (
+                        Some(truncated),
+                        minimum,
+                        allocated,
+                        ContextPlanOutcome::Truncated,
+                        ContextPlanReason::TruncatedToRemainingBudget,
+                    )
                 } else {
-                    ContextPlanReason::OmittedLowerPriority
-                };
-                (None, 0, ContextPlanOutcome::Omitted, reason)
+                    let reason = if candidate.policy.drop_tier == DropTier::Early {
+                        ContextPlanReason::OmittedDropTier
+                    } else {
+                        ContextPlanReason::OmittedLowerPriority
+                    };
+                    (None, minimum, 0, ContextPlanOutcome::Omitted, reason)
+                }
             }
         };
         remaining_budget = remaining_budget.saturating_sub(allocated);

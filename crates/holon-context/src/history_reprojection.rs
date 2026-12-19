@@ -1,101 +1,47 @@
-//! History selection over prepared, bounded views.
+//! Single-path history acquisition policy and selected-window metadata.
 
-use anyhow::Result;
-use holon_domain::{MessageEnvelope, WorkItemRecord};
-
-use crate::{
-    assembly::{reproject_recent_turns, reproject_work_item_history},
-    history::CapturedHistory,
-    projection_eval::{HistorySelector, ProjectionEvidenceRef},
-    PromptSection,
-};
+use crate::projection_eval::{HistorySelector, ProjectionOutcome};
 
 /// Frozen acquisition policy, selected before opening the SQLite view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextHistoryPreparation {
-    pub selector: crate::projection_eval::HistorySelector,
-    pub work_item_scoped_window: Option<usize>,
+    pub work_item_scoped_window: usize,
     pub window_source: &'static str,
 }
+
 impl Default for ContextHistoryPreparation {
     fn default() -> Self {
         Self {
-            selector: crate::projection_eval::HistorySelector::RecentTurns,
-            work_item_scoped_window: None,
+            work_item_scoped_window:
+                crate::context_management::DEFAULT_WORK_ITEM_SCOPED_WINDOW_MESSAGES,
+            window_source: "default",
+        }
+    }
+}
+
+/// Diagnostic summary of the single history source selected during snapshot
+/// acquisition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistorySelectionMetadata {
+    pub selector: HistorySelector,
+    pub fallback_reason: Option<&'static str>,
+    pub outcome: ProjectionOutcome,
+    pub window_scope: &'static str,
+    pub window_limit: usize,
+    pub window_source: &'static str,
+    pub turns_loaded: usize,
+}
+
+impl Default for HistorySelectionMetadata {
+    fn default() -> Self {
+        Self {
+            selector: HistorySelector::RecentTurns,
+            fallback_reason: Some("no_current_work_item"),
+            outcome: ProjectionOutcome::Fallback,
+            window_scope: "agent_recent",
+            window_limit: 0,
             window_source: "context_config",
+            turns_loaded: 0,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub enum HistoryReprojection {
-    NoCurrentWorkItem,
-    NoOwnedTurnRecords,
-    Rendered {
-        section: PromptSection,
-        evidence: Vec<ProjectionEvidenceRef>,
-        turns_loaded: usize,
-    },
-}
-
-/// The two views come from one acquisition. The caller retains the backing
-/// allocations and can reuse them when adopting a projection.
-pub struct CapturedReprojection<'a> {
-    pub recent: CapturedHistory<'a>,
-    pub scoped: Option<(usize, CapturedHistory<'a>)>,
-    pub recent_evidence: &'a [ProjectionEvidenceRef],
-    pub current_message: &'a MessageEnvelope,
-    pub current_work_item: Option<&'a WorkItemRecord>,
-}
-
-impl CapturedReprojection<'_> {
-    pub fn project(
-        &self,
-        selector: HistorySelector,
-        budget: usize,
-        window_limit: usize,
-    ) -> Result<HistoryReprojection> {
-        match selector {
-            HistorySelector::RecentTurns => Ok(reproject_recent_turns(
-                self.recent,
-                self.current_message,
-                self.current_work_item,
-                budget,
-            )
-            .map_or(HistoryReprojection::NoOwnedTurnRecords, |section| {
-                HistoryReprojection::Rendered {
-                    section,
-                    evidence: self.recent_evidence.to_vec(),
-                    turns_loaded: self.recent.turn_records.iter().len(),
-                }
-            })),
-            HistorySelector::WorkItemScoped => {
-                let Some(work_item) = self.current_work_item else {
-                    return Ok(HistoryReprojection::NoCurrentWorkItem);
-                };
-                let history = prepared_history_window(self.scoped, window_limit)?;
-                Ok(
-                    reproject_work_item_history(history, self.current_message, work_item, budget)
-                        .map_or(HistoryReprojection::NoOwnedTurnRecords, |projection| {
-                            HistoryReprojection::Rendered {
-                                section: projection.section,
-                                evidence: projection.evidence,
-                                turns_loaded: projection.turns_loaded,
-                            }
-                        }),
-                )
-            }
-        }
-    }
-}
-
-pub fn prepared_history_window<T>(prepared: Option<(usize, T)>, window: usize) -> Result<T> {
-    let (observed_window, history) = prepared.ok_or_else(|| {
-        anyhow::anyhow!("work-item history requires explicit snapshot preparation")
-    })?;
-    anyhow::ensure!(
-        observed_window == window,
-        "work-item history policy change requires explicit snapshot preparation"
-    );
-    Ok(history)
 }
