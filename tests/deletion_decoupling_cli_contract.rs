@@ -34,13 +34,15 @@ struct CliFixture {
 }
 
 impl CliFixture {
-    async fn new() -> Result<Self> {
+    async fn new(spawn_coordinator: bool) -> Result<Self> {
         let mut config = TestConfigBuilder::new()
             .with_control_token(TOKEN)
             .build_retained();
         support::persist_reload_config(&mut config)?;
         let (host, base, server) = spawn_server_with_config(config).await?;
-        host.spawn_daemon_deletion_coordinator();
+        if spawn_coordinator {
+            host.spawn_daemon_deletion_coordinator();
+        }
         Ok(Self {
             host,
             base,
@@ -66,7 +68,7 @@ impl CliFixture {
 
 #[tokio::test]
 async fn cli_deletion_resources_and_policy_migration_contracts() -> Result<()> {
-    let f = CliFixture::new().await?;
+    let f = CliFixture::new(true).await?;
     let db = f.host.runtime_db();
 
     // === Part 1: CLI --resources default vs --include-incomplete, disposal fence,
@@ -196,14 +198,21 @@ async fn cli_deletion_resources_and_policy_migration_contracts() -> Result<()> {
 
         // Remove the symlink blocker and make the job immediately due so the coordinator completes it.
         std::fs::remove_file(&home_dir)?;
-        let (_, mut parked) = f.host.operator_agent_deletion_status(agent_id)?;
-        let parked = parked.as_mut().unwrap();
-        parked.status = AgentDeletionStatus::Pending;
-        parked.next_attempt_at = None;
-        db.agent_deletions().update(parked)?;
-        f.host
-            .begin_public_agent_deletion(agent_id, false, "operator")
-            .await?;
+        let updated = db.transaction(|tx| {
+            let changed = tx.execute(
+                "UPDATE agent_deletion_jobs
+                 SET status = 'pending', next_attempt_at = NULL
+                 WHERE deletion_id = ?1 AND status IN ('retryable_failed', 'needs_attention')",
+                [&del_id],
+            )?;
+            Ok(changed)
+        })?;
+        if updated > 0 {
+            let _ = f
+                .host
+                .begin_public_agent_deletion(agent_id, false, "operator")
+                .await;
+        }
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 if let Ok((_, Some(j))) = f.host.operator_agent_deletion_status(agent_id) {
@@ -295,14 +304,18 @@ async fn cli_deletion_resources_and_policy_migration_contracts() -> Result<()> {
     }
 
     // === Part 2: CLI `--resolve migrate-handoff-policy --dry-run` -> confirmed submit ===
+    // Use an isolated fixture without the background deletion coordinator running so setup of the
+    // parked v1 pre-handoff job cannot race with automatic v2 handoff execution.
+    let f_mig = CliFixture::new(false).await?;
+    let mig_db = f_mig.host.runtime_db();
     let mig_agent = "cli-5602-mig";
-    let mig_id = f.host.create_named_agent(mig_agent, None).await?;
-    let (_, mut mig_job, _) = f
+    let mig_id = f_mig.host.create_named_agent(mig_agent, None).await?;
+    let (_, mut mig_job, _) = f_mig
         .host
         .begin_public_agent_deletion(mig_agent, false, "operator")
         .await?;
     let now = Utc::now();
-    db.transaction(|tx| {
+    mig_db.transaction(|tx| {
         tx.execute(
             "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?3)
@@ -330,10 +343,11 @@ async fn cli_deletion_resources_and_policy_migration_contracts() -> Result<()> {
         "parked under v1".into(),
         now,
     );
-    db.agent_deletions().update(&mig_job)?;
+    mig_db.agent_deletions().update(&mig_job)?;
 
     let mig_inc_s = mig_id.incarnation.to_string();
-    let pf_out = f
+    // Dry-run rejects confirmation-only flags and mismatched --from-policy-version.
+    let bad_dry_reason = f_mig
         .cli(&[
             "agent",
             "delete",
@@ -345,6 +359,46 @@ async fn cli_deletion_resources_and_policy_migration_contracts() -> Result<()> {
             "--deletion-id",
             &mig_job.deletion_id,
             "--dry-run",
+            "--reason",
+            "should-fail",
+        ])
+        .output()
+        .await?;
+    assert!(!bad_dry_reason.status.success());
+
+    let bad_dry_from = f_mig
+        .cli(&[
+            "agent",
+            "delete",
+            mig_agent,
+            "--resolve",
+            "migrate-handoff-policy",
+            "--expected-incarnation",
+            &mig_inc_s,
+            "--deletion-id",
+            &mig_job.deletion_id,
+            "--dry-run",
+            "--from-policy-version",
+            "2",
+        ])
+        .output()
+        .await?;
+    assert!(!bad_dry_from.status.success());
+
+    let pf_out = f_mig
+        .cli(&[
+            "agent",
+            "delete",
+            mig_agent,
+            "--resolve",
+            "migrate-handoff-policy",
+            "--expected-incarnation",
+            &mig_inc_s,
+            "--deletion-id",
+            &mig_job.deletion_id,
+            "--from-policy-version",
+            "1",
+            "--dry-run",
             "--json",
         ])
         .output()
@@ -355,13 +409,13 @@ async fn cli_deletion_resources_and_policy_migration_contracts() -> Result<()> {
         String::from_utf8_lossy(&pf_out.stderr)
     );
     let pf_val: Value = serde_json::from_slice(&pf_out.stdout)?;
-    assert_eq!(pf_val["preflight"]["eligible"], true);
+    assert_eq!(pf_val["preflight"]["eligible"], true, "{pf_val}");
     let token = pf_val["preflight"]["confirmation_token"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    let commit_out = f
+    let commit_out = f_mig
         .cli(&[
             "agent",
             "delete",
@@ -392,6 +446,20 @@ async fn cli_deletion_resources_and_policy_migration_contracts() -> Result<()> {
         commit_val["job"]["policy_migration"]["to_policy_version"],
         2
     );
+
+    // Spawning the coordinator after migration completes the migrated job cleanly under v2.
+    f_mig.host.spawn_daemon_deletion_coordinator();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Ok((_, Some(j))) = f_mig.host.operator_agent_deletion_status(mig_agent) {
+                if j.status == AgentDeletionStatus::Completed {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
 
     Ok(())
 }
