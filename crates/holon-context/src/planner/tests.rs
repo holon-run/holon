@@ -244,3 +244,47 @@ fn reprojection_updates_recent_turn_allocation_evidence() {
         decision.allocated_estimated_tokens
     );
 }
+
+#[test]
+fn compact_fallback_is_invoked_only_when_full_exceeds_remaining_budget() {
+    let candidate = ContextCandidate::new(
+        prompt_section("recent_turns", &"turn history entry ".repeat(120)),
+        None,
+        policy(false, RetentionPriority::High, DropTier::Late, 10),
+    );
+    let full_budget = estimate_section_tokens(&candidate.full);
+
+    let mut calls = 0usize;
+    let full_plan =
+        plan_context_with_compact_fallback(vec![candidate.clone()], full_budget, |_| {
+            calls += 1;
+            Some(prompt_section("recent_turns", "compact recent turns"))
+        })
+        .unwrap();
+    assert_eq!(calls, 0, "full fit must not render compact candidate");
+    assert_eq!(
+        full_plan.evidence.decisions[0].outcome,
+        ContextPlanOutcome::Full
+    );
+
+    let compact_section = prompt_section("recent_turns", "compact recent turns");
+    let compact_budget = estimate_section_tokens(&compact_section);
+    assert!(compact_budget < full_budget);
+    let compact_plan =
+        plan_context_with_compact_fallback(vec![candidate], compact_budget, |candidate_id| {
+            assert_eq!(candidate_id, "recent_turns");
+            calls += 1;
+            Some(compact_section.clone())
+        })
+        .unwrap();
+    assert_eq!(calls, 1, "tight budget must render compact candidate once");
+    assert_eq!(
+        compact_plan.evidence.decisions[0].outcome,
+        ContextPlanOutcome::Compact
+    );
+    assert_eq!(
+        compact_plan.evidence.decisions[0].reason,
+        ContextPlanReason::SelectedCompactForBudget
+    );
+    assert_eq!(compact_plan.sections[0].content, "compact recent turns");
+}

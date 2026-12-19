@@ -1,14 +1,12 @@
 //! Context management eligibility diagnostics for tool results.
 
 use crate::projection_eval::{HistorySelector, ProjectionDiagnostics, ProjectionOutcome};
-use holon_domain::model_values::ModelRouteRef;
 use holon_provider::provider::{
-    AgentProvider, ConversationMessage, ModelBlock, ProviderPromptCapability, ProviderTurnRequest,
-    ToolResultBlock,
+    AgentProvider, ConversationMessage, ModelBlock, ProviderTurnRequest, ToolResultBlock,
 };
 use serde_json::Value;
 
-const DEFAULT_WORK_ITEM_SCOPED_WINDOW_MESSAGES: usize = 64;
+pub const DEFAULT_WORK_ITEM_SCOPED_WINDOW_MESSAGES: usize = 64;
 const MAX_WORK_ITEM_SCOPED_WINDOW_MESSAGES: usize = 512;
 const WORK_ITEM_SCOPED_WINDOW_MESSAGES_ENV: &str = "HOLON_CONTEXT_WORK_ITEM_SCOPED_WINDOW_MESSAGES";
 
@@ -33,55 +31,6 @@ pub struct HistoryWindowMessages {
     pub source: HistoryWindowPolicySource,
 }
 
-pub fn projection_fallback_reason(
-    provider: &dyn AgentProvider,
-    selector: HistorySelector,
-) -> Option<&'static str> {
-    if selector == HistorySelector::RecentTurns {
-        return None;
-    }
-    let capabilities = provider.prompt_capabilities();
-    if capabilities.contains(&ProviderPromptCapability::FullRequestOnly)
-        || capabilities.contains(&ProviderPromptCapability::PromptCacheKey)
-        || capabilities.contains(&ProviderPromptCapability::PromptCacheBlocks)
-    {
-        None
-    } else {
-        Some("provider_projection_capability_unavailable")
-    }
-}
-
-pub fn configured_history_selector_with_lookup(
-    agent_id: &str,
-    model: &ModelRouteRef,
-    mut lookup: impl FnMut(&str) -> Option<String>,
-) -> HistorySelector {
-    let model_ref = format!(
-        "{}@{}/{}",
-        model.provider.as_str(),
-        model.endpoint.as_str(),
-        model.model
-    );
-    let keys = [
-        format!(
-            "HOLON_CONTEXT_HISTORY_SELECTOR_AGENT_{}",
-            selector_env_component(agent_id)
-        ),
-        format!(
-            "HOLON_CONTEXT_HISTORY_SELECTOR_MODEL_{}",
-            selector_env_component(&model_ref)
-        ),
-        format!(
-            "HOLON_CONTEXT_HISTORY_SELECTOR_PROVIDER_{}",
-            selector_env_component(model.provider.as_str())
-        ),
-        "HOLON_CONTEXT_HISTORY_SELECTOR".to_string(),
-    ];
-    keys.iter()
-        .find_map(|key| lookup(key).and_then(|value| parse_configured_history_selector(&value)))
-        .unwrap_or(HistorySelector::WorkItemScoped)
-}
-
 pub fn configured_work_item_scoped_window_messages_with_lookup(
     mut lookup: impl FnMut(&str) -> Option<String>,
 ) -> HistoryWindowMessages {
@@ -97,27 +46,6 @@ pub fn configured_work_item_scoped_window_messages_with_lookup(
             limit: DEFAULT_WORK_ITEM_SCOPED_WINDOW_MESSAGES,
             source: HistoryWindowPolicySource::Default,
         },
-    }
-}
-
-fn selector_env_component(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn parse_configured_history_selector(value: &str) -> Option<HistorySelector> {
-    match value.trim() {
-        "work_item_scoped" => Some(HistorySelector::WorkItemScoped),
-        "recent_turns" => Some(HistorySelector::RecentTurns),
-        _ => None,
     }
 }
 

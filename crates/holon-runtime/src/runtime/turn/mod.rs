@@ -40,21 +40,13 @@ pub(super) use holon_context::turn_local_projection::{
 };
 
 pub(super) fn context_history_preparation(
-    agent_id: &str,
-    model: &ModelRouteRef,
+    _agent_id: &str,
+    _model: &ModelRouteRef,
 ) -> crate::context::ContextHistoryPreparation {
-    let selector = context_management::configured_history_selector(agent_id, model);
     let window = context_management::configured_work_item_scoped_window_messages();
     crate::context::ContextHistoryPreparation {
-        selector,
-        work_item_scoped_window: (selector
-            == crate::projection_eval::HistorySelector::WorkItemScoped)
-            .then_some(window.limit),
-        window_source: if selector == crate::projection_eval::HistorySelector::WorkItemScoped {
-            window.source.as_str()
-        } else {
-            "context_config"
-        },
+        work_item_scoped_window: window.limit,
+        window_source: window.source.as_str(),
     }
 }
 

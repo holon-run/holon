@@ -5210,7 +5210,10 @@ impl RuntimeHandle {
         brief.turn_index = source_turn_index;
         brief.turn_id = source_turn_id;
         brief.related_message_id = source_message_id;
-        brief.finalizes_assistant_round_id = source_assistant_round_id.clone();
+        super::operator_dispatch::bind_brief_to_assistant_round(
+            &mut brief,
+            source_assistant_round_id.as_deref(),
+        );
 
         let Some(completed) = self
             .finalize_open_work_item_completion_with_brief(
@@ -5339,7 +5342,10 @@ impl RuntimeHandle {
         brief.turn_index = source_turn_index;
         brief.turn_id = source_turn_id;
         brief.related_message_id = source_message_id;
-        brief.finalizes_assistant_round_id = source_assistant_round_id.clone();
+        super::operator_dispatch::bind_brief_to_assistant_round(
+            &mut brief,
+            source_assistant_round_id.as_deref(),
+        );
 
         let Some(prepared) = self
             .plan_work_item_completion_with_brief_mode(

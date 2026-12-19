@@ -3,13 +3,11 @@ use std::collections::BTreeMap;
 
 use holon_domain::{
     work_item_scheduling::{WorkItemCandidateClass, WorkItemSchedulingProjection},
-    BriefRecord, TodoItemState, ToolContextProjection, TranscriptEntry, TranscriptEntryKind,
-    WaitConditionRecord, WorkItemPlanArtifact, WorkItemRecord, WorkItemRefStatus,
+    TodoItemState, WaitConditionRecord, WorkItemPlanArtifact, WorkItemRecord, WorkItemRefStatus,
 };
 use holon_system::utf8::truncate_text;
 
 use super::bounded_inline;
-use crate::{history::assistant_round_text_preview, records::CapturedRecords};
 
 pub trait PlanArtifactLookup {
     fn plan(&self, id: &str) -> Option<&WorkItemPlanArtifact>;
@@ -165,58 +163,6 @@ fn work_item_plan_status_label(status: holon_domain::WorkItemPlanStatus) -> &'st
         holon_domain::WorkItemPlanStatus::Ready => "ready",
         holon_domain::WorkItemPlanStatus::NeedsInput => "needs_input",
     }
-}
-
-pub fn render_current_work_item_process_trace(
-    work_item: &WorkItemRecord,
-    briefs: CapturedRecords<'_, BriefRecord>,
-    tools: CapturedRecords<'_, ToolContextProjection>,
-    transcript: CapturedRecords<'_, TranscriptEntry>,
-) -> Option<String> {
-    let mut lines = vec!["Recent current WorkItem process trace:".to_string()];
-    let mut added = 0usize;
-    for brief in briefs
-        .iter()
-        .rev()
-        .filter(|brief| brief.agent_id == work_item.agent_id)
-        .filter(|brief| brief.work_item_id.as_deref() == Some(work_item.id.as_str()))
-        .take(3)
-    {
-        lines.push(format!(
-            "- brief:{:?} {}",
-            brief.kind,
-            truncate_text(&brief.text.replace('\n', " "), 180)
-        ));
-        added += 1;
-    }
-    for tool in tools
-        .iter()
-        .rev()
-        .filter(|tool| tool.agent_id == work_item.agent_id)
-        .filter(|tool| tool.work_item_id.as_deref() == Some(work_item.id.as_str()))
-        .take(4)
-    {
-        lines.push(format!(
-            "- tool:{} {}",
-            tool.tool_name,
-            truncate_text(&tool.summary.replace('\n', " "), 180)
-        ));
-        added += 1;
-    }
-    for entry in transcript
-        .iter()
-        .rev()
-        .filter(|entry| entry.agent_id == work_item.agent_id)
-        .filter(|entry| entry.kind == TranscriptEntryKind::AssistantRound)
-        .filter(|entry| entry.data["work_item_id"].as_str() == Some(work_item.id.as_str()))
-        .take(2)
-    {
-        if let Some(text) = assistant_round_text_preview(entry) {
-            lines.push(format!("- assistant_round: {}", truncate_text(&text, 180)));
-            added += 1;
-        }
-    }
-    (added > 0).then(|| lines.join("\n"))
 }
 
 pub fn render_work_item_candidates<'a>(

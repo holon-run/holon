@@ -10611,5 +10611,63 @@ fn rebase_completion_rejects_mismatched_agent_id() {
     assert!(result.is_err(), "mismatched agent id must be rejected");
 }
 
+#[tokio::test]
+async fn complete_work_item_completion_brief_binds_transcript_entry_content_source() {
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        Arc::new(StubProvider::new("unused")),
+        "default".into(),
+        context_config(),
+    )
+    .unwrap();
+    let work_item = runtime
+        .create_work_item(
+            "bind completion brief to transcript".into(),
+            None,
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    let WorkItemCompletionDispatch::Prepared(prepared) = runtime
+        .prepare_work_item_completion_with_report(
+            work_item.id.clone(),
+            WorkItemCompletionAuthority::Control,
+            "All acceptance criteria verified.".into(),
+            Vec::new(),
+            Some(1),
+            Some(1),
+            Some("turn-complete-1".into()),
+            Some("msg-complete-1".into()),
+            Some("transcript-round-1".into()),
+            Some("tool-complete-1".into()),
+            "same_assistant_round_preceding_text",
+            Vec::new(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected prepared completion dispatch");
+    };
+
+    assert_eq!(
+        prepared.brief.finalizes_assistant_round_id.as_deref(),
+        Some("transcript-round-1")
+    );
+    assert_eq!(
+        prepared.brief.content_source,
+        crate::types::BriefContentSource::TranscriptEntry {
+            entry_id: "transcript-round-1".into(),
+            relation: crate::types::BriefContentSourceRelation::Finalizes,
+        }
+    );
+}
+
 #[path = "work_result_phase_tests.rs"]
 mod work_result_phase_tests;

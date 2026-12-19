@@ -140,9 +140,11 @@ impl ContextSnapshot {
     pub(crate) fn skills(&self) -> &SkillsRuntimeView {
         self.data.skills.view()
     }
-    #[cfg(test)]
     pub(crate) fn history_policy(&self) -> ContextHistoryPreparation {
         self.data.history_policy
+    }
+    pub(crate) fn history_selection(&self) -> HistorySelectionMetadata {
+        self.data.history_selection
     }
     pub(crate) fn prepared_budget(&self) -> usize {
         self.data.config.prompt_budget_estimated_tokens
@@ -194,8 +196,8 @@ pub(super) struct ContextSnapshotData {
     pub continuation: Option<ContinuationResolution>,
     pub config: ContextConfig,
     pub history: Arc<HistorySnapshot>,
-    pub scoped_history: Option<PreparedScopedHistory>,
     pub history_policy: ContextHistoryPreparation,
+    pub history_selection: HistorySelectionMetadata,
     pub recovery_source: Option<ProviderRecoverySource>,
     pub continuation_anchor_messages: Vec<MessageEnvelope>,
     pub active_wait_conditions: Vec<WaitConditionRecord>,
@@ -408,13 +410,9 @@ pub(crate) struct PendingTaskResult {
     pub reply: Option<super::inputs::ContextHistoryMessage>,
 }
 
-pub(crate) use holon_context::history_reprojection::ContextHistoryPreparation;
-
-#[derive(Debug, Clone)]
-pub(super) struct PreparedScopedHistory {
-    pub window_limit: usize,
-    pub history: Arc<HistorySnapshot>,
-}
+pub(crate) use holon_context::history_reprojection::{
+    ContextHistoryPreparation, HistorySelectionMetadata,
+};
 
 /// Fully owned durable records. Contains no read capability, root/map or transaction.
 pub(crate) struct DurableContextInputs {
@@ -609,9 +607,8 @@ fn acquire_durable_context_inputs(
     admission: Option<ContextAdmissionPlan<'_>>,
 ) -> Result<DurableContextInputs> {
     anyhow::ensure!(
-        history_policy.selector != crate::projection_eval::HistorySelector::WorkItemScoped
-            || history_policy.work_item_scoped_window.is_some(),
-        "work-item history policy requires a frozen window before acquisition"
+        history_policy.work_item_scoped_window > 0,
+        "work-item history policy requires a positive frozen window before acquisition"
     );
     macro_rules! read {
         ($name:literal, $read:expr, $count:expr) => {
@@ -627,63 +624,6 @@ fn acquire_durable_context_inputs(
         } else {
             read!("anchor_messages", inputs.anchor_messages(), Vec::len)
         };
-    let mut briefs = read!(
-        "briefs",
-        inputs.history_briefs(config.recent_briefs),
-        Vec::len
-    );
-    let mut tools = read!(
-        "tools",
-        inputs.history_tools(config.recent_messages),
-        Vec::len
-    );
-    let mut turn_records = read!(
-        "turns",
-        inputs.history_turns(None, &current_message.id, config.recent_messages),
-        Vec::len
-    );
-    for source_turn in recovery_source
-        .iter()
-        .flat_map(|source| &source.source_turns)
-    {
-        if !turn_records
-            .iter()
-            .any(|record| record.turn_id == source_turn.turn_id)
-        {
-            turn_records.push(ContextHistoryTurn::copy_owned(source_turn)?);
-        }
-    }
-    let mut messages = Vec::new();
-    read!(
-        "history_references",
-        hydrate_recent_turn_references(
-            inputs,
-            &turn_records,
-            &mut messages,
-            &mut briefs,
-            &mut tools
-        ),
-        |_| 0
-    );
-    let mut transcript = read!(
-        "transcript",
-        inputs.history_transcript(config.recent_messages),
-        Vec::len
-    );
-    for source_turn in recovery_source
-        .iter()
-        .flat_map(|source| &source.source_turns)
-    {
-        for entry in read!(
-            "recovery_transcript",
-            inputs.history_transcript_for_turns(&[source_turn.turn_id.clone()]),
-            Vec::len
-        ) {
-            if !transcript.iter().any(|existing| existing == &entry) {
-                transcript.push(entry);
-            }
-        }
-    }
     let active_wait_conditions = read!("waits", inputs.active_waits(&agent.id), Vec::len)
         .into_iter()
         .filter(|condition| condition.work_item_id.is_some())
@@ -723,6 +663,16 @@ fn acquire_durable_context_inputs(
     } else {
         work_queue_projection.current.clone()
     };
+    let (history, history_selection) = acquire_selected_history(
+        inputs,
+        &agent,
+        current_message,
+        current_work_item.as_ref(),
+        config,
+        history_policy,
+        recovery_source.as_ref(),
+        &mut report,
+    )?;
     let all_active_tasks = read!("active_tasks", inputs.active_tasks(&agent.id), Vec::len);
     let active_task_count = all_active_tasks.len();
     // Canonical active_for_agent is newest-first; preserve its display slice.
@@ -736,11 +686,6 @@ fn acquire_durable_context_inputs(
         "completion_reports",
         latest_completion_report_by_work_item(inputs, &agent.id, &completion_work_item_ids),
         BTreeMap::len
-    );
-    let observations = read!(
-        "history_observations",
-        HistoryObservations::capture_inputs(inputs, &turn_records, &briefs, &messages),
-        |_| 0
     );
     let mut pending_task_results = read!(
         "pending_task_results",
@@ -801,30 +746,6 @@ fn acquire_durable_context_inputs(
     } else {
         inputs.current_input_projection(&agent.id, &current_message.id)?
     };
-    let history = Arc::new(HistorySnapshot {
-        turn_records,
-        messages,
-        briefs,
-        tools,
-        transcript,
-        observations,
-    });
-    let scoped_history = match (
-        history_policy.work_item_scoped_window,
-        current_work_item.as_ref(),
-    ) {
-        (Some(window), Some(work_item)) => Some(PreparedScopedHistory {
-            window_limit: window,
-            history: Arc::new(acquire_scoped_history(
-                inputs,
-                current_message,
-                work_item,
-                window,
-                recovery_source.as_ref(),
-            )?),
-        }),
-        _ => None,
-    };
     let data = ContextSnapshotData {
         agent,
         admission_planning: admission.is_some(),
@@ -834,8 +755,8 @@ fn acquire_durable_context_inputs(
         continuation: continuation.cloned(),
         config: config.clone(),
         history,
-        scoped_history,
         history_policy,
+        history_selection,
         recovery_source,
         continuation_anchor_messages,
         active_wait_conditions,
@@ -1046,17 +967,151 @@ fn acquire_operator_inputs(
     Ok(recovered)
 }
 
-fn acquire_scoped_history(
+fn is_pre_work_item_agent_turn(turn: &TurnRecord, agent_id: &str) -> bool {
+    match turn.effective_owner() {
+        crate::types::TurnOwner::AgentLifecycle {
+            agent_id: owner_agent,
+        } => owner_agent == agent_id,
+        crate::types::TurnOwner::Conversation { .. } => true,
+        crate::types::TurnOwner::WorkItem { .. } | crate::types::TurnOwner::Command => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_selected_history(
     inputs: &impl ContextInputs,
+    agent: &AgentState,
     current_message: &MessageEnvelope,
-    work_item: &WorkItemRecord,
-    window_limit: usize,
+    current_work_item: Option<&WorkItemRecord>,
+    config: &ContextConfig,
+    history_policy: ContextHistoryPreparation,
     recovery_source: Option<&ProviderRecoverySource>,
-) -> Result<HistorySnapshot> {
-    let owner = crate::types::TurnOwner::WorkItem {
-        work_item_id: work_item.id.clone(),
+    report: &mut ContextAcquisitionReport,
+) -> Result<(Arc<HistorySnapshot>, HistorySelectionMetadata)> {
+    macro_rules! read {
+        ($name:literal, $read:expr, $count:expr) => {
+            report.read($name, || $read, $count)?
+        };
+    }
+
+    if let Some(work_item) = current_work_item {
+        let owner = crate::types::TurnOwner::WorkItem {
+            work_item_id: work_item.id.clone(),
+        };
+        let window_limit = history_policy.work_item_scoped_window;
+        let mut turn_records = read!(
+            "turns",
+            inputs.history_turns(Some(&owner), &current_message.id, window_limit),
+            Vec::len
+        );
+        if !turn_records.is_empty() {
+            // Smooth 1-turn handoff right after WorkItem creation: when the
+            // active WorkItem has only its creation turn so far, include the
+            // immediately preceding agent-level discussion turn (turn_index - 1)
+            // without bleeding across other WorkItems.
+            let mut handoff_turn_id = None;
+            if turn_records.len() == 1 && turn_records[0].turn_index > 1 {
+                let target_turn_index = turn_records[0].turn_index - 1;
+                if let Some(predecessor) = read!(
+                    "handoff_turn",
+                    inputs.history_pre_work_item_handoff_turn(
+                        &current_message.id,
+                        target_turn_index,
+                        config.recent_messages,
+                    ),
+                    |v| usize::from(v.is_some())
+                ) {
+                    if predecessor.turn_id != turn_records[0].turn_id
+                        && predecessor.agent_id == agent.id
+                        && is_pre_work_item_agent_turn(&predecessor, &agent.id)
+                    {
+                        handoff_turn_id = Some(predecessor.turn_id.clone());
+                        turn_records.insert(0, predecessor);
+                    }
+                }
+            }
+            for source_turn in recovery_source
+                .into_iter()
+                .flat_map(|source| &source.source_turns)
+            {
+                if !turn_records
+                    .iter()
+                    .any(|record| record.turn_id == source_turn.turn_id)
+                {
+                    turn_records.push(ContextHistoryTurn::copy_owned(source_turn)?);
+                }
+            }
+            let (mut messages, mut briefs, mut tools) = (Vec::new(), Vec::new(), Vec::new());
+            read!(
+                "history_references",
+                hydrate_recent_turn_references(
+                    inputs,
+                    &turn_records,
+                    &mut messages,
+                    &mut briefs,
+                    &mut tools,
+                ),
+                |_| 0
+            );
+            let owned_turn_ids = turn_records
+                .iter()
+                .filter(|record| handoff_turn_id.as_deref() != Some(record.turn_id.as_str()))
+                .map(|record| record.turn_id.clone())
+                .collect::<Vec<_>>();
+            let mut transcript = read!(
+                "transcript",
+                inputs.history_transcript_for_turns(&owned_turn_ids),
+                Vec::len
+            );
+            if let Some(handoff_id) = handoff_turn_id.as_deref() {
+                for entry in read!(
+                    "handoff_transcript",
+                    inputs.history_transcript_for_handoff_turn(handoff_id, config.recent_messages),
+                    Vec::len
+                ) {
+                    if !transcript.iter().any(|existing| existing == &entry) {
+                        transcript.push(entry);
+                    }
+                }
+            }
+            let observations = read!(
+                "history_observations",
+                HistoryObservations::capture_inputs(inputs, &turn_records, &briefs, &messages),
+                |_| 0
+            );
+            let turns_loaded = turn_records.len();
+            return Ok((
+                Arc::new(HistorySnapshot {
+                    turn_records,
+                    messages,
+                    briefs,
+                    tools,
+                    transcript,
+                    observations,
+                }),
+                HistorySelectionMetadata {
+                    selector: crate::projection_eval::HistorySelector::WorkItemScoped,
+                    fallback_reason: None,
+                    outcome: crate::projection_eval::ProjectionOutcome::Projected,
+                    window_scope: "work_item_owner",
+                    window_limit,
+                    window_source: history_policy.window_source,
+                    turns_loaded,
+                },
+            ));
+        }
+    }
+
+    let fallback_reason = if current_work_item.is_some() {
+        "no_owned_turn_records"
+    } else {
+        "no_current_work_item"
     };
-    let mut turn_records = inputs.history_turns(Some(&owner), &current_message.id, window_limit)?;
+    let mut turn_records = read!(
+        "turns",
+        inputs.history_turns(None, &current_message.id, config.recent_messages),
+        Vec::len
+    );
     for source_turn in recovery_source
         .into_iter()
         .flat_map(|source| &source.source_turns)
@@ -1069,67 +1124,61 @@ fn acquire_scoped_history(
         }
     }
     let (mut messages, mut briefs, mut tools) = (Vec::new(), Vec::new(), Vec::new());
-    hydrate_recent_turn_references(
-        inputs,
-        &turn_records,
-        &mut messages,
-        &mut briefs,
-        &mut tools,
-    )?;
-    let ids = turn_records
-        .iter()
-        .map(|record| record.turn_id.clone())
-        .collect::<Vec<_>>();
-    let transcript = inputs.history_transcript_for_turns(&ids)?;
-    let observations =
-        HistoryObservations::capture_inputs(inputs, &turn_records, &briefs, &messages)?;
-    Ok(HistorySnapshot {
-        turn_records,
-        messages,
-        briefs,
-        tools,
-        transcript,
-        observations,
-    })
-}
-
-/// Legacy explicit I/O adapter retained for fixtures and old preview callers.
-/// The coherent runtime path prepares both windows in acquire_durable_context.
-#[cfg(test)]
-pub(crate) fn prepare_work_item_scoped_history(
-    storage: &AppStorage,
-    reprojection: &RecentTurnsReprojection,
-    window_limit: usize,
-) -> Result<RecentTurnsReprojection> {
-    let Some(work_item) = reprojection.current_work_item.as_ref() else {
-        return Ok(reprojection.clone());
-    };
-    if reprojection
-        .prepared_scoped
-        .as_ref()
-        .is_some_and(|scope| scope.window_limit == window_limit)
+    read!(
+        "history_references",
+        hydrate_recent_turn_references(
+            inputs,
+            &turn_records,
+            &mut messages,
+            &mut briefs,
+            &mut tools,
+        ),
+        |_| 0
+    );
+    let mut transcript = read!(
+        "transcript",
+        inputs.history_transcript(config.recent_messages),
+        Vec::len
+    );
+    for source_turn in recovery_source
+        .into_iter()
+        .flat_map(|source| &source.source_turns)
     {
-        return reprojection.select_scoped(window_limit);
+        for entry in read!(
+            "recovery_transcript",
+            inputs.history_transcript_for_turns(&[source_turn.turn_id.clone()]),
+            Vec::len
+        ) {
+            if !transcript.iter().any(|existing| existing == &entry) {
+                transcript.push(entry);
+            }
+        }
     }
-    let _timer = crate::diagnostics::attribution::CONTEXT_HISTORY_PREPARE.start();
-    let recovery = crate::runtime::provider_recovery::resolve_for_context(
-        storage,
-        &reprojection.current_message,
-    )?;
-    let history = Arc::new(acquire_scoped_history(
-        storage,
-        &reprojection.current_message,
-        work_item,
-        window_limit,
-        recovery.as_ref(),
-    )?);
-    let mut prepared = reprojection.clone();
-    prepared.prepared_scoped = Some(PreparedScopedHistory {
-        window_limit,
-        history,
-    });
-    prepared.snapshot_id = NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed);
-    prepared.select_scoped(window_limit)
+    let observations = read!(
+        "history_observations",
+        HistoryObservations::capture_inputs(inputs, &turn_records, &briefs, &messages),
+        |_| 0
+    );
+    let turns_loaded = turn_records.len();
+    Ok((
+        Arc::new(HistorySnapshot {
+            turn_records,
+            messages,
+            briefs,
+            tools,
+            transcript,
+            observations,
+        }),
+        HistorySelectionMetadata {
+            selector: crate::projection_eval::HistorySelector::RecentTurns,
+            fallback_reason: Some(fallback_reason),
+            outcome: crate::projection_eval::ProjectionOutcome::Fallback,
+            window_scope: "agent_recent",
+            window_limit: config.recent_messages,
+            window_source: "context_config",
+            turns_loaded,
+        },
+    ))
 }
 
 fn descriptors(
@@ -1159,11 +1208,6 @@ fn descriptors(
         .history
         .messages
         .iter()
-        .chain(
-            data.scoped_history
-                .iter()
-                .flat_map(|scope| scope.history.messages.iter()),
-        )
         .map(std::borrow::Borrow::<MessageEnvelope>::borrow)
         .chain(
             data.operator_inputs
@@ -1213,11 +1257,6 @@ fn descriptors(
         .history
         .turn_records
         .iter()
-        .chain(
-            data.scoped_history
-                .iter()
-                .flat_map(|scope| scope.history.turn_records.iter()),
-        )
         .chain(data.current_turn.iter())
     {
         let mut item = base(
@@ -1248,13 +1287,6 @@ fn descriptors(
         .briefs
         .iter()
         .map(std::borrow::Borrow::<BriefRecord>::borrow)
-        .chain(data.scoped_history.iter().flat_map(|scope| {
-            scope
-                .history
-                .briefs
-                .iter()
-                .map(std::borrow::Borrow::<BriefRecord>::borrow)
-        }))
         .chain(
             data.completion_reports
                 .values()
@@ -1276,11 +1308,7 @@ fn descriptors(
         item.body_locator = Some(item.reference.clone());
         out.insert(item.reference.clone(), item);
     }
-    for tool in data.history.tools.iter().chain(
-        data.scoped_history
-            .iter()
-            .flat_map(|scope| scope.history.tools.iter()),
-    ) {
+    for tool in data.history.tools.iter() {
         let mut item = base(
             format!("tool_execution:{}:output", tool.id),
             ContextSourceKind::ToolExecution,
@@ -1341,6 +1369,10 @@ fn descriptors(
 
 #[cfg(holon_lib_test_shard = "d")]
 #[cfg(test)]
+mod single_path_history_tests;
+
+#[cfg(holon_lib_test_shard = "d")]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{
@@ -1364,11 +1396,15 @@ mod tests {
         storage.append_transcript_entry(&source).unwrap();
         let mut brief =
             BriefRecord::new("default", BriefKind::Result, "short fallback", None, None);
+        brief.turn_id = Some("turn-brief-source".into());
         brief.content_source = BriefContentSource::TranscriptEntry {
             entry_id: source.id.clone(),
             relation: BriefContentSourceRelation::Finalizes,
         };
         storage.append_brief(&brief).unwrap();
+        let mut turn = TurnRecord::new("default", "turn-brief-source", 1);
+        turn.produced_brief_ids.push(brief.id.clone());
+        storage.append_turn(&turn).unwrap();
         let message = MessageEnvelope::new(
             "default",
             MessageKind::OperatorPrompt,
@@ -1383,7 +1419,7 @@ mod tests {
             },
         );
         let config = ContextConfig {
-            recent_messages: 0,
+            recent_messages: 1,
             recent_briefs: 1,
             ..Default::default()
         };
@@ -1695,8 +1731,7 @@ mod coherent_acquisition_tests {
             ..ContextConfig::default()
         };
         let history_policy = ContextHistoryPreparation {
-            selector: HistorySelector::WorkItemScoped,
-            work_item_scoped_window: Some(64),
+            work_item_scoped_window: 64,
             window_source: "env",
         };
         let execution = super::super::tests::execution_snapshot_for(&agent);
@@ -1730,18 +1765,19 @@ mod coherent_acquisition_tests {
             &resident,
         )
         .unwrap();
-        assert_eq!(durable.data.history.turn_records[0].turn_id, "turn-b");
+        assert_eq!(durable.data.history.turn_records.len(), 1);
+        assert_eq!(durable.data.history.turn_records[0].turn_id, "turn-a");
         assert_eq!(
-            durable
-                .data
-                .scoped_history
-                .as_ref()
-                .unwrap()
-                .history
-                .turn_records[0]
-                .turn_id,
-            "turn-a"
+            durable.data.history_selection.selector,
+            HistorySelector::WorkItemScoped
         );
+        assert_eq!(
+            durable.data.history_selection.window_scope,
+            "work_item_owner"
+        );
+        assert_eq!(durable.data.history_selection.window_limit, 64);
+        assert_eq!(durable.data.history_selection.window_source, "env");
+        assert_eq!(durable.data.history_selection.turns_loaded, 1);
         read.commit().unwrap();
         drop(connection);
         let resources = Resources {
@@ -1754,15 +1790,12 @@ mod coherent_acquisition_tests {
         let built =
             build_context_from_snapshot(&snapshot, config.prompt_budget_estimated_tokens).unwrap();
         let reprojection = built.recent_turns_reprojection.unwrap();
-        let scoped = reprojection.select_scoped(64).unwrap();
-        let scoped_render = reproject_recent_turns(&scoped, 64_000).unwrap().content;
+        let scoped_render = reproject_recent_turns(&reprojection, 64_000)
+            .unwrap()
+            .content;
         assert!(scoped_render.contains("owner-A-original-body"));
+        assert!(!scoped_render.contains("agent-tail-B-original-body"));
         assert!(!scoped_render.contains("late-A-must-not-enter-snapshot"));
-        let recent = scoped.select_recent();
-        let recent_render = reproject_recent_turns(&recent, 64_000).unwrap().content;
-        assert!(recent_render.contains("agent-tail-B-original-body"));
-        assert!(!recent_render.contains("late-A-must-not-enter-snapshot"));
-        assert_eq!(scoped.snapshot_id(), recent.snapshot_id());
         assert_eq!(snapshot.history_policy(), history_policy);
         assert_eq!(snapshot.resources().generation, 7);
         assert!(!snapshot.resources().digest.is_empty());
@@ -1774,7 +1807,6 @@ mod coherent_acquisition_tests {
             .content
             .contains("late-file-must-not-enter-snapshot")));
         assert_eq!(resources.calls.get(), calls);
-        assert!(scoped.select_scoped(128).is_err());
         let identity = crate::types::AgentIdentityView::from_record(
             &crate::types::AgentIdentityRecord::new(
                 "default",
@@ -1805,46 +1837,22 @@ mod coherent_acquisition_tests {
             Some(config.turn_projection_budget())
         );
         assert_eq!(prompt.frozen_recent_message_limit(), Some(1));
-        let selected_prompt = |outcome| match outcome {
-            crate::prompt::HistoryReprojectionOutcome::Adopted { prompt, .. }
-            | crate::prompt::HistoryReprojectionOutcome::IdenticalRenderNoop { prompt, .. } => {
-                prompt
-            }
-            _ => panic!("the fixture has both history windows"),
-        };
-        let scoped_prompt = selected_prompt(
-            prompt
-                .reproject_for_history_selector(64_000, &[], HistorySelector::WorkItemScoped, 64)
-                .unwrap(),
-        );
-        assert!(scoped_prompt
+        assert!(prompt
             .rendered_context_attachment
             .contains("owner-A-original-body"));
-        let recent_prompt = selected_prompt(
-            scoped_prompt
-                .reproject_for_history_selector(64_000, &[], HistorySelector::RecentTurns, 64)
-                .unwrap(),
-        );
-        assert!(recent_prompt
+        assert!(!prompt
             .rendered_context_attachment
             .contains("agent-tail-B-original-body"));
-        let evidence = recent_prompt
-            .projection_evidence
-            .get("recent_turns")
-            .unwrap();
+        let evidence = prompt.projection_evidence.get("recent_turns").unwrap();
         assert!(evidence
             .iter()
-            .any(|entry| entry.reference == "turn:turn-b"));
+            .any(|entry| entry.reference == "turn:turn-a"));
         assert!(!evidence
             .iter()
-            .any(|entry| entry.reference == "turn:turn-a"));
-        assert_eq!(
-            scoped_prompt.context_snapshot_id(),
-            recent_prompt.context_snapshot_id()
-        );
+            .any(|entry| entry.reference == "turn:turn-b"));
         let retry = [512, 128, 64, 16, 1]
             .into_iter()
-            .find_map(|budget| scoped_prompt.reproject_recent_turns(budget, &[]))
+            .find_map(|budget| prompt.reproject_recent_turns(budget, &[]))
             .expect("a smaller budget eventually changes the history attachment");
         let selected_retry = retry.recent_turns_reprojection.as_ref().unwrap();
         let frozen_retry = reproject_recent_turns(selected_retry, 64_000)
@@ -1853,12 +1861,9 @@ mod coherent_acquisition_tests {
         assert!(frozen_retry.contains("owner-A-original-body"));
         assert!(!frozen_retry.contains("agent-tail-B-original-body"));
         assert!(!frozen_retry.contains("late-A-must-not-enter-snapshot"));
-        assert_eq!(
-            retry.context_snapshot_id(),
-            scoped_prompt.context_snapshot_id()
-        );
+        assert_eq!(retry.context_snapshot_id(), prompt.context_snapshot_id());
         assert_eq!(resources.calls.get(), calls);
-        // A subsequent explicit acquisition, unlike a selector/budget retry,
+        // A subsequent explicit acquisition, unlike a budget retry,
         // sees the new evidence and remains the only place with SQL capability.
         let mut connection = db.connection().unwrap();
         let read = connection
@@ -1876,18 +1881,9 @@ mod coherent_acquisition_tests {
             &resident,
         )
         .unwrap();
-        assert_eq!(fresh.data.history.turn_records[0].turn_id, "turn-a-late");
-        assert_eq!(
-            fresh
-                .data
-                .scoped_history
-                .as_ref()
-                .unwrap()
-                .history
-                .turn_records
-                .len(),
-            2
-        );
+        assert_eq!(fresh.data.history.turn_records.len(), 2);
+        assert_eq!(fresh.data.history.turn_records[0].turn_id, "turn-a");
+        assert_eq!(fresh.data.history.turn_records[1].turn_id, "turn-a-late");
     }
 
     struct NoReads;
@@ -1996,8 +1992,7 @@ mod coherent_acquisition_tests {
             None,
             &config,
             ContextHistoryPreparation {
-                selector: HistorySelector::WorkItemScoped,
-                work_item_scoped_window: None,
+                work_item_scoped_window: 0,
                 window_source: "invalid",
             },
             &captured(&agent, config.recent_episode_candidates),
