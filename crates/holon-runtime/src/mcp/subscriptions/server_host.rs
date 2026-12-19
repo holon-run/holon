@@ -24,12 +24,13 @@
 //! - MCP tool session pooling (`crate::mcp::tools` / `McpSessionPool`).
 //! - Replayable GitHub `events/poll` coalescing (`replayable_stream.rs`).
 //! - Exclusive single-consumer event sources (`source_host.rs`, `#5554`).
-//! - Raw stdio framing or second-layer MCP multiplexing (owned by `uxc-mcp`,
-//!   `holon-run/uxc#517`).
+//! - Raw stdio framing or second-layer MCP multiplexing (owned by `uxc-mcp`).
 
 pub mod keys;
 pub mod uxc_adapter;
 
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod real_multiplex_tests;
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests;
 
@@ -69,14 +70,14 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uxc_mcp::{
-    EventDescriptor, EventItem, EventStreamMessage, ListEventsParams, ListEventsResult,
-    PollEventsParams, PollEventsResult, StreamEventsParams,
+    EventDescriptor, EventItem, EventStreamEndReason, EventStreamMessage, ListEventsParams,
+    ListEventsResult, PollEventsParams, PollEventsResult, StreamEventsParams,
 };
 
 const DEFAULT_STREAM_QUEUE_CAPACITY: usize = 64;
 
 /// Sanitized transport-level errors distinguishing shared connection failure
-/// from single-stream rejection or missing `uxc#517` multiplexing support.
+/// from single-stream rejection or expired resume cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EventTransportError {
     #[error("{summary}")]
@@ -92,11 +93,6 @@ pub enum EventTransportError {
     },
     #[error("{summary}")]
     CursorExpired { summary: String },
-    #[error(
-        "MCP multiplexed events/stream on one client requires holon-run/uxc#517 \
-         (integration blocked on upstream uxc-mcp support)"
-    )]
-    MultiplexingUnavailable,
 }
 
 /// Sanitized read error returned by [`EventStreamReader::next`].
@@ -174,12 +170,6 @@ pub trait MultiplexedEventConnection: Send + Sync {
         &self,
         params: StreamEventsParams,
     ) -> Result<Box<dyn EventStreamReader>, EventTransportError>;
-    /// Optional notification fired when a single-stream transport slot becomes
-    /// available again (or transitions to broken/closed). Defaults to pending
-    /// forever for multiplexed transports.
-    async fn wait_slot_available(&self) {
-        std::future::pending::<()>().await;
-    }
     async fn close(&self) -> Result<(), EventTransportError>;
 }
 
@@ -866,10 +856,6 @@ fn transport_error_summary(
             summary.clone(),
             Some(McpSubscriptionFailureKind::InvalidConfiguration),
         ),
-        EventTransportError::MultiplexingUnavailable => (
-            err.to_string(),
-            Some(McpSubscriptionFailureKind::InvalidConfiguration),
-        ),
     }
 }
 
@@ -943,14 +929,57 @@ fn spawn_bounded_stream_pump(
                 item = reader.next() => item,
             };
             match next {
+                Ok(Some(EventStreamMessage::Ended { reason })) => {
+                    let exit = match reason {
+                        EventStreamEndReason::Overflow => StreamExitReason::Overflow,
+                        EventStreamEndReason::Disconnected => StreamExitReason::ConnectionLost {
+                            summary: "MCP event stream disconnected".to_owned(),
+                            kind: None,
+                        },
+                        EventStreamEndReason::Rejected { code, data, .. } => {
+                            match uxc_adapter::map_stream_rejected(code, data.as_ref()) {
+                                StreamReadError::StreamFailed {
+                                    summary,
+                                    kind,
+                                    retryable,
+                                    cursor_expired,
+                                } => StreamExitReason::StreamFailed {
+                                    summary,
+                                    kind,
+                                    retryable,
+                                    cursor_expired,
+                                },
+                                StreamReadError::StreamOverflow => StreamExitReason::Overflow,
+                                StreamReadError::ConnectionLost { summary, kind } => {
+                                    StreamExitReason::ConnectionLost { summary, kind }
+                                }
+                            }
+                        }
+                        _ => StreamExitReason::Eof,
+                    };
+                    pump_state.set_exit(exit);
+                    let _ = reader.cancel().await;
+                    return;
+                }
                 Ok(Some(msg)) => {
                     let is_terminated = matches!(msg, EventStreamMessage::Terminated);
+                    let is_heartbeat = matches!(msg, EventStreamMessage::Heartbeat { .. });
                     match tx.try_send(msg) {
                         Ok(()) => {
                             if is_terminated {
                                 let _ = reader.cancel().await;
                                 return;
                             }
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) if is_terminated => {
+                            pump_state.set_exit(StreamExitReason::Eof);
+                            let _ = reader.cancel().await;
+                            return;
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) if is_heartbeat => {
+                            // Heartbeats are liveness hints; drop when the bounded
+                            // queue is full rather than overflowing the stream.
+                            continue;
                         }
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             pump_state.set_exit(StreamExitReason::Overflow);
@@ -1221,7 +1250,8 @@ pub(super) async fn run_hosted_stream_worker(
                 }
             }
 
-            let mut stream_params = StreamEventsParams::new(sub_cfg.event_name.clone());
+            let mut stream_params = StreamEventsParams::new(sub_cfg.event_name.clone())
+                .with_buffer_capacity(tuning.stream_queue_capacity.max(1));
             stream_params.arguments = sub_cfg.arguments.clone();
             stream_params.cursor = current.remote_checkpoint.clone();
 
@@ -1277,49 +1307,6 @@ pub(super) async fn run_hosted_stream_worker(
                     )
                     .await;
                     break 'instance_loop HostLoopAction::Stop;
-                }
-                Err(EventTransportError::MultiplexingUnavailable) => {
-                    let msg = EventTransportError::MultiplexingUnavailable.to_string();
-                    record_health_degraded(
-                        &host,
-                        &owner_agent_id,
-                        &binding_id,
-                        generation,
-                        &msg,
-                        None,
-                    )
-                    .await;
-                    let ttl_sleep = sleep_until_expiry(sub_cfg.expires_at);
-                    tokio::pin!(ttl_sleep);
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            break 'instance_loop HostLoopAction::Stop;
-                        }
-                        _ = connected.epoch_cancel.cancelled() => {
-                            continue 'instance_loop;
-                        }
-                        _ = &mut ttl_sleep => {
-                            retire_subscription(
-                                &host,
-                                &owner_agent_id,
-                                &binding_id,
-                                generation,
-                                Some(BindingStopReason::Expired),
-                                None,
-                            )
-                            .await;
-                            break 'instance_loop HostLoopAction::Stop;
-                        }
-                        _ = connected.conn.wait_slot_available() => {
-                            stream_backoff = tuning.initial_restart_backoff;
-                            continue 'instance_loop;
-                        }
-                        _ = tokio::time::sleep(stream_backoff) => {
-                            stream_backoff = (stream_backoff * 2).min(tuning.max_restart_backoff);
-                            continue 'instance_loop;
-                        }
-                    }
                 }
                 Err(EventTransportError::StreamRejected {
                     summary,
@@ -1538,37 +1525,38 @@ pub(super) async fn run_hosted_stream_worker(
                         }
                     }
                     Some(EventStreamMessage::Heartbeat { cursor }) => {
-                        if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
-                            saw_replay_cursor = true;
-                            match commit_mcp_items(
-                                &host,
-                                &owner_agent_id,
-                                &binding_id,
-                                generation,
-                                &sub_cfg,
-                                &transport_kind,
-                                &[],
-                                McpBatchProgress::Stream {
-                                    checkpoint: Some(cursor),
-                                    gap_detected: None,
-                                    activate_opening: !was_ever_active,
-                                    fence: Some(make_fence()),
-                                },
-                            )
-                            .await
-                            {
-                                Ok(_) => {
-                                    was_ever_active = true;
-                                    stream_backoff = tuning.initial_restart_backoff;
-                                }
-                                Err(CommitError::StopWorker) => {
-                                    break 'messages StreamLoopOutcome::Stop;
-                                }
-                                Err(CommitError::IdentityChanged) => {
-                                    break 'messages StreamLoopOutcome::Rebind;
-                                }
-                                Err(CommitError::Retryable) => {
-                                    break 'messages StreamLoopOutcome::RetryStream;
+                        if was_ever_active {
+                            if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
+                                saw_replay_cursor = true;
+                                match commit_mcp_items(
+                                    &host,
+                                    &owner_agent_id,
+                                    &binding_id,
+                                    generation,
+                                    &sub_cfg,
+                                    &transport_kind,
+                                    &[],
+                                    McpBatchProgress::Stream {
+                                        checkpoint: Some(cursor),
+                                        gap_detected: None,
+                                        activate_opening: false,
+                                        fence: Some(make_fence()),
+                                    },
+                                )
+                                .await
+                                {
+                                    Ok(_) => {
+                                        stream_backoff = tuning.initial_restart_backoff;
+                                    }
+                                    Err(CommitError::StopWorker) => {
+                                        break 'messages StreamLoopOutcome::Stop;
+                                    }
+                                    Err(CommitError::IdentityChanged) => {
+                                        break 'messages StreamLoopOutcome::Rebind;
+                                    }
+                                    Err(CommitError::Retryable) => {
+                                        break 'messages StreamLoopOutcome::RetryStream;
+                                    }
                                 }
                             }
                         }

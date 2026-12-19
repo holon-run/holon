@@ -236,16 +236,16 @@ fn unwrap_commit(result: Result<CommitOutcome, CommitError>, context: &str) -> C
 }
 
 async fn collect_stream_events(client: &mut McpClient, event_name: &str) -> Vec<EventItem> {
-    let mut handle = client
+    let mut stream = client
         .open_event_stream(StreamEventsParams::new(event_name))
         .await
         .expect("open push event stream");
     let mut received = Vec::new();
-    while let Some(message) = client.next_event_message(&mut handle).await {
+    while let Some(message) = stream.recv().await {
         match message {
             EventStreamMessage::Active { .. } => {}
             EventStreamMessage::Event(item) => received.push(item),
-            EventStreamMessage::Terminated => break,
+            EventStreamMessage::Terminated | EventStreamMessage::Ended { .. } => break,
             _ => {}
         }
     }
@@ -352,7 +352,7 @@ async fn poll_and_push_preserve_valid_business_keys_across_subscriptions_and_loo
     );
     assert_eq!(poll_replay.inserted, 0);
 
-    // Decode push events through real uxc-mcp `open_event_stream` / `next_event_message` and commit.
+    // Decode push events through real uxc-mcp `open_event_stream` / `EventStream::recv` and commit.
     let mut stream_client = connect_client(&url).await;
     let stream_items = collect_stream_events(&mut stream_client, "github.pr.activity").await;
     assert_eq!(stream_items.len(), 1);
