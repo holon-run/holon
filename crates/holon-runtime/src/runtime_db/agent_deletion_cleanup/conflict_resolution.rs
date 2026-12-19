@@ -395,10 +395,24 @@ impl RuntimeHost {
                     .workspace_conflict
                     .as_ref()
                     .is_some_and(|c| c.conflict_type == "workspace_occupancy_conflict");
+            let is_reverify_drift_repark_class = current_job.failure_kind
+                == Some(AgentDeletionFailureKind::TerminalInvariant)
+                && current_job.required_input
+                    == Some(AgentDeletionRequiredInput::OwnershipResolution)
+                && current_job
+                    .workspace_conflict
+                    .as_ref()
+                    .is_some_and(|c| c.conflict_type == "workspace_reverify_evidence_changed")
+                && current_job
+                    .workspace_reverify
+                    .as_ref()
+                    .is_some_and(|r| r.invalidated_at.is_some() && r.incarnation == incarnation);
 
             ensure!(
-                is_legacy_retry_exhausted_class || is_marked_occupancy_conflict_class,
-                "job {} is not eligible for reverify_workspace (requires Workspace needs_attention in legacy RetryBudgetExhausted/AbandonDecision occupancy class or TerminalInvariant/OwnershipResolution workspace_occupancy_conflict class); \
+                is_legacy_retry_exhausted_class
+                    || is_marked_occupancy_conflict_class
+                    || is_reverify_drift_repark_class,
+                "job {} is not eligible for reverify_workspace (requires Workspace needs_attention in legacy RetryBudgetExhausted/AbandonDecision occupancy class, TerminalInvariant/OwnershipResolution workspace_occupancy_conflict class, or an invalidated workspace_reverify_evidence_changed re-park); \
                  use the matching recovery action for worktree or root-registration stops",
                 current_job.deletion_id
             );

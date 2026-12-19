@@ -375,7 +375,10 @@ Historical releases wrote `workspace_occupancies.released_at` with
      existing job without duplicate side effects; mismatched job/incarnation,
      missing evidence, or other conflicts return `409` leaving state unchanged;
      evidence drift before worker execution invalidates the receipt and safely
-     re-parks the job in `needs_attention / terminal_invariant / ownership_resolution`.
+     re-parks the job in `needs_attention / terminal_invariant / ownership_resolution`
+     (`workspace_reverify_evidence_changed`), after which the operator may
+     inspect the drifted evidence read-only and re-submit `reverify_workspace`
+     to run full preflight and legacy reconstruction again against a fresh digest.
 
 #### Post-Upgrade Per-Job Inspection, Re-Verification, and Verification Steps
 

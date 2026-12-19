@@ -927,11 +927,13 @@ pub(crate) fn transfer(db: &RuntimeDb, job: &AgentDeletionJob) -> Result<Handoff
                         conflict_type: "workspace_reverify_evidence_changed".into(),
                         execution_root_id: None,
                         payload_execution_root_id: None,
-                        next_step: next_step_for_unresolvable_conflict(
-                            agent,
-                            incarnation,
-                            &job.deletion_id,
-                            None,
+                        next_step: format!(
+                            "inspect drifted workspace evidence for job {} (agent {agent}, incarnation {incarnation}) read-only \
+                             (`holon agent deletions --deletion-id {}`, `holon agent status {agent}`, `holon workspace reconcile`); \
+                             once verified, re-submit: holon agent delete {agent} --resolve reverify-workspace \
+                             --expected-incarnation {incarnation} --deletion-id {} — \
+                             do not edit the database directly, abandon as a fix, or force-delete to bypass",
+                            job.deletion_id, job.deletion_id, job.deletion_id
                         ),
                     },
                 ));

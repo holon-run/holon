@@ -1367,5 +1367,98 @@ async fn reverify_workspace_rejects_bad_scope_missing_evidence_other_conflicts_a
     // Active occupancy was NOT released because handoff rolled back completely!
     assert!(raw_occupancy_released_col(db, "occ-drifted-active").is_none());
 
+    // After inspecting the drifted evidence, operator can re-submit reverify_workspace
+    // on the invalidated workspace_reverify_evidence_changed re-park: it re-runs full
+    // preflight + legacy reconstruction, issues a fresh receipt without resetting
+    // attempts, and completes the original deletion_id cleanly!
+    let old_digest = receipt.evidence_sha256.clone();
+    let (_, re_pending, _) = host
+        .resolve_agent_deletion(
+            "drift-agent",
+            AgentDeletionResolution::ReverifyWorkspace {
+                incarnation: id_drift.incarnation,
+                deletion_id: "del-drift".into(),
+            },
+            "operator",
+        )
+        .await
+        .unwrap();
+    assert_eq!(re_pending.status, AgentDeletionStatus::Pending);
+    assert_eq!(re_pending.phase, AgentDeletionPhase::Workspace);
+    assert_eq!(
+        re_pending.attempts, reparked.attempts,
+        "re-submitting after drift must not reset attempts"
+    );
+    let fresh_receipt = re_pending.workspace_reverify.as_ref().unwrap();
+    assert!(fresh_receipt.invalidated_at.is_none());
+    assert!(fresh_receipt.consumed_at.is_none());
+    assert_ne!(fresh_receipt.evidence_sha256, old_digest);
+    host.execute_deletion_job(re_pending).await.unwrap();
+    let (done_id, done_job) = host.operator_agent_deletion_status("drift-agent").unwrap();
+    let done_job = done_job.unwrap();
+    assert_eq!(done_id.status, AgentRegistryStatus::Deleted);
+    assert_eq!(done_job.deletion_id, "del-drift");
+    assert_eq!(done_job.status, AgentDeletionStatus::Completed);
+    assert!(done_job.workspace_reverify.unwrap().consumed_at.is_some());
+
+    // A spoofed workspace_reverify_evidence_changed job WITHOUT an invalidated receipt
+    // for the same incarnation must still be rejected with 409!
+    let (id_spoof, job_spoof) = seed_deleting_agent_home_job(
+        &host,
+        "spoof-drift-agent",
+        "del-spoof-drift",
+        parse_utc("2026-12-18T19:00:00.000Z"),
+        parse_utc("2026-12-18T20:00:00.000Z"),
+        AgentDeletionStatus::NeedsAttention,
+        1,
+        Some(AgentDeletionFailureKind::TerminalInvariant),
+        Some(AgentDeletionRequiredInput::OwnershipResolution),
+        Some("spoofed drift".into()),
+        Some(WorkspaceConflictDiagnostic {
+            conflict_type: "workspace_reverify_evidence_changed".into(),
+            execution_root_id: None,
+            payload_execution_root_id: None,
+            next_step: "inspect".into(),
+        }),
+    )
+    .await;
+    insert_raw_occupancy(
+        db,
+        "occ-spoof-legacy",
+        "canonical_root:agent_home:spoof-drift-agent",
+        "agent_home:spoof-drift-agent",
+        "spoof-drift-agent",
+        "2026-12-18T19:10:00.000Z",
+        Some(&drift_released.to_rfc3339()),
+        &WorkspaceOccupancyRecord {
+            occupancy_id: "occ-spoof-legacy".into(),
+            execution_root_id: "canonical_root:agent_home:spoof-drift-agent".into(),
+            workspace_id: "agent_home:spoof-drift-agent".into(),
+            holder_agent_id: "spoof-drift-agent".into(),
+            access_mode: WorkspaceAccessMode::ExclusiveWrite,
+            acquired_at: parse_utc("2026-12-18T19:10:00.000Z"),
+            released_at: Some(drift_released),
+        },
+    );
+    assert!(matches!(
+        host.resolve_agent_deletion(
+            "spoof-drift-agent",
+            AgentDeletionResolution::ReverifyWorkspace {
+                incarnation: id_spoof.incarnation,
+                deletion_id: "del-spoof-drift".into(),
+            },
+            "operator",
+        )
+        .await,
+        Err(PublicAgentError::DeleteForbidden { .. })
+    ));
+    assert_eq!(
+        db.agent_deletions()
+            .latest_for_agent("spoof-drift-agent")
+            .unwrap()
+            .unwrap(),
+        job_spoof
+    );
+
     host.shutdown().await.unwrap();
 }
