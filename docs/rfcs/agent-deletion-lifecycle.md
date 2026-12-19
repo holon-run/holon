@@ -881,13 +881,19 @@ relying on logs.
     re-checking original ownership, registration hash, active same-path
     registrations, checkout generation, live holders, and worktree cleanliness.
     Evidence changes reject stale operations; concurrent duplicates take effect
-    at most once; when `git worktree remove` returns an unknown or failed
-    outcome after `intent_at` is committed, the worker verifies disk + fresh
-    Git absence first and settles to `removed` only if double-absent is
-    confirmed—otherwise it settles to non-retryable `retained`
-    (`removal_unconfirmed`) without blindly replaying removal. See the
-    [registry](workspace-execution-root-registry.md) for the physical removal
-    boundary.
+    at most once; when `git worktree remove` fails or returns an unknown outcome
+    after `intent_at` is committed, the worker verifies disk + fresh Git
+    absence first and settles to `removed` if double-absent is confirmed. If
+    `git worktree remove` synchronously exited non-zero and post-failure
+    verification proves the original registered checkout generation, unlocked
+    state, and clean working tree remain intact (an explicit non-destructive Git
+    refusal), the worker atomically clears `intent_at` on the owned attempt and
+    settles to retryable `retained` (`git_failed`); otherwise (process timeout
+    or error, partial mutation, pre-existing intent recovery, or exit 0 without
+    confirmed double-absence) it preserves `intent_at` and settles to
+    non-retryable `retained` (`removal_unconfirmed`) without blindly replaying
+    removal. See the [registry](workspace-execution-root-registry.md) for the
+    physical removal boundary.
 
 #### Explicit policy migration for paused pre-handoff jobs (`policy_version 1 -> 2`)
 

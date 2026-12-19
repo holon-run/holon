@@ -1396,3 +1396,231 @@ async fn policy_migration_preserves_legacy_default_audits_success_and_rejects_in
     host.shutdown().await?;
     Ok(())
 }
+
+fn synthetic_git_output(exit_code: i32, stderr: &str) -> std::process::Output {
+    #[cfg(unix)]
+    let status = {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(exit_code << 8)
+    };
+    #[cfg(windows)]
+    let status = {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(exit_code as u32)
+    };
+    std::process::Output {
+        status,
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn worktree_remove_outcomes_distinguish_intact_refusal_from_unconfirmed_removal() -> Result<()>
+{
+    use crate::deletion::resources::install_worktree_remove_test_hook;
+
+    let (_home, host) = test_host();
+    let db = host.runtime_db();
+    let dir = tempdir()?;
+    let repo = init_temp_git_repo(dir.path());
+    fs::write(repo.join("tracked.txt"), "keep")?;
+    git_in(&repo, &["add", "tracked.txt"]);
+    git_in(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "seed tracked artifact",
+        ],
+    );
+
+    let child = retained_cleanup_fixture(&host, "remove-outcomes-5602");
+    let make_root = |id: &str, branch: &str| -> Result<(PathBuf, ExecutionRootEntry)> {
+        let wt = dir.path().join(branch);
+        git_in(
+            &repo,
+            &["worktree", "add", "-b", branch, wt.to_str().unwrap()],
+        );
+        let mut root = register_deletion_worktree_fixture(&host, &child, &repo, &wt);
+        root.execution_root_id = id.to_owned();
+        db.execution_root_entries().upsert(&root)?;
+        Ok((wt, root))
+    };
+
+    let (intact_wt, intact_root) = make_root("er-intact-refusal", "wt-intact-refusal")?;
+    let (exit0_wt, exit0_root) = make_root("er-exit0-unremoved", "wt-exit0-unremoved")?;
+    let (partial_wt, partial_root) = make_root("er-partial-mutation", "wt-partial-mutation")?;
+    let (timeout_wt, timeout_root) = make_root("er-timeout-unknown", "wt-timeout-unknown")?;
+    let (removed_err_wt, removed_err_root) =
+        make_root("er-nonzero-after-remove", "wt-nonzero-after-remove")?;
+
+    let _g_intact =
+        install_worktree_remove_test_hook(intact_root.filesystem_path.clone(), |_anchor, _path| {
+            Ok(synthetic_git_output(
+                128,
+                "fatal: working trees containing submodules cannot be moved or removed\n",
+            ))
+        });
+    let _g_exit0 =
+        install_worktree_remove_test_hook(exit0_root.filesystem_path.clone(), |_anchor, _path| {
+            // Simulate `git worktree remove` returning exit 0 without actually
+            // removing the directory or Git worktree administrative metadata.
+            Ok(synthetic_git_output(0, ""))
+        });
+    let partial_tracked = partial_wt.join("tracked.txt");
+    let _g_partial = install_worktree_remove_test_hook(
+        partial_root.filesystem_path.clone(),
+        move |_anchor, _path| {
+            // Partial removal mutates the checkout before exiting non-zero.
+            fs::remove_file(&partial_tracked)?;
+            Ok(synthetic_git_output(1, "fatal: failed mid-removal\n"))
+        },
+    );
+    let _g_timeout = install_worktree_remove_test_hook(
+        timeout_root.filesystem_path.clone(),
+        |_anchor, _path| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+    );
+    let _g_removed_err = install_worktree_remove_test_hook(
+        removed_err_root.filesystem_path.clone(),
+        |anchor, path| {
+            let real = crate::runtime::worktree_evidence::run_git(
+                anchor,
+                &["worktree", "remove", "--", path],
+            )?;
+            assert!(real.status.success());
+            Ok(synthetic_git_output(1, "error after removal completed\n"))
+        },
+    );
+
+    let (_, job, _) = host
+        .begin_public_agent_deletion(&child.agent_id, false, "operator")
+        .await?;
+    let deletion_id = job.deletion_id.clone();
+    host.execute_deletion_job(job).await?;
+
+    let settled = wait_for_settled_resources(&host, &deletion_id, child.incarnation, 5).await;
+    let by_root: std::collections::BTreeMap<_, _> = settled
+        .iter()
+        .map(|r| (r.execution_root_id.as_str(), r))
+        .collect();
+
+    let intent_is_set = |root_id: &str| -> Result<bool> {
+        db.with_read(|conn| {
+            Ok(conn.query_row(
+                "SELECT intent_at IS NOT NULL FROM deletion_resources
+                 WHERE deletion_id = ?1 AND incarnation = ?2 AND execution_root_id = ?3",
+                rusqlite::params![deletion_id, child.incarnation, root_id],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+    };
+
+    // 1. Synchronous refusal with verified intact checkout settles as retryable
+    //    `git_failed` and rolls back `intent_at`.
+    let intact = by_root["er-intact-refusal"];
+    assert_eq!(intact.status, "retained");
+    assert_eq!(intact.reason.as_deref(), Some("git_failed"));
+    assert_eq!(
+        intact.evidence_basis.as_deref(),
+        Some("git_removal_refused_checkout_verified_intact")
+    );
+    assert!(intact.retryable);
+    assert!(intact.disposal_allowed);
+    assert!(!intent_is_set("er-intact-refusal")?);
+    assert_eq!(fs::read_to_string(intact_wt.join("tracked.txt"))?, "keep");
+
+    // 2. Exit 0 without double-absence settles as non-retryable `removal_unconfirmed`
+    //    and keeps `intent_at` fenced.
+    let exit0 = by_root["er-exit0-unremoved"];
+    assert_eq!(exit0.status, "retained");
+    assert_eq!(exit0.reason.as_deref(), Some("removal_unconfirmed"));
+    assert_eq!(
+        exit0.evidence_basis.as_deref(),
+        Some("git_removal_outcome_unconfirmed_manual_verification_required")
+    );
+    assert!(!exit0.retryable);
+    assert!(!exit0.disposal_allowed);
+    assert!(intent_is_set("er-exit0-unremoved")?);
+    assert_eq!(fs::read_to_string(exit0_wt.join("tracked.txt"))?, "keep");
+
+    // 3. Non-zero exit after partial checkout mutation fails post-refusal
+    //    cleanliness verification, keeps `intent_at`, and settles as `removal_unconfirmed`.
+    let partial = by_root["er-partial-mutation"];
+    assert_eq!(partial.status, "retained");
+    assert_eq!(partial.reason.as_deref(), Some("removal_unconfirmed"));
+    assert!(!partial.retryable);
+    assert!(!partial.disposal_allowed);
+    assert!(intent_is_set("er-partial-mutation")?);
+    assert!(partial_wt.exists());
+
+    // 4. Process timeout/error leaves outcome unknown, keeps `intent_at`, and
+    //    settles as non-retryable `removal_unconfirmed` even when files remain.
+    let timed_out = by_root["er-timeout-unknown"];
+    assert_eq!(timed_out.status, "retained");
+    assert_eq!(timed_out.reason.as_deref(), Some("removal_unconfirmed"));
+    assert!(!timed_out.retryable);
+    assert!(!timed_out.disposal_allowed);
+    assert!(intent_is_set("er-timeout-unknown")?);
+    assert_eq!(fs::read_to_string(timeout_wt.join("tracked.txt"))?, "keep");
+
+    // 5. Non-zero exit after actual double-absent removal reconciles to `removed`.
+    let removed_err = by_root["er-nonzero-after-remove"];
+    assert_eq!(removed_err.status, "removed");
+    assert_eq!(removed_err.reason, None);
+    assert!(!removed_err_wt.exists());
+    assert!(db
+        .execution_root_entries()
+        .get("er-nonzero-after-remove")?
+        .unwrap()
+        .removed_at
+        .is_some());
+
+    // All three `removal_unconfirmed` roots must reject explicit retry.
+    for unconfirmed_id in [
+        "er-exit0-unremoved",
+        "er-partial-mutation",
+        "er-timeout-unknown",
+    ] {
+        assert!(
+            !host.retry_deletion_resource(&holon_client::wire::RetryDeletionResource {
+                deletion_id: deletion_id.clone(),
+                incarnation: child.incarnation,
+                execution_root_id: unconfirmed_id.into(),
+                expected_version: by_root[unconfirmed_id].version,
+            })?,
+            "{unconfirmed_id} must reject retry when intent_at is fenced"
+        );
+    }
+
+    // Once the refusal condition is cleared (one-shot hook consumed), explicit
+    // operator retry on `er-intact-refusal` succeeds and archives the worktree.
+    assert!(
+        host.retry_deletion_resource(&holon_client::wire::RetryDeletionResource {
+            deletion_id: deletion_id.clone(),
+            incarnation: child.incarnation,
+            execution_root_id: "er-intact-refusal".into(),
+            expected_version: intact.version,
+        })?
+    );
+    let after_retry = wait_for_settled_resources(&host, &deletion_id, child.incarnation, 5).await;
+    let retried_intact = after_retry
+        .iter()
+        .find(|r| r.execution_root_id == "er-intact-refusal")
+        .unwrap();
+    assert_eq!(retried_intact.status, "removed");
+    assert!(!intact_wt.exists());
+    assert!(db
+        .execution_root_entries()
+        .get("er-intact-refusal")?
+        .unwrap()
+        .removed_at
+        .is_some());
+
+    host.shutdown().await?;
+    Ok(())
+}

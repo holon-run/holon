@@ -1033,6 +1033,13 @@ async fn both_deletion_policies_preserve_unsafe_worktrees() {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].status, "retained");
                 assert_eq!(rows[0].reason.as_deref(), Some(expected), "{case}");
+                assert_eq!(rows[0].retryable, case != "foreign", "{case}");
+                if case == "git-refusal" {
+                    assert_eq!(
+                        rows[0].evidence_basis.as_deref(),
+                        Some("git_removal_refused_checkout_verified_intact")
+                    );
+                }
                 assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "keep");
                 let saved = host.runtime_db().execution_root_entries()
                     .get(&root.execution_root_id).unwrap().unwrap().worktree.unwrap();

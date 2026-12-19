@@ -175,12 +175,18 @@ conditional updates and per-root exclusive `intent_at`, re-checking original
 ownership, registration hash, absence of sibling active registrations sharing
 the same `filesystem_path`, checkout generation, live holders, and worktree
 cleanliness before setting `intent_at` and again before invoking Git. If
-`git worktree remove` returns a timeout or error after `intent_at` is recorded,
-the worker verifies disk and fresh Git absence before settling and never
-blindly replays `git worktree remove` (nor does an explicit resource retry
-clear a previously recorded `intent_at`). A recreated agent with the same ID
-never inherits old-incarnation worktree registrations, authorizations, or
-occupancies.
+`git worktree remove` returns a timeout, process error, or non-zero status
+after `intent_at` is recorded, the worker verifies disk and fresh Git absence
+first (`removed` when double-absent holds); only when `git worktree remove`
+synchronously exited non-zero and post-failure verification proves the original
+registered checkout generation and clean working tree remain intact does the
+worker atomically roll back `intent_at` on that owned attempt and classify the
+refusal as retryable `git_failed`—any unknown, timed-out, partially mutated, or
+exit-0-without-double-absence outcome preserves `intent_at`, settles as
+`removal_unconfirmed`, and never blindly replays `git worktree remove` (nor
+does an explicit resource retry clear a previously recorded `intent_at`). A
+recreated agent with the same ID never inherits old-incarnation worktree
+registrations, authorizations, or occupancies.
 
 If the active worktree root itself is missing, the scheduler may switch the
 agent to its own AgentHome without requiring repository identity evidence.
