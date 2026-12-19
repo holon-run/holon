@@ -342,3 +342,75 @@ async fn workspace_resume_rechecks_before_consumption() {
         Some(stop.root)
     );
 }
+
+#[tokio::test]
+async fn workspace_resume_shares_released_at_validation_for_legacy_and_mismatched_values() {
+    let stop = Stop::new().await;
+    let db = stop.host.runtime_db();
+    let payload_released = stop.occupancy.released_at.expect("released occupancy");
+    let same_ms_diff_ns = if payload_released.timestamp_subsec_nanos() % 1_000_000 == 999_999 {
+        payload_released - chrono::Duration::nanoseconds(1)
+    } else {
+        payload_released + chrono::Duration::nanoseconds(1)
+    };
+
+    // 1) Same-ms different-ns legacy column, malformed timestamp, and single-sided NULL must reject!
+    for (bad_col, expected_err) in [
+        (
+            Some(same_ms_diff_ns.to_rfc3339()),
+            "inconsistent occupancy record",
+        ),
+        (
+            Some("not-a-timestamp".into()),
+            "inconsistent occupancy record",
+        ),
+        (None, "live projection, task or occupancy"),
+    ] {
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE workspace_occupancies SET released_at = ?1 WHERE occupancy_id = ?2",
+                rusqlite::params![bad_col, stop.occupancy.occupancy_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        stop.reject(stop.decision(), expected_err).await;
+    }
+
+    // Also test opposite single-sided NULL (payload.released_at = None, column = Some).
+    let mut null_payload_occ = stop.occupancy.clone();
+    null_payload_occ.released_at = None;
+    let null_payload_json = serde_json::to_string(&null_payload_occ).unwrap();
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE workspace_occupancies SET released_at = ?1, payload_json = ?2 WHERE occupancy_id = ?3",
+            rusqlite::params![
+                crate::runtime_db::repositories::timestamp(payload_released),
+                null_payload_json,
+                stop.occupancy.occupancy_id
+            ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    stop.reject(stop.decision(), "active occupancy").await;
+    // Restore payload_json before testing legacy full-precision UTC acceptance.
+    db.workspace_occupancies().upsert(&stop.occupancy).unwrap();
+
+    // 2) Legacy writer exact full-precision UTC (`to_rfc3339()`) for the exact same instant must succeed!
+    let legacy_col = payload_released.to_rfc3339();
+    assert!(legacy_col.ends_with("+00:00"));
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE workspace_occupancies SET released_at = ?1 WHERE occupancy_id = ?2",
+            rusqlite::params![legacy_col, stop.occupancy.occupancy_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let pending = stop.resume().await;
+    assert_eq!(pending.status, AgentDeletionStatus::Pending);
+    stop.host.execute_deletion_job(pending).await.unwrap();
+    let completed = stop.resume().await;
+    assert_eq!(completed.status, AgentDeletionStatus::Completed);
+}

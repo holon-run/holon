@@ -787,6 +787,13 @@ pub enum AgentDeletionResolution {
         deletion_id: String,
         execution_root_id: String,
     },
+    /// Explicitly re-verify a stopped Workspace occupancy conflict / legacy
+    /// occupancy timestamp false-positive on the original deletion job without
+    /// skipping phases, inventing a worktree, or resetting the retry budget (#5597).
+    ReverifyWorkspace {
+        incarnation: u64,
+        deletion_id: String,
+    },
     /// Retry an archive phase failure on the original deletion job without
     /// changing its sealed archive destination (#5575).
     RetryArchive {
@@ -893,6 +900,21 @@ pub struct RetainedConflictRootDecision {
     pub stopped_at: DateTime<Utc>,
     pub decided_at: DateTime<Utc>,
     pub evidence_sha256: String,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub invalidated_at: Option<DateTime<Utc>>,
+}
+
+/// Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+/// conflict / legacy `released_at` false-positive on the original deletion job
+/// (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+/// live evidence digest; never skips phases or resets the general retry budget.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct WorkspaceReverifyDecision {
+    pub incarnation: u64,
+    pub stopped_at: DateTime<Utc>,
+    pub decided_at: DateTime<Utc>,
+    pub evidence_sha256: String,
+    pub legacy_occupancy_ids: Vec<String>,
     pub consumed_at: Option<DateTime<Utc>>,
     pub invalidated_at: Option<DateTime<Utc>>,
 }
@@ -1106,6 +1128,8 @@ pub struct AgentDeletionJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_conflict_resolution: Option<RetainedConflictRootDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_reverify: Option<WorkspaceReverifyDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_delete_audit: Option<AgentForceDeleteAudit>,
 }
 
@@ -1147,6 +1171,8 @@ struct AgentDeletionJobSer<'a> {
     workspace_conflict: &'a Option<WorkspaceConflictDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_conflict_resolution: &'a Option<RetainedConflictRootDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_reverify: &'a Option<WorkspaceReverifyDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     force_delete_audit: &'a Option<AgentForceDeleteAudit>,
 }
@@ -1191,6 +1217,8 @@ struct AgentDeletionJobDe {
     #[serde(default)]
     workspace_conflict_resolution: Option<RetainedConflictRootDecision>,
     #[serde(default)]
+    workspace_reverify: Option<WorkspaceReverifyDecision>,
+    #[serde(default)]
     force_delete_audit: Option<AgentForceDeleteAudit>,
 }
 
@@ -1220,6 +1248,7 @@ impl Serialize for AgentDeletionJob {
             workspace_resume: &self.workspace_resume,
             workspace_conflict: &self.workspace_conflict,
             workspace_conflict_resolution: &self.workspace_conflict_resolution,
+            workspace_reverify: &self.workspace_reverify,
             force_delete_audit: &self.force_delete_audit,
         }
         .serialize(serializer)
@@ -1264,6 +1293,7 @@ impl<'de> Deserialize<'de> for AgentDeletionJob {
             workspace_resume: raw.workspace_resume,
             workspace_conflict: raw.workspace_conflict,
             workspace_conflict_resolution: raw.workspace_conflict_resolution,
+            workspace_reverify: raw.workspace_reverify,
             force_delete_audit: raw.force_delete_audit,
         })
     }

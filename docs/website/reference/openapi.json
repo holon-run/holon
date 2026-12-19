@@ -910,6 +910,58 @@
                       "object",
                       "null"
                     ]
+                  },
+                  "workspace_reverify": {
+                    "description": "Durable receipt for explicitly re-verifying a stopped Workspace occupancy\n conflict / legacy `released_at` false-positive on the original deletion job\n (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and\n live evidence digest; never skips phases or resets the general retry budget.",
+                    "properties": {
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "legacy_occupancy_ids": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256",
+                      "legacy_occupancy_ids"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -1563,6 +1615,58 @@
                     "stopped_at",
                     "decided_at",
                     "evidence_sha256"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "workspace_reverify": {
+                  "description": "Durable receipt for explicitly re-verifying a stopped Workspace occupancy\n conflict / legacy `released_at` false-positive on the original deletion job\n (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and\n live evidence digest; never skips phases or resets the general retry budget.",
+                  "properties": {
+                    "consumed_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "decided_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "evidence_sha256": {
+                      "type": "string"
+                    },
+                    "incarnation": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "invalidated_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "legacy_occupancy_ids": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "stopped_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "incarnation",
+                    "stopped_at",
+                    "decided_at",
+                    "evidence_sha256",
+                    "legacy_occupancy_ids"
                   ],
                   "type": [
                     "object",
@@ -2276,6 +2380,58 @@
                       "stopped_at",
                       "decided_at",
                       "evidence_sha256"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "workspace_reverify": {
+                    "description": "Durable receipt for explicitly re-verifying a stopped Workspace occupancy\n conflict / legacy `released_at` false-positive on the original deletion job\n (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and\n live evidence digest; never skips phases or resets the general retry budget.",
+                    "properties": {
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "legacy_occupancy_ids": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256",
+                      "legacy_occupancy_ids"
                     ],
                     "type": [
                       "object",
@@ -3040,6 +3196,58 @@
                   "object",
                   "null"
                 ]
+              },
+              "workspace_reverify": {
+                "description": "Durable receipt for explicitly re-verifying a stopped Workspace occupancy\n conflict / legacy `released_at` false-positive on the original deletion job\n (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and\n live evidence digest; never skips phases or resets the general retry budget.",
+                "properties": {
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "legacy_occupancy_ids": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "stopped_at",
+                  "decided_at",
+                  "evidence_sha256",
+                  "legacy_occupancy_ids"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -3640,6 +3848,58 @@
                   "stopped_at",
                   "decided_at",
                   "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "workspace_reverify": {
+                "description": "Durable receipt for explicitly re-verifying a stopped Workspace occupancy\n conflict / legacy `released_at` false-positive on the original deletion job\n (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and\n live evidence digest; never skips phases or resets the general retry budget.",
+                "properties": {
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "legacy_occupancy_ids": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "stopped_at",
+                  "decided_at",
+                  "evidence_sha256",
+                  "legacy_occupancy_ids"
                 ],
                 "type": [
                   "object",
@@ -4280,6 +4540,58 @@
                   "stopped_at",
                   "decided_at",
                   "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "workspace_reverify": {
+                "description": "Durable receipt for explicitly re-verifying a stopped Workspace occupancy\n conflict / legacy `released_at` false-positive on the original deletion job\n (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and\n live evidence digest; never skips phases or resets the general retry budget.",
+                "properties": {
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "legacy_occupancy_ids": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "stopped_at",
+                  "decided_at",
+                  "evidence_sha256",
+                  "legacy_occupancy_ids"
                 ],
                 "type": [
                   "object",
@@ -5524,6 +5836,58 @@
                   "stopped_at",
                   "decided_at",
                   "evidence_sha256"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "workspace_reverify": {
+                "description": "Durable receipt for explicitly re-verifying a stopped Workspace occupancy\n conflict / legacy `released_at` false-positive on the original deletion job\n (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and\n live evidence digest; never skips phases or resets the general retry budget.",
+                "properties": {
+                  "consumed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decided_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "evidence_sha256": {
+                    "type": "string"
+                  },
+                  "incarnation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "invalidated_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "legacy_occupancy_ids": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "stopped_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "incarnation",
+                  "stopped_at",
+                  "decided_at",
+                  "evidence_sha256",
+                  "legacy_occupancy_ids"
                 ],
                 "type": [
                   "object",
@@ -23357,6 +23721,58 @@
                       "object",
                       "null"
                     ]
+                  },
+                  "workspace_reverify": {
+                    "description": "Durable receipt for explicitly re-verifying a stopped Workspace occupancy\n conflict / legacy `released_at` false-positive on the original deletion job\n (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and\n live evidence digest; never skips phases or resets the general retry budget.",
+                    "properties": {
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "legacy_occupancy_ids": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256",
+                      "legacy_occupancy_ids"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -31015,6 +31431,58 @@
                       "object",
                       "null"
                     ]
+                  },
+                  "workspace_reverify": {
+                    "description": "Durable receipt for explicitly re-verifying a stopped Workspace occupancy\n conflict / legacy `released_at` false-positive on the original deletion job\n (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and\n live evidence digest; never skips phases or resets the general retry budget.",
+                    "properties": {
+                      "consumed_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "decided_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      },
+                      "evidence_sha256": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "invalidated_at": {
+                        "format": "date-time",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "legacy_occupancy_ids": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "stopped_at": {
+                        "format": "date-time",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "stopped_at",
+                      "decided_at",
+                      "evidence_sha256",
+                      "legacy_occupancy_ids"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -32264,6 +32732,33 @@
                 },
                 "required": [
                   "retain_conflicting_root"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Explicitly re-verify a stopped Workspace occupancy conflict / legacy\n occupancy timestamp false-positive on the original deletion job without\n skipping phases, inventing a worktree, or resetting the retry budget (#5597).",
+                "properties": {
+                  "reverify_workspace": {
+                    "properties": {
+                      "deletion_id": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "incarnation",
+                      "deletion_id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "reverify_workspace"
                 ],
                 "type": "object"
               },
@@ -45875,7 +46370,7 @@
     },
     "/api/control/agents/{agent_id}/deletion/resolve": {
       "post": {
-        "description": "Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Retry-archive retries a failed archive phase without changing the archive destination.",
+        "description": "Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Reverify-workspace re-verifies a stopped Workspace occupancy conflict or legacy released_at format false-positive on the original job against current evidence without skipping phases or resetting the retry budget. Retry-archive retries a failed archive phase without changing the archive destination.",
         "operationId": "resolveAgentDeletion",
         "parameters": [
           {

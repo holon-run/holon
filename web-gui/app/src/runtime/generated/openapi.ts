@@ -1540,7 +1540,7 @@ export interface paths {
         put?: never;
         /**
          * Resolve stopped agent deletion
-         * @description Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Retry-archive retries a failed archive phase without changing the archive destination.
+         * @description Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Reverify-workspace re-verifies a stopped Workspace occupancy conflict or legacy released_at format false-positive on the original job against current evidence without skipping phases or resetting the retry budget. Retry-archive retries a failed archive phase without changing the archive destination.
          */
         post: operations["resolveAgentDeletion"];
         delete?: never;
@@ -4481,6 +4481,26 @@ export interface components {
                         /** Format: date-time */
                         stopped_at: string;
                     } | null;
+                    /**
+                     * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                     *      conflict / legacy `released_at` false-positive on the original deletion job
+                     *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                     *      live evidence digest; never skips phases or resets the general retry budget.
+                     */
+                    workspace_reverify?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        legacy_occupancy_ids: string[];
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
                 } | null;
                 /** Format: uint64 */
                 expected_incarnation: number;
@@ -4673,6 +4693,26 @@ export interface components {
                     incarnation: number;
                     /** Format: date-time */
                     invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                 *      conflict / legacy `released_at` false-positive on the original deletion job
+                 *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                 *      live evidence digest; never skips phases or resets the general retry budget.
+                 */
+                workspace_reverify?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    legacy_occupancy_ids: string[];
                     /** Format: date-time */
                     stopped_at: string;
                 } | null;
@@ -4907,6 +4947,26 @@ export interface components {
                         /** Format: date-time */
                         stopped_at: string;
                     } | null;
+                    /**
+                     * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                     *      conflict / legacy `released_at` false-positive on the original deletion job
+                     *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                     *      live evidence digest; never skips phases or resets the general retry budget.
+                     */
+                    workspace_reverify?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        legacy_occupancy_ids: string[];
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
                 } | null;
                 /** @enum {string} */
                 phase: "fence" | "quiesce" | "ingress" | "scheduler" | "workspace" | "archive" | "index" | "home" | "finalize";
@@ -5136,6 +5196,26 @@ export interface components {
                     /** Format: date-time */
                     stopped_at: string;
                 } | null;
+                /**
+                 * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                 *      conflict / legacy `released_at` false-positive on the original deletion job
+                 *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                 *      live evidence digest; never skips phases or resets the general retry budget.
+                 */
+                workspace_reverify?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    legacy_occupancy_ids: string[];
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
             };
             ok: boolean;
         };
@@ -5325,6 +5405,26 @@ export interface components {
                     incarnation: number;
                     /** Format: date-time */
                     invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                 *      conflict / legacy `released_at` false-positive on the original deletion job
+                 *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                 *      live evidence digest; never skips phases or resets the general retry budget.
+                 */
+                workspace_reverify?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    legacy_occupancy_ids: string[];
                     /** Format: date-time */
                     stopped_at: string;
                 } | null;
@@ -5525,6 +5625,26 @@ export interface components {
                     incarnation: number;
                     /** Format: date-time */
                     invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                 *      conflict / legacy `released_at` false-positive on the original deletion job
+                 *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                 *      live evidence digest; never skips phases or resets the general retry budget.
+                 */
+                workspace_reverify?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    legacy_occupancy_ids: string[];
                     /** Format: date-time */
                     stopped_at: string;
                 } | null;
@@ -5878,6 +5998,26 @@ export interface components {
                     incarnation: number;
                     /** Format: date-time */
                     invalidated_at?: string | null;
+                    /** Format: date-time */
+                    stopped_at: string;
+                } | null;
+                /**
+                 * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                 *      conflict / legacy `released_at` false-positive on the original deletion job
+                 *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                 *      live evidence digest; never skips phases or resets the general retry budget.
+                 */
+                workspace_reverify?: {
+                    /** Format: date-time */
+                    consumed_at?: string | null;
+                    /** Format: date-time */
+                    decided_at: string;
+                    evidence_sha256: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                    /** Format: date-time */
+                    invalidated_at?: string | null;
+                    legacy_occupancy_ids: string[];
                     /** Format: date-time */
                     stopped_at: string;
                 } | null;
@@ -10898,6 +11038,26 @@ export interface components {
                         /** Format: date-time */
                         stopped_at: string;
                     } | null;
+                    /**
+                     * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                     *      conflict / legacy `released_at` false-positive on the original deletion job
+                     *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                     *      live evidence digest; never skips phases or resets the general retry budget.
+                     */
+                    workspace_reverify?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        legacy_occupancy_ids: string[];
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
                 } | null;
                 external_resources: {
                     dirty_worktree_policy: string;
@@ -13251,6 +13411,26 @@ export interface components {
                         /** Format: date-time */
                         stopped_at: string;
                     } | null;
+                    /**
+                     * @description Durable receipt for explicitly re-verifying a stopped Workspace occupancy
+                     *      conflict / legacy `released_at` false-positive on the original deletion job
+                     *      (#5597). Scoped strictly to this job, incarnation, stopped checkpoint, and
+                     *      live evidence digest; never skips phases or resets the general retry budget.
+                     */
+                    workspace_reverify?: {
+                        /** Format: date-time */
+                        consumed_at?: string | null;
+                        /** Format: date-time */
+                        decided_at: string;
+                        evidence_sha256: string;
+                        /** Format: uint64 */
+                        incarnation: number;
+                        /** Format: date-time */
+                        invalidated_at?: string | null;
+                        legacy_occupancy_ids: string[];
+                        /** Format: date-time */
+                        stopped_at: string;
+                    } | null;
                 } | null;
                 display_name: string;
                 /**
@@ -13632,6 +13812,12 @@ export interface components {
                 retain_conflicting_root: {
                     deletion_id: string;
                     execution_root_id: string;
+                    /** Format: uint64 */
+                    incarnation: number;
+                };
+            } | {
+                reverify_workspace: {
+                    deletion_id: string;
                     /** Format: uint64 */
                     incarnation: number;
                 };

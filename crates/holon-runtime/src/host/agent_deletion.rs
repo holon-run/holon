@@ -965,6 +965,7 @@ impl RuntimeHost {
                 resolution,
                 AgentDeletionResolution::ResumeWorkspace { .. }
                     | AgentDeletionResolution::RetainConflictingRoot { .. }
+                    | AgentDeletionResolution::ReverifyWorkspace { .. }
             ) && !self.deletion_runtime_absent(agent_id).await
             {
                 return Err(PublicAgentError::DeleteForbidden {
@@ -1007,6 +1008,10 @@ impl RuntimeHost {
                         &execution_root_id,
                         &operator,
                     ),
+                    AgentDeletionResolution::ReverifyWorkspace {
+                        incarnation,
+                        deletion_id,
+                    } => host.reverify_workspace(&identity, incarnation, &deletion_id, &operator),
                     AgentDeletionResolution::RetryArchive {
                         incarnation,
                         deletion_id,

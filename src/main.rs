@@ -9488,15 +9488,18 @@ async fn handle_agent_deletion_resolution(
         decision,
         DeletionResolveDecision::ResumeWorkspace
             | DeletionResolveDecision::RetainConflictingRoot
+            | DeletionResolveDecision::ReverifyWorkspace
             | DeletionResolveDecision::RetryArchive
     ) && deletion_id.is_some()
     {
         anyhow::bail!(
-            "--deletion-id requires --resolve resume-workspace, retain-conflicting-root, or retry-archive"
+            "--deletion-id requires --resolve resume-workspace, retain-conflicting-root, reverify-workspace, or retry-archive"
         );
     }
     let decision = match decision {
-        DeletionResolveDecision::Abandon | DeletionResolveDecision::RetryArchive
+        DeletionResolveDecision::Abandon
+        | DeletionResolveDecision::ReverifyWorkspace
+        | DeletionResolveDecision::RetryArchive
             if execution_root_id.is_some() =>
         {
             anyhow::bail!(
@@ -9521,6 +9524,10 @@ async fn handle_agent_deletion_resolution(
                 execution_root_id: execution_root_id.context("missing --execution-root-id")?,
             }
         }
+        DeletionResolveDecision::ReverifyWorkspace => AgentDeletionResolution::ReverifyWorkspace {
+            incarnation: expected_incarnation.context("missing --expected-incarnation")?,
+            deletion_id: deletion_id.context("missing --deletion-id")?,
+        },
         DeletionResolveDecision::RetryArchive => AgentDeletionResolution::RetryArchive {
             incarnation: expected_incarnation.context("missing --expected-incarnation")?,
             deletion_id: deletion_id.context("missing --deletion-id")?,
@@ -9532,6 +9539,8 @@ async fn handle_agent_deletion_resolution(
         decision,
         AgentDeletionResolution::RetainConflictingRoot { .. }
     );
+    let is_reverify_workspace =
+        matches!(decision, AgentDeletionResolution::ReverifyWorkspace { .. });
     let response = client.resolve_agent_deletion(agent_id, decision).await?;
     if json {
         return print_json(&serde_json::to_value(&response)?);
@@ -9546,6 +9555,13 @@ async fn handle_agent_deletion_resolution(
     if is_retain_conflict {
         eprintln!(
             "Retained-conflict resolution recorded for {} ({:?}); ambiguous registration, Git, and disk left untouched.",
+            response.job.deletion_id, response.job.status
+        );
+        return Ok(());
+    }
+    if is_reverify_workspace {
+        eprintln!(
+            "Workspace re-verification recorded for {} ({:?}); original job continues at Workspace without skipping phases or resetting retry budget.",
             response.job.deletion_id, response.job.status
         );
         return Ok(());
@@ -9633,7 +9649,20 @@ async fn handle_agent_deletions(
             );
             eprintln!("  next step: {}", conflict.next_step);
         } else if job.phase == AgentDeletionPhase::Workspace {
-            eprintln!("  preserve an unowned checkout and continue: holon agent delete {} --resolve quarantine-worktree --execution-root-id <id>", job.agent_id);
+            if job.failure_kind
+                == Some(holon::types::AgentDeletionFailureKind::RetryBudgetExhausted)
+                && job
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|err| err.contains("inconsistent workspace occupancy"))
+            {
+                eprintln!(
+                    "  re-verify legacy occupancy timestamp false-positive on original job: holon agent delete {} --resolve reverify-workspace --expected-incarnation <n> --deletion-id {}",
+                    job.agent_id, job.deletion_id
+                );
+            } else {
+                eprintln!("  preserve an unowned checkout and continue: holon agent delete {} --resolve quarantine-worktree --execution-root-id <id>", job.agent_id);
+            }
         } else if job.phase == AgentDeletionPhase::Archive && job.archive_path.is_some() {
             eprintln!(
                 "  retry archive: holon agent delete {} --resolve retry-archive --expected-incarnation <n> --deletion-id {}",

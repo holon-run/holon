@@ -270,6 +270,7 @@
           "quarantine-worktree",
           "resume-workspace",
           "retain-conflicting-root",
+          "reverify-workspace",
           "retry-archive"
         ],
         "required": false

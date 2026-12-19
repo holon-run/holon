@@ -17,7 +17,7 @@ use rusqlite::OptionalExtension;
 
 use super::evidence::{append_audit_event_ack_tx, upsert_agent_state_tx};
 use super::transitions::{AgentStateMutation, TransitionCommit};
-use crate::runtime_db::repositories::decode_workspace_occupancy_payload;
+use crate::runtime_db::repositories::{decode_workspace_occupancy_payload, timestamp};
 use crate::types::{AgentState, AuditEvent};
 
 pub(crate) struct ProjectionRecoveryCommand {
@@ -299,7 +299,7 @@ fn release_holder_occupancy_tx(
             "UPDATE workspace_occupancies
              SET released_at = ?1, payload_json = ?2
              WHERE occupancy_id = ?3 AND holder_agent_id = ?4 AND released_at IS NULL",
-            rusqlite::params![now.to_rfc3339(), updated, occupancy_id, agent_id],
+            rusqlite::params![timestamp(now), updated, occupancy_id, agent_id],
         )?;
         if changed == 1 {
             released.push(occupancy_id);
