@@ -1216,14 +1216,23 @@ impl RuntimeHost {
                     .deletion_phase_workspace(&job, AgentDeletionPolicy::from(job.mode))
                     .await
                 {
-                    Ok(Some(consumed_at)) => {
+                    Ok((conflict_consumed_at, reverify_consumed_at))
+                        if conflict_consumed_at.is_some() || reverify_consumed_at.is_some() =>
+                    {
                         let mut updated = job.clone();
-                        if let Some(receipt) = &mut updated.workspace_conflict_resolution {
-                            receipt.consumed_at = Some(consumed_at);
+                        if let Some(consumed_at) = conflict_consumed_at {
+                            if let Some(receipt) = &mut updated.workspace_conflict_resolution {
+                                receipt.consumed_at = Some(consumed_at);
+                            }
+                        }
+                        if let Some(consumed_at) = reverify_consumed_at {
+                            if let Some(receipt) = &mut updated.workspace_reverify {
+                                receipt.consumed_at = Some(consumed_at);
+                            }
                         }
                         Ok(Some(updated))
                     }
-                    Ok(None) => Ok(None),
+                    Ok(_) => Ok(None),
                     Err(err) => Err(err),
                 }
             } else if *phase == AgentDeletionPhase::Finalize {
@@ -1323,6 +1332,11 @@ impl RuntimeHost {
                                 .is_some())
                     {
                         if let Some(receipt) = &mut job.workspace_conflict_resolution {
+                            if receipt.consumed_at.is_none() && receipt.invalidated_at.is_none() {
+                                receipt.invalidated_at = Some(now);
+                            }
+                        }
+                        if let Some(receipt) = &mut job.workspace_reverify {
                             if receipt.consumed_at.is_none() && receipt.invalidated_at.is_none() {
                                 receipt.invalidated_at = Some(now);
                             }
@@ -2006,7 +2020,7 @@ impl RuntimeHost {
         &self,
         job: &AgentDeletionJob,
         policy: AgentDeletionPolicy,
-    ) -> Result<Option<chrono::DateTime<Utc>>> {
+    ) -> Result<(Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>)> {
         let agent_id = job.agent_id.as_str();
         if self.has_resource_policy(job)? {
             anyhow::ensure!(
@@ -2019,7 +2033,8 @@ impl RuntimeHost {
             )? {
                 crate::runtime_db::agent_deletion_cleanup::handoff::HandoffOutcome::Completed {
                     conflict_resolution_consumed_at,
-                } => return Ok(conflict_resolution_consumed_at),
+                    reverify_consumed_at,
+                } => return Ok((conflict_resolution_consumed_at, reverify_consumed_at)),
                 crate::runtime_db::agent_deletion_cleanup::handoff::HandoffOutcome::Unversioned => {
                     anyhow::bail!("missing deletion handoff");
                 }
@@ -2064,7 +2079,7 @@ impl RuntimeHost {
             self.process_relatable_worktree(agent_id, root, Some(job))
                 .await?;
         }
-        Ok(None)
+        Ok((None, None))
     }
 
     async fn deletion_phase_archive(&self, agent_id: &str, job: &AgentDeletionJob) -> Result<()> {
@@ -3607,6 +3622,7 @@ mod tests {
             workspace_resume: None,
             workspace_conflict: None,
             workspace_conflict_resolution: None,
+            workspace_reverify: None,
             force_delete_audit: None,
         }
     }

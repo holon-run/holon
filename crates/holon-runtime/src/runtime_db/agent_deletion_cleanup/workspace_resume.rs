@@ -133,13 +133,18 @@ fn evidence_tx(
         {
             continue;
         }
+        let col_released: Option<String> = row.get(6)?;
         ensure!(
             occ.occupancy_id == row.get::<_, String>(1)?
                 && occ.holder_agent_id == holder
                 && occ.execution_root_id == root_id
                 && occ.workspace_id == row.get::<_, String>(4)?
                 && timestamp(occ.acquired_at) == row.get::<_, String>(5)?
-                && occ.released_at.map(timestamp) == row.get::<_, Option<String>>(6)?,
+                && super::handoff::classify_occupancy_released_at(
+                    occ.released_at,
+                    col_released.as_deref(),
+                )
+                .is_consistent(),
             "inconsistent occupancy record"
         );
         ensure!(occ.released_at.is_some(), "active occupancy");

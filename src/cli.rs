@@ -455,6 +455,9 @@ pub enum DeletionResolveDecision {
     /// Isolate a conflicting root registration untouched without mutating Git/disk
     /// and release only proven stopped-target references so the original job continues.
     RetainConflictingRoot,
+    /// Re-verify a stopped Workspace occupancy conflict / legacy occupancy timestamp
+    /// false-positive on the original job without skipping phases or resetting budget.
+    ReverifyWorkspace,
     /// Retry a failed Archive phase on the original job without changing its destination.
     RetryArchive,
 }
@@ -2374,12 +2377,13 @@ pub enum AgentCommands {
         #[arg(long, requires = "force", conflicts_with = "archive")]
         no_archive: bool,
         /// Target incarnation for safe cleanup, --force delete (required in non-interactive
-        /// mode), or --resolve resume-workspace / retain-conflicting-root / retry-archive
+        /// mode), or --resolve resume-workspace / retain-conflicting-root / reverify-workspace / retry-archive
         #[arg(
             long,
             value_name = "N",
             required_if_eq("resolve", "resume-workspace"),
             required_if_eq("resolve", "retain-conflicting-root"),
+            required_if_eq("resolve", "reverify-workspace"),
             required_if_eq("resolve", "retry-archive")
         )]
         expected_incarnation: Option<u64>,
@@ -2398,12 +2402,13 @@ pub enum AgentCommands {
         /// Explicitly resolve a stopped deletion instead of starting a new one
         #[arg(long, value_enum, value_name = "DECISION")]
         resolve: Option<DeletionResolveDecision>,
-        /// Original deletion job for --resolve resume-workspace, retain-conflicting-root, or retry-archive.
+        /// Original deletion job for --resolve resume-workspace, retain-conflicting-root, reverify-workspace, or retry-archive.
         #[arg(
             long,
             requires = "resolve",
             required_if_eq("resolve", "resume-workspace"),
             required_if_eq("resolve", "retain-conflicting-root"),
+            required_if_eq("resolve", "reverify-workspace"),
             required_if_eq("resolve", "retry-archive")
         )]
         deletion_id: Option<String>,

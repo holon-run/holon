@@ -2275,6 +2275,7 @@ fn ensure_agent_deletion_inner_tx(
         workspace_resume: None,
         workspace_conflict: None,
         workspace_conflict_resolution: None,
+        workspace_reverify: None,
         force_delete_audit: None,
     };
     if identity.status == AgentRegistryStatus::Active {
