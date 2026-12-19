@@ -787,10 +787,11 @@ exclusive source. Persisted job modes remain compatible.
 Both policies reject symlinked homes, paths outside the runtime agents root
 and removal of a Home that would also discard a protected checkout.
 
-### External resource handoff (v1 → v2, #5602)
+### External resource handoff (v1)
 
 New deletion jobs, including cascaded and force-delete jobs, persist the
-current handoff policy version (`policy_version = 2`) and target incarnation
+current handoff policy version (`policy_version = 2`, extending the v1
+external resource handoff contract under #5602) and target incarnation
 at admission. Existing `policy_version = 1` jobs, unversioned legacy jobs, and
 historical cleanup repairs keep their original rules by default, including on
 replay and upgrade; upgrading never auto-unparks `needs_attention` jobs. Never
