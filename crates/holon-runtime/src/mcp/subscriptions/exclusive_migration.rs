@@ -13,9 +13,9 @@ use crate::{
     host::RuntimeHost,
     mcp::{
         credentials::build_connect_options, effective_exclusive_push_admission,
-        load_effective_mcp_config, save_persisted_exclusive_push_admission, ActiveWorker,
-        ExclusiveCollectionPath, McpHostError, McpSubscriptionSummary,
-        PersistedExclusiveSubscriptionMetadata, PersistedMcpSubscriptionConfig,
+        load_effective_mcp_config, ActiveWorker, ExclusiveCollectionPath, McpHostError,
+        McpSubscriptionSummary, PersistedExclusiveSubscriptionMetadata,
+        PersistedMcpSubscriptionConfig,
     },
 };
 use chrono::Utc;
@@ -561,26 +561,8 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
         .map_err(McpHostError::Storage)?
     };
 
-    // 2. All preflight checks succeeded! Now stop old Collect and confirm exit.
-    if !prepared.is_empty() {
-        if let Some(manager) = host.inner.mcp_host.exclusive.existing_manager() {
-            for raw_key in &prior_host_keys {
-                let parsed_key = parse_host_key_for_stop(raw_key)?;
-                manager
-                    .stop_host_confirmed(&parsed_key)
-                    .await
-                    .map_err(map_source_host_error)?;
-            }
-            let report = manager
-                .reload_connector(connector_id, false, Vec::new())
-                .await;
-            if let Some((_, err)) = report.failed.into_iter().next() {
-                return Err(map_source_host_error(err));
-            }
-        }
-    }
-
-    // Reconcile any previously unconfirmed Push stop whose supervisor has now exited.
+    //    (e) Reconcile & check any pre-existing StopUnconfirmed BEFORE stopping
+    //        old Collect (matches rollback preflight ordering).
     if host
         .inner
         .mcp_host
@@ -609,10 +591,56 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
         ));
     }
 
+    // 2. All preflight checks succeeded! Now stop old Collect and confirm exit.
+    if !prepared.is_empty() {
+        if let Some(manager) = host.inner.mcp_host.exclusive.existing_manager() {
+            for raw_key in &prior_host_keys {
+                let parsed_key = parse_host_key_for_stop(raw_key)?;
+                manager
+                    .stop_host_confirmed(&parsed_key)
+                    .await
+                    .map_err(map_source_host_error)?;
+            }
+            let report = manager
+                .reload_connector(connector_id, false, Vec::new())
+                .await;
+            if let Some((_, err)) = report.failed.into_iter().next() {
+                return Err(map_source_host_error(err));
+            }
+        }
+    }
+
+    // Re-check StopUnconfirmed after stop_host_confirmed in case stopping old
+    // Collect itself timed out or failed to confirm.
+    if host
+        .inner
+        .mcp_host
+        .exclusive_coordinator
+        .is_stop_unconfirmed(&verified.exclusive_host_key)
+    {
+        return Err(McpHostError::SourceConflict(
+            "previous exclusive collector stop is unconfirmed; refusing to start push".into(),
+        ));
+    }
+
+    // Re-check authoritative in-memory admission right before mutating DB so a
+    // concurrent operator revocation fails closed before any DB write.
+    let live_policy = effective_exclusive_push_admission(host);
+    let still_allowed = match source_kind {
+        ExclusivePushSourceKind::Telegram => live_policy.allows_telegram(),
+        ExclusivePushSourceKind::Feishu => live_policy.allows_feishu(),
+    };
+    if !still_allowed {
+        return Err(McpHostError::GrantDenied(format!(
+            "exclusive Push admission for {} was revoked during migration",
+            source_kind.trusted_provider_id()
+        )));
+    }
+
     // 3. Atomically persist ALL updated Push configs in ONE SQLite transaction,
     //    preserving binding_generation, inbox_entries, and pending deliveries;
-    //    only persist admission after DB commit succeeds so a failed migration
-    //    never expands persisted admission.
+    //    only persist admission after DB commit succeeds (serialized under
+    //    admission_lock against concurrent operator revocations).
     let mut migrated_bindings = Vec::with_capacity(prepared.len() + unstarted_push_targets.len());
     let mut to_start = Vec::new();
     if !prepared.is_empty() {
@@ -670,9 +698,10 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
         }
     }
 
-    // Persist verified admission policy to `$HOLON_HOME` after DB commit succeeds
-    // so migrated StandardPush bindings remain admitted across daemon restarts.
-    save_persisted_exclusive_push_admission(&host.config().home_dir, policy)?;
+    // Persist authoritative in-memory admission policy to `$HOLON_HOME` under
+    // `admission_lock` (fails closed if revoked concurrently; never overwrites
+    // a concurrent revocation with a stale preflight snapshot).
+    host.mcp_persist_exclusive_push_admission_if_allowed(source_kind)?;
 
     // Include any already-converted unstarted Push targets (idempotent re-entry).
     for (binding, sub_cfg) in unstarted_push_targets {
@@ -969,7 +998,8 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
         }
 
         // Validate previously-converted unattached legacy targets too, including
-        // strict exclusive_host_key identity match (idempotent re-entry).
+        // grant/delivery-mode compatibility and strict exclusive_host_key
+        // identity match (idempotent re-entry).
         for (binding, sub_cfg) in unattached_collect_targets {
             let descriptor = find_event_descriptor(&mut client, &sub_cfg.event_name).await?;
             let known_exclusive =
@@ -982,6 +1012,20 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                     sub_cfg.event_name
                 )));
             };
+            let resolved_grant = cfg.resolve_event_binding(
+                &binding.spec.owner_agent_id,
+                Some(connector_id),
+                &sub_cfg.event_name,
+                &sub_cfg.arguments,
+            )?;
+            let delivery_ok = descriptor_supports_mode(&descriptor.delivery, &sub_cfg.delivery_mode)
+                && resolved_grant.allows_delivery(&sub_cfg.delivery_mode);
+            if !delivery_ok {
+                return Err(McpHostError::GrantDenied(format!(
+                    "binding '{}' delivery mode '{}' is not permitted on rollback target",
+                    binding.spec.binding_id, sub_cfg.delivery_mode
+                )));
+            }
             let mut resolve_params = ResolveEventParams::new(sub_cfg.event_name.clone());
             resolve_params.arguments = sub_cfg.arguments.clone();
             source_host::validate_resolve_params(&resolve_params).map_err(map_source_host_error)?;
@@ -1053,43 +1097,55 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
         }
     }
     let all_stopped = timed_out_workers.is_empty();
-    let instance_confirmed = host
+    let (instance_confirmed, pending_instance_keys) = host
         .inner
         .mcp_host
         .server_host
-        .evict_connector_confirmed(connector_id, stop_timeout)
+        .evict_connector_confirmed_with_pending(connector_id, stop_timeout)
         .await;
 
     if !all_stopped || !instance_confirmed {
         let mut marked_keys = Vec::new();
         for (key, gen) in &parsed_host_keys {
-            if *gen > 0 {
-                host.inner
+            if *gen > 0
+                && host
+                    .inner
                     .mcp_host
                     .exclusive_coordinator
-                    .mark_stop_unconfirmed(key, *gen, ExclusiveCollectorMode::StandardPush, None);
+                    .mark_stop_unconfirmed(key, *gen, ExclusiveCollectorMode::StandardPush, None)
+            {
                 marked_keys.push((key.clone(), *gen));
             }
         }
-        let bg_coordinator = host.inner.mcp_host.exclusive_coordinator.clone();
-        let bg_server_host = host.inner.mcp_host.server_host.clone();
-        let bg_connector_id = connector_id.to_owned();
-        tokio::spawn(async move {
-            for handle in timed_out_workers {
-                let _ = handle.await;
-            }
-            loop {
-                if bg_server_host
-                    .evict_connector_confirmed(&bg_connector_id, std::time::Duration::from_secs(5))
-                    .await
-                {
-                    break;
+        if !marked_keys.is_empty() {
+            let bg_coordinator = host.inner.mcp_host.exclusive_coordinator.clone();
+            let bg_server_host = host.inner.mcp_host.server_host.clone();
+            let bg_shutdown = host.inner.mcp_host.shutdown_token.clone();
+            tokio::spawn(async move {
+                for handle in timed_out_workers {
+                    tokio::select! {
+                        _ = bg_shutdown.cancelled() => return,
+                        _ = handle => {}
+                    }
                 }
-            }
-            for (key, gen) in marked_keys {
-                let _ = bg_coordinator.confirm_unconfirmed_stop(&key, gen);
-            }
-        });
+                loop {
+                    tokio::select! {
+                        _ = bg_shutdown.cancelled() => return,
+                        confirmed = bg_server_host.wait_stopping_keys_confirmed(
+                            &pending_instance_keys,
+                            std::time::Duration::from_secs(5),
+                        ) => {
+                            if confirmed {
+                                break;
+                            }
+                        }
+                    }
+                }
+                for (key, gen) in marked_keys {
+                    let _ = bg_coordinator.confirm_unconfirmed_stop(&key, gen);
+                }
+            });
+        }
         return Err(McpHostError::SourceConflict(
             "failed to confirm standard push stop; refusing to start legacy collect rollback"
                 .into(),

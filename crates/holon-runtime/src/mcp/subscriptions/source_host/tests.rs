@@ -3136,3 +3136,141 @@ fn registry_package_and_legacy_stdio_derive_identical_canonical_provider_and_exc
         derive_trusted_provider_id(&custom_pkg).as_deref()
     ));
 }
+
+#[tokio::test]
+async fn stop_host_confirmed_rejects_empty_slot_with_unconfirmed_coordinator_and_abort_recovers() {
+    let plugin = CountingFakePlugin::new();
+    let bot = ResolvedSourceSubscription {
+        declared_recovery: Some(EventRecoveryMode::Offset),
+        resolved: make_resolve_result(
+            "offset",
+            "api.telegram.org",
+            "telegram_bot",
+            "7700991122",
+            "updates",
+            "sha256:tg_abort",
+            json!({}),
+        ),
+    };
+    plugin.plan_resolve("tg-abort", "telegram.bot.updates", bot);
+
+    let store = Arc::new(InMemoryStreamProgressStore::new());
+    let coordinator = super::ExclusiveCollectorCoordinator::new();
+    let manager = Arc::new(ExclusiveSourceHostManager::with_coordinator(
+        Arc::new(plugin.clone()),
+        store,
+        Arc::new(AllowAllAuthorizer),
+        coordinator.clone(),
+        fast_config(),
+    ));
+
+    let host_key = ExclusiveHostKey::from_verified_parts(
+        "telegram-mcp",
+        "api.telegram.org",
+        "telegram_bot",
+        "7700991122",
+    )
+    .unwrap();
+
+    // 1. When slot is Empty but coordinator holds StopUnconfirmed,
+    //    stop_host_confirmed MUST fail closed with StopConfirmationFailed (not Ok(false)).
+    let lease = coordinator.acquire_legacy_collect(&host_key).unwrap();
+    let gen = lease.generation();
+    lease.mark_stop_unconfirmed();
+    assert_eq!(
+        manager.stop_host_confirmed(&host_key).await.unwrap_err(),
+        SourceHostError::StopConfirmationFailed
+    );
+    assert!(coordinator.confirm_unconfirmed_stop(&host_key, gen));
+
+    // 2. Hard task abort during open_connection in attach_subscription:
+    //    CancelOpenLeaseGuard marks StopUnconfirmed immediately, stops the
+    //    newly opened connection once open_connection resolves, and reconciles
+    //    back to Vacant so subsequent attach succeeds with 0 leaked consumers!
+    let open_started = Arc::new(Notify::new());
+    let open_gate = Arc::new(Notify::new());
+    plugin.set_open_gate(open_started.clone(), open_gate.clone());
+
+    let mgr_attach = manager.clone();
+    let task_attach = tokio::spawn(async move {
+        mgr_attach
+            .attach_subscription(
+                attach_req(
+                    "sub_abort_open",
+                    "agent_1",
+                    "tg-abort",
+                    "telegram-mcp",
+                    "telegram.bot.updates",
+                    "compat:tg-v1",
+                ),
+                CancellationToken::new(),
+            )
+            .await
+    });
+    open_started.notified().await;
+    task_attach.abort();
+    let _ = task_attach.await;
+
+    // Immediately fail-closed while open_connection is still blocked.
+    assert!(coordinator.is_stop_unconfirmed(&host_key));
+    assert_eq!(
+        manager.stop_host_confirmed(&host_key).await.unwrap_err(),
+        SourceHostError::StopConfirmationFailed
+    );
+
+    // Unblock open_connection -> CancelOpenLeaseGuard background cleanup stops
+    // the connection and reconciles StopUnconfirmed back to Vacant!
+    plugin.clear_open_gate();
+    open_gate.notify_waiters();
+    for _ in 0..100 {
+        if !coordinator.is_stop_unconfirmed(&host_key) && plugin.active_consumers(&host_key) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!coordinator.is_stop_unconfirmed(&host_key));
+    assert_eq!(plugin.active_consumers(&host_key), 0);
+
+    // 3. Subsequent attach + hard task abort during replace_host's open_connection
+    //    also cleans up cleanly and recovers without permanent deadlock!
+    let attached = manager
+        .attach_subscription(
+            attach_req(
+                "sub_post_abort",
+                "agent_1",
+                "tg-abort",
+                "telegram-mcp",
+                "telegram.bot.updates",
+                "compat:tg-v1",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plugin.active_consumers(&host_key), 1);
+
+    let replace_started = Arc::new(Notify::new());
+    let replace_gate = Arc::new(Notify::new());
+    plugin.set_open_gate(replace_started.clone(), replace_gate.clone());
+    let mgr_replace = manager.clone();
+    let hk_replace = attached.exclusive_host_key.clone();
+    let task_replace =
+        tokio::spawn(async move { mgr_replace.replace_host(&hk_replace, None, None).await });
+    replace_started.notified().await;
+    task_replace.abort();
+    let _ = task_replace.await;
+
+    assert!(coordinator.is_stop_unconfirmed(&host_key));
+    plugin.clear_open_gate();
+    replace_gate.notify_waiters();
+    for _ in 0..100 {
+        if !coordinator.is_stop_unconfirmed(&host_key) && plugin.active_consumers(&host_key) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!coordinator.is_stop_unconfirmed(&host_key));
+    assert_eq!(plugin.active_consumers(&host_key), 0);
+
+    manager.shutdown_all().await;
+}

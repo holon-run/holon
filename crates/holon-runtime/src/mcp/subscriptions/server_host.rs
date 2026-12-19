@@ -489,6 +489,17 @@ impl McpServerHost {
         reject_if_stopping: bool,
     ) -> Result<InstanceLease, ()> {
         let mut instances = self.inner.instances.lock().unwrap();
+        if reject_if_stopping {
+            let mut stopping = self.inner.stopping.lock().unwrap();
+            if let Some(entries) = stopping.get_mut(&spec.key) {
+                entries.retain(|inst| !inst.is_stopped());
+                if !entries.is_empty() {
+                    return Err(());
+                }
+                stopping.remove(&spec.key);
+            }
+        }
+
         if let Some(existing) = instances.get(&spec.key) {
             if !existing.retired.load(Ordering::Acquire) {
                 existing.ref_count.fetch_add(1, Ordering::AcqRel);
@@ -500,17 +511,6 @@ impl McpServerHost {
                     instance: existing.clone(),
                     released: false,
                 });
-            }
-        }
-
-        if reject_if_stopping {
-            let mut stopping = self.inner.stopping.lock().unwrap();
-            if let Some(entries) = stopping.get_mut(&spec.key) {
-                entries.retain(|inst| !inst.is_stopped());
-                if !entries.is_empty() {
-                    return Err(());
-                }
-                stopping.remove(&spec.key);
             }
         }
 
@@ -707,6 +707,24 @@ impl McpServerHost {
         connector_id: &str,
         timeout: Duration,
     ) -> bool {
+        self.evict_connector_confirmed_with_pending(connector_id, timeout)
+            .await
+            .0
+    }
+
+    /// Evict all currently registered instances belonging to `connector_id`
+    /// once and wait for them (plus any already-stopping tombstones for
+    /// `connector_id`) within a single shared `timeout` deadline.
+    ///
+    /// Returns `(all_confirmed, unconfirmed_instance_keys)` so callers can wait
+    /// solely on the specific unconfirmed stopping tombstones via
+    /// [`Self::wait_stopping_keys_confirmed`] without ever evicting newly
+    /// started healthy instances on the same connector.
+    pub(crate) async fn evict_connector_confirmed_with_pending(
+        &self,
+        connector_id: &str,
+        timeout: Duration,
+    ) -> (bool, Vec<ServerInstanceKey>) {
         let pending: Vec<Arc<ManagedInstance>> = {
             let mut instances = self.inner.instances.lock().unwrap();
             let mut stopping = self.inner.stopping.lock().unwrap();
@@ -742,6 +760,45 @@ impl McpServerHost {
             }
             for key in empty_keys {
                 stopping.remove(&key);
+            }
+            all_pending
+        };
+        let confirmed = Self::join_all_confirmed(&pending, timeout).await;
+        if confirmed {
+            return (true, Vec::new());
+        }
+        let mut unconfirmed_keys = Vec::new();
+        for inst in &pending {
+            if !inst.is_stopped() && !unconfirmed_keys.contains(&inst.key) {
+                unconfirmed_keys.push(inst.key.clone());
+            }
+        }
+        (unconfirmed_keys.is_empty(), unconfirmed_keys)
+    }
+
+    /// Wait for already-stopping tombstones matching `keys` to finish exiting
+    /// within a single shared `timeout` deadline. Never touches active entries
+    /// in `self.inner.instances`.
+    pub(crate) async fn wait_stopping_keys_confirmed(
+        &self,
+        keys: &[ServerInstanceKey],
+        timeout: Duration,
+    ) -> bool {
+        if keys.is_empty() {
+            return true;
+        }
+        let pending: Vec<Arc<ManagedInstance>> = {
+            let mut stopping = self.inner.stopping.lock().unwrap();
+            let mut all_pending = Vec::new();
+            for key in keys {
+                if let Some(entries) = stopping.get_mut(key) {
+                    entries.retain(|inst| !inst.is_stopped());
+                    if entries.is_empty() {
+                        stopping.remove(key);
+                    } else {
+                        all_pending.extend(entries.iter().cloned());
+                    }
+                }
             }
             all_pending
         };
@@ -2400,6 +2457,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                                 was_ever_active = true;
                                 pending_non_replayable_gap = false;
                                 stream_backoff = tuning.initial_restart_backoff;
+                                lease.mark_epoch_healthy(connected.conn_epoch);
                                 if outcome.inserted > 0 {
                                     host.notify_inbox_wake();
                                 }
@@ -3446,6 +3504,7 @@ pub(super) async fn run_hosted_poll_worker(
                                 Ok(outcome) => {
                                     poll_backoff = tuning.initial_restart_backoff;
                                     conflict_backoff = PollConflictBackoff::default();
+                                    lease.mark_epoch_healthy(connected.conn_epoch);
                                     if page.cursor.as_deref() != Some("") {
                                         cursor = page.cursor;
                                     }

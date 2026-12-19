@@ -457,6 +457,7 @@ fn map_stream_rejected_without_code_respects_data_retryable_false() {
 }
 
 struct BlockingCloseConnection {
+    allow_close: Arc<AtomicBool>,
     release_close: Arc<Notify>,
     close_started: Arc<Notify>,
 }
@@ -500,12 +501,19 @@ impl MultiplexedEventConnection for BlockingCloseConnection {
 
     async fn close(&self) -> Result<(), EventTransportError> {
         self.close_started.notify_waiters();
-        self.release_close.notified().await;
+        while !self.allow_close.load(Ordering::SeqCst) {
+            let notified = self.release_close.notified();
+            if self.allow_close.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
         Ok(())
     }
 }
 
 struct BlockingCloseFactory {
+    allow_close: Arc<AtomicBool>,
     release_close: Arc<Notify>,
     close_started: Arc<Notify>,
 }
@@ -517,6 +525,7 @@ impl EventServerFactory for BlockingCloseFactory {
         _spec: &ServerInstanceSpec,
     ) -> Result<Box<dyn MultiplexedEventConnection>, EventTransportError> {
         Ok(Box::new(BlockingCloseConnection {
+            allow_close: self.allow_close.clone(),
             release_close: self.release_close.clone(),
             close_started: self.close_started.clone(),
         }))
@@ -553,11 +562,13 @@ fn test_spec(connector_id: &str, tag: u8) -> ServerInstanceSpec {
 
 #[tokio::test]
 async fn evict_confirmed_retains_tombstone_shares_signal_and_auto_recovers_stop_unconfirmed() {
+    let allow_close = Arc::new(AtomicBool::new(false));
     let release_close = Arc::new(Notify::new());
     let close_started = Arc::new(Notify::new());
     let coord = ExclusiveCollectorCoordinator::new();
     let server_host = McpServerHost::with_exclusive_coordinator(
         Arc::new(BlockingCloseFactory {
+            allow_close: allow_close.clone(),
             release_close: release_close.clone(),
             close_started: close_started.clone(),
         }),
@@ -647,6 +658,7 @@ async fn evict_confirmed_retains_tombstone_shares_signal_and_auto_recovers_stop_
 
     // Now unblock close() -> SupervisorExitGuard finishes, removes tombstone,
     // AND automatically recovers `StopUnconfirmed` back to `Vacant`!
+    allow_close.store(true, Ordering::SeqCst);
     release_close.notify_waiters();
     assert!(
         server_host
@@ -1064,6 +1076,115 @@ async fn try_set_exclusive_push_admission_fails_closed_when_persistence_fails() 
         crate::mcp::effective_exclusive_push_admission(&host),
         ExclusivePushAdmissionPolicy::deny_all(),
         "revocation must take immediate fail-closed in-memory effect even when disk write fails"
+    );
+
+    host.shutdown_mcp_host().await;
+    drop(tmp);
+}
+
+#[tokio::test]
+async fn wait_stopping_keys_confirmed_preserves_healthy_replacement_on_same_connector() {
+    let allow_close = Arc::new(AtomicBool::new(false));
+    let release_close = Arc::new(Notify::new());
+    let close_started = Arc::new(Notify::new());
+    let coord = ExclusiveCollectorCoordinator::new();
+    let server_host = McpServerHost::with_exclusive_coordinator(
+        Arc::new(BlockingCloseFactory {
+            allow_close: allow_close.clone(),
+            release_close: release_close.clone(),
+            close_started: close_started.clone(),
+        }),
+        fast_tuning(8),
+        coord,
+    );
+
+    let spec_old = test_spec("tg-shared", 1);
+    let key_old = spec_old.key.clone();
+    let lease_old = server_host.acquire(spec_old);
+    wait_until_async(Duration::from_secs(2), || {
+        let h = server_host.clone();
+        async move { h.snapshot().total_connects >= 1 }
+    })
+    .await;
+
+    // Evict connector once while `key_old` is hung in `close()`: returns exact pending key.
+    let (confirmed, pending_keys) = server_host
+        .evict_connector_confirmed_with_pending("tg-shared", Duration::from_millis(80))
+        .await;
+    assert!(!confirmed);
+    assert_eq!(pending_keys, vec![key_old.clone()]);
+    drop(lease_old);
+
+    // Start a brand-new healthy instance (`key_new`) on the SAME connector_id.
+    let spec_new = test_spec("tg-shared", 2);
+    let key_new = spec_new.key.clone();
+    let lease_new = server_host
+        .try_acquire(spec_new)
+        .expect("distinct instance key on same connector acquires cleanly");
+    wait_until_async(Duration::from_secs(2), || {
+        let h = server_host.clone();
+        async move { h.snapshot().total_connects >= 2 }
+    })
+    .await;
+
+    // Waiting solely on `pending_keys` MUST NOT evict or retire healthy `key_new`!
+    assert!(
+        !server_host
+            .wait_stopping_keys_confirmed(&pending_keys, Duration::from_millis(80))
+            .await
+    );
+    let snap_mid = server_host.snapshot();
+    assert_eq!(snap_mid.active_instances.len(), 1);
+    assert_eq!(snap_mid.active_instances[0].short_id, key_new.short_id());
+    assert!(!server_host.has_stopping_instance(&key_new));
+
+    // Unblock `key_old`'s close -> pending wait confirms while `key_new` remains healthy!
+    allow_close.store(true, Ordering::SeqCst);
+    release_close.notify_waiters();
+    assert!(
+        server_host
+            .wait_stopping_keys_confirmed(&pending_keys, Duration::from_secs(2))
+            .await
+    );
+    let snap_after = server_host.snapshot();
+    assert_eq!(snap_after.active_instances.len(), 1);
+    assert_eq!(snap_after.active_instances[0].short_id, key_new.short_id());
+
+    drop(lease_new);
+    release_close.notify_waiters();
+    server_host.shutdown().await;
+}
+
+#[tokio::test]
+async fn persist_exclusive_push_admission_if_allowed_rejects_concurrent_revocation() {
+    use crate::mcp::subscriptions::{
+        exclusive_identity::ExclusivePushSourceKind, exclusive_lease::ExclusivePushAdmissionPolicy,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    write_config(tmp.path(), push_test_connectors("srv", "demo.events"));
+    let host = build_host(tmp.path());
+
+    host.mcp_try_set_exclusive_push_admission(ExclusivePushAdmissionPolicy {
+        allow_telegram: true,
+        allow_feishu: false,
+    })
+    .expect("initial enable succeeds");
+    // Operator revokes concurrently before migration attempts to persist.
+    host.mcp_try_set_exclusive_push_admission(ExclusivePushAdmissionPolicy::deny_all())
+        .expect("revocation succeeds");
+
+    let err = host
+        .mcp_persist_exclusive_push_admission_if_allowed(ExclusivePushSourceKind::Telegram)
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::mcp::McpHostError::GrantDenied(_)),
+        "concurrent revocation must fail closed, got: {err:?}"
+    );
+    assert_eq!(
+        crate::mcp::load_persisted_exclusive_push_admission(&host.config().home_dir),
+        Some(ExclusivePushAdmissionPolicy::deny_all()),
+        "revoked on-disk admission must never be overwritten by a stale migration policy"
     );
 
     host.shutdown_mcp_host().await;

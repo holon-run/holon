@@ -660,9 +660,12 @@ struct UnconfirmedHostStop {
     /// True once `connection.stop()` has returned `Ok(())` (so recovery only
     /// needs any remaining `pending_loops` to exit).
     connection_stop_confirmed: bool,
+    /// Retained connection handle so `reconcile_unconfirmed_stop` can retry
+    /// `connection.stop()` after a transient stop error instead of staying
+    /// permanently wedged until daemon restart.
+    connection: Option<Arc<dyn ExclusiveSourceConnection>>,
     /// Background stop confirmation task when stop timed out or was cancelled
-    /// mid-await. `None` with `connection_stop_confirmed == false` indicates
-    /// an explicit terminal stop error.
+    /// mid-await.
     pending_stop: Option<JoinHandle<Result<(), SourceStopError>>>,
     /// Stream loop handles that did not exit before `stop_confirm_timeout`,
     /// retained so `reconcile_unconfirmed_stop` can observe their exit and
@@ -672,10 +675,12 @@ struct UnconfirmedHostStop {
     fence_failed: bool,
 }
 
-/// Cancel/panic guard for `HostSlot::Empty -> open_connection -> start_stream`.
-/// Ensures that if `attach_subscription_inner` is cancelled or unwinds before
-/// installing `HostSlot::Active`, any opened connection is stopped in the
-/// background and `StopUnconfirmed` is reconciled once stop completes.
+/// Cancel/panic guard for `HostSlot` open and teardown transitions.
+/// Ensures that if an async transition is cancelled or unwinds before either
+/// installing `HostSlot::Active` or handing off to `stop_connection_in_slot`,
+/// every remaining stream loop is cancelled, any opened connection is stopped
+/// in the background, and `StopUnconfirmed` is reconciled once all loops and
+/// the connection confirm exit.
 struct CancelOpenLeaseGuard {
     coordinator: ExclusiveCollectorCoordinator,
     host_key: ExclusiveHostKey,
@@ -683,6 +688,8 @@ struct CancelOpenLeaseGuard {
     lease: Option<ExclusiveCollectLeaseGuard>,
     open_task: Option<JoinHandle<Result<Arc<dyn ExclusiveSourceConnection>, SourceHostError>>>,
     opened_conn: Option<Arc<dyn ExclusiveSourceConnection>>,
+    streams: HashMap<StreamKey, ActiveStream>,
+    pending_loops: Vec<JoinHandle<()>>,
 }
 
 impl CancelOpenLeaseGuard {
@@ -699,13 +706,63 @@ impl CancelOpenLeaseGuard {
             lease: Some(lease),
             open_task: None,
             opened_conn: None,
+            streams: HashMap::new(),
+            pending_loops: Vec::new(),
+        }
+    }
+
+    fn for_teardown(
+        coordinator: ExclusiveCollectorCoordinator,
+        host_key: ExclusiveHostKey,
+        lease: ExclusiveCollectLeaseGuard,
+        connection: Arc<dyn ExclusiveSourceConnection>,
+        streams: HashMap<StreamKey, ActiveStream>,
+    ) -> Self {
+        let lease_generation = lease.generation();
+        Self {
+            coordinator,
+            host_key,
+            lease_generation,
+            lease: Some(lease),
+            open_task: None,
+            opened_conn: Some(connection),
+            streams,
+            pending_loops: Vec::new(),
         }
     }
 
     fn disarm(mut self) -> ExclusiveCollectLeaseGuard {
         self.open_task = None;
         self.opened_conn = None;
+        self.streams.clear();
+        self.pending_loops.clear();
         self.lease.take().expect("lease not yet disarmed")
+    }
+
+    fn disarm_with_streams(
+        mut self,
+    ) -> (ExclusiveCollectLeaseGuard, HashMap<StreamKey, ActiveStream>) {
+        self.open_task = None;
+        self.opened_conn = None;
+        self.pending_loops.clear();
+        let streams = std::mem::take(&mut self.streams);
+        let lease = self.lease.take().expect("lease not yet disarmed");
+        (lease, streams)
+    }
+
+    fn disarm_for_stop(
+        mut self,
+    ) -> (
+        ExclusiveCollectLeaseGuard,
+        Arc<dyn ExclusiveSourceConnection>,
+        Vec<JoinHandle<()>>,
+    ) {
+        self.open_task = None;
+        self.streams.clear();
+        let conn = self.opened_conn.take().expect("connection present");
+        let pending_loops = std::mem::take(&mut self.pending_loops);
+        let lease = self.lease.take().expect("lease not yet disarmed");
+        (lease, conn, pending_loops)
     }
 }
 
@@ -714,8 +771,13 @@ impl Drop for CancelOpenLeaseGuard {
         let Some(lease) = self.lease.take() else {
             return;
         };
+        let mut loop_handles = std::mem::take(&mut self.pending_loops);
+        for (_, stream) in self.streams.drain() {
+            stream.loop_cancel.cancel();
+            loop_handles.push(stream.loop_handle);
+        }
         // Mark StopUnconfirmed immediately (fail-closed) while background task
-        // stops any opened connection and reconciles once confirmed.
+        // stops any opened connection and awaits all loops before reconciling.
         lease.mark_stop_unconfirmed();
         let coordinator = self.coordinator.clone();
         let host_key = self.host_key.clone();
@@ -734,18 +796,23 @@ impl Drop for CancelOpenLeaseGuard {
                 } else {
                     None
                 };
-                match conn_to_stop {
-                    Some(conn) => {
-                        if conn.stop().await.is_ok() {
-                            let _ =
-                                coordinator.confirm_unconfirmed_stop(&host_key, lease_generation);
-                        }
-                    }
-                    None => {
-                        let _ = coordinator.confirm_unconfirmed_stop(&host_key, lease_generation);
-                    }
+                let stop_ok = match conn_to_stop {
+                    Some(conn) => conn.stop().await.is_ok(),
+                    None => true,
+                };
+                for handle in loop_handles {
+                    let _ = handle.await;
+                }
+                if stop_ok {
+                    let _ = coordinator.confirm_unconfirmed_stop(&host_key, lease_generation);
                 }
             });
+        } else {
+            tracing::warn!(
+                host_key = %host_key,
+                lease_generation,
+                "CancelOpenLeaseGuard dropped outside a tokio runtime; slot remains fail-closed StopUnconfirmed"
+            );
         }
     }
 }
@@ -887,7 +954,11 @@ impl ExclusiveSourceHostManager {
             HostSlot::Empty => {
                 drop(slot);
                 self.prune_if_unused(host_key, &host_arc);
-                Ok(false)
+                if self.coordinator.is_stop_unconfirmed(host_key) {
+                    Err(SourceHostError::StopConfirmationFailed)
+                } else {
+                    Ok(false)
+                }
             }
             HostSlot::StopUnconfirmed(unconfirmed) => {
                 *slot = HostSlot::StopUnconfirmed(unconfirmed);
@@ -902,34 +973,47 @@ impl ExclusiveSourceHostManager {
                         index.remove(&id);
                     }
                 }
-                let mut pending_loops = Vec::new();
+                let exclusive_host_key = host.exclusive_host_key;
+                let trusted_provider_id = host.trusted_provider_id;
+                let connection_connector_id = host.connection_connector_id;
+                let mut stop_guard = CancelOpenLeaseGuard::for_teardown(
+                    self.coordinator.clone(),
+                    exclusive_host_key.clone(),
+                    host.collect_lease,
+                    host.connection,
+                    host.streams,
+                );
                 let mut fence_failed = false;
-                for (_, stream) in host.streams {
-                    let res = self.stop_stream_loop(stream).await;
-                    if let Some(loop_handle) = res.pending_loop {
-                        pending_loops.push(loop_handle);
-                    }
-                    if res.fence_failed {
-                        fence_failed = true;
+                let stream_keys: Vec<StreamKey> = stop_guard.streams.keys().cloned().collect();
+                for sk in stream_keys {
+                    if let Some(stream) = stop_guard.streams.remove(&sk) {
+                        let res = self.stop_stream_loop(stream).await;
+                        if let Some(loop_handle) = res.pending_loop {
+                            stop_guard.pending_loops.push(loop_handle);
+                        }
+                        if res.fence_failed {
+                            fence_failed = true;
+                        }
                     }
                 }
+                let (collect_lease, connection, pending_loops) = stop_guard.disarm_for_stop();
                 let confirmed = self
                     .stop_connection_in_slot(
                         &mut slot,
-                        host.connection,
-                        host.exclusive_host_key,
-                        host.trusted_provider_id,
-                        host.connection_connector_id,
+                        connection,
+                        exclusive_host_key,
+                        trusted_provider_id,
+                        connection_connector_id,
                         lease_generation,
                         pending_loops,
                         fence_failed,
                     )
                     .await;
                 if !confirmed {
-                    host.collect_lease.mark_stop_unconfirmed();
+                    collect_lease.mark_stop_unconfirmed();
                     return Err(SourceHostError::StopConfirmationFailed);
                 }
-                host.collect_lease.release_confirmed();
+                collect_lease.release_confirmed();
                 drop(slot);
                 self.prune_if_unused(host_key, &host_arc);
                 Ok(true)
@@ -1898,16 +1982,52 @@ impl ExclusiveSourceHostManager {
                         continue;
                     }
                 };
+                let mut open_guard = CancelOpenLeaseGuard::new(
+                    self.coordinator.clone(),
+                    host_key.clone(),
+                    collect_lease,
+                );
                 let conn_spec = SourceHostConnectionSpec {
                     exclusive_host_key: host_key.clone(),
                     trusted_provider_id: first.validated.trusted_provider_id.clone(),
                     connector_id: first.request.connector_id.clone(),
                     installation_compatibility: first.request.installation_compatibility.clone(),
                 };
-                let connection = match self.connector.open_connection(&conn_spec).await {
-                    Ok(conn) => conn,
-                    Err(err) => {
+                let connector = self.connector.clone();
+                open_guard.open_task = Some(tokio::spawn(async move {
+                    connector.open_connection(&conn_spec).await
+                }));
+                let open_res = open_guard
+                    .open_task
+                    .as_mut()
+                    .expect("open_task just spawned")
+                    .await;
+                open_guard.open_task = None;
+                let connection = match open_res {
+                    Ok(Ok(conn)) => {
+                        open_guard.opened_conn = Some(conn.clone());
+                        conn
+                    }
+                    Ok(Err(err)) => {
+                        let collect_lease = open_guard.disarm();
                         collect_lease.release_confirmed();
+                        for item in items {
+                            self.record_binding_error(
+                                &item.request.binding_id,
+                                err.diagnostic_code(),
+                            );
+                            report.failed.push((item.request.binding_id, err.clone()));
+                        }
+                        drop(slot);
+                        self.prune_if_unused(&host_key, &host_arc);
+                        continue;
+                    }
+                    Err(_) => {
+                        let collect_lease = open_guard.disarm();
+                        collect_lease.release_confirmed();
+                        let err = SourceHostError::IdentityUnavailable {
+                            code: "open_connection_panicked",
+                        };
                         for item in items {
                             self.record_binding_error(
                                 &item.request.binding_id,
@@ -1941,7 +2061,6 @@ impl ExclusiveSourceHostManager {
                         .push(item);
                 }
 
-                let mut streams = HashMap::new();
                 let mut host_reused_for_first = false;
                 for (stream_key, stream_items) in by_stream {
                     let first_validated = stream_items[0].validated.clone();
@@ -2014,7 +2133,7 @@ impl ExclusiveSourceHostManager {
                                 ));
                             }
                             host_reused_for_first = true;
-                            streams.insert(stream_key, active_stream);
+                            open_guard.streams.insert(stream_key, active_stream);
                         }
                         Err(err) => {
                             for item in compatible_items {
@@ -2028,6 +2147,7 @@ impl ExclusiveSourceHostManager {
                     }
                 }
 
+                let (collect_lease, streams) = open_guard.disarm_with_streams();
                 if streams.is_empty() {
                     let lease_generation = collect_lease.generation();
                     let confirmed = self
@@ -2104,33 +2224,46 @@ impl ExclusiveSourceHostManager {
                             index.remove(&id);
                         }
                     }
-                    let mut pending_loops = Vec::new();
+                    let exclusive_host_key = host.exclusive_host_key;
+                    let trusted_provider_id = host.trusted_provider_id;
+                    let connection_connector_id = host.connection_connector_id;
+                    let mut stop_guard = CancelOpenLeaseGuard::for_teardown(
+                        self.coordinator.clone(),
+                        exclusive_host_key.clone(),
+                        host.collect_lease,
+                        host.connection,
+                        host.streams,
+                    );
                     let mut fence_failed = false;
-                    for (_, stream) in host.streams {
-                        let res = self.stop_stream_loop(stream).await;
-                        if let Some(loop_handle) = res.pending_loop {
-                            pending_loops.push(loop_handle);
-                        }
-                        if res.fence_failed {
-                            fence_failed = true;
+                    let stream_keys: Vec<StreamKey> = stop_guard.streams.keys().cloned().collect();
+                    for sk in stream_keys {
+                        if let Some(stream) = stop_guard.streams.remove(&sk) {
+                            let res = self.stop_stream_loop(stream).await;
+                            if let Some(loop_handle) = res.pending_loop {
+                                stop_guard.pending_loops.push(loop_handle);
+                            }
+                            if res.fence_failed {
+                                fence_failed = true;
+                            }
                         }
                     }
+                    let (collect_lease, connection, pending_loops) = stop_guard.disarm_for_stop();
                     let confirmed = self
                         .stop_connection_in_slot(
                             &mut slot,
-                            host.connection,
-                            host.exclusive_host_key,
-                            host.trusted_provider_id,
-                            host.connection_connector_id,
+                            connection,
+                            exclusive_host_key,
+                            trusted_provider_id,
+                            connection_connector_id,
                             lease_generation,
                             pending_loops,
                             fence_failed,
                         )
                         .await;
                     if !confirmed {
-                        host.collect_lease.mark_stop_unconfirmed();
+                        collect_lease.mark_stop_unconfirmed();
                     } else {
-                        host.collect_lease.release_confirmed();
+                        collect_lease.release_confirmed();
                     }
                 }
             }
@@ -2523,10 +2656,24 @@ impl ExclusiveSourceHostManager {
             prior_generation: u64,
         }
 
-        let mut preserved = Vec::with_capacity(old_host.streams.len());
-        let mut pending_loops = Vec::new();
+        let old_host_key = old_host.exclusive_host_key;
+        let old_provider = old_host.trusted_provider_id;
+        let old_connector_id = old_host.connection_connector_id;
+        let old_compat = old_host.installation_compatibility;
+        let mut stop_guard = CancelOpenLeaseGuard::for_teardown(
+            self.coordinator.clone(),
+            old_host_key.clone(),
+            old_host.collect_lease,
+            old_host.connection,
+            old_host.streams,
+        );
+        let mut preserved = Vec::with_capacity(stop_guard.streams.len());
         let mut fence_failed = false;
-        for (_, stream) in old_host.streams {
+        let old_stream_keys: Vec<StreamKey> = stop_guard.streams.keys().cloned().collect();
+        for sk in old_stream_keys {
+            let Some(stream) = stop_guard.streams.remove(&sk) else {
+                continue;
+            };
             let subs = stream.subscribers.lock().unwrap().clone();
             let snapshot = PreservedStream {
                 stream_key: stream.stream_key.clone(),
@@ -2541,7 +2688,7 @@ impl ExclusiveSourceHostManager {
             };
             let stop_res = self.stop_stream_loop(stream).await;
             if let Some(loop_handle) = stop_res.pending_loop {
-                pending_loops.push(loop_handle);
+                stop_guard.pending_loops.push(loop_handle);
             }
             if stop_res.fence_failed {
                 fence_failed = true;
@@ -2549,13 +2696,14 @@ impl ExclusiveSourceHostManager {
             preserved.push(snapshot);
         }
 
+        let (old_collect_lease, old_connection, pending_loops) = stop_guard.disarm_for_stop();
         let confirmed = self
             .stop_connection_in_slot(
                 slot,
-                old_host.connection,
-                old_host.exclusive_host_key.clone(),
-                old_host.trusted_provider_id.clone(),
-                old_host.connection_connector_id.clone(),
+                old_connection,
+                old_host_key.clone(),
+                old_provider.clone(),
+                old_connector_id.clone(),
                 old_lease_generation,
                 pending_loops,
                 fence_failed,
@@ -2575,29 +2723,23 @@ impl ExclusiveSourceHostManager {
                     Err(_) => fence_failed = true,
                 }
                 for binding_id in item.subscribers.keys() {
-                    self.remove_binding_location_if_host(binding_id, &old_host.exclusive_host_key);
+                    self.remove_binding_location_if_host(binding_id, &old_host_key);
                 }
             }
             if let HostSlot::StopUnconfirmed(ref mut stop_state) = *slot {
                 stop_state.fence_failed |= fence_failed;
             }
-            old_host.collect_lease.mark_stop_unconfirmed();
+            old_collect_lease.mark_stop_unconfirmed();
             return Err(SourceHostError::StopConfirmationFailed);
         }
 
-        old_host.collect_lease.release_confirmed();
-        let new_collect_lease = match self
-            .coordinator
-            .acquire_legacy_collect(&old_host.exclusive_host_key)
-        {
+        old_collect_lease.release_confirmed();
+        let new_collect_lease = match self.coordinator.acquire_legacy_collect(&old_host_key) {
             Ok(lease) => lease,
             Err(ExclusiveLeaseError::Conflict(reason)) => {
                 for item in &preserved {
                     for binding_id in item.subscribers.keys() {
-                        self.remove_binding_location_if_host(
-                            binding_id,
-                            &old_host.exclusive_host_key,
-                        );
+                        self.remove_binding_location_if_host(binding_id, &old_host_key);
                     }
                 }
                 return Err(SourceHostError::SourceConflict { reason });
@@ -2605,42 +2747,65 @@ impl ExclusiveSourceHostManager {
             Err(ExclusiveLeaseError::StopUnconfirmed) => {
                 for item in &preserved {
                     for binding_id in item.subscribers.keys() {
-                        self.remove_binding_location_if_host(
-                            binding_id,
-                            &old_host.exclusive_host_key,
-                        );
+                        self.remove_binding_location_if_host(binding_id, &old_host_key);
                     }
                 }
                 return Err(SourceHostError::StopConfirmationFailed);
             }
         };
 
-        let connector_id = new_connector_id.unwrap_or(old_host.connection_connector_id);
-        let installation_compatibility =
-            new_installation_compatibility.unwrap_or(old_host.installation_compatibility);
+        let mut open_guard = CancelOpenLeaseGuard::new(
+            self.coordinator.clone(),
+            old_host_key.clone(),
+            new_collect_lease,
+        );
+        let connector_id = new_connector_id.unwrap_or(old_connector_id);
+        let installation_compatibility = new_installation_compatibility.unwrap_or(old_compat);
         let conn_spec = SourceHostConnectionSpec {
-            exclusive_host_key: old_host.exclusive_host_key.clone(),
-            trusted_provider_id: old_host.trusted_provider_id.clone(),
+            exclusive_host_key: old_host_key.clone(),
+            trusted_provider_id: old_provider.clone(),
             connector_id: connector_id.clone(),
             installation_compatibility: installation_compatibility.clone(),
         };
-        let new_connection = match self.connector.open_connection(&conn_spec).await {
-            Ok(conn) => conn,
-            Err(err) => {
+        let connector = self.connector.clone();
+        open_guard.open_task = Some(tokio::spawn(async move {
+            connector.open_connection(&conn_spec).await
+        }));
+        let open_res = open_guard
+            .open_task
+            .as_mut()
+            .expect("open_task just spawned")
+            .await;
+        open_guard.open_task = None;
+        let new_connection = match open_res {
+            Ok(Ok(conn)) => {
+                open_guard.opened_conn = Some(conn.clone());
+                conn
+            }
+            Ok(Err(err)) => {
+                let new_collect_lease = open_guard.disarm();
                 new_collect_lease.release_confirmed();
                 for item in &preserved {
                     for binding_id in item.subscribers.keys() {
-                        self.remove_binding_location_if_host(
-                            binding_id,
-                            &old_host.exclusive_host_key,
-                        );
+                        self.remove_binding_location_if_host(binding_id, &old_host_key);
                     }
                 }
                 return Err(err);
             }
+            Err(_) => {
+                let new_collect_lease = open_guard.disarm();
+                new_collect_lease.release_confirmed();
+                for item in &preserved {
+                    for binding_id in item.subscribers.keys() {
+                        self.remove_binding_location_if_host(binding_id, &old_host_key);
+                    }
+                }
+                return Err(SourceHostError::IdentityUnavailable {
+                    code: "open_connection_panicked",
+                });
+            }
         };
 
-        let mut new_streams = HashMap::new();
         let mut generations = Vec::with_capacity(preserved.len());
         let all_binding_ids: Vec<String> = preserved
             .iter()
@@ -2652,8 +2817,8 @@ impl ExclusiveSourceHostManager {
             }
             let lease_spec = StreamLeaseSpec {
                 stream_key: item.stream_key.clone(),
-                exclusive_host_key: old_host.exclusive_host_key.clone(),
-                trusted_provider_id: old_host.trusted_provider_id.clone(),
+                exclusive_host_key: old_host_key.clone(),
+                trusted_provider_id: old_provider.clone(),
                 recovery_mode: item.recovery_mode,
                 intake_scope_digest: item.intake_scope_digest.clone(),
             };
@@ -2662,27 +2827,28 @@ impl ExclusiveSourceHostManager {
                 Err(err) => {
                     // Tear down newly opened streams and connection cleanly and clear index.
                     for binding_id in &all_binding_ids {
-                        self.remove_binding_location_if_host(
-                            binding_id,
-                            &old_host.exclusive_host_key,
-                        );
+                        self.remove_binding_location_if_host(binding_id, &old_host_key);
                     }
-                    let mut teardown_pending_loops = Vec::new();
                     let mut teardown_fence_failed = false;
-                    for (_, started) in new_streams {
-                        let res = self.stop_stream_loop(started).await;
-                        if let Some(loop_handle) = res.pending_loop {
-                            teardown_pending_loops.push(loop_handle);
+                    let started_keys: Vec<StreamKey> = open_guard.streams.keys().cloned().collect();
+                    for sk in started_keys {
+                        if let Some(started) = open_guard.streams.remove(&sk) {
+                            let res = self.stop_stream_loop(started).await;
+                            if let Some(loop_handle) = res.pending_loop {
+                                open_guard.pending_loops.push(loop_handle);
+                            }
+                            teardown_fence_failed |= res.fence_failed;
                         }
-                        teardown_fence_failed |= res.fence_failed;
                     }
+                    let (new_collect_lease, new_connection, teardown_pending_loops) =
+                        open_guard.disarm_for_stop();
                     let new_lease_generation = new_collect_lease.generation();
                     let confirmed = self
                         .stop_connection_in_slot(
                             slot,
                             new_connection,
-                            old_host.exclusive_host_key.clone(),
-                            old_host.trusted_provider_id.clone(),
+                            old_host_key.clone(),
+                            old_provider.clone(),
                             connector_id,
                             new_lease_generation,
                             teardown_pending_loops,
@@ -2716,7 +2882,7 @@ impl ExclusiveSourceHostManager {
             });
 
             generations.push((item.stream_key.clone(), lease.stream_generation));
-            new_streams.insert(
+            open_guard.streams.insert(
                 item.stream_key.clone(),
                 ActiveStream {
                     stream_key: item.stream_key,
@@ -2736,9 +2902,10 @@ impl ExclusiveSourceHostManager {
             );
         }
 
+        let (new_collect_lease, new_streams) = open_guard.disarm_with_streams();
         *slot = HostSlot::Active(ActiveSourceHost {
-            exclusive_host_key: old_host.exclusive_host_key,
-            trusted_provider_id: old_host.trusted_provider_id,
+            exclusive_host_key: old_host_key,
+            trusted_provider_id: old_provider,
             connection_connector_id: connector_id,
             installation_compatibility,
             connection: new_connection,
@@ -2796,6 +2963,7 @@ impl ExclusiveSourceHostManager {
         pending_loops: Vec<JoinHandle<()>>,
         fence_failed: bool,
     ) -> bool {
+        let retry_conn = connection.clone();
         let stop_task = tokio::spawn(async move { connection.stop().await });
         *slot = HostSlot::StopUnconfirmed(UnconfirmedHostStop {
             exclusive_host_key,
@@ -2803,6 +2971,7 @@ impl ExclusiveSourceHostManager {
             connection_connector_id,
             lease_generation,
             connection_stop_confirmed: false,
+            connection: Some(retry_conn),
             pending_stop: Some(stop_task),
             pending_loops,
             fence_failed,
@@ -2818,8 +2987,9 @@ impl ExclusiveSourceHostManager {
             Ok(Ok(Ok(()))) => {
                 unconfirmed.pending_stop = None;
                 unconfirmed.connection_stop_confirmed = true;
+                unconfirmed.connection = None;
                 unconfirmed.pending_loops.retain(|h| !h.is_finished());
-                if unconfirmed.pending_loops.is_empty() {
+                if unconfirmed.pending_loops.is_empty() && !unconfirmed.fence_failed {
                     *slot = HostSlot::Empty;
                     true
                 } else {
@@ -2838,17 +3008,38 @@ impl ExclusiveSourceHostManager {
         let confirmed = match slot {
             HostSlot::StopUnconfirmed(unconfirmed) => {
                 unconfirmed.pending_loops.retain(|h| !h.is_finished());
-                if !unconfirmed.connection_stop_confirmed
-                    && unconfirmed
+                if !unconfirmed.connection_stop_confirmed {
+                    if unconfirmed
                         .pending_stop
                         .as_ref()
                         .is_some_and(JoinHandle::is_finished)
-                {
-                    // Take the JoinHandle before awaiting so a failed/panicked
-                    // background stop is never polled a second time.
-                    let handle = unconfirmed.pending_stop.take().unwrap();
-                    if matches!(handle.await, Ok(Ok(()))) {
-                        unconfirmed.connection_stop_confirmed = true;
+                    {
+                        // Take the JoinHandle before awaiting so a failed/panicked
+                        // background stop is never polled a second time.
+                        let handle = unconfirmed.pending_stop.take().unwrap();
+                        if matches!(handle.await, Ok(Ok(()))) {
+                            unconfirmed.connection_stop_confirmed = true;
+                            unconfirmed.connection = None;
+                        }
+                    } else if unconfirmed.pending_stop.is_none() {
+                        if let Some(conn) = unconfirmed.connection.clone() {
+                            let mut retry_task = tokio::spawn(async move { conn.stop().await });
+                            match tokio::time::timeout(
+                                self.config.stop_confirm_timeout,
+                                &mut retry_task,
+                            )
+                            .await
+                            {
+                                Ok(Ok(Ok(()))) => {
+                                    unconfirmed.connection_stop_confirmed = true;
+                                    unconfirmed.connection = None;
+                                }
+                                Ok(Ok(Err(_))) | Ok(Err(_)) => {}
+                                Err(_) => {
+                                    unconfirmed.pending_stop = Some(retry_task);
+                                }
+                            }
+                        }
                     }
                 }
                 if unconfirmed.connection_stop_confirmed && unconfirmed.pending_loops.is_empty() {

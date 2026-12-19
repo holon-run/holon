@@ -455,6 +455,10 @@ async fn build_tg_push_host(
 
     let mut app_cfg = holon::config::AppConfig::load_with_home(Some(home.to_path_buf()))?;
     app_cfg.user_home_dir = None;
+    app_cfg.default_model =
+        holon::config::ModelRouteRef::parse_compatible("anthropic/claude-sonnet-4-6")?;
+    app_cfg.providers =
+        holon::config::provider_registry_for_tests(None, Some("dummy"), home.join(".codex"));
     let host = RuntimeHost::new(app_cfg)?;
     if let Some(icfg) = inbox_cfg {
         host.mount_inbox_with_config(icfg).await?;
@@ -1132,19 +1136,44 @@ async fn telegram_push_ten_streams_two_bots_filtering_cancel_slow_commit_fail_al
         "stalled slow consumer must not have committed all 10 burst events while stalled"
     );
     assert_eq!(mock_a.max_concurrent_get_updates(), 1);
-    let rpcs_after_slow = read_rpc_method_counts(&rpc_log_a);
-    assert!(
-        rpcs_after_slow.get("events/stream").copied().unwrap_or(0) > 10,
-        "slow consumer agent-9 must overflow and reopen its own stream in isolation: {rpcs_after_slow:?}"
-    );
+    wait_for_cond(
+        "slow consumer agent-9 overflows and reopens its own stream in isolation",
+        Duration::from_secs(10),
+        || {
+            let log = rpc_log_a.clone();
+            async move {
+                Ok(read_rpc_method_counts(&log)
+                    .get("events/stream")
+                    .copied()
+                    .unwrap_or(0)
+                    > 10)
+            }
+        },
+    )
+    .await?;
     *slow_hook.stall_binding.lock().unwrap() = None;
     // Restore normal queue capacity so agent-9 can recover cleanly without
-    // re-overflowing the 2-slot test queue. If the slow burst rolled past the
-    // plugin's replay window (`CURSOR_EXPIRED`), assert the isolated gap was
-    // durably persisted and recover via explicit baseline re-establishment!
+    // re-overflowing the 2-slot test queue. Allow any in-flight 250ms stall to
+    // finish and settle into Active or Degraded(gap_detected), then recover via
+    // explicit baseline re-establishment if the burst expired its cursor.
     let mut normal_tuning = host.mcp_server_host().tuning();
     normal_tuning.stream_queue_capacity = 32;
     host.mcp_server_host().set_tuning(normal_tuning);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_cond(
+        "agent-9 settles to Active or Degraded(gap_detected) after unstall",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            let bid = added[9].binding_id.clone();
+            async move {
+                let s = host.mcp_subscription_status("tg-agent-9", &bid).await?;
+                Ok(s.status == BindingStatus::Active
+                    || (s.status == BindingStatus::Degraded && s.gap_detected))
+            }
+        },
+    )
+    .await?;
     let s9 = host
         .mcp_subscription_status("tg-agent-9", &added[9].binding_id)
         .await?;
@@ -2042,6 +2071,10 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
 
     let mut app_cfg = holon::config::AppConfig::load_with_home(Some(tmp.path().to_path_buf()))?;
     app_cfg.user_home_dir = None;
+    app_cfg.default_model =
+        holon::config::ModelRouteRef::parse_compatible("anthropic/claude-sonnet-4-6")?;
+    app_cfg.providers =
+        holon::config::provider_registry_for_tests(None, Some("dummy"), tmp.path().join(".codex"));
     let host = RuntimeHost::new(app_cfg)?;
     host.mount_inbox().await?;
     host.spawn_mcp_subscriptions();

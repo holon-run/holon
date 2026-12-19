@@ -699,6 +699,10 @@ async fn build_fs_push_host(
 
     let mut app_cfg = holon::config::AppConfig::load_with_home(Some(home.to_path_buf()))?;
     app_cfg.user_home_dir = None;
+    app_cfg.default_model =
+        holon::config::ModelRouteRef::parse_compatible("anthropic/claude-sonnet-4-6")?;
+    app_cfg.providers =
+        holon::config::provider_registry_for_tests(None, Some("dummy"), home.join(".codex"));
     let host = RuntimeHost::new(app_cfg)?;
     if let Some(icfg) = inbox_cfg {
         host.mount_inbox_with_config(icfg).await?;
@@ -1344,7 +1348,76 @@ async fn feishu_push_ten_streams_two_bots_cross_filtering_cancel_slow_commit_fai
     );
     assert_eq!(mock_a.active_ws_count(), 1);
     assert_eq!(mock_a.max_concurrent_ws(), 1);
+    fs_wait_for(
+        "slow consumer fs-agent-9 overflows and reopens its own stream in isolation",
+        Duration::from_secs(10),
+        || {
+            let log = rpc_log_a.clone();
+            async move {
+                Ok(read_fs_rpc_counts(&log)
+                    .get("events/stream")
+                    .copied()
+                    .unwrap_or(0)
+                    > 10)
+            }
+        },
+    )
+    .await?;
     *slow_hook.stall_binding.lock().unwrap() = None;
+    let mut normal_tuning = host.mcp_server_host().tuning();
+    normal_tuning.stream_queue_capacity = 32;
+    host.mcp_server_host().set_tuning(normal_tuning);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fs_wait_for(
+        "fs-agent-9 settles to Active or Degraded(gap_detected) after unstall",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            let bid = added[9].binding_id.clone();
+            async move {
+                let s = host.mcp_subscription_status("fs-agent-9", &bid).await?;
+                Ok(s.status == BindingStatus::Active
+                    || (s.status == BindingStatus::Degraded && s.gap_detected))
+            }
+        },
+    )
+    .await?;
+    if host
+        .mcp_subscription_status("fs-agent-9", &added[9].binding_id)
+        .await?
+        .status
+        == BindingStatus::Degraded
+    {
+        host.mcp_reestablish_subscription_baseline("fs-agent-9", &added[9].binding_id)
+            .await?;
+        fs_wait_for(
+            "fs-agent-9 active after explicit baseline reset",
+            Duration::from_secs(10),
+            || {
+                let host = host.clone();
+                let bid = added[9].binding_id.clone();
+                async move {
+                    Ok(host
+                        .mcp_subscription_status("fs-agent-9", &bid)
+                        .await?
+                        .status
+                        == BindingStatus::Active)
+                }
+            },
+        )
+        .await?;
+    }
+    mock_a.push_event(
+        "post-unstall",
+        &fs_message_envelope(
+            "ev_slow_post_unstall",
+            "om_slow_post_unstall",
+            "oc_slow",
+            "group",
+            "post unstall ok",
+            &[],
+        ),
+    );
     fs_wait_for(
         "unstalled agent-9 recovers events",
         Duration::from_secs(10),
@@ -2191,6 +2264,10 @@ async fn feishu_push_old_new_contention_explicit_migration_and_rollback() -> Res
 
     let mut app_cfg = holon::config::AppConfig::load_with_home(Some(tmp.path().to_path_buf()))?;
     app_cfg.user_home_dir = None;
+    app_cfg.default_model =
+        holon::config::ModelRouteRef::parse_compatible("anthropic/claude-sonnet-4-6")?;
+    app_cfg.providers =
+        holon::config::provider_registry_for_tests(None, Some("dummy"), tmp.path().join(".codex"));
     let host = RuntimeHost::new(app_cfg)?;
     host.mount_inbox().await?;
     host.spawn_mcp_subscriptions();

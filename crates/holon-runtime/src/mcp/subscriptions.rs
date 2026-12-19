@@ -969,11 +969,18 @@ pub(crate) async fn restart_connector_subscriptions_locked(
             stopped += 1;
         }
     }
-    let stop_confirmed = host
+    let (stop_confirmed, pending_instance_keys) = host
         .inner
         .mcp_host
         .server_host
-        .evict_connector(connector_id)
+        .evict_connector_confirmed_with_pending(
+            connector_id,
+            host.inner
+                .mcp_host
+                .server_host
+                .tuning()
+                .stop_confirm_timeout,
+        )
         .await;
 
     let bindings = host
@@ -997,8 +1004,9 @@ pub(crate) async fn restart_connector_subscriptions_locked(
                                 .mcp_host
                                 .exclusive_coordinator
                                 .last_generation(&host_key);
-                            if last_gen > 0 {
-                                host.inner
+                            if last_gen > 0
+                                && host
+                                    .inner
                                     .mcp_host
                                     .exclusive_coordinator
                                     .mark_stop_unconfirmed(
@@ -1006,7 +1014,8 @@ pub(crate) async fn restart_connector_subscriptions_locked(
                                         last_gen,
                                         exclusive_lease::ExclusiveCollectorMode::StandardPush,
                                         None,
-                                    );
+                                    )
+                            {
                                 unconfirmed_keys.push((host_key, last_gen));
                             }
                         }
@@ -1026,14 +1035,19 @@ pub(crate) async fn restart_connector_subscriptions_locked(
         if !unconfirmed_keys.is_empty() {
             let bg_server_host = host.inner.mcp_host.server_host.clone();
             let bg_coord = host.inner.mcp_host.exclusive_coordinator.clone();
-            let bg_conn = connector_id.to_owned();
+            let bg_shutdown = host.inner.mcp_host.shutdown_token.clone();
             tokio::spawn(async move {
                 loop {
-                    if bg_server_host
-                        .evict_connector_confirmed(&bg_conn, std::time::Duration::from_secs(5))
-                        .await
-                    {
-                        break;
+                    tokio::select! {
+                        _ = bg_shutdown.cancelled() => return,
+                        confirmed = bg_server_host.wait_stopping_keys_confirmed(
+                            &pending_instance_keys,
+                            std::time::Duration::from_secs(5),
+                        ) => {
+                            if confirmed {
+                                break;
+                            }
+                        }
                     }
                 }
                 for (host_key, gen) in unconfirmed_keys {

@@ -266,12 +266,12 @@ fn mark_stop_unconfirmed_does_not_resurrect_vacant_slot() {
 
     // Calling mark_stop_unconfirmed on a Vacant slot (e.g., after the lease
     // already released cleanly) MUST NOT poison the slot into StopUnconfirmed.
-    coord.mark_stop_unconfirmed(
+    assert!(!coord.mark_stop_unconfirmed(
         &bot,
         1,
         ExclusiveCollectorMode::StandardPush,
         Some(k1.clone()),
-    );
+    ));
     assert!(!coord.is_stop_unconfirmed(&bot));
     let guard = coord.acquire_standard_push(&bot, &k1).unwrap();
     assert_eq!(guard.generation(), 1);
@@ -279,10 +279,13 @@ fn mark_stop_unconfirmed_does_not_resurrect_vacant_slot() {
 
     // Even after a real lease has cleanly released back to Vacant, a stale
     // mark_stop_unconfirmed must NOT resurrect StopUnconfirmed.
-    coord.mark_stop_unconfirmed(&bot, 1, ExclusiveCollectorMode::StandardPush, Some(k1));
+    assert!(!coord.mark_stop_unconfirmed(&bot, 1, ExclusiveCollectorMode::StandardPush, Some(k1)));
     assert!(!coord.is_stop_unconfirmed(&bot));
     let next = coord.acquire_legacy_collect(&bot).unwrap();
     assert_eq!(next.generation(), 2);
+    assert!(coord.mark_stop_unconfirmed(&bot, 2, ExclusiveCollectorMode::LegacyCollect, None));
+    assert!(coord.is_stop_unconfirmed(&bot));
+    assert!(coord.confirm_unconfirmed_stop(&bot, 2));
     next.release_confirmed();
 }
 

@@ -374,18 +374,21 @@ impl ExclusiveCollectorCoordinator {
     /// Never clobbers a newer generation, never resurrects an already-released
     /// `Vacant` slot (preventing late/stale calls from creating permanent
     /// deadlocks), and never erases live `StandardPush` holder counts.
+    ///
+    /// Returns `true` if a matching slot transitioned to or updated
+    /// `StopUnconfirmed`, or `false` if the call was a no-op.
     pub fn mark_stop_unconfirmed(
         &self,
         host_key: &ExclusiveHostKey,
         expected_generation: u64,
         _previous_mode: ExclusiveCollectorMode,
         instance_key: Option<ServerInstanceKey>,
-    ) {
+    ) -> bool {
         let fence = self.commit_fence_for(host_key);
         let _fence_guard = fence.lock().unwrap();
         let mut slots = self.slots.lock().unwrap();
         let Some(entry) = slots.get_mut(host_key) else {
-            return;
+            return false;
         };
         match &mut entry.state {
             SlotState::LegacyCollect { generation, .. } if *generation == expected_generation => {
@@ -394,6 +397,7 @@ impl ExclusiveCollectorCoordinator {
                     previous_mode: ExclusiveCollectorMode::LegacyCollect,
                     instance_key: None,
                 };
+                true
             }
             SlotState::StandardPush {
                 generation,
@@ -412,6 +416,7 @@ impl ExclusiveCollectorCoordinator {
                         instance_key: instance_key.or_else(|| Some(active_instance_key.clone())),
                     };
                 }
+                true
             }
             SlotState::StopUnconfirmed {
                 generation,
@@ -421,8 +426,9 @@ impl ExclusiveCollectorCoordinator {
                 if existing_key.is_none() && instance_key.is_some() {
                     *existing_key = instance_key;
                 }
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 

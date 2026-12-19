@@ -421,6 +421,7 @@ pub(crate) struct McpHostState {
     pub(crate) server_host: subscriptions::McpServerHost,
     pub(crate) exclusive_coordinator: subscriptions::exclusive_lease::ExclusiveCollectorCoordinator,
     pub(crate) exclusive: subscriptions::ExclusiveDispatcher,
+    pub(crate) admission_lock: Mutex<()>,
     pub(crate) shutdown_token: CancellationToken,
     pub(crate) session_pool: McpSessionPool,
     pub(crate) session_reaper: Mutex<Option<JoinHandle<()>>>,
@@ -461,6 +462,7 @@ impl McpHostState {
             server_host,
             exclusive_coordinator,
             exclusive: Default::default(),
+            admission_lock: Mutex::new(()),
             shutdown_token: CancellationToken::new(),
             session_pool: McpSessionPool::new(),
             session_reaper: Mutex::new(None),
@@ -693,6 +695,7 @@ impl RuntimeHost {
         &self,
         policy: subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy,
     ) -> Result<(), McpHostError> {
+        let _guard = self.inner.mcp_host.admission_lock.lock().unwrap();
         match save_persisted_exclusive_push_admission(&self.config().home_dir, policy) {
             Ok(()) => {
                 self.inner
@@ -721,6 +724,33 @@ impl RuntimeHost {
                 Err(err)
             }
         }
+    }
+
+    /// Persist the current authoritative in-memory exclusive Push admission
+    /// policy if (and only if) it still admits `source_kind`. Serialized under
+    /// `admission_lock` so a concurrent operator revocation/tightening can
+    /// never be overwritten by a stale preflight snapshot.
+    pub(crate) fn mcp_persist_exclusive_push_admission_if_allowed(
+        &self,
+        source_kind: subscriptions::exclusive_identity::ExclusivePushSourceKind,
+    ) -> Result<(), McpHostError> {
+        let _guard = self.inner.mcp_host.admission_lock.lock().unwrap();
+        let current = effective_exclusive_push_admission(self);
+        let allowed = match source_kind {
+            subscriptions::exclusive_identity::ExclusivePushSourceKind::Telegram => {
+                current.allows_telegram()
+            }
+            subscriptions::exclusive_identity::ExclusivePushSourceKind::Feishu => {
+                current.allows_feishu()
+            }
+        };
+        if !allowed {
+            return Err(McpHostError::GrantDenied(format!(
+                "exclusive Push admission for {} was revoked during migration",
+                source_kind.trusted_provider_id()
+            )));
+        }
+        save_persisted_exclusive_push_admission(&self.config().home_dir, current)
     }
 
     /// Convenience wrapper around [`Self::mcp_try_set_exclusive_push_admission`]
