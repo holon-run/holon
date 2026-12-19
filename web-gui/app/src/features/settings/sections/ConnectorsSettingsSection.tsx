@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { KeyRound, Library, Link2, Pencil, Plug, Plus, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Globe, KeyRound, Library, Link2, Pencil, Plug, Plus, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Terminal, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "../../../components/ui/Badge";
@@ -26,6 +26,10 @@ import { ConnectorPackageConfigureModal } from "./ConnectorPackageConfigureModal
 import { ConnectorPresetPickerModal } from "./ConnectorPresetPickerModal";
 import { ConnectorVersionSwitchModal } from "./ConnectorVersionSwitchModal";
 import {
+  readCachedConnectorDetails,
+  writeCachedConnectorDetails,
+} from "./connector-catalog-cache";
+import {
   draftFromConnectorDefinition,
   emptyConnectorDraft,
   type ConnectorFormDraft,
@@ -49,6 +53,11 @@ interface ConnectorsSettingsSectionProps {
     options?: SetCredentialOptions,
   ) => Promise<CredentialMutationResult | undefined>;
   onOpenCredentials: () => void;
+  /** Opens the global Connector Catalog library view when hosted inside SettingsPage. */
+  onOpenCatalog?: () => void;
+  /** Opens bindings for a connector immediately after jumping from Connector Catalog. */
+  initialBindingsConnectorId?: string | null;
+  onClearInitialBindingsConnectorId?: () => void;
   /** Optional custom launcher for Add Connector (used by Phase 3 preset picker). */
   renderAddLauncher?: (openEditor: (draft: ConnectorFormDraft, credDraft?: CredentialFormDraft) => void) => React.ReactNode;
 }
@@ -63,6 +72,9 @@ export function ConnectorsSettingsSection({
   onRefreshConnectors,
   onSetCredential,
   onOpenCredentials,
+  onOpenCatalog,
+  initialBindingsConnectorId,
+  onClearInitialBindingsConnectorId,
   renderAddLauncher,
 }: ConnectorsSettingsSectionProps) {
   const { t } = useTranslation();
@@ -81,7 +93,9 @@ export function ConnectorsSettingsSection({
   const [editorDraft, setEditorDraft] = useState<ConnectorFormDraft>(() => emptyConnectorDraft());
   const [editorCredDraft, setEditorCredDraft] = useState<CredentialFormDraft | undefined>();
   const [editorSaving, setEditorSaving] = useState(false);
-  const [detailsById, setDetailsById] = useState<Record<string, ConnectorDetail>>({});
+  const [detailsById, setDetailsById] = useState<Record<string, ConnectorDetail>>(
+    () => readCachedConnectorDetails(connection.baseUrl) ?? {},
+  );
 
   const [bindingsOpen, setBindingsOpen] = useState(false);
   const [bindingsDetail, setBindingsDetail] = useState<ConnectorDetail | null>(null);
@@ -89,6 +103,7 @@ export function ConnectorsSettingsSection({
 
   const [deleteTarget, setDeleteTarget] = useState<ConnectorSummary | null>(null);
   const [catalogOpen, setCatalogOpen] = useState(false);
+  const catalogSectionRef = useRef<HTMLDivElement>(null);
   const [versionTargetId, setVersionTargetId] = useState<string | null>(null);
   const [mcpConfigureTarget, setMcpConfigureTarget] = useState<{
     pkg: InstalledConnectorPackage;
@@ -112,6 +127,7 @@ export function ConnectorsSettingsSection({
   useEffect(() => {
     if (connectors.length === 0) {
       setDetailsById({});
+      writeCachedConnectorDetails(connection.baseUrl, {});
       return;
     }
     let cancelled = false;
@@ -131,11 +147,12 @@ export function ConnectorsSettingsSection({
         if (entry) next[entry[0]] = entry[1];
       }
       setDetailsById(next);
+      writeCachedConnectorDetails(connection.baseUrl, next);
     });
     return () => {
       cancelled = true;
     };
-  }, [client, connectors]);
+  }, [client, connection.baseUrl, connectors]);
 
   const openCreateEditor = useCallback(
     (draft?: ConnectorFormDraft, credDraft?: CredentialFormDraft, preset?: ConnectorPreset) => {
@@ -166,7 +183,7 @@ export function ConnectorsSettingsSection({
     }
   }
 
-  async function openBindings(connectorId: string) {
+  const openBindings = useCallback(async (connectorId: string) => {
     setBusyId(connectorId);
     setActionError(undefined);
     try {
@@ -178,6 +195,28 @@ export function ConnectorsSettingsSection({
     } finally {
       setBusyId(null);
     }
+  }, [client]);
+
+  useEffect(() => {
+    if (!initialBindingsConnectorId) return;
+    const connectorId = initialBindingsConnectorId;
+    onClearInitialBindingsConnectorId?.();
+    void openBindings(connectorId);
+  }, [initialBindingsConnectorId, onClearInitialBindingsConnectorId, openBindings]);
+
+  useEffect(() => {
+    if (!catalogOpen || onOpenCatalog) return;
+    requestAnimationFrame(() => {
+      catalogSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }, [catalogOpen, onOpenCatalog]);
+
+  function handleOpenCatalogTrigger() {
+    if (onOpenCatalog) {
+      onOpenCatalog();
+      return;
+    }
+    setCatalogOpen((open) => !open);
   }
 
   async function handleSaveConnector(connectorId: string, definition: ConnectorDefinitionConfig) {
@@ -373,9 +412,9 @@ export function ConnectorsSettingsSection({
             </Button>
             <Button
               type="button"
-              variant="secondary"
-              aria-expanded={catalogOpen}
-              onClick={() => setCatalogOpen((open) => !open)}
+              variant={!onOpenCatalog && catalogOpen ? "accent" : "secondary"}
+              aria-expanded={onOpenCatalog ? undefined : catalogOpen}
+              onClick={handleOpenCatalogTrigger}
             >
               <Library size={14} aria-hidden="true" />
               {t("settings.connectors.catalog.toggle")}
@@ -434,9 +473,17 @@ export function ConnectorsSettingsSection({
               renderAddLauncher ? (
                 renderAddLauncher(openCreateEditor)
               ) : (
-                <Button type="button" variant="accent" onClick={() => setPresetPickerOpen(true)}>
-                  {t("settings.connectors.addAction")}
-                </Button>
+                <div className="settings-inline-actions">
+                  {onOpenCatalog ? (
+                    <Button type="button" variant="secondary" onClick={onOpenCatalog}>
+                      <Library size={14} aria-hidden="true" />
+                      {t("settings.connectors.catalog.openLibraryAction")}
+                    </Button>
+                  ) : null}
+                  <Button type="button" variant="accent" onClick={() => setPresetPickerOpen(true)}>
+                    {t("settings.connectors.addAction")}
+                  </Button>
+                </div>
               )
             }
           />
@@ -452,128 +499,168 @@ export function ConnectorsSettingsSection({
               const missingCredential = Boolean(
                 connector.credentialProfile && !configuredProfiles.has(connector.credentialProfile),
               );
-              return (
-                <div key={connector.connectorId} className="settings-provider-row">
-                  <div className="settings-provider-meta">
-                    <div className="settings-provider-title">
-                      <Plug size={15} aria-hidden="true" />
-                      <code>{connector.connectorId}</code>
-                      {matchedPreset ? (
-                        <Badge tone="accent">{t(matchedPreset.titleKey)}</Badge>
-                      ) : null}
-                      <Badge tone="neutral">
-                        {t(`settings.connectors.transport.${connector.transport}`, {
-                          defaultValue: connector.transport,
-                        })}
-                      </Badge>
-                      {packageDetail ? (
-                        <Badge tone="accent">
-                          {t("settings.connectors.package.badge", {
-                            id: packageDetail.id,
-                            version: packageDetail.version,
-                          })}
-                        </Badge>
-                      ) : null}
-                      <Badge tone={connector.enabled ? "success" : "warning"}>
-                        {connector.enabled ? t("common.enabled") : t("common.disabled")}
-                      </Badge>
-                      {typeof connector.allowLaunch === "boolean" ? (
-                        <Badge tone={connector.allowLaunch ? "success" : "warning"}>
-                          {connector.allowLaunch
-                            ? t("settings.connectors.package.launchApprovedBadge")
-                            : t("settings.connectors.package.launchUnapprovedBadge")}
-                        </Badge>
-                      ) : null}
-                      {connector.credentialProfile ? (
-                        <Badge tone={missingCredential ? "danger" : "success"}>
-                          {missingCredential ? <ShieldAlert size={12} aria-hidden="true" /> : <KeyRound size={12} aria-hidden="true" />}
-                          {missingCredential
-                            ? t("settings.connectors.missingCredentialBadge", {
-                                profile: connector.credentialProfile,
-                              })
-                            : t("settings.connectors.readyCredentialBadge", {
-                                profile: connector.credentialProfile,
-                              })}
-                        </Badge>
-                      ) : null}
-                    </div>
-                    {connector.description ? <p className="settings-muted">{connector.description}</p> : null}
+              const isMcpLike =
+                connector.transport === "stdio"
+                || connector.transport === "streamable_http"
+                || typeof connector.allowLaunch === "boolean";
+              const launchPreviewContent = detail?.launchPreview ? (
+                <>
+                  <p className="settings-muted">
+                    {t("settings.connectors.package.mcpCommandLabel")}:{" "}
+                    <code>{detail.launchPreview.command}</code>
+                  </p>
+                  <div className="settings-muted connector-audit-args">
+                    <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
+                    {detail.launchPreview.args.length > 0 ? (
+                      <ul className="connector-audit-arg-list">
+                        {detail.launchPreview.args.map((arg, index) => (
+                          <li key={`${connector.connectorId}-arg-${index}`}>
+                            <code>{arg}</code>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <span>{t("settings.connectors.package.mcpArgsNone")}</span>
+                    )}
+                  </div>
+                  {detail.launchPreview.configMappings.length > 0 ? (
                     <p className="settings-muted">
-                      {connector.hasCachedCatalog
-                        ? t("settings.connectors.catalogCounts", {
-                            tools: connector.cachedToolCount,
-                            events: connector.cachedEventCount,
-                          })
-                        : t("settings.connectors.notSyncedYet")}
-                      {" · "}
-                      {t("settings.connectors.bindingCount", { count: connector.bindingCount })}
+                      {t("settings.connectors.package.mcpConfigLabel")}:{" "}
+                      {detail.launchPreview.configMappings
+                        .map(
+                          (item) =>
+                            `${item.name} (${item.type}, ${
+                              item.required
+                                ? t("settings.connectors.package.mcpRequiredTag")
+                                : t("settings.connectors.package.mcpOptionalTag")
+                            }) → ${item.env} = ${
+                              item.configured && item.effectiveValue !== null && item.effectiveValue !== undefined
+                                ? item.effectiveValue
+                                : t("settings.connectors.package.mcpUnsetValue")
+                            }`,
+                        )
+                        .join(" · ")}
                     </p>
-                    {detail?.launchPreview ? (
-                      <div className="settings-callout settings-section-stack">
-                        <p className="settings-muted">
-                          {t("settings.connectors.package.mcpCommandLabel")}:{" "}
-                          <code>{detail.launchPreview.command}</code>
-                        </p>
-                        <div className="settings-muted">
-                          <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
-                          {detail.launchPreview.args.length > 0 ? (
-                            <ul>
-                              {detail.launchPreview.args.map((arg, index) => (
-                                <li key={`${connector.connectorId}-arg-${index}`}>
-                                  <code>{arg}</code>
-                                </li>
-                              ))}
-                            </ul>
-                          ) : (
-                            <span>{t("settings.connectors.package.mcpArgsNone")}</span>
-                          )}
+                  ) : null}
+                  {detail.launchPreview.credentialMappings.length > 0 ? (
+                    <p className="settings-muted">
+                      {t("settings.connectors.package.mcpCredentialsLabel")}:{" "}
+                      {detail.launchPreview.credentialMappings
+                        .map(
+                          (item) =>
+                            `${item.name} (${
+                              item.required
+                                ? t("settings.connectors.package.mcpRequiredTag")
+                                : t("settings.connectors.package.mcpOptionalTag")
+                            }) → ${item.env} (${
+                              item.credentialProfile
+                                ? item.credentialProfile
+                                : t("settings.connectors.package.mcpUnsetValue")
+                            })`,
+                        )
+                        .join(" · ")}
+                    </p>
+                  ) : null}
+                  {detail.launchPreview.permissions.length > 0 ? (
+                    <p className="settings-muted">
+                      {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
+                      {detail.launchPreview.permissions.join(", ")}
+                    </p>
+                  ) : null}
+                  <p className="settings-muted">{detail.launchPreview.executionWarning}</p>
+                </>
+              ) : null;
+              return (
+                <article key={connector.connectorId} className="settings-provider-row connector-instance-card">
+                  <div className="connector-instance-body">
+                    <div className="connector-card-head">
+                      <span
+                        className={`connector-icon-tile ${isMcpLike ? "is-mcp" : "is-openapi"}`}
+                        aria-hidden="true"
+                      >
+                        {isMcpLike ? <Terminal size={16} /> : <Globe size={16} />}
+                      </span>
+                      <div className="connector-card-title-group">
+                        <div className="connector-card-title-row">
+                          <strong className="connector-instance-id">{connector.connectorId}</strong>
+                          {matchedPreset ? (
+                            <Badge tone="accent">{t(matchedPreset.titleKey)}</Badge>
+                          ) : null}
+                          <Badge tone="neutral">
+                            {t(`settings.connectors.transport.${connector.transport}`, {
+                              defaultValue: connector.transport,
+                            })}
+                          </Badge>
+                          {packageDetail ? (
+                            <Badge tone="accent">
+                              {t("settings.connectors.package.badge", {
+                                id: packageDetail.id,
+                                version: packageDetail.version,
+                              })}
+                            </Badge>
+                          ) : null}
+                          <Badge tone={connector.enabled ? "success" : "warning"}>
+                            {connector.enabled ? t("common.enabled") : t("common.disabled")}
+                          </Badge>
+                          {typeof connector.allowLaunch === "boolean" ? (
+                            <Badge tone={connector.allowLaunch ? "success" : "warning"}>
+                              {connector.allowLaunch
+                                ? t("settings.connectors.package.launchApprovedBadge")
+                                : t("settings.connectors.package.launchUnapprovedBadge")}
+                            </Badge>
+                          ) : null}
+                          {connector.credentialProfile ? (
+                            <Badge tone={missingCredential ? "danger" : "success"}>
+                              {missingCredential ? <ShieldAlert size={12} aria-hidden="true" /> : <KeyRound size={12} aria-hidden="true" />}
+                              {missingCredential
+                                ? t("settings.connectors.missingCredentialBadge", {
+                                    profile: connector.credentialProfile,
+                                  })
+                                : t("settings.connectors.readyCredentialBadge", {
+                                    profile: connector.credentialProfile,
+                                  })}
+                            </Badge>
+                          ) : null}
                         </div>
-                        {detail.launchPreview.configMappings.length > 0 ? (
-                          <p className="settings-muted">
-                            {t("settings.connectors.package.mcpConfigLabel")}:{" "}
-                            {detail.launchPreview.configMappings
-                              .map(
-                                (item) =>
-                                  `${item.name} (${item.type}, ${
-                                    item.required
-                                      ? t("settings.connectors.package.mcpRequiredTag")
-                                      : t("settings.connectors.package.mcpOptionalTag")
-                                  }) → ${item.env} = ${
-                                    item.configured && item.effectiveValue !== null && item.effectiveValue !== undefined
-                                      ? item.effectiveValue
-                                      : t("settings.connectors.package.mcpUnsetValue")
-                                  }`,
-                              )
-                              .join(" · ")}
-                          </p>
-                        ) : null}
-                        {detail.launchPreview.credentialMappings.length > 0 ? (
-                          <p className="settings-muted">
-                            {t("settings.connectors.package.mcpCredentialsLabel")}:{" "}
-                            {detail.launchPreview.credentialMappings
-                              .map(
-                                (item) =>
-                                  `${item.name} (${
-                                    item.required
-                                      ? t("settings.connectors.package.mcpRequiredTag")
-                                      : t("settings.connectors.package.mcpOptionalTag")
-                                  }) → ${item.env} (${
-                                    item.credentialProfile
-                                      ? item.credentialProfile
-                                      : t("settings.connectors.package.mcpUnsetValue")
-                                  })`,
-                              )
-                              .join(" · ")}
-                          </p>
-                        ) : null}
-                        {detail.launchPreview.permissions.length > 0 ? (
-                          <p className="settings-muted">
-                            {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
-                            {detail.launchPreview.permissions.join(", ")}
-                          </p>
-                        ) : null}
-                        <p className="settings-muted">{detail.launchPreview.executionWarning}</p>
+                        <p className="connector-card-subtitle-row">
+                          {connector.description ? (
+                            <>
+                              <span>{connector.description}</span>
+                              <span aria-hidden="true">·</span>
+                            </>
+                          ) : null}
+                          <span>
+                            {connector.hasCachedCatalog
+                              ? t("settings.connectors.catalogCounts", {
+                                  tools: connector.cachedToolCount,
+                                  events: connector.cachedEventCount,
+                                })
+                              : t("settings.connectors.notSyncedYet")}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{t("settings.connectors.bindingCount", { count: connector.bindingCount })}</span>
+                        </p>
                       </div>
+                    </div>
+
+                    {detail?.launchPreview ? (
+                      connector.allowLaunch === true ? (
+                        <details className="connector-disclosure">
+                          <summary>
+                            <span>
+                              {t("settings.connectors.package.launchPreviewSummary", {
+                                command: detail.launchPreview.command,
+                              })}
+                            </span>
+                            <span className="connector-disclosure-link">
+                              {t("settings.connectors.package.launchPreviewToggle")}
+                            </span>
+                          </summary>
+                          <div className="connector-disclosure-body">{launchPreviewContent}</div>
+                        </details>
+                      ) : (
+                        <div className="connector-audit-box is-pending-approval">{launchPreviewContent}</div>
+                      )
                     ) : null}
                     {detail?.launchPreviewError ? (
                       <div className="settings-error-banner">{detail.launchPreviewError}</div>
@@ -601,80 +688,90 @@ export function ConnectorsSettingsSection({
                     ) : null}
                   </div>
 
-                  <div className="settings-inline-actions">
-                    {isPackageBacked && typeof connector.allowLaunch === "boolean" ? (
+                  <div className="connector-instance-footer">
+                    <div className="settings-inline-actions">
+                      {isPackageBacked && typeof connector.allowLaunch === "boolean" ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={connector.allowLaunch ? "secondary" : "accent"}
+                          disabled={isBusy || (!connector.allowLaunch && Boolean(detail?.launchPreviewError))}
+                          onClick={() => void handleSetLaunchApproval(connector, !connector.allowLaunch)}
+                        >
+                          <ShieldCheck size={14} aria-hidden="true" />
+                          {connector.allowLaunch
+                            ? t("settings.connectors.package.revokeLaunchAction")
+                            : t("settings.connectors.package.approveLaunchAction")}
+                        </Button>
+                      ) : null}
                       <Button
                         type="button"
-                        variant={connector.allowLaunch ? "secondary" : "accent"}
-                        disabled={isBusy || (!connector.allowLaunch && Boolean(detail?.launchPreviewError))}
-                        onClick={() => void handleSetLaunchApproval(connector, !connector.allowLaunch)}
-                      >
-                        <ShieldCheck size={14} aria-hidden="true" />
-                        {connector.allowLaunch
-                          ? t("settings.connectors.package.revokeLaunchAction")
-                          : t("settings.connectors.package.approveLaunchAction")}
-                      </Button>
-                    ) : null}
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      disabled={isBusy}
-                      onClick={() => void handleToggleEnabled(connector)}
-                    >
-                      {connector.enabled ? t("common.disable") : t("common.enable")}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      disabled={isBusy || !connector.enabled || connector.allowLaunch === false}
-                      onClick={() => void handleSync(connector.connectorId)}
-                    >
-                      <RefreshCw size={14} aria-hidden="true" />
-                      {t("settings.connectors.syncAction")}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      disabled={isBusy}
-                      onClick={() => void openBindings(connector.connectorId)}
-                    >
-                      <Link2 size={14} aria-hidden="true" />
-                      {t("settings.connectors.bindingsAction")}
-                    </Button>
-                    {isPackageBacked && typeof connector.allowLaunch === "boolean" ? (
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        disabled={isBusy || Boolean(detail?.launchPreviewError)}
-                        onClick={() => void openMcpConfigure(connector.connectorId)}
-                      >
-                        <Settings2 size={14} aria-hidden="true" />
-                        {t("settings.connectors.package.configureMcpAction")}
-                      </Button>
-                    ) : null}
-                    {isPackageBacked ? (
-                      <Button
-                        type="button"
+                        size="sm"
                         variant="secondary"
                         disabled={isBusy}
-                        onClick={() => setVersionTargetId(connector.connectorId)}
+                        onClick={() => void handleToggleEnabled(connector)}
                       >
-                        <Library size={14} aria-hidden="true" />
-                        {t("settings.connectors.package.versionsAction")}
+                        {connector.enabled ? t("common.disable") : t("common.enable")}
                       </Button>
-                    ) : (
                       <Button
                         type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={isBusy || !connector.enabled || connector.allowLaunch === false}
+                        onClick={() => void handleSync(connector.connectorId)}
+                      >
+                        <RefreshCw size={14} aria-hidden="true" />
+                        {t("settings.connectors.syncAction")}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
                         variant="secondary"
                         disabled={isBusy}
-                        onClick={() => void openEditEditor(connector.connectorId)}
+                        onClick={() => void openBindings(connector.connectorId)}
                       >
-                        <Pencil size={14} aria-hidden="true" />
-                        {t("common.edit")}
+                        <Link2 size={14} aria-hidden="true" />
+                        {t("settings.connectors.bindingsAction")}
                       </Button>
-                    )}
+                      {isPackageBacked && typeof connector.allowLaunch === "boolean" ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          disabled={isBusy || Boolean(detail?.launchPreviewError)}
+                          onClick={() => void openMcpConfigure(connector.connectorId)}
+                        >
+                          <Settings2 size={14} aria-hidden="true" />
+                          {t("settings.connectors.package.configureMcpAction")}
+                        </Button>
+                      ) : null}
+                      {isPackageBacked ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          disabled={isBusy}
+                          onClick={() => setVersionTargetId(connector.connectorId)}
+                        >
+                          <Library size={14} aria-hidden="true" />
+                          {t("settings.connectors.package.versionsAction")}
+                        </Button>
+                      ) : (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          disabled={isBusy}
+                          onClick={() => void openEditEditor(connector.connectorId)}
+                        >
+                          <Pencil size={14} aria-hidden="true" />
+                          {t("common.edit")}
+                        </Button>
+                      )}
+                    </div>
                     <Button
                       type="button"
+                      size="sm"
                       variant="outline"
                       className="btn-danger-outline"
                       disabled={isBusy}
@@ -684,23 +781,25 @@ export function ConnectorsSettingsSection({
                       {t("common.delete")}
                     </Button>
                   </div>
-                </div>
+                </article>
               );
             })}
           </div>
         )}
       </Card>
 
-      {catalogOpen ? (
-        <ConnectorCatalogPanel
-          connection={connection}
-          existingConnectorIds={connectors.map((connector) => connector.connectorId)}
-          credentialStore={credentialStore}
-          onSetCredential={onSetCredential}
-          onRefreshConnectors={onRefreshConnectors}
-          onOpenCredentials={onOpenCredentials}
-          onOpenBindings={(connectorId) => void openBindings(connectorId)}
-        />
+      {!onOpenCatalog && catalogOpen ? (
+        <div ref={catalogSectionRef}>
+          <ConnectorCatalogPanel
+            connection={connection}
+            existingConnectorIds={connectors.map((connector) => connector.connectorId)}
+            credentialStore={credentialStore}
+            onSetCredential={onSetCredential}
+            onRefreshConnectors={onRefreshConnectors}
+            onOpenCredentials={onOpenCredentials}
+            onOpenBindings={(connectorId) => void openBindings(connectorId)}
+          />
+        </div>
       ) : null}
 
       {versionTargetId ? (
@@ -738,7 +837,11 @@ export function ConnectorsSettingsSection({
         }}
         onOpenCatalog={() => {
           setPresetPickerOpen(false);
-          setCatalogOpen(true);
+          if (onOpenCatalog) {
+            onOpenCatalog();
+          } else {
+            setCatalogOpen(true);
+          }
         }}
         onClose={() => setPresetPickerOpen(false)}
       />

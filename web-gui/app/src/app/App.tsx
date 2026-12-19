@@ -28,6 +28,7 @@ import {
   Keyboard,
   LayoutDashboard,
   LayoutTemplate,
+  Library,
   LoaderCircle,
   LogOut,
   Menu,
@@ -816,6 +817,13 @@ export function App() {
         replaceBrowserRoute("settings", undefined, undefined, { tab: "templates" });
         return;
       }
+      if (nextRoute.route === "connectorCatalog") {
+        rememberSettingsTab("connectorCatalog");
+        setActiveSettingsTab("connectorCatalog");
+        setRoute("settings");
+        replaceBrowserRoute("settings", undefined, undefined, { tab: "connectorCatalog" });
+        return;
+      }
       if (nextRoute.route === "settings") {
         setActiveSettingsTab(readSettingsTab(window.location.search));
         setRoute("settings");
@@ -931,6 +939,10 @@ export function App() {
     }
     if (nextRoute === "templates") {
       openSettingsTab("templates");
+      return;
+    }
+    if (nextRoute === "connectorCatalog") {
+      openSettingsTab("connectorCatalog");
       return;
     }
     if (route === "search") searchRouteQuery.current = searchQueryForLocation(window.location);
@@ -1659,7 +1671,10 @@ export function App() {
             activeSettingsTab={activeSettingsTab}
             onRetry={() => refresh()}
             onOpenSettings={() => {
-              if (route === "settings" && (activeSettingsTab === "skills" || activeSettingsTab === "templates")) {
+              if (
+                route === "settings"
+                && (activeSettingsTab === "skills" || activeSettingsTab === "templates" || activeSettingsTab === "connectorCatalog")
+              ) {
                 openSettingsTab("general");
               } else {
                 navigateRoute("settings");
@@ -1667,6 +1682,7 @@ export function App() {
             }}
             onOpenSkills={() => openSettingsTab("skills")}
             onOpenTemplates={() => openSettingsTab("templates")}
+            onOpenConnectorCatalog={() => openSettingsTab("connectorCatalog")}
           />
         </div>
       </aside>
@@ -1998,7 +2014,7 @@ export function App() {
             onCreateAgent={(template) => { setCreateAgentTemplate(template); setShowCreateAgentModal(true); }}
           />
         ) : null}
-        {route === "settings" || route === "skills" || route === "templates" ? (
+        {route === "settings" || route === "skills" || route === "templates" || route === "connectorCatalog" ? (
           <SettingsPage
             connection={bootstrap.connection}
             modelCatalog={modelCatalog}
@@ -2024,7 +2040,7 @@ export function App() {
             codexDeviceLogin={codexDeviceLogin}
             onStartCodexDeviceLogin={startCodexDeviceLogin}
             onClearCodexDeviceLogin={clearCodexDeviceLogin}
-            activeTab={route === "skills" ? "skills" : route === "templates" ? "templates" : activeSettingsTab}
+            activeTab={route === "skills" ? "skills" : route === "templates" ? "templates" : route === "connectorCatalog" ? "connectorCatalog" : activeSettingsTab}
             onActiveTabChange={setActiveSettingsTab}
             skillsCount={skillCatalog.source === "http" ? skillCatalog.catalog.length : undefined}
             templatesCount={templateCatalog.source === "http" ? templateCatalog.catalog.length : undefined}
@@ -2293,6 +2309,7 @@ function ConnectionStatus({
   onOpenSettings,
   onOpenSkills,
   onOpenTemplates,
+  onOpenConnectorCatalog,
 }: {
   connection: RuntimeConnection;
   loading: boolean;
@@ -2302,6 +2319,7 @@ function ConnectionStatus({
   onOpenSettings: () => void;
   onOpenSkills: () => void;
   onOpenTemplates: () => void;
+  onOpenConnectorCatalog: () => void;
 }) {
   const { t } = useTranslation();
   const currentUser = useRuntimeStore((state) => state.currentUser);
@@ -2319,8 +2337,9 @@ function ConnectionStatus({
     : connection.error ? t("connection.disconnected") : t("connection.connected");
   const isSkillsActive = (route === "settings" && activeSettingsTab === "skills") || route === "skills" || route === "skillDetail";
   const isTemplatesActive = (route === "settings" && activeSettingsTab === "templates") || route === "templates" || route === "templateDetail";
-  const isSettingsActive = route === "settings" && !isSkillsActive && !isTemplatesActive;
-  const isSystemRoute = isSettingsActive || isSkillsActive || isTemplatesActive;
+  const isConnectorCatalogActive = route === "settings" && activeSettingsTab === "connectorCatalog";
+  const isSettingsActive = route === "settings" && !isSkillsActive && !isTemplatesActive && !isConnectorCatalogActive;
+  const isSystemRoute = isSettingsActive || isSkillsActive || isTemplatesActive || isConnectorCatalogActive;
 
   useEffect(() => {
     if (!open) return;
@@ -2392,6 +2411,14 @@ function ConnectionStatus({
             >
               <LayoutTemplate size={15} aria-hidden="true" />
               <span>{t("nav.templates")}</span>
+            </button>
+            <button
+              type="button"
+              className={`connection-panel-nav-item${isConnectorCatalogActive ? " is-active" : ""}`}
+              onClick={() => { setOpen(false); onOpenConnectorCatalog(); }}
+            >
+              <Library size={15} aria-hidden="true" />
+              <span>{t("nav.connectorCatalog")}</span>
             </button>
           </nav>
 

@@ -73,6 +73,7 @@ test("unified sidebar footer menu exposes Settings, Skills, and Agent Templates 
   await expect(panel.getByRole("button", { name: "Settings", exact: true })).toBeVisible();
   await expect(panel.getByRole("button", { name: "Skills", exact: true })).toBeVisible();
   await expect(panel.getByRole("button", { name: "Agent Templates", exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Connector Catalog", exact: true })).toBeVisible();
 
   await panel.getByRole("button", { name: "Skills", exact: true }).click();
   await expect(page).toHaveURL(/\/settings\?tab=skills$/);
@@ -86,6 +87,12 @@ test("unified sidebar footer menu exposes Settings, Skills, and Agent Templates 
   await expect(page.locator("#settings-panel .templates-inner")).toBeVisible();
 
   await footerButtons.first().click();
+  await panel.getByRole("button", { name: "Connector Catalog", exact: true }).click();
+  await expect(page).toHaveURL(/\/settings\?tab=connectorCatalog$/);
+  await expect(page.locator("#settings-tab-connectorCatalog")).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator("#settings-panel .connector-catalog-page")).toBeVisible();
+
+  await footerButtons.first().click();
   await panel.getByRole("button", { name: "Settings", exact: true }).click();
   await expect(page).toHaveURL(/\/settings\?tab=general$/);
   await expect(page.locator("#settings-tab-general")).toHaveAttribute("aria-selected", "true");
@@ -97,4 +104,8 @@ test("unified sidebar footer menu exposes Settings, Skills, and Agent Templates 
   await page.goto("/templates");
   await expect(page).toHaveURL(/\/settings\?tab=templates$/);
   await expect(page.locator("#settings-tab-templates")).toHaveAttribute("aria-selected", "true");
+
+  await page.goto("/connector-catalog");
+  await expect(page).toHaveURL(/\/settings\?tab=connectorCatalog$/);
+  await expect(page.locator("#settings-tab-connectorCatalog")).toHaveAttribute("aria-selected", "true");
 });

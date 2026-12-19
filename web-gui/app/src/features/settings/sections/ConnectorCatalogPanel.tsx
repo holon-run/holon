@@ -1,11 +1,25 @@
-import { PackageHttpMapping } from "./PackageHttpMapping";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Package, RefreshCw, Settings2, Trash2, Upload, X } from "lucide-react";
+import {
+  CheckCircle2,
+  Globe,
+  Package,
+  Plug,
+  RefreshCw,
+  Search,
+  Settings2,
+  Terminal,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "../../../components/ui/Badge";
 import { Button } from "../../../components/ui/Button";
 import { Card } from "../../../components/ui/Card";
+import { EmptyState } from "../../../components/ui/EmptyState";
+import { SegmentedControl, SegmentedControlButton } from "../../../components/ui/SegmentedControl";
+import { Skeleton } from "../../../components/ui/Skeleton";
 import { createRuntimeClient } from "../../../runtime/client";
 import type {
   ConnectorCatalog,
@@ -17,13 +31,22 @@ import type {
   RuntimeConnection,
   SetCredentialOptions,
 } from "../../../runtime/types";
+import {
+  readCachedConnectorCatalog,
+  readCachedInstalledPackages,
+  writeCachedConnectorCatalog,
+  writeCachedInstalledPackages,
+} from "./connector-catalog-cache";
 import { isMcpPackageProtocol } from "./connector-package-helpers";
 import { ConnectorPackageConfigureModal } from "./ConnectorPackageConfigureModal";
 import { ConnectorPackageImportModal } from "./ConnectorPackageImportModal";
+import { PackageHttpMapping } from "./PackageHttpMapping";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+type CatalogViewMode = "catalog" | "installed";
 
 interface ConnectorCatalogPanelProps {
   connection: RuntimeConnection;
@@ -37,7 +60,9 @@ interface ConnectorCatalogPanelProps {
   ) => Promise<CredentialMutationResult | undefined>;
   onRefreshConnectors: () => Promise<void>;
   onOpenCredentials: () => void;
+  onOpenConnectors?: () => void;
   onOpenBindings: (connectorId: string) => void;
+  onInstalledCountChange?: (count: number) => void;
 }
 
 /**
@@ -53,74 +78,195 @@ export function ConnectorCatalogPanel({
   onSetCredential,
   onRefreshConnectors,
   onOpenCredentials,
+  onOpenConnectors,
   onOpenBindings,
+  onInstalledCountChange,
 }: ConnectorCatalogPanelProps) {
   const { t } = useTranslation();
   const client = useMemo(() => createRuntimeClient(connection), [connection]);
 
-  const [catalog, setCatalog] = useState<ConnectorCatalog | null>(null);
-  const [catalogLoading, setCatalogLoading] = useState(true);
+  const initialCachedCatalog = useMemo(
+    () => readCachedConnectorCatalog(connection.baseUrl),
+    [connection.baseUrl],
+  );
+  const initialCachedPackages = useMemo(
+    () => readCachedInstalledPackages(connection.baseUrl),
+    [connection.baseUrl],
+  );
+
+  const [activeView, setActiveView] = useState<CatalogViewMode>("catalog");
+  const [catalog, setCatalog] = useState<ConnectorCatalog | null>(
+    () => initialCachedCatalog?.catalog ?? null,
+  );
+  const [catalogFetchedAt, setCatalogFetchedAt] = useState<number | null>(
+    () => initialCachedCatalog?.fetchedAt ?? null,
+  );
+  const [catalogLoading, setCatalogLoading] = useState<boolean>(
+    () => !initialCachedCatalog?.isFresh,
+  );
   const [catalogError, setCatalogError] = useState<string | undefined>();
-  const [packages, setPackages] = useState<InstalledConnectorPackage[]>([]);
-  const [packagesLoading, setPackagesLoading] = useState(true);
+  const [packages, setPackages] = useState<InstalledConnectorPackage[]>(
+    () => initialCachedPackages ?? [],
+  );
+  const [packagesLoading, setPackagesLoading] = useState<boolean>(
+    () => initialCachedPackages === null,
+  );
   const [packagesError, setPackagesError] = useState<string | undefined>();
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | undefined>();
   const [statusMessage, setStatusMessage] = useState<string | undefined>();
   const [recentlyConfiguredId, setRecentlyConfiguredId] = useState<string | null>(null);
+  const [recentlyInstalledKey, setRecentlyInstalledKey] = useState<string | null>(null);
   const [configureTarget, setConfigureTarget] = useState<InstalledConnectorPackage | null>(null);
   const [savingInstance, setSavingInstance] = useState(false);
   const [uninstallTarget, setUninstallTarget] = useState<InstalledConnectorPackage | null>(null);
   const [uninstallError, setUninstallError] = useState<string | undefined>();
   const [importOpen, setImportOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [protocolFilter, setProtocolFilter] = useState<"all" | "openapi" | "mcp">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "installed" | "not_installed">("all");
+
+  const formatOutcome = useCallback(
+    (outcome: string): string =>
+      t(`settings.connectors.catalog.outcome_${outcome}`, { defaultValue: outcome }),
+    [t],
+  );
 
   const loadPackages = useCallback(async () => {
     setPackagesLoading(true);
     setPackagesError(undefined);
     try {
-      setPackages(await client.listConnectorPackages());
+      const next = await client.listConnectorPackages();
+      setPackages(next);
+      writeCachedInstalledPackages(connection.baseUrl, next);
+      onInstalledCountChange?.(next.length);
     } catch (error) {
       setPackagesError(errorMessage(error));
     } finally {
       setPackagesLoading(false);
     }
-  }, [client]);
+  }, [client, connection.baseUrl, onInstalledCountChange]);
 
-  const loadCatalog = useCallback(async () => {
-    setCatalogLoading(true);
-    setCatalogError(undefined);
-    try {
-      setCatalog(await client.getConnectorCatalog());
-    } catch (error) {
-      setCatalogError(errorMessage(error));
-    } finally {
-      setCatalogLoading(false);
-    }
-  }, [client]);
+  const loadCatalog = useCallback(
+    async (options?: { force?: boolean }) => {
+      if (!options?.force) {
+        const cached = readCachedConnectorCatalog(connection.baseUrl);
+        if (cached) {
+          setCatalog(cached.catalog);
+          setCatalogFetchedAt(cached.fetchedAt);
+          if (cached.isFresh) {
+            setCatalogLoading(false);
+            setCatalogError(undefined);
+            return;
+          }
+        }
+      }
+      setCatalogLoading(true);
+      setCatalogError(undefined);
+      try {
+        const fresh = await client.getConnectorCatalog();
+        const stored = writeCachedConnectorCatalog(connection.baseUrl, fresh);
+        setCatalog(stored.catalog);
+        setCatalogFetchedAt(stored.fetchedAt);
+      } catch (error) {
+        setCatalogError(errorMessage(error));
+      } finally {
+        setCatalogLoading(false);
+      }
+    },
+    [client, connection.baseUrl],
+  );
 
   useEffect(() => {
     void loadCatalog();
     void loadPackages();
   }, [loadCatalog, loadPackages]);
 
-  const installedKeys = useMemo(
-    () => new Set(packages.map((pkg) => `${pkg.source}/${pkg.id}@${pkg.version}`)),
+  const installedByKey = useMemo(
+    () => new Map(packages.map((pkg) => [`${pkg.source}/${pkg.id}@${pkg.version}`, pkg])),
     [packages],
   );
+
+  const installedKeys = useMemo(
+    () => new Set(installedByKey.keys()),
+    [installedByKey],
+  );
+
+  const recentlyInstalledPkg = useMemo(
+    () =>
+      recentlyInstalledKey
+        ? packages.find(
+            (pkg) => `${pkg.source}/${pkg.id}@${pkg.version}` === recentlyInstalledKey && !pkg.lockError,
+          ) ?? null
+        : null,
+    [packages, recentlyInstalledKey],
+  );
+
+  const filteredCatalogConnectors = useMemo(() => {
+    const entries = catalog?.connectors ?? [];
+    const normalizedQuery = searchQuery.trim().toLowerCase();
+    return entries.filter((entry) => {
+      const hasInstalledVersion = entry.versions.some((version) =>
+        installedKeys.has(`official/${entry.id}@${version.version}`),
+      );
+      if (statusFilter === "installed" && !hasInstalledVersion) return false;
+      if (statusFilter === "not_installed" && hasInstalledVersion) return false;
+      if (protocolFilter !== "all") {
+        const matchesProtocol = entry.versions.some((version) =>
+          protocolFilter === "mcp"
+            ? isMcpPackageProtocol(version.protocol)
+            : !isMcpPackageProtocol(version.protocol),
+        );
+        if (!matchesProtocol) return false;
+      }
+      if (!normalizedQuery) return true;
+      const haystack = [
+        entry.id,
+        entry.name,
+        entry.summary ?? "",
+        ...entry.versions.flatMap((version) => [
+          version.version,
+          version.protocol,
+          version.baseUrl ?? "",
+          version.command ?? "",
+          ...(version.args ?? []),
+          ...version.capabilities,
+          ...version.operations.flatMap((op) => [op.method, op.path, op.operationId]),
+        ]),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(normalizedQuery);
+    });
+  }, [catalog, installedKeys, protocolFilter, searchQuery, statusFilter]);
+
+  const hasActiveFilter =
+    searchQuery.trim().length > 0 || protocolFilter !== "all" || statusFilter !== "all";
+
+  const cacheFreshnessText = useMemo(() => {
+    if (!catalogFetchedAt) return null;
+    const elapsedMs = Math.max(0, Date.now() - catalogFetchedAt);
+    const minutes = Math.floor(elapsedMs / 60_000);
+    if (minutes < 1) return t("settings.connectors.catalog.cachedJustNow");
+    if (minutes < 60) return t("settings.connectors.catalog.cachedMinutesAgo", { count: minutes });
+    return t("settings.connectors.catalog.cachedHoursAgo", { count: Math.floor(minutes / 60) });
+  }, [catalogFetchedAt, t]);
 
   async function handleInstall(id: string, version: string) {
     setBusyKey(`install:${id}@${version}`);
     setActionError(undefined);
     setRecentlyConfiguredId(null);
+    setRecentlyInstalledKey(null);
     try {
       const result = await client.installConnectorPackage({ id, version });
       setStatusMessage(
         t("settings.connectors.catalog.installResult", {
           id: result.id,
           version: result.version,
-          outcome: result.outcome,
+          outcome: formatOutcome(result.outcome),
         }),
       );
+      setRecentlyInstalledKey(`official/${result.id}@${result.version}`);
       await loadPackages();
     } catch (error) {
       setActionError(errorMessage(error));
@@ -133,14 +279,17 @@ export function ConnectorCatalogPanel({
     // A new status message must not keep the stale "Manage bindings"
     // action of a previously registered instance.
     setRecentlyConfiguredId(null);
+    setRecentlyInstalledKey(null);
     const result = await client.importConnectorPackage(input);
     setStatusMessage(
       t("settings.connectors.import.result", {
         id: result.id,
         version: result.version,
-        outcome: result.outcome,
+        outcome: formatOutcome(result.outcome),
       }),
     );
+    setRecentlyInstalledKey(`${result.source}/${result.id}@${result.version}`);
+    setActiveView("installed");
     await loadPackages();
     return result;
   }
@@ -151,6 +300,7 @@ export function ConnectorCatalogPanel({
       await client.putConnector(connectorId, definition);
       const pkg = configureTarget;
       setConfigureTarget(null);
+      setRecentlyInstalledKey(null);
       setRecentlyConfiguredId(connectorId);
       if (pkg) {
         setStatusMessage(
@@ -175,6 +325,7 @@ export function ConnectorCatalogPanel({
     // The registered instance this action pointed to may be gone; never
     // keep a stale "Manage bindings" action on the uninstall message.
     setRecentlyConfiguredId(null);
+    setRecentlyInstalledKey(null);
     try {
       await client.uninstallConnectorPackage(target.source, target.id, target.version);
       setUninstallTarget(null);
@@ -193,374 +344,656 @@ export function ConnectorCatalogPanel({
   }
 
   return (
-    <div className="settings-section-stack">
-      <Card className="settings-card">
-        <div className="settings-card-head">
-          <div>
-            <span className="eyebrow">{t("settings.connectors.catalog.eyebrow")}</span>
-            <h2>{t("settings.connectors.catalog.heading")}</h2>
-          </div>
-          <div className="settings-inline-actions">
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={catalogLoading}
-              onClick={() => void loadCatalog()}
-            >
-              <RefreshCw size={14} aria-hidden="true" />
-              {catalogLoading
-                ? t("settings.connectors.catalog.refreshing")
-                : t("settings.connectors.catalog.refresh")}
-            </Button>
-          </div>
+    <div className="settings-section-stack connector-catalog-page">
+      <div className="connector-catalog-header">
+        <div className="connector-catalog-header-copy">
+          <span className="eyebrow">{t("settings.connectors.catalog.eyebrow")}</span>
+          <h2>{t("settings.connectors.catalog.heading")}</h2>
+          <p className="settings-muted">{t("settings.connectors.catalog.description")}</p>
+          {catalog?.origin || cacheFreshnessText ? (
+            <p className="connector-catalog-meta-line">
+              {catalog?.origin ? (
+                <span>{t("settings.connectors.catalog.origin", { origin: catalog.origin })}</span>
+              ) : null}
+              {catalog?.origin && cacheFreshnessText ? <span aria-hidden="true">·</span> : null}
+              {cacheFreshnessText ? <span>{cacheFreshnessText}</span> : null}
+            </p>
+          ) : null}
         </div>
-
-        <p className="settings-muted">{t("settings.connectors.catalog.description")}</p>
-        {catalog?.origin ? (
-          <p className="settings-muted">
-            {t("settings.connectors.catalog.origin", { origin: catalog.origin })}
-          </p>
-        ) : null}
-        {catalogError ? <div className="settings-error-banner">{catalogError}</div> : null}
-        {actionError ? <div className="settings-error-banner">{actionError}</div> : null}
-        {statusMessage ? (
-          <div
-            className="settings-callout"
-            style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}
+        <div className="settings-inline-actions">
+          {onOpenConnectors ? (
+            <Button type="button" variant="ghost" onClick={onOpenConnectors}>
+              <Plug size={14} aria-hidden="true" />
+              {t("settings.connectors.catalog.openConnectorsAction")}
+              {existingConnectorIds.length > 0 ? (
+                <span className="connector-count-pill">{existingConnectorIds.length}</span>
+              ) : null}
+            </Button>
+          ) : null}
+          <Button
+            type="button"
+            variant="secondary"
+            disabled={packagesLoading}
+            onClick={() => {
+              setActionError(undefined);
+              setImportOpen(true);
+            }}
           >
-            <span>{statusMessage}</span>
-            {recentlyConfiguredId ? (
-              <Button
-                type="button"
-                variant="secondary"
-                onClick={() => {
-                  const id = recentlyConfiguredId;
-                  setRecentlyConfiguredId(null);
-                  onOpenBindings(id);
-                }}
-              >
-                {t("settings.connectors.bindNowAction")}
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
-
-        {catalogLoading && !catalog ? (
-          <p className="settings-muted">{t("settings.connectors.catalog.loading")}</p>
-        ) : null}
-        {catalog && catalog.connectors.length === 0 ? (
-          <p className="settings-muted">{t("settings.connectors.catalog.empty")}</p>
-        ) : null}
-        {catalog && catalog.connectors.length > 0 ? (
-          <div className="settings-provider-list">
-            {catalog.connectors.map((entry) => (
-              <div key={entry.id} className="settings-provider-row">
-                <div className="settings-provider-meta">
-                  <div className="settings-provider-title">
-                    <Package size={15} aria-hidden="true" />
-                    <strong>{entry.name}</strong>
-                    <code>{entry.id}</code>
-                    <Badge tone="accent">
-                      {t("settings.connectors.catalog.latestBadge", {
-                        version: entry.latestVersion,
-                      })}
-                    </Badge>
-                  </div>
-                  {entry.summary ? <p className="settings-muted">{entry.summary}</p> : null}
-                  {entry.versions.map((version) => {
-                    const key = `install:${entry.id}@${version.version}`;
-                    const installed = installedKeys.has(`official/${entry.id}@${version.version}`);
-                    const isMcp = isMcpPackageProtocol(version.protocol);
-                    return (
-                      <div key={version.version} className="settings-provider-row">
-                        <div className="settings-provider-meta">
-                          <div className="settings-provider-title">
-                            <Badge tone="neutral">v{version.version}</Badge>
-                            <Badge tone="muted">{version.protocol}</Badge>
-                            {isMcp && version.transport ? (
-                              <Badge tone="muted">{version.transport}</Badge>
-                            ) : null}
-                            {!isMcp && version.authType ? (
-                              <Badge tone="neutral">
-                                {t(`settings.connectors.auth.${version.authType}`, {
-                                  defaultValue: version.authType,
-                                })}
-                              </Badge>
-                            ) : null}
-                            {version.baseUrl ? <code>{version.baseUrl}</code> : null}
-                          </div>
-                          <PackageHttpMapping auth={version.httpAuth} />
-                          {isMcp && version.command ? (
-                            <div className="settings-section-stack">
-                              <p className="settings-muted">
-                                {t("settings.connectors.package.mcpCommandLabel")}:{" "}
-                                <code>{version.command}</code>
-                              </p>
-                              <div className="settings-muted">
-                                <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
-                                {version.args && version.args.length > 0 ? (
-                                  <ul>
-                                    {version.args.map((arg, index) => (
-                                      <li key={`${version.version}-arg-${index}`}>
-                                        <code>{arg}</code>
-                                      </li>
-                                    ))}
-                                  </ul>
-                                ) : (
-                                  <span>{t("settings.connectors.package.mcpArgsNone")}</span>
-                                )}
-                              </div>
-                              {version.config && version.config.length > 0 ? (
-                                <p className="settings-muted">
-                                  {t("settings.connectors.package.mcpConfigLabel")}:{" "}
-                                  {version.config
-                                    .map(
-                                      (field) =>
-                                        `${field.name} (${field.type}, ${
-                                          field.required
-                                            ? t("settings.connectors.package.mcpRequiredTag")
-                                            : t("settings.connectors.package.mcpOptionalTag")
-                                        }) → ${field.env}`,
-                                    )
-                                    .join(" · ")}
-                                </p>
-                              ) : null}
-                              {version.credentials && version.credentials.length > 0 ? (
-                                <p className="settings-muted">
-                                  {t("settings.connectors.package.mcpCredentialsLabel")}:{" "}
-                                  {version.credentials
-                                    .map(
-                                      (slot) =>
-                                        `${slot.name} (${
-                                          slot.required
-                                            ? t("settings.connectors.package.mcpRequiredTag")
-                                            : t("settings.connectors.package.mcpOptionalTag")
-                                        }) → ${slot.env}`,
-                                    )
-                                    .join(" · ")}
-                                </p>
-                              ) : null}
-                              {version.permissions && version.permissions.length > 0 ? (
-                                <p className="settings-muted">
-                                  {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
-                                  {version.permissions.join(", ")}
-                                </p>
-                              ) : null}
-                              <p className="settings-muted">
-                                {t("settings.connectors.package.mcpExecutionWarning")}
-                              </p>
-                            </div>
-                          ) : null}
-                          {version.capabilities.length > 0 ? (
-                            <p className="settings-muted">{version.capabilities.join(" · ")}</p>
-                          ) : null}
-                          {version.operations.length > 0 ? (
-                            <p className="settings-muted">
-                              {version.operations
-                                .map(
-                                  (operation) =>
-                                    `${operation.method} ${operation.path} (${operation.operationId})`,
-                                )
-                                .join(" · ")}
-                            </p>
-                          ) : null}
-                        </div>
-                        <div className="settings-inline-actions">
-                          {installed ? (
-                            <Badge tone="success">
-                              {t("settings.connectors.catalog.installedBadge")}
-                            </Badge>
-                          ) : (
-                            <Button
-                              type="button"
-                              variant="accent"
-                              disabled={busyKey !== null}
-                              onClick={() => void handleInstall(entry.id, version.version)}
-                            >
-                              {busyKey === key
-                                ? t("settings.connectors.catalog.installing")
-                                : t("settings.connectors.catalog.installAction", {
-                                    version: version.version,
-                                  })}
-                            </Button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : null}
-      </Card>
-
-      <Card className="settings-card">
-        <div className="settings-card-head">
-          <div>
-            <h2>{t("settings.connectors.catalog.installedHeading")}</h2>
-          </div>
-          <div className="settings-inline-actions">
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={packagesLoading}
-              onClick={() => void loadPackages()}
-            >
-              <RefreshCw size={14} aria-hidden="true" />
-              {packagesLoading ? t("common.refreshing") : t("common.refresh")}
-            </Button>
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={packagesLoading}
-              onClick={() => {
-                setActionError(undefined);
-                setImportOpen(true);
-              }}
-            >
-              <Upload size={14} aria-hidden="true" />
-              {t("settings.connectors.import.openAction")}
-            </Button>
-          </div>
+            <Upload size={14} aria-hidden="true" />
+            {t("settings.connectors.import.openAction")}
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            disabled={catalogLoading}
+            onClick={() => void loadCatalog({ force: true })}
+          >
+            <RefreshCw size={14} className={catalogLoading ? "animate-spin" : undefined} aria-hidden="true" />
+            {catalogLoading
+              ? t("settings.connectors.catalog.refreshing")
+              : t("settings.connectors.catalog.refresh")}
+          </Button>
         </div>
+      </div>
 
-        {packagesError ? <div className="settings-error-banner">{packagesError}</div> : null}
-        {packagesLoading && packages.length === 0 ? (
-          <p className="settings-muted">{t("settings.connectors.catalog.packagesLoading")}</p>
+      <div className="connector-catalog-subnav">
+        <SegmentedControl label={t("settings.connectors.catalog.tabsAriaLabel")}>
+          <SegmentedControlButton
+            active={activeView === "catalog"}
+            aria-pressed={activeView === "catalog"}
+            onClick={() => setActiveView("catalog")}
+          >
+            {t("settings.connectors.catalog.tabCatalog")}
+            <span className="connector-tab-count">{catalog?.connectors.length ?? 0}</span>
+          </SegmentedControlButton>
+          <SegmentedControlButton
+            active={activeView === "installed"}
+            aria-pressed={activeView === "installed"}
+            onClick={() => setActiveView("installed")}
+          >
+            {t("settings.connectors.catalog.tabInstalled")}
+            <span className="connector-tab-count">{packages.length}</span>
+          </SegmentedControlButton>
+        </SegmentedControl>
+
+        {activeView === "installed" ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={packagesLoading}
+            onClick={() => void loadPackages()}
+          >
+            <RefreshCw size={13} className={packagesLoading ? "animate-spin" : undefined} aria-hidden="true" />
+            {packagesLoading ? t("common.refreshing") : t("common.refresh")}
+          </Button>
         ) : null}
-        {!packagesLoading && packages.length === 0 ? (
-          <p className="settings-muted">{t("settings.connectors.catalog.installedEmpty")}</p>
-        ) : null}
-        {packages.length > 0 ? (
-          <div className="settings-provider-list">
-            {packages.map((pkg) => {
-              const rowKey = `${pkg.source}/${pkg.id}@${pkg.version}`;
-              const isMcp = isMcpPackageProtocol(pkg.protocol);
-              return (
-                <div key={rowKey} className="settings-provider-row">
-                  <div className="settings-provider-meta">
-                    <div className="settings-provider-title">
-                      <Badge tone={pkg.source === "official" ? "accent" : "neutral"}>
-                        {t(`settings.connectors.package.source_${pkg.source}`)}
-                      </Badge>
-                      <code>{pkg.id}</code>
-                      <Badge tone="neutral">v{pkg.version}</Badge>
-                      {!isMcp && pkg.authType ? (
-                        <Badge tone="neutral">
-                          {t(`settings.connectors.auth.${pkg.authType}`, {
-                            defaultValue: pkg.authType,
-                          })}
-                        </Badge>
-                      ) : null}
-                      {isMcp ? <Badge tone="muted">MCP</Badge> : null}
-                    </div>
-                    {pkg.name || pkg.summary ? (
-                      <p className="settings-muted">{[pkg.name, pkg.summary].filter(Boolean).join(" · ")}</p>
+      </div>
+
+      {actionError || statusMessage ? (
+        <div className="connector-catalog-feedback" role="status" aria-live="polite">
+          {actionError ? <div className="settings-error-banner">{actionError}</div> : null}
+          {statusMessage ? (
+            <div className="settings-callout connector-catalog-status-callout">
+              <span className="connector-catalog-status-text">
+                <CheckCircle2 size={15} className="connector-status-icon" aria-hidden="true" />
+                <span>{statusMessage}</span>
+              </span>
+              <div className="settings-inline-actions">
+                {recentlyInstalledPkg ? (
+                  <Button
+                    type="button"
+                    variant="accent"
+                    size="sm"
+                    onClick={() => {
+                      const target = recentlyInstalledPkg;
+                      setRecentlyInstalledKey(null);
+                      setConfigureTarget(target);
+                    }}
+                  >
+                    <Settings2 size={14} aria-hidden="true" />
+                    {t("settings.connectors.catalog.configureNowAction")}
+                  </Button>
+                ) : null}
+                {recentlyConfiguredId ? (
+                  <>
+                    {onOpenConnectors ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setRecentlyConfiguredId(null);
+                          onOpenConnectors();
+                        }}
+                      >
+                        <Plug size={14} aria-hidden="true" />
+                        {t("settings.connectors.catalog.viewConnectorsAction")}
+                      </Button>
                     ) : null}
-                    <p className="settings-muted">
-                      {pkg.baseUrl ? (
-                        <>
-                          <code>{pkg.baseUrl}</code> ·{" "}
-                        </>
-                      ) : null}
-                      {t("settings.connectors.catalog.files", { count: pkg.files })}
-                    </p>
-                    <PackageHttpMapping auth={pkg.httpAuth} />
-                    {pkg.mcp ? (
-                      <div className="settings-section-stack">
-                        <p className="settings-muted">
-                          {t("settings.connectors.package.mcpCommandLabel")}:{" "}
-                          <code>{pkg.mcp.command}</code>
-                        </p>
-                        <div className="settings-muted">
-                          <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
-                          {pkg.mcp.args.length > 0 ? (
-                            <ul>
-                              {pkg.mcp.args.map((arg, index) => (
-                                <li key={`${rowKey}-arg-${index}`}>
-                                  <code>{arg}</code>
-                                </li>
-                              ))}
-                            </ul>
-                          ) : (
-                            <span>{t("settings.connectors.package.mcpArgsNone")}</span>
-                          )}
-                        </div>
-                        {pkg.mcp.config.length > 0 ? (
-                          <p className="settings-muted">
-                            {t("settings.connectors.package.mcpConfigLabel")}:{" "}
-                            {pkg.mcp.config
-                              .map(
-                                (field) =>
-                                  `${field.name} (${field.type}, ${
-                                    field.required
-                                      ? t("settings.connectors.package.mcpRequiredTag")
-                                      : t("settings.connectors.package.mcpOptionalTag")
-                                  }) → ${field.env}`,
-                              )
-                              .join(" · ")}
-                          </p>
-                        ) : null}
-                        {pkg.mcp.credentials.length > 0 ? (
-                          <p className="settings-muted">
-                            {t("settings.connectors.package.mcpCredentialsLabel")}:{" "}
-                            {pkg.mcp.credentials
-                              .map(
-                                (slot) =>
-                                  `${slot.name} (${
-                                    slot.required
-                                      ? t("settings.connectors.package.mcpRequiredTag")
-                                      : t("settings.connectors.package.mcpOptionalTag")
-                                  }) → ${slot.env}`,
-                              )
-                              .join(" · ")}
-                          </p>
-                        ) : null}
-                        {pkg.mcp.permissions.length > 0 ? (
-                          <p className="settings-muted">
-                            {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
-                            {pkg.mcp.permissions.join(", ")}
-                          </p>
-                        ) : null}
-                      </div>
-                    ) : null}
-                    {pkg.lockError ? (
-                      <div className="settings-error-banner">
-                        {t("settings.connectors.catalog.lockError", { error: pkg.lockError })}
-                      </div>
-                    ) : null}
-                  </div>
-                  <div className="settings-inline-actions">
                     <Button
                       type="button"
                       variant="secondary"
-                      disabled={Boolean(pkg.lockError) || busyKey !== null}
-                      onClick={() => setConfigureTarget(pkg)}
-                    >
-                      <Settings2 size={14} aria-hidden="true" />
-                      {t("settings.connectors.catalog.configureAction")}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      className="btn-danger-outline"
-                      disabled={busyKey !== null}
+                      size="sm"
                       onClick={() => {
-                        setUninstallError(undefined);
-                        setUninstallTarget(pkg);
+                        const id = recentlyConfiguredId;
+                        setRecentlyConfiguredId(null);
+                        onOpenBindings(id);
                       }}
                     >
-                      <Trash2 size={14} aria-hidden="true" />
-                      {t("settings.connectors.catalog.uninstallAction")}
+                      {t("settings.connectors.bindNowAction")}
                     </Button>
+                  </>
+                ) : null}
+                <button
+                  type="button"
+                  className="modal-close"
+                  aria-label={t("common.dismiss")}
+                  onClick={() => {
+                    setStatusMessage(undefined);
+                    setRecentlyConfiguredId(null);
+                    setRecentlyInstalledKey(null);
+                  }}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {activeView === "catalog" ? (
+        <Card className="settings-card connector-catalog-surface">
+          {catalogError ? <div className="settings-error-banner">{catalogError}</div> : null}
+
+          {catalog && catalog.connectors.length > 0 ? (
+            <div className="connector-catalog-toolbar" role="search">
+              <div className="connector-preset-search connector-catalog-search">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder={t("settings.connectors.catalog.searchPlaceholder")}
+                  aria-label={t("settings.connectors.catalog.searchLabel")}
+                />
+                {searchQuery ? (
+                  <button
+                    type="button"
+                    className="provider-directory-search-clear"
+                    aria-label={t("common.close")}
+                    onClick={() => setSearchQuery("")}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+              <label className="connector-catalog-filter">
+                <span>{t("settings.connectors.catalog.protocolLabel")}</span>
+                <select
+                  value={protocolFilter}
+                  onChange={(event) => setProtocolFilter(event.target.value as "all" | "openapi" | "mcp")}
+                >
+                  <option value="all">{t("settings.connectors.catalog.protocolAll")}</option>
+                  <option value="openapi">{t("settings.connectors.catalog.protocolOpenApi")}</option>
+                  <option value="mcp">{t("settings.connectors.catalog.protocolMcp")}</option>
+                </select>
+              </label>
+              <label className="connector-catalog-filter">
+                <span>{t("settings.connectors.catalog.statusLabel")}</span>
+                <select
+                  value={statusFilter}
+                  onChange={(event) =>
+                    setStatusFilter(event.target.value as "all" | "installed" | "not_installed")
+                  }
+                >
+                  <option value="all">{t("settings.connectors.catalog.statusAll")}</option>
+                  <option value="installed">{t("settings.connectors.catalog.statusInstalled")}</option>
+                  <option value="not_installed">{t("settings.connectors.catalog.statusNotInstalled")}</option>
+                </select>
+              </label>
+            </div>
+          ) : null}
+
+          {catalogLoading && !catalog ? (
+            <div className="connector-catalog-skeleton-grid" aria-busy="true">
+              <p className="sr-only">{t("settings.connectors.catalog.loading")}</p>
+              {[0, 1, 2, 3].map((idx) => (
+                <div key={idx} className="connector-catalog-card connector-catalog-skeleton">
+                  <div className="connector-card-head">
+                    <Skeleton className="h-9 w-9 rounded-lg" />
+                    <div className="flex-1 space-y-2">
+                      <Skeleton className="h-4 w-36" />
+                      <Skeleton className="h-3 w-24" />
+                    </div>
                   </div>
+                  <Skeleton className="h-3 w-full" />
+                  <Skeleton className="h-3 w-3/4" />
+                  <Skeleton className="h-8 w-28" />
                 </div>
-              );
-            })}
-          </div>
-        ) : null}
-      </Card>
+              ))}
+            </div>
+          ) : null}
+
+          {catalog && catalog.connectors.length === 0 ? (
+            <EmptyState
+              icon={<Package size={20} />}
+              title={t("settings.connectors.catalog.empty")}
+              description={t("settings.connectors.catalog.description")}
+            />
+          ) : null}
+
+          {catalog && catalog.connectors.length > 0 && filteredCatalogConnectors.length === 0 ? (
+            <div className="connector-catalog-empty-filter">
+              <p className="settings-muted">{t("settings.connectors.catalog.noMatches")}</p>
+              {hasActiveFilter ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setProtocolFilter("all");
+                    setStatusFilter("all");
+                  }}
+                >
+                  {t("settings.connectors.catalog.clearFilters")}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {catalog && filteredCatalogConnectors.length > 0 ? (
+            <>
+              {hasActiveFilter ? (
+                <p className="settings-muted">
+                  {t("settings.connectors.catalog.showingCatalog", {
+                    visible: filteredCatalogConnectors.length,
+                    total: catalog.connectors.length,
+                  })}
+                </p>
+              ) : null}
+              <div className="connector-catalog-grid">
+                {filteredCatalogConnectors.map((entry) => {
+                  const primaryProtocol = entry.versions[entry.versions.length - 1]?.protocol ?? "";
+                  const entryIsMcp = isMcpPackageProtocol(primaryProtocol);
+                  const anyVersionInstalled = entry.versions.some((v) =>
+                    installedKeys.has(`official/${entry.id}@${v.version}`),
+                  );
+                  return (
+                    <article key={entry.id} className="settings-provider-row connector-catalog-card">
+                      <div className="connector-card-head">
+                        <span
+                          className={`connector-icon-tile ${entryIsMcp ? "is-mcp" : "is-openapi"}`}
+                          aria-hidden="true"
+                        >
+                          {entryIsMcp ? <Terminal size={17} /> : <Globe size={17} />}
+                        </span>
+                        <div className="connector-card-title-group">
+                          <div className="connector-card-title-row">
+                            <strong>{entry.name}</strong>
+                            <Badge tone={entryIsMcp ? "accent" : "neutral"}>
+                              {entryIsMcp
+                                ? t("settings.connectors.catalog.protocolMcp")
+                                : t("settings.connectors.catalog.protocolOpenApi")}
+                            </Badge>
+                            {anyVersionInstalled ? (
+                              <Badge tone="success">
+                                {t("settings.connectors.catalog.installedBadge")}
+                              </Badge>
+                            ) : null}
+                          </div>
+                          <div className="connector-card-subtitle-row">
+                            <code>{entry.id}</code>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {t("settings.connectors.catalog.latestBadge", {
+                                version: entry.latestVersion,
+                              })}
+                            </span>
+                            {entry.versions.length > 1 ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>
+                                  {t("settings.connectors.catalog.versionsCount", {
+                                    count: entry.versions.length,
+                                  })}
+                                </span>
+                              </>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+
+                      {entry.summary ? <p className="connector-card-summary">{entry.summary}</p> : null}
+
+                      <div className="connector-version-list">
+                        {entry.versions.map((version) => {
+                          const key = `install:${entry.id}@${version.version}`;
+                          const installedPkg = installedByKey.get(`official/${entry.id}@${version.version}`);
+                          const installed = Boolean(installedPkg);
+                          const isMcp = isMcpPackageProtocol(version.protocol);
+                          return (
+                            <div key={version.version} className="connector-version-item">
+                              <div className="connector-version-main">
+                                <div className="connector-version-head">
+                                  <span className="connector-version-tag">v{version.version}</span>
+                                  <Badge tone="muted">{version.protocol}</Badge>
+                                  {isMcp && version.transport ? (
+                                    <Badge tone="muted">{version.transport}</Badge>
+                                  ) : null}
+                                  {!isMcp && version.authType ? (
+                                    <Badge tone="neutral">
+                                      {t(`settings.connectors.auth.${version.authType}`, {
+                                        defaultValue: version.authType,
+                                      })}
+                                    </Badge>
+                                  ) : null}
+                                </div>
+                                {version.baseUrl ? (
+                                  <code className="connector-version-endpoint">{version.baseUrl}</code>
+                                ) : null}
+                                {isMcp && version.command ? (
+                                  <details className="connector-disclosure">
+                                    <summary>
+                                      <span>{t("settings.connectors.catalog.mcpDetailsToggle")}</span>
+                                      <code className="connector-disclosure-preview">{version.command}</code>
+                                    </summary>
+                                    <div className="connector-disclosure-body">
+                                      <p className="settings-muted">
+                                        {t("settings.connectors.package.mcpCommandLabel")}:{" "}
+                                        <code>{version.command}</code>
+                                      </p>
+                                      <div className="settings-muted connector-audit-args">
+                                        <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
+                                        {version.args && version.args.length > 0 ? (
+                                          <ul className="connector-audit-arg-list">
+                                            {version.args.map((arg, index) => (
+                                              <li key={`${version.version}-arg-${index}`}>
+                                                <code>{arg}</code>
+                                              </li>
+                                            ))}
+                                          </ul>
+                                        ) : (
+                                          <span>{t("settings.connectors.package.mcpArgsNone")}</span>
+                                        )}
+                                      </div>
+                                      {version.config && version.config.length > 0 ? (
+                                        <p className="settings-muted">
+                                          {t("settings.connectors.package.mcpConfigLabel")}:{" "}
+                                          {version.config
+                                            .map(
+                                              (field) =>
+                                                `${field.name} (${field.type}, ${
+                                                  field.required
+                                                    ? t("settings.connectors.package.mcpRequiredTag")
+                                                    : t("settings.connectors.package.mcpOptionalTag")
+                                                }) → ${field.env}`,
+                                            )
+                                            .join(" · ")}
+                                        </p>
+                                      ) : null}
+                                      {version.credentials && version.credentials.length > 0 ? (
+                                        <p className="settings-muted">
+                                          {t("settings.connectors.package.mcpCredentialsLabel")}:{" "}
+                                          {version.credentials
+                                            .map(
+                                              (slot) =>
+                                                `${slot.name} (${
+                                                  slot.required
+                                                    ? t("settings.connectors.package.mcpRequiredTag")
+                                                    : t("settings.connectors.package.mcpOptionalTag")
+                                                }) → ${slot.env}`,
+                                            )
+                                            .join(" · ")}
+                                        </p>
+                                      ) : null}
+                                      {version.permissions && version.permissions.length > 0 ? (
+                                        <p className="settings-muted">
+                                          {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
+                                          {version.permissions.join(", ")}
+                                        </p>
+                                      ) : null}
+                                      <p className="settings-muted">
+                                        {t("settings.connectors.package.mcpExecutionWarning")}
+                                      </p>
+                                    </div>
+                                  </details>
+                                ) : null}
+                                <PackageHttpMapping auth={version.httpAuth} />
+                                {version.operations.length > 0 ? (
+                                  <details className="connector-disclosure">
+                                    <summary>
+                                      {t("settings.connectors.catalog.operationsToggle", {
+                                        count: version.operations.length,
+                                      })}
+                                    </summary>
+                                    <div className="connector-disclosure-body">
+                                      <p className="settings-muted">
+                                        {version.operations
+                                          .map(
+                                            (operation) =>
+                                              `${operation.method} ${operation.path} (${operation.operationId})`,
+                                          )
+                                          .join(" · ")}
+                                      </p>
+                                    </div>
+                                  </details>
+                                ) : null}
+                              </div>
+
+                              <div className="connector-version-action">
+                                {installed ? (
+                                  <Button
+                                    type="button"
+                                    variant="secondary"
+                                    size="sm"
+                                    disabled={Boolean(installedPkg?.lockError) || busyKey !== null}
+                                    onClick={() => {
+                                      if (installedPkg) setConfigureTarget(installedPkg);
+                                    }}
+                                  >
+                                    <Settings2 size={13} aria-hidden="true" />
+                                    {t("settings.connectors.catalog.configureNowAction")}
+                                  </Button>
+                                ) : (
+                                  <Button
+                                    type="button"
+                                    variant="accent"
+                                    size="sm"
+                                    disabled={busyKey !== null}
+                                    onClick={() => void handleInstall(entry.id, version.version)}
+                                  >
+                                    {busyKey === key
+                                      ? t("settings.connectors.catalog.installing")
+                                      : t("settings.connectors.catalog.installAction", {
+                                          version: version.version,
+                                        })}
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </>
+          ) : null}
+        </Card>
+      ) : (
+        <Card className="settings-card connector-catalog-surface">
+          {packagesError ? <div className="settings-error-banner">{packagesError}</div> : null}
+          {packagesLoading && packages.length === 0 ? (
+            <p className="settings-muted">{t("settings.connectors.catalog.packagesLoading")}</p>
+          ) : null}
+          {!packagesLoading && packages.length === 0 ? (
+            <EmptyState
+              icon={<Package size={20} />}
+              title={t("settings.connectors.catalog.installedEmpty")}
+              description={t("settings.connectors.catalog.description")}
+              action={
+                <Button type="button" variant="secondary" onClick={() => setActiveView("catalog")}>
+                  {t("settings.connectors.catalog.tabCatalog")}
+                </Button>
+              }
+            />
+          ) : null}
+          {packages.length > 0 ? (
+            <div className="connector-installed-list">
+              {packages.map((pkg) => {
+                const rowKey = `${pkg.source}/${pkg.id}@${pkg.version}`;
+                const isMcp = isMcpPackageProtocol(pkg.protocol);
+                return (
+                  <article key={rowKey} className="settings-provider-row connector-installed-card">
+                    <div className="connector-installed-main">
+                      <div className="connector-card-head">
+                        <span
+                          className={`connector-icon-tile ${isMcp ? "is-mcp" : "is-openapi"}`}
+                          aria-hidden="true"
+                        >
+                          {isMcp ? <Terminal size={16} /> : <Globe size={16} />}
+                        </span>
+                        <div className="connector-card-title-group">
+                          <div className="connector-card-title-row">
+                            <strong>{pkg.name || pkg.id}</strong>
+                            <code>{pkg.id}</code>
+                            <Badge tone="neutral">v{pkg.version}</Badge>
+                            <Badge tone={pkg.source === "official" ? "accent" : "neutral"}>
+                              {t(`settings.connectors.package.source_${pkg.source}`)}
+                            </Badge>
+                            {isMcp ? <Badge tone="muted">MCP</Badge> : null}
+                            {!isMcp && pkg.authType ? (
+                              <Badge tone="neutral">
+                                {t(`settings.connectors.auth.${pkg.authType}`, {
+                                  defaultValue: pkg.authType,
+                                })}
+                              </Badge>
+                            ) : null}
+                          </div>
+                          <p className="connector-card-subtitle-row">
+                            {pkg.baseUrl ? (
+                              <>
+                                <code>{pkg.baseUrl}</code>
+                                <span aria-hidden="true">·</span>
+                              </>
+                            ) : null}
+                            <span>{t("settings.connectors.catalog.files", { count: pkg.files })}</span>
+                          </p>
+                        </div>
+                      </div>
+
+                      {pkg.summary ? <p className="connector-card-summary">{pkg.summary}</p> : null}
+                      <PackageHttpMapping auth={pkg.httpAuth} />
+
+                      {pkg.mcp ? (
+                        <details className="connector-disclosure">
+                          <summary>
+                            <span>{t("settings.connectors.catalog.mcpDetailsToggle")}</span>
+                            <code className="connector-disclosure-preview">{pkg.mcp.command}</code>
+                          </summary>
+                          <div className="connector-disclosure-body">
+                            <p className="settings-muted">
+                              {t("settings.connectors.package.mcpCommandLabel")}:{" "}
+                              <code>{pkg.mcp.command}</code>
+                            </p>
+                            <div className="settings-muted connector-audit-args">
+                              <span>{t("settings.connectors.package.mcpArgsLabel")}: </span>
+                              {pkg.mcp.args.length > 0 ? (
+                                <ul className="connector-audit-arg-list">
+                                  {pkg.mcp.args.map((arg, index) => (
+                                    <li key={`${rowKey}-arg-${index}`}>
+                                      <code>{arg}</code>
+                                    </li>
+                                  ))}
+                                </ul>
+                              ) : (
+                                <span>{t("settings.connectors.package.mcpArgsNone")}</span>
+                              )}
+                            </div>
+                            {pkg.mcp.config.length > 0 ? (
+                              <p className="settings-muted">
+                                {t("settings.connectors.package.mcpConfigLabel")}:{" "}
+                                {pkg.mcp.config
+                                  .map(
+                                    (field) =>
+                                      `${field.name} (${field.type}, ${
+                                        field.required
+                                          ? t("settings.connectors.package.mcpRequiredTag")
+                                          : t("settings.connectors.package.mcpOptionalTag")
+                                      }) → ${field.env}`,
+                                  )
+                                  .join(" · ")}
+                              </p>
+                            ) : null}
+                            {pkg.mcp.credentials.length > 0 ? (
+                              <p className="settings-muted">
+                                {t("settings.connectors.package.mcpCredentialsLabel")}:{" "}
+                                {pkg.mcp.credentials
+                                  .map(
+                                    (slot) =>
+                                      `${slot.name} (${
+                                        slot.required
+                                          ? t("settings.connectors.package.mcpRequiredTag")
+                                          : t("settings.connectors.package.mcpOptionalTag")
+                                      }) → ${slot.env}`,
+                                  )
+                                  .join(" · ")}
+                              </p>
+                            ) : null}
+                            {pkg.mcp.permissions.length > 0 ? (
+                              <p className="settings-muted">
+                                {t("settings.connectors.package.mcpPermissionsLabel")}:{" "}
+                                {pkg.mcp.permissions.join(", ")}
+                              </p>
+                            ) : null}
+                          </div>
+                        </details>
+                      ) : null}
+
+                      {pkg.lockError ? (
+                        <div className="settings-error-banner">
+                          {t("settings.connectors.catalog.lockError", { error: pkg.lockError })}
+                        </div>
+                      ) : null}
+                    </div>
+
+                    <div className="settings-inline-actions connector-installed-actions">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={Boolean(pkg.lockError) || busyKey !== null}
+                        onClick={() => setConfigureTarget(pkg)}
+                      >
+                        <Settings2 size={14} aria-hidden="true" />
+                        {t("settings.connectors.catalog.configureAction")}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="btn-danger-outline"
+                        disabled={busyKey !== null}
+                        onClick={() => {
+                          setUninstallError(undefined);
+                          setUninstallTarget(pkg);
+                        }}
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                        {t("settings.connectors.catalog.uninstallAction")}
+                      </Button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          ) : null}
+        </Card>
+      )}
 
       {configureTarget ? (
         <ConnectorPackageConfigureModal

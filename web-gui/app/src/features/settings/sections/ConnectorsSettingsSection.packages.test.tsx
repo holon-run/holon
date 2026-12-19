@@ -9,6 +9,7 @@ import type {
   CredentialStoreState,
   RuntimeConnection,
 } from "../../../runtime/types";
+import { clearConnectorCatalogCache } from "./connector-catalog-cache";
 import { ConnectorsSettingsSection } from "./ConnectorsSettingsSection";
 
 const connection: RuntimeConnection = {
@@ -109,7 +110,14 @@ const installedBilling = {
   lock_error: null,
 };
 
-async function mountSection(connectors: ConnectorSummary[]) {
+async function mountSection(
+  connectors: ConnectorSummary[],
+  options?: {
+    onOpenCatalog?: () => void;
+    initialBindingsConnectorId?: string | null;
+    onClearInitialBindingsConnectorId?: () => void;
+  },
+) {
   const requests: { method: string; url: string }[] = [];
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input);
@@ -264,6 +272,9 @@ async function mountSection(connectors: ConnectorSummary[]) {
         onRefreshConnectors={refresh}
         onSetCredential={vi.fn(async () => ({ reloadGeneration: 1 }))}
         onOpenCredentials={() => undefined}
+        onOpenCatalog={options?.onOpenCatalog}
+        initialBindingsConnectorId={options?.initialBindingsConnectorId}
+        onClearInitialBindingsConnectorId={options?.onClearInitialBindingsConnectorId}
       />,
     );
   });
@@ -308,7 +319,9 @@ async function mountSection(connectors: ConnectorSummary[]) {
 }
 
 beforeEach(() => {
+  clearConnectorCatalogCache();
   onTestFinished(() => {
+    clearConnectorCatalogCache();
     vi.unstubAllGlobals();
   });
 });
@@ -342,7 +355,7 @@ describe("ConnectorsSettingsSection package integration", () => {
     expect(section.container.textContent).toContain("Official connector catalog");
     expect(section.container.textContent).toContain("Billing API");
     expect(section.requests.filter((request) => request.url.includes("/connector-packages"))).toHaveLength(2);
-    expect(section.container.textContent).toContain("Configure instance");
+    expect(section.container.textContent).toContain("Configure now");
     // Manual connector actions stay untouched with the catalog panel open.
     expect(section.rowButtons("bridge")).toContain("Edit");
   });
@@ -415,5 +428,59 @@ describe("ConnectorsSettingsSection package integration", () => {
     );
     expect(approvalReqs).toHaveLength(1);
     expect(section.container.textContent).toContain("Launch approved for fs-mcp.");
+  });
+
+  it("collapses MCP launch preview inside a disclosure once launch is approved", async () => {
+    const approvedMcp = summary({
+      connectorId: "fs-mcp",
+      transport: "package",
+      description: "Approved MCP filesystem instance",
+      credentialProfile: "fs-cred",
+      allowLaunch: true,
+    });
+    const section = await mountSection([approvedMcp]);
+    const mcpRow = section.rowFor("fs-mcp");
+    const disclosure = mcpRow.querySelector("details.connector-disclosure");
+    expect(disclosure).toBeTruthy();
+    expect(disclosure?.hasAttribute("open")).toBe(false);
+    expect(disclosure?.textContent).toContain("Command: npx");
+    expect(disclosure?.textContent).toContain("@acme/mcp-filesystem@1.2.0");
+  });
+
+  it("delegates Official catalog triggers to the global Library catalog when onOpenCatalog is provided", async () => {
+    const onOpenCatalog = vi.fn();
+    const section = await mountSection([manualConnector, packageConnector], { onOpenCatalog });
+
+    const headerCatalogBtn = Array.from(section.container.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Official catalog",
+    )!;
+    expect(headerCatalogBtn.getAttribute("aria-expanded")).toBeNull();
+    await act(async () => {
+      headerCatalogBtn.click();
+    });
+    expect(onOpenCatalog).toHaveBeenCalledTimes(1);
+    expect(section.container.textContent).not.toContain("Official connector catalog");
+    expect(section.requests.some((request) => request.url.includes("/connector-packages"))).toBe(false);
+
+    // Preset picker modal's registry CTA also routes to the global Library entry.
+    await section.clickButton("Add connector");
+    const dialog = section.container.querySelector('[role="dialog"]')!;
+    expect(dialog).toBeTruthy();
+    await section.clickButton("Official catalog", dialog);
+    expect(onOpenCatalog).toHaveBeenCalledTimes(2);
+    expect(section.container.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("opens bindings automatically when navigated with initialBindingsConnectorId", async () => {
+    const onClearInitialBindingsConnectorId = vi.fn();
+    const section = await mountSection([packageConnector], {
+      initialBindingsConnectorId: "billing",
+      onClearInitialBindingsConnectorId,
+    });
+
+    expect(onClearInitialBindingsConnectorId).toHaveBeenCalledTimes(1);
+    const dialog = section.container.querySelector('[role="dialog"]')!;
+    expect(dialog).toBeTruthy();
+    expect(dialog.textContent).toContain("billing");
   });
 });

@@ -9,6 +9,7 @@ import type {
   CredentialStoreState,
   RuntimeConnection,
 } from "../../../runtime/types";
+import { clearConnectorCatalogCache } from "./connector-catalog-cache";
 import { ConnectorCatalogPanel } from "./ConnectorCatalogPanel";
 
 const connection: RuntimeConnection = {
@@ -98,6 +99,8 @@ interface HarnessOptions {
   packages?: Record<string, unknown>[];
   existingConnectorIds?: string[];
   credentialStore?: CredentialStoreState;
+  onOpenConnectors?: () => void;
+  onInstalledCountChange?: (count: number) => void;
   onInstall?: (body: { id: string; version?: string | null }) => { status?: number; body: unknown };
   onUninstall?: (url: string) => { status?: number; body: unknown };
   onImport?: (body: Record<string, unknown>) => { status?: number; body: unknown };
@@ -215,7 +218,9 @@ async function mountPanel(options: HarnessOptions = {}) {
         onSetCredential={onSetCredential}
         onRefreshConnectors={refresh}
         onOpenCredentials={onOpenCredentials}
+        onOpenConnectors={options.onOpenConnectors}
         onOpenBindings={onOpenBindings}
+        onInstalledCountChange={options.onInstalledCountChange}
       />,
     );
   });
@@ -273,6 +278,17 @@ async function mountPanel(options: HarnessOptions = {}) {
     });
   }
 
+  async function openInstalledTab() {
+    const tab = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Installed packages"),
+    )!;
+    expect(tab, "Installed packages tab").toBeTruthy();
+    await act(async () => {
+      tab.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
   return {
     container,
     fetchMock,
@@ -285,12 +301,15 @@ async function mountPanel(options: HarnessOptions = {}) {
     fill,
     select,
     clickInRow,
+    openInstalledTab,
     flush,
   };
 }
 
 beforeEach(() => {
+  clearConnectorCatalogCache();
   onTestFinished(() => {
+    clearConnectorCatalogCache();
     vi.unstubAllGlobals();
   });
 });
@@ -309,7 +328,6 @@ describe("ConnectorCatalogPanel", () => {
     expect(panel.container.textContent).toContain("Official connector catalog");
     expect(panel.container.textContent).toContain("Catalog origin: https://holon.run");
     expect(panel.container.textContent).toContain("Billing API");
-    expect(panel.container.textContent).toContain("No connector packages are installed yet.");
     expect(panel.container.textContent).toContain("GET /invoices (listInvoices)");
     expect(panel.container.textContent).toContain("POST /invoices (createInvoice)");
 
@@ -368,6 +386,7 @@ describe("ConnectorCatalogPanel", () => {
       ],
     });
 
+    await panel.openInstalledTab();
     await panel.click("Configure instance");
     const dialog = panel.container.querySelector('[role="dialog"]')!;
     expect(dialog).toBeTruthy();
@@ -412,6 +431,7 @@ describe("ConnectorCatalogPanel", () => {
         ...(basic ? { hasUsername: true, hasPassword: true } : { fieldKeys: ["token", "appKey"] }),
       }] },
     });
+    await panel.openInstalledTab();
     await panel.click("Configure instance");
     const dialog = panel.container.querySelector('[role="dialog"]')!;
     const select = dialog.querySelector("select")!;
@@ -450,6 +470,7 @@ describe("ConnectorCatalogPanel", () => {
       },
     });
 
+    await panel.openInstalledTab();
     await panel.click("Configure instance");
     const dialog = panel.container.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain("Bearer packages require a bearer_token profile");
@@ -496,6 +517,7 @@ describe("ConnectorCatalogPanel", () => {
       credentialStore: { profiles: [] },
     });
 
+    await panel.openInstalledTab();
     await panel.click("Configure instance");
     const dialog = panel.container.querySelector('[role="dialog"]')!;
     // The runtime store resolves with undefined when saving fails.
@@ -529,6 +551,7 @@ describe("ConnectorCatalogPanel", () => {
     }
 
     // Register an instance: the status message offers to manage bindings.
+    await panel.openInstalledTab();
     await panel.click("Configure instance");
     let dialog = panel.container.querySelector('[role="dialog"]')!;
     await panel.fill('input[type="password"]', "billing-secret-token");
@@ -592,6 +615,7 @@ describe("ConnectorCatalogPanel", () => {
       packages: [packageDto({ id: "social", auth_type: "oauth", name: "Social API" })],
     });
 
+    await panel.openInstalledTab();
     // Read-only display of the installed package stays available.
     expect(panel.container.textContent).toContain("social");
 
@@ -625,6 +649,7 @@ describe("ConnectorCatalogPanel", () => {
       existingConnectorIds: ["billing"],
     });
 
+    await panel.openInstalledTab();
     await panel.click("Configure instance");
     const dialog = panel.container.querySelector('[role="dialog"]')!;
     const instanceInput = dialog.querySelector<HTMLInputElement>('input[placeholder="billing"]')!;
@@ -665,6 +690,7 @@ describe("ConnectorCatalogPanel", () => {
       },
     });
 
+    await panel.openInstalledTab();
     await panel.clickInRow("v1.0.0", "Uninstall");
     let dialog = panel.container.querySelector('[role="dialog"]')!;
     expect(dialog.textContent).toContain("Uninstall official/billing/1.0.0?");
@@ -679,7 +705,7 @@ describe("ConnectorCatalogPanel", () => {
     expect(panel.requests.filter((request) => request.method === "DELETE")).toHaveLength(2);
     expect(panel.container.querySelector('[role="dialog"]')).toBeNull();
     expect(panel.container.textContent).toContain("Uninstalled billing v1.0.0.");
-    const installedCard = panel.container.querySelectorAll(".settings-card")[1];
+    const installedCard = panel.container.querySelectorAll(".settings-card")[0];
     expect(installedCard.textContent).not.toContain("v1.0.0");
     expect(installedCard.textContent).toContain("v2.0.0");
   });
@@ -688,6 +714,7 @@ describe("ConnectorCatalogPanel", () => {
     const panel = await mountPanel({
       packages: [packageDto({ lock_error: "package lock is unreadable" })],
     });
+    await panel.openInstalledTab();
     expect(panel.container.textContent).toContain(
       "Package copy is damaged: package lock is unreadable",
     );
@@ -753,7 +780,7 @@ describe("ConnectorCatalogPanel", () => {
       summary: null,
     });
 
-    const installedCard = panel.container.querySelectorAll(".settings-card")[1];
+    const installedCard = panel.container.querySelectorAll(".settings-card")[0];
     expect(installedCard.textContent).toContain("Custom");
     expect(installedCard.textContent).toContain("billing");
     expect(installedCard.textContent).toContain("v1.0.1");
@@ -860,7 +887,8 @@ describe("ConnectorCatalogPanel", () => {
     expect(catalogCodes).toContain("--mode");
     expect(catalogCodes).toContain("read only");
 
-    const installedCard = panel.container.querySelectorAll(".settings-card")[1];
+    await panel.openInstalledTab();
+    const installedCard = panel.container.querySelectorAll(".settings-card")[0];
     expect(installedCard.textContent).toContain("MCP");
     expect(installedCard.textContent).toContain("@acme/mcp-filesystem@1.2.0");
 
@@ -910,5 +938,115 @@ describe("ConnectorCatalogPanel", () => {
       allow_launch: false,
       enabled: true,
     });
+  });
+
+  it("filters catalog entries by search query, protocol, and install status and bridges back to Connectors", async () => {
+    const onOpenConnectors = vi.fn();
+    const onInstalledCountChange = vi.fn();
+    const panel = await mountPanel({
+      catalog: {
+        origin: "https://holon.run",
+        connectors: [
+          ...catalogResponse.connectors,
+          {
+            id: "filesystem-tools",
+            name: "Filesystem Tools",
+            summary: "Local MCP stdio server",
+            latest_version: "1.0.0",
+            versions: [
+              {
+                version: "1.0.0",
+                protocol: "mcp",
+                base_url: "",
+                auth_type: "",
+                capabilities: ["mcp", "mcp-stdio"],
+                operations: [],
+                transport: "stdio",
+                command: "npx",
+                args: ["-y", "@acme/mcp-filesystem@1.0.0"],
+                permissions: ["tools"],
+              },
+            ],
+          },
+        ],
+      },
+      packages: [packageDto({ id: "billing", version: "1.0.0" })],
+      existingConnectorIds: ["billing"],
+      onOpenConnectors,
+      onInstalledCountChange,
+    });
+
+    expect(onInstalledCountChange).toHaveBeenCalledWith(1);
+
+    const catalogCard = panel.container.querySelectorAll(".settings-card")[0];
+    expect(catalogCard.textContent).toContain("Billing API");
+    expect(catalogCard.textContent).toContain("Public Feed");
+    expect(catalogCard.textContent).toContain("Filesystem Tools");
+
+    // Filter by protocol = mcp
+    await panel.select("mcp", catalogCard);
+    expect(catalogCard.textContent).toContain("Filesystem Tools");
+    expect(catalogCard.textContent).not.toContain("Billing API");
+    expect(catalogCard.textContent).not.toContain("Public Feed");
+
+    // Reset to all protocols and filter by installed status
+    await panel.select("all", catalogCard);
+    await panel.select("installed", catalogCard);
+    expect(catalogCard.textContent).toContain("Billing API");
+    expect(catalogCard.textContent).not.toContain("Public Feed");
+    expect(catalogCard.textContent).not.toContain("Filesystem Tools");
+
+    // Search for an unmatched term and verify Clear filters restores all entries
+    await panel.fill('input[type="search"]', "nonexistent-connector");
+    expect(catalogCard.textContent).toContain("No catalog connectors match the current filter.");
+    await panel.click("Clear filters", catalogCard);
+    expect(catalogCard.textContent).toContain("Billing API");
+    expect(catalogCard.textContent).toContain("Public Feed");
+    expect(catalogCard.textContent).toContain("Filesystem Tools");
+
+    // Quick jump back to configured connectors
+    const connectorsButton = Array.from(panel.container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Configured connectors"),
+    )!;
+    expect(connectorsButton).toBeTruthy();
+    await act(async () => {
+      connectorsButton.click();
+    });
+    expect(onOpenConnectors).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves cached official catalog immediately on remount and forces network fetch only on explicit refresh", async () => {
+    const first = await mountPanel();
+    expect(
+      first.requests.filter((request) => request.url === `${control}/connector-packages/catalog`),
+    ).toHaveLength(1);
+
+    // Remounting with the same host reuses the fresh catalog cache with zero extra catalog GET.
+    const second = await mountPanel();
+    expect(second.container.textContent).toContain("Billing API");
+    expect(
+      second.requests.filter((request) => request.url === `${control}/connector-packages/catalog`),
+    ).toHaveLength(0);
+
+    // Explicit Refresh catalog bypasses the cache and re-fetches from the host.
+    await second.click("Refresh catalog");
+    expect(
+      second.requests.filter((request) => request.url === `${control}/connector-packages/catalog`),
+    ).toHaveLength(1);
+  });
+
+  it("offers an inline Configure now shortcut in the status banner right after installing a package", async () => {
+    const panel = await mountPanel();
+    await panel.clickInRow("Public Feed", "Install v1.0.0");
+
+    const feedback = panel.container.querySelector(".connector-catalog-feedback")!;
+    expect(feedback).toBeTruthy();
+    expect(feedback.textContent).toContain("public-feed v1.0.0: installed");
+
+    await panel.click("Configure now", feedback);
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog).toBeTruthy();
+    expect(dialog.textContent).toContain("Configure connector instance");
+    expect(dialog.textContent).toContain("public-feed");
   });
 });

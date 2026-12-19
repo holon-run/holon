@@ -57,6 +57,7 @@ export function matchBrowserRoute(location: Pick<Location, "pathname" | "search"
       templateId: safeDecodeURIComponent(templateMatch[1]),
     };
   }
+  if (path === "/connector-catalog") return { route: "connectorCatalog" };
   if (path === "/settings") return { route: "settings" };
 
   const agentMatch = path.match(/^\/agents\/([^/]+)(?:\/conversation)?$/);
@@ -95,6 +96,7 @@ export function pathForRoute(route: RouteKey, agentId?: string, templateId?: str
   }
   if (route === "templates") return "/templates";
   if (route === "templateDetail" && templateId) return `/templates/${encodeURIComponent(templateId)}`;
+  if (route === "connectorCatalog") return "/connector-catalog";
   if (route === "settings") return `/settings${queryString ? `?${queryString}` : ""}`;
   if (route === "agent" && agentId) return `/agents/${encodeURIComponent(agentId)}/conversation${queryString ? `?${queryString}` : ""}`;
   return "/";

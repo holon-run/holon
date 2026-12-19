@@ -549,6 +549,16 @@ export function QuickSwitcherModal({
       },
       {
         kind: "command",
+        key: "cmd:connectors",
+        section: "commands",
+        id: "connectors",
+        label: t("shortcuts.cmdConnectors"),
+        keywords: "connectors mcp openapi graphql bindings 连接器 绑定",
+        icon: "command",
+        onRun: () => onOpenSettingsTab("connectors"),
+      },
+      {
+        kind: "command",
         key: "cmd:skills",
         section: "commands",
         id: "skills",
@@ -566,6 +576,16 @@ export function QuickSwitcherModal({
         keywords: "templates agent 模板",
         icon: "command",
         onRun: () => onOpenSettingsTab("templates"),
+      },
+      {
+        kind: "command",
+        key: "cmd:connector-catalog",
+        section: "commands",
+        id: "connector-catalog",
+        label: t("shortcuts.cmdConnectorCatalog"),
+        keywords: "connector catalog registry packages mcp openapi 连接器 目录 包",
+        icon: "command",
+        onRun: () => onOpenSettingsTab("connectorCatalog"),
       },
       {
         kind: "command",

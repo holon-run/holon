@@ -8,6 +8,7 @@ import {
   Image as ImageIcon,
   KeyRound,
   LayoutTemplate,
+  Library,
   Plug,
   QrCode,
   Shield,
@@ -59,6 +60,7 @@ import {
 import { readSettingsTab, rememberSettingsTab, type SettingsTabKey } from "./settings-preferences";
 import { AccessSettingsSection } from "./sections/AccessSettingsSection";
 import { AdvancedSettingsSection } from "./sections/AdvancedSettingsSection";
+import { ConnectorCatalogPanel } from "./sections/ConnectorCatalogPanel";
 import { ConnectorsSettingsSection } from "./sections/ConnectorsSettingsSection";
 import { CredentialsSettingsSection } from "./sections/CredentialsSettingsSection";
 import { DecisionSettingsSection } from "./sections/DecisionSettingsSection";
@@ -129,6 +131,7 @@ const settingsNavItems: SettingsNavItem[] = [
   { key: "credentials", labelKey: "settings.tabCredentials", descriptionKey: "settings.tabCredentialsDesc", icon: Shield, group: "capabilities" },
   { key: "skills", labelKey: "settings.tabSkills", descriptionKey: "settings.tabSkillsDesc", icon: Boxes, group: "library" },
   { key: "templates", labelKey: "settings.tabTemplates", descriptionKey: "settings.tabTemplatesDesc", icon: LayoutTemplate, group: "library" },
+  { key: "connectorCatalog", labelKey: "settings.tabConnectorCatalog", descriptionKey: "settings.tabConnectorCatalogDesc", icon: Library, group: "library" },
   { key: "advanced", labelKey: "settings.tabAdvanced", descriptionKey: "settings.tabAdvancedDesc", icon: Activity, group: "advanced" },
 ];
 
@@ -231,6 +234,8 @@ export function SettingsPage({
   const [connectorsLoading, setConnectorsLoading] = useState(false);
   const [connectorsError, setConnectorsError] = useState<string | undefined>();
   const [connectorsLoaded, setConnectorsLoaded] = useState(false);
+  const [pendingBindingsConnectorId, setPendingBindingsConnectorId] = useState<string | null>(null);
+  const [installedPackagesCount, setInstalledPackagesCount] = useState<number | undefined>();
 
   const refreshConnectors = useCallback(async () => {
     setConnectorsLoading(true);
@@ -876,6 +881,9 @@ export function SettingsPage({
     if (key === "templates" && typeof templatesCount === "number" && templatesCount > 0) {
       return <span className="settings-nav-badge">{templatesCount}</span>;
     }
+    if (key === "connectorCatalog" && typeof installedPackagesCount === "number" && installedPackagesCount > 0) {
+      return <span className="settings-nav-badge">{installedPackagesCount}</span>;
+    }
     return null;
   }
 
@@ -1158,6 +1166,9 @@ export function SettingsPage({
                 onRefreshConnectors={refreshConnectors}
                 onSetCredential={onSetCredential}
                 onOpenCredentials={() => setActiveTab("credentials")}
+                onOpenCatalog={() => setActiveTab("connectorCatalog")}
+                initialBindingsConnectorId={pendingBindingsConnectorId}
+                onClearInitialBindingsConnectorId={() => setPendingBindingsConnectorId(null)}
               />
             ) : null}
 
@@ -1175,6 +1186,23 @@ export function SettingsPage({
             {activeTab === "skills" ? skillsSection ?? null : null}
 
             {activeTab === "templates" ? templatesSection ?? null : null}
+
+            {activeTab === "connectorCatalog" ? (
+              <ConnectorCatalogPanel
+                connection={connection}
+                existingConnectorIds={connectors.map((connector) => connector.connectorId)}
+                credentialStore={credentialStore}
+                onSetCredential={onSetCredential}
+                onRefreshConnectors={refreshConnectors}
+                onOpenCredentials={() => setActiveTab("credentials")}
+                onOpenConnectors={() => setActiveTab("connectors")}
+                onOpenBindings={(connectorId) => {
+                  setPendingBindingsConnectorId(connectorId);
+                  setActiveTab("connectors");
+                }}
+                onInstalledCountChange={setInstalledPackagesCount}
+              />
+            ) : null}
 
             {activeTab === "advanced" ? (
               <AdvancedSettingsSection
