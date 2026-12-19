@@ -2928,13 +2928,26 @@ async fn provider_recovery_pinned_root_minimum_fails_closed_before_provider_requ
         )
     };
     let initial = build(16000).unwrap();
+    // The pinned minimum is the sum of the compact representation of every
+    // pinned candidate present in this turn (including event_turn, which is a
+    // pinned turn-scoped directive since stability-monotonic prompt layering).
+    const PINNED_CANDIDATE_IDS: &[&str] = &[
+        "workspace_recovery",
+        "event_turn",
+        "constrained_repair",
+        "current_work_item",
+        "continuation_anchor",
+        "pending_task_results",
+        "current_input",
+        "recovery_input_batches",
+        "current_live_input_batches",
+        "recovered_operator_inputs",
+    ];
     let minimum = initial
         .plan_evidence
         .decisions
         .iter()
-        .filter(|decision| {
-            ["current_input", "continuation_anchor"].contains(&decision.candidate_id.as_str())
-        })
+        .filter(|decision| PINNED_CANDIDATE_IDS.contains(&decision.candidate_id.as_str()))
         .map(|decision| decision.minimum_estimated_tokens)
         .sum::<usize>();
     let exact = build(minimum).unwrap();
