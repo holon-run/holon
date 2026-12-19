@@ -15,8 +15,8 @@ use holon::{
     host::RuntimeHost,
     system::{WorkspaceAccessMode, WorkspaceProjectionKind},
     types::{
-        AgentDeletionFailureKind, AgentDeletionPhase, AgentDeletionStatus, ExecutionRootEntry,
-        WorkspaceOccupancyRecord,
+        AgentDeletionFailureKind, AgentDeletionPhase, AgentDeletionResolution, AgentDeletionStatus,
+        ExecutionRootEntry, WorkspaceOccupancyRecord,
     },
 };
 use serde_json::Value;
@@ -68,7 +68,9 @@ impl CliFixture {
 
 #[tokio::test]
 async fn cli_deletion_resources_and_policy_migration_contracts() -> Result<()> {
-    let f = CliFixture::new(true).await?;
+    // Start Part 1 without the background coordinator so we can seed the post-Workspace Archive
+    // failure fixture before spawning the real daemon deletion coordinator.
+    let f = CliFixture::new(false).await?;
     let db = f.host.runtime_db();
 
     // === Part 1: CLI --resources default vs --include-incomplete, disposal fence,
@@ -95,213 +97,217 @@ async fn cli_deletion_resources_and_policy_migration_contracts() -> Result<()> {
             released_at: None,
         })?;
 
-    // Park at Home after Workspace handoff by replacing home with a symlink temporarily.
-    let home_dir = f.host.agent_data_dir(agent_id);
-    if home_dir.exists() {
-        std::fs::remove_dir_all(&home_dir)?;
-    }
-    if let Some(parent) = home_dir.parent() {
+    // Park stably in NeedsAttention at Archive (after Workspace handoff) by enabling archival,
+    // placing a corrupt file at the archive destination, and starting on the final retry attempt
+    // so the real daemon coordinator executes Workspace handoff, hits the Archive failure, and
+    // stops in NeedsAttention without a 250ms retry loop racing against the CLI subprocesses.
+    let (_, mut job, _) = f
+        .host
+        .begin_public_agent_deletion_with_archive(agent_id, false, "operator", true)
+        .await?;
+    let del_id = job.deletion_id.clone();
+    let archive_path = job
+        .archive_path
+        .clone()
+        .expect("archive enabled on deletion job");
+    if let Some(parent) = archive_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    #[cfg(unix)]
-    {
-        let symlink_target = tempfile::tempdir()?;
-        std::os::unix::fs::symlink(symlink_target.path(), &home_dir)?;
-        let (_, job, _) = f
-            .host
-            .begin_public_agent_deletion(agent_id, false, "operator")
-            .await?;
-        let del_id = job.deletion_id.clone();
-        // Wait for the real daemon deletion coordinator to hand off Workspace and fail at Home.
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                if let Ok((_, Some(j))) = f.host.operator_agent_deletion_status(agent_id) {
-                    if j.phase == AgentDeletionPhase::Home
-                        && matches!(
-                            j.status,
-                            AgentDeletionStatus::RetryableFailed
-                                | AgentDeletionStatus::NeedsAttention
-                        )
-                    {
-                        break;
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await?;
+    std::fs::write(&archive_path, b"corrupt-partial-archive")?;
+    job.attempts = 49;
+    db.agent_deletions().update(&job)?;
+    f.host.spawn_daemon_deletion_coordinator();
 
-        // Default CLI `--resources --json` returns empty while identity is incomplete.
-        let out = f
-            .cli(&["agent", "deletions", "--resources", "--json"])
-            .output()
-            .await?;
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let default_rows: Value = serde_json::from_slice(&out.stdout)?;
-        assert_eq!(default_rows.as_array().unwrap().len(), 0);
-
-        // Explicit `--include-incomplete --deletion-id --incarnation --execution-root-id`
-        // exposes separated identity phase/blocker and resource state with disposal_allowed = false!
-        let inc_s = identity.incarnation.to_string();
-        let out = f
-            .cli(&[
-                "agent",
-                "deletions",
-                "--resources",
-                "--include-incomplete",
-                "--deletion-id",
-                &del_id,
-                "--incarnation",
-                &inc_s,
-                "--execution-root-id",
-                "er-cli-5602",
-                "--json",
-            ])
-            .output()
-            .await?;
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let inc_rows: Value = serde_json::from_slice(&out.stdout)?;
-        assert_eq!(inc_rows.as_array().unwrap().len(), 1);
-        assert_eq!(inc_rows[0]["identity_completed"], false);
-        assert_eq!(inc_rows[0]["identity_phase"], "home");
-        assert!(inc_rows[0]["identity_blocker"].is_string());
-        assert_eq!(inc_rows[0]["disposal_allowed"], false);
-        assert_eq!(inc_rows[0]["retryable"], false);
-
-        // Attempting `--retry-root` before identity completion fails (409 Conflict).
-        let ver_s = inc_rows[0]["version"].as_u64().unwrap().to_string();
-        let retry_before = f
-            .cli(&[
-                "agent",
-                "deletions",
-                "--resources",
-                "--deletion-id",
-                &del_id,
-                "--incarnation",
-                &inc_s,
-                "--retry-root",
-                "er-cli-5602",
-                "--expected-version",
-                &ver_s,
-            ])
-            .output()
-            .await?;
-        assert!(!retry_before.status.success());
-
-        // Remove the symlink blocker and make the job immediately due so the coordinator completes it.
-        std::fs::remove_file(&home_dir)?;
-        let updated = db.transaction(|tx| {
-            let changed = tx.execute(
-                "UPDATE agent_deletion_jobs
-                 SET status = 'pending', next_attempt_at = NULL
-                 WHERE deletion_id = ?1 AND status IN ('retryable_failed', 'needs_attention')",
-                [&del_id],
-            )?;
-            Ok(changed)
-        })?;
-        if updated > 0 {
-            let _ = f
-                .host
-                .begin_public_agent_deletion(agent_id, false, "operator")
-                .await;
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                if let Ok((_, Some(j))) = f.host.operator_agent_deletion_status(agent_id) {
-                    if j.status == AgentDeletionStatus::Completed {
-                        break;
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await?;
-
-        // Wait for resource worker to settle `er-cli-5602` to retained.
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                let rows = f
-                    .host
-                    .operator_deletion_resources(Some((&del_id, identity.incarnation)))
-                    .unwrap();
-                if rows.len() == 1 && rows[0].status == "retained" {
+    // Wait for the real daemon deletion coordinator to hand off Workspace and park at Archive.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Ok((_, Some(j))) = f.host.operator_agent_deletion_status(agent_id) {
+                if j.phase == AgentDeletionPhase::Archive
+                    && j.status == AgentDeletionStatus::NeedsAttention
+                {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-        })
-        .await?;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
 
-        let recreated = f
-            .host
-            .create_public_named_agent(agent_id, None, None, None)
-            .await?;
-        assert_eq!(recreated.identity.incarnation, identity.incarnation + 1);
-        let (_, job2, _) = f
-            .host
-            .begin_public_agent_deletion(agent_id, false, "operator")
-            .await?;
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                if let Ok((_, Some(j))) = f.host.operator_agent_deletion_status(agent_id) {
-                    if j.deletion_id == job2.deletion_id
-                        && j.status == AgentDeletionStatus::Completed
-                    {
-                        break;
-                    }
+    // Default CLI `--resources --json` returns empty while identity is incomplete.
+    let out = f
+        .cli(&["agent", "deletions", "--resources", "--json"])
+        .output()
+        .await?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let default_rows: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(default_rows.as_array().unwrap().len(), 0);
+
+    // Explicit `--include-incomplete --deletion-id --incarnation --execution-root-id`
+    // exposes separated identity phase/blocker and resource state with disposal_allowed = false!
+    let inc_s = identity.incarnation.to_string();
+    let out = f
+        .cli(&[
+            "agent",
+            "deletions",
+            "--resources",
+            "--include-incomplete",
+            "--deletion-id",
+            &del_id,
+            "--incarnation",
+            &inc_s,
+            "--execution-root-id",
+            "er-cli-5602",
+            "--json",
+        ])
+        .output()
+        .await?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let inc_rows: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(inc_rows.as_array().unwrap().len(), 1, "{inc_rows}");
+    assert_eq!(inc_rows[0]["identity_completed"], false, "{inc_rows}");
+    assert_eq!(
+        inc_rows[0]["identity_status"], "needs_attention",
+        "{inc_rows}"
+    );
+    assert_eq!(inc_rows[0]["identity_phase"], "archive", "{inc_rows}");
+    assert!(
+        inc_rows[0]["identity_blocker"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{inc_rows}"
+    );
+    assert_eq!(inc_rows[0]["disposal_allowed"], false, "{inc_rows}");
+    assert_eq!(inc_rows[0]["retryable"], false, "{inc_rows}");
+
+    // Attempting `--retry-root` before identity completion fails (409 Conflict).
+    let ver_s = inc_rows[0]["version"].as_u64().unwrap().to_string();
+    let retry_before = f
+        .cli(&[
+            "agent",
+            "deletions",
+            "--resources",
+            "--deletion-id",
+            &del_id,
+            "--incarnation",
+            &inc_s,
+            "--retry-root",
+            "er-cli-5602",
+            "--expected-version",
+            &ver_s,
+        ])
+        .output()
+        .await?;
+    assert!(!retry_before.status.success());
+
+    // Remove the corrupt archive file and resume via explicit RetryArchive resolution, which
+    // wakes the real daemon deletion coordinator to finish Archive -> Finalize.
+    std::fs::remove_file(&archive_path)?;
+    let (_, resumed, _) = f
+        .host
+        .resolve_agent_deletion(
+            agent_id,
+            AgentDeletionResolution::RetryArchive {
+                incarnation: identity.incarnation,
+                deletion_id: del_id.clone(),
+            },
+            "operator",
+        )
+        .await?;
+    assert_eq!(resumed.status, AgentDeletionStatus::Pending);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Ok((_, Some(j))) = f.host.operator_agent_deletion_status(agent_id) {
+                if j.status == AgentDeletionStatus::Completed {
+                    break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-        })
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+
+    // Wait for resource worker to settle `er-cli-5602` to retained.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let rows = f
+                .host
+                .operator_deletion_resources(Some((&del_id, identity.incarnation)))
+                .unwrap();
+            if rows.len() == 1 && rows[0].status == "retained" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+
+    let recreated = f
+        .host
+        .create_public_named_agent(agent_id, None, None, None)
         .await?;
+    assert_eq!(recreated.identity.incarnation, identity.incarnation + 1);
+    let (_, job2, _) = f
+        .host
+        .begin_public_agent_deletion(agent_id, false, "operator")
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Ok((_, Some(j))) = f.host.operator_agent_deletion_status(agent_id) {
+                if j.deletion_id == job2.deletion_id && j.status == AgentDeletionStatus::Completed {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
 
-        // Both `--deletion-id` and `--resources --deletion-id --incarnation` remain readable via CLI!
-        let rec_out = f
-            .cli(&["agent", "deletions", "--deletion-id", &del_id, "--json"])
-            .output()
-            .await?;
-        assert!(
-            rec_out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&rec_out.stderr)
-        );
-        let rec_val: Value = serde_json::from_slice(&rec_out.stdout)?;
-        assert_eq!(rec_val["record"]["status"], "completed");
-        assert_eq!(rec_val["record"]["incarnation"], identity.incarnation);
-        assert_eq!(rec_val["record"]["policy_version"], 2);
-        assert_eq!(rec_val["record"]["resources"]["retained"], 1);
+    // Both `--deletion-id` and `--resources --deletion-id --incarnation` remain readable via CLI!
+    let rec_out = f
+        .cli(&["agent", "deletions", "--deletion-id", &del_id, "--json"])
+        .output()
+        .await?;
+    assert!(
+        rec_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rec_out.stderr)
+    );
+    let rec_val: Value = serde_json::from_slice(&rec_out.stdout)?;
+    assert_eq!(rec_val["record"]["status"], "completed");
+    assert_eq!(rec_val["record"]["incarnation"], identity.incarnation);
+    assert_eq!(rec_val["record"]["policy_version"], 2);
+    assert_eq!(rec_val["record"]["resources"]["retained"], 1);
 
-        let res_out = f
-            .cli(&[
-                "agent",
-                "deletions",
-                "--resources",
-                "--deletion-id",
-                &del_id,
-                "--incarnation",
-                &inc_s,
-                "--json",
-            ])
-            .output()
-            .await?;
-        assert!(
-            res_out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&res_out.stderr)
-        );
-        let res_val: Value = serde_json::from_slice(&res_out.stdout)?;
-        assert_eq!(res_val.as_array().unwrap().len(), 1);
-        assert_eq!(res_val[0]["identity_completed"], true);
-        assert_eq!(res_val[0]["status"], "retained");
-    }
+    let res_out = f
+        .cli(&[
+            "agent",
+            "deletions",
+            "--resources",
+            "--deletion-id",
+            &del_id,
+            "--incarnation",
+            &inc_s,
+            "--json",
+        ])
+        .output()
+        .await?;
+    assert!(
+        res_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res_out.stderr)
+    );
+    let res_val: Value = serde_json::from_slice(&res_out.stdout)?;
+    assert_eq!(res_val.as_array().unwrap().len(), 1);
+    assert_eq!(res_val[0]["identity_completed"], true);
+    assert_eq!(res_val[0]["status"], "retained");
 
     // === Part 2: CLI `--resolve migrate-handoff-policy --dry-run` -> confirmed submit ===
     // Use an isolated fixture without the background deletion coordinator running so setup of the
