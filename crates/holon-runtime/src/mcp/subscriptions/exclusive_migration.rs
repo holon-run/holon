@@ -958,10 +958,8 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                     .or_insert(poll_val);
             }
             let descriptor = find_event_descriptor(&mut client, &sub_cfg.event_name).await?;
-            let known_exclusive = source_host::is_known_exclusive_source(
-                trusted_provider.as_deref(),
-                &sub_cfg.event_name,
-            );
+            let known_exclusive =
+                source_host::is_known_exclusive_provider(trusted_provider.as_deref());
             let path = source_host::classify_consumption_declaration(&descriptor, known_exclusive)
                 .map_err(map_source_host_error)?;
             let source_host::ConsumptionPath::ExclusiveSingleConsumer { recovery } = path else {
@@ -1022,10 +1020,8 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
         // (idempotent re-entry after a prior attach failure).
         for (binding, sub_cfg) in unattached_collect_targets {
             let descriptor = find_event_descriptor(&mut client, &sub_cfg.event_name).await?;
-            let known_exclusive = source_host::is_known_exclusive_source(
-                trusted_provider.as_deref(),
-                &sub_cfg.event_name,
-            );
+            let known_exclusive =
+                source_host::is_known_exclusive_provider(trusted_provider.as_deref());
             let path = source_host::classify_consumption_declaration(&descriptor, known_exclusive)
                 .map_err(map_source_host_error)?;
             let source_host::ConsumptionPath::ExclusiveSingleConsumer { recovery } = path else {

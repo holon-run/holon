@@ -909,7 +909,8 @@ async fn feishu_push_default_admission_denied_and_identity_verification_fail_clo
     )
     .await?;
 
-    // 1. Default admission MUST deny Feishu standard Push (including renamed binary!).
+    // 1. Default admission MUST deny Feishu standard Push (and unknown/renamed
+    //    binaries must never be admitted onto exclusive Push migration).
     let err_default = host
         .mcp_add_subscription(
             "default",
@@ -926,21 +927,11 @@ async fn feishu_push_default_admission_denied_and_identity_verification_fail_clo
         McpHostError::UnsupportedCapability(_)
     ));
 
-    let err_renamed = host
-        .mcp_add_subscription(
-            "default",
-            McpSubscriptionAddRequest {
-                event_name: "feishu.mentions".to_owned(),
-                connector_id: Some("fs-renamed".to_owned()),
-                ..Default::default()
-            },
-        )
+    let err_renamed_mig = host
+        .mcp_migrate_exclusive_connector_to_push("fs-renamed")
         .await
         .unwrap_err();
-    assert!(matches!(
-        err_renamed,
-        McpHostError::UnsupportedCapability(_)
-    ));
+    assert!(matches!(err_renamed_mig, McpHostError::InvalidArguments(_)));
     assert_eq!(mock.ws_discover_count(), 0);
     assert_eq!(mock.total_ws_connections(), 0);
 
@@ -1025,9 +1016,11 @@ async fn feishu_push_ten_streams_two_bots_cross_filtering_cancel_slow_commit_fai
         false,
         &rpc_log_a,
     )?;
+    let bot_b_dir = tmp.path().join("bot-b");
+    std::fs::create_dir_all(&bot_b_dir)?;
     let launcher_b = create_fs_rpc_recording_launcher(
-        tmp.path(),
-        "agentinbox-feishu-mcp-b",
+        &bot_b_dir,
+        "agentinbox-feishu-mcp",
         &node_bin,
         &server_js,
         false,

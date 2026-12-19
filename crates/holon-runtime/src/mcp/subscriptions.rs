@@ -67,8 +67,7 @@ pub(crate) async fn add_subscription(
     let connector_id = resolved.installation_id.clone();
     let installation = resolved.installation.clone();
     let trusted_provider = source_host::derive_trusted_provider_id(&installation);
-    let known_exclusive =
-        source_host::is_known_exclusive_source(trusted_provider.as_deref(), &request.event_name);
+    let known_exclusive = source_host::is_known_exclusive_provider(trusted_provider.as_deref());
     let exclusive_push_policy = crate::mcp::effective_exclusive_push_admission(host);
 
     let canonical_args_json = canonical_json_object(&request.arguments);
@@ -796,10 +795,7 @@ pub(crate) fn spawn_persisted_subscriptions(host: &RuntimeHost) {
                 .and_then(source_host::derive_trusted_provider_id);
             let is_legacy_exclusive = !sub_cfg.is_exclusive_push()
                 && (sub_cfg.exclusive.is_some()
-                    || source_host::is_known_exclusive_source(
-                        trusted_provider.as_deref(),
-                        &sub_cfg.event_name,
-                    ));
+                    || source_host::is_known_exclusive_provider(trusted_provider.as_deref()));
             if !is_legacy_exclusive {
                 legacy_bindings.push(binding);
                 continue;
@@ -1058,10 +1054,7 @@ pub(crate) async fn restart_connector_subscriptions_locked(
         }
         let is_legacy_exclusive = !parsed.is_exclusive_push()
             && (parsed.exclusive.is_some()
-                || source_host::is_known_exclusive_source(
-                    trusted_provider.as_deref(),
-                    &parsed.event_name,
-                ));
+                || source_host::is_known_exclusive_provider(trusted_provider.as_deref()));
         if is_legacy_exclusive {
             if connector_enabled && !host.inner.mcp_host.shutdown_token.is_cancelled() {
                 if let Some(ref inst) = installation {
@@ -1205,10 +1198,7 @@ async fn ensure_worker_running_locked_with_coalesce(
                 .as_ref()
                 .and_then(source_host::derive_trusted_provider_id);
             let is_legacy_exclusive = sub_cfg.exclusive.is_some()
-                || source_host::is_known_exclusive_source(
-                    trusted_provider.as_deref(),
-                    &sub_cfg.event_name,
-                );
+                || source_host::is_known_exclusive_provider(trusted_provider.as_deref());
             if is_legacy_exclusive {
                 let existing = {
                     let mut workers = host.inner.mcp_host.workers.lock().unwrap();
@@ -2250,8 +2240,7 @@ fn ensure_legacy_consumption_allowed(
     event_name: &str,
 ) -> Result<(), String> {
     let trusted_provider = source_host::derive_trusted_provider_id(installation);
-    let known_exclusive =
-        source_host::is_known_exclusive_source(trusted_provider.as_deref(), event_name);
+    let known_exclusive = source_host::is_known_exclusive_provider(trusted_provider.as_deref());
     match source_host::classify_consumption_declaration(descriptor, known_exclusive) {
         Ok(source_host::ConsumptionPath::ReplayableExistingPath) => Ok(()),
         Ok(source_host::ConsumptionPath::ExclusiveSingleConsumer { .. }) => Err(format!(

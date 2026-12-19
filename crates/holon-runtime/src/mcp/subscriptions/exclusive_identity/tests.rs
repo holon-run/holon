@@ -18,16 +18,22 @@ fn classify_rejects_cross_provider_mismatch_and_ignores_unknown_sources() {
         Ok(Some(ExclusivePushSourceKind::Telegram))
     );
     assert_eq!(
-        classify_exclusive_push_source(None, "telegram.bot.updates"),
-        Ok(Some(ExclusivePushSourceKind::Telegram))
-    );
-    assert_eq!(
         classify_exclusive_push_source(Some("feishu-mcp"), "feishu.chat.messages"),
         Ok(Some(ExclusivePushSourceKind::Feishu))
     );
     assert_eq!(
-        classify_exclusive_push_source(None, "feishu.mentions"),
+        classify_exclusive_push_source(Some("feishu-mcp"), "feishu.mentions"),
         Ok(Some(ExclusivePushSourceKind::Feishu))
+    );
+    // Untrusted/unknown provider is NEVER admitted into exclusive push even if
+    // it advertises a matching event name string.
+    assert_eq!(
+        classify_exclusive_push_source(None, "telegram.bot.updates"),
+        Ok(None)
+    );
+    assert_eq!(
+        classify_exclusive_push_source(None, "feishu.mentions"),
+        Ok(None)
     );
     // Unknown source is NEVER admitted into exclusive push.
     assert_eq!(

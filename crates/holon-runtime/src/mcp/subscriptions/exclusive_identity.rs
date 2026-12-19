@@ -155,8 +155,10 @@ pub fn classify_exclusive_push_source(
             "known exclusive provider received an unrecognized event name",
         )),
         (Some(p), Some(_)) => Ok(Some(p)),
-        (None, Some(e)) => Ok(Some(e)),
-        (None, None) => Ok(None),
+        // Never classify an installation as an exclusive Push source from an
+        // untrusted event name alone when Holon's trusted installation config
+        // does not identify `telegram-mcp` or `feishu-mcp`.
+        (None, _) => Ok(None),
     }
 }
 

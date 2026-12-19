@@ -658,7 +658,8 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
     )
     .await?;
 
-    // 1. Default policy MUST reject known exclusive Push (even via renamed binary!).
+    // 1. Default policy MUST reject known exclusive Push (and unknown/renamed
+    //    binaries must never be classified as admitted exclusive Push sources).
     let err_default = host
         .mcp_add_subscription(
             "default",
@@ -674,20 +675,13 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
         matches!(err_default, McpHostError::UnsupportedCapability(_)),
         "default admission must fail closed, got: {err_default:?}"
     );
-    let err_renamed = host
-        .mcp_add_subscription(
-            "default",
-            McpSubscriptionAddRequest {
-                event_name: "telegram.bot.updates".to_owned(),
-                connector_id: Some("tg-renamed".to_owned()),
-                ..Default::default()
-            },
-        )
+    let err_renamed_mig = host
+        .mcp_migrate_exclusive_connector_to_push("tg-renamed")
         .await
         .unwrap_err();
     assert!(
-        matches!(err_renamed, McpHostError::UnsupportedCapability(_)),
-        "renamed binary must NOT bypass exclusive source refusal, got: {err_renamed:?}"
+        matches!(err_renamed_mig, McpHostError::InvalidArguments(_)),
+        "renamed unknown binary must never be admitted onto exclusive push migration: {err_renamed_mig:?}"
     );
     assert_eq!(mock.get_updates_calls().len(), 0);
 
@@ -777,9 +771,11 @@ async fn telegram_push_ten_streams_two_bots_filtering_cancel_slow_commit_fail_al
         &server_js,
         &rpc_log_a,
     )?;
+    let bot_b_dir = tmp.path().join("bot-b");
+    std::fs::create_dir_all(&bot_b_dir)?;
     let launcher_b = create_rpc_recording_launcher(
-        tmp.path(),
-        "agentinbox-telegram-mcp-b",
+        &bot_b_dir,
+        "agentinbox-telegram-mcp",
         &node_bin,
         &server_js,
         &rpc_log_b,
