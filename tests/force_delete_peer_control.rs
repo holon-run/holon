@@ -13,8 +13,8 @@ use holon::{
         AgentIdentityRecord, AgentKind, AgentLifecycleAttachment, AgentLifecycleAttachmentRecord,
         AgentLineageCreationCause, AgentLineageRecord, AgentOwnership, AgentProfilePreset,
         AgentRegistryStatus, AgentState, AgentStatus, AgentSupervisionRecord,
-        AgentSupervisionState, AgentVisibility, HOLON_CALLER_AGENT_ID_ENV,
-        HOLON_CALLER_AGENT_ID_HEADER, HOLON_CALLER_AUTHORITY_CLASS_ENV,
+        AgentSupervisionState, AgentVisibility, TaskKind, TaskRecord, TaskStatus,
+        HOLON_CALLER_AGENT_ID_ENV, HOLON_CALLER_AGENT_ID_HEADER, HOLON_CALLER_AUTHORITY_CLASS_ENV,
     },
 };
 use reqwest::{Client, Method, StatusCode};
@@ -78,10 +78,10 @@ impl Fixture {
             }),
             supervision: Some(AgentSupervisionRecord {
                 supervision_id: format!("sup:{child_id}"),
-                supervisor_agent_id: parent_id,
+                supervisor_agent_id: parent_id.clone(),
                 child_agent_id: child_id.into(),
                 delegated_from_work_item_id: None,
-                delegated_from_task_id: Some(task_id),
+                delegated_from_task_id: Some(task_id.clone()),
                 state: AgentSupervisionState::Active,
                 revision: identity.revision,
                 created_at: identity.created_at,
@@ -111,6 +111,24 @@ impl Fixture {
         state.status = AgentStatus::Asleep;
         state.sleeping_until = Some(now - chrono::Duration::days(30));
 
+        // Seed the supervising task before the identity so the deletion
+        // coordinator's legacy residue scan never observes an active
+        // supervised child whose delegated task record is missing. Keep the
+        // task non-terminal so the scan skips it instead of creating a real
+        // deletion job for a fixture-only child.
+        self.host.runtime_db().tasks().upsert(&TaskRecord {
+            id: task_id,
+            agent_id: parent_id,
+            kind: TaskKind::ChildAgentTask,
+            status: TaskStatus::Running,
+            created_at: identity.created_at,
+            updated_at: identity.updated_at,
+            parent_message_id: None,
+            work_item_id: None,
+            summary: Some(format!("seed supervised child {child_id}")),
+            detail: Some(json!({ "child_agent_id": child_id })),
+            recovery: None,
+        })?;
         self.host
             .runtime_db()
             .agent_identities()
@@ -165,6 +183,17 @@ impl Fixture {
         let status = resp.status();
         let json: Value = resp.json().await?;
         Ok((status, json))
+    }
+
+    fn legacy_ambiguity_audit_count(&self, child_id: &str) -> Result<i64> {
+        let conn = self.host.runtime_db().connection()?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM audit_events
+             WHERE kind = 'legacy_deletion_repair_ambiguous'
+               AND (agent_id = ?1 OR instr(data_json, ?1) > 0)",
+            [child_id],
+            |r| r.get(0),
+        )?)
     }
 
     fn db_identity_status(&self, agent_id: &str) -> Result<AgentRegistryStatus> {
@@ -232,6 +261,25 @@ async fn force_delete_rejects_unauthorized_before_target_lookup_without_leaking_
         f.db_identity_status(&existing.agent_id)?,
         AgentRegistryStatus::Active
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn seeded_supervised_children_do_not_emit_legacy_deletion_ambiguity() -> Result<()> {
+    let f = Fixture::new().await?;
+    let child_ids = ["seed-scan-child-0", "seed-scan-child-1"];
+    for child_id in child_ids {
+        f.seed_supervised_child(child_id)?;
+    }
+    // Observe several legacy residue drain intervals (200ms each).
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    for child_id in child_ids {
+        assert_eq!(
+            f.legacy_ambiguity_audit_count(child_id)?,
+            0,
+            "seeded supervised child {child_id} must not emit legacy_deletion_repair_ambiguous"
+        );
+    }
     Ok(())
 }
 
