@@ -419,6 +419,23 @@ async fn verify_feishu_identity(
             "Feishu bot/v3/info returned invalid bot open_id",
         ));
     }
+    // Feishu's standard `/open-apis/bot/v3/info` schema returns `open_id` (while
+    // `app_id` ownership is proven by the `tenant_access_token/internal` exchange
+    // for `(app_id, app_secret)`). If an upstream response also includes `app_id`,
+    // verify it matches `FEISHU_APP_ID`.
+    if let Some(reported_app_id) = bot_obj
+        .get("app_id")
+        .or_else(|| info_body.get("app_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if reported_app_id != app_id {
+            return Err(ExclusiveIdentityError::IdentityMismatch(
+                "Feishu bot/v3/info app_id does not match configured FEISHU_APP_ID",
+            ));
+        }
+    }
 
     build_verified_identity(
         ExclusivePushSourceKind::Feishu,
@@ -525,21 +542,23 @@ pub(crate) fn parse_telegram_api_base(
     let parsed = url::Url::parse(raw).map_err(|_| {
         ExclusiveIdentityError::InvalidConfiguration("TELEGRAM_API_BASE is not a valid URL")
     })?;
-    if !matches!(parsed.scheme(), "http" | "https")
+    let host = parsed
+        .host_str()
+        .ok_or(ExclusiveIdentityError::InvalidConfiguration(
+            "TELEGRAM_API_BASE is missing a host",
+        ))?;
+    let is_local_http =
+        parsed.scheme() == "http" && matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+    if (parsed.scheme() != "https" && !is_local_http)
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
         return Err(ExclusiveIdentityError::InvalidConfiguration(
-            "TELEGRAM_API_BASE must be an http/https URL without credentials, query, or fragment",
+            "TELEGRAM_API_BASE must be an HTTPS URL (HTTP only allowed for loopback hosts) without credentials, query, or fragment",
         ));
     }
-    let host = parsed
-        .host_str()
-        .ok_or(ExclusiveIdentityError::InvalidConfiguration(
-            "TELEGRAM_API_BASE is missing a host",
-        ))?;
     let host_port = match parsed.port() {
         Some(port) => format!("{}:{port}", host.to_ascii_lowercase()),
         None => host.to_ascii_lowercase(),

@@ -288,12 +288,16 @@ async fn spawn_mock_tg_push_api(state: MockTgPushBotApi) -> Result<(String, Join
 }
 
 /// Resolve the built Telegram Push plugin (`HOLON_TEST_TELEGRAM_PUSH_MCP_JS`).
-/// Returns `Ok(None)` when the env var is unset so offline CI stays green, and
-/// fails closed when set to an invalid path.
-async fn resolve_tg_push_plugin() -> Result<Option<(PathBuf, PathBuf)>> {
-    let Some(raw) = std::env::var_os("HOLON_TEST_TELEGRAM_PUSH_MCP_JS") else {
-        return Ok(None);
-    };
+/// Fails closed when the env var is unset or points to a missing file (never
+/// silently skips). Build from the pinned `holon-run/agentinbox` commit in
+/// `tests/mcp_event_plugin/fixtures/exclusive-push/plugin-pin.json`.
+async fn resolve_tg_push_plugin() -> Result<(PathBuf, PathBuf)> {
+    let raw = std::env::var_os("HOLON_TEST_TELEGRAM_PUSH_MCP_JS").ok_or_else(|| {
+        anyhow::anyhow!(
+            "HOLON_TEST_TELEGRAM_PUSH_MCP_JS is required (build pinned agentinbox plugin from \
+             tests/mcp_event_plugin/fixtures/exclusive-push/plugin-pin.json; never skips silently)"
+        )
+    })?;
     let server_js = PathBuf::from(raw);
     ensure!(
         server_js.is_file(),
@@ -307,7 +311,7 @@ async fn resolve_tg_push_plugin() -> Result<Option<(PathBuf, PathBuf)>> {
         .context("node is required when HOLON_TEST_TELEGRAM_PUSH_MCP_JS is set")?;
     ensure!(node_out.status.success(), "failed to locate node binary");
     let node_bin = PathBuf::from(String::from_utf8(node_out.stdout)?.trim());
-    Ok(Some((node_bin, server_js)))
+    Ok((node_bin, server_js))
 }
 
 /// Create a transparent stdio MCP launcher named `agentinbox-telegram-mcp` (or
@@ -598,9 +602,7 @@ impl GapPersistHook for ToggleGapFailHook {
 #[tokio::test]
 async fn telegram_push_default_admission_denied_and_identity_verification_fail_closed() -> Result<()>
 {
-    let Some((node_bin, server_js)) = resolve_tg_push_plugin().await? else {
-        return Ok(());
-    };
+    let (node_bin, server_js) = resolve_tg_push_plugin().await?;
     let tmp = tempfile::tempdir()?;
     let rpc_log = tmp.path().join("rpc.jsonl");
     let launcher = create_rpc_recording_launcher(
@@ -764,9 +766,7 @@ async fn telegram_push_default_admission_denied_and_identity_verification_fail_c
 #[tokio::test]
 async fn telegram_push_ten_streams_two_bots_filtering_cancel_slow_commit_fail_alias_and_release(
 ) -> Result<()> {
-    let Some((node_bin, server_js)) = resolve_tg_push_plugin().await? else {
-        return Ok(());
-    };
+    let (node_bin, server_js) = resolve_tg_push_plugin().await?;
     let tmp = tempfile::tempdir()?;
     let rpc_log_a = tmp.path().join("rpc-a.jsonl");
     let rpc_log_b = tmp.path().join("rpc-b.jsonl");
@@ -1072,7 +1072,70 @@ async fn telegram_push_ten_streams_two_bots_filtering_cancel_slow_commit_fail_al
         },
     )
     .await?;
+    // Verify slow consumer isolation: fast sibling agent-4 is clean while agent-9
+    // stalled/overflowed in isolation without opening a second getUpdates loop.
+    let fast_status = host
+        .mcp_subscription_status("tg-agent-4", &added[4].binding_id)
+        .await?;
+    assert_eq!(fast_status.status, BindingStatus::Active);
+    assert!(!fast_status.gap_detected);
+    assert!(
+        read_agent_event_ids(&host, "tg-agent-9").await?.len() < 10,
+        "stalled slow consumer must not have committed all 10 burst events while stalled"
+    );
+    assert_eq!(mock_a.max_concurrent_get_updates(), 1);
+    let rpcs_after_slow = read_rpc_method_counts(&rpc_log_a);
+    assert!(
+        rpcs_after_slow.get("events/stream").copied().unwrap_or(0) > 10,
+        "slow consumer agent-9 must overflow and reopen its own stream in isolation: {rpcs_after_slow:?}"
+    );
     *slow_hook.stall_binding.lock().unwrap() = None;
+    // Restore normal queue capacity so agent-9 can recover cleanly without
+    // re-overflowing the 2-slot test queue. If the slow burst rolled past the
+    // plugin's replay window (`CURSOR_EXPIRED`), assert the isolated gap was
+    // durably persisted and recover via explicit baseline re-establishment!
+    let mut normal_tuning = host.mcp_server_host().tuning();
+    normal_tuning.stream_queue_capacity = 32;
+    host.mcp_server_host().set_tuning(normal_tuning);
+    let s9 = host
+        .mcp_subscription_status("tg-agent-9", &added[9].binding_id)
+        .await?;
+    if s9.status == BindingStatus::Degraded {
+        assert!(
+            s9.gap_detected,
+            "slow consumer degraded on overflow/expiry must durably record gap_detected: {s9:?}"
+        );
+        host.mcp_reestablish_subscription_baseline("tg-agent-9", &added[9].binding_id)
+            .await?;
+        wait_for_cond(
+            "agent-9 active after explicit baseline reset",
+            Duration::from_secs(10),
+            || {
+                let host = host.clone();
+                let bid = added[9].binding_id.clone();
+                async move {
+                    let s = host.mcp_subscription_status("tg-agent-9", &bid).await?;
+                    Ok(s.status == BindingStatus::Active)
+                }
+            },
+        )
+        .await?;
+    }
+    mock_a.enqueue(tg_push_message(
+        5201,
+        -1009,
+        "supergroup",
+        "post-unstall recovery",
+    ));
+    wait_for_cond(
+        "unstalled agent-9 recovers events",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            async move { Ok(!read_agent_event_ids(&host, "tg-agent-9").await?.is_empty()) }
+        },
+    )
+    .await?;
 
     // 7. Two Bots isolation (Bot B starts its own independent instance & loop, same update_id!).
     let sub_b = host
@@ -1172,9 +1235,7 @@ async fn telegram_push_ten_streams_two_bots_filtering_cancel_slow_commit_fail_al
 #[tokio::test]
 async fn telegram_push_recovery_in_window_409_crash_window_gap_fail_invalid_cursor_and_rotation(
 ) -> Result<()> {
-    let Some((node_bin, server_js)) = resolve_tg_push_plugin().await? else {
-        return Ok(());
-    };
+    let (node_bin, server_js) = resolve_tg_push_plugin().await?;
     let tmp = tempfile::tempdir()?;
     let rpc_log = tmp.path().join("rpc-recovery.jsonl");
     let launcher = create_rpc_recording_launcher(
@@ -1652,9 +1713,7 @@ async fn telegram_push_recovery_in_window_409_crash_window_gap_fail_invalid_curs
 
 #[tokio::test]
 async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> Result<()> {
-    let Some((node_bin, push_server_js)) = resolve_tg_push_plugin().await? else {
-        return Ok(());
-    };
+    let (node_bin, push_server_js) = resolve_tg_push_plugin().await?;
     let legacy_server_js = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/mcp_event_plugin/fixtures/telegram-mcp/server.js");
     ensure!(
@@ -1691,6 +1750,10 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         tg_push_stdio_connector(&legacy_launcher, &api_base, "cred-a", &[]),
     );
     instances.insert(
+        "tg-peer-alias".to_owned(),
+        tg_push_stdio_connector(&legacy_launcher, &api_base, "cred-a", &[]),
+    );
+    instances.insert(
         "tg-push-rival".to_owned(),
         tg_push_stdio_connector(&push_launcher, &api_base, "cred-a", &[]),
     );
@@ -1698,6 +1761,7 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         instances,
         bindings: vec![
             grant_tg_delivery("default", "tg-mig", &["poll", "push"]),
+            grant_tg_delivery("peer-alias-agent", "tg-peer-alias", &["poll"]),
             grant_tg_delivery("rival", "tg-push-rival", &["push"]),
         ],
     };
@@ -1767,14 +1831,60 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
     );
     assert_eq!(mock.max_concurrent_get_updates(), 1);
 
-    // 3. Cutover interruption: if old Collect stop is unconfirmed, migration REFUSES to start Push!
+    // 3. Peer alias conflict guard (B6): if another legacy connector alias
+    //    shares the same ExclusiveHostKey, migration MUST REFUSE without
+    //    stopping the shared legacy Collect host!
+    let _ = host.create_named_agent("peer-alias-agent", None).await;
+    let sub_peer = host
+        .mcp_add_subscription(
+            "peer-alias-agent",
+            McpSubscriptionAddRequest {
+                event_name: "telegram.bot.updates".to_owned(),
+                connector_id: Some("tg-peer-alias".to_owned()),
+                arguments: serde_json::from_value(
+                    json!({ "chatId": -3002, "pollIntervalSecs": 1 }),
+                )?,
+                delivery: Some(McpDeliveryPreference::Poll),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let peer_conflict = host
+        .mcp_migrate_exclusive_connector_to_push("tg-mig")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(peer_conflict, McpHostError::SourceConflict(_)),
+        "migration must refuse while peer alias shares exclusive host key: {peer_conflict:?}"
+    );
+    // Verify peer alias's legacy Collect host was NOT stopped by the refused migration!
+    // Keep Telegram update_ids strictly monotonic (7001 -> 7002 -> 7003 -> 7004 -> 7005).
+    mock.enqueue(tg_push_message(
+        7002,
+        -3002,
+        "supergroup",
+        "peer alias alive",
+    ));
+    wait_for_cond(
+        "peer alias still receives after refused migration",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            async move { Ok(read_agent_event_ids(&host, "peer-alias-agent").await?.len() == 1) }
+        },
+    )
+    .await?;
+    // Remove peer alias so `tg-mig` can migrate cleanly.
+    host.mcp_remove_subscription("peer-alias-agent", &sub_peer.binding_id)
+        .await?;
+
     let host_key_str = host
         .mcp_exclusive_coordinator_snapshot()
         .first()
         .expect("active collect slot")
         .exclusive_host_key
         .clone();
-    // Temporarily simulate unconfirmed stop after updating connector config to Push plugin:
+    // Update connector config to candidate Push plugin:
     let mut cfg_file = load_persisted_config_at(&persisted_config_path(tmp.path()))?;
     cfg_file.connectors.instances.insert(
         "tg-mig".to_owned(),
@@ -1826,13 +1936,13 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
 
     // Deliver a fresh event on Push and verify old committed event 7001 is STILL preserved!
     mock.enqueue(tg_push_message(
-        7002,
+        7003,
         -3001,
         "supergroup",
         "post-migration push event",
     ));
     wait_for_cond(
-        "Push delivers 7002 preserving 7001",
+        "Push delivers 7003 preserving 7001",
         Duration::from_secs(10),
         || {
             let host = host.clone();
@@ -1845,13 +1955,91 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
     assert_eq!(push_rpcs.get("events/collect").copied().unwrap_or(0), 0);
     assert!(push_rpcs.get("events/stream").copied().unwrap_or(0) >= 1);
 
-    // 4. Rollback interruption: mark StopUnconfirmed -> rollback MUST REFUSE to start old Collect!
+    // 3b. Daemon restart recovery (B4): shut down host and reopen a fresh
+    //     RuntimeHost on the same `$HOLON_HOME` WITHOUT calling
+    //     `mcp_set_exclusive_push_admission` again; persisted admission keeps
+    //     migrated StandardPush binding admitted across restart! Because the
+    //     restarted plugin process has a fresh epoch, cross-epoch cursor expiry
+    //     (CURSOR_EXPIRED) triggers durable gap + explicit baseline recovery.
+    host.shutdown_mcp_host().await;
+    drop(host);
+
+    let mut app_cfg = holon::config::AppConfig::load_with_home(Some(tmp.path().to_path_buf()))?;
+    app_cfg.user_home_dir = None;
+    let host = RuntimeHost::new(app_cfg)?;
+    host.mount_inbox().await?;
+    host.spawn_mcp_subscriptions();
+    // Because the restarted `telegram-mcp` process has a fresh epoch, the old
+    // checkpoint from `host1` triggers cross-epoch `CURSOR_EXPIRED` AFTER the
+    // restarted daemon passes persisted admission and connects (`total_connects >= 1`).
+    wait_for_cond(
+        "restarted daemon admits migrated Push binding and detects cross-epoch CURSOR_EXPIRED",
+        Duration::from_secs(15),
+        || {
+            let host = host.clone();
+            let bid = sub_legacy.binding_id.clone();
+            async move {
+                let s = host.mcp_subscription_status("default", &bid).await?;
+                if s.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("admission is disabled"))
+                {
+                    anyhow::bail!("persisted admission was lost across daemon restart: {s:?}");
+                }
+                Ok(host.mcp_server_host().snapshot().total_connects >= 1
+                    && s.status == BindingStatus::Degraded
+                    && s.gap_detected
+                    && s.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("CURSOR_EXPIRED")))
+            }
+        },
+    )
+    .await?;
+    host.mcp_reestablish_subscription_baseline("default", &sub_legacy.binding_id)
+        .await?;
+    wait_for_cond(
+        "restarted Push binding active after explicit baseline reset",
+        Duration::from_secs(15),
+        || {
+            let host = host.clone();
+            let bid = sub_legacy.binding_id.clone();
+            async move {
+                let s = host.mcp_subscription_status("default", &bid).await?;
+                Ok(s.status == BindingStatus::Active && s.delivery_mode == "push")
+            }
+        },
+    )
+    .await?;
+    mock.enqueue(tg_push_message(
+        7004,
+        -3001,
+        "supergroup",
+        "post-restart push event",
+    ));
+    wait_for_cond(
+        "restarted Push delivers 7004 preserving 7001+7003",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 3) }
+        },
+    )
+    .await?;
+
+    // 4. Rollback interruption: once the coordinator holds an unresolved
+    //    StopUnconfirmed slot (no auto-reconcilable instance_key, as when a
+    //    worker handle timed out), rollback MUST REFUSE with SourceConflict
+    //    and confirm_unconfirmed_stop must validate the exact generation!
+    host.mcp_pause_subscription("default", &sub_legacy.binding_id)
+        .await?;
     let coord = host.mcp_exclusive_coordinator();
     let active_gen = coord.last_generation(&host_key_str);
     coord.mark_stop_unconfirmed(
         &host_key_str,
         active_gen,
         ExclusiveCollectorMode::StandardPush,
+        None,
     );
     let rb_blocked = host
         .mcp_rollback_exclusive_connector_to_collect("tg-mig")
@@ -1861,7 +2049,23 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         matches!(rb_blocked, McpHostError::SourceConflict(_)),
         "unconfirmed push stop must block rollback start: {rb_blocked:?}"
     );
-    coord.confirm_unconfirmed_stop(&host_key_str);
+    assert!(!coord.confirm_unconfirmed_stop(&host_key_str, active_gen + 99));
+    assert!(coord.confirm_unconfirmed_stop(&host_key_str, active_gen));
+    host.mcp_resume_subscription("default", &sub_legacy.binding_id)
+        .await?;
+    wait_for_cond(
+        "resumed Push active before rollback",
+        Duration::from_secs(10),
+        || {
+            let host = host.clone();
+            let bid = sub_legacy.binding_id.clone();
+            async move {
+                let s = host.mcp_subscription_status("default", &bid).await?;
+                Ok(s.status == BindingStatus::Active)
+            }
+        },
+    )
+    .await?;
 
     // 5. Explicit rollback Push -> matching legacy Collect v0.1.0!
     let mut cfg_rb = load_persisted_config_at(&persisted_config_path(tmp.path()))?;
@@ -1878,19 +2082,28 @@ async fn telegram_push_old_new_contention_explicit_migration_and_rollback() -> R
         rb_report.rolled_back_bindings,
         vec![sub_legacy.binding_id.clone()]
     );
+    // S10: Verify pollIntervalSecs stripped during migration was restored!
+    let after_rb = host
+        .mcp_subscription_status("default", &sub_legacy.binding_id)
+        .await?;
+    assert_eq!(
+        after_rb.arguments.get("pollIntervalSecs"),
+        Some(&json!(5)),
+        "rollback must restore pre-migration pollIntervalSecs"
+    );
 
     mock.enqueue(tg_push_message(
-        7003,
+        7005,
         -3001,
         "supergroup",
         "post-rollback collect event",
     ));
     wait_for_cond(
-        "rolled-back Collect delivers 7003 preserving 7001+7002",
+        "rolled-back Collect delivers 7005 preserving 7001+7003+7004",
         Duration::from_secs(10),
         || {
             let host = host.clone();
-            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 3) }
+            async move { Ok(read_agent_event_ids(&host, "default").await?.len() == 4) }
         },
     )
     .await?;

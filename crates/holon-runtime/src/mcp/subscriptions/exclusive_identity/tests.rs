@@ -292,3 +292,20 @@ async fn verify_feishu_identity_checks_app_credentials_and_rejects_tenant_token_
 
     server.abort();
 }
+
+#[test]
+fn parse_telegram_api_base_rejects_non_loopback_plaintext_http() {
+    assert!(parse_telegram_api_base("https://api.telegram.org").is_ok());
+    assert!(parse_telegram_api_base("http://127.0.0.1:8081").is_ok());
+    assert!(parse_telegram_api_base("http://localhost:8081").is_ok());
+    assert!(parse_telegram_api_base("http://[::1]:8081").is_ok());
+    // Non-loopback plaintext HTTP would expose TELEGRAM_BOT_TOKEN in the URL path.
+    assert!(matches!(
+        parse_telegram_api_base("http://api.telegram.org"),
+        Err(ExclusiveIdentityError::InvalidConfiguration(_))
+    ));
+    assert!(matches!(
+        parse_telegram_api_base("http://10.0.0.5:8081"),
+        Err(ExclusiveIdentityError::InvalidConfiguration(_))
+    ));
+}

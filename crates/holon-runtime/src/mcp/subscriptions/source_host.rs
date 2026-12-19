@@ -656,6 +656,7 @@ struct UnconfirmedHostStop {
     exclusive_host_key: ExclusiveHostKey,
     trusted_provider_id: String,
     connection_connector_id: String,
+    lease_generation: u64,
     /// Background stop confirmation task when stop timed out.
     /// `None` indicates an explicit terminal stop error.
     pending_stop: Option<JoinHandle<Result<(), SourceStopError>>>,
@@ -747,6 +748,38 @@ impl ExclusiveSourceHostManager {
         }
     }
 
+    /// Return true when `binding_id` is currently attached to a live legacy
+    /// Collect Source Host stream.
+    pub fn has_attached_binding(&self, binding_id: &str) -> bool {
+        self.binding_index.lock().unwrap().contains_key(binding_id)
+    }
+
+    /// Return any connector IDs (other than `exclude_connector_id`) currently
+    /// attached on `host_key` in this legacy Source Host manager.
+    pub async fn peer_connectors_for_host_key(
+        &self,
+        host_key: &ExclusiveHostKey,
+        exclude_connector_id: &str,
+    ) -> Vec<String> {
+        let Some(host_arc) = self.get_host_slot(host_key) else {
+            return Vec::new();
+        };
+        let slot = host_arc.lock().await;
+        let HostSlot::Active(host) = &*slot else {
+            return Vec::new();
+        };
+        let mut peers = std::collections::BTreeSet::new();
+        for stream in host.streams.values() {
+            let subs = stream.subscribers.lock().unwrap();
+            for sub in subs.values() {
+                if sub.connector_id != exclude_connector_id {
+                    peers.insert(sub.connector_id.clone());
+                }
+            }
+        }
+        peers.into_iter().collect()
+    }
+
     /// Explicitly stop and confirm exit of an active legacy Collect Source Host
     /// (for example during an isolated Collect -> Push migration), releasing
     /// the shared exclusive lease only when stop is confirmed.
@@ -775,6 +808,18 @@ impl ExclusiveSourceHostManager {
                 Err(SourceHostError::StopConfirmationFailed)
             }
             HostSlot::Active(host) => {
+                let lease_generation = host.collect_lease.generation();
+                // Cancel-safety: place StopUnconfirmed in the slot BEFORE any
+                // `.await` so cancellation/unwind leaves both slot and
+                // coordinator fail-closed rather than Empty/Vacant.
+                *slot = HostSlot::StopUnconfirmed(UnconfirmedHostStop {
+                    exclusive_host_key: host.exclusive_host_key.clone(),
+                    trusted_provider_id: host.trusted_provider_id.clone(),
+                    connection_connector_id: host.connection_connector_id.clone(),
+                    lease_generation,
+                    pending_stop: None,
+                    fence_failed: false,
+                });
                 let binding_ids = host.all_binding_ids();
                 {
                     let mut index = self.binding_index.lock().unwrap();
@@ -799,6 +844,7 @@ impl ExclusiveSourceHostManager {
                         host.exclusive_host_key.clone(),
                         host.trusted_provider_id.clone(),
                         host.connection_connector_id.clone(),
+                        lease_generation,
                         fence_failed,
                     )
                     .await;
@@ -813,11 +859,13 @@ impl ExclusiveSourceHostManager {
                         exclusive_host_key: host.exclusive_host_key,
                         trusted_provider_id: host.trusted_provider_id,
                         connection_connector_id: host.connection_connector_id,
+                        lease_generation,
                         pending_stop: None,
                         fence_failed,
                     });
                     return Err(SourceHostError::StopConfirmationFailed);
                 }
+                *slot = HostSlot::Empty;
                 host.collect_lease.release_confirmed();
                 drop(slot);
                 self.prune_if_unused(host_key, &host_arc);
@@ -1106,12 +1154,30 @@ impl ExclusiveSourceHostManager {
                                             else {
                                                 unreachable!();
                                             };
+                                            let lease_generation =
+                                                old_host.collect_lease.generation();
+                                            *slot =
+                                                HostSlot::StopUnconfirmed(UnconfirmedHostStop {
+                                                    exclusive_host_key: old_host
+                                                        .exclusive_host_key
+                                                        .clone(),
+                                                    trusted_provider_id: old_host
+                                                        .trusted_provider_id
+                                                        .clone(),
+                                                    connection_connector_id: old_host
+                                                        .connection_connector_id
+                                                        .clone(),
+                                                    lease_generation,
+                                                    pending_stop: None,
+                                                    fence_failed: stop_res.fence_failed,
+                                                });
                                             let unconfirmed = self
                                                 .stop_connection_confirmed(
                                                     old_host.connection,
                                                     old_host.exclusive_host_key.clone(),
                                                     old_host.trusted_provider_id.clone(),
                                                     old_host.connection_connector_id.clone(),
+                                                    lease_generation,
                                                     stop_res.fence_failed,
                                                 )
                                                 .await;
@@ -1123,6 +1189,7 @@ impl ExclusiveSourceHostManager {
                                                         .trusted_provider_id,
                                                     connection_connector_id: old_host
                                                         .connection_connector_id,
+                                                    lease_generation,
                                                     pending_stop: None,
                                                     fence_failed: stop_res.fence_failed,
                                                 }),
@@ -1255,12 +1322,22 @@ impl ExclusiveSourceHostManager {
                     } else {
                         SourceHostError::Cancelled
                     };
+                    let lease_generation = collect_lease.generation();
+                    *slot = HostSlot::StopUnconfirmed(UnconfirmedHostStop {
+                        exclusive_host_key: validated.exclusive_host_key.clone(),
+                        trusted_provider_id: validated.trusted_provider_id.clone(),
+                        connection_connector_id: request.connector_id.clone(),
+                        lease_generation,
+                        pending_stop: None,
+                        fence_failed: false,
+                    });
                     if let Some(unconfirmed) = self
                         .stop_connection_confirmed(
                             connection,
                             validated.exclusive_host_key.clone(),
                             validated.trusted_provider_id.clone(),
                             request.connector_id.clone(),
+                            lease_generation,
                             false,
                         )
                         .await
@@ -1269,6 +1346,7 @@ impl ExclusiveSourceHostManager {
                         *slot = HostSlot::StopUnconfirmed(unconfirmed);
                         return Err(SourceHostError::StopConfirmationFailed);
                     }
+                    *slot = HostSlot::Empty;
                     collect_lease.release_confirmed();
                     drop(slot);
                     self.prune_if_unused(&validated.exclusive_host_key, &host_arc);
@@ -1281,12 +1359,22 @@ impl ExclusiveSourceHostManager {
                 {
                     Ok(stream) => stream,
                     Err(err) => {
+                        let lease_generation = collect_lease.generation();
+                        *slot = HostSlot::StopUnconfirmed(UnconfirmedHostStop {
+                            exclusive_host_key: validated.exclusive_host_key.clone(),
+                            trusted_provider_id: validated.trusted_provider_id.clone(),
+                            connection_connector_id: request.connector_id.clone(),
+                            lease_generation,
+                            pending_stop: None,
+                            fence_failed: false,
+                        });
                         if let Some(unconfirmed) = self
                             .stop_connection_confirmed(
                                 connection,
                                 validated.exclusive_host_key.clone(),
                                 validated.trusted_provider_id.clone(),
                                 request.connector_id.clone(),
+                                lease_generation,
                                 false,
                             )
                             .await
@@ -1295,6 +1383,7 @@ impl ExclusiveSourceHostManager {
                             *slot = HostSlot::StopUnconfirmed(unconfirmed);
                             return Err(SourceHostError::StopConfirmationFailed);
                         }
+                        *slot = HostSlot::Empty;
                         collect_lease.release_confirmed();
                         drop(slot);
                         self.prune_if_unused(&validated.exclusive_host_key, &host_arc);
@@ -1884,12 +1973,22 @@ impl ExclusiveSourceHostManager {
                 }
 
                 if streams.is_empty() {
+                    let lease_generation = collect_lease.generation();
+                    *slot = HostSlot::StopUnconfirmed(UnconfirmedHostStop {
+                        exclusive_host_key: host_key.clone(),
+                        trusted_provider_id: host_provider.clone(),
+                        connection_connector_id: host_connector.clone(),
+                        lease_generation,
+                        pending_stop: None,
+                        fence_failed: false,
+                    });
                     if let Some(unconfirmed) = self
                         .stop_connection_confirmed(
                             connection,
                             host_key.clone(),
                             host_provider,
                             host_connector,
+                            lease_generation,
                             false,
                         )
                         .await
@@ -1897,6 +1996,7 @@ impl ExclusiveSourceHostManager {
                         collect_lease.mark_stop_unconfirmed();
                         *slot = HostSlot::StopUnconfirmed(unconfirmed);
                     } else {
+                        *slot = HostSlot::Empty;
                         collect_lease.release_confirmed();
                         drop(slot);
                         self.prune_if_unused(&host_key, &host_arc);
@@ -1948,6 +2048,15 @@ impl ExclusiveSourceHostManager {
                     *slot = HostSlot::StopUnconfirmed(unconfirmed);
                 }
                 HostSlot::Active(host) => {
+                    let lease_generation = host.collect_lease.generation();
+                    *slot = HostSlot::StopUnconfirmed(UnconfirmedHostStop {
+                        exclusive_host_key: host.exclusive_host_key.clone(),
+                        trusted_provider_id: host.trusted_provider_id.clone(),
+                        connection_connector_id: host.connection_connector_id.clone(),
+                        lease_generation,
+                        pending_stop: None,
+                        fence_failed: false,
+                    });
                     let binding_ids = host.all_binding_ids();
                     {
                         let mut index = self.binding_index.lock().unwrap();
@@ -1972,6 +2081,7 @@ impl ExclusiveSourceHostManager {
                             host.exclusive_host_key.clone(),
                             host.trusted_provider_id.clone(),
                             host.connection_connector_id.clone(),
+                            lease_generation,
                             fence_failed,
                         )
                         .await;
@@ -1984,10 +2094,12 @@ impl ExclusiveSourceHostManager {
                             exclusive_host_key: host.exclusive_host_key,
                             trusted_provider_id: host.trusted_provider_id,
                             connection_connector_id: host.connection_connector_id,
+                            lease_generation,
                             pending_stop: None,
                             fence_failed,
                         });
                     } else {
+                        *slot = HostSlot::Empty;
                         host.collect_lease.release_confirmed();
                     }
                 }
@@ -2308,12 +2420,23 @@ impl ExclusiveSourceHostManager {
         let HostSlot::Active(old_host) = std::mem::replace(slot, HostSlot::Empty) else {
             unreachable!("slot was just matched as Active");
         };
+        let lease_generation = old_host.collect_lease.generation();
+        // Cancel-safety: place StopUnconfirmed in the slot before awaiting stop.
+        *slot = HostSlot::StopUnconfirmed(UnconfirmedHostStop {
+            exclusive_host_key: old_host.exclusive_host_key.clone(),
+            trusted_provider_id: old_host.trusted_provider_id.clone(),
+            connection_connector_id: old_host.connection_connector_id.clone(),
+            lease_generation,
+            pending_stop: None,
+            fence_failed: loop_stop.fence_failed,
+        });
         let unconfirmed = self
             .stop_connection_confirmed(
                 old_host.connection,
                 old_host.exclusive_host_key.clone(),
                 old_host.trusted_provider_id.clone(),
                 old_host.connection_connector_id.clone(),
+                lease_generation,
                 loop_stop.fence_failed,
             )
             .await;
@@ -2336,6 +2459,7 @@ impl ExclusiveSourceHostManager {
                 exclusive_host_key: old_host.exclusive_host_key,
                 trusted_provider_id: old_host.trusted_provider_id,
                 connection_connector_id: old_host.connection_connector_id,
+                lease_generation,
                 pending_stop: None,
                 fence_failed: loop_stop.fence_failed,
             });
@@ -2349,6 +2473,7 @@ impl ExclusiveSourceHostManager {
             };
         }
 
+        *slot = HostSlot::Empty;
         old_host.collect_lease.release_confirmed();
         DetachOutcome {
             detached: true,
@@ -2380,6 +2505,16 @@ impl ExclusiveSourceHostManager {
         let HostSlot::Active(old_host) = std::mem::replace(slot, HostSlot::Empty) else {
             unreachable!();
         };
+        let old_lease_generation = old_host.collect_lease.generation();
+        // Cancel-safety: hold StopUnconfirmed in slot until old stop is confirmed.
+        *slot = HostSlot::StopUnconfirmed(UnconfirmedHostStop {
+            exclusive_host_key: old_host.exclusive_host_key.clone(),
+            trusted_provider_id: old_host.trusted_provider_id.clone(),
+            connection_connector_id: old_host.connection_connector_id.clone(),
+            lease_generation: old_lease_generation,
+            pending_stop: None,
+            fence_failed: false,
+        });
 
         struct PreservedStream {
             stream_key: StreamKey,
@@ -2425,6 +2560,7 @@ impl ExclusiveSourceHostManager {
                 old_host.exclusive_host_key.clone(),
                 old_host.trusted_provider_id.clone(),
                 old_host.connection_connector_id.clone(),
+                old_lease_generation,
                 fence_failed,
             )
             .await;
@@ -2449,6 +2585,7 @@ impl ExclusiveSourceHostManager {
                 exclusive_host_key: old_host.exclusive_host_key,
                 trusted_provider_id: old_host.trusted_provider_id,
                 connection_connector_id: old_host.connection_connector_id,
+                lease_generation: old_lease_generation,
                 pending_stop: None,
                 fence_failed,
             });
@@ -2458,6 +2595,7 @@ impl ExclusiveSourceHostManager {
             return Err(SourceHostError::StopConfirmationFailed);
         }
 
+        *slot = HostSlot::Empty;
         old_host.collect_lease.release_confirmed();
         let new_collect_lease = match self
             .coordinator
@@ -2545,12 +2683,22 @@ impl ExclusiveSourceHostManager {
                         let res = self.stop_stream_loop(started).await;
                         teardown_fence_failed |= res.fence_failed;
                     }
+                    let new_lease_generation = new_collect_lease.generation();
+                    *slot = HostSlot::StopUnconfirmed(UnconfirmedHostStop {
+                        exclusive_host_key: old_host.exclusive_host_key.clone(),
+                        trusted_provider_id: old_host.trusted_provider_id.clone(),
+                        connection_connector_id: connector_id.clone(),
+                        lease_generation: new_lease_generation,
+                        pending_stop: None,
+                        fence_failed: teardown_fence_failed,
+                    });
                     if let Some(unconfirmed) = self
                         .stop_connection_confirmed(
                             new_connection,
                             old_host.exclusive_host_key.clone(),
                             old_host.trusted_provider_id.clone(),
                             connector_id,
+                            new_lease_generation,
                             teardown_fence_failed,
                         )
                         .await
@@ -2559,6 +2707,7 @@ impl ExclusiveSourceHostManager {
                         *slot = HostSlot::StopUnconfirmed(unconfirmed);
                         return Err(SourceHostError::StopConfirmationFailed);
                     }
+                    *slot = HostSlot::Empty;
                     new_collect_lease.release_confirmed();
                     return Err(SourceHostError::ProgressStore(err));
                 }
@@ -2649,6 +2798,7 @@ impl ExclusiveSourceHostManager {
         exclusive_host_key: ExclusiveHostKey,
         trusted_provider_id: String,
         connection_connector_id: String,
+        lease_generation: u64,
         fence_failed: bool,
     ) -> Option<UnconfirmedHostStop> {
         let mut stop_task = tokio::spawn(async move { connection.stop().await });
@@ -2658,6 +2808,7 @@ impl ExclusiveSourceHostManager {
                 exclusive_host_key,
                 trusted_provider_id,
                 connection_connector_id,
+                lease_generation,
                 pending_stop: None,
                 fence_failed,
             }),
@@ -2665,6 +2816,7 @@ impl ExclusiveSourceHostManager {
                 exclusive_host_key,
                 trusted_provider_id,
                 connection_connector_id,
+                lease_generation,
                 pending_stop: Some(stop_task),
                 fence_failed,
             }),
@@ -2672,7 +2824,7 @@ impl ExclusiveSourceHostManager {
     }
 
     async fn reconcile_unconfirmed_stop(&self, slot: &mut HostSlot) {
-        let confirmed_key = match slot {
+        let confirmed = match slot {
             HostSlot::StopUnconfirmed(unconfirmed) => {
                 if unconfirmed
                     .pending_stop
@@ -2683,7 +2835,10 @@ impl ExclusiveSourceHostManager {
                     // background stop is never polled a second time.
                     let handle = unconfirmed.pending_stop.take().unwrap();
                     if matches!(handle.await, Ok(Ok(()))) {
-                        Some(unconfirmed.exclusive_host_key.clone())
+                        Some((
+                            unconfirmed.exclusive_host_key.clone(),
+                            unconfirmed.lease_generation,
+                        ))
                     } else {
                         None
                     }
@@ -2693,9 +2848,10 @@ impl ExclusiveSourceHostManager {
             }
             _ => return,
         };
-        if let Some(host_key) = confirmed_key {
+        if let Some((host_key, lease_generation)) = confirmed {
             *slot = HostSlot::Empty;
-            self.coordinator.confirm_unconfirmed_stop(&host_key);
+            self.coordinator
+                .confirm_unconfirmed_stop(&host_key, lease_generation);
         }
     }
 

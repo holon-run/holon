@@ -393,12 +393,41 @@ pub(super) fn map_stream_rejected(code: i64, data: Option<&Value>) -> StreamRead
             termination: None,
         };
     }
+    let retryable = data
+        .and_then(|v| v.get("retryable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let retry_after_ms = data
+        .and_then(|v| v.get("retryAfterMs"))
+        .and_then(Value::as_u64)
+        .map(|ms| ms.min(MAX_RETRY_AFTER_MS));
+    let scope = data
+        .and_then(|v| v.get("scope"))
+        .and_then(Value::as_str)
+        .and_then(|s| match s {
+            "host" => Some(StructuredStreamErrorScope::Host),
+            "stream" => Some(StructuredStreamErrorScope::Stream),
+            "subscription" => Some(StructuredStreamErrorScope::Subscription),
+            "protocol" => Some(StructuredStreamErrorScope::Protocol),
+            _ => None,
+        });
+    let termination = if scope.is_some() || retry_after_ms.is_some() || !retryable {
+        Some(StructuredStreamTermination {
+            json_rpc_code: Some(code),
+            code: StructuredStreamErrorCode::Unknown,
+            scope,
+            retryable,
+            retry_after_ms,
+        })
+    } else {
+        None
+    };
     StreamReadError::StreamFailed {
         summary: format!("MCP events/stream rejected (JSON-RPC code: {code})"),
         kind: None,
-        retryable: true,
+        retryable,
         cursor_expired: false,
-        termination: None,
+        termination,
     }
 }
 

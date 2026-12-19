@@ -341,7 +341,11 @@ pub fn is_known_exclusive_provider(trusted_provider_id: Option<&str>) -> bool {
 
 /// Returns true when the trusted provider or descriptor name belongs to a known
 /// exclusive single-consumer source that must fail closed rather than falling
-/// back to legacy per-binding `events/poll`.
+/// back to legacy per-binding `events/poll` or `ReplayableExistingPath`.
+///
+/// The event-name fallback is deliberate defense-in-depth (`#5619`): even when
+/// a custom stdio wrapper/command has `trusted_provider_id == None`, known
+/// exclusive event names must not bypass exclusive host protection.
 pub fn is_known_exclusive_source(trusted_provider_id: Option<&str>, event_name: &str) -> bool {
     is_known_exclusive_provider(trusted_provider_id)
         || matches!(

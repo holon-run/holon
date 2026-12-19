@@ -253,39 +253,69 @@ impl InboxStore {
         status: BindingStatus,
         now: DateTime<Utc>,
     ) -> Result<InboxBinding> {
-        let tx = self.write()?;
-        let old = scoped_binding(&tx, scope)?;
-        if old.spec.kind != BindingKind::McpSubscription {
-            return Err(InboxError::ScopeMismatch);
-        }
-        if old.spec.status == BindingStatus::Revoked || status == BindingStatus::Revoked {
-            return Err(InboxError::Invalid(
-                "revocation or reuse requires a generation bump",
-            ));
-        }
-        let config_json = serde_json::to_string(config)
-            .map_err(|_| InboxError::Invalid("invalid binding config"))?;
-        tx.execute(
-            "UPDATE inbox_bindings
-             SET config_json=?2,
-                 remote_checkpoint=CASE WHEN ?3 THEN NULL ELSE remote_checkpoint END,
-                 gap_detected=CASE WHEN ?4 THEN 1 ELSE gap_detected END,
-                 status=?5,
-                 last_error=CASE WHEN ?5='active' THEN NULL ELSE last_error END,
-                 mcp_failure_kind=CASE WHEN ?5='degraded' THEN mcp_failure_kind ELSE NULL END,
-                 stop_reason=NULL,
-                 updated_at=?6
-             WHERE binding_id=?1",
-            params![
-                scope.binding_id,
-                config_json,
-                clear_checkpoint,
-                set_gap_detected,
-                status.sql(),
-                stamp(now)
-            ],
+        let mut updated = self.update_mcp_subscription_configs_in_place_batch(
+            &[(scope, config, clear_checkpoint, set_gap_detected, status)],
+            now,
         )?;
-        finish_binding(tx, scope.binding_id)
+        Ok(updated.pop().expect("single update returns one binding"))
+    }
+
+    /// Atomically update a batch of MCP subscriptions' persisted `config_json`
+    /// in place within a single SQLite transaction, preserving `generation`,
+    /// committed `inbox_entries`, and unsettled `inbox_source_pending_deliveries`.
+    ///
+    /// Clears `last_error` when transitioning to `active` or `opening`, and
+    /// preserves `stop_reason` when `status` remains `paused`.
+    pub fn update_mcp_subscription_configs_in_place_batch(
+        &mut self,
+        updates: &[(
+            BindingScope<'_>,
+            &serde_json::Value,
+            bool,
+            bool,
+            BindingStatus,
+        )],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<InboxBinding>> {
+        let tx = self.write()?;
+        let stamped = stamp(now);
+        let mut results = Vec::with_capacity(updates.len());
+        for &(scope, config, clear_checkpoint, set_gap_detected, status) in updates {
+            let old = scoped_binding(&tx, scope)?;
+            if old.spec.kind != BindingKind::McpSubscription {
+                return Err(InboxError::ScopeMismatch);
+            }
+            if old.spec.status == BindingStatus::Revoked || status == BindingStatus::Revoked {
+                return Err(InboxError::Invalid(
+                    "revocation or reuse requires a generation bump",
+                ));
+            }
+            let config_json = serde_json::to_string(config)
+                .map_err(|_| InboxError::Invalid("invalid binding config"))?;
+            tx.execute(
+                "UPDATE inbox_bindings
+                 SET config_json=?2,
+                     remote_checkpoint=CASE WHEN ?3 THEN NULL ELSE remote_checkpoint END,
+                     gap_detected=CASE WHEN ?4 THEN 1 ELSE gap_detected END,
+                     status=?5,
+                     last_error=CASE WHEN ?5 IN ('active', 'opening') THEN NULL ELSE last_error END,
+                     mcp_failure_kind=CASE WHEN ?5='degraded' THEN mcp_failure_kind ELSE NULL END,
+                     stop_reason=CASE WHEN ?5='paused' THEN stop_reason ELSE NULL END,
+                     updated_at=?6
+                 WHERE binding_id=?1",
+                params![
+                    scope.binding_id,
+                    config_json,
+                    clear_checkpoint,
+                    set_gap_detected,
+                    status.sql(),
+                    stamped
+                ],
+            )?;
+            results.push(binding(&tx, scope.binding_id)?.ok_or(InboxError::BindingNotFound)?);
+        }
+        tx.commit()?;
+        Ok(results)
     }
 
     /// Fence the previous source incarnation, discard its polling progress

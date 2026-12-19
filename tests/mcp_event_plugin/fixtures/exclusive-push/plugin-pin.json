@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "issue": "holon-run/holon#5619",
+  "sourceRepository": "https://github.com/holon-run/agentinbox",
+  "sourceBranch": "main",
+  "sourceCommit": "97ac3b6f2c31d302214014355493a5fddfe93e5a",
+  "plugins": {
+    "telegram": {
+      "directory": "plugins/telegram-mcp",
+      "distEntry": "plugins/telegram-mcp/dist/src/server.js",
+      "env": "HOLON_TEST_TELEGRAM_PUSH_MCP_JS"
+    },
+    "feishu": {
+      "directory": "plugins/feishu-mcp",
+      "distEntry": "plugins/feishu-mcp/dist/src/server.js",
+      "env": "HOLON_TEST_FEISHU_PUSH_MCP_JS"
+    }
+  }
+}

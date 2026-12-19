@@ -18,18 +18,21 @@
 //!    confirmed.
 
 use super::{server_host::ServerInstanceKey, source_host::ExclusiveHostKey};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 use thiserror::Error;
 use uuid::Uuid;
 
 /// Explicit opt-in policy gating standard Push admission for known exclusive
 /// sources. Defaults to denying all known exclusive sources (`#5619`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExclusivePushAdmissionPolicy {
+    #[serde(default)]
     pub allow_telegram: bool,
+    #[serde(default)]
     pub allow_feishu: bool,
 }
 
@@ -99,16 +102,27 @@ enum SlotState {
         lease_token: String,
         instance_key: ServerInstanceKey,
         holders: usize,
+        /// Count of holders in this generation that exited without confirmed
+        /// stop. Kept separate from `holders` so remaining holders still
+        /// decrement cleanly while blocking any new acquisition and fencing
+        /// commits; transitions to `StopUnconfirmed` once `holders` reaches 0.
+        unconfirmed_exits: usize,
     },
     StopUnconfirmed {
         generation: u64,
         previous_mode: ExclusiveCollectorMode,
+        instance_key: Option<ServerInstanceKey>,
     },
 }
 
 struct SlotEntry {
     next_generation: u64,
     state: SlotState,
+    /// Per-host-key commit serialization lock. Lock ordering: ALWAYS acquire
+    /// `commit_fence` BEFORE `slots` (never while holding `slots`). Held
+    /// across inbox SQLite commits so `fence_active_lease` / release /
+    /// `mark_stop_unconfirmed` are linearizable with commits.
+    commit_fence: Arc<Mutex<()>>,
 }
 
 impl SlotEntry {
@@ -116,6 +130,7 @@ impl SlotEntry {
         Self {
             next_generation: 1,
             state: SlotState::Vacant,
+            commit_fence: Arc::new(Mutex::new(())),
         }
     }
 
@@ -137,6 +152,15 @@ pub struct ExclusiveCollectorCoordinator {
 impl ExclusiveCollectorCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn commit_fence_for(&self, host_key: &ExclusiveHostKey) -> Arc<Mutex<()>> {
+        let mut slots = self.slots.lock().unwrap();
+        slots
+            .entry(host_key.clone())
+            .or_insert_with(SlotEntry::new)
+            .commit_fence
+            .clone()
     }
 
     /// Acquire exclusive ownership for a legacy Resolve/Collect Source Host.
@@ -164,6 +188,9 @@ impl ExclusiveCollectorCoordinator {
             SlotState::LegacyCollect { .. } => Err(ExclusiveLeaseError::Conflict(
                 "exclusive collector lease is already held by an active legacy collect host",
             )),
+            SlotState::StandardPush {
+                unconfirmed_exits, ..
+            } if *unconfirmed_exits > 0 => Err(ExclusiveLeaseError::StopUnconfirmed),
             SlotState::StandardPush { .. } => Err(ExclusiveLeaseError::Conflict(
                 "exclusive collector lease is already held by an active standard push instance",
             )),
@@ -185,6 +212,9 @@ impl ExclusiveCollectorCoordinator {
         match &entry.state {
             SlotState::Vacant => Ok(()),
             SlotState::StandardPush {
+                unconfirmed_exits, ..
+            } if *unconfirmed_exits > 0 => Err(ExclusiveLeaseError::StopUnconfirmed),
+            SlotState::StandardPush {
                 instance_key: active_key,
                 ..
             } => {
@@ -205,9 +235,10 @@ impl ExclusiveCollectorCoordinator {
 
     /// Acquire or share exclusive ownership for a standard Push instance.
     ///
-    /// Sharing is permitted ONLY when the active holder is `StandardPush` AND
-    /// its `#5582` [`ServerInstanceKey`] is identical. Any other active mode,
-    /// different security boundary, or unconfirmed prior stop fails closed.
+    /// Sharing is permitted ONLY when the active holder is `StandardPush`, has
+    /// zero unconfirmed exits, AND its `#5582` [`ServerInstanceKey`] is
+    /// identical. Any other active mode, different security boundary, or
+    /// unconfirmed prior stop fails closed.
     pub fn acquire_standard_push(
         &self,
         host_key: &ExclusiveHostKey,
@@ -215,6 +246,7 @@ impl ExclusiveCollectorCoordinator {
     ) -> Result<ExclusivePushLeaseGuard, ExclusiveLeaseError> {
         let mut slots = self.slots.lock().unwrap();
         let entry = slots.entry(host_key.clone()).or_insert_with(SlotEntry::new);
+        let commit_fence = entry.commit_fence.clone();
         match &mut entry.state {
             SlotState::Vacant => {
                 let (generation, lease_token) = entry.allocate_generation();
@@ -223,20 +255,27 @@ impl ExclusiveCollectorCoordinator {
                     lease_token: lease_token.clone(),
                     instance_key: instance_key.clone(),
                     holders: 1,
+                    unconfirmed_exits: 0,
                 };
                 Ok(ExclusivePushLeaseGuard {
                     coordinator: self.clone(),
                     host_key: host_key.clone(),
+                    instance_key: instance_key.clone(),
+                    commit_fence,
                     generation,
                     lease_token,
                     settled: false,
                 })
             }
             SlotState::StandardPush {
+                unconfirmed_exits, ..
+            } if *unconfirmed_exits > 0 => Err(ExclusiveLeaseError::StopUnconfirmed),
+            SlotState::StandardPush {
                 generation,
                 lease_token,
                 instance_key: active_key,
                 holders,
+                ..
             } => {
                 if active_key != instance_key {
                     return Err(ExclusiveLeaseError::Conflict(
@@ -247,6 +286,8 @@ impl ExclusiveCollectorCoordinator {
                 Ok(ExclusivePushLeaseGuard {
                     coordinator: self.clone(),
                     host_key: host_key.clone(),
+                    instance_key: instance_key.clone(),
+                    commit_fence,
                     generation: *generation,
                     lease_token: lease_token.clone(),
                     settled: false,
@@ -256,6 +297,32 @@ impl ExclusiveCollectorCoordinator {
                 "exclusive collector lease is already held by an active legacy collect host",
             )),
             SlotState::StopUnconfirmed { .. } => Err(ExclusiveLeaseError::StopUnconfirmed),
+        }
+    }
+
+    fn is_lease_live_locked(
+        slots: &HashMap<ExclusiveHostKey, SlotEntry>,
+        host_key: &ExclusiveHostKey,
+        generation: u64,
+        lease_token: &str,
+    ) -> bool {
+        let Some(entry) = slots.get(host_key) else {
+            return false;
+        };
+        match &entry.state {
+            SlotState::LegacyCollect {
+                generation: active_gen,
+                lease_token: active_token,
+            } => *active_gen == generation && active_token == lease_token,
+            SlotState::StandardPush {
+                generation: active_gen,
+                lease_token: active_token,
+                unconfirmed_exits,
+                ..
+            } => {
+                *unconfirmed_exits == 0 && *active_gen == generation && active_token == lease_token
+            }
+            SlotState::Vacant | SlotState::StopUnconfirmed { .. } => false,
         }
     }
 
@@ -269,27 +336,18 @@ impl ExclusiveCollectorCoordinator {
         lease_token: &str,
     ) -> bool {
         let slots = self.slots.lock().unwrap();
-        let Some(entry) = slots.get(host_key) else {
-            return false;
-        };
-        match &entry.state {
-            SlotState::LegacyCollect {
-                generation: active_gen,
-                lease_token: active_token,
-            }
-            | SlotState::StandardPush {
-                generation: active_gen,
-                lease_token: active_token,
-                ..
-            } => *active_gen == generation && active_token == lease_token,
-            SlotState::Vacant | SlotState::StopUnconfirmed { .. } => false,
-        }
+        Self::is_lease_live_locked(&slots, host_key, generation, lease_token)
     }
 
     /// Immediately fence the active generation's lease token so any late
     /// in-flight callbacks for `expected_generation` are rejected before commit,
     /// without releasing exclusive ownership until stop is confirmed.
+    ///
+    /// Acquires the host key's commit fence so any in-flight SQLite inbox
+    /// commit holding that fence finishes before this call returns.
     pub fn fence_active_lease(&self, host_key: &ExclusiveHostKey, expected_generation: u64) {
+        let fence = self.commit_fence_for(host_key);
+        let _fence_guard = fence.lock().unwrap();
         let mut slots = self.slots.lock().unwrap();
         let Some(entry) = slots.get_mut(host_key) else {
             return;
@@ -310,42 +368,147 @@ impl ExclusiveCollectorCoordinator {
         }
     }
 
-    /// Mark an exclusive host key as `StopUnconfirmed`, refusing any new
-    /// collector until [`Self::confirm_unconfirmed_stop`] is called.
+    /// Mark an exclusive host key as `StopUnconfirmed` for `expected_generation`,
+    /// refusing any new collector until stop is confirmed for that generation.
+    ///
+    /// Never clobbers a newer generation and never erases live `StandardPush`
+    /// holder counts (increments `unconfirmed_exits` while holders remain).
     pub fn mark_stop_unconfirmed(
         &self,
         host_key: &ExclusiveHostKey,
-        generation: u64,
+        expected_generation: u64,
         previous_mode: ExclusiveCollectorMode,
+        instance_key: Option<ServerInstanceKey>,
     ) {
+        let fence = self.commit_fence_for(host_key);
+        let _fence_guard = fence.lock().unwrap();
         let mut slots = self.slots.lock().unwrap();
         let entry = slots.entry(host_key.clone()).or_insert_with(SlotEntry::new);
-        if entry.next_generation <= generation {
-            entry.next_generation = generation.saturating_add(1);
+        let current_last_gen = entry.next_generation.saturating_sub(1);
+        match &mut entry.state {
+            SlotState::LegacyCollect { generation, .. } if *generation == expected_generation => {
+                entry.state = SlotState::StopUnconfirmed {
+                    generation: expected_generation,
+                    previous_mode: ExclusiveCollectorMode::LegacyCollect,
+                    instance_key: None,
+                };
+            }
+            SlotState::StandardPush {
+                generation,
+                lease_token,
+                instance_key: active_instance_key,
+                holders,
+                unconfirmed_exits,
+            } if *generation == expected_generation => {
+                *lease_token = Uuid::new_v4().simple().to_string();
+                if *holders > 0 {
+                    *unconfirmed_exits = unconfirmed_exits.saturating_add(1);
+                } else {
+                    entry.state = SlotState::StopUnconfirmed {
+                        generation: expected_generation,
+                        previous_mode: ExclusiveCollectorMode::StandardPush,
+                        instance_key: instance_key.or_else(|| Some(active_instance_key.clone())),
+                    };
+                }
+            }
+            SlotState::Vacant if current_last_gen <= expected_generation => {
+                if entry.next_generation <= expected_generation {
+                    entry.next_generation = expected_generation.saturating_add(1);
+                }
+                entry.state = SlotState::StopUnconfirmed {
+                    generation: expected_generation,
+                    previous_mode,
+                    instance_key,
+                };
+            }
+            SlotState::StopUnconfirmed {
+                generation,
+                instance_key: existing_key,
+                ..
+            } if *generation == expected_generation => {
+                if existing_key.is_none() && instance_key.is_some() {
+                    *existing_key = instance_key;
+                }
+            }
+            _ => {}
         }
-        entry.state = SlotState::StopUnconfirmed {
-            generation,
-            previous_mode,
-        };
     }
 
-    /// Clear `StopUnconfirmed` back to `Vacant` after an asynchronous stop
-    /// task finally confirms the prior collector exited.
-    pub fn confirm_unconfirmed_stop(&self, host_key: &ExclusiveHostKey) {
+    /// Clear `StopUnconfirmed` back to `Vacant` ONLY when the slot is in
+    /// `StopUnconfirmed` (all holders exited) AND its generation matches
+    /// `expected_generation`. Returns `true` if cleared.
+    pub fn confirm_unconfirmed_stop(
+        &self,
+        host_key: &ExclusiveHostKey,
+        expected_generation: u64,
+    ) -> bool {
         let mut slots = self.slots.lock().unwrap();
         if let Some(entry) = slots.get_mut(host_key) {
-            if matches!(entry.state, SlotState::StopUnconfirmed { .. }) {
+            if matches!(
+                entry.state,
+                SlotState::StopUnconfirmed { generation, .. } if generation == expected_generation
+            ) {
                 entry.state = SlotState::Vacant;
+                return true;
             }
+        }
+        false
+    }
+
+    /// Automatically confirm any `StopUnconfirmed` StandardPush slot bound to
+    /// `instance_key` once all stopping supervisors for `instance_key` have
+    /// exited. Returns the number of slots cleared.
+    pub fn confirm_unconfirmed_stop_for_instance(&self, instance_key: &ServerInstanceKey) -> usize {
+        let mut slots = self.slots.lock().unwrap();
+        let mut cleared = 0usize;
+        for entry in slots.values_mut() {
+            let matches_inst = matches!(
+                &entry.state,
+                SlotState::StopUnconfirmed {
+                    previous_mode: ExclusiveCollectorMode::StandardPush,
+                    instance_key: Some(k),
+                    ..
+                } if k == instance_key
+            );
+            if matches_inst {
+                entry.state = SlotState::Vacant;
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+
+    /// Inspect an unconfirmed stop entry for `host_key` (generation, mode,
+    /// optional instance key) when all holders have exited.
+    pub fn unconfirmed_stop_info(
+        &self,
+        host_key: &ExclusiveHostKey,
+    ) -> Option<(u64, ExclusiveCollectorMode, Option<ServerInstanceKey>)> {
+        let slots = self.slots.lock().unwrap();
+        match &slots.get(host_key)?.state {
+            SlotState::StopUnconfirmed {
+                generation,
+                previous_mode,
+                instance_key,
+            } => Some((*generation, *previous_mode, instance_key.clone())),
+            _ => None,
         }
     }
 
-    /// Return true when `host_key` is currently in `StopUnconfirmed`.
+    /// Return true when `host_key` is currently in `StopUnconfirmed` or has
+    /// active `StandardPush` holders with unconfirmed exits.
     pub fn is_stop_unconfirmed(&self, host_key: &ExclusiveHostKey) -> bool {
         let slots = self.slots.lock().unwrap();
-        slots
-            .get(host_key)
-            .is_some_and(|e| matches!(e.state, SlotState::StopUnconfirmed { .. }))
+        slots.get(host_key).is_some_and(|e| {
+            matches!(
+                e.state,
+                SlotState::StopUnconfirmed { .. }
+                    | SlotState::StandardPush {
+                        unconfirmed_exits: 1..,
+                        ..
+                    }
+            )
+        })
     }
 
     /// Return the last allocated generation (0 if never acquired).
@@ -382,10 +545,15 @@ impl ExclusiveCollectorCoordinator {
                     generation,
                     instance_key,
                     holders,
+                    unconfirmed_exits,
                     ..
                 } => ExclusiveCoordinatorSlotSnapshot {
                     exclusive_host_key: key.clone(),
-                    state: "active",
+                    state: if *unconfirmed_exits > 0 {
+                        "stop_unconfirmed"
+                    } else {
+                        "active"
+                    },
                     mode: Some(ExclusiveCollectorMode::StandardPush),
                     generation: *generation,
                     active_holders: *holders,
@@ -394,13 +562,14 @@ impl ExclusiveCollectorCoordinator {
                 SlotState::StopUnconfirmed {
                     generation,
                     previous_mode,
+                    instance_key,
                 } => ExclusiveCoordinatorSlotSnapshot {
                     exclusive_host_key: key.clone(),
                     state: "stop_unconfirmed",
                     mode: Some(*previous_mode),
                     generation: *generation,
                     active_holders: 0,
-                    instance_short_id: None,
+                    instance_short_id: instance_key.as_ref().map(ServerInstanceKey::short_id),
                 },
             })
             .collect();
@@ -409,6 +578,8 @@ impl ExclusiveCollectorCoordinator {
     }
 
     fn release_legacy_collect_inner(&self, host_key: &ExclusiveHostKey, generation: u64) {
+        let fence = self.commit_fence_for(host_key);
+        let _fence_guard = fence.lock().unwrap();
         let mut slots = self.slots.lock().unwrap();
         if let Some(entry) = slots.get_mut(host_key) {
             if matches!(
@@ -426,6 +597,8 @@ impl ExclusiveCollectorCoordinator {
         generation: u64,
         stop_confirmed: bool,
     ) -> bool {
+        let fence = self.commit_fence_for(host_key);
+        let _fence_guard = fence.lock().unwrap();
         let mut slots = self.slots.lock().unwrap();
         let Some(entry) = slots.get_mut(host_key) else {
             return false;
@@ -433,25 +606,27 @@ impl ExclusiveCollectorCoordinator {
         let became_vacant = match &mut entry.state {
             SlotState::StandardPush {
                 generation: g,
+                lease_token,
+                instance_key,
                 holders,
-                ..
+                unconfirmed_exits,
             } if *g == generation => {
-                if *holders > 1 {
-                    *holders -= 1;
-                    if !stop_confirmed {
-                        entry.state = SlotState::StopUnconfirmed {
-                            generation,
-                            previous_mode: ExclusiveCollectorMode::StandardPush,
-                        };
-                    }
+                if !stop_confirmed {
+                    *lease_token = Uuid::new_v4().simple().to_string();
+                    *unconfirmed_exits = unconfirmed_exits.saturating_add(1);
+                }
+                *holders = holders.saturating_sub(1);
+                if *holders > 0 {
                     false
-                } else if stop_confirmed {
+                } else if *unconfirmed_exits == 0 && stop_confirmed {
                     entry.state = SlotState::Vacant;
                     true
                 } else {
+                    let saved_key = instance_key.clone();
                     entry.state = SlotState::StopUnconfirmed {
                         generation,
                         previous_mode: ExclusiveCollectorMode::StandardPush,
+                        instance_key: Some(saved_key),
                     };
                     false
                 }
@@ -494,6 +669,7 @@ impl ExclusiveCollectLeaseGuard {
             &self.host_key,
             self.generation,
             ExclusiveCollectorMode::LegacyCollect,
+            None,
         );
     }
 }
@@ -501,8 +677,15 @@ impl ExclusiveCollectLeaseGuard {
 impl Drop for ExclusiveCollectLeaseGuard {
     fn drop(&mut self) {
         if !self.settled {
-            self.coordinator
-                .release_legacy_collect_inner(&self.host_key, self.generation);
+            // Fail closed: an unsettled drop (e.g. task cancellation or unwind
+            // before stop confirmation completes) MUST NOT release the slot as
+            // Vacant; mark StopUnconfirmed so no second collector can start.
+            self.coordinator.mark_stop_unconfirmed(
+                &self.host_key,
+                self.generation,
+                ExclusiveCollectorMode::LegacyCollect,
+                None,
+            );
         }
     }
 }
@@ -512,6 +695,8 @@ impl Drop for ExclusiveCollectLeaseGuard {
 pub struct ExclusivePushLeaseGuard {
     coordinator: ExclusiveCollectorCoordinator,
     host_key: ExclusiveHostKey,
+    instance_key: ServerInstanceKey,
+    commit_fence: Arc<Mutex<()>>,
     generation: u64,
     lease_token: String,
     settled: bool,
@@ -520,6 +705,10 @@ pub struct ExclusivePushLeaseGuard {
 impl ExclusivePushLeaseGuard {
     pub fn exclusive_host_key(&self) -> &ExclusiveHostKey {
         &self.host_key
+    }
+
+    pub fn instance_key(&self) -> &ServerInstanceKey {
+        &self.instance_key
     }
 
     pub fn generation(&self) -> u64 {
@@ -534,6 +723,7 @@ impl ExclusivePushLeaseGuard {
         ExclusiveLeaseFence {
             coordinator: self.coordinator.clone(),
             host_key: self.host_key.clone(),
+            commit_fence: self.commit_fence.clone(),
             generation: self.generation,
             lease_token: self.lease_token.clone(),
         }
@@ -554,8 +744,8 @@ impl ExclusivePushLeaseGuard {
             .release_standard_push_inner(&self.host_key, self.generation, true)
     }
 
-    /// Transition the slot to `StopUnconfirmed` when instance teardown could
-    /// not be confirmed.
+    /// Transition the slot to `StopUnconfirmed` (or increment unconfirmed exits
+    /// while peers remain) when instance teardown could not be confirmed.
     pub fn mark_stop_unconfirmed(mut self) {
         self.settled = true;
         self.coordinator
@@ -566,10 +756,18 @@ impl ExclusivePushLeaseGuard {
 impl Drop for ExclusivePushLeaseGuard {
     fn drop(&mut self) {
         if !self.settled {
+            // Fail closed: an unsettled drop MUST NOT claim stop_confirmed=true.
             self.coordinator
-                .release_standard_push_inner(&self.host_key, self.generation, true);
+                .release_standard_push_inner(&self.host_key, self.generation, false);
         }
     }
+}
+
+/// Guard holding the per-host-key commit fence across a SQLite inbox commit so
+/// `fence_active_lease` / release / `mark_stop_unconfirmed` cannot interleave
+/// between liveness verification and SQLite transaction commit.
+pub struct ExclusiveLeaseCommitGuard<'a> {
+    _guard: MutexGuard<'a, ()>,
 }
 
 /// Cloneable fence passed into `StreamFence` to reject late commits from
@@ -578,6 +776,7 @@ impl Drop for ExclusivePushLeaseGuard {
 pub struct ExclusiveLeaseFence {
     coordinator: ExclusiveCollectorCoordinator,
     host_key: ExclusiveHostKey,
+    commit_fence: Arc<Mutex<()>>,
     generation: u64,
     lease_token: String,
 }
@@ -586,6 +785,21 @@ impl ExclusiveLeaseFence {
     pub fn is_live(&self) -> bool {
         self.coordinator
             .is_lease_live(&self.host_key, self.generation, &self.lease_token)
+    }
+
+    /// Acquire the per-host-key commit fence and verify liveness atomically.
+    /// Hold the returned guard across the inbox SQLite commit transaction.
+    pub fn lock_live(&self) -> Option<ExclusiveLeaseCommitGuard<'_>> {
+        let guard = self.commit_fence.lock().unwrap();
+        let slots = self.coordinator.slots.lock().unwrap();
+        let live = ExclusiveCollectorCoordinator::is_lease_live_locked(
+            &slots,
+            &self.host_key,
+            self.generation,
+            &self.lease_token,
+        );
+        drop(slots);
+        live.then_some(ExclusiveLeaseCommitGuard { _guard: guard })
     }
 
     pub fn exclusive_host_key(&self) -> &ExclusiveHostKey {

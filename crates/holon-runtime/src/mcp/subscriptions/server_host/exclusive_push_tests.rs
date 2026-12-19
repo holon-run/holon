@@ -9,25 +9,36 @@ use super::{
         FakeStreamFrame,
     },
     uxc_adapter::{map_stream_rejected, parse_structured_termination},
-    EventTransportError, GapPersistHook, ServerHostTuning, StreamReadError,
+    EventServerDiscovery, EventServerFactory, EventStreamReader, EventTransportError,
+    GapPersistHook, McpServerHost, MultiplexedEventConnection, PollTransportError,
+    ServerHostTuning, ServerInstanceKey, ServerInstanceSpec, StreamReadError,
     StructuredStreamErrorCode, StructuredStreamErrorScope,
 };
 use crate::mcp::{
-    subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy, PersistedMcpSubscriptionConfig,
+    subscriptions::{
+        exclusive_lease::ExclusiveCollectorCoordinator, source_host::ExclusiveHostKey,
+    },
+    ExclusiveCollectionPath, PersistedExclusiveSubscriptionMetadata,
+    PersistedMcpSubscriptionConfig,
 };
 use async_trait::async_trait;
 use holon_inbox::{BindingStatus, McpSubscriptionFailureKind};
 use serde_json::{json, Map, Value};
 use std::{
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use uxc_mcp::EventStreamMessage;
+use uxc_mcp::{
+    EventStreamMessage, ListEventsParams, ListEventsResult, PollEventsParams, PollEventsResult,
+    StreamEventsParams,
+};
 
 #[test]
 fn structured_termination_parses_closed_fields_and_ignores_untrusted_message_text() {
@@ -292,13 +303,29 @@ async fn gap_persistence_failure_blocks_baseline_reset_until_gap_durably_persist
         "default".to_owned(),
         binding.spec.binding_id.clone(),
         binding.generation,
-        sub_cfg.clone(),
+        sub_cfg,
         cancel.clone(),
     ));
-    handle.await.unwrap();
 
-    assert_eq!(gap_hook.attempts.load(Ordering::SeqCst), 1);
+    // While gap persistence is failing, the worker MUST record Degraded +
+    // last_error (never leaving the binding Active with no error), preserve
+    // old cursor, NOT open a fresh baseline, and retry persisting the gap!
+    wait_until_async(Duration::from_secs(5), || {
+        let host = host.clone();
+        let bid = binding.spec.binding_id.clone();
+        let hook = gap_hook.clone();
+        async move {
+            let b = get_binding(&host, "default", &bid).await;
+            hook.attempts.load(Ordering::SeqCst) >= 2
+                && b.spec.status == BindingStatus::Degraded
+                && b.last_error.is_some()
+        }
+    })
+    .await;
+
     let after_fail = get_binding(&host, "default", &binding.spec.binding_id).await;
+    assert_eq!(after_fail.spec.status, BindingStatus::Degraded);
+    assert!(after_fail.last_error.is_some());
     assert!(
         !after_fail.gap_detected,
         "failed gap DB write must not pretend gap was persisted"
@@ -319,36 +346,11 @@ async fn gap_persistence_failure_blocks_baseline_reset_until_gap_durably_persist
         .await
         .is_err());
 
-    // 2. Allow gap persistence to succeed on next CURSOR_EXPIRED -> gap persisted
-    //    while preserving old cursor, zero retries with expired cursor.
+    // 2. Allow gap persistence to succeed -> the same worker retries and
+    //    durably persists the gap without ever retrying the expired cursor,
+    //    then exits cleanly!
     gap_hook.should_fail.store(false, Ordering::SeqCst);
-    fake_state
-        .lock()
-        .unwrap()
-        .next_open_errors
-        .push_back(EventTransportError::CursorExpired {
-            summary:
-                "MCP events/stream rejected (JSON-RPC -32000): code=CURSOR_EXPIRED, scope=stream"
-                    .to_owned(),
-            termination: parse_structured_termination(
-                Some(-32000),
-                Some(&json!({
-                    "schemaVersion": 1,
-                    "code": "CURSOR_EXPIRED",
-                    "scope": "stream",
-                    "retryable": false
-                })),
-            ),
-        });
-    let handle2 = tokio::spawn(super::run_hosted_stream_worker(
-        host.clone(),
-        "default".to_owned(),
-        binding.spec.binding_id.clone(),
-        binding.generation,
-        sub_cfg,
-        CancellationToken::new(),
-    ));
-    handle2.await.unwrap();
+    handle.await.unwrap();
 
     let after_gap = get_binding(&host, "default", &binding.spec.binding_id).await;
     assert!(after_gap.gap_detected);
@@ -357,6 +359,11 @@ async fn gap_persistence_failure_blocks_baseline_reset_until_gap_durably_persist
         after_gap.remote_checkpoint.as_deref(),
         Some("expired-cursor-v1"),
         "persisting gap must preserve old checkpoint until explicit baseline"
+    );
+    assert_eq!(
+        fake_state.lock().unwrap().opened_streams.len(),
+        0,
+        "must never retry the expired cursor"
     );
 
     // 3. Explicit baseline re-establishment now succeeds, opens with cursor=None,
@@ -413,14 +420,368 @@ async fn gap_persistence_failure_blocks_baseline_reset_until_gap_durably_persist
         "historical gap flag must remain visible after fresh baseline"
     );
 
+    // S1: Once the binding is healthy Active again, reestablish_subscription_baseline
+    // MUST REFUSE even though `gap_detected` remains sticky!
+    let err = host
+        .mcp_reestablish_subscription_baseline("default", &binding.spec.binding_id)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("must be degraded"),
+        "healthy Active binding must refuse baseline reset, got: {err}"
+    );
+
     host.shutdown_mcp_host().await;
     drop(tmp);
 }
 
 #[test]
-fn default_admission_policy_refuses_known_exclusive_sources_and_unknown_exclusive_push() {
-    assert_eq!(
-        ServerHostTuning::default().exclusive_push_admission,
-        ExclusivePushAdmissionPolicy::deny_all()
+fn map_stream_rejected_without_code_respects_data_retryable_false() {
+    match map_stream_rejected(-32001, Some(&json!({"retryable": false}))) {
+        StreamReadError::StreamFailed {
+            retryable,
+            termination,
+            ..
+        } => {
+            assert!(!retryable, "data.retryable=false must be respected");
+            assert!(termination.as_ref().is_some_and(|t| !t.retryable));
+        }
+        other => panic!("unexpected mapping: {other:?}"),
+    }
+    match map_stream_rejected(-32001, Some(&json!({"retryable": true}))) {
+        StreamReadError::StreamFailed { retryable, .. } => {
+            assert!(retryable);
+        }
+        other => panic!("unexpected mapping: {other:?}"),
+    }
+}
+
+struct BlockingCloseConnection {
+    release_close: Arc<Notify>,
+    close_started: Arc<Notify>,
+}
+
+#[async_trait]
+impl MultiplexedEventConnection for BlockingCloseConnection {
+    async fn discover(&self) -> Result<EventServerDiscovery, EventTransportError> {
+        Ok(EventServerDiscovery {
+            events_capable: true,
+            server_name: None,
+            server_version: None,
+        })
+    }
+
+    async fn list_events_page(
+        &self,
+        _params: ListEventsParams,
+    ) -> Result<ListEventsResult, EventTransportError> {
+        Ok(serde_json::from_value(json!({"events": []})).unwrap())
+    }
+
+    async fn open_stream(
+        &self,
+        _params: StreamEventsParams,
+    ) -> Result<Box<dyn EventStreamReader>, EventTransportError> {
+        Err(EventTransportError::ConnectionLost {
+            summary: "unused".into(),
+            kind: None,
+        })
+    }
+
+    async fn poll_events(
+        &self,
+        _params: PollEventsParams,
+    ) -> Result<PollEventsResult, PollTransportError> {
+        Err(PollTransportError::ConnectionLost {
+            summary: "unused".into(),
+            kind: None,
+        })
+    }
+
+    async fn close(&self) -> Result<(), EventTransportError> {
+        self.close_started.notify_waiters();
+        self.release_close.notified().await;
+        Ok(())
+    }
+}
+
+struct BlockingCloseFactory {
+    release_close: Arc<Notify>,
+    close_started: Arc<Notify>,
+}
+
+#[async_trait]
+impl EventServerFactory for BlockingCloseFactory {
+    async fn connect(
+        &self,
+        _spec: &ServerInstanceSpec,
+    ) -> Result<Box<dyn MultiplexedEventConnection>, EventTransportError> {
+        Ok(Box::new(BlockingCloseConnection {
+            release_close: self.release_close.clone(),
+            close_started: self.close_started.clone(),
+        }))
+    }
+}
+
+fn test_spec(connector_id: &str, tag: u8) -> ServerInstanceSpec {
+    let key = ServerInstanceKey {
+        connector_id: connector_id.to_owned(),
+        resolved_version_digest: [tag; 32],
+        transport_config_digest: [tag; 32],
+        credential_identity_digest: [tag; 32],
+        effective_auth_digest: [tag; 32],
+        execution_env_digest: [tag; 32],
+    };
+    ServerInstanceSpec {
+        key,
+        home_dir: PathBuf::from("/tmp"),
+        connector_id: connector_id.to_owned(),
+        transport_kind: "stdio",
+        installation: serde_json::from_value(json!({
+            "enabled": true,
+            "transport": "stdio",
+            "program": "fake",
+            "args": []
+        }))
+        .unwrap(),
+        credential_lock: Arc::new(tokio::sync::Mutex::new(Default::default())),
+        credential_profile: None,
+        credential_revision: None,
+        isolation_context: "test".into(),
+    }
+}
+
+#[tokio::test]
+async fn evict_confirmed_retains_tombstone_shares_signal_and_auto_recovers_stop_unconfirmed() {
+    let release_close = Arc::new(Notify::new());
+    let close_started = Arc::new(Notify::new());
+    let coord = ExclusiveCollectorCoordinator::new();
+    let server_host = McpServerHost::with_exclusive_coordinator(
+        Arc::new(BlockingCloseFactory {
+            release_close: release_close.clone(),
+            close_started: close_started.clone(),
+        }),
+        fast_tuning(8),
+        coord.clone(),
     );
+
+    let host_key =
+        ExclusiveHostKey::from_verified_parts("telegram-mcp", "127.0.0.1:1", "telegram_bot", "42")
+            .unwrap();
+    let spec1 = test_spec("tg-slow", 1);
+    let spec2 = test_spec("tg-slow", 2);
+    let key1 = spec1.key.clone();
+
+    // Acquire exclusive Push lease + two shared InstanceLease holders on key1,
+    // plus a second instance key2 on the same connector to verify single-deadline eviction.
+    let ex1 = coord.acquire_standard_push(&host_key, &key1).unwrap();
+    let ex2 = coord.acquire_standard_push(&host_key, &key1).unwrap();
+    let lease1 = server_host.acquire(spec1);
+    let lease2 = server_host.acquire(test_spec("tg-slow", 1));
+    let lease_other = server_host.acquire(spec2);
+
+    // Wait until supervisor connects (epoch >= 1).
+    wait_until_async(Duration::from_secs(2), || {
+        let host = server_host.clone();
+        async move { host.snapshot().total_connects >= 2 }
+    })
+    .await;
+
+    // Concurrent evict_instance_confirmed from two callers while close() is hung:
+    // NEITHER caller may get a false `true`, and tombstone MUST remain registered!
+    let ev1 = tokio::spawn({
+        let h = server_host.clone();
+        let k = key1.clone();
+        async move {
+            h.evict_instance_confirmed(&k, Duration::from_millis(80))
+                .await
+        }
+    });
+    let ev2 = tokio::spawn({
+        let h = server_host.clone();
+        let k = key1.clone();
+        async move {
+            h.evict_instance_confirmed(&k, Duration::from_millis(80))
+                .await
+        }
+    });
+    assert!(
+        !ev1.await.unwrap(),
+        "caller 1 must observe unconfirmed stop"
+    );
+    assert!(
+        !ev2.await.unwrap(),
+        "concurrent caller 2 must NOT get a false true while supervisor is still stopping"
+    );
+    assert!(server_host.has_stopping_instance(&key1));
+
+    // Both holders releasing their InstanceLease while retired must ALSO observe false.
+    assert!(!lease1.release_confirmed(Duration::from_millis(40)).await);
+    assert!(!lease2.release_confirmed(Duration::from_millis(40)).await);
+
+    // Mark exclusive push lease unconfirmed (both holders exit).
+    ex1.mark_stop_unconfirmed();
+    ex2.mark_stop_unconfirmed();
+    assert!(coord.is_stop_unconfirmed(&host_key));
+
+    // evict_connector_confirmed across 2 stuck instances must respect ONE
+    // shared timeout deadline (not 2 * timeout).
+    let start = Instant::now();
+    let conn_ok = server_host
+        .evict_connector_confirmed("tg-slow", Duration::from_millis(80))
+        .await;
+    assert!(!conn_ok);
+    assert!(
+        start.elapsed() < Duration::from_millis(145),
+        "evict_connector_confirmed must use a single shared deadline, took {:?}",
+        start.elapsed()
+    );
+    drop(lease_other);
+
+    // Now unblock close() -> SupervisorExitGuard finishes, removes tombstone,
+    // AND automatically recovers `StopUnconfirmed` back to `Vacant`!
+    release_close.notify_waiters();
+    assert!(
+        server_host
+            .wait_stopping_confirmed(&key1, Duration::from_secs(2))
+            .await
+    );
+    wait_until_async(Duration::from_secs(2), || {
+        let c = coord.clone();
+        let hk = host_key.clone();
+        async move { !c.is_stop_unconfirmed(&hk) }
+    })
+    .await;
+    assert!(!coord.is_stop_unconfirmed(&host_key));
+    assert!(!server_host.has_stopping_instance(&key1));
+}
+
+#[tokio::test]
+async fn structured_host_scope_error_triggers_shared_connection_recovery() {
+    let tmp = TempDir::new().unwrap();
+    write_config(tmp.path(), push_test_connectors("srv", "demo.events"));
+    let host = build_host(tmp.path());
+
+    let fake_state = FakeServerState::new(vec![descriptor("demo.events", &["push"], None)]);
+    host.inner.mcp_host.server_host.configure_for_test(
+        FakeMultiplexedFactory::new(fake_state.clone()),
+        fast_tuning(8),
+    );
+
+    // Inject a retryable scope=host error on first open_stream -> MUST trigger
+    // shared connection close + reconnect (total_connects >= 2).
+    fake_state
+        .lock()
+        .unwrap()
+        .next_open_errors
+        .push_back(EventTransportError::StreamRejected {
+        summary:
+            "MCP events/stream rejected (JSON-RPC -32000): code=UPSTREAM_UNAVAILABLE, scope=host"
+                .to_owned(),
+        kind: Some(McpSubscriptionFailureKind::TemporaryNetworkFailure),
+        retryable: true,
+        termination: parse_structured_termination(
+            Some(-32000),
+            Some(&json!({
+                "schemaVersion": 1,
+                "code": "UPSTREAM_UNAVAILABLE",
+                "scope": "host",
+                "retryable": true
+            })),
+        ),
+    });
+
+    let binding = insert_persisted_binding(
+        &host,
+        "default",
+        "srv",
+        "demo.events",
+        "push",
+        Map::new(),
+        None,
+    )
+    .await;
+    let sub_cfg: PersistedMcpSubscriptionConfig =
+        serde_json::from_value(binding.spec.config.clone()).unwrap();
+    let cancel = CancellationToken::new();
+    let handle = tokio::spawn(super::run_hosted_stream_worker(
+        host.clone(),
+        "default".to_owned(),
+        binding.spec.binding_id.clone(),
+        binding.generation,
+        sub_cfg,
+        cancel.clone(),
+    ));
+
+    wait_until_async(Duration::from_secs(5), || {
+        let host = host.clone();
+        let st = fake_state.clone();
+        async move {
+            host.mcp_server_host().snapshot().total_connects >= 2
+                && st.lock().unwrap().opened_streams.len() == 1
+        }
+    })
+    .await;
+
+    cancel.cancel();
+    handle.await.unwrap();
+    host.shutdown_mcp_host().await;
+    drop(tmp);
+}
+
+#[tokio::test]
+async fn exclusive_metadata_on_unknown_source_fails_closed() {
+    let tmp = TempDir::new().unwrap();
+    write_config(
+        tmp.path(),
+        push_test_connectors("custom-srv", "demo.events"),
+    );
+    let host = build_host(tmp.path());
+
+    let fake_state = FakeServerState::new(vec![descriptor("demo.events", &["push"], None)]);
+    host.inner.mcp_host.server_host.configure_for_test(
+        FakeMultiplexedFactory::new(fake_state.clone()),
+        fast_tuning(8),
+    );
+
+    let binding = insert_persisted_binding(
+        &host,
+        "default",
+        "custom-srv",
+        "demo.events",
+        "push",
+        Map::new(),
+        None,
+    )
+    .await;
+    let mut sub_cfg: PersistedMcpSubscriptionConfig =
+        serde_json::from_value(binding.spec.config.clone()).unwrap();
+    // S7: Persisted exclusive ResolveCollect metadata on an unknown source MUST
+    // fail closed (never match `(None, _)` and open a hosted stream).
+    sub_cfg.exclusive = Some(PersistedExclusiveSubscriptionMetadata {
+        exclusive_host_key: "host:v1:unknown:env:kind:id".into(),
+        stream_key: "stream:v1:unknown".into(),
+        trusted_provider_id: "unknown".into(),
+        recovery_mode: "offset".into(),
+        intake_scope_digest: "d".into(),
+        collection_path: Some(ExclusiveCollectionPath::ResolveCollect),
+        pre_migration_poll_interval_secs: None,
+    });
+
+    let handle = tokio::spawn(super::run_hosted_stream_worker(
+        host.clone(),
+        "default".to_owned(),
+        binding.spec.binding_id.clone(),
+        binding.generation,
+        sub_cfg,
+        CancellationToken::new(),
+    ));
+    handle.await.unwrap();
+
+    let after = get_binding(&host, "default", &binding.spec.binding_id).await;
+    assert_eq!(after.spec.status, BindingStatus::Degraded);
+    assert_eq!(fake_state.lock().unwrap().opened_streams.len(), 0);
+
+    host.shutdown_mcp_host().await;
+    drop(tmp);
 }

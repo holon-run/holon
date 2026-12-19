@@ -45,19 +45,22 @@ use super::{
     ensure_legacy_consumption_allowed,
     exclusive_identity::{self, ExclusivePushSourceKind, VerifiedExclusivePushIdentity},
     exclusive_lease::{
+        ExclusiveCollectorCoordinator, ExclusiveCollectorMode, ExclusiveLeaseCommitGuard,
         ExclusiveLeaseError, ExclusiveLeaseFence, ExclusivePushAdmissionPolicy,
         ExclusivePushLeaseGuard,
     },
     load_current_binding, persist_binding_gap, record_health_degraded, retire_subscription,
-    sleep_or_cancel, CommitError, McpBatchProgress, PollConflictBackoff, PollFence,
-    DEFAULT_POLL_MAX_EVENTS, INITIAL_RETRY_BACKOFF, MAX_BURST_POLL_PAGES, MAX_EVENT_CATALOG_PAGES,
-    MAX_RETRY_BACKOFF, STREAM_AUTHORIZATION_INTERVAL,
+    sleep_or_cancel,
+    source_host::ExclusiveHostKey,
+    CommitError, McpBatchProgress, PollConflictBackoff, PollFence, DEFAULT_POLL_MAX_EVENTS,
+    INITIAL_RETRY_BACKOFF, MAX_BURST_POLL_PAGES, MAX_EVENT_CATALOG_PAGES, MAX_RETRY_BACKOFF,
+    STREAM_AUTHORIZATION_INTERVAL,
 };
 use crate::{
     host::RuntimeHost,
     mcp::{
-        diagnosis, load_effective_mcp_config, ExclusiveCollectionPath,
-        PersistedMcpSubscriptionConfig,
+        diagnosis, effective_exclusive_push_admission, load_effective_mcp_config,
+        ExclusiveCollectionPath, PersistedMcpSubscriptionConfig,
     },
 };
 use async_trait::async_trait;
@@ -75,7 +78,7 @@ use std::{
 };
 use thiserror::Error;
 use tokio::{
-    sync::{mpsc, watch, Mutex as AsyncMutex, Notify},
+    sync::{mpsc, watch, Notify},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -353,6 +356,12 @@ impl Default for McpServerHost {
 
 struct ServerHostInner {
     instances: StdMutex<HashMap<ServerInstanceKey, Arc<ManagedInstance>>>,
+    /// Retired instances whose supervisor tasks have not yet confirmed exit.
+    /// Entries stay registered here until `SupervisorExitGuard` runs on
+    /// confirmed supervisor exit so concurrent callers share the exact same
+    /// stop-completion signal and never spawn a duplicate instance prematurely.
+    stopping: StdMutex<HashMap<ServerInstanceKey, Vec<Arc<ManagedInstance>>>>,
+    exclusive_coordinator: Option<ExclusiveCollectorCoordinator>,
     factory: StdMutex<Arc<dyn EventServerFactory>>,
     tuning: StdMutex<ServerHostTuning>,
     next_instance_generation: AtomicU64,
@@ -362,9 +371,27 @@ struct ServerHostInner {
 
 impl McpServerHost {
     pub fn new(factory: Arc<dyn EventServerFactory>, tuning: ServerHostTuning) -> Self {
+        Self::new_inner(factory, tuning, None)
+    }
+
+    pub fn with_exclusive_coordinator(
+        factory: Arc<dyn EventServerFactory>,
+        tuning: ServerHostTuning,
+        coordinator: ExclusiveCollectorCoordinator,
+    ) -> Self {
+        Self::new_inner(factory, tuning, Some(coordinator))
+    }
+
+    fn new_inner(
+        factory: Arc<dyn EventServerFactory>,
+        tuning: ServerHostTuning,
+        exclusive_coordinator: Option<ExclusiveCollectorCoordinator>,
+    ) -> Self {
         Self {
             inner: Arc::new(ServerHostInner {
                 instances: StdMutex::new(HashMap::new()),
+                stopping: StdMutex::new(HashMap::new()),
+                exclusive_coordinator,
                 factory: StdMutex::new(factory),
                 tuning: StdMutex::new(tuning),
                 next_instance_generation: AtomicU64::new(1),
@@ -464,6 +491,7 @@ impl McpServerHost {
             .next_instance_generation
             .fetch_add(1, Ordering::AcqRel);
         let (tx, rx) = watch::channel(ConnSnapshot::Starting);
+        let (stopped_tx, stopped_rx) = watch::channel(false);
         let stop = CancellationToken::new();
         let instance = Arc::new(ManagedInstance {
             instance_generation,
@@ -475,17 +503,15 @@ impl McpServerHost {
             stop: stop.clone(),
             conn_tx: tx,
             conn_watch: rx,
+            stopped_tx,
+            stopped_rx,
             epoch_state: StdMutex::new(ActiveEpochState::default()),
             idle_release_cancel: StdMutex::new(None),
-            supervisor_handle: AsyncMutex::new(None),
         });
 
         let supervisor_inner = self.inner.clone();
         let supervisor_inst = instance.clone();
-        let handle = tokio::spawn(run_instance_supervisor(supervisor_inner, supervisor_inst));
-        if let Ok(mut guard) = instance.supervisor_handle.try_lock() {
-            *guard = Some(handle);
-        }
+        tokio::spawn(run_instance_supervisor(supervisor_inner, supervisor_inst));
 
         instances.insert(instance.key.clone(), instance.clone());
         InstanceLease {
@@ -495,84 +521,225 @@ impl McpServerHost {
         }
     }
 
+    fn record_stopping(&self, inst: Arc<ManagedInstance>) {
+        if inst.is_stopped() {
+            return;
+        }
+        let mut stopping = self.inner.stopping.lock().unwrap();
+        let entry = stopping.entry(inst.key.clone()).or_default();
+        if !entry.iter().any(|existing| Arc::ptr_eq(existing, &inst)) {
+            entry.push(inst);
+        }
+    }
+
+    /// Return `true` when any retired instance for `key` is still stopping.
+    pub(crate) fn has_stopping_instance(&self, key: &ServerInstanceKey) -> bool {
+        let mut stopping = self.inner.stopping.lock().unwrap();
+        let Some(entries) = stopping.get_mut(key) else {
+            return false;
+        };
+        entries.retain(|inst| !inst.is_stopped());
+        if entries.is_empty() {
+            stopping.remove(key);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Wait up to `timeout` for all stopping tombstones on `key` to confirm
+    /// supervisor exit. Returns `true` iff zero stopping instances remain.
+    pub(crate) async fn wait_stopping_confirmed(
+        &self,
+        key: &ServerInstanceKey,
+        timeout: Duration,
+    ) -> bool {
+        let pending: Vec<Arc<ManagedInstance>> = {
+            let mut stopping = self.inner.stopping.lock().unwrap();
+            let Some(entries) = stopping.get_mut(key) else {
+                return true;
+            };
+            entries.retain(|inst| !inst.is_stopped());
+            if entries.is_empty() {
+                stopping.remove(key);
+                return true;
+            }
+            entries.clone()
+        };
+        Self::join_all_confirmed(&pending, timeout).await
+    }
+
+    /// Reconcile a `StopUnconfirmed` StandardPush slot in `coordinator` by
+    /// checking/awaiting its stopping tombstone(s) up to `timeout`. When all
+    /// stopping instances for that slot have exited, clears `StopUnconfirmed`
+    /// back to `Vacant` for the matching generation.
+    pub(crate) async fn reconcile_exclusive_stop_unconfirmed(
+        &self,
+        coordinator: &ExclusiveCollectorCoordinator,
+        host_key: &ExclusiveHostKey,
+        timeout: Duration,
+    ) -> bool {
+        let Some((expected_gen, mode, maybe_key)) = coordinator.unconfirmed_stop_info(host_key)
+        else {
+            return !coordinator.is_stop_unconfirmed(host_key);
+        };
+        if mode != ExclusiveCollectorMode::StandardPush {
+            return false;
+        }
+        let Some(instance_key) = maybe_key else {
+            return false;
+        };
+        let has_active = {
+            let instances = self.inner.instances.lock().unwrap();
+            instances.contains_key(&instance_key)
+        };
+        if has_active {
+            return false;
+        }
+        if self.wait_stopping_confirmed(&instance_key, timeout).await {
+            let _ = coordinator.confirm_unconfirmed_stop(host_key, expected_gen);
+            return !coordinator.is_stop_unconfirmed(host_key);
+        }
+        false
+    }
+
+    /// Wait concurrently for every instance in `pending` to confirm supervisor
+    /// exit within a SINGLE shared `timeout` budget (never `N * timeout`).
+    async fn join_all_confirmed(pending: &[Arc<ManagedInstance>], timeout: Duration) -> bool {
+        if pending.is_empty() {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let futures = pending.iter().map(|inst| async move {
+            let mut rx = inst.stopped_rx.clone();
+            if *rx.borrow() {
+                return true;
+            }
+            let ok = tokio::time::timeout_at(deadline, rx.wait_for(|&stopped| stopped))
+                .await
+                .is_ok();
+            ok
+        });
+        let results = futures_util::future::join_all(futures).await;
+        results.into_iter().all(|ok| ok)
+    }
+
     /// Evict and cleanly close a specific managed instance by key, bounded by
-    /// `timeout`. Returns `true` when stop was confirmed.
+    /// `timeout`. Retains a stopping tombstone until supervisor exit is
+    /// confirmed so concurrent callers share the exact same completion signal
+    /// and never observe a false `true`.
     pub(crate) async fn evict_instance_confirmed(
         &self,
         key: &ServerInstanceKey,
         timeout: Duration,
     ) -> bool {
-        let evicted = {
+        let pending: Vec<Arc<ManagedInstance>> = {
             let mut instances = self.inner.instances.lock().unwrap();
-            instances.remove(key).inspect(|inst| {
+            let mut stopping = self.inner.stopping.lock().unwrap();
+            if let Some(inst) = instances.remove(key) {
                 inst.retired.store(true, Ordering::Release);
                 if let Some(idle) = inst.idle_release_cancel.lock().unwrap().take() {
                     idle.cancel();
                 }
                 inst.stop.cancel();
-            })
+                if !inst.is_stopped() {
+                    let entry = stopping.entry(key.clone()).or_default();
+                    if !entry.iter().any(|cur| Arc::ptr_eq(cur, &inst)) {
+                        entry.push(inst);
+                    }
+                }
+            }
+            let Some(entries) = stopping.get_mut(key) else {
+                return true;
+            };
+            entries.retain(|inst| !inst.is_stopped());
+            if entries.is_empty() {
+                stopping.remove(key);
+                return true;
+            }
+            entries.clone()
         };
-        match evicted {
-            Some(inst) => inst.join_supervisor_confirmed(timeout).await,
-            None => true,
-        }
+        Self::join_all_confirmed(&pending, timeout).await
     }
 
     /// Evict and cleanly close all managed instances belonging to `connector_id`.
-    pub(crate) async fn evict_connector(&self, connector_id: &str) {
+    /// Returns `true` ONLY when every matching active and stopping supervisor
+    /// confirmed exit within `stop_confirm_timeout`.
+    pub(crate) async fn evict_connector(&self, connector_id: &str) -> bool {
         let timeout = self.tuning().stop_confirm_timeout;
-        let _ = self.evict_connector_confirmed(connector_id, timeout).await;
+        self.evict_connector_confirmed(connector_id, timeout).await
     }
 
     /// Evict all managed instances belonging to `connector_id` and confirm
-    /// every supervisor exits within `timeout`.
+    /// every active and already-stopping supervisor exits within a single
+    /// shared `timeout` deadline.
     pub(crate) async fn evict_connector_confirmed(
         &self,
         connector_id: &str,
         timeout: Duration,
     ) -> bool {
-        let evicted: Vec<Arc<ManagedInstance>> = {
+        let pending: Vec<Arc<ManagedInstance>> = {
             let mut instances = self.inner.instances.lock().unwrap();
+            let mut stopping = self.inner.stopping.lock().unwrap();
             let keys: Vec<ServerInstanceKey> = instances
                 .iter()
                 .filter(|(key, _)| key.connector_id == connector_id)
                 .map(|(key, _)| key.clone())
                 .collect();
-            keys.into_iter()
-                .filter_map(|key| {
-                    instances.remove(&key).inspect(|inst| {
-                        inst.retired.store(true, Ordering::Release);
-                        if let Some(idle) = inst.idle_release_cancel.lock().unwrap().take() {
-                            idle.cancel();
+            for key in keys {
+                if let Some(inst) = instances.remove(&key) {
+                    inst.retired.store(true, Ordering::Release);
+                    if let Some(idle) = inst.idle_release_cancel.lock().unwrap().take() {
+                        idle.cancel();
+                    }
+                    inst.stop.cancel();
+                    if !inst.is_stopped() {
+                        let entry = stopping.entry(key).or_default();
+                        if !entry.iter().any(|cur| Arc::ptr_eq(cur, &inst)) {
+                            entry.push(inst);
                         }
-                        inst.stop.cancel();
-                    })
-                })
-                .collect()
-        };
-        let mut all_confirmed = true;
-        for inst in evicted {
-            if !inst.join_supervisor_confirmed(timeout).await {
-                all_confirmed = false;
+                    }
+                }
             }
-        }
-        all_confirmed
+            let mut all_pending = Vec::new();
+            let mut empty_keys = Vec::new();
+            for (key, entries) in stopping.iter_mut() {
+                entries.retain(|inst| !inst.is_stopped());
+                if entries.is_empty() {
+                    empty_keys.push(key.clone());
+                } else if key.connector_id == connector_id {
+                    all_pending.extend(entries.iter().cloned());
+                }
+            }
+            for key in empty_keys {
+                stopping.remove(&key);
+            }
+            all_pending
+        };
+        Self::join_all_confirmed(&pending, timeout).await
     }
 
     /// Stop and cleanly close every managed instance owned by this host.
     pub(crate) async fn shutdown(&self) {
         let all: Vec<Arc<ManagedInstance>> = {
             let mut instances = self.inner.instances.lock().unwrap();
-            instances
-                .drain()
-                .map(|(_, inst)| {
-                    inst.retired.store(true, Ordering::Release);
-                    if let Some(idle) = inst.idle_release_cancel.lock().unwrap().take() {
-                        idle.cancel();
+            let mut stopping = self.inner.stopping.lock().unwrap();
+            for (key, inst) in instances.drain() {
+                inst.retired.store(true, Ordering::Release);
+                if let Some(idle) = inst.idle_release_cancel.lock().unwrap().take() {
+                    idle.cancel();
+                }
+                inst.stop.cancel();
+                if !inst.is_stopped() {
+                    let entry = stopping.entry(key).or_default();
+                    if !entry.iter().any(|cur| Arc::ptr_eq(cur, &inst)) {
+                        entry.push(inst);
                     }
-                    inst.stop.cancel();
-                    inst
-                })
+                }
+            }
+            stopping
+                .values()
+                .flat_map(|entries| entries.iter().cloned())
                 .collect()
         };
         for inst in all {
@@ -624,33 +791,34 @@ struct ManagedInstance {
     stop: CancellationToken,
     conn_tx: watch::Sender<ConnSnapshot>,
     conn_watch: watch::Receiver<ConnSnapshot>,
+    stopped_tx: watch::Sender<bool>,
+    stopped_rx: watch::Receiver<bool>,
     epoch_state: StdMutex<ActiveEpochState>,
     idle_release_cancel: StdMutex<Option<CancellationToken>>,
-    supervisor_handle: AsyncMutex<Option<JoinHandle<()>>>,
 }
 
 impl ManagedInstance {
+    fn is_stopped(&self) -> bool {
+        *self.stopped_rx.borrow()
+    }
+
     async fn join_supervisor(&self) {
-        let handle = self.supervisor_handle.lock().await.take();
-        if let Some(handle) = handle {
-            let _ = handle.await;
+        let mut rx = self.stopped_rx.clone();
+        if *rx.borrow() {
+            return;
         }
+        let _ = rx.wait_for(|&stopped| stopped).await;
     }
 
     async fn join_supervisor_confirmed(&self, timeout: Duration) -> bool {
-        let mut guard = self.supervisor_handle.lock().await;
-        let Some(mut handle) = guard.take() else {
+        let mut rx = self.stopped_rx.clone();
+        if *rx.borrow() {
             return true;
-        };
-        match tokio::time::timeout(timeout, &mut handle).await {
-            Ok(_) => true,
-            Err(_) => {
-                // Re-insert the still-running supervisor handle so a later check
-                // or shutdown can still observe it.
-                *guard = Some(handle);
-                false
-            }
         }
+        let ok = tokio::time::timeout(timeout, rx.wait_for(|&stopped| stopped))
+            .await
+            .is_ok();
+        ok
     }
 
     /// Report that the shared connection at `conn_epoch` failed or exited.
@@ -710,6 +878,7 @@ pub(crate) struct StreamFence {
     pub(crate) instance_key: ServerInstanceKey,
     pub(crate) conn_epoch: u64,
     pub(crate) liveness: InstanceLiveness,
+    pub(crate) exclusive_source: Option<ExclusivePushSourceKind>,
     pub(crate) exclusive_fence: Option<ExclusiveLeaseFence>,
     pub(crate) isolation_context: String,
 }
@@ -719,21 +888,28 @@ impl StreamFence {
         &self,
         host: &RuntimeHost,
         installation: &ConnectorInstanceConfigFile,
-    ) -> Result<Option<CredentialStoreLock>, InboxError> {
+    ) -> Result<
+        (
+            Option<CredentialStoreLock>,
+            Option<ExclusiveLeaseCommitGuard<'_>>,
+        ),
+        InboxError,
+    > {
         if self.cancel.is_cancelled() {
             return Err(InboxError::Invalid("stream worker cancelled"));
         }
         if !self.liveness.is_live(self.conn_epoch) {
             return Err(InboxError::Invalid("stream identity changed"));
         }
-        if let Some(exclusive_fence) = &self.exclusive_fence {
-            if !exclusive_fence.is_live() {
+        if let Some(source) = self.exclusive_source {
+            let policy = effective_exclusive_push_admission(host);
+            if !source.is_admitted(policy) {
                 return Err(InboxError::Invalid("stream identity changed"));
             }
         }
         let cfg = load_effective_mcp_config(host)
             .map_err(|_| InboxError::Invalid(super::AUTHORIZATION_UNAVAILABLE))?;
-        keys::verify_instance_key_locked(
+        let cred_guard = keys::verify_instance_key_locked(
             &host.config().home_dir,
             &cfg,
             &self.owner_agent_id,
@@ -749,7 +925,20 @@ impl StreamFence {
             keys::InstanceBoundaryMismatch::LockUnavailable => {
                 InboxError::Invalid(super::AUTHORIZATION_UNAVAILABLE)
             }
-        })
+        })?;
+        // Lock order: persisted config -> credential store lock -> per-host-key
+        // exclusive commit fence -> SQLite transaction. Keeping this guard held
+        // across `ingest_stream_batch_if_current` linearizes commits against
+        // `fence_active_lease`, lease release, and `mark_stop_unconfirmed`.
+        let exclusive_guard = match &self.exclusive_fence {
+            Some(exclusive_fence) => Some(
+                exclusive_fence
+                    .lock_live()
+                    .ok_or(InboxError::Invalid("stream identity changed"))?,
+            ),
+            None => None,
+        };
+        Ok((cred_guard, exclusive_guard))
     }
 }
 
@@ -795,14 +984,21 @@ impl InstanceLease {
     }
 
     /// Release this lease and confirm supervisor exit within `timeout` when
-    /// releasing the last reference. Returns `false` if stop confirmation
-    /// timed out.
+    /// releasing the last reference OR when this instance has already been
+    /// retired/evicted (so concurrent holders share the exact same stop
+    /// confirmation signal). Returns `false` if stop confirmation timed out.
     pub(crate) async fn release_confirmed(mut self, timeout: Duration) -> bool {
         self.released = true;
         let to_close = self.decrement_ref();
         match to_close {
             Some(inst) => inst.join_supervisor_confirmed(timeout).await,
-            None => true,
+            None => {
+                if self.instance.retired.load(Ordering::Acquire) {
+                    self.instance.join_supervisor_confirmed(timeout).await
+                } else {
+                    true
+                }
+            }
         }
     }
 
@@ -819,12 +1015,16 @@ impl InstanceLease {
         if !still_registered {
             self.instance.retired.store(true, Ordering::Release);
             self.instance.stop.cancel();
+            drop(instances);
+            self.host.record_stopping(self.instance.clone());
             return Some(self.instance.clone());
         }
         if idle_delay.is_zero() {
             instances.remove(&self.instance.key);
             self.instance.retired.store(true, Ordering::Release);
             self.instance.stop.cancel();
+            drop(instances);
+            self.host.record_stopping(self.instance.clone());
             return Some(self.instance.clone());
         }
         // Schedule a cancellable idle release if still at ref_count == 0.
@@ -854,6 +1054,7 @@ impl InstanceLease {
                     }
                 };
                 if removed {
+                    host.record_stopping(inst.clone());
                     inst.join_supervisor().await;
                 }
             });
@@ -877,7 +1078,49 @@ impl Drop for InstanceLease {
     }
 }
 
+struct SupervisorExitGuard {
+    inner: Arc<ServerHostInner>,
+    instance: Arc<ManagedInstance>,
+}
+
+impl Drop for SupervisorExitGuard {
+    fn drop(&mut self) {
+        self.instance.active_epoch.store(0, Ordering::Release);
+        let _ = self.instance.conn_tx.send(ConnSnapshot::Stopped);
+        let _ = self.instance.stopped_tx.send_replace(true);
+        let all_stopped_for_key = {
+            let mut stopping = self.inner.stopping.lock().unwrap();
+            if let Some(entries) = stopping.get_mut(&self.instance.key) {
+                entries.retain(|inst| !Arc::ptr_eq(inst, &self.instance) && !inst.is_stopped());
+                if entries.is_empty() {
+                    stopping.remove(&self.instance.key);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        };
+        if all_stopped_for_key {
+            let has_active = {
+                let instances = self.inner.instances.lock().unwrap();
+                instances.contains_key(&self.instance.key)
+            };
+            if !has_active {
+                if let Some(ref coordinator) = self.inner.exclusive_coordinator {
+                    coordinator.confirm_unconfirmed_stop_for_instance(&self.instance.key);
+                }
+            }
+        }
+    }
+}
+
 async fn run_instance_supervisor(inner: Arc<ServerHostInner>, instance: Arc<ManagedInstance>) {
+    let _exit_guard = SupervisorExitGuard {
+        inner: inner.clone(),
+        instance: instance.clone(),
+    };
     let mut backoff = inner.tuning.lock().unwrap().initial_restart_backoff;
     let mut epoch = 0u64;
     let mut failed_attempt = 0u64;
@@ -1361,50 +1604,55 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
             };
 
         // Fail closed if a known exclusive source reached `server_host` without
-        // explicit standard-push persistence and opt-in admission.
-        let is_admitted_exclusive_push =
-            match (exclusive_push_source, sub_cfg.exclusive_collection_path()) {
-                (Some(source), Some(ExclusiveCollectionPath::StandardPush)) => {
-                    if !source.is_admitted(tuning.exclusive_push_admission) {
-                        record_health_degraded(
-                            &host,
-                            &owner_agent_id,
-                            &binding_id,
-                            generation,
-                            "standard push admission is disabled for this exclusive source",
-                            Some(McpSubscriptionFailureKind::InvalidConfiguration),
-                        )
-                        .await;
-                        break 'host_loop;
-                    }
-                    Some(source)
-                }
-                (Some(_), _) => {
+        // explicit standard-push persistence and opt-in admission, OR if any
+        // binding carries exclusive subscription metadata for an unknown/
+        // non-exclusive source.
+        let effective_admission = effective_exclusive_push_admission(&host);
+        let is_admitted_exclusive_push = match (
+            exclusive_push_source,
+            sub_cfg.exclusive_collection_path(),
+        ) {
+            (Some(source), Some(ExclusiveCollectionPath::StandardPush)) => {
+                if !source.is_admitted(effective_admission) {
                     record_health_degraded(
                         &host,
                         &owner_agent_id,
                         &binding_id,
                         generation,
-                        "known exclusive source cannot bypass exclusive push admission",
+                        "standard push admission is disabled for this exclusive source",
                         Some(McpSubscriptionFailureKind::InvalidConfiguration),
                     )
                     .await;
                     break 'host_loop;
                 }
-                (None, Some(ExclusiveCollectionPath::StandardPush)) => {
-                    record_health_degraded(
+                Some(source)
+            }
+            (Some(_), _) => {
+                record_health_degraded(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    "known exclusive source cannot bypass exclusive push admission",
+                    Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                )
+                .await;
+                break 'host_loop;
+            }
+            (None, Some(_)) => {
+                record_health_degraded(
                         &host,
                         &owner_agent_id,
                         &binding_id,
                         generation,
-                        "unknown source is not permitted on exclusive push path",
+                        "exclusive subscription metadata is not permitted on unknown or non-exclusive push source",
                         Some(McpSubscriptionFailureKind::InvalidConfiguration),
                     )
                     .await;
-                    break 'host_loop;
-                }
-                (None, _) => None,
-            };
+                break 'host_loop;
+            }
+            (None, None) => None,
+        };
 
         // For admitted exclusive Push sources, perform side-effect-free host
         // identity verification (getMe / bot/v3/info) BEFORE acquiring any
@@ -1418,7 +1666,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                 &installation,
                 host.inner.mcp_host.credential_lock.clone(),
                 source,
-                tuning.exclusive_push_admission,
+                effective_admission,
             )
             .await
             {
@@ -1511,6 +1759,46 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
             }
         }
 
+        // Before acquiring a new exclusive Push lease or McpServerHost instance,
+        // wait for any stopping tombstone on `spec.key` and reconcile any
+        // recoverable `StopUnconfirmed` slot whose supervisor has now exited.
+        if let Some(ref verified) = verified_exclusive {
+            if host
+                .inner
+                .mcp_host
+                .exclusive_coordinator
+                .is_stop_unconfirmed(&verified.exclusive_host_key)
+            {
+                let _ = server_host
+                    .reconcile_exclusive_stop_unconfirmed(
+                        &host.inner.mcp_host.exclusive_coordinator,
+                        &verified.exclusive_host_key,
+                        tuning.stop_confirm_timeout,
+                    )
+                    .await;
+            }
+            if server_host.has_stopping_instance(&spec.key)
+                && !server_host
+                    .wait_stopping_confirmed(&spec.key, tuning.stop_confirm_timeout)
+                    .await
+            {
+                record_health_degraded(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    "previous exclusive push instance stop is unconfirmed; refusing to open duplicate instance",
+                    Some(McpSubscriptionFailureKind::UpstreamConflict),
+                )
+                .await;
+                if sleep_or_cancel(outer_backoff, sub_cfg.expires_at, &cancel).await {
+                    break 'host_loop;
+                }
+                outer_backoff = (outer_backoff * 2).min(tuning.max_restart_backoff);
+                continue 'host_loop;
+            }
+        }
+
         // Acquire exclusive collector lease BEFORE acquiring McpServerHost
         // instance or opening any stream (`先取独占权，再开流`).
         let exclusive_lease: Option<ExclusivePushLeaseGuard> = if let Some(ref verified) =
@@ -1533,7 +1821,11 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                             Some(McpSubscriptionFailureKind::UpstreamConflict),
                         )
                         .await;
-                    break 'host_loop;
+                    if sleep_or_cancel(outer_backoff, sub_cfg.expires_at, &cancel).await {
+                        break 'host_loop;
+                    }
+                    outer_backoff = (outer_backoff * 2).min(tuning.max_restart_backoff);
+                    continue 'host_loop;
                 }
                 Err(ExclusiveLeaseError::Conflict(reason)) => {
                     record_health_degraded(
@@ -1739,8 +2031,10 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                     termination: _,
                 }) => {
                     // Never retry an expired cursor and never clear old
-                    // progress before persisting a sanitized gap.
-                    let _ = persist_stream_gap(
+                    // progress before persisting a sanitized gap. If gap
+                    // persistence fails, record degraded health and retry
+                    // persisting the gap with backoff instead of swallowing.
+                    persist_cursor_expired_gap_until_saved(
                         &host,
                         &tuning,
                         &owner_agent_id,
@@ -1748,6 +2042,8 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                         generation,
                         &summary,
                         Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                        sub_cfg.expires_at,
+                        &cancel,
                     )
                     .await;
                     break 'instance_loop HostLoopAction::Stop;
@@ -1767,8 +2063,11 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                     let is_cursor_expired = termination
                         .as_ref()
                         .is_some_and(|t| t.code == StructuredStreamErrorCode::CursorExpired);
+                    let is_host_scope = termination
+                        .as_ref()
+                        .is_some_and(|t| t.scope == Some(StructuredStreamErrorScope::Host));
                     if is_cursor_expired {
-                        let _ = persist_stream_gap(
+                        persist_cursor_expired_gap_until_saved(
                             &host,
                             &tuning,
                             &owner_agent_id,
@@ -1776,6 +2075,8 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                             generation,
                             &summary,
                             Some(McpSubscriptionFailureKind::InvalidConfiguration),
+                            sub_cfg.expires_at,
+                            &cancel,
                         )
                         .await;
                         break 'instance_loop HostLoopAction::Stop;
@@ -1789,8 +2090,14 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                         kind,
                     )
                     .await;
+                    if is_host_scope {
+                        lease.report_connection_lost(connected.conn_epoch, &summary, kind);
+                    }
                     if is_invalid_cursor || !retryable {
                         break 'instance_loop HostLoopAction::Stop;
+                    }
+                    if is_host_scope {
+                        continue 'instance_loop;
                     }
                     let delay = termination
                         .as_ref()
@@ -1810,7 +2117,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
             let stream_cancel = connected.epoch_cancel.child_token();
             let (mut rx, pump_state, pump_handle) = spawn_bounded_stream_pump(
                 reader,
-                tuning.stream_queue_capacity,
+                server_host.tuning().stream_queue_capacity,
                 stream_cancel.clone(),
             );
 
@@ -1828,6 +2135,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                 instance_key: lease.key().clone(),
                 conn_epoch: connected.conn_epoch,
                 liveness: lease.liveness(),
+                exclusive_source: is_admitted_exclusive_push,
                 exclusive_fence: exclusive_lease.as_ref().map(|g| g.fence()),
                 isolation_context: tuning.isolation_context.clone(),
             };
@@ -2202,8 +2510,11 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                         || termination
                             .as_ref()
                             .is_some_and(|t| t.code == StructuredStreamErrorCode::CursorExpired);
+                    let is_host_scope = termination
+                        .as_ref()
+                        .is_some_and(|t| t.scope == Some(StructuredStreamErrorScope::Host));
                     if is_cursor_expired {
-                        let _ = persist_stream_gap(
+                        persist_cursor_expired_gap_until_saved(
                             &host,
                             &tuning,
                             &owner_agent_id,
@@ -2211,6 +2522,8 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                             generation,
                             &summary,
                             kind.or(Some(McpSubscriptionFailureKind::InvalidConfiguration)),
+                            sub_cfg.expires_at,
+                            &cancel,
                         )
                         .await;
                         break 'instance_loop HostLoopAction::Stop;
@@ -2224,8 +2537,14 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                         kind,
                     )
                     .await;
+                    if is_host_scope {
+                        lease.report_connection_lost(connected.conn_epoch, &summary, kind);
+                    }
                     if is_invalid_cursor || !retryable {
                         break 'instance_loop HostLoopAction::Stop;
+                    }
+                    if is_host_scope {
+                        continue 'instance_loop;
                     }
                     let delay = termination
                         .as_ref()
@@ -2320,6 +2639,55 @@ async fn persist_stream_gap(
     persist_binding_gap(host, owner_agent_id, binding_id, generation, summary, kind)
         .await
         .map_err(|_| ())
+}
+
+/// Durably persist a `CURSOR_EXPIRED` gap without ever retrying the expired
+/// cursor or clearing old progress. If persistence fails transiently, record
+/// degraded diagnostic health (never leaving the binding `Active` with no
+/// error) and retry persisting the gap with bounded backoff until saved or
+/// cancelled.
+#[allow(clippy::too_many_arguments)]
+async fn persist_cursor_expired_gap_until_saved(
+    host: &RuntimeHost,
+    tuning: &ServerHostTuning,
+    owner_agent_id: &str,
+    binding_id: &str,
+    generation: u64,
+    summary: &str,
+    kind: Option<McpSubscriptionFailureKind>,
+    expires_at: Option<DateTime<Utc>>,
+    cancel: &CancellationToken,
+) {
+    let mut backoff = tuning.initial_restart_backoff;
+    loop {
+        if persist_stream_gap(
+            host,
+            tuning,
+            owner_agent_id,
+            binding_id,
+            generation,
+            summary,
+            kind,
+        )
+        .await
+        .is_ok()
+        {
+            return;
+        }
+        record_health_degraded(
+            host,
+            owner_agent_id,
+            binding_id,
+            generation,
+            "failed to persist cursor_expired gap; preserving old cursor until gap is durably recorded",
+            kind,
+        )
+        .await;
+        if sleep_or_cancel(backoff, expires_at, cancel).await {
+            return;
+        }
+        backoff = (backoff * 2).min(tuning.max_restart_backoff);
+    }
 }
 
 enum HostLoopAction {
@@ -2490,6 +2858,20 @@ async fn check_live_boundary(
             Err(CommitError::IdentityChanged) => return BoundaryCheck::Rebind,
             Err(CommitError::Retryable) => return BoundaryCheck::Retryable,
         };
+    if sub_cfg.is_exclusive_push() {
+        let trusted_provider = super::source_host::derive_trusted_provider_id(&installation);
+        let policy = effective_exclusive_push_admission(host);
+        let admitted = exclusive_identity::classify_exclusive_push_source(
+            trusted_provider.as_deref(),
+            &sub_cfg.event_name,
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|source| source.is_admitted(policy));
+        if !admitted {
+            return BoundaryCheck::Rebind;
+        }
+    }
     let home_dir = host.config().home_dir.clone();
     let auth_host = host.clone();
     let owner = owner_agent_id.to_owned();

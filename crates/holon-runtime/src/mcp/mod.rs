@@ -360,6 +360,10 @@ pub(crate) struct PersistedExclusiveSubscriptionMetadata {
     pub intake_scope_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection_path: Option<ExclusiveCollectionPath>,
+    /// Preserves any Telegram `pollIntervalSecs` stripped during Collect -> Push
+    /// migration so an explicit Push -> Collect rollback restores it cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_migration_poll_interval_secs: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -424,19 +428,92 @@ pub(crate) struct McpHostState {
 
 impl Default for McpHostState {
     fn default() -> Self {
+        let exclusive_coordinator =
+            subscriptions::exclusive_lease::ExclusiveCollectorCoordinator::default();
+        let server_host = subscriptions::McpServerHost::with_exclusive_coordinator(
+            Arc::new(subscriptions::server_host::UxcEventServerFactory),
+            subscriptions::server_host::ServerHostTuning::default(),
+            exclusive_coordinator.clone(),
+        );
         Self {
             credential_lock: Arc::new(AsyncMutex::new(HashMap::new())),
             worker_lifecycle_lock: AsyncMutex::new(()),
             workers: Mutex::new(HashMap::new()),
             replayable_streams: Default::default(),
-            server_host: Default::default(),
-            exclusive_coordinator: Default::default(),
+            server_host,
+            exclusive_coordinator,
             exclusive: Default::default(),
             shutdown_token: CancellationToken::new(),
             session_pool: McpSessionPool::new(),
             session_reaper: Mutex::new(None),
         }
     }
+}
+
+const EXCLUSIVE_PUSH_ADMISSION_FILE: &str = "mcp-exclusive-push-admission.json";
+
+pub(crate) fn exclusive_push_admission_path(home_dir: &std::path::Path) -> std::path::PathBuf {
+    home_dir.join(EXCLUSIVE_PUSH_ADMISSION_FILE)
+}
+
+/// Load the persisted opt-in exclusive Push admission policy from `$HOLON_HOME`.
+/// Returns `None` when the file does not exist; fails closed to `deny_all()` if
+/// the file exists but cannot be read or parsed.
+pub(crate) fn load_persisted_exclusive_push_admission(
+    home_dir: &std::path::Path,
+) -> Option<subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy> {
+    let path = exclusive_push_admission_path(home_dir);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str(&raw) {
+            Ok(policy) => Some(policy),
+            Err(_) => {
+                Some(subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy::deny_all())
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy::deny_all()),
+    }
+}
+
+/// Atomically persist the opt-in exclusive Push admission policy under
+/// `$HOLON_HOME` so migrated `StandardPush` bindings survive daemon restarts
+/// and live policy revocations take effect immediately.
+pub(crate) fn save_persisted_exclusive_push_admission(
+    home_dir: &std::path::Path,
+    policy: subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy,
+) -> Result<(), McpHostError> {
+    std::fs::create_dir_all(home_dir).map_err(|e| McpHostError::Storage(e.into()))?;
+    let path = exclusive_push_admission_path(home_dir);
+    let tmp = home_dir.join(format!(
+        ".{EXCLUSIVE_PUSH_ADMISSION_FILE}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let payload =
+        serde_json::to_vec_pretty(&policy).map_err(|e| McpHostError::Storage(e.into()))?;
+    std::fs::write(&tmp, payload).map_err(|e| McpHostError::Storage(e.into()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        McpHostError::Storage(e.into())
+    })?;
+    Ok(())
+}
+
+/// Return the effective exclusive Push admission policy for `host`.
+///
+/// Treats a persisted `$HOLON_HOME/mcp-exclusive-push-admission.json` as
+/// authoritative across daemon restarts and live revocations, falling back to
+/// in-memory tuning (default `deny_all()`) only when the file does not exist.
+pub(crate) fn effective_exclusive_push_admission(
+    host: &RuntimeHost,
+) -> subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy {
+    if let Some(persisted) = load_persisted_exclusive_push_admission(&host.config().home_dir) {
+        return persisted;
+    }
+    host.inner
+        .mcp_host
+        .server_host
+        .tuning()
+        .exclusive_push_admission
 }
 
 impl McpHostState {
@@ -592,11 +669,14 @@ impl RuntimeHost {
 
     /// Configure explicit opt-in admission policy for exclusive standard Push
     /// sources (defaults to denying all; intended for isolated verification
-    /// and explicitly approved cutovers).
+    /// and explicitly approved cutovers). Persists atomically under
+    /// `$HOLON_HOME` so migrated Push bindings survive daemon restarts and
+    /// revocations take effect immediately.
     pub fn mcp_set_exclusive_push_admission(
         &self,
         policy: subscriptions::exclusive_lease::ExclusivePushAdmissionPolicy,
     ) {
+        let _ = save_persisted_exclusive_push_admission(&self.config().home_dir, policy);
         self.inner
             .mcp_host
             .server_host

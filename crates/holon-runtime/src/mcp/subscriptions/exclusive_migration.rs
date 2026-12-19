@@ -12,15 +12,14 @@ use super::{
 use crate::{
     host::RuntimeHost,
     mcp::{
-        credentials::build_connect_options, load_effective_mcp_config, ActiveWorker,
+        credentials::build_connect_options, effective_exclusive_push_admission,
+        load_effective_mcp_config, save_persisted_exclusive_push_admission, ActiveWorker,
         ExclusiveCollectionPath, McpHostError, McpSubscriptionSummary,
         PersistedExclusiveSubscriptionMetadata, PersistedMcpSubscriptionConfig,
     },
 };
 use chrono::Utc;
-use holon_inbox::{
-    BindingKind, BindingScope, BindingStatus, InboxError, McpSubscriptionFailureKind,
-};
+use holon_inbox::{BindingKind, BindingScope, BindingStatus, InboxError};
 use std::collections::{BTreeMap, BTreeSet};
 use uxc_mcp::{McpClient, ResolveEventParams};
 
@@ -43,11 +42,27 @@ pub struct ExclusiveRollbackReport {
     pub preserved_pending_deliveries: u64,
 }
 
+fn is_migratable_status(status: BindingStatus) -> bool {
+    matches!(
+        status,
+        BindingStatus::Opening
+            | BindingStatus::Active
+            | BindingStatus::Degraded
+            | BindingStatus::Paused
+    )
+}
+
+fn is_invalid_cursor_error(last_error: Option<&str>) -> bool {
+    last_error.is_some_and(|err| err.contains("INVALID_CURSOR"))
+}
+
 /// Explicitly establish a fresh live baseline (`cursor: None`) for a degraded
-/// subscription ONLY after a sanitized gap (`gap_detected == true`) has been
-/// durably persisted in `inbox.db`.
+/// hosted stream/push subscription ONLY after a sanitized gap
+/// (`gap_detected == true`) has been durably persisted in `inbox.db`.
 ///
-/// Refuses to reset `INVALID_CURSOR` or bindings whose gap persistence failed.
+/// Refuses healthy `Active` bindings, `INVALID_CURSOR` failures, legacy
+/// Resolve/Collect bindings, poll-only bindings, and bindings whose gap
+/// persistence failed.
 pub(crate) async fn reestablish_subscription_baseline(
     host: &RuntimeHost,
     agent_id: &str,
@@ -74,16 +89,37 @@ pub(crate) async fn reestablish_subscription_baseline(
             "subscription '{binding_id}' is revoked"
         )));
     }
+    if binding.spec.status != BindingStatus::Degraded {
+        return Err(McpHostError::InvalidArguments(format!(
+            "subscription '{binding_id}' must be degraded with a persisted gap before establishing a new baseline (status={:?})",
+            binding.spec.status
+        )));
+    }
     if !binding.gap_detected {
         return Err(McpHostError::InvalidArguments(format!(
             "subscription '{binding_id}' has no persisted gap; refusing to establish a new baseline"
         )));
     }
+    if is_invalid_cursor_error(binding.last_error.as_deref()) {
+        return Err(McpHostError::InvalidArguments(format!(
+            "subscription '{binding_id}' failed with INVALID_CURSOR; refusing to reset baseline"
+        )));
+    }
     let parsed: PersistedMcpSubscriptionConfig =
         serde_json::from_value(binding.spec.config.clone())
             .map_err(|_| McpHostError::InvalidArguments("invalid subscription config".into()))?;
-    match authorize_subscription(host, agent_id, &parsed) {
-        Ok(inst) if inst.enabled && inst.transport.launch_permitted() => {}
+    if parsed.exclusive.is_some() && !parsed.is_exclusive_push() {
+        return Err(McpHostError::InvalidArguments(format!(
+            "subscription '{binding_id}' is on legacy exclusive Collect; baseline reset is only valid for hosted streams"
+        )));
+    }
+    if parsed.delivery_mode == "poll" {
+        return Err(McpHostError::InvalidArguments(format!(
+            "subscription '{binding_id}' uses poll delivery; stream baseline reset does not apply"
+        )));
+    }
+    let inst = match authorize_subscription(host, agent_id, &parsed) {
+        Ok(inst) if inst.enabled && inst.transport.launch_permitted() => inst,
         Ok(_) => {
             return Err(McpHostError::GrantDenied(
                 "connector installation is disabled".into(),
@@ -95,6 +131,25 @@ pub(crate) async fn reestablish_subscription_baseline(
         Err(AuthorizationError::Unavailable) => {
             return Err(McpHostError::SourceUnavailable(
                 super::AUTHORIZATION_UNAVAILABLE.into(),
+            ));
+        }
+    };
+    if parsed.is_exclusive_push() {
+        let trusted_provider = source_host::derive_trusted_provider_id(&inst);
+        let policy = effective_exclusive_push_admission(host);
+        let source = exclusive_identity::classify_exclusive_push_source(
+            trusted_provider.as_deref(),
+            &parsed.event_name,
+        )
+        .map_err(|e| e.into_host_error())?
+        .ok_or_else(|| {
+            McpHostError::UnsupportedCapability(
+                "unknown source is not permitted on exclusive push path".into(),
+            )
+        })?;
+        if !source.is_admitted(policy) {
+            return Err(McpHostError::UnsupportedCapability(
+                "standard push admission is disabled for this exclusive source".into(),
             ));
         }
     }
@@ -146,32 +201,79 @@ pub(crate) async fn reestablish_subscription_baseline(
     Ok(summary_from_binding(binding))
 }
 
+fn find_peer_connector_aliases_in_bindings(
+    all_bindings: &[holon_inbox::InboxBinding],
+    connector_id: &str,
+    host_keys: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut peers = BTreeSet::new();
+    for binding in all_bindings {
+        if !is_migratable_status(binding.spec.status) {
+            continue;
+        }
+        let Ok(parsed) =
+            serde_json::from_value::<PersistedMcpSubscriptionConfig>(binding.spec.config.clone())
+        else {
+            continue;
+        };
+        if parsed.connector_id == connector_id {
+            continue;
+        }
+        if let Some(ref meta) = parsed.exclusive {
+            if host_keys.contains(&meta.exclusive_host_key) {
+                peers.insert(parsed.connector_id);
+            }
+        }
+    }
+    peers.into_iter().collect()
+}
+
 /// Explicitly migrate legacy Resolve/Collect bindings for `connector_id` to
 /// standard Push (`#5619`):
-/// 1. Stop old Collect and confirm exit (fail closed if stop is unconfirmed).
-/// 2. Preserve all committed entries and unsettled pending deliveries.
-/// 3. Release old exclusive lease.
-/// 4. Re-verify upstream identity (getMe / bot/v3/info), authorization, and
-///    Push plugin compatibility (0 calls to `events/resolve` / `events/collect`).
-/// 5. Strip inapplicable polling parameters (`pollIntervalSecs`) and record a
-///    sanitized gap for incompatible legacy cursors.
-/// 6. Start Push workers (each acquires the shared exclusive Push lease before
-///    opening its independent `events/stream`).
+/// 1. Detect and refuse if another connector alias shares the same
+///    `ExclusiveHostKey` (never stop a peer alias's active Collect host).
+/// 2. Stop old Collect and confirm exit (fail closed if stop is unconfirmed).
+/// 3. Preserve all committed entries and unsettled pending deliveries.
+/// 4. Release old exclusive lease.
+/// 5. Re-verify upstream identity (getMe / bot/v3/info), authorization,
+///    persisted admission, and Push plugin compatibility (0 calls to
+///    `events/resolve` / `events/collect`).
+/// 6. Strip inapplicable polling parameters (`pollIntervalSecs`, preserving the
+///    value in metadata for rollback) and atomically update all target bindings
+///    in a single SQLite transaction.
+/// 7. Launch Push workers (idempotent on re-entry if an earlier attempt
+///    converted DB configs before failing to start workers).
 pub(crate) async fn migrate_exclusive_connector_to_push(
     host: &RuntimeHost,
     connector_id: &str,
 ) -> Result<ExclusiveMigrationReport, McpHostError> {
     let _lifecycle = host.inner.mcp_host.worker_lifecycle_lock.lock().await;
+    let stop_timeout = host
+        .inner
+        .mcp_host
+        .server_host
+        .tuning()
+        .stop_confirm_timeout;
 
     let all_bindings = host
         .with_inbox(|store| store.list_all_bindings_by_kind(BindingKind::McpSubscription))
         .await
         .map_err(McpHostError::Storage)?;
 
-    let mut targets = Vec::new();
+    let live_worker_ids: BTreeSet<String> = {
+        let workers = host.inner.mcp_host.workers.lock().unwrap();
+        workers
+            .iter()
+            .filter(|(_, w)| w.connector_id == connector_id && !w.handle.is_finished())
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+
+    let mut legacy_targets = Vec::new();
+    let mut unstarted_push_targets = Vec::new();
     let mut prior_host_keys: BTreeSet<String> = BTreeSet::new();
-    for binding in all_bindings {
-        if binding.spec.status == BindingStatus::Revoked {
+    for binding in &all_bindings {
+        if !is_migratable_status(binding.spec.status) {
             continue;
         }
         let Ok(parsed) =
@@ -182,23 +284,97 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
         if parsed.connector_id != connector_id {
             continue;
         }
+        let Some(ref meta) = parsed.exclusive else {
+            continue;
+        };
+        prior_host_keys.insert(meta.exclusive_host_key.clone());
         if parsed.is_exclusive_push() {
+            if binding.spec.status != BindingStatus::Paused
+                && !live_worker_ids.contains(&binding.spec.binding_id)
+            {
+                unstarted_push_targets.push((binding.clone(), parsed));
+            }
             continue;
         }
-        if let Some(ref meta) = parsed.exclusive {
-            prior_host_keys.insert(meta.exclusive_host_key.clone());
-        }
-        targets.push((binding, parsed));
+        legacy_targets.push((binding.clone(), parsed));
     }
-    if targets.is_empty() {
+
+    if legacy_targets.is_empty() && unstarted_push_targets.is_empty() {
         return Err(McpHostError::InvalidArguments(format!(
             "no legacy exclusive Collect bindings found for connector '{connector_id}'"
         )));
     }
 
+    // Refuse BEFORE stopping anything if another connector alias shares any
+    // ExclusiveHostKey with this migration target.
+    let peer_aliases =
+        find_peer_connector_aliases_in_bindings(&all_bindings, connector_id, &prior_host_keys);
+    if !peer_aliases.is_empty() {
+        return Err(McpHostError::SourceConflict(format!(
+            "cannot migrate connector '{connector_id}' while peer alias(es) [{}] share the same exclusive host key",
+            peer_aliases.join(", ")
+        )));
+    }
+    if let Some(manager) = host.inner.mcp_host.exclusive.existing_manager() {
+        for raw_key in &prior_host_keys {
+            let parsed_key = parse_host_key_for_stop(raw_key)?;
+            let live_peers = manager
+                .peer_connectors_for_host_key(&parsed_key, connector_id)
+                .await;
+            if !live_peers.is_empty() {
+                return Err(McpHostError::SourceConflict(format!(
+                    "cannot migrate connector '{connector_id}' while peer alias(es) [{}] remain attached to the shared legacy host",
+                    live_peers.join(", ")
+                )));
+            }
+        }
+    }
+
+    // Validate installation and classify source kind across ALL target bindings
+    // BEFORE stopping the running legacy host.
+    let cfg = load_effective_mcp_config(host)?;
+    let installation = cfg.instances.get(connector_id).cloned().ok_or_else(|| {
+        McpHostError::SourceUnavailable(format!("unknown connector '{connector_id}'"))
+    })?;
+    if !installation.enabled || !installation.transport.launch_permitted() {
+        return Err(McpHostError::GrantDenied(format!(
+            "connector '{connector_id}' is disabled or not approved for launch"
+        )));
+    }
+    let trusted_provider = source_host::derive_trusted_provider_id(&installation);
+    let mut source_kind: Option<ExclusivePushSourceKind> = None;
+    for (_, sub_cfg) in legacy_targets.iter().chain(unstarted_push_targets.iter()) {
+        let kind = exclusive_identity::classify_exclusive_push_source(
+            trusted_provider.as_deref(),
+            &sub_cfg.event_name,
+        )
+        .map_err(|e| e.into_host_error())?
+        .ok_or_else(|| {
+            McpHostError::UnsupportedCapability(format!(
+                "binding event '{}' on connector '{connector_id}' is not a recognized exclusive Push source",
+                sub_cfg.event_name
+            ))
+        })?;
+        if let Some(prev) = source_kind {
+            if prev != kind {
+                return Err(McpHostError::InvalidArguments(format!(
+                    "connector '{connector_id}' mixes incompatible exclusive source kinds"
+                )));
+            }
+        } else {
+            source_kind = Some(kind);
+        }
+    }
+    let source_kind = source_kind.ok_or_else(|| {
+        McpHostError::UnsupportedCapability(format!(
+            "connector '{connector_id}' is not a recognized exclusive Push source"
+        ))
+    })?;
+
     // Preserve unsettled pending deliveries count before stopping old Collect.
-    let target_ids: BTreeSet<(String, u64)> = targets
+    let target_ids: BTreeSet<(String, u64)> = legacy_targets
         .iter()
+        .chain(unstarted_push_targets.iter())
         .map(|(b, _)| (b.spec.binding_id.clone(), b.generation))
         .collect();
     let preserved_pending_deliveries = {
@@ -216,51 +392,27 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
     };
 
     // 1. Stop old Collect and confirm exit BEFORE releasing lease or starting Push.
-    if let Some(manager) = host.inner.mcp_host.exclusive.existing_manager() {
-        for raw_key in &prior_host_keys {
-            let parsed_key = parse_host_key_for_stop(raw_key)?;
-            manager
-                .stop_host_confirmed(&parsed_key)
-                .await
-                .map_err(map_source_host_error)?;
-        }
-        let report = manager
-            .reload_connector(connector_id, false, Vec::new())
-            .await;
-        if let Some((_, err)) = report.failed.into_iter().next() {
-            return Err(map_source_host_error(err));
+    if !legacy_targets.is_empty() {
+        if let Some(manager) = host.inner.mcp_host.exclusive.existing_manager() {
+            for raw_key in &prior_host_keys {
+                let parsed_key = parse_host_key_for_stop(raw_key)?;
+                manager
+                    .stop_host_confirmed(&parsed_key)
+                    .await
+                    .map_err(map_source_host_error)?;
+            }
+            let report = manager
+                .reload_connector(connector_id, false, Vec::new())
+                .await;
+            if let Some((_, err)) = report.failed.into_iter().next() {
+                return Err(map_source_host_error(err));
+            }
         }
     }
 
-    // 2. Re-verify connector config, admission policy, identity, grants, and
-    //    Push plugin compatibility (zero calls to events/resolve or events/collect).
-    let cfg = load_effective_mcp_config(host)?;
-    let installation = cfg.instances.get(connector_id).cloned().ok_or_else(|| {
-        McpHostError::SourceUnavailable(format!("unknown connector '{connector_id}'"))
-    })?;
-    if !installation.enabled || !installation.transport.launch_permitted() {
-        return Err(McpHostError::GrantDenied(format!(
-            "connector '{connector_id}' is disabled or not approved for launch"
-        )));
-    }
-    let trusted_provider = source_host::derive_trusted_provider_id(&installation);
-    let source_kind = exclusive_identity::classify_exclusive_push_source(
-        trusted_provider.as_deref(),
-        &targets[0].1.event_name,
-    )
-    .map_err(|e| e.into_host_error())?
-    .ok_or_else(|| {
-        McpHostError::UnsupportedCapability(format!(
-            "connector '{connector_id}' is not a recognized exclusive Push source"
-        ))
-    })?;
-
-    let policy = host
-        .inner
-        .mcp_host
-        .server_host
-        .tuning()
-        .exclusive_push_admission;
+    // 2. Re-verify admission policy, upstream identity, grants, and Push
+    //    plugin compatibility (zero calls to events/resolve or events/collect).
+    let policy = effective_exclusive_push_admission(host);
     let verified = exclusive_identity::verify_exclusive_push_identity(
         &host.config().home_dir,
         connector_id,
@@ -272,6 +424,36 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
     .await
     .map_err(|e| e.into_host_error())?;
 
+    // Check peer alias conflict against the verified host key as well.
+    let verified_key_set: BTreeSet<String> =
+        [verified.exclusive_host_key.as_str().to_owned()].into();
+    let verified_peers =
+        find_peer_connector_aliases_in_bindings(&all_bindings, connector_id, &verified_key_set);
+    if !verified_peers.is_empty() {
+        return Err(McpHostError::SourceConflict(format!(
+            "cannot migrate connector '{connector_id}' while peer alias(es) [{}] share verified exclusive host key",
+            verified_peers.join(", ")
+        )));
+    }
+
+    // Reconcile any previously unconfirmed Push stop whose supervisor has now exited.
+    if host
+        .inner
+        .mcp_host
+        .exclusive_coordinator
+        .is_stop_unconfirmed(&verified.exclusive_host_key)
+    {
+        let _ = host
+            .inner
+            .mcp_host
+            .server_host
+            .reconcile_exclusive_stop_unconfirmed(
+                &host.inner.mcp_host.exclusive_coordinator,
+                &verified.exclusive_host_key,
+                stop_timeout,
+            )
+            .await;
+    }
     if host
         .inner
         .mcp_host
@@ -292,19 +474,21 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
         }
     }
 
-    // Re-check per-binding authorization and strip inapplicable poll arguments.
+    // Re-check per-binding authorization and strip inapplicable poll arguments
+    // (preserving stripped values in metadata for lossless rollback).
     let mut prepared: Vec<(
         holon_inbox::InboxBinding,
         PersistedMcpSubscriptionConfig,
-        bool,
-    )> = Vec::with_capacity(targets.len());
+        serde_json::Value,
+    )> = Vec::with_capacity(legacy_targets.len());
     let mut stripped_poll_params = 0usize;
-    for (binding, mut sub_cfg) in targets {
-        let mut stripped = false;
-        if source_kind == ExclusivePushSourceKind::Telegram
-            && sub_cfg.arguments.remove("pollIntervalSecs").is_some()
-        {
-            stripped = true;
+    for (binding, mut sub_cfg) in legacy_targets {
+        let stripped_poll_val = if source_kind == ExclusivePushSourceKind::Telegram {
+            sub_cfg.arguments.remove("pollIntervalSecs")
+        } else {
+            None
+        };
+        if stripped_poll_val.is_some() {
             stripped_poll_params += 1;
         }
         let resolved = cfg.resolve_event_binding(
@@ -335,8 +519,27 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
             recovery_mode: source_kind.recovery_mode_label().to_owned(),
             intake_scope_digest: prev_digest,
             collection_path: Some(ExclusiveCollectionPath::StandardPush),
+            pre_migration_poll_interval_secs: stripped_poll_val,
         });
-        prepared.push((binding, sub_cfg, stripped));
+        let config_val =
+            serde_json::to_value(&sub_cfg).map_err(|e| McpHostError::Storage(e.into()))?;
+        prepared.push((binding, sub_cfg, config_val));
+    }
+
+    // Validate authorization for any already-converted unstarted Push targets too.
+    for (binding, sub_cfg) in &unstarted_push_targets {
+        let resolved = cfg.resolve_event_binding(
+            &binding.spec.owner_agent_id,
+            Some(connector_id),
+            &sub_cfg.event_name,
+            &sub_cfg.arguments,
+        )?;
+        if !resolved.allows_delivery("push") {
+            return Err(McpHostError::GrantDenied(format!(
+                "binding '{}' is not authorized for push delivery",
+                binding.spec.binding_id
+            )));
+        }
     }
 
     // Probe the NEW Push plugin via `events/list` only (never `events/resolve`).
@@ -356,7 +559,11 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
             )));
         }
         let mut descriptor_cache = BTreeMap::new();
-        for (_, sub_cfg, _) in &prepared {
+        for sub_cfg in prepared
+            .iter()
+            .map(|(_, c, _)| c)
+            .chain(unstarted_push_targets.iter().map(|(_, c)| c))
+        {
             if !descriptor_cache.contains_key(&sub_cfg.event_name) {
                 let desc = find_event_descriptor(&mut client, &sub_cfg.event_name).await?;
                 if desc.consumption_declaration().is_err()
@@ -384,48 +591,77 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
     let _ = client.close().await;
     probe_res?;
 
-    // 3. Persist updated Push configs in place, preserving binding_generation,
-    //    inbox_entries, and pending deliveries; record gap for incompatible
-    //    legacy Collect cursor and clear remote_checkpoint for clean Push baseline.
-    let mut migrated_bindings = Vec::with_capacity(prepared.len());
+    // Persist the verified admission policy to `$HOLON_HOME` so migrated
+    // StandardPush bindings remain admitted across daemon restarts.
+    save_persisted_exclusive_push_admission(&host.config().home_dir, policy)?;
+
+    // 3. Atomically persist ALL updated Push configs in ONE SQLite transaction,
+    //    preserving binding_generation, inbox_entries, and pending deliveries.
+    let mut migrated_bindings = Vec::with_capacity(prepared.len() + unstarted_push_targets.len());
     let mut to_start = Vec::new();
-    for (binding, sub_cfg, _) in prepared {
-        let was_paused = binding.spec.status == BindingStatus::Paused;
-        let next_status = if was_paused {
-            BindingStatus::Paused
-        } else {
-            BindingStatus::Opening
-        };
-        let config_val =
-            serde_json::to_value(&sub_cfg).map_err(|e| McpHostError::Storage(e.into()))?;
-        let owner = binding.spec.owner_agent_id.clone();
-        let bid = binding.spec.binding_id.clone();
-        let gen = binding.generation;
-        let updated = host
-            .with_inbox(move |store| {
-                store.update_mcp_subscription_config_in_place(
-                    BindingScope {
-                        owner_agent_id: &owner,
-                        binding_id: &bid,
-                        generation: gen,
-                    },
-                    &config_val,
-                    true,
-                    true,
+    if !prepared.is_empty() {
+        let batch_specs: Vec<(String, String, u64, serde_json::Value, BindingStatus)> = prepared
+            .iter()
+            .map(|(binding, _, config_val)| {
+                let next_status = if binding.spec.status == BindingStatus::Paused {
+                    BindingStatus::Paused
+                } else {
+                    BindingStatus::Opening
+                };
+                (
+                    binding.spec.owner_agent_id.clone(),
+                    binding.spec.binding_id.clone(),
+                    binding.generation,
+                    config_val.clone(),
                     next_status,
-                    Utc::now(),
                 )
+            })
+            .collect();
+        let updated_bindings = host
+            .with_inbox(move |store| {
+                let refs: Vec<(
+                    BindingScope<'_>,
+                    &serde_json::Value,
+                    bool,
+                    bool,
+                    BindingStatus,
+                )> = batch_specs
+                    .iter()
+                    .map(|(owner, bid, gen, val, status)| {
+                        (
+                            BindingScope {
+                                owner_agent_id: owner.as_str(),
+                                binding_id: bid.as_str(),
+                                generation: *gen,
+                            },
+                            val,
+                            true,
+                            true,
+                            *status,
+                        )
+                    })
+                    .collect();
+                store.update_mcp_subscription_configs_in_place_batch(&refs, Utc::now())
             })
             .await
             .map_err(McpHostError::Storage)?;
-        migrated_bindings.push(updated.spec.binding_id.clone());
-        if !was_paused {
-            to_start.push((updated, sub_cfg));
+
+        for (updated, (_, sub_cfg, _)) in updated_bindings.into_iter().zip(prepared.into_iter()) {
+            migrated_bindings.push(updated.spec.binding_id.clone());
+            if updated.spec.status != BindingStatus::Paused {
+                to_start.push((updated, sub_cfg));
+            }
         }
     }
 
+    // Include any already-converted unstarted Push targets (idempotent re-entry).
+    for (binding, sub_cfg) in unstarted_push_targets {
+        migrated_bindings.push(binding.spec.binding_id.clone());
+        to_start.push((binding, sub_cfg));
+    }
+
     // Keep legacy pending delivery drainer alive so pre-migration committed
-    // pending rows finish draining into agent inboxes!
+    // pending rows finish draining into agent inboxes.
     host.inner.mcp_host.exclusive.ensure_drainer_started(host);
     host.inner.mcp_host.exclusive.notify_drain();
 
@@ -472,14 +708,20 @@ pub(crate) async fn migrate_exclusive_connector_to_push(
 
 /// Explicitly roll back standard Push bindings for `connector_id` to a matching
 /// legacy Resolve/Collect plugin version (`#5619`):
-/// 1. Stop New Push workers & `McpServerHost` instance FIRST, fencing late
+/// 1. Refuse if another connector alias shares the same `ExclusiveHostKey`.
+/// 2. Stop New Push workers & `McpServerHost` instance FIRST, fencing late
 ///    callbacks from the stopped Push generation.
-/// 2. Confirm Push exit within `stop_confirm_timeout`; if unconfirmed, mark
-///    `StopUnconfirmed` and REFUSE to start legacy Collect!
-/// 3. Verify the restored connector installation points to a compatible legacy
-///    Resolve/Collect plugin (`exclusive_single_consumer` + `events/resolve`).
-/// 4. Restore persisted binding configs in place (preserving committed entries
-///    and pending deliveries) and re-attach to `ExclusiveSourceHostManager`.
+/// 3. Confirm Push exit within `stop_confirm_timeout`; if unconfirmed, mark
+///    `StopUnconfirmed` (and spawn background confirmation watcher so recovery
+///    succeeds automatically once the stuck worker/instance exits) and REFUSE
+///    to start legacy Collect!
+/// 4. Verify the restored connector installation points to a compatible legacy
+///    Resolve/Collect plugin (`exclusive_single_consumer` + `events/resolve`),
+///    restoring any `pollIntervalSecs` preserved during migration.
+/// 5. Atomically restore persisted binding configs in one SQLite transaction
+///    (preserving committed entries and pending deliveries) and re-attach to
+///    `ExclusiveSourceHostManager` (idempotent on re-entry if an earlier
+///    rollback persisted configs before an attach failure).
 pub(crate) async fn rollback_exclusive_connector_to_collect(
     host: &RuntimeHost,
     connector_id: &str,
@@ -497,10 +739,12 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
         .await
         .map_err(McpHostError::Storage)?;
 
-    let mut targets = Vec::new();
+    let existing_manager = host.inner.mcp_host.exclusive.existing_manager();
+    let mut push_targets = Vec::new();
+    let mut unattached_collect_targets = Vec::new();
     let mut push_host_keys: BTreeSet<String> = BTreeSet::new();
-    for binding in all_bindings {
-        if binding.spec.status == BindingStatus::Revoked {
+    for binding in &all_bindings {
+        if !is_migratable_status(binding.spec.status) {
             continue;
         }
         let Ok(parsed) =
@@ -508,17 +752,39 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
         else {
             continue;
         };
-        if parsed.connector_id != connector_id || !parsed.is_exclusive_push() {
+        if parsed.connector_id != connector_id {
             continue;
         }
-        if let Some(ref meta) = parsed.exclusive {
+        let Some(ref meta) = parsed.exclusive else {
+            continue;
+        };
+        if parsed.is_exclusive_push() {
             push_host_keys.insert(meta.exclusive_host_key.clone());
+            push_targets.push((binding.clone(), parsed));
+        } else if binding.spec.status != BindingStatus::Paused {
+            let already_attached = existing_manager
+                .as_ref()
+                .is_some_and(|mgr| mgr.has_attached_binding(&binding.spec.binding_id));
+            if !already_attached {
+                push_host_keys.insert(meta.exclusive_host_key.clone());
+                unattached_collect_targets.push((binding.clone(), parsed));
+            }
         }
-        targets.push((binding, parsed));
     }
-    if targets.is_empty() {
+    if push_targets.is_empty() && unattached_collect_targets.is_empty() {
         return Err(McpHostError::InvalidArguments(format!(
             "no exclusive Push bindings found for connector '{connector_id}'"
+        )));
+    }
+
+    // Refuse BEFORE stopping anything if another connector alias shares any
+    // ExclusiveHostKey with this rollback target.
+    let peer_aliases =
+        find_peer_connector_aliases_in_bindings(&all_bindings, connector_id, &push_host_keys);
+    if !peer_aliases.is_empty() {
+        return Err(McpHostError::SourceConflict(format!(
+            "cannot roll back connector '{connector_id}' while peer alias(es) [{}] share the same exclusive host key",
+            peer_aliases.join(", ")
         )));
     }
 
@@ -541,7 +807,8 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
         parsed_host_keys.push((key, last_gen));
     }
 
-    // 1. Stop all Push workers for `connector_id` and confirm exit.
+    // 1. Stop all Push workers for `connector_id` and confirm exit within a
+    //    shared deadline.
     let removed_workers: Vec<ActiveWorker> = {
         let mut workers = host.inner.mcp_host.workers.lock().unwrap();
         let keys: Vec<String> = workers
@@ -556,15 +823,17 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
     for worker in &removed_workers {
         worker.cancel.cancel();
     }
-    let mut all_stopped = true;
+    let deadline = tokio::time::Instant::now() + stop_timeout;
+    let mut timed_out_workers = Vec::new();
     for mut worker in removed_workers {
-        if tokio::time::timeout(stop_timeout, &mut worker.handle)
+        if tokio::time::timeout_at(deadline, &mut worker.handle)
             .await
             .is_err()
         {
-            all_stopped = false;
+            timed_out_workers.push(worker.handle);
         }
     }
+    let all_stopped = timed_out_workers.is_empty();
     let instance_confirmed = host
         .inner
         .mcp_host
@@ -577,14 +846,61 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
             host.inner
                 .mcp_host
                 .exclusive_coordinator
-                .mark_stop_unconfirmed(key, (*gen).max(1), ExclusiveCollectorMode::StandardPush);
+                .mark_stop_unconfirmed(
+                    key,
+                    (*gen).max(1),
+                    ExclusiveCollectorMode::StandardPush,
+                    None,
+                );
         }
+        // Production recovery watcher: once all timed-out workers AND all
+        // stopping server instances for `connector_id` finish exiting, confirm
+        // the unconfirmed stop for the exact fenced generation(s).
+        let bg_coordinator = host.inner.mcp_host.exclusive_coordinator.clone();
+        let bg_server_host = host.inner.mcp_host.server_host.clone();
+        let bg_connector_id = connector_id.to_owned();
+        let bg_keys = parsed_host_keys.clone();
+        tokio::spawn(async move {
+            for handle in timed_out_workers {
+                let _ = handle.await;
+            }
+            loop {
+                if bg_server_host
+                    .evict_connector_confirmed(&bg_connector_id, std::time::Duration::from_secs(5))
+                    .await
+                {
+                    break;
+                }
+            }
+            for (key, gen) in bg_keys {
+                let _ = bg_coordinator.confirm_unconfirmed_stop(&key, gen.max(1));
+            }
+        });
         return Err(McpHostError::SourceConflict(
             "failed to confirm standard push stop; refusing to start legacy collect rollback"
                 .into(),
         ));
     }
+
+    // Reconcile any previously unconfirmed stop whose supervisor has now exited.
     for (key, _) in &parsed_host_keys {
+        if host
+            .inner
+            .mcp_host
+            .exclusive_coordinator
+            .is_stop_unconfirmed(key)
+        {
+            let _ = host
+                .inner
+                .mcp_host
+                .server_host
+                .reconcile_exclusive_stop_unconfirmed(
+                    &host.inner.mcp_host.exclusive_coordinator,
+                    key,
+                    stop_timeout,
+                )
+                .await;
+        }
         if host
             .inner
             .mcp_host
@@ -620,7 +936,8 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
     )
     .await?;
     let mut client = McpClient::connect(connect_options).await?;
-    let mut resolved_targets = Vec::with_capacity(targets.len());
+    let mut resolved_push_targets = Vec::with_capacity(push_targets.len());
+    let mut resolved_reattach_targets = Vec::with_capacity(unattached_collect_targets.len());
     let probe_res = async {
         let discovery = client.discover().await?;
         if !discovery.capabilities.events {
@@ -628,7 +945,18 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                 "rollback target '{connector_id}' does not advertise io.modelcontextprotocol/events"
             )));
         }
-        for (binding, sub_cfg) in targets {
+        for (binding, mut sub_cfg) in push_targets {
+            // Restore any Telegram `pollIntervalSecs` stashed during migration.
+            if let Some(poll_val) = sub_cfg
+                .exclusive
+                .as_ref()
+                .and_then(|m| m.pre_migration_poll_interval_secs.clone())
+            {
+                sub_cfg
+                    .arguments
+                    .entry("pollIntervalSecs".to_owned())
+                    .or_insert(poll_val);
+            }
             let descriptor = find_event_descriptor(&mut client, &sub_cfg.event_name).await?;
             let known_exclusive = source_host::is_known_exclusive_source(
                 trusted_provider.as_deref(),
@@ -687,7 +1015,39 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
                     ));
                 }
             }
-            resolved_targets.push((binding, sub_cfg, legacy_delivery, validated));
+            resolved_push_targets.push((binding, sub_cfg, legacy_delivery, validated));
+        }
+
+        // Also validate any previously-converted unattached legacy targets
+        // (idempotent re-entry after a prior attach failure).
+        for (binding, sub_cfg) in unattached_collect_targets {
+            let descriptor = find_event_descriptor(&mut client, &sub_cfg.event_name).await?;
+            let known_exclusive = source_host::is_known_exclusive_source(
+                trusted_provider.as_deref(),
+                &sub_cfg.event_name,
+            );
+            let path = source_host::classify_consumption_declaration(&descriptor, known_exclusive)
+                .map_err(map_source_host_error)?;
+            let source_host::ConsumptionPath::ExclusiveSingleConsumer { recovery } = path else {
+                return Err(McpHostError::UnsupportedCapability(format!(
+                    "rollback target '{}' does not declare exclusive_single_consumer",
+                    sub_cfg.event_name
+                )));
+            };
+            let mut resolve_params = ResolveEventParams::new(sub_cfg.event_name.clone());
+            resolve_params.arguments = sub_cfg.arguments.clone();
+            source_host::validate_resolve_params(&resolve_params).map_err(map_source_host_error)?;
+            let resolved_event = client
+                .resolve_event(resolve_params)
+                .await
+                .map_err(map_resolve_client_error)?;
+            let validated = source_host::validate_and_derive_source(
+                &provider_id,
+                Some(recovery),
+                &resolved_event,
+            )
+            .map_err(map_source_host_error)?;
+            resolved_reattach_targets.push((binding, sub_cfg, validated));
         }
         Ok(())
     }
@@ -696,9 +1056,14 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
     probe_res?;
 
     let preserved_pending_deliveries = {
-        let ids: BTreeSet<(String, u64)> = resolved_targets
+        let ids: BTreeSet<(String, u64)> = resolved_push_targets
             .iter()
             .map(|(b, _, _, _)| (b.spec.binding_id.clone(), b.generation))
+            .chain(
+                resolved_reattach_targets
+                    .iter()
+                    .map(|(b, _, _)| (b.spec.binding_id.clone(), b.generation)),
+            )
             .collect();
         host.with_inbox(move |store| {
             let summaries = store.summarize_pending_source_deliveries(None, None)?;
@@ -712,55 +1077,101 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
         .map_err(McpHostError::Storage)?
     };
 
-    let host_key_str = resolved_targets[0].3.exclusive_host_key.as_str().to_owned();
+    let host_key_str = resolved_push_targets
+        .first()
+        .map(|(_, _, _, v)| v.exclusive_host_key.as_str().to_owned())
+        .or_else(|| {
+            resolved_reattach_targets
+                .first()
+                .map(|(_, _, v)| v.exclusive_host_key.as_str().to_owned())
+        })
+        .ok_or_else(|| McpHostError::InvalidArguments("no rollback targets resolved".into()))?;
 
-    // 3. Restore binding configs in place and re-attach to ExclusiveSourceHostManager.
-    let mut rolled_back_bindings = Vec::with_capacity(resolved_targets.len());
+    // 3. Atomically restore ALL Push binding configs in ONE SQLite transaction,
+    //    then re-attach active bindings to ExclusiveSourceHostManager.
+    let mut rolled_back_bindings =
+        Vec::with_capacity(resolved_push_targets.len() + resolved_reattach_targets.len());
     let mut attach_requests = Vec::new();
     let mut attach_meta = BTreeMap::new();
-    for (binding, mut sub_cfg, legacy_delivery, validated) in resolved_targets {
-        let was_paused = binding.spec.status == BindingStatus::Paused;
-        let next_status = if was_paused {
-            BindingStatus::Paused
-        } else {
-            BindingStatus::Active
-        };
-        sub_cfg.delivery_mode = legacy_delivery;
-        sub_cfg.exclusive = Some(super::exclusive_dispatch::metadata_from_validated(
-            &validated,
-        ));
-        let config_val =
-            serde_json::to_value(&sub_cfg).map_err(|e| McpHostError::Storage(e.into()))?;
-        let owner = binding.spec.owner_agent_id.clone();
-        let bid = binding.spec.binding_id.clone();
-        let gen = binding.generation;
-        let updated = host
+
+    if !resolved_push_targets.is_empty() {
+        let mut prepared_cfgs = Vec::with_capacity(resolved_push_targets.len());
+        let mut batch_specs = Vec::with_capacity(resolved_push_targets.len());
+        for (binding, mut sub_cfg, legacy_delivery, validated) in resolved_push_targets {
+            let next_status = if binding.spec.status == BindingStatus::Paused {
+                BindingStatus::Paused
+            } else {
+                BindingStatus::Active
+            };
+            sub_cfg.delivery_mode = legacy_delivery;
+            sub_cfg.exclusive = Some(super::exclusive_dispatch::metadata_from_validated(
+                &validated,
+            ));
+            let config_val =
+                serde_json::to_value(&sub_cfg).map_err(|e| McpHostError::Storage(e.into()))?;
+            batch_specs.push((
+                binding.spec.owner_agent_id.clone(),
+                binding.spec.binding_id.clone(),
+                binding.generation,
+                config_val,
+                next_status,
+            ));
+            prepared_cfgs.push(sub_cfg);
+        }
+
+        let updated_bindings = host
             .with_inbox(move |store| {
-                store.update_mcp_subscription_config_in_place(
-                    BindingScope {
-                        owner_agent_id: &owner,
-                        binding_id: &bid,
-                        generation: gen,
-                    },
-                    &config_val,
-                    true,
-                    true,
-                    next_status,
-                    Utc::now(),
-                )
+                let refs: Vec<(
+                    BindingScope<'_>,
+                    &serde_json::Value,
+                    bool,
+                    bool,
+                    BindingStatus,
+                )> = batch_specs
+                    .iter()
+                    .map(|(owner, bid, gen, val, status)| {
+                        (
+                            BindingScope {
+                                owner_agent_id: owner.as_str(),
+                                binding_id: bid.as_str(),
+                                generation: *gen,
+                            },
+                            val,
+                            true,
+                            true,
+                            *status,
+                        )
+                    })
+                    .collect();
+                store.update_mcp_subscription_configs_in_place_batch(&refs, Utc::now())
             })
             .await
             .map_err(McpHostError::Storage)?;
-        rolled_back_bindings.push(updated.spec.binding_id.clone());
-        if !was_paused {
-            let req = build_attach_request(&updated, &sub_cfg, &installation)
-                .map_err(map_source_host_error)?;
-            attach_meta.insert(
-                updated.spec.binding_id.clone(),
-                (updated.spec.owner_agent_id.clone(), updated.generation),
-            );
-            attach_requests.push(req);
+
+        for (updated, sub_cfg) in updated_bindings.into_iter().zip(prepared_cfgs.into_iter()) {
+            rolled_back_bindings.push(updated.spec.binding_id.clone());
+            if updated.spec.status != BindingStatus::Paused {
+                let req = build_attach_request(&updated, &sub_cfg, &installation)
+                    .map_err(map_source_host_error)?;
+                attach_meta.insert(
+                    updated.spec.binding_id.clone(),
+                    (updated.spec.owner_agent_id.clone(), updated.generation),
+                );
+                attach_requests.push(req);
+            }
         }
+    }
+
+    // Re-attach any already-converted Collect targets missing from manager.
+    for (binding, sub_cfg, _) in resolved_reattach_targets {
+        rolled_back_bindings.push(binding.spec.binding_id.clone());
+        let req = build_attach_request(&binding, &sub_cfg, &installation)
+            .map_err(map_source_host_error)?;
+        attach_meta.insert(
+            binding.spec.binding_id.clone(),
+            (binding.spec.owner_agent_id.clone(), binding.generation),
+        );
+        attach_requests.push(req);
     }
 
     if !attach_requests.is_empty() {
@@ -795,7 +1206,9 @@ pub(crate) async fn rollback_exclusive_connector_to_collect(
     })
 }
 
-fn parse_host_key_for_stop(raw: &str) -> Result<source_host::ExclusiveHostKey, McpHostError> {
+pub(super) fn parse_host_key_for_stop(
+    raw: &str,
+) -> Result<source_host::ExclusiveHostKey, McpHostError> {
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() != 6 || parts[0] != "host" || parts[1] != "v1" {
         return Err(McpHostError::InvalidArguments(

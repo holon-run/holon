@@ -116,8 +116,10 @@ fn unconfirmed_stop_blocks_both_collect_and_push_until_confirmed() {
         Err(ExclusiveLeaseError::StopUnconfirmed)
     ));
 
-    // Once stop is confirmed, Push can acquire monotonic generation 2.
-    coord.confirm_unconfirmed_stop(&app);
+    // Once stop is confirmed for generation 1, Push can acquire monotonic generation 2.
+    assert!(!coord.confirm_unconfirmed_stop(&app, 999));
+    assert!(coord.is_stop_unconfirmed(&app));
+    assert!(coord.confirm_unconfirmed_stop(&app, 1));
     assert!(!coord.is_stop_unconfirmed(&app));
     let push = coord.acquire_standard_push(&app, &k1).unwrap();
     assert_eq!(push.generation(), 2);
@@ -133,6 +135,120 @@ fn unconfirmed_stop_blocks_both_collect_and_push_until_confirmed() {
         coord.acquire_standard_push(&app, &k1),
         Err(ExclusiveLeaseError::StopUnconfirmed)
     ));
+}
+
+#[test]
+fn unsettled_drop_of_collect_and_push_guards_marks_stop_unconfirmed_fail_closed() {
+    let coord = ExclusiveCollectorCoordinator::new();
+    let bot = host_key("telegram-mcp", "api.telegram.org", "telegram_bot", "777777");
+    let k1 = instance_key("tg-drop", 1);
+
+    // Unsettled Drop of ExclusiveCollectLeaseGuard MUST transition to StopUnconfirmed.
+    {
+        let collect = coord.acquire_legacy_collect(&bot).unwrap();
+        assert_eq!(collect.generation(), 1);
+        // intentionally dropped without calling release_confirmed()
+    }
+    assert!(coord.is_stop_unconfirmed(&bot));
+    assert!(matches!(
+        coord.acquire_legacy_collect(&bot),
+        Err(ExclusiveLeaseError::StopUnconfirmed)
+    ));
+    assert!(matches!(
+        coord.acquire_standard_push(&bot, &k1),
+        Err(ExclusiveLeaseError::StopUnconfirmed)
+    ));
+    assert!(coord.confirm_unconfirmed_stop(&bot, 1));
+
+    // Unsettled Drop of ExclusivePushLeaseGuard MUST transition to StopUnconfirmed.
+    {
+        let push = coord.acquire_standard_push(&bot, &k1).unwrap();
+        assert_eq!(push.generation(), 2);
+        // intentionally dropped without calling release_confirmed()
+    }
+    assert!(coord.is_stop_unconfirmed(&bot));
+    assert!(matches!(
+        coord.acquire_standard_push(&bot, &k1),
+        Err(ExclusiveLeaseError::StopUnconfirmed)
+    ));
+    assert!(matches!(
+        coord.acquire_legacy_collect(&bot),
+        Err(ExclusiveLeaseError::StopUnconfirmed)
+    ));
+    // Automatic instance-exit confirmation clears StopUnconfirmed once all holders exited.
+    assert_eq!(coord.confirm_unconfirmed_stop_for_instance(&k1), 1);
+    assert!(!coord.is_stop_unconfirmed(&bot));
+}
+
+#[test]
+fn stop_unconfirmed_preserves_multi_holder_count_and_requires_all_holders_to_exit() {
+    let coord = ExclusiveCollectorCoordinator::new();
+    let bot = host_key("telegram-mcp", "api.telegram.org", "telegram_bot", "888888");
+    let k1 = instance_key("tg-multi", 2);
+
+    let h1 = coord.acquire_standard_push(&bot, &k1).unwrap();
+    let h2 = coord.acquire_standard_push(&bot, &k1).unwrap();
+    let fence2 = h2.fence();
+    assert!(fence2.is_live());
+
+    // Holder 1 exits with unconfirmed stop while holder 2 is still alive:
+    // - slot reports stop_unconfirmed and blocks new acquisitions
+    // - holder 2's commit fence is immediately invalidated
+    // - holder count is preserved (active_holders == 1), NOT erased!
+    // - confirm_unconfirmed_stop cannot clear while holder 2 still exists!
+    h1.mark_stop_unconfirmed();
+    assert!(coord.is_stop_unconfirmed(&bot));
+    assert!(!fence2.is_live());
+    assert!(matches!(
+        coord.acquire_standard_push(&bot, &k1),
+        Err(ExclusiveLeaseError::StopUnconfirmed)
+    ));
+    let snap = coord.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].state, "stop_unconfirmed");
+    assert_eq!(snap[0].active_holders, 1);
+    assert!(!coord.confirm_unconfirmed_stop(&bot, 1));
+    assert_eq!(coord.confirm_unconfirmed_stop_for_instance(&k1), 0);
+
+    // Once holder 2 exits (even with release_confirmed), slot transitions to
+    // StopUnconfirmed (0 holders) because holder 1's exit was unconfirmed!
+    assert!(!h2.release_confirmed());
+    assert!(coord.is_stop_unconfirmed(&bot));
+    let snap2 = coord.snapshot();
+    assert_eq!(snap2[0].active_holders, 0);
+    // Wrong generation is rejected; exact generation clears cleanly.
+    assert!(!coord.confirm_unconfirmed_stop(&bot, 2));
+    assert!(coord.confirm_unconfirmed_stop(&bot, 1));
+    assert!(!coord.is_stop_unconfirmed(&bot));
+}
+
+#[test]
+fn commit_fence_linearizes_lock_live_against_fence_active_lease() {
+    let coord = ExclusiveCollectorCoordinator::new();
+    let bot = host_key("telegram-mcp", "api.telegram.org", "telegram_bot", "999999");
+    let k1 = instance_key("tg-fence", 3);
+
+    let guard = coord.acquire_standard_push(&bot, &k1).unwrap();
+    let fence = guard.fence();
+    let commit_guard = fence.lock_live().expect("live lease acquires commit guard");
+    let coord_clone = coord.clone();
+    let bot_clone = bot.clone();
+    let gen = guard.generation();
+    let fenced_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fenced_clone = fenced_flag.clone();
+    let handle = std::thread::spawn(move || {
+        coord_clone.fence_active_lease(&bot_clone, gen);
+        fenced_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    // While commit_guard is held, fence_active_lease cannot complete.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert!(!fenced_flag.load(std::sync::atomic::Ordering::SeqCst));
+    drop(commit_guard);
+    handle.join().unwrap();
+    assert!(fenced_flag.load(std::sync::atomic::Ordering::SeqCst));
+    // Once fence_active_lease returned, lock_live must reject immediately.
+    assert!(fence.lock_live().is_none());
+    assert!(guard.release_confirmed());
 }
 
 #[test]

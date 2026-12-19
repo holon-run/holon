@@ -69,12 +69,7 @@ pub(crate) async fn add_subscription(
     let trusted_provider = source_host::derive_trusted_provider_id(&installation);
     let known_exclusive =
         source_host::is_known_exclusive_source(trusted_provider.as_deref(), &request.event_name);
-    let exclusive_push_policy = host
-        .inner
-        .mcp_host
-        .server_host
-        .tuning()
-        .exclusive_push_admission;
+    let exclusive_push_policy = crate::mcp::effective_exclusive_push_admission(host);
 
     let canonical_args_json = canonical_json_object(&request.arguments);
     let binding_id = mcp_subscription_binding_id(
@@ -283,6 +278,7 @@ pub(crate) async fn add_subscription(
             recovery_mode: source_kind.recovery_mode_label().to_owned(),
             intake_scope_digest: "push".to_owned(),
             collection_path: Some(ExclusiveCollectionPath::StandardPush),
+            pre_migration_poll_interval_secs: None,
         })
     } else {
         None
@@ -977,7 +973,8 @@ pub(crate) async fn restart_connector_subscriptions_locked(
             stopped += 1;
         }
     }
-    host.inner
+    let stop_confirmed = host
+        .inner
         .mcp_host
         .server_host
         .evict_connector(connector_id)
@@ -987,6 +984,49 @@ pub(crate) async fn restart_connector_subscriptions_locked(
         .with_inbox(|store| store.list_all_bindings_by_kind(BindingKind::McpSubscription))
         .await
         .map_err(McpHostError::Storage)?;
+
+    if !stop_confirmed {
+        for binding in &bindings {
+            if let Ok(parsed) = serde_json::from_value::<PersistedMcpSubscriptionConfig>(
+                binding.spec.config.clone(),
+            ) {
+                if parsed.connector_id == connector_id && parsed.is_exclusive_push() {
+                    if let Some(ref meta) = parsed.exclusive {
+                        if let Ok(host_key) =
+                            exclusive_migration::parse_host_key_for_stop(&meta.exclusive_host_key)
+                        {
+                            let last_gen = host
+                                .inner
+                                .mcp_host
+                                .exclusive_coordinator
+                                .last_generation(&host_key);
+                            host.inner
+                                .mcp_host
+                                .exclusive_coordinator
+                                .mark_stop_unconfirmed(
+                                    &host_key,
+                                    last_gen.max(1),
+                                    exclusive_lease::ExclusiveCollectorMode::StandardPush,
+                                    None,
+                                );
+                        }
+                    }
+                    record_health_degraded(
+                        host,
+                        &binding.spec.owner_agent_id,
+                        &binding.spec.binding_id,
+                        binding.generation,
+                        "previous exclusive push instance stop is unconfirmed; refusing to restart connector subscription",
+                        Some(McpSubscriptionFailureKind::UpstreamConflict),
+                    )
+                    .await;
+                }
+            }
+        }
+        return Err(McpHostError::SourceConflict(format!(
+            "failed to confirm stop for connector '{connector_id}'; refusing to restart subscriptions"
+        )));
+    }
 
     let cfg = load_effective_mcp_config(host).ok();
     let installation = cfg
@@ -1702,8 +1742,9 @@ async fn commit_mcp_items(
                                 )?;
                                 return Ok(None);
                             }
-                            // Lock order: persisted config, credential store, inbox transaction.
-                            let _credential_guard =
+                            // Lock order: persisted config -> credential store
+                            // lock -> exclusive host-key commit fence -> SQLite tx.
+                            let (_credential_guard, _exclusive_commit_guard) =
                                 fence.lock_identity(&auth_host, &installation)?;
                             store.ingest_stream_batch_if_current(
                                 scope,
