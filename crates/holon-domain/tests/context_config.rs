@@ -4,8 +4,8 @@ use holon_domain::{ContextBudgetOverrides, ContextConfig};
 fn context_defaults_share_the_internal_prompt_budget_policy() {
     let config = ContextConfig::default();
     assert_eq!(config.prompt_budget_estimated_tokens, 128_000);
-    assert_eq!(config.compaction_trigger_estimated_tokens, 115_200);
-    assert_eq!(config.compaction_keep_recent_estimated_tokens, 43_776);
+    assert_eq!(config.compaction_trigger_estimated_tokens, 108_800);
+    assert_eq!(config.compaction_keep_recent_estimated_tokens, 41_344);
     assert_eq!(config.budget_overrides, ContextBudgetOverrides::default());
     assert_eq!(config.turn_projection_min_budget, 4_096);
     assert_eq!(config.turn_projection_max_budget, 64_000);

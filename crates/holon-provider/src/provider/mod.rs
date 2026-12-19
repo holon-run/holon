@@ -599,6 +599,8 @@ pub struct ProviderOpenAiRemoteCompactionDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_window_effective_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_content_hashes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_content_bytes: Option<Vec<usize>>,
@@ -608,6 +610,13 @@ pub struct ProviderOpenAiRemoteCompactionDiagnostics {
     pub continuation_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteCompactionWindowState {
+    pub active: bool,
+    pub effective_input_tokens: Option<u64>,
+    pub compacted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -847,6 +856,20 @@ pub trait AgentProvider: Send + Sync {
     fn context_management_policy(&self) -> Option<ProviderContextManagementPolicy> {
         None
     }
+
+    /// Snapshot of provider-managed remote compaction window state for a
+    /// continuation scope, used by the turn loop to coordinate mutual
+    /// exclusion between OpenAI `/responses/compact` and local compaction.
+    fn remote_compaction_window_state(
+        &self,
+        _scope: &ContinuationScopeId,
+    ) -> Option<RemoteCompactionWindowState> {
+        None
+    }
+
+    /// Explicitly reset provider-managed continuation state for `scope` when
+    /// the turn loop falls back to local compaction and rewrites `conversation`.
+    fn reset_remote_continuation_state(&self, _scope: &ContinuationScopeId) {}
 
     fn resolved_image_input_support(&self) -> Option<bool> {
         None

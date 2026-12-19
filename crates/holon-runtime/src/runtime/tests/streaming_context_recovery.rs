@@ -1030,10 +1030,10 @@ async fn anthropic_multi_round_http_413_recovers_and_keeps_folded_history_next_t
         .await
         .unwrap();
 
-    // Dispatches: R1, R2, R3, R4(413), R4(retry 200 -> tool 4), R5(compacted + checkpoint), R6(final).
-    assert_eq!(calls.load(Ordering::SeqCst), 7);
+    // Dispatches: R1, R2, R3, R4(413), R4(retry 200 -> tool 4), R5(final).
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
     let bodies = bodies.lock().unwrap();
-    assert_eq!(bodies.len(), 7);
+    assert_eq!(bodies.len(), 6);
     assert!(
         bodies[4].len() < bodies[3].len(),
         "recovery retry ({}) must be strictly smaller than rejected R4 ({})",
@@ -1042,14 +1042,11 @@ async fn anthropic_multi_round_http_413_recovers_and_keeps_folded_history_next_t
     );
     let r4_retry: serde_json::Value = serde_json::from_slice(&bodies[4]).unwrap();
     let r5_next: serde_json::Value = serde_json::from_slice(&bodies[5]).unwrap();
-    let r6_final: serde_json::Value = serde_json::from_slice(&bodies[6]).unwrap();
     assert_anthropic_tool_pairing(&r4_retry);
     assert_anthropic_tool_pairing(&r5_next);
-    assert_anthropic_tool_pairing(&r6_final);
 
     let r4_retry_text = String::from_utf8_lossy(&bodies[4]);
     let r5_next_text = String::from_utf8_lossy(&bodies[5]);
-    let r6_final_text = String::from_utf8_lossy(&bodies[6]);
     assert!(
         !r4_retry_text.contains("ANTHROPIC_MULTI_R1_0699"),
         "folded R1 must not appear on recovery retry"
@@ -1063,19 +1060,13 @@ async fn anthropic_multi_round_http_413_recovers_and_keeps_folded_history_next_t
         "folded R2 must not re-expand in R5"
     );
     assert!(
-        !r6_final_text.contains("ANTHROPIC_MULTI_R1_0699")
-            && !r6_final_text.contains("ANTHROPIC_MULTI_R2_0699"),
-        "folded R1/R2 must remain compacted in R6 as well"
-    );
-    assert!(
         r5_next_text.contains("ANTHROPIC_MULTI_R4_FRESH"),
         "fresh R4 tool output must appear in R5"
     );
     assert!(
-        bodies[5].len() < bodies[3].len() && bodies[6].len() < bodies[3].len(),
-        "post-recovery rounds (R5={}, R6={}) must stay smaller than rejected pre-compaction R4 ({})",
+        bodies[5].len() < bodies[3].len(),
+        "post-recovery round (R5={}) must stay smaller than rejected pre-compaction R4 ({})",
         bodies[5].len(),
-        bodies[6].len(),
         bodies[3].len()
     );
 
@@ -1373,30 +1364,23 @@ async fn openai_codex_multi_round_http_413_recovers_and_keeps_folded_history_nex
         .await
         .unwrap();
 
-    // Dispatches: R1, R2, R3, R4(413), R4(retry 200 -> tool 4), R5(compacted + checkpoint), R6(final).
-    assert_eq!(calls.load(Ordering::SeqCst), 7);
+    // Dispatches: R1, R2, R3, R4(413), R4(retry 200 -> tool 4), R5(final).
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
     let bodies = bodies.lock().unwrap();
-    assert_eq!(bodies.len(), 7);
+    assert_eq!(bodies.len(), 6);
     assert!(bodies[4].len() < bodies[3].len());
     let r4_retry: serde_json::Value = serde_json::from_slice(&bodies[4]).unwrap();
     let r5_next: serde_json::Value = serde_json::from_slice(&bodies[5]).unwrap();
-    let r6_final: serde_json::Value = serde_json::from_slice(&bodies[6]).unwrap();
     assert_codex_tool_pairing(&r4_retry);
     assert_codex_tool_pairing(&r5_next);
-    assert_codex_tool_pairing(&r6_final);
 
     let r4_retry_text = String::from_utf8_lossy(&bodies[4]);
     let r5_next_text = String::from_utf8_lossy(&bodies[5]);
-    let r6_final_text = String::from_utf8_lossy(&bodies[6]);
     assert!(!r4_retry_text.contains("CODEX_MULTI_R1_0699"));
     assert!(!r5_next_text.contains("CODEX_MULTI_R1_0699"));
     assert!(!r5_next_text.contains("CODEX_MULTI_R2_0699"));
-    assert!(
-        !r6_final_text.contains("CODEX_MULTI_R1_0699")
-            && !r6_final_text.contains("CODEX_MULTI_R2_0699")
-    );
     assert!(r5_next_text.contains("CODEX_MULTI_R4_FRESH"));
-    assert!(bodies[5].len() < bodies[3].len() && bodies[6].len() < bodies[3].len());
+    assert!(bodies[5].len() < bodies[3].len());
 
     for file in [
         "count_c_multi_r1.txt",

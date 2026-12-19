@@ -2617,3 +2617,150 @@ async fn openai_codex_and_codex_streaming_preview_context_retry_and_response_str
     assert_eq!(diag_413.streaming, Some(true));
     assert_eq!(diag_413.response_stream_started, Some(false));
 }
+
+#[tokio::test]
+async fn openai_responses_compact_reports_remote_window_effective_tokens_and_window_state() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_for_server = attempts.clone();
+    let base_url = spawn_test_server(
+        Router::new()
+            .route(
+                "/responses",
+                post(move || {
+                    let attempts = attempts_for_server.clone();
+                    async move {
+                        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                        match attempt {
+                            0 => Json(openai_tool_call_response("resp_1")),
+                            _ => Json(openai_text_response("resp_2", "done")),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/responses/compact",
+                post(|| async {
+                    Json(json!({
+                        "output": [
+                            { "type": "compaction", "encrypted_content": "opaque" },
+                            { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "recent" }] }
+                        ]
+                    }))
+                }),
+            ),
+    )
+    .await;
+
+    let mut fixture = ProviderFixture::openai("openai-key");
+    fixture.config.base_url = base_url;
+    let provider = responses_provider(&fixture, 128);
+    let scope = ContinuationScopeId::new("default").unwrap();
+    assert!(provider.remote_compaction_window_state(&scope).is_none());
+
+    let first = provider
+        .complete_turn(provider_large_window_request_with_prompt_frame())
+        .await
+        .unwrap();
+    let first_compaction = first
+        .request_diagnostics
+        .as_ref()
+        .and_then(|d| d.openai_remote_compaction.as_ref())
+        .expect("post-response remote compaction diagnostics");
+    assert_eq!(first_compaction.status, "compacted");
+    let reported_tokens = first_compaction
+        .remote_window_effective_tokens
+        .expect("compacted diagnostics must report remote_window_effective_tokens");
+    assert!(reported_tokens > 0);
+
+    let window_state = provider
+        .remote_compaction_window_state(&scope)
+        .expect("active compacted provider window must report state");
+    assert!(window_state.active);
+    assert!(window_state.compacted);
+    assert_eq!(window_state.effective_input_tokens, Some(reported_tokens));
+
+    // Explicit reset clears the continuation window cleanly.
+    provider.reset_remote_continuation_state(&scope);
+    assert!(provider.remote_compaction_window_state(&scope).is_none());
+}
+
+#[tokio::test]
+async fn openai_responses_compact_404_and_501_negative_cache_persists_across_provider_instances() {
+    for status in [StatusCode::NOT_FOUND, StatusCode::NOT_IMPLEMENTED] {
+        let compact_hits = Arc::new(AtomicUsize::new(0));
+        let compact_hits_for_server = compact_hits.clone();
+        let base_url = spawn_test_server(
+            Router::new()
+                .route(
+                    "/responses",
+                    post(|| async { Json(openai_tool_call_response("resp_1")) }),
+                )
+                .route(
+                    "/responses/compact",
+                    post(move || {
+                        let compact_hits = compact_hits_for_server.clone();
+                        async move {
+                            compact_hits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                status,
+                                Json(json!({
+                                    "error": {
+                                        "message": "compact endpoint unsupported",
+                                        "type": "invalid_request_error"
+                                    }
+                                })),
+                            )
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let mut fixture = ProviderFixture::openai("openai-key");
+        fixture.config.base_url = base_url;
+        let scope = ContinuationScopeId::new("default").unwrap();
+
+        // Turn 1 provider instance triggers /responses/compact and receives 404/501.
+        let turn1_provider = responses_provider(&fixture, 128);
+        let turn1 = turn1_provider
+            .complete_turn(provider_large_window_request_with_prompt_frame())
+            .await
+            .unwrap();
+        let diag1 = turn1
+            .request_diagnostics
+            .as_ref()
+            .and_then(|d| d.openai_remote_compaction.as_ref())
+            .expect("first turn must record unsupported_endpoint diagnostics");
+        assert_eq!(diag1.status, "unsupported_endpoint");
+        assert_eq!(diag1.http_status, Some(status.as_u16()));
+        assert_eq!(compact_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            turn1_provider
+                .remote_compaction_window_state(&scope)
+                .is_none(),
+            "negatively cached route must report remote compaction inactive"
+        );
+
+        // Turn 2 builds a brand-new provider instance in the same process for the same route.
+        let turn2_provider = responses_provider(&fixture, 128);
+        let turn2 = turn2_provider
+            .complete_turn(provider_large_window_request_with_prompt_frame())
+            .await
+            .unwrap();
+        let diag2 = turn2
+            .request_diagnostics
+            .as_ref()
+            .and_then(|d| d.openai_remote_compaction.as_ref())
+            .expect("second turn must short-circuit via process-wide negative cache");
+        assert_eq!(diag2.status, "skipped_unsupported_endpoint");
+        assert_eq!(diag2.http_status, Some(status.as_u16()));
+        assert_eq!(
+            compact_hits.load(Ordering::SeqCst),
+            1,
+            "subsequent turn on negatively cached route must not send another /compact request"
+        );
+        assert!(turn2_provider
+            .remote_compaction_window_state(&scope)
+            .is_none());
+    }
+}

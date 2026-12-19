@@ -1,8 +1,69 @@
+use std::sync::OnceLock;
+
 use super::super::continuation::*;
 use super::super::*;
 use super::continuation::*;
 use crate::provider::classify_provider_error;
 use crate::provider::transports::http::DispatchGuardRejected;
+use crate::provider::RemoteCompactionWindowState;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OpenAiCompactRouteKey {
+    provider: String,
+    compact_url: String,
+}
+
+fn process_unsupported_compact_routes() -> &'static Mutex<HashMap<OpenAiCompactRouteKey, u16>> {
+    static CACHE: OnceLock<Mutex<HashMap<OpenAiCompactRouteKey, u16>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_unsupported_compact_routes() -> MutexGuard<'static, HashMap<OpenAiCompactRouteKey, u16>> {
+    match process_unsupported_compact_routes().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+pub(in super::super) fn is_compact_route_unsupported(
+    continuation: &Arc<Mutex<OpenAiContinuationState>>,
+    provider: &str,
+    compact_url: &str,
+) -> bool {
+    compact_endpoint_unsupported_status(continuation, provider, compact_url).is_some()
+}
+
+pub(in super::super) fn openai_window_remote_compaction_state(
+    continuation: &Arc<Mutex<OpenAiContinuationState>>,
+    scope: &ContinuationScopeId,
+    provider: &str,
+    compact_url: &str,
+    compaction_policy: OpenAiCompactionPolicy,
+) -> Option<RemoteCompactionWindowState> {
+    if compaction_policy.trigger_input_tokens == 0 {
+        return None;
+    }
+    if is_compact_route_unsupported(continuation, provider, compact_url) {
+        return None;
+    }
+    let window = {
+        let state = lock_openai_continuation(continuation);
+        state.windows.get(scope).cloned()
+    }?;
+    let effective_input_tokens = if window.latest_input_tokens > 0 {
+        Some(window.latest_input_tokens)
+    } else {
+        Some(estimate_openai_provider_payload_tokens(
+            &window.request_shape,
+            openai_items_after_latest_compaction(&window.items),
+        ))
+    };
+    Some(RemoteCompactionWindowState {
+        active: true,
+        effective_input_tokens,
+        compacted: window.latest_compaction_index.is_some(),
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("optional compaction skipped by final admission")]
@@ -75,6 +136,7 @@ pub async fn maybe_compact_openai_provider_window(
                 latest_compaction_index: window.latest_compaction_index,
                 estimated_input_tokens: trigger.estimated_input_tokens,
                 trigger_input_tokens: Some(trigger.trigger_input_tokens),
+                remote_window_effective_tokens: None,
                 encrypted_content_hashes: None,
                 encrypted_content_bytes: None,
                 request_shape_hash: Some(request_shape_hash(request_shape)),
@@ -86,7 +148,9 @@ pub async fn maybe_compact_openai_provider_window(
 
     let input_items = candidate.items.len();
     let request_shape_hash = request_shape_hash(request_shape);
-    if let Some(http_status) = compact_endpoint_unsupported_status(continuation, &compact_url) {
+    if let Some(http_status) =
+        compact_endpoint_unsupported_status(continuation, provider, &compact_url)
+    {
         return Ok(Some(openai_compact_unsupported_diagnostics(
             "skipped_unsupported_endpoint",
             trigger.reason,
@@ -130,6 +194,7 @@ pub async fn maybe_compact_openai_provider_window(
                     latest_compaction_index: candidate.latest_compaction_index,
                     estimated_input_tokens: trigger.estimated_input_tokens,
                     trigger_input_tokens: Some(trigger.trigger_input_tokens),
+                    remote_window_effective_tokens: None,
                     encrypted_content_hashes: None,
                     encrypted_content_bytes: None,
                     request_shape_hash: Some(request_shape_hash),
@@ -138,7 +203,12 @@ pub async fn maybe_compact_openai_provider_window(
                 }));
             }
             if let Some(http_status) = unsupported_compact_endpoint_status(&error) {
-                mark_compact_endpoint_unsupported(continuation, &compact_url, http_status);
+                mark_compact_endpoint_unsupported(
+                    continuation,
+                    provider,
+                    &compact_url,
+                    http_status,
+                );
                 return Ok(Some(openai_compact_unsupported_diagnostics(
                     "unsupported_endpoint",
                     trigger.reason,
@@ -163,6 +233,7 @@ pub async fn maybe_compact_openai_provider_window(
                 latest_compaction_index: candidate.latest_compaction_index,
                 estimated_input_tokens: trigger.estimated_input_tokens,
                 trigger_input_tokens: Some(trigger.trigger_input_tokens),
+                remote_window_effective_tokens: None,
                 encrypted_content_hashes: None,
                 encrypted_content_bytes: None,
                 request_shape_hash: Some(request_shape_hash),
@@ -183,6 +254,7 @@ pub async fn maybe_compact_openai_provider_window(
             latest_compaction_index: candidate.latest_compaction_index,
             estimated_input_tokens: trigger.estimated_input_tokens,
             trigger_input_tokens: Some(trigger.trigger_input_tokens),
+            remote_window_effective_tokens: None,
             encrypted_content_hashes: Some(Vec::new()),
             encrypted_content_bytes: Some(Vec::new()),
             request_shape_hash: Some(request_shape_hash),
@@ -207,6 +279,7 @@ pub async fn maybe_compact_openai_provider_window(
             latest_compaction_index: None,
             estimated_input_tokens: trigger.estimated_input_tokens,
             trigger_input_tokens: Some(trigger.trigger_input_tokens),
+            remote_window_effective_tokens: None,
             encrypted_content_hashes: Some(Vec::new()),
             encrypted_content_bytes: Some(Vec::new()),
             request_shape_hash: Some(request_shape_hash),
@@ -216,7 +289,7 @@ pub async fn maybe_compact_openai_provider_window(
     }
 
     let output_items = compacted.len();
-    let generation = {
+    let (generation, remote_window_effective_tokens) = {
         let mut state = lock_openai_continuation(continuation);
         let current_generation = state.windows.get(scope).map(|current| current.generation);
         if current_generation != Some(window.generation) {
@@ -231,6 +304,7 @@ pub async fn maybe_compact_openai_provider_window(
                 latest_compaction_index,
                 estimated_input_tokens: trigger.estimated_input_tokens,
                 trigger_input_tokens: Some(trigger.trigger_input_tokens),
+                remote_window_effective_tokens: None,
                 encrypted_content_hashes: Some(encrypted_content_hashes),
                 encrypted_content_bytes: Some(encrypted_content_bytes),
                 request_shape_hash: Some(request_shape_hash),
@@ -244,6 +318,10 @@ pub async fn maybe_compact_openai_provider_window(
         let mut items = openai_compacted_replay_items(&compacted).to_vec();
         items.extend_from_slice(candidate.retained_tail);
         let latest_compaction_index = latest_openai_compaction_index(&items);
+        let effective_tokens = estimate_openai_provider_payload_tokens(
+            request_shape,
+            openai_items_after_latest_compaction(&items),
+        );
         let request_shape = request_shape.clone();
         let append_match_items = window.append_match_items.clone();
         state.next_generation = state.next_generation.saturating_add(1);
@@ -261,7 +339,7 @@ pub async fn maybe_compact_openai_provider_window(
                 generation,
             }),
         );
-        generation
+        (generation, Some(effective_tokens))
     };
 
     Ok(Some(ProviderOpenAiRemoteCompactionDiagnostics {
@@ -275,6 +353,7 @@ pub async fn maybe_compact_openai_provider_window(
         latest_compaction_index,
         estimated_input_tokens: trigger.estimated_input_tokens,
         trigger_input_tokens: Some(trigger.trigger_input_tokens),
+        remote_window_effective_tokens,
         encrypted_content_hashes: Some(encrypted_content_hashes),
         encrypted_content_bytes: Some(encrypted_content_bytes),
         request_shape_hash: Some(request_shape_hash),
@@ -337,6 +416,7 @@ pub async fn maybe_compact_openai_request_plan(
                 latest_compaction_index: latest_openai_compaction_index(&compactable_items),
                 estimated_input_tokens: trigger.estimated_input_tokens,
                 trigger_input_tokens: Some(trigger.trigger_input_tokens),
+                remote_window_effective_tokens: None,
                 encrypted_content_hashes: None,
                 encrypted_content_bytes: None,
                 request_shape_hash: Some(request_shape_hash(&plan.request_shape)),
@@ -348,7 +428,9 @@ pub async fn maybe_compact_openai_request_plan(
 
     let input_items = candidate.items.len();
     let request_shape_hash = request_shape_hash(&plan.request_shape);
-    if let Some(http_status) = compact_endpoint_unsupported_status(continuation, &compact_url) {
+    if let Some(http_status) =
+        compact_endpoint_unsupported_status(continuation, provider, &compact_url)
+    {
         return Ok(Some(openai_compact_unsupported_diagnostics(
             "skipped_unsupported_endpoint",
             trigger.reason,
@@ -404,6 +486,7 @@ pub async fn maybe_compact_openai_request_plan(
                     latest_compaction_index: candidate.latest_compaction_index,
                     estimated_input_tokens: trigger.estimated_input_tokens,
                     trigger_input_tokens: Some(trigger.trigger_input_tokens),
+                    remote_window_effective_tokens: None,
                     encrypted_content_hashes: None,
                     encrypted_content_bytes: None,
                     request_shape_hash: Some(request_shape_hash),
@@ -412,7 +495,12 @@ pub async fn maybe_compact_openai_request_plan(
                 }));
             }
             if let Some(http_status) = unsupported_compact_endpoint_status(&error) {
-                mark_compact_endpoint_unsupported(continuation, &compact_url, http_status);
+                mark_compact_endpoint_unsupported(
+                    continuation,
+                    provider,
+                    &compact_url,
+                    http_status,
+                );
                 return Ok(Some(openai_compact_unsupported_diagnostics(
                     "unsupported_endpoint",
                     trigger.reason,
@@ -437,6 +525,7 @@ pub async fn maybe_compact_openai_request_plan(
                 latest_compaction_index: candidate.latest_compaction_index,
                 estimated_input_tokens: trigger.estimated_input_tokens,
                 trigger_input_tokens: Some(trigger.trigger_input_tokens),
+                remote_window_effective_tokens: None,
                 encrypted_content_hashes: None,
                 encrypted_content_bytes: None,
                 request_shape_hash: Some(request_shape_hash),
@@ -457,6 +546,7 @@ pub async fn maybe_compact_openai_request_plan(
             latest_compaction_index: candidate.latest_compaction_index,
             estimated_input_tokens: trigger.estimated_input_tokens,
             trigger_input_tokens: Some(trigger.trigger_input_tokens),
+            remote_window_effective_tokens: None,
             encrypted_content_hashes: Some(Vec::new()),
             encrypted_content_bytes: Some(Vec::new()),
             request_shape_hash: Some(request_shape_hash),
@@ -481,6 +571,7 @@ pub async fn maybe_compact_openai_request_plan(
             latest_compaction_index: None,
             estimated_input_tokens: trigger.estimated_input_tokens,
             trigger_input_tokens: Some(trigger.trigger_input_tokens),
+            remote_window_effective_tokens: None,
             encrypted_content_hashes: Some(Vec::new()),
             encrypted_content_bytes: Some(Vec::new()),
             request_shape_hash: Some(request_shape_hash),
@@ -505,6 +596,7 @@ pub async fn maybe_compact_openai_request_plan(
             latest_compaction_index,
             estimated_input_tokens: trigger.estimated_input_tokens,
             trigger_input_tokens: Some(trigger.trigger_input_tokens),
+            remote_window_effective_tokens: None,
             encrypted_content_hashes: Some(encrypted_content_hashes),
             encrypted_content_bytes: Some(encrypted_content_bytes),
             request_shape_hash: Some(request_shape_hash),
@@ -519,6 +611,10 @@ pub async fn maybe_compact_openai_request_plan(
     let output_items = compacted.len();
     let mut provider_input = openai_compacted_replay_items(&compacted).to_vec();
     provider_input.extend_from_slice(candidate.retained_tail);
+    let remote_window_effective_tokens = Some(estimate_openai_provider_payload_tokens(
+        &plan.request_shape,
+        openai_items_after_latest_compaction(&provider_input),
+    ));
     plan.body["input"] = Value::Array(provider_input.clone());
     if let Some(object) = plan.body.as_object_mut() {
         object.remove("previous_response_id");
@@ -537,6 +633,7 @@ pub async fn maybe_compact_openai_request_plan(
         latest_compaction_index,
         estimated_input_tokens: trigger.estimated_input_tokens,
         trigger_input_tokens: Some(trigger.trigger_input_tokens),
+        remote_window_effective_tokens,
         encrypted_content_hashes: Some(encrypted_content_hashes),
         encrypted_content_bytes: Some(encrypted_content_bytes),
         request_shape_hash: Some(request_shape_hash),
@@ -547,24 +644,40 @@ pub async fn maybe_compact_openai_request_plan(
 
 fn compact_endpoint_unsupported_status(
     continuation: &Arc<Mutex<OpenAiContinuationState>>,
+    provider: &str,
     compact_url: &str,
 ) -> Option<u16> {
-    let state = lock_openai_continuation(continuation);
-    state
+    if let Some(status) = lock_openai_continuation(continuation)
         .unsupported_compact_endpoints
         .get(compact_url)
         .copied()
+    {
+        return Some(status);
+    }
+    let key = OpenAiCompactRouteKey {
+        provider: provider.to_string(),
+        compact_url: compact_url.to_string(),
+    };
+    lock_unsupported_compact_routes().get(&key).copied()
 }
 
 fn mark_compact_endpoint_unsupported(
     continuation: &Arc<Mutex<OpenAiContinuationState>>,
+    provider: &str,
     compact_url: &str,
     http_status: u16,
 ) {
-    let mut state = lock_openai_continuation(continuation);
-    state
-        .unsupported_compact_endpoints
-        .insert(compact_url.to_string(), http_status);
+    {
+        let mut state = lock_openai_continuation(continuation);
+        state
+            .unsupported_compact_endpoints
+            .insert(compact_url.to_string(), http_status);
+    }
+    let key = OpenAiCompactRouteKey {
+        provider: provider.to_string(),
+        compact_url: compact_url.to_string(),
+    };
+    lock_unsupported_compact_routes().insert(key, http_status);
 }
 
 fn unsupported_compact_endpoint_status(error: &anyhow::Error) -> Option<u16> {
@@ -612,6 +725,7 @@ fn openai_compact_unsupported_diagnostics(
         latest_compaction_index,
         estimated_input_tokens,
         trigger_input_tokens,
+        remote_window_effective_tokens: None,
         encrypted_content_hashes: None,
         encrypted_content_bytes: None,
         request_shape_hash,

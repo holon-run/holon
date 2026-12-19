@@ -107,7 +107,7 @@ fn resolves_built_in_policy_from_known_model() {
     );
     assert_eq!(policy.context_window_tokens, Some(272_000));
     assert_eq!(policy.prompt_budget_estimated_tokens, 258_400);
-    assert_eq!(policy.compaction_trigger_estimated_tokens, 232_560);
+    assert_eq!(policy.compaction_trigger_estimated_tokens, 219_640);
     assert_eq!(policy.source, ModelMetadataSource::BuiltInCatalog);
 }
 
@@ -2479,8 +2479,8 @@ fn budget_fallback_is_independent_of_partial_metadata() {
         assert_eq!(policy.context_window_tokens, None);
         assert_eq!(catalog_entry.context_window_tokens, None);
         assert_eq!(policy.prompt_budget_estimated_tokens, 128_000);
-        assert_eq!(policy.compaction_trigger_estimated_tokens, 115_200);
-        assert_eq!(policy.compaction_keep_recent_estimated_tokens, 43_776);
+        assert_eq!(policy.compaction_trigger_estimated_tokens, 108_800);
+        assert_eq!(policy.compaction_keep_recent_estimated_tokens, 41_344);
         assert_eq!(policy.source, expected_source);
         assert_eq!(
             policy
@@ -2640,7 +2640,7 @@ fn budget_fallback_overrides_are_fieldwise_and_do_not_override_known_context() {
         ..ModelRuntimeOverride::default()
     };
     for (window, budget, trigger, origin) in [
-        (Some(8_000), 7_600, 6_840, ModelMetadataOrigin::Derived),
+        (Some(8_000), 7_600, 6_460, ModelMetadataOrigin::Derived),
         (None, 4_000, 3_000, ModelMetadataOrigin::UnknownFallback),
     ] {
         model.context_window_tokens = window;

@@ -181,161 +181,148 @@ logical cycle:
 
 Compacting raw blocks independently would break that meaning.
 
-### 6.1 Checkpoint Round Purpose
+### 6.1 Retirement Of Synchronous Private Checkpoint Rounds & In-Round `<state_anchor>`
 
-A provider round requested by the runtime solely to create a compaction
-checkpoint is still stored as `TranscriptEntry::AssistantRound`, but it must be
-marked with:
+Earlier iterations requested a dedicated synchronous private checkpoint round
+(`round_purpose = "runtime_checkpoint"`, `visibility = "runtime_private"`) at
+every compaction boundary. That extra blocking LLM round is now retired from
+the default compaction path:
 
-```json
-{
-  "round_purpose": "runtime_checkpoint",
-  "visibility": "runtime_private",
-  "checkpoint_request_id": "..."
-}
-```
-
-Ordinary rounds use `round_purpose = "agent_response"`.
-
-This distinction is semantic, not a text heuristic. A runtime checkpoint:
-
-- remains durable transcript and audit evidence;
-- may be replayed to the provider as continuity state;
-- must not become `TurnTerminalRecord.final_text`;
-- must not become `final_text_source_assistant_round_id`;
-- must not be promoted to a brief merely because it contains text;
-- must not contribute text to max-output recovery history.
+- Historical persisted transcripts and audit logs keep wire/schema
+  compatibility for `"runtime_checkpoint"` / `"runtime_private"` entries.
+- Active turns emit zero extra blocking checkpoint LLM rounds and do not use
+  `build_checkpoint_resume_round` or `operator_delivery_pending` follow-up
+  prompting.
+- Instead, when either total context usage or active-tail cumulative tool
+  output enters `[75% of trigger, trigger)` and at least 3 rounds have elapsed
+  since the last notice or extracted `<state_anchor>`, the runtime appends a
+  short ephemeral notice (~45 tokens) at the very tail of the request (outside
+  rolling prompt-cache breakpoints and never persisted into
+  `preserved_follow_ups`), asking the model to open its next reply in the same
+  round with a concise `<= 5`-line `<state_anchor>...</state_anchor>`.
 
 Briefs and assistant rounds remain non-bijective. One turn may produce multiple
 briefs, including WorkItem completion reports, and no rule here introduces a
 single terminal-brief assumption.
 
-Checkpoint generation should best-effort follow the current response language
-contract from the trusted prompt and context. Language mismatch does not block
-checkpoint recording, compaction, or continuation.
+## 7. Bounded Provider Projection (`ActiveCompactionCut`)
 
-## 7. Bounded Provider Projection
+`completed_rounds: Vec<TurnRoundRecord>` stays strictly append-only as the
+canonical in-turn ledger. Rather than rewriting the recap on every round after
+crossing a threshold, `run_agent_loop` maintains an in-memory frozen cursor:
 
-Before every continuation request after round 1, Holon should build a fresh
-provider projection from:
+```rust
+struct ActiveCompactionCut {
+    cut_round: usize,
+    epoch: u64,
+    frozen_recap: String,
+    carried_state_anchor: Option<String>,
+}
+```
+
+Each continuation projection is built from:
 
 1. initial rendered context attachment
-2. one synthetic turn-local recap block for older compacted rounds
-3. an exact recent tail of retained rounds
+2. one byte-frozen deterministic 3-part `frozen_recap` covering `rounds[..cut_round]`
+3. preserved real operator follow-ups from `rounds[..cut_round]`
+4. the uncompressed exact active tail `rounds[cut_round..]`
+5. optional ephemeral runtime tail notices (outside rolling cache breakpoints)
 
 Conceptually:
 
 ```text
 initial context
-+ compacted round recap
-+ recent exact round tail
++ byte-frozen 3-part recap (rounds[..cut_round])
++ preserved operator follow-ups (rounds[..cut_round])
++ active exact tail (rounds[cut_round..], append-only until next trigger)
++ ephemeral tail (dynamic time, optional 75% <state_anchor> notice)
 ```
 
-The recap should be deterministic and runtime-authored, not model-authored.
+Until a watermark trigger is crossed again (or reactive recovery tightens
+`TurnLocalCompactionConstraints`), `frozen_recap` stays 100% byte-identical and
+new rounds purely append to `rounds[cut_round..]`, preserving rolling KV cache
+prefixes across 15–25 rounds per epoch.
 
-The recent tail should stay exact because it is the highest-value region for:
+## 8. Compaction Unit And Dual-Watermark Hysteresis
 
-- immediate follow-up reasoning
-- chained tool use
-- short-term error recovery
-- preserving local coherence
+The compaction unit is one completed round. Advancement uses dual-watermark
+hysteresis across both trigger sources:
 
-## 8. Compaction Unit And Retention Rule
+- **Total context watermark (`prompt_budget_exceeded`)**: default `trigger = 85%`
+  of `prompt_budget_estimated_tokens`, `target = 55%`. When triggered, advance
+  `cut_round` to the smallest `new_cut > old_cut` that brings projected usage to
+  `<= target` (or to the maximum legal cut `rounds.len() - 1`, leaving the last
+  1 exact round, if even that remains above target).
+- **Active-tail tool output watermark (`tool_output_budget_exceeded`)**: counts
+  cumulative tool-result tokens only across the uncompressed tail
+  `rounds[cut_round..]`, using `tool_output_trigger -> tool_output_target`
+  (`55%` of `tool_output_trigger`). When triggered, advance `cut_round` in one
+  step so remaining active-tail tool outputs drop to `<= tool_output_target`.
+- **Reactive recovery constraint alignment**: when pre-stream HTTP 400/413
+  recovery tightens `TurnLocalCompactionConstraints` (`min_compacted_rounds`,
+  `max_exact_tail_rounds`, `round_tool_output_budgets`), `ActiveCompactionCut`
+  monotonically advances to at least the constrained cut lower bound, rebuilds
+  `frozen_recap` once, and increments `epoch` while continuing to enforce
+  `round_tool_output_budgets` on `rounds[cut_round..]`.
 
-The compaction unit should be one completed round.
+## 9. Deterministic 3-Part `frozen_recap`
 
-The retention rule should be:
+Whenever `cut_round` advances from `old_cut` to `new_cut`, the runtime builds
+and freezes one deterministic 3-part recap:
 
-- keep the most recent `N` completed rounds exactly
-- compact older completed rounds into one recap
-- never compact a partially processed current round
-
-Suggested first-pass default:
-
-- keep the most recent 2 completed rounds exactly
-
-Why not keep only 1:
-
-- many coding flows need one round of setup plus one round of verification
-- the most recent tool result often depends on the assistant text from the
-  previous round
-
-Why not keep 5 by default:
-
-- if large command/task previews exist, 5 exact rounds can still be too large
-
-## 9. Deterministic Round Recap
-
-The recap should summarize older rounds using structured runtime evidence.
-
-Each recap line should be derived from:
-
-- assistant text summary
-- tool names
-- tool result `summary_text`
-- stable handles and ids
-- bounded error fields
-
-Suggested recap shape:
-
-```text
-Turn-local recap for rounds 1-6:
-- Round 1: identified daemon startup instability; ran ExecCommand; summary: command exited with status 0
-- Round 2: inspected task state; TaskStatus summary: task task_42 status retrieved
-- Round 3: waited on command task; TaskOutput summary: output retrieved; artifact: /tmp/...
-- Round 4: updated work item; summary: marked verification active
-- Round 5: verification failed; ExecCommand error: execution_root_violation; recovery_hint: omit workdir
-- Round 6: retried verification in active workspace; summary: command exited with status 1
-```
-
-The recap should preserve:
-
-- command/task handles
-- child agent ids
-- work item ids when present
-- `error.kind`
-- `error.message`
-- `error.recovery_hint`
+1. **State continuity anchor**: prefer the last `<state_anchor>...</state_anchor>`
+   tag in `rounds[old_cut..new_cut]` (tags stripped, bounded to `<= 1,200` chars);
+   if absent, fall back to the last 1–2 non-empty `AssistantBlock::Text`
+   segments in `rounds[old_cut..new_cut]` (combined `<= 1,200` chars); if that
+   slice contains only tool calls, carry forward the previous epoch's
+   `carried_state_anchor`.
+2. **Changed files and WorkItem footprint**: deterministic summary over all
+   compacted rounds `rounds[..new_cut]` listing deduplicated file paths modified
+   by successful `ApplyPatch` calls and `WorkItem` mutation tool receipts.
+3. **Reverse-prioritized, forward-rendered round tool receipt stream**:
+   deterministic per-round receipts over `rounds[..new_cut]` that drop the
+   oldest rounds first under tight budgets while preserving `error.recovery_hint`
+   and `output_ref`.
 
 The recap should not preserve:
 
 - full preview bodies already replaced by artifact refs
 - repeated bounded stdout/stderr previews from old rounds
-- verbose assistant narration that no longer affects immediate follow-up
+- verbose assistant narration beyond the bounded continuity anchor
 
-## 10. Trigger And Budget Rule
+## 10. Trigger, Calibration, And OpenAI Remote Compaction Mutual Exclusion
 
-Turn-local compaction should be budget-driven, not round-count-driven alone.
+Turn-local compaction is budget-driven with hysteresis and epoch-scoped
+calibration:
 
-Before every continuation request after round 1, the runtime should:
-
-1. build the current projected conversation
-2. estimate tokens for the continuation request
-3. compare against a soft limit
-4. compact older retained rounds until the request falls below target
-
-Suggested controls:
-
-- `turn_local_compaction_soft_limit_estimated_tokens`
-- `turn_local_compaction_target_estimated_tokens`
-- `turn_local_keep_recent_rounds`
-
-The relationship should be:
-
-- if estimated continuation size is below soft limit, do nothing
-- if above soft limit, compact until below target
-
-This avoids compacting on every round while still acting before provider hard
-failure.
-
-For the current request, a comparable earlier success in the same turn can
-calibrate the projection: start with its actual input usage (including cached
-input once) and apply the estimated net change in input. The original projection
-estimate remains a floor. A route, template, or representation change, or
-missing comparable usage, invalidates the sample. With no sample and no known
-tokenizer, use a 30% rounded-up margin on text only, not on tool schemas or image
-reserves. The soft trigger does not move and does not forecast later rounds.
-The provider still applies its independent send-time hard limit.
+- `InputBudgetSample` stores `compaction_epoch: u64` (`0` when uncompacted,
+  `cut.epoch` after advancing `ActiveCompactionCut`). `for_request` validates
+  `self.compaction_epoch == current_epoch`.
+- On the boundary round where `cut_round` advances, the old epoch's sample does
+  not match (falling back to the `+30%` text margin for that single request).
+  Once that round succeeds, the response's actual normalized input tokens
+  immediately anchor a new sample for `cut.epoch`, restoring
+  `"previous_actual_input"` delta calibration for all subsequent append-only
+  rounds in the epoch.
+- **OpenAI `/responses/compact` coordination**:
+  - Anthropic `clear_tool_uses_20250919` remains off by default.
+  - When an OpenAI Responses route returns HTTP `404` (excluding
+    `non_persisted_item_id`) or `501` (or `405`/`410`) from `/responses/compact`,
+    the provider records a process-wide in-memory negative cache keyed by
+    `(provider, compact_url)` so later rounds and later turns skip remote
+    compaction and use standard local `85% -> 55%` `ActiveCompactionCut`.
+  - On supported, non-negatively-cached OpenAI Responses routes with an active
+    `OpenAiProviderWindow`, remote compaction triggers at `80%`, the local
+    75% `<state_anchor>` notice and active-tail tool-output trigger are
+    disabled, and the local hard floor is raised to `92%`. Remote compaction
+    reports `remote_window_effective_tokens` back to the turn loop; while
+    effective remote input remains `< 92%`, local compaction never rewrites
+    `conversation` (preserving strict append-only continuation). Only on remote
+    failure, 404/501 negative caching, cross-lineage fallback, or post-remote
+    usage still `>= 92%` does local `ActiveCompactionCut` advance and explicitly
+    reset `OpenAiContinuationState`.
+- Extreme last-round degradation may trim only `AssistantBlock::Text` and must
+  never raw-truncate `ToolResultBlock` JSON payloads.
 
 ## 11. Command-Family Specific Rule
 

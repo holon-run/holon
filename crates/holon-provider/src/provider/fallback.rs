@@ -17,11 +17,11 @@ use super::{
         PROVIDER_RATE_LIMIT_MAX_RETRIES,
     },
     transports::is_dispatch_guard_rejected,
-    AgentProvider, ContextRetryPreview, ConversationMessage, PromptContentBlock,
-    ProviderAttemptOutcome, ProviderAttemptRecord, ProviderAttemptTimeline,
+    AgentProvider, ContextRetryPreview, ContinuationScopeId, ConversationMessage,
+    PromptContentBlock, ProviderAttemptOutcome, ProviderAttemptRecord, ProviderAttemptTimeline,
     ProviderBuiltinWebSearchCapability, ProviderContextManagementPolicy,
     ProviderGenerateImageRequest, ProviderGenerateImageResponse, ProviderNativeWebSearchRequest,
-    ProviderTurnRequest, ProviderTurnResponse,
+    ProviderTurnRequest, ProviderTurnResponse, RemoteCompactionWindowState,
 };
 use crate::config::ModelRouteRef;
 use holon_domain::PromptStability;
@@ -572,6 +572,22 @@ impl AgentProvider for FallbackProvider {
             }
         }
         Some(first)
+    }
+
+    fn remote_compaction_window_state(
+        &self,
+        scope: &ContinuationScopeId,
+    ) -> Option<RemoteCompactionWindowState> {
+        self.candidates
+            .first()?
+            .provider
+            .remote_compaction_window_state(scope)
+    }
+
+    fn reset_remote_continuation_state(&self, scope: &ContinuationScopeId) {
+        for candidate in &self.candidates {
+            candidate.provider.reset_remote_continuation_state(scope);
+        }
     }
 }
 

@@ -4,7 +4,6 @@
 //! Public entrypoints are [`RuntimeHandle::run_agent_loop`] and
 //! [`RuntimeHandle::persist_turn_aborted_record`].
 
-mod checkpoint;
 mod completion;
 mod context_management;
 mod execution;
@@ -32,8 +31,14 @@ use crate::types::{
 
 use super::{message_dispatch::message_text, RuntimeHandle};
 
-use checkpoint::turn_optional_id_matches;
 use holon_context::turn_local_projection::TurnRoundRecord;
+
+fn turn_optional_id_matches(candidate: Option<&str>, turn_id: &str) -> bool {
+    candidate.is_some_and(|candidate| {
+        let candidate = candidate.trim();
+        !candidate.is_empty() && candidate == turn_id
+    })
+}
 #[cfg(test)]
 pub(super) use holon_context::turn_local_projection::{
     estimate_tool_specs_tokens, CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS,
@@ -144,7 +149,7 @@ const MAX_OUTPUT_RECOVERY_ATTEMPTS: usize = 2;
 const ROUND_TEXT_PREVIEW_LIMIT: usize = 600;
 const OPERATOR_INTERJECTION_HEADER: &str =
     "[Operator message received while this turn was in progress]";
-pub(super) use holon_context::checkpoint_prompts::{truncate_preview, CHECKPOINT_RESUME_PROMPT};
+pub(super) use holon_context::checkpoint_prompts::truncate_preview;
 
 fn render_metadata_value<T: Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {

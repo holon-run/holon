@@ -131,8 +131,8 @@ fn app_config_budget_defaults_match_context_and_catalog_defaults() {
     );
     assert_eq!(policy.context_window_tokens, None);
     assert_eq!(policy.prompt_budget_estimated_tokens, 128_000);
-    assert_eq!(policy.compaction_trigger_estimated_tokens, 115_200);
-    assert_eq!(policy.compaction_keep_recent_estimated_tokens, 43_776);
+    assert_eq!(policy.compaction_trigger_estimated_tokens, 108_800);
+    assert_eq!(policy.compaction_keep_recent_estimated_tokens, 41_344);
 }
 
 #[test]
@@ -148,16 +148,16 @@ fn app_config_budget_environment_is_explicit_snapshotted_and_not_persisted() {
     let home = tempdir().unwrap();
     let config = AppConfig::load_with_home(Some(home.path().into())).unwrap();
     assert_eq!(config.prompt_budget_estimated_tokens, 128_000);
-    assert_eq!(config.compaction_trigger_estimated_tokens, 115_200);
-    assert_eq!(config.compaction_keep_recent_estimated_tokens, 43_776);
+    assert_eq!(config.compaction_trigger_estimated_tokens, 108_800);
+    assert_eq!(config.compaction_keep_recent_estimated_tokens, 41_344);
     env.set_var("HOLON_PROMPT_BUDGET_ESTIMATED_TOKENS", "512");
 
     for config in [config.clone(), config.reload_runtime_config().unwrap()] {
         let catalog = RuntimeModelCatalog::from_config(&config);
         let policy = catalog.resolved_model_policy(&ContextConfig::default(), None);
         assert_eq!(policy.prompt_budget_estimated_tokens, 128_000);
-        assert_eq!(policy.compaction_trigger_estimated_tokens, 115_200);
-        assert_eq!(policy.compaction_keep_recent_estimated_tokens, 43_776);
+        assert_eq!(policy.compaction_trigger_estimated_tokens, 108_800);
+        assert_eq!(policy.compaction_keep_recent_estimated_tokens, 41_344);
         assert_eq!(
             policy
                 .evidence
@@ -201,8 +201,8 @@ fn app_config_explicit_small_budget_derives_compression_and_preserves_overrides(
     env.unset_var("HOLON_COMPACTION_TRIGGER_ESTIMATED_TOKENS");
     env.unset_var("HOLON_COMPACTION_KEEP_RECENT_ESTIMATED_TOKENS");
     let config = AppConfig::load_with_home(Some(home.path().into())).unwrap();
-    assert_eq!(config.compaction_trigger_estimated_tokens, 900);
-    assert_eq!(config.compaction_keep_recent_estimated_tokens, 342);
+    assert_eq!(config.compaction_trigger_estimated_tokens, 850);
+    assert_eq!(config.compaction_keep_recent_estimated_tokens, 323);
 }
 
 use std::collections::{BTreeMap, HashMap};

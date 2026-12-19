@@ -8,7 +8,6 @@ fn actual_input_can_cross_the_unchanged_soft_trigger() {
         fixture_round(2, &r#"{"type":"result","status":"ready"}"#.repeat(900)),
         fixture_round(3, &"最近的必要信息".repeat(120)),
     ];
-    let anchor = TurnLocalCheckpointAnchor::default();
     let mut previous = vec![ConversationMessage::UserBlocks(
         frame.context_blocks.clone(),
     )];
@@ -20,15 +19,13 @@ fn actual_input_can_cross_the_unchanged_soft_trigger() {
             &frame,
             &rounds,
             &[],
-            Some(&anchor),
-            Some("req-calibration".into()),
             131_072,
             100_000,
             10_000,
             2_500,
             None,
             None,
-            |estimate, compacted| estimate.estimate(sample.filter(|_| !compacted)).0,
+            |estimate, epoch| estimate.estimate(sample.filter(|_| epoch == 0)).0,
         );
         let TurnLocalProjectionOutcome::Projection(projection) = result else {
             panic!("minimum projection should fit");
@@ -173,8 +170,6 @@ fn build_turn_local_projection_exact_projection_meets_effective_budget() {
         &prompt_frame,
         &rounds,
         &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
         exact_estimated_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS,
         120,
     );
@@ -231,8 +226,6 @@ fn build_turn_local_projection_minimum_projection_can_hit_exact_budget() {
         &prompt_frame,
         &rounds,
         &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
         minimum_projection_estimated_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS,
         120,
     );
@@ -289,8 +282,6 @@ fn build_turn_local_projection_compacts_at_trigger_before_hard_budget() {
         &prompt_frame,
         &rounds,
         &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-trigger".into()),
         hard_budget,
         trigger_budget,
         100,
@@ -335,8 +326,6 @@ fn build_turn_local_projection_reports_zero_trigger_budget_fallback() {
         &prompt_frame,
         &rounds,
         &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-trigger-fallback".into()),
         4_000,
         CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS,
         100,
@@ -366,7 +355,7 @@ fn build_turn_local_projection_zero_recap_budget_keeps_exact_tail() {
     let mut exact_tail_conversation = vec![ConversationMessage::UserBlocks(
         prompt_frame.context_blocks.clone(),
     )];
-    exact_tail_conversation.extend(exact_round_messages(&rounds[1]));
+    exact_tail_conversation.extend(preserved_follow_up_messages(&rounds[..2]));
     exact_tail_conversation.extend(exact_round_messages(&rounds[2]));
     let exact_tail_projection_tokens =
         estimate_projection_tokens(&prompt_frame, &exact_tail_conversation);
@@ -375,8 +364,6 @@ fn build_turn_local_projection_zero_recap_budget_keeps_exact_tail() {
         &prompt_frame,
         &rounds,
         &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
         exact_tail_projection_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS,
         120,
     );
@@ -388,7 +375,7 @@ fn build_turn_local_projection_zero_recap_budget_keeps_exact_tail() {
         .compaction
         .as_ref()
         .expect("expected compaction stats");
-    assert_eq!(compaction.exact_tail_rounds, 2);
+    assert_eq!(compaction.exact_tail_rounds, 1);
     assert_eq!(
         compaction.compacted_rounds + compaction.exact_tail_rounds,
         rounds.len()
@@ -407,27 +394,21 @@ fn build_turn_local_projection_minimum_projection_falls_off_by_one_on_tight_budg
     let rounds = vec![
         fixture_round_with_follow_up(1, &"alpha ".repeat(240), "continue"),
         fixture_round_with_follow_up(2, &"beta ".repeat(200), "continue"),
-        fixture_round_with_follow_up(3, &"gamma ".repeat(120), "continue"),
+        fixture_round_with_follow_up(3, &"gamma ".repeat(20), "continue"),
     ];
     let prompt_frame = fixture_prompt_frame();
     let mut minimum_viable_conversation = vec![ConversationMessage::UserBlocks(
         prompt_frame.context_blocks.clone(),
     )];
+    minimum_viable_conversation.extend(preserved_follow_up_messages(&rounds[..2]));
     minimum_viable_conversation.extend(exact_round_messages(&rounds[2]));
     let minimum_projection_estimated_tokens =
         estimate_projection_tokens(&prompt_frame, &minimum_viable_conversation);
     let optimal_prompt_budget =
         minimum_projection_estimated_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
 
-    let tight_projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
-        optimal_prompt_budget - 1,
-        120,
-    );
+    let tight_projection =
+        build_turn_local_projection(&prompt_frame, &rounds, &[], optimal_prompt_budget - 1, 120);
 
     match tight_projection {
         TurnLocalProjectionOutcome::BaselineOverBudget(diagnostics) => {
@@ -460,15 +441,8 @@ fn build_turn_local_projection_tool_overhead_can_flip_baseline_fit_boundary() {
     let prompt_budget =
         exact_projection_estimated_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
 
-    let projection_without_tools = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
-        prompt_budget,
-        120,
-    );
+    let projection_without_tools =
+        build_turn_local_projection(&prompt_frame, &rounds, &[], prompt_budget, 120);
 
     assert!(matches!(
         projection_without_tools,
@@ -480,15 +454,8 @@ fn build_turn_local_projection_tool_overhead_can_flip_baseline_fit_boundary() {
         fixture_tool_spec("tool-b", 2_000),
         fixture_tool_spec("tool-c", 2_000),
     ];
-    let projection_with_tools = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &heavy_tools,
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
-        prompt_budget,
-        120,
-    );
+    let projection_with_tools =
+        build_turn_local_projection(&prompt_frame, &rounds, &heavy_tools, prompt_budget, 120);
 
     assert!(matches!(
         projection_with_tools,
@@ -526,15 +493,8 @@ fn build_turn_local_projection_tool_overhead_preserves_exact_tail() {
         + tool_overhead_estimated_tokens
         + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
 
-    let projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &heavy_tools,
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
-        prompt_budget,
-        120,
-    );
+    let projection =
+        build_turn_local_projection(&prompt_frame, &rounds, &heavy_tools, prompt_budget, 120);
 
     let TurnLocalProjectionOutcome::Projection(projection) = projection else {
         panic!("expected projection outcome");
@@ -557,186 +517,6 @@ fn build_turn_local_projection_tool_overhead_preserves_exact_tail() {
         2,
         "prefix and exact-tail follow-ups must all remain"
     );
-}
-
-#[test]
-fn build_turn_local_projection_checkpoint_overhead_drives_fallback_boundary() {
-    let rounds = vec![
-        fixture_round(1, &"huge ".repeat(2_000)),
-        fixture_round(2, &"compact ".repeat(20)),
-        fixture_round(3, &"compact ".repeat(20)),
-    ];
-    let prompt_frame = fixture_prompt_frame();
-    let checkpoint_prompt_tokens =
-        estimate_text_tokens(COMPACTION_BOUNDARY_FULL_PROGRESS_CHECKPOINT_PROMPT);
-    let mut exact_tail_single_round_conversation = vec![ConversationMessage::UserBlocks(
-        prompt_frame.context_blocks.clone(),
-    )];
-    exact_tail_single_round_conversation.extend(exact_round_messages(&rounds[2]));
-    let mut exact_tail_conversation = vec![ConversationMessage::UserBlocks(
-        prompt_frame.context_blocks.clone(),
-    )];
-    exact_tail_conversation.extend(exact_round_messages(&rounds[1]));
-    exact_tail_conversation.extend(exact_round_messages(&rounds[2]));
-    let checkpointed_tail_projection_tokens =
-        estimate_projection_tokens(&prompt_frame, &exact_tail_conversation)
-            + checkpoint_prompt_tokens;
-    let minimum_projection_tokens =
-        estimate_projection_tokens(&prompt_frame, &exact_tail_single_round_conversation);
-    let minimum_prompt_budget =
-        minimum_projection_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
-    let tight_prompt_budget =
-        checkpointed_tail_projection_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS - 1;
-    let relaxed_prompt_budget =
-        checkpointed_tail_projection_tokens + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
-
-    assert!(minimum_prompt_budget < tight_prompt_budget);
-    assert!(relaxed_prompt_budget > tight_prompt_budget);
-
-    let minimum_projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-min".into()),
-        minimum_prompt_budget,
-        120,
-    );
-    let TurnLocalProjectionOutcome::Projection(minimum_projection) = minimum_projection else {
-        panic!("expected minimum baseline projection");
-    };
-    assert!(minimum_projection.compaction.is_some());
-    assert!(
-        minimum_projection
-            .compaction
-            .as_ref()
-            .expect("minimum compaction")
-            .strict_fallback_applied
-    );
-
-    let strict_projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
-        tight_prompt_budget,
-        120,
-    );
-    let TurnLocalProjectionOutcome::Projection(strict_projection) = strict_projection else {
-        panic!("expected projection outcome");
-    };
-    let strict_compaction = strict_projection
-        .compaction
-        .as_ref()
-        .expect("strict projection compaction");
-    assert_eq!(
-        strict_projection
-            .compaction
-            .as_ref()
-            .expect("compaction stats")
-            .exact_tail_rounds,
-        1
-    );
-    assert!(strict_compaction.strict_fallback_applied);
-
-    let relaxed_projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-2".into()),
-        relaxed_prompt_budget,
-        120,
-    );
-    let TurnLocalProjectionOutcome::Projection(relaxed_projection) = relaxed_projection else {
-        panic!("expected projection outcome");
-    };
-    let relaxed_compaction = relaxed_projection
-        .compaction
-        .as_ref()
-        .expect("compaction stats");
-    assert!(!relaxed_compaction.strict_fallback_applied);
-    assert!(relaxed_compaction.exact_tail_rounds >= strict_compaction.exact_tail_rounds);
-}
-
-#[test]
-fn build_turn_local_projection_checkpoint_mode_overhead_boundary() {
-    let rounds = vec![
-        fixture_round(1, &"alpha ".repeat(140)),
-        fixture_round(2, &"beta ".repeat(140)),
-        fixture_round(3, &"gamma ".repeat(140)),
-        fixture_round(4, &"delta ".repeat(140)),
-    ];
-    let prompt_frame = fixture_prompt_frame();
-    let full_state = TurnLocalCheckpointAnchor::default();
-    let delta_state = checkpoint_state_with_latest("checkpoint baseline", 2, 0);
-
-    let baseline_budget = 1_200;
-    let full_projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &full_state,
-        Some("req-full".into()),
-        baseline_budget,
-        120,
-    );
-    let delta_projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &delta_state,
-        Some("req-delta".into()),
-        baseline_budget,
-        120,
-    );
-
-    match full_projection {
-        TurnLocalProjectionOutcome::Projection(full) => {
-            if let Some(full_compaction) = full.compaction.as_ref() {
-                assert_eq!(
-                    full_compaction.compacted_rounds + full_compaction.exact_tail_rounds,
-                    rounds.len()
-                );
-                assert!(!full_compaction.strict_fallback_applied);
-                assert_eq!(
-                    full_compaction.checkpoint_mode,
-                    Some(TurnLocalCheckpointMode::Full)
-                );
-                assert_eq!(
-                    full_compaction.checkpoint_request_id.as_deref(),
-                    Some("req-full")
-                );
-            }
-        }
-        TurnLocalProjectionOutcome::BaselineOverBudget(diagnostics) => {
-            assert!(
-                diagnostics.minimum_projection_estimated_tokens
-                    > diagnostics.effective_budget_estimated_tokens,
-                "expected full checkpoint mode to fail because minimum projection does not fit"
-            );
-        }
-    }
-
-    let TurnLocalProjectionOutcome::Projection(delta) = delta_projection else {
-        panic!("expected projection under existing delta checkpoint state");
-    };
-    if let Some(delta_compaction) = delta.compaction.as_ref() {
-        assert_eq!(
-            delta_compaction.compacted_rounds + delta_compaction.exact_tail_rounds,
-            rounds.len()
-        );
-        assert!(!delta_compaction.strict_fallback_applied);
-        assert_eq!(
-            delta_compaction.checkpoint_mode,
-            Some(TurnLocalCheckpointMode::Delta)
-        );
-        assert_eq!(
-            delta_compaction.checkpoint_request_id.as_deref(),
-            Some("req-delta")
-        );
-    }
 }
 
 #[test]
@@ -769,15 +549,8 @@ fn build_turn_local_projection_reports_baseline_over_budget_when_min_tail_or_deg
             None,
         ),
     ] {
-        let projection = build_turn_local_projection(
-            &prompt_frame,
-            &rounds,
-            &[],
-            &TurnLocalCheckpointAnchor::default(),
-            Some("req-1".into()),
-            prompt_budget,
-            120,
-        );
+        let projection =
+            build_turn_local_projection(&prompt_frame, &rounds, &[], prompt_budget, 120);
         match projection {
             TurnLocalProjectionOutcome::BaselineOverBudget(diagnostics) => {
                 assert!(
@@ -882,8 +655,6 @@ fn strict_minimum_projection_keeps_prefix_followups_with_tight_trigger_budget() 
         &prompt_frame(),
         &rounds,
         &[],
-        &TurnLocalCheckpointAnchor::default(),
-        None,
         request_budget,
         600,
         1,
@@ -896,7 +667,6 @@ fn strict_minimum_projection_keeps_prefix_followups_with_tight_trigger_budget() 
     user_text_position(&projection.conversation, &follow_up);
     let stats = projection.compaction.as_ref().unwrap();
     assert_eq!(stats.compacted_rounds, 1);
-    assert!(stats.checkpoint_mode.is_none());
     assert!(
         stats.projected_estimated_tokens
             <= request_budget - CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS

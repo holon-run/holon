@@ -122,11 +122,11 @@ use responses::{
 };
 use responses::{
     maybe_compact_openai_provider_window, maybe_compact_openai_request_plan,
-    parse_native_web_search_output, plan_openai_responses_request,
-    retry_openai_responses_with_lossless_replay, send_native_web_search_request,
-    send_native_web_search_streaming_request, send_openai_responses_request,
-    send_openai_responses_streaming_request, send_openai_responses_streaming_request_ref,
-    update_openai_continuation,
+    openai_window_remote_compaction_state, parse_native_web_search_output,
+    plan_openai_responses_request, retry_openai_responses_with_lossless_replay,
+    send_native_web_search_request, send_native_web_search_streaming_request,
+    send_openai_responses_request, send_openai_responses_streaming_request,
+    send_openai_responses_streaming_request_ref, update_openai_continuation,
 };
 
 use http::{
@@ -653,6 +653,28 @@ impl AgentProvider for OpenAiProvider {
         self.quota_identity.clone()
     }
 
+    fn remote_compaction_window_state(
+        &self,
+        scope: &ContinuationScopeId,
+    ) -> Option<crate::provider::RemoteCompactionWindowState> {
+        if self.endpoint_contract.remote_compaction
+            != OpenAiResponsesRemoteCompactionContract::Supported
+        {
+            return None;
+        }
+        openai_window_remote_compaction_state(
+            &self.continuation,
+            scope,
+            &self.route_provider,
+            &openai_responses_compact_url(&self.base_url),
+            self.compaction_policy,
+        )
+    }
+
+    fn reset_remote_continuation_state(&self, scope: &ContinuationScopeId) {
+        invalidate_openai_continuation(&self.continuation, Some(scope));
+    }
+
     fn preview_context_retry(
         &self,
         previous: &ProviderTurnRequest,
@@ -862,6 +884,23 @@ impl AgentProvider for OpenAiProvider {
                 final_replay_loss_reason,
                 &parsed,
             )?;
+            if let Some(remote_compaction) = sent_diagnostics.openai_remote_compaction.as_mut() {
+                if remote_compaction.status == "compacted" {
+                    let observed = parsed
+                        .response
+                        .normalized_token_usage
+                        .as_ref()
+                        .map(|usage| usage.prompt_total())
+                        .filter(|tokens| *tokens > 0)
+                        .or_else(|| {
+                            (parsed.response.input_tokens > 0)
+                                .then_some(parsed.response.input_tokens)
+                        });
+                    if let Some(tokens) = observed {
+                        remote_compaction.remote_window_effective_tokens = Some(tokens);
+                    }
+                }
+            }
             if self.endpoint_contract.remote_compaction
                 == OpenAiResponsesRemoteCompactionContract::Supported
                 && sent_diagnostics.openai_remote_compaction.is_none()
@@ -1190,6 +1229,23 @@ impl AgentProvider for OpenAiCodexProvider {
         Some(self.quota_identity.clone())
     }
 
+    fn remote_compaction_window_state(
+        &self,
+        scope: &ContinuationScopeId,
+    ) -> Option<crate::provider::RemoteCompactionWindowState> {
+        openai_window_remote_compaction_state(
+            &self.continuation,
+            scope,
+            "openai-codex",
+            &openai_codex_responses_compact_url(&self.base_url),
+            self.compaction_policy,
+        )
+    }
+
+    fn reset_remote_continuation_state(&self, scope: &ContinuationScopeId) {
+        invalidate_openai_continuation(&self.continuation, Some(scope));
+    }
+
     fn preview_context_retry(
         &self,
         previous: &ProviderTurnRequest,
@@ -1370,6 +1426,22 @@ impl AgentProvider for OpenAiCodexProvider {
             plan.replay_loss_reason,
             &parsed,
         )?;
+        if let Some(remote_compaction) = sent_diagnostics.openai_remote_compaction.as_mut() {
+            if remote_compaction.status == "compacted" {
+                let observed = parsed
+                    .response
+                    .normalized_token_usage
+                    .as_ref()
+                    .map(|usage| usage.prompt_total())
+                    .filter(|tokens| *tokens > 0)
+                    .or_else(|| {
+                        (parsed.response.input_tokens > 0).then_some(parsed.response.input_tokens)
+                    });
+                if let Some(tokens) = observed {
+                    remote_compaction.remote_window_effective_tokens = Some(tokens);
+                }
+            }
+        }
         if sent_diagnostics.openai_remote_compaction.is_none() {
             sent_diagnostics.openai_remote_compaction = maybe_compact_openai_provider_window(
                 &self.continuation,

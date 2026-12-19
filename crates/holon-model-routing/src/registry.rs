@@ -84,8 +84,12 @@ fn build_ai_evaluation_model_provider(
 }
 
 fn openai_compaction_policy(route: &ResolvedModelRoute) -> OpenAiCompactionPolicy {
+    let remote_trigger = holon_domain::default_openai_remote_compaction_trigger_estimated_tokens(
+        route.policy.prompt_budget_estimated_tokens,
+    )
+    .min(route.policy.compaction_trigger_estimated_tokens);
     OpenAiCompactionPolicy {
-        trigger_input_tokens: route.policy.compaction_trigger_estimated_tokens as u64,
+        trigger_input_tokens: remote_trigger as u64,
     }
 }
 

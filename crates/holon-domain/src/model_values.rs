@@ -1022,7 +1022,17 @@ pub const DEFAULT_TOOL_OUTPUT_TRUNCATION_ESTIMATED_TOKENS: usize = 2_500;
 pub const DEFAULT_PROMPT_BUDGET_ESTIMATED_TOKENS: usize = 128_000;
 
 pub fn default_compaction_trigger_estimated_tokens(prompt_budget: usize) -> usize {
-    prompt_budget.saturating_mul(90) / 100
+    prompt_budget.saturating_mul(85) / 100
+}
+
+pub fn default_openai_remote_compaction_trigger_estimated_tokens(prompt_budget: usize) -> usize {
+    prompt_budget.saturating_mul(80) / 100
+}
+
+pub fn default_openai_remote_local_fallback_trigger_estimated_tokens(
+    prompt_budget: usize,
+) -> usize {
+    prompt_budget.saturating_mul(92) / 100
 }
 
 pub fn default_compaction_keep_recent_estimated_tokens(trigger_budget: usize) -> usize {

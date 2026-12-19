@@ -3,18 +3,14 @@ use crate::tool::{
     spec::{ToolResultEnvelope, ToolResultStatus},
     ToolCall, ToolError,
 };
-use crate::types::{
-    AuthorityClass, MessageBody, MessageKind, MessageOrigin, Priority, TurnTerminalCheckpointRecord,
-};
+use crate::types::{AuthorityClass, MessageBody, MessageKind, MessageOrigin, Priority};
 use chrono::Utc;
 
-use super::checkpoint::*;
 use super::completion::*;
 use super::context_management::*;
 use super::execution::*;
 use super::provider_attempt::*;
 use super::*;
-use holon_context::turn_local_projection::TurnLocalCheckpointMode;
 
 #[test]
 fn started_turn_uses_the_original_runtime_clock_sample() {
@@ -685,114 +681,6 @@ fn provider_recovery_delay_is_bounded_exponential_and_lineage_seeded() {
         first,
         provider_recovery_delay_ms(0, "lineage-a:model"),
         "the same lineage must retain deterministic jitter"
-    );
-}
-
-#[test]
-fn checkpoint_state_resumes_only_from_structured_terminal_checkpoint() {
-    let structured_terminal = TurnTerminalRecord {
-        turn_id: "test-turn".into(),
-        turn_index: 7,
-        kind: TurnTerminalKind::Completed,
-        reason: None,
-        last_assistant_message: Some("ordinary final text without checkpoint keywords".into()),
-        no_brief_reason: None,
-        checkpoint: Some(TurnTerminalCheckpointRecord {
-            request_id: "checkpoint-7".into(),
-            requested_at_round: 3,
-            response_round: Some(4),
-            source_turn_index: Some(7),
-            text: "结构化 checkpoint：继续修复 issue。".into(),
-            checkpoint_anchor_generation: 2,
-            current_anchor_generation: 5,
-        }),
-        completed_at: chrono::Utc::now(),
-        duration_ms: 10,
-    };
-
-    let state = checkpoint_state_from_last_terminal(Some(&structured_terminal));
-    assert!(!state.operator_delivery_pending(), "case=structured");
-    let latest = state
-        .latest
-        .expect("case=structured: checkpoint should seed latest state");
-    assert_eq!(latest.request_id, "checkpoint-7", "case=structured");
-    assert_eq!(latest.requested_at_round, 3, "case=structured");
-    assert_eq!(latest.response_round, None, "case=structured");
-    assert_eq!(latest.source_turn_index, Some(7), "case=structured");
-    assert_eq!(latest.anchor_generation, 2, "case=structured");
-    assert_eq!(state.anchor_generation, 5, "case=structured");
-    assert!(latest.text.contains("结构化 checkpoint"), "case=structured");
-
-    let unstructured_terminal = TurnTerminalRecord {
-        last_assistant_message: Some(
-            "Progress checkpoint:\n\n- current user goal: fix issue\n- next goal-aligned action: apply patch"
-                .into(),
-        ),
-        checkpoint: None,
-        ..structured_terminal
-    };
-    assert!(
-        checkpoint_state_from_last_terminal(Some(&unstructured_terminal))
-            .latest
-            .is_none(),
-        "case=unstructured_text_ignored"
-    );
-}
-
-fn checkpoint_state_with_latest(
-    text: &str,
-    response_round: usize,
-    anchor_generation: u64,
-) -> TurnLocalCheckpointState {
-    let mut state = TurnLocalCheckpointState::default();
-    state.latest = Some(TurnLocalCheckpointRecord {
-        request_id: format!("req-{response_round}"),
-        requested_at_round: response_round,
-        response_round: Some(response_round),
-        source_turn_index: None,
-        mode: TurnLocalCheckpointMode::Full,
-        text: text.to_string(),
-        anchor_generation,
-    });
-    state.anchor_generation = anchor_generation;
-    state
-}
-
-#[test]
-fn terminal_checkpoint_from_state_preserves_anchor_generations_and_source_turn() {
-    let mut state = checkpoint_state_with_latest("结构化 checkpoint", 4, 2);
-    state.anchor_generation = 5;
-    let checkpoint = terminal_checkpoint_from_state(&state, 9).expect("case=fallback_turn_index");
-    assert_eq!(checkpoint.request_id, "req-4", "case=fallback_turn_index");
-    assert_eq!(
-        checkpoint.response_round,
-        Some(4),
-        "case=fallback_turn_index"
-    );
-    assert_eq!(
-        checkpoint.source_turn_index,
-        Some(9),
-        "case=fallback_turn_index"
-    );
-    assert_eq!(
-        checkpoint.text, "结构化 checkpoint",
-        "case=fallback_turn_index"
-    );
-    assert_eq!(
-        checkpoint.checkpoint_anchor_generation, 2,
-        "case=fallback_turn_index"
-    );
-    assert_eq!(
-        checkpoint.current_anchor_generation, 5,
-        "case=fallback_turn_index"
-    );
-
-    state.latest.as_mut().unwrap().source_turn_index = Some(7);
-    let preserved = terminal_checkpoint_from_state(&state, 9).expect("case=existing_source_turn");
-    assert_eq!(
-        preserved.source_turn_index,
-        Some(7),
-        "case=existing_source_turn"
     );
 }
 
