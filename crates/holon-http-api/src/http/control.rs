@@ -2407,17 +2407,33 @@ fn operator_principal(admission: super::ControlAdmission) -> String {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RetryQuarantineRequest {
+    #[serde(default)]
+    expected_incarnation: Option<u64>,
+}
+
 /// Retry one agent without bypassing the constructor or evidence validation.
+/// Accepts an optional JSON body `{"expected_incarnation": <u64>}` to pin
+/// the target incarnation explicitly (#5593).
 pub async fn retry_constructor_quarantine(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     declared_control_caller(&headers)?;
+    let expected_incarnation = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        serde_json::from_slice::<Option<RetryQuarantineRequest>>(&body)
+            .map_err(|err| bad_request(format!("invalid quarantine retry request body: {err}")))?
+            .and_then(|request| request.expected_incarnation)
+    };
     let incarnation = state
         .host
-        .retry_constructor_quarantine(&agent_id)
+        .retry_quarantine_for_incarnation(&agent_id, expected_incarnation)
         .await
         .map_err(agent_access_error)?;
     Ok(Json(serde_json::json!({

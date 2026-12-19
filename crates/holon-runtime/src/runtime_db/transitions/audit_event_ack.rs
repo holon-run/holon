@@ -42,6 +42,11 @@ impl AuditEventAck {
         self.1 = record;
     }
 
+    #[cfg(any(test, feature = "http-test-support"))]
+    pub(crate) fn clear_current_record_for_test(&mut self) {
+        self.1 = None;
+    }
+
     pub(crate) fn new(event: AuditEvent) -> Result<Self> {
         Ok(Self(Arc::new(AuditEventMaterial { event }), None))
     }

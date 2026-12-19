@@ -357,13 +357,38 @@ async fn post_commit_startup_quarantine_http_returns_503_preserves_auth_and_reco
         }])
     );
 
-    // Clear fault and invoke explicit quarantine retry endpoint -> recovers cleanly.
+    // Wrong expected_incarnation on the public HTTP retry endpoint is rejected before activation.
+    let wrong_inc_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/control/agents/{target}/quarantine/retry"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"expected_incarnation":999}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(wrong_inc_resp.status(), StatusCode::OK);
+    let wrong_inc_body = to_bytes(wrong_inc_resp.into_body(), 4096).await.unwrap();
+    let wrong_inc_text = std::str::from_utf8(&wrong_inc_body).unwrap();
+    assert!(
+        wrong_inc_text.contains("agent_incarnation_mismatch"),
+        "{wrong_inc_text}"
+    );
+
+    // Clear fault and invoke explicit quarantine retry endpoint with matching expected_incarnation -> recovers cleanly.
+    let active_inc = crate::runtime::http_test_support::active_identity(&host, target)
+        .unwrap()
+        .incarnation;
     host.set_post_commit_fault_hooks_for_test(target, None);
     let retry_resp = app
         .clone()
         .oneshot(
             Request::post(format!("/api/control/agents/{target}/quarantine/retry"))
-                .body(Body::empty())
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"expected_incarnation":{active_inc}}}"#
+                )))
                 .unwrap(),
         )
         .await

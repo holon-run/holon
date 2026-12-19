@@ -1006,3 +1006,342 @@ async fn non_regression_pre_commit_isolation_stays_separate_from_post_commit_qua
     );
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn current_read_writes_in_place_rebuild_preserves_live_event_stream_qualification() {
+    let (_home, host) = canonical_test_host();
+    seed_post_commit_owner_with_message(&host, "a-current-rebuild").await;
+    let host = restart_fixture_host(host).await;
+
+    let page = host
+        .operator_event_page(
+            "a-current-rebuild",
+            None,
+            None,
+            16,
+            crate::storage::EventLogPageOrder::Desc,
+            |_| Ok(|_: &crate::types::AuditEvent| true),
+        )
+        .await
+        .unwrap();
+    let stream_scope = host.event_stream_scope(&page).unwrap();
+    drop(page);
+    let mut rx = host.subscribe_events();
+
+    let install_faults = Arc::new(AtomicUsize::new(0));
+    let rebuild_calls = Arc::new(AtomicUsize::new(0));
+    let install_hook = install_faults.clone();
+    let rebuild_hook = rebuild_calls.clone();
+    host.set_post_commit_fault_hooks_for_test(
+        "a-current-rebuild",
+        Some(PostCommitFaultHooks {
+            on_install: Some(Arc::new(move |_scope, _op_id| {
+                if install_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                    vec![PostCommitInjectedDomainFault::LocalDomain {
+                        domain: CommittedPublicationDomainTag::CurrentReadWrites,
+                        raw_error_message: "Bearer CURRENT_SECRET_5593 baseline mismatch".into(),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            })),
+            on_rebuild: Some(Arc::new(move |_scope, _op_id, attempt| {
+                assert_eq!(attempt, 1);
+                rebuild_hook.fetch_add(1, Ordering::SeqCst);
+                PostCommitInjectedRebuildFault::AllowRebuild
+            })),
+        }),
+    );
+
+    let obs = StartupObservation::with_id("startup_current_rebuild_live_frame_5593".into());
+    host.recover_startup_observed(&obs)
+        .await
+        .expect("CurrentReadWrites in-place rebuild must succeed");
+    assert_eq!(install_faults.load(Ordering::SeqCst), 1);
+    assert_eq!(rebuild_calls.load(Ordering::SeqCst), 1);
+    assert!(host
+        .try_get_loaded_runtime("a-current-rebuild")
+        .await
+        .is_some());
+
+    // Every published `task_interrupted_on_restart` event for `a-current-rebuild`
+    // must carry authoritative Current qualification accepted by `live_frame`.
+    let mut validated_live_frames = 0usize;
+    while let Ok(published) = rx.try_recv() {
+        if published.agent_id.as_deref() == Some("a-current-rebuild")
+            && published.event.kind == "task_interrupted_on_restart"
+        {
+            let frame = stream_scope
+                .live_frame(&published)
+                .expect("rebuilt CurrentReadWrites must preserve live event qualification");
+            assert_eq!(frame.event().id, published.event.id);
+            validated_live_frames += 1;
+        }
+    }
+    assert_eq!(
+        validated_live_frames, 1,
+        "expected exactly one qualified task_interrupted_on_restart live frame"
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bootstrap_wait_timeout_still_completes_post_commit_quarantine_and_fencing() {
+    let (_home, host) = canonical_test_host();
+    seed_observed_startup_owner(&host, "a-timeout-post-commit").await;
+    seed_observed_startup_owner(&host, "b-healthy").await;
+    let incarnation = host
+        .active_agent_identity("a-timeout-post-commit")
+        .unwrap()
+        .incarnation;
+    let host = restart_fixture_host(host).await;
+
+    // Gate `runtime.bootstrap.tasks` for `a-timeout-post-commit` so the short
+    // per-agent bootstrap wait timeout expires FIRST, then release the gate so
+    // the background bootstrap commits SQL and fails with a persistent local
+    // post-commit fault.
+    let reached_tasks = Arc::new(tokio::sync::Notify::new());
+    let release_tasks = Arc::new(tokio::sync::Notify::new());
+    let reached_hook = reached_tasks.clone();
+    let release_hook = release_tasks.clone();
+    *host
+        .inner
+        .startup_recovery_agent_timeout_override
+        .lock()
+        .unwrap() = Some(std::time::Duration::from_millis(80));
+    host.set_post_commit_fault_hooks_for_test(
+        "a-timeout-post-commit",
+        Some(PostCommitFaultHooks {
+            on_install: Some(Arc::new(|_scope, _op_id| {
+                vec![PostCommitInjectedDomainFault::LocalDomain {
+                    domain: CommittedPublicationDomainTag::Task,
+                    raw_error_message: "timeout-post-commit-fault".into(),
+                }]
+            })),
+            on_rebuild: Some(Arc::new(|_scope, _op_id, _attempt| {
+                PostCommitInjectedRebuildFault::LocalRebuildFailure {
+                    raw_error_message: "timeout-post-commit-rebuild-failed".into(),
+                }
+            })),
+        }),
+    );
+
+    let obs = StartupObservation::with_id("startup_timeout_post_commit_5593".into())
+        .with_test_hook(Arc::new(move |observation, phase| {
+            let reached_hook = reached_hook.clone();
+            let release_hook = release_hook.clone();
+            Box::pin(async move {
+                if phase == "runtime.bootstrap.tasks"
+                    && observation.agent_id.as_deref() == Some("a-timeout-post-commit")
+                {
+                    reached_hook.notify_one();
+                    release_hook.notified().await;
+                }
+                Ok(())
+            })
+        }));
+    host.begin_quarantine_report(&obs).await;
+
+    let recover_handle = tokio::spawn({
+        let host = host.clone();
+        let obs = obs.clone();
+        async move { host.recover_startup_observed(&obs).await }
+    });
+    reached_tasks.notified().await;
+    // Wait for recovery to hit timeout and return while `a-timeout-post-commit` is still gated.
+    recover_handle
+        .await
+        .unwrap()
+        .expect("startup recovery must isolate timed-out candidate and continue");
+    assert!(host.try_get_loaded_runtime("b-healthy").await.is_some());
+    assert_eq!(
+        host.inner
+            .runtimes
+            .read()
+            .await
+            .quarantines
+            .entry("a-timeout-post-commit", incarnation),
+        Some((
+            QuarantineStage::StartupRecovery,
+            QuarantineReason::StartupRecoveryTimeout
+        ))
+    );
+
+    // Release the bootstrap gate: the host-owned post-timeout observer must
+    // upgrade the entry to `CommittedPublicationRequiresPreparation`, remove
+    // the instance from `runtimes.agents`, and fence the old owner epoch.
+    release_tasks.notify_one();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let entry = host
+            .inner
+            .runtimes
+            .read()
+            .await
+            .quarantines
+            .entry("a-timeout-post-commit", incarnation);
+        let unloaded = host
+            .try_get_loaded_runtime("a-timeout-post-commit")
+            .await
+            .is_none();
+        if entry
+            == Some((
+                QuarantineStage::StartupRecovery,
+                QuarantineReason::CommittedPublicationRequiresPreparation,
+            ))
+            && unloaded
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "post-timeout observer did not upgrade to post-commit quarantine and fence: entry={entry:?} unloaded={unloaded}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let current_owner = host
+        .inner
+        .mutation_owners
+        .current_owner("a-timeout-post-commit", incarnation)
+        .unwrap();
+    assert!(current_owner.owner_epoch() >= 2);
+    assert!(current_owner.capture().unwrap().is_none());
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_retry_fencing_and_unsafe_failures_preserve_quarantine_and_close_host_admission() {
+    // Subcase A: Fencing failure during explicit retry preserves the pre-existing
+    // quarantine entry (never deletes it) AND closes host admission + drains.
+    {
+        let (_home, host) = canonical_test_host();
+        seed_post_commit_owner_with_tasks(&host, "a-retry-fence", &["task-rf-1", "task-rf-2"])
+            .await;
+        let incarnation = host
+            .active_agent_identity("a-retry-fence")
+            .unwrap()
+            .incarnation;
+        let host = restart_fixture_host(host).await;
+        host.set_post_commit_fault_hooks_for_test(
+            "a-retry-fence",
+            Some(PostCommitFaultHooks {
+                on_install: Some(Arc::new(|_scope, _op_id| {
+                    vec![PostCommitInjectedDomainFault::LocalDomain {
+                        domain: CommittedPublicationDomainTag::Task,
+                        raw_error_message: "retry-fence-local-fault".into(),
+                    }]
+                })),
+                on_rebuild: Some(Arc::new(|_scope, _op_id, _attempt| {
+                    PostCommitInjectedRebuildFault::LocalRebuildFailure {
+                        raw_error_message: "retry-fence-rebuild-failed".into(),
+                    }
+                })),
+            }),
+        );
+        let obs = StartupObservation::with_id("startup_retry_fence_5593".into());
+        host.begin_quarantine_report(&obs).await;
+        host.recover_startup_observed(&obs).await.unwrap();
+        assert!(
+            host.agent_is_quarantined("a-retry-fence", incarnation)
+                .await
+        );
+
+        // Inject a fencing failure for the explicit retry attempt.
+        host.set_post_commit_quarantine_fencing_fault_for_test(
+            "a-retry-fence",
+            Some("retry-fencing-failed".into()),
+        );
+        let err = host
+            .retry_quarantine_for_incarnation("a-retry-fence", Some(incarnation))
+            .await
+            .err()
+            .expect("fencing failure on explicit retry must return hard error");
+        assert!(
+            format!("{err:?}").contains("committed") || format!("{err:#}").contains("committed"),
+            "unexpected retry fencing error: {err:#}"
+        );
+        // Existing quarantine entry was preserved (not deleted by fencing rollback).
+        assert!(
+            host.agent_is_quarantined("a-retry-fence", incarnation).await,
+            "fencing failure during explicit retry must NOT delete the pre-existing quarantine entry"
+        );
+        // Host admission is now closed after hard-failure escalation.
+        let admit_err = host
+            .activate_agent("a-retry-fence", RuntimeActivationReason::OperatorControl)
+            .await
+            .err()
+            .expect("host admission must close after explicit retry hard failure");
+        assert!(
+            admit_err.downcast_ref::<RuntimeAdmissionClosed>().is_some(),
+            "expected RuntimeAdmissionClosed after hard failure, got: {admit_err:#}"
+        );
+    }
+
+    // Subcase B: Shared-storage hard failure during explicit retry closes host admission and drains.
+    {
+        let (_home, host) = canonical_test_host();
+        seed_post_commit_owner_with_tasks(&host, "a-retry-shared", &["task-rs-1", "task-rs-2"])
+            .await;
+        let incarnation = host
+            .active_agent_identity("a-retry-shared")
+            .unwrap()
+            .incarnation;
+        let host = restart_fixture_host(host).await;
+        host.set_post_commit_fault_hooks_for_test(
+            "a-retry-shared",
+            Some(PostCommitFaultHooks {
+                on_install: Some(Arc::new(|_scope, _op_id| {
+                    vec![PostCommitInjectedDomainFault::LocalDomain {
+                        domain: CommittedPublicationDomainTag::Work,
+                        raw_error_message: "retry-shared-initial-local".into(),
+                    }]
+                })),
+                on_rebuild: Some(Arc::new(|_scope, _op_id, _attempt| {
+                    PostCommitInjectedRebuildFault::LocalRebuildFailure {
+                        raw_error_message: "retry-shared-initial-rebuild".into(),
+                    }
+                })),
+            }),
+        );
+        let obs = StartupObservation::with_id("startup_retry_shared_5593".into());
+        host.begin_quarantine_report(&obs).await;
+        host.recover_startup_observed(&obs).await.unwrap();
+        assert!(
+            host.agent_is_quarantined("a-retry-shared", incarnation)
+                .await
+        );
+
+        // On explicit retry, inject a shared-storage failure during rebuild.
+        host.set_post_commit_fault_hooks_for_test(
+            "a-retry-shared",
+            Some(PostCommitFaultHooks {
+                on_install: Some(Arc::new(|_scope, _op_id| {
+                    vec![PostCommitInjectedDomainFault::LocalDomain {
+                        domain: CommittedPublicationDomainTag::Work,
+                        raw_error_message: "retry-shared-local".into(),
+                    }]
+                })),
+                on_rebuild: Some(Arc::new(|_scope, _op_id, _attempt| {
+                    PostCommitInjectedRebuildFault::SharedStorageFailure {
+                        raw_error_message: "retry-shared-sqlite-ioerr".into(),
+                    }
+                })),
+            }),
+        );
+        let err = host
+            .retry_quarantine_for_incarnation("a-retry-shared", Some(incarnation))
+            .await
+            .err()
+            .expect("shared-storage failure on explicit retry must return hard error");
+        let _ = err;
+        let admit_err = host
+            .activate_agent("a-retry-shared", RuntimeActivationReason::OperatorControl)
+            .await
+            .err()
+            .expect("host admission must close after shared-storage hard failure on retry");
+        assert!(
+            admit_err.downcast_ref::<RuntimeAdmissionClosed>().is_some(),
+            "expected RuntimeAdmissionClosed after shared-storage hard failure, got: {admit_err:#}"
+        );
+    }
+}

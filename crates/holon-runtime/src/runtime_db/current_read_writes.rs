@@ -752,6 +752,44 @@ fn validate_canonical_payload(value: &impl serde::Serialize, payload: &str) -> R
 }
 
 impl CommittedCurrentWrites {
+    /// Verify and attach an authoritative `CommittedEventRead` from SQLite
+    /// during an in-place post-commit derived-domain rebuild when
+    /// `CurrentReadWrites` failed before notification qualification (#5593).
+    pub(crate) fn qualify_committed_event_from_tx(
+        tx: &Transaction<'_>,
+        scope: &InputEvidenceScope,
+        ledger: &InputEvidenceBudgetLedger,
+        event: &mut super::transitions::AuditEventAck,
+    ) -> Result<()> {
+        if event.current_record().is_some() {
+            return Ok(());
+        }
+        let row: Option<(String, String, Option<i64>, Option<i64>)> = tx
+            .query_row(CurrentFamily::Event.sql(), params![&event.id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?;
+        let Some((agent_id, _data_json, incarnation, revision)) = row else {
+            anyhow::bail!("committed Event row missing during Current rebuild qualification");
+        };
+        let incarnation = incarnation.and_then(|value| u64::try_from(value).ok());
+        let revision = revision.filter(|&rev| rev > 0);
+        ensure!(
+            agent_id == scope.agent_id
+                && incarnation == Some(scope.identity_incarnation)
+                && revision.is_some(),
+            "committed Event row scope or qualification revision mismatch during rebuild"
+        );
+        let owned = Arc::new(OwnedCurrentRecord {
+            record: CurrentRecord::Event(event.clone()),
+            revision,
+            scope: scope.clone(),
+            ledger: ledger.clone(),
+        });
+        event.set_current_record(Some(CommittedEventRead(owned)));
+        Ok(())
+    }
+
     pub(crate) fn qualify_notification(
         &self,
         event: &mut super::transitions::AuditEventAck,
@@ -902,12 +940,6 @@ impl CommittedCurrentWrites {
                     )
             })
         })
-    }
-
-    pub(crate) fn has_ledger_mismatch(&self, ledger: &InputEvidenceBudgetLedger) -> bool {
-        self.ledger
-            .as_ref()
-            .is_some_and(|bound| !bound.same_ledger(ledger))
     }
 
     pub(crate) fn validate_binding(

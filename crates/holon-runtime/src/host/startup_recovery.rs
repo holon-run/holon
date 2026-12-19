@@ -244,6 +244,10 @@ impl RuntimeHost {
     ) -> (StartupRecoveryTally, Vec<String>, Option<anyhow::Error>) {
         let permits = Arc::new(tokio::sync::Semaphore::new(STARTUP_RECOVERY_CONCURRENCY));
         let stop_admitting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Held in write mode while post-commit quarantine fencing completes so
+        // the startup coordinator admits no further candidates until fencing
+        // finishes (#5593). Healthy candidates acquire only a brief read lock.
+        let fencing_admission_gate = Arc::new(tokio::sync::RwLock::new(()));
         let mut join_set: tokio::task::JoinSet<Result<StartupCandidateTaskOutcome>> =
             tokio::task::JoinSet::new();
         for agent_id in recovery_agent_ids {
@@ -255,14 +259,18 @@ impl RuntimeHost {
             let active_timer_owner_ids = active_timer_owner_ids.clone();
             let permits = permits.clone();
             let stop_admitting = stop_admitting.clone();
+            let fencing_admission_gate = fencing_admission_gate.clone();
             join_set.spawn(
                 async move {
                     let _permit = permits
                         .acquire_owned()
                         .await
                         .expect("startup recovery semaphore is never closed");
-                    if stop_admitting.load(std::sync::atomic::Ordering::SeqCst) {
-                        return Ok(StartupCandidateTaskOutcome::Cancelled);
+                    {
+                        let _admit_guard = fencing_admission_gate.read().await;
+                        if stop_admitting.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Ok(StartupCandidateTaskOutcome::Cancelled);
+                        }
                     }
                     let skip_reason =
                         agent_observation.observe_sync("candidate_inspection", || {
@@ -303,6 +311,8 @@ impl RuntimeHost {
                         &agent_id,
                         &observation,
                         &agent_observation,
+                        Some(&fencing_admission_gate),
+                        Some(&stop_admitting),
                     )
                     .await
                     .map(StartupCandidateTaskOutcome::Recovered)
@@ -442,6 +452,8 @@ impl RuntimeHost {
         agent_id: &str,
         observation: &crate::startup::StartupObservation,
         agent_observation: &crate::startup::StartupObservation,
+        fencing_gate: Option<&Arc<tokio::sync::RwLock<()>>>,
+        stop_admitting: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<StartupCandidateOutcome> {
         let runtime = match agent_observation
             .observe(
@@ -476,11 +488,11 @@ impl RuntimeHost {
             );
             return Ok(StartupCandidateOutcome::Skipped);
         }
-        // #4713: bound the per-agent bootstrap wait so one hung agent cannot
-        // hold the startup recovery window hostage. On timeout the agent is
-        // quarantined locally and its runtime keeps booting in the
-        // background; certified failures still isolate through
-        // `await_bootstrap_isolating_local_failure`.
+        // #4713 / #5593: bound ONLY the bootstrap wait itself so one hung
+        // agent cannot hold the startup recovery window hostage, while never
+        // cancelling post-commit quarantine fencing mid-way. On timeout, a
+        // host-owned observer still finishes post-commit isolation/fencing if
+        // the background bootstrap subsequently reports a post-commit claim.
         let timeout = STARTUP_RECOVERY_AGENT_TIMEOUT;
         // A short deadline in one fixture must not affect other hosts.
         #[cfg(test)]
@@ -491,34 +503,39 @@ impl RuntimeHost {
             .unwrap()
             .unwrap_or(timeout);
         let outcome = agent_observation
-            .observe(
-                "bootstrap_wait",
-                async {
-                    match tokio::time::timeout(
-                        timeout,
-                        self.await_bootstrap_isolating_local_failure(
-                            &runtime, agent_id, incarnation,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_elapsed) => {
-                            tracing::warn!(
-                                startup_id = %observation.startup_id,
-                                agent_id,
-                                incarnation,
-                                timeout_secs = timeout.as_secs(),
-                                "startup recovery candidate bootstrap wait timed out; quarantined for this boot window"
-                            );
-                            Err(anyhow::Error::new(
-                                self.quarantine_startup_recovery_timeout(agent_id, incarnation)
-                                    .await,
-                            ))
-                        }
+            .observe("bootstrap_wait", async {
+                match tokio::time::timeout(timeout, runtime.wait_for_bootstrap()).await {
+                    Ok(bootstrap_result) => {
+                        self.settle_bootstrap_result_isolating_local_failure(
+                            &runtime,
+                            agent_id,
+                            incarnation,
+                            bootstrap_result,
+                            fencing_gate,
+                            stop_admitting,
+                        )
+                        .await
                     }
-                },
-            )
+                    Err(_elapsed) => {
+                        tracing::warn!(
+                            startup_id = %observation.startup_id,
+                            agent_id,
+                            incarnation,
+                            timeout_secs = timeout.as_secs(),
+                            "startup recovery candidate bootstrap wait timed out; quarantined for this boot window"
+                        );
+                        let failure = self
+                            .quarantine_startup_recovery_timeout(agent_id, incarnation)
+                            .await;
+                        self.spawn_post_timeout_bootstrap_observer(
+                            runtime.clone(),
+                            agent_id.to_owned(),
+                            incarnation,
+                        );
+                        Err(anyhow::Error::new(failure))
+                    }
+                }
+            })
             .await;
         match outcome {
             Ok(()) => Ok(StartupCandidateOutcome::Completed),
@@ -542,43 +559,59 @@ impl RuntimeHost {
         observation: crate::startup::StartupObservation,
     ) {
         let host = self.clone();
-        tokio::spawn(async move {
-            if let Err(error) = host.wait_for_bootstrap_ready().await {
-                tracing::debug!(
-                    error = %error,
-                    "deferred startup recovery stopped before onboarding completed"
-                );
-                return;
-            }
-            for agent_id in agent_ids {
-                let agent_observation = observation.for_agent(&agent_id, None);
-                match host
-                    .recover_startup_candidate_runtime(&agent_id, &observation, &agent_observation)
-                    .await
-                {
-                    Ok(StartupCandidateOutcome::Completed) => tracing::info!(
-                        agent_id,
-                        outcome = "recovered",
-                        "deferred startup recovery candidate completed"
-                    ),
-                    Ok(StartupCandidateOutcome::Skipped) => tracing::info!(
-                        agent_id,
-                        outcome = "skipped",
-                        "deferred startup recovery candidate was skipped or deferred"
-                    ),
-                    Ok(StartupCandidateOutcome::Quarantined) => tracing::info!(
-                        agent_id,
-                        outcome = "isolated",
-                        "deferred startup recovery candidate was quarantined"
-                    ),
-                    Err(error) => tracing::warn!(
-                        agent_id,
+        tokio::spawn(
+            async move {
+                if let Err(error) = host.wait_for_bootstrap_ready().await {
+                    tracing::debug!(
                         error = %error,
-                        "deferred startup recovery candidate failed"
-                    ),
+                        "deferred startup recovery stopped before onboarding completed"
+                    );
+                    return;
+                }
+                for agent_id in agent_ids {
+                    let agent_observation = observation.for_agent(&agent_id, None);
+                    match host
+                        .recover_startup_candidate_runtime(
+                            &agent_id,
+                            &observation,
+                            &agent_observation,
+                            None,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(StartupCandidateOutcome::Completed) => tracing::info!(
+                            agent_id,
+                            outcome = "recovered",
+                            "deferred startup recovery candidate completed"
+                        ),
+                        Ok(StartupCandidateOutcome::Skipped) => tracing::info!(
+                            agent_id,
+                            outcome = "skipped",
+                            "deferred startup recovery candidate was skipped or deferred"
+                        ),
+                        Ok(StartupCandidateOutcome::Quarantined) => tracing::info!(
+                            agent_id,
+                            outcome = "isolated",
+                            "deferred startup recovery candidate was quarantined"
+                        ),
+                        Err(error) => {
+                            let descriptor = crate::runtime_error::describe_runtime_error(&error);
+                            tracing::error!(
+                                agent_id,
+                                code = %descriptor.code,
+                                disposition = "hard_failure",
+                                error = %descriptor.operator_message,
+                                "deferred startup recovery candidate hit a hard failure; stopping admission and draining"
+                            );
+                            let _ = host.shutdown().await;
+                            break;
+                        }
+                    }
                 }
             }
-        });
+            .with_current_subscriber(),
+        );
     }
 
     #[cfg(test)]

@@ -275,18 +275,27 @@ effect failed. They may retry the effect or rebuild the projection.
 ### Startup post-commit derived-domain publication recovery
 
 During startup bootstrap, a committed transition can fail while installing one
-or more post-commit derived domains (`scheduler_events`, `current_read_writes`,
-`episodes`, `input_evidence`, `work`, `task`, or `scheduling`). The runtime
-carries structured typed evidence on this boundary—commit certainty, failing
-phase, every failed domain with its per-domain recoverability classification,
-single-scope reservation and effect proof, rebuild attempts/outcome, and
-sanitized static reason codes—while preserving the original committed state,
-queue, and post-commit obligations in `KnownCommit`.
+or more post-commit derived domains (`current_read_writes`, `episodes`,
+`input_evidence`, `work`, `task`, or `scheduling`, or via a cross-scope
+`scheduler_events` ACK). The runtime carries structured typed evidence on this
+boundary—commit certainty, failing phase, every failed domain with its
+per-domain recoverability classification, single-scope reservation and effect
+proof, rebuild attempts/outcome, and sanitized static reason codes—while
+preserving the original committed state, queue, and post-commit obligations in
+`KnownCommit`.
 
 Recoverability is never inferred from free-form error text, a single domain in
-isolation, or the mere presence of `KnownCommit`. An in-place authoritative
-rebuild is permitted during startup bootstrap only when all of the following
-hold:
+isolation, or the mere presence of `KnownCommit`. `scheduler_events` failures
+are always cross-scope ACKs and are never rebuildable; `current_read_writes`
+binding, revision, ledger, owning-body, or notification-qualification failures
+are likewise unsafe and never rebuildable (only a stale in-memory query
+baseline mismatch on an otherwise validated `current_read_writes` ACK is
+rebuildable, and committed audit notifications retain or re-verify their
+authoritative `Current` qualification before publication). Post-SQL failures in
+`record_committed_facts`, `install_known_group`, or `publish_all_known` during
+startup also surface typed `KnownGroupPublication` hard failures. An in-place
+authoritative rebuild is permitted during startup bootstrap only when all of
+the following hold:
 
 1. Commit certainty is `ConfirmedCommitted` (never unknown or indeterminate).
 2. The commit group belongs strictly to one still-active `(agent_id,

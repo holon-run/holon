@@ -8454,7 +8454,12 @@ impl RuntimeHandle {
             source.downcast_ref::<state_mutation::committed_publication::CommittedPublicationRequiresPreparation>()
         }) {
             let domains = committed.domains_csv();
-            let disposition = if fenced_for_startup_quarantine {
+            let disposition = if fenced_for_startup_quarantine
+                && committed.is_post_commit_quarantine_eligible(
+                    &agent_id,
+                    self.inner.identity_incarnation,
+                )
+            {
                 "post_commit_quarantined"
             } else {
                 "hard_failure"
@@ -9251,13 +9256,20 @@ impl RuntimeHandle {
                 Ok(()) => None,
                 Err(error) => self.startup_quarantine_claim(error).await,
             };
+            let has_committed_publication_failure = bootstrap.as_ref().err().is_some_and(|error| {
+                error.chain().any(|source| {
+                    source.downcast_ref::<state_mutation::committed_publication::CommittedPublicationRequiresPreparation>().is_some()
+                })
+            });
             if matches!(
                 quarantine.as_ref().map(|claim| &claim.kind),
                 Some(AgentStartupQuarantineKind::PostCommitPublicationRequiresPreparation(_))
-            ) {
+            ) || has_committed_publication_failure
+            {
                 // Fence this instance immediately before waking bootstrap waiters:
-                // no half-initialized instance may accept writes, dispatches, wakes,
-                // timers, or deliveries.
+                // neither a quarantined instance nor a hard-failing post-commit
+                // instance may accept writes, dispatches, wakes, timers, deliveries,
+                // or reopen `begin_mutation` in `record_runtime_loop_failure`.
                 self.mark_startup_quarantine_fenced();
                 self.close_execution_admission();
                 self.close_mutation_admission();

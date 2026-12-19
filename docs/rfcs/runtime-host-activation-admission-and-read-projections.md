@@ -245,32 +245,42 @@ Post-commit isolation is allowed only when all of the following are proven:
    `(agent_id, identity_incarnation)` with no cross-scope ACK, multi-scope
    group, identity/binding mismatch, or shared storage/system error.
 3. The host completely fences the failed incarnation **before** the startup
-   coordinator admits further candidates: no half-initialized instance stays
+   coordinator admits further candidates: the coordinator holds an admission
+   gate while fencing runs in a host-owned task (never cancellable by the
+   per-agent bootstrap wait timeout); no half-initialized instance stays
    published in the runtime registry; execution and mutation admission close;
    the runtime loop, background tasks, timers, child/command monitors,
    scheduling, wakes, and deliveries for that failed instance exit and join
    with proof; and the old `MutationOwner` epoch is permanently fenced so no
-   writable handle or running orphan survives.
+   writable handle or running orphan survives. If the per-agent bootstrap wait
+   timeout expires before a post-commit isolation claim arrives, a host-owned
+   observer still upgrades the timeout entry to
+   `committed_publication_requires_preparation` and completes full fencing when
+   bootstrap settles.
 
 If any scope, commit-certainty, obligation-preservation, shared-storage, or
-fencing check fails, the host does not quarantine the agent; it stops admitting
-new startup candidates, drains the bounded in-flight set, and propagates the
-hard failure (#4713).
+fencing check fails—whether during initial startup recovery, deferred recovery,
+or explicit `OperatorQuarantineRetry`—the host does not silently drop an
+existing quarantine entry or continue admitting work; it stops admitting new
+work, drains in-flight runtimes, and propagates the hard failure (#4713).
 
 Once isolated, healthy startup candidates and the configured default-agent
-`NoActiveDefaultAgent` warning continue without requiring a daemon restart.
-Within the current process, ordinary ingress, control, scheduler, wake, and
-background recovery entrypoints cannot auto-activate, enqueue, or hot-loop the
-quarantined incarnation; authorized delivery returns `503 agent_quarantined`
-while preserving credential/auth rejection (`403`) precedence. Only an explicit
-same-incarnation `OperatorQuarantineRetry` may attempt recovery by re-preparing
-from authoritative durable facts: full bootstrap completion clears the
-quarantine, a repeated failure keeps the incarnation quarantined and fenced,
-and a wrong incarnation is rejected (`agent_incarnation_mismatch`). Cold
-restart re-evaluates solely from authoritative durable storage—never clearing
-or inheriting live quarantine from a persisted diagnostic report. The
-zero-quarantine upgrade gate remains unchanged (`quarantined_agent_count > 0`
-still blocks upgrade verification even while healthy agents serve).
+`NoActiveDefaultAgent` warning (both direct and deferred bootstrap-gate paths)
+continue without requiring a daemon restart. Within the current process,
+ordinary ingress, control, scheduler, wake, and background recovery entrypoints
+(scoped by `(agent_id, identity_incarnation)`) cannot auto-activate, enqueue,
+or hot-loop the quarantined incarnation; authorized delivery returns
+`503 agent_quarantined` while preserving credential/auth rejection (`403`)
+precedence. Only an explicit same-incarnation `OperatorQuarantineRetry` (with
+optional `expected_incarnation` pinning on the control retry endpoint) may
+attempt recovery by re-preparing from authoritative durable facts: full
+bootstrap completion clears the quarantine, a repeated local failure keeps the
+incarnation quarantined and fenced, and a wrong incarnation is rejected
+(`agent_incarnation_mismatch`). Cold restart re-evaluates solely from
+authoritative durable storage—never clearing or inheriting live quarantine from
+a persisted diagnostic report. The zero-quarantine upgrade gate remains
+unchanged (`quarantined_agent_count > 0` still blocks upgrade verification even
+while healthy agents serve).
 
 ### Startup phase observations
 

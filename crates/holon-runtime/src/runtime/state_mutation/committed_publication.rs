@@ -25,6 +25,12 @@ use super::RuntimeMutationIdentityRetired;
 #[error("committed rebuild authoritative state or binding mismatch")]
 pub(crate) struct CommittedRebuildStateMismatch;
 
+/// Typed notification integrity mismatch when committed audit events cannot be
+/// qualified against authoritative `Current` records during rebuild.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("committed rebuild notification qualification failed")]
+pub(crate) struct CommittedNotificationQualificationMismatch;
+
 /// Commit certainty carried by a post-commit publication failure.
 /// Distinct from `PersistenceCertainty::DefinitelyNotCommitted` and `Indeterminate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +54,7 @@ impl CommittedPublicationCertainty {
 pub(crate) enum CommittedPublicationPhase {
     DerivedDomainInstall,
     DerivedDomainRebuild,
+    KnownGroupPublication,
     StartupQuarantineFencing,
 }
 
@@ -56,6 +63,7 @@ impl CommittedPublicationPhase {
         match self {
             Self::DerivedDomainInstall => "derived_domain_install",
             Self::DerivedDomainRebuild => "derived_domain_rebuild",
+            Self::KnownGroupPublication => "known_group_publication",
             Self::StartupQuarantineFencing => "startup_quarantine_fencing",
         }
     }
@@ -84,6 +92,13 @@ impl CommittedPublicationDomain {
             Self::Task => "task",
             Self::Scheduling => "scheduling",
         }
+    }
+
+    /// True only for derived domains that support authoritative in-place
+    /// rebuild from SQLite. `SchedulerEvents` can only fail via a cross-scope
+    /// ACK and is never rebuildable.
+    pub(crate) fn is_rebuildable_domain(self) -> bool {
+        !matches!(self, Self::SchedulerEvents)
     }
 }
 
@@ -174,11 +189,15 @@ impl CommittedPublicationScopeEvidence {
 }
 
 /// Sanitized summary carried into `AgentStartupQuarantine` and structured logs
-/// without retaining raw error text, payloads, or credentials.
+/// without retaining raw error text, payloads, or credentials. Preserves the
+/// original commit-group scope and per-domain evidence so fencing escalation
+/// never loses diagnostic attribution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommittedPublicationSanitizedSummary {
     pub commit_certainty: CommittedPublicationCertainty,
     pub phase: CommittedPublicationPhase,
+    pub scope: CommittedPublicationScopeEvidence,
+    pub failures: Vec<CommittedDomainFailure>,
     pub domains: Vec<CommittedPublicationDomain>,
     pub rebuild_attempts: u8,
     pub rebuild_outcome: CommittedPublicationRebuildOutcome,
@@ -192,6 +211,24 @@ impl CommittedPublicationSanitizedSummary {
             .map(|domain| domain.as_str())
             .collect::<Vec<_>>()
             .join(",")
+    }
+
+    pub(crate) fn into_fencing_hard_error(self) -> CommittedPublicationRequiresPreparation {
+        let mut reason_chain = self.reason_chain;
+        if !reason_chain.contains(&"startup_quarantine_fencing_failed") {
+            reason_chain.push("startup_quarantine_fencing_failed");
+        }
+        CommittedPublicationRequiresPreparation {
+            commit_certainty: self.commit_certainty,
+            phase: CommittedPublicationPhase::StartupQuarantineFencing,
+            scope: self.scope,
+            failures: self.failures,
+            rebuild_attempts: self.rebuild_attempts,
+            rebuild_outcome: self.rebuild_outcome,
+            unsafe_reason: Some(CommittedPublicationUnsafeReason::FencingFailed),
+            obligations_preserved: false,
+            reason_chain,
+        }
     }
 }
 
@@ -256,6 +293,8 @@ impl CommittedPublicationRequiresPreparation {
         CommittedPublicationSanitizedSummary {
             commit_certainty: self.commit_certainty,
             phase: self.phase,
+            scope: self.scope.clone(),
+            failures: self.failures.clone(),
             domains: self.unique_domains(),
             rebuild_attempts: self.rebuild_attempts,
             rebuild_outcome: self.rebuild_outcome,
@@ -283,6 +322,13 @@ pub(crate) fn classify_error_unsafe_reason(
             .any(|source| source.downcast_ref::<std::io::Error>().is_some())
     {
         return Some(CommittedPublicationUnsafeReason::SharedStorageOrSystemError);
+    }
+    if error.chain().any(|source| {
+        source
+            .downcast_ref::<CommittedNotificationQualificationMismatch>()
+            .is_some()
+    }) {
+        return Some(CommittedPublicationUnsafeReason::ObligationOrNotificationIntegrity);
     }
     if error.chain().any(|source| {
         source

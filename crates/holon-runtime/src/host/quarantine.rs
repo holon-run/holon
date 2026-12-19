@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use holon_client::wire::{
@@ -7,6 +7,7 @@ use holon_client::wire::{
 };
 use holon_daemon::quarantine::{QuarantineDetailCode, MAX_ENTRIES};
 use tokio::time::Instant;
+use tracing::instrument::WithSubscriber;
 
 use crate::{
     daemon::{
@@ -63,10 +64,6 @@ impl AgentQuarantines {
             .is_some_and(|(_, entry)| entry.incarnation == incarnation)
     }
 
-    pub(super) fn contains_agent(&self, agent_id: &str) -> bool {
-        self.entries.contains_key(agent_id)
-    }
-
     pub(super) fn entry_any_incarnation(
         &self,
         agent_id: &str,
@@ -76,18 +73,28 @@ impl AgentQuarantines {
             .map(|(_, entry)| (entry.incarnation, entry.stage, entry.reason))
     }
 
-    pub(super) fn remove_matching(
+    pub(super) fn snapshot_raw_entry(&self, agent_id: &str) -> Option<(Instant, QuarantineEntry)> {
+        self.entries.get(agent_id).cloned()
+    }
+
+    pub(super) fn restore_raw_entry(
         &mut self,
         agent_id: &str,
+        previous: Option<(Instant, QuarantineEntry)>,
         incarnation: u64,
         generation: u64,
-    ) -> bool {
+    ) {
         if self.entries.get(agent_id).is_some_and(|(_, entry)| {
             entry.incarnation == incarnation && entry.generation == generation
         }) {
-            self.entries.remove(agent_id).is_some()
-        } else {
-            false
+            match previous {
+                Some(prev) => {
+                    self.entries.insert(agent_id.to_owned(), prev);
+                }
+                None => {
+                    self.entries.remove(agent_id);
+                }
+            }
         }
     }
 
@@ -302,22 +309,58 @@ impl RuntimeHost {
             }
         }
         let host = self.clone();
-        let agent_id = agent_id.to_owned();
-        self.run_owned_external_mutation(async move {
-            let runtime = host
-                .activate_agent_observed_for_incarnation(
-                    &agent_id,
-                    RuntimeActivationReason::OperatorQuarantineRetry,
-                    None,
-                    Some(incarnation),
+        let owned_agent_id = agent_id.to_owned();
+        let outcome = self
+            .run_owned_external_mutation(async move {
+                let runtime = host
+                    .activate_agent_observed_for_incarnation(
+                        &owned_agent_id,
+                        RuntimeActivationReason::OperatorQuarantineRetry,
+                        None,
+                        Some(incarnation),
+                    )
+                    .await?;
+                host.await_bootstrap_isolating_local_failure(
+                    &runtime,
+                    &owned_agent_id,
+                    incarnation,
                 )
                 .await?;
-            host.await_bootstrap_isolating_local_failure(&runtime, &agent_id, incarnation)
-                .await?;
-            Ok(incarnation)
-        })
-        .await
-        .map_err(Self::public_activation_error)
+                Ok(incarnation)
+            })
+            .await;
+        match outcome {
+            Ok(incarnation) => Ok(incarnation),
+            Err(error) => {
+                // Plan B #4: an unsafe / un-isolatable post-commit failure
+                // (shared storage, cross-scope ACK, identity/binding mismatch,
+                // unknown commit, or fencing failure) during explicit retry
+                // must stop host admission, drain in-flight runtimes, and
+                // propagate the hard error rather than leaving the host open.
+                let is_post_commit_hard_failure = error.chain().any(|source| {
+                    source
+                        .downcast_ref::<crate::runtime::state_mutation::committed_publication::CommittedPublicationRequiresPreparation>()
+                        .is_some()
+                });
+                if is_post_commit_hard_failure {
+                    tracing::error!(
+                        agent_id,
+                        incarnation,
+                        disposition = "hard_failure",
+                        "explicit quarantine retry hit an un-isolatable post-commit hard failure; closing host admission and draining"
+                    );
+                    if let Err(shutdown_error) = self.shutdown().await {
+                        tracing::error!(
+                            agent_id,
+                            incarnation,
+                            error = %crate::runtime_error::describe_runtime_error(&shutdown_error).operator_message,
+                            "host drain after explicit quarantine retry hard failure reported an error"
+                        );
+                    }
+                }
+                Err(Self::public_activation_error(error))
+            }
+        }
     }
 
     /// Track the diagnostic boot; persisted reports are never admission input.
@@ -389,39 +432,68 @@ impl RuntimeHost {
     ) {
         let host = self.clone();
         let observation = observation.clone();
-        tokio::spawn(async move {
-            let incarnation = runtime.instance_incarnation();
-            match host
-                .await_bootstrap_isolating_local_failure(&runtime, &agent_id, incarnation)
-                .await
-            {
-                Ok(()) => tracing::info!(
-                    startup_id = %observation.startup_id,
-                    "default agent activation settled after bootstrap serve bind"
-                ),
-                Err(error)
-                    if error
-                        .downcast_ref::<super::RuntimeAdmissionClosed>()
-                        .is_some() =>
+        tokio::spawn(
+            async move {
+                let incarnation = runtime.instance_incarnation();
+                match host
+                    .await_bootstrap_isolating_local_failure(&runtime, &agent_id, incarnation)
+                    .await
                 {
-                    tracing::debug!(
+                    Ok(()) => tracing::info!(
                         startup_id = %observation.startup_id,
-                        "default agent activation stopped during shutdown"
-                    );
-                }
-                Err(error) => {
-                    tracing::error!(
-                        startup_id = %observation.startup_id,
-                        error = %error,
-                        "default agent activation failed after bootstrap serve bind"
-                    );
-                    // A certified local failure already persisted its
-                    // quarantine entry inside `await_bootstrap_isolating_local_failure`;
-                    // republish so the diagnostic report reflects this boot.
-                    host.publish_quarantine_report().await;
+                        "default agent activation settled after bootstrap serve bind"
+                    ),
+                    Err(error)
+                        if error
+                            .downcast_ref::<super::RuntimeAdmissionClosed>()
+                            .is_some() =>
+                    {
+                        tracing::debug!(
+                            startup_id = %observation.startup_id,
+                            "default agent activation stopped during shutdown"
+                        );
+                    }
+                    Err(error) => {
+                        if let Some(failure) = error.downcast_ref::<AgentQuarantined>() {
+                            if matches!(
+                                failure.reason,
+                                QuarantineReason::BootstrapStateInconsistent
+                                    | QuarantineReason::CommittedPublicationRequiresPreparation
+                            ) {
+                                tracing::warn!(
+                                    startup_id = %observation.startup_id,
+                                    %agent_id,
+                                    incarnation = failure.incarnation,
+                                    stage = ?failure.stage,
+                                    reason = ?failure.reason,
+                                    warning_code = ?crate::startup_validation::WarningCode::NoActiveDefaultAgent,
+                                    "configured default agent is unavailable due to quarantine after bootstrap serve bind"
+                                );
+                            }
+                            host.publish_quarantine_report().await;
+                            return;
+                        }
+                        let descriptor = crate::runtime_error::describe_runtime_error(&error);
+                        tracing::error!(
+                            startup_id = %observation.startup_id,
+                            %agent_id,
+                            code = %descriptor.code,
+                            error = %descriptor.operator_message,
+                            "default agent activation failed after bootstrap serve bind"
+                        );
+                        host.publish_quarantine_report().await;
+                        if error.chain().any(|source| {
+                            source
+                                .downcast_ref::<crate::runtime::state_mutation::committed_publication::CommittedPublicationRequiresPreparation>()
+                                .is_some()
+                        }) {
+                            let _ = host.shutdown().await;
+                        }
+                    }
                 }
             }
-        });
+            .with_current_subscriber(),
+        );
     }
 
     async fn prepare_default_runtime_for_serve(
@@ -507,7 +579,30 @@ impl RuntimeHost {
         agent_id: &str,
         incarnation: u64,
     ) -> Result<()> {
-        match runtime.wait_for_bootstrap().await {
+        let bootstrap_result = runtime.wait_for_bootstrap().await;
+        self.settle_bootstrap_result_isolating_local_failure(
+            runtime,
+            agent_id,
+            incarnation,
+            bootstrap_result,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Settle an already-completed bootstrap result outside any wait timeout so
+    /// post-commit quarantine fencing cannot be cancelled mid-way (#5593).
+    pub(super) async fn settle_bootstrap_result_isolating_local_failure(
+        &self,
+        runtime: &crate::runtime::RuntimeHandle,
+        agent_id: &str,
+        incarnation: u64,
+        bootstrap_result: Result<()>,
+        fencing_gate: Option<&Arc<tokio::sync::RwLock<()>>>,
+        stop_admitting: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<()> {
+        match bootstrap_result {
             Ok(()) => {
                 let mut registry = self.inner.runtimes.write().await;
                 if matches!(
@@ -576,6 +671,8 @@ impl RuntimeHost {
                             agent_id,
                             incarnation,
                             summary,
+                            fencing_gate,
+                            stop_admitting,
                         )
                         .await
                     }
@@ -584,229 +681,324 @@ impl RuntimeHost {
         }
     }
 
+    /// Observe a startup recovery candidate whose bootstrap wait timed out
+    /// (#5593). If the background bootstrap subsequently reports a post-commit
+    /// isolation claim, upgrade the timeout entry to
+    /// `CommittedPublicationRequiresPreparation` and complete full incarnation
+    /// fencing in a host-owned task; if it reports an un-isolatable post-commit
+    /// hard failure, stop host admission and drain.
+    pub(super) fn spawn_post_timeout_bootstrap_observer(
+        &self,
+        runtime: crate::runtime::RuntimeHandle,
+        agent_id: String,
+        incarnation: u64,
+    ) {
+        let host = self.clone();
+        tokio::spawn(
+            async move {
+                let bootstrap_result = runtime.wait_for_bootstrap().await;
+                match bootstrap_result {
+                    Ok(()) => {
+                        let mut registry = host.inner.runtimes.write().await;
+                        if matches!(
+                            registry.quarantines.entry(&agent_id, incarnation),
+                            Some((
+                                QuarantineStage::StartupRecovery,
+                                QuarantineReason::StartupRecoveryTimeout
+                            ))
+                        ) && registry
+                            .quarantines
+                            .clear_after_bootstrap(&agent_id, incarnation)
+                        {
+                            registry.quarantines.persist(&host).await;
+                        }
+                    }
+                    Err(error) => {
+                        let settled = host
+                            .settle_bootstrap_result_isolating_local_failure(
+                                &runtime,
+                                &agent_id,
+                                incarnation,
+                                Err(error),
+                                None,
+                                None,
+                            )
+                            .await;
+                        if let Err(hard_error) = settled {
+                            if hard_error.downcast_ref::<AgentQuarantined>().is_none()
+                                && hard_error.chain().any(|source| {
+                                    source
+                                        .downcast_ref::<crate::runtime::state_mutation::committed_publication::CommittedPublicationRequiresPreparation>()
+                                        .is_some()
+                                })
+                            {
+                                tracing::error!(
+                                    agent_id = %agent_id,
+                                    incarnation,
+                                    disposition = "hard_failure",
+                                    "timed-out startup bootstrap later hit an un-isolatable post-commit hard failure; closing host admission and draining"
+                                );
+                                let _ = host.shutdown().await;
+                            }
+                        }
+                    }
+                }
+            }
+            .with_current_subscriber(),
+        );
+    }
+
     /// Fence the failed incarnation completely (old owner, runtime loop,
     /// background tasks, timers, scheduling, wakes, and delivery) before
     /// returning `Err(AgentQuarantined)` to the startup coordinator (#5593).
     ///
-    /// If fencing cannot prove complete retirement and owner isolation,
-    /// quarantine is rolled back and a hard failure is propagated (#4713).
+    /// Runs the fencing drain in a host-owned task so external cancellation
+    /// cannot leave fencing half-completed. When `fencing_gate` is provided,
+    /// holds the write lock for the full fencing duration so the startup
+    /// coordinator admits no further candidates until fencing finishes.
+    ///
+    /// If fencing cannot prove complete retirement and owner isolation, any
+    /// pre-existing quarantine entry is preserved (or an optimistic entry is
+    /// removed when none existed), and a hard failure is propagated (#4713).
     async fn isolate_post_commit_startup_quarantine(
         &self,
         runtime: &crate::runtime::RuntimeHandle,
         agent_id: &str,
         incarnation: u64,
         summary: crate::runtime::state_mutation::committed_publication::CommittedPublicationSanitizedSummary,
+        fencing_gate: Option<&Arc<tokio::sync::RwLock<()>>>,
+        stop_admitting: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<()> {
-        let owner_epoch = runtime.instance_owner_epoch();
-        let (failure, generation, removed_entry, draining_exit) = {
-            let mut registry = self.inner.runtimes.write().await;
-            let removed_entry = if registry
-                .agents
-                .get(agent_id)
-                .is_some_and(|entry| entry.runtime.same_instance(runtime))
-            {
-                let entry = registry.agents.remove(agent_id).expect("checked entry");
-                entry.runtime.close_execution_admission();
-                registry
-                    .unloading_mutations
-                    .insert(entry.generation, entry.runtime.clone());
-                registry.unloading_exits.insert(
-                    entry.generation,
-                    (entry.task.abort_handle(), entry.phase.clone()),
-                );
-                Some(entry)
-            } else {
-                None
-            };
-            let draining_exit = if removed_entry.is_none() {
-                registry
-                    .unloading_mutations
-                    .iter()
-                    .find_map(|(generation, unloading)| {
-                        unloading.same_instance(runtime).then(|| {
-                            registry
-                                .unloading_exits
-                                .get(generation)
-                                .map(|(abort, phase)| (*generation, abort.clone(), phase.clone()))
-                        })?
-                    })
-            } else {
-                None
-            };
-            let generation = removed_entry
-                .as_ref()
-                .map(|entry| entry.generation)
-                .or_else(|| draining_exit.as_ref().map(|(gen, _, _)| *gen))
-                .unwrap_or_else(|| registry.next_generation.saturating_sub(1));
-            let failure = registry.quarantines.record(
-                agent_id,
-                incarnation,
-                generation,
-                QuarantineStage::StartupRecovery,
-                QuarantineReason::CommittedPublicationRequiresPreparation,
-                None,
-                tokio::time::Instant::now(),
-            );
-            (failure, generation, removed_entry, draining_exit)
+        let _fencing_admission_guard = match fencing_gate {
+            Some(gate) => Some(gate.write().await),
+            None => None,
         };
+        let host = self.clone();
+        let runtime = runtime.clone();
+        let agent_id_owned = agent_id.to_owned();
+        let stop_admitting = stop_admitting.cloned();
+        // Run fencing in a host-owned task so dropping the caller future
+        // cannot interrupt registry cleanup, task join, or owner fencing.
+        let result = tokio::spawn(
+            async move {
+                let agent_id = agent_id_owned.as_str();
+                let owner_epoch = runtime.instance_owner_epoch();
+                let (previous_entry, failure, generation, removed_entry, draining_exit) = {
+                    let mut registry = host.inner.runtimes.write().await;
+                    let previous_entry = registry.quarantines.snapshot_raw_entry(agent_id);
+                    let removed_entry = if registry
+                        .agents
+                        .get(agent_id)
+                        .is_some_and(|entry| entry.runtime.same_instance(&runtime))
+                    {
+                        let entry = registry.agents.remove(agent_id).expect("checked entry");
+                        entry.runtime.close_execution_admission();
+                        registry
+                            .unloading_mutations
+                            .insert(entry.generation, entry.runtime.clone());
+                        registry.unloading_exits.insert(
+                            entry.generation,
+                            (entry.task.abort_handle(), entry.phase.clone()),
+                        );
+                        Some(entry)
+                    } else {
+                        None
+                    };
+                    let draining_exit = if removed_entry.is_none() {
+                        registry
+                            .unloading_mutations
+                            .iter()
+                            .find_map(|(generation, unloading)| {
+                                unloading.same_instance(&runtime).then(|| {
+                                    registry.unloading_exits.get(generation).map(
+                                        |(abort, phase)| {
+                                            (*generation, abort.clone(), phase.clone())
+                                        },
+                                    )
+                                })?
+                            })
+                    } else {
+                        None
+                    };
+                    let generation = removed_entry
+                        .as_ref()
+                        .map(|entry| entry.generation)
+                        .or_else(|| draining_exit.as_ref().map(|(gen, _, _)| *gen))
+                        .unwrap_or_else(|| registry.next_generation.saturating_sub(1));
+                    let failure = registry.quarantines.record(
+                        agent_id,
+                        incarnation,
+                        generation,
+                        QuarantineStage::StartupRecovery,
+                        QuarantineReason::CommittedPublicationRequiresPreparation,
+                        None,
+                        tokio::time::Instant::now(),
+                    );
+                    (
+                        previous_entry,
+                        failure,
+                        generation,
+                        removed_entry,
+                        draining_exit,
+                    )
+                };
 
-        let fencing_result: Result<()> = async {
-            runtime
-                .retire_instance_locally("startup_post_commit_quarantine")
+                let mut resources_joined = false;
+                let fencing_result: Result<()> = async {
+                    runtime
+                        .retire_instance_locally("startup_post_commit_quarantine")
+                        .await;
+
+                    if let Some(mut entry) = removed_entry {
+                        let original_monitor = entry.task.abort_handle();
+                        if tokio::time::timeout(Duration::from_secs(2), &mut entry.task)
+                            .await
+                            .is_err()
+                        {
+                            entry.task.abort();
+                            let _ = entry.task.await;
+                        }
+                        host.acknowledge_registered_loop_exit(&entry.runtime, &original_monitor)
+                            .await?;
+                        let exit_proof = entry
+                            .runtime
+                            .join_retiring_resources_with_process_exit()
+                            .await?;
+                        anyhow::ensure!(
+                            exit_proof.is_some(),
+                            "failed to prove retiring runtime producers exited before quarantine"
+                        );
+                        resources_joined = true;
+                    } else if let Some((_, abort, mut phase)) = draining_exit {
+                        if *phase.borrow_and_update() != super::AgentRuntimePhase::Terminated {
+                            let wait = async {
+                                while *phase.borrow_and_update()
+                                    != super::AgentRuntimePhase::Terminated
+                                {
+                                    if phase.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            };
+                            if tokio::time::timeout(Duration::from_secs(2), wait)
+                                .await
+                                .is_err()
+                            {
+                                abort.abort();
+                                while *phase.borrow_and_update()
+                                    != super::AgentRuntimePhase::Terminated
+                                {
+                                    if phase.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        host.acknowledge_registered_loop_exit(&runtime, &abort)
+                            .await?;
+                        let exit_proof =
+                            runtime.join_retiring_resources_with_process_exit().await?;
+                        anyhow::ensure!(
+                            exit_proof.is_some(),
+                            "failed to prove draining runtime producers exited before quarantine"
+                        );
+                        resources_joined = true;
+                    } else {
+                        anyhow::bail!(
+                            "post-commit quarantine target instance is missing from registry"
+                        );
+                    }
+
+                    #[cfg(any(test, feature = "http-test-support"))]
+                    if let Some(injected) = host
+                        .inner
+                        .post_commit_quarantine_fencing_faults
+                        .lock()
+                        .unwrap()
+                        .get(agent_id)
+                        .cloned()
+                    {
+                        anyhow::bail!(
+                            "injected post-commit quarantine fencing failure: {injected}"
+                        );
+                    }
+
+                    host.inner
+                        .mutation_owners
+                        .fence_owner(agent_id, incarnation, owner_epoch)
+                        .await?;
+                    Ok(())
+                }
                 .await;
 
-            if let Some(mut entry) = removed_entry {
-                let original_monitor = entry.task.abort_handle();
-                if tokio::time::timeout(Duration::from_secs(2), &mut entry.task)
-                    .await
-                    .is_err()
-                {
-                    entry.task.abort();
-                    let _ = entry.task.await;
-                }
-                self.acknowledge_registered_loop_exit(&entry.runtime, &original_monitor)
-                    .await?;
-                let exit_proof = entry
-                    .runtime
-                    .join_retiring_resources_with_process_exit()
-                    .await?;
-                anyhow::ensure!(
-                    exit_proof.is_some(),
-                    "failed to prove retiring runtime producers exited before quarantine"
-                );
-            } else if let Some((_, abort, mut phase)) = draining_exit {
-                if *phase.borrow_and_update() != super::AgentRuntimePhase::Terminated {
-                    let wait = async {
-                        while *phase.borrow_and_update() != super::AgentRuntimePhase::Terminated {
-                            if phase.changed().await.is_err() {
-                                break;
-                            }
+                match fencing_result {
+                    Ok(()) => {
+                        let mut registry = host.inner.runtimes.write().await;
+                        if registry.phase == super::HostRuntimePhase::Open {
+                            registry.unloading_mutations.remove(&generation);
+                            registry.unloading_exits.remove(&generation);
                         }
-                    };
-                    if tokio::time::timeout(Duration::from_secs(2), wait)
-                        .await
-                        .is_err()
-                    {
-                        abort.abort();
-                        while *phase.borrow_and_update() != super::AgentRuntimePhase::Terminated {
-                            if phase.changed().await.is_err() {
-                                break;
-                            }
+                        registry.quarantines.persist(&host).await;
+                        let domains = summary.domains_csv();
+                        tracing::warn!(
+                            agent_id,
+                            incarnation,
+                            generation,
+                            quarantine_reason = "committed_publication_requires_preparation",
+                            commit_certainty = summary.commit_certainty.as_str(),
+                            phase = summary.phase.as_str(),
+                            domains = %domains,
+                            rebuild_attempts = summary.rebuild_attempts,
+                            rebuild_outcome = summary.rebuild_outcome.as_str(),
+                            reason_chain = ?summary.reason_chain,
+                            "isolated agent into post-commit startup quarantine after fencing incarnation"
+                        );
+                        Err(failure.into())
+                    }
+                    Err(_) => {
+                        if let Some(stop) = stop_admitting.as_ref() {
+                            stop.store(true, std::sync::atomic::Ordering::SeqCst);
                         }
+                        {
+                            let mut registry = host.inner.runtimes.write().await;
+                            registry.quarantines.restore_raw_entry(
+                                agent_id,
+                                previous_entry,
+                                incarnation,
+                                generation,
+                            );
+                            if resources_joined && registry.phase == super::HostRuntimePhase::Open {
+                                registry.unloading_mutations.remove(&generation);
+                                registry.unloading_exits.remove(&generation);
+                            }
+                            registry.quarantines.persist(&host).await;
+                        }
+                        let domains = summary.domains_csv();
+                        let hard_error = summary.into_fencing_hard_error();
+                        tracing::error!(
+                            agent_id,
+                            incarnation,
+                            generation,
+                            commit_certainty = hard_error.commit_certainty.as_str(),
+                            phase = hard_error.phase.as_str(),
+                            domains = %domains,
+                            rebuild_attempts = hard_error.rebuild_attempts,
+                            rebuild_outcome = hard_error.rebuild_outcome.as_str(),
+                            disposition = "hard_failure",
+                            hard_error_reason = "fencing_failed",
+                            reason_chain = ?hard_error.reason_chain,
+                            "post-commit startup quarantine fencing failed; escalating to hard failure"
+                        );
+                        Err(anyhow::Error::new(hard_error))
                     }
                 }
-                self.acknowledge_registered_loop_exit(runtime, &abort)
-                    .await?;
-                let exit_proof = runtime.join_retiring_resources_with_process_exit().await?;
-                anyhow::ensure!(
-                    exit_proof.is_some(),
-                    "failed to prove draining runtime producers exited before quarantine"
-                );
-            } else {
-                anyhow::bail!("post-commit quarantine target instance is missing from registry");
             }
-
-            #[cfg(any(test, feature = "http-test-support"))]
-            if let Some(injected) = self
-                .inner
-                .post_commit_quarantine_fencing_faults
-                .lock()
-                .unwrap()
-                .get(agent_id)
-                .cloned()
-            {
-                anyhow::bail!("injected post-commit quarantine fencing failure: {injected}");
-            }
-
-            self.inner
-                .mutation_owners
-                .fence_owner(agent_id, incarnation, owner_epoch)
-                .await?;
-            Ok(())
-        }
+            .with_current_subscriber(),
+        )
         .await;
-
-        match fencing_result {
-            Ok(()) => {
-                let mut registry = self.inner.runtimes.write().await;
-                if registry.phase == super::HostRuntimePhase::Open {
-                    registry.unloading_mutations.remove(&generation);
-                    registry.unloading_exits.remove(&generation);
-                }
-                registry.quarantines.persist(self).await;
-                let domains = summary.domains_csv();
-                tracing::warn!(
-                    agent_id,
-                    incarnation,
-                    generation,
-                    quarantine_reason = "committed_publication_requires_preparation",
-                    commit_certainty = summary.commit_certainty.as_str(),
-                    phase = summary.phase.as_str(),
-                    domains = %domains,
-                    rebuild_attempts = summary.rebuild_attempts,
-                    rebuild_outcome = summary.rebuild_outcome.as_str(),
-                    reason_chain = ?summary.reason_chain,
-                    "isolated agent into post-commit startup quarantine after fencing incarnation"
-                );
-                Err(failure.into())
-            }
-            Err(_) => {
-                let mut registry = self.inner.runtimes.write().await;
-                registry
-                    .quarantines
-                    .remove_matching(agent_id, incarnation, generation);
-                let domains = summary.domains_csv();
-                let mut reason_chain = summary.reason_chain.clone();
-                if !reason_chain.contains(&"startup_quarantine_fencing_failed") {
-                    reason_chain.push("startup_quarantine_fencing_failed");
-                }
-                tracing::error!(
-                    agent_id,
-                    incarnation,
-                    generation,
-                    commit_certainty = summary.commit_certainty.as_str(),
-                    phase = "startup_quarantine_fencing",
-                    domains = %domains,
-                    rebuild_attempts = summary.rebuild_attempts,
-                    rebuild_outcome = summary.rebuild_outcome.as_str(),
-                    disposition = "hard_failure",
-                    hard_error_reason = "fencing_failed",
-                    reason_chain = ?reason_chain,
-                    "post-commit startup quarantine fencing failed; escalating to hard failure"
-                );
-                let hard_error = crate::runtime::state_mutation::committed_publication::CommittedPublicationRequiresPreparation {
-                    commit_certainty: summary.commit_certainty,
-                    phase: crate::runtime::state_mutation::committed_publication::CommittedPublicationPhase::StartupQuarantineFencing,
-                    scope: crate::runtime::state_mutation::committed_publication::CommittedPublicationScopeEvidence {
-                        primary_agent_id: agent_id.to_owned(),
-                        primary_incarnation: incarnation,
-                        owner_epoch,
-                        operation_id: String::new(),
-                        reservation_count: 1,
-                        has_cross_scope_effects: false,
-                    },
-                    failures: summary
-                        .domains
-                        .iter()
-                        .copied()
-                        .map(|domain| crate::runtime::state_mutation::committed_publication::CommittedDomainFailure {
-                            domain,
-                            safety: crate::runtime::state_mutation::committed_publication::CommittedPublicationDomainSafety::Unsafe(
-                                crate::runtime::state_mutation::committed_publication::CommittedPublicationUnsafeReason::FencingFailed,
-                            ),
-                            reason_code: "fencing_failed",
-                        })
-                        .collect(),
-                    rebuild_attempts: summary.rebuild_attempts,
-                    rebuild_outcome: summary.rebuild_outcome,
-                    unsafe_reason: Some(
-                        crate::runtime::state_mutation::committed_publication::CommittedPublicationUnsafeReason::FencingFailed,
-                    ),
-                    obligations_preserved: false,
-                    reason_chain,
-                };
-                Err(anyhow::Error::new(hard_error))
-            }
+        match result {
+            Ok(outcome) => outcome,
+            Err(join_error) => Err(anyhow::Error::new(join_error)),
         }
     }
 
