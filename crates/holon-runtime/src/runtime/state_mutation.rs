@@ -2257,7 +2257,12 @@ impl RuntimeMutation {
                         notification_failed = true;
                         return Err(error);
                     }
-                    if current.has_event_address(&event.id) && event.current_record().is_none() {
+                    // A `Deleting` scope records `CurrentAddressFact::Unprepared`
+                    // without birthing new live Current addresses; only a
+                    // `Qualified` address missing its record violates integrity.
+                    if current.has_qualified_event_address(&event.id)
+                        && event.current_record().is_none()
+                    {
                         notification_failed = true;
                         anyhow::bail!(
                             "Current tracked audit event failed to qualify for live publication"

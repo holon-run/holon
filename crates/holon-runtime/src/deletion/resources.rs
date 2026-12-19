@@ -543,26 +543,33 @@ impl Attempt {
             let git_outcome = run_worktree_remove(&workspace.workspace_anchor, path);
             match git_outcome {
                 Ok(result) if result.status.success() => {}
-                Ok(_) => {
-                    // `git worktree remove` exited non-zero after `intent_at`
-                    // was committed. Verify double-absence first in case Git
-                    // completed removal before reporting an error (#5602).
+                Ok(result) if result.status.code().is_some() => {
+                    // `git worktree remove` synchronously exited with an
+                    // explicit non-zero status code (not killed by a signal)
+                    // after `intent_at` was committed. Verify double-absence
+                    // first in case Git completed removal before reporting an
+                    // error (#5602).
                     if evidence::require_double_absent(&workspace, &root).is_ok() {
                         evidence::archive_absent(db, &workspace, &root)
                             .map_err(|_| "removal_unconfirmed")?;
                         return Ok("removed");
                     }
-                    // If the immutable registration, live checkout generation,
-                    // unlocked state, and clean working tree (including
-                    // submodules) all remain provably intact, Git refused
-                    // removal synchronously without mutating the worktree.
-                    // Roll back `intent_at` at settlement and classify as
-                    // retryable `git_failed`.
+                    // Re-verify registration hash parity, absence of newly
+                    // added holders or removal_intent, retirability, live
+                    // checkout generation, unlocked state, and clean working
+                    // tree (including submodules). Only when all remain intact
+                    // do we roll back `intent_at` at settlement and classify
+                    // as retryable `git_failed`.
                     let registration_intact =
                         roots.get(&self.root).ok().flatten().is_some_and(|latest| {
                             latest.removed_at.is_none()
                                 && handoff::registration_hash(&latest).ok().as_ref()
                                     == self.registration.as_ref()
+                                && latest.worktree.as_ref().is_some_and(|tree| {
+                                    tree.authorized_agent_ids.is_empty()
+                                        && tree.removal_intent.is_none()
+                                })
+                                && roots.check_worktree_retirable(&latest).is_ok()
                                 && verify(&workspace, &latest).is_ok()
                         });
                     if registration_intact {
@@ -570,9 +577,10 @@ impl Attempt {
                     }
                     return Err(InspectError::Reason("removal_unconfirmed"));
                 }
-                Err(_) => {
-                    // Timeout or process error leaves the Git outcome unknown.
-                    // Settle as `removed` only if double-absent is confirmed;
+                Ok(_) | Err(_) => {
+                    // Signal termination (`status.code().is_none()`), timeout,
+                    // or process error leaves the Git outcome unknown. Settle
+                    // as `removed` only if double-absent is confirmed;
                     // otherwise keep `intent_at` fenced as `removal_unconfirmed`
                     // and never blindly replay `git worktree remove` (#5602).
                     if evidence::require_double_absent(&workspace, &root).is_ok() {
@@ -614,10 +622,11 @@ type WorktreeRemoveHook =
     Box<dyn FnOnce(&std::path::Path, &str) -> Result<std::process::Output> + Send + 'static>;
 
 #[cfg(all(test, holon_lib_test_shard = "d"))]
-fn worktree_remove_test_hooks(
-) -> &'static std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, WorktreeRemoveHook>> {
+fn worktree_remove_test_hooks() -> &'static std::sync::Mutex<
+    std::collections::BTreeMap<std::path::PathBuf, (u64, WorktreeRemoveHook)>,
+> {
     static HOOKS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, WorktreeRemoveHook>>,
+        std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, (u64, WorktreeRemoveHook)>>,
     > = std::sync::OnceLock::new();
     HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
@@ -628,15 +637,24 @@ fn take_worktree_remove_test_hook(path: &std::path::Path) -> Option<WorktreeRemo
         .lock()
         .expect("worktree remove test hook mutex poisoned")
         .remove(path)
+        .map(|(_, hook)| hook)
 }
 
 #[cfg(all(test, holon_lib_test_shard = "d"))]
-pub(crate) struct WorktreeRemoveHookGuard(std::path::PathBuf);
+pub(crate) struct WorktreeRemoveHookGuard(std::path::PathBuf, u64);
 
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 impl Drop for WorktreeRemoveHookGuard {
     fn drop(&mut self) {
-        let _ = take_worktree_remove_test_hook(&self.0);
+        let mut hooks = worktree_remove_test_hooks()
+            .lock()
+            .expect("worktree remove test hook mutex poisoned");
+        if hooks
+            .get(&self.0)
+            .is_some_and(|(token, _)| *token == self.1)
+        {
+            hooks.remove(&self.0);
+        }
     }
 }
 
@@ -645,11 +663,13 @@ pub(crate) fn install_worktree_remove_test_hook(
     path: std::path::PathBuf,
     hook: impl FnOnce(&std::path::Path, &str) -> Result<std::process::Output> + Send + 'static,
 ) -> WorktreeRemoveHookGuard {
+    static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     worktree_remove_test_hooks()
         .lock()
         .expect("worktree remove test hook mutex poisoned")
-        .insert(path.clone(), Box::new(hook));
-    WorktreeRemoveHookGuard(path)
+        .insert(path.clone(), (token, Box::new(hook)));
+    WorktreeRemoveHookGuard(path, token)
 }
 
 type Check<T = &'static str> = std::result::Result<T, &'static str>;

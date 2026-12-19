@@ -796,8 +796,11 @@ impl CommittedCurrentWrites {
         Ok(())
     }
 
-    pub(crate) fn has_event_address(&self, id: &str) -> bool {
-        self.outcome(CurrentFamily::Event, id).is_some()
+    pub(crate) fn has_qualified_event_address(&self, id: &str) -> bool {
+        matches!(
+            self.outcome(CurrentFamily::Event, id),
+            Some((CurrentAddressFact::Qualified(_), _))
+        )
     }
 
     pub(crate) fn qualify_notification(

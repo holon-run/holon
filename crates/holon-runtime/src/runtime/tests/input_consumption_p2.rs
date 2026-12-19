@@ -104,72 +104,96 @@ impl AgentProvider for LiveProvider {
             });
         let turn = latest_turn(&runtime);
         let batches_before = turn.live_input_batches.len();
-        for injection in step.inputs {
-            for index in 0..injection.count {
-                let key = format!("p2-{round}-{}-{index}", self.sources.lock().await.len());
-                let body = format!("{key}:{}", "x".repeat(injection.body_bytes));
-                let id = match injection.source {
-                    Source::Operator => {
-                        let message = MessageEnvelope::new(
-                            "default",
-                            MessageKind::OperatorPrompt,
-                            MessageOrigin::Operator {
-                                actor_id: Some("p2-operator".into()),
-                                actor_display_name: None,
-                            },
-                            AuthorityClass::OperatorInstruction,
-                            Priority::Interject,
-                            MessageBody::Text { text: body },
-                        )
-                        .with_admission(
-                            MessageDeliverySurface::HttpControlPrompt,
-                            AdmissionContext::ControlAuthenticated,
-                        );
-                        let id = message.id.clone();
-                        runtime.enqueue(message).await.unwrap();
-                        id
+        let step_inputs = step.inputs;
+        if !step_inputs.is_empty() {
+            // Run simulated concurrent arrivals in a spawned task on the
+            // current-thread executor so their transition commits execute from
+            // `block_on`'s root frame instead of stacking on top of the active
+            // provider poll stack.
+            let inject_runtime = runtime.clone();
+            let inject_turn_id = turn.turn_id.clone();
+            let mut next_source_index = self.sources.lock().await.len();
+            let injected_ids = tokio::spawn(async move {
+                let mut ids = Vec::new();
+                for injection in step_inputs {
+                    for index in 0..injection.count {
+                        let key = format!("p2-{round}-{next_source_index}-{index}");
+                        let body = format!("{key}:{}", "x".repeat(injection.body_bytes));
+                        let id = match injection.source {
+                            Source::Operator => {
+                                let message = MessageEnvelope::new(
+                                    "default",
+                                    MessageKind::OperatorPrompt,
+                                    MessageOrigin::Operator {
+                                        actor_id: Some("p2-operator".into()),
+                                        actor_display_name: None,
+                                    },
+                                    AuthorityClass::OperatorInstruction,
+                                    Priority::Interject,
+                                    MessageBody::Text { text: body },
+                                )
+                                .with_admission(
+                                    MessageDeliverySurface::HttpControlPrompt,
+                                    AdmissionContext::ControlAuthenticated,
+                                );
+                                let id = message.id.clone();
+                                inject_runtime.enqueue(message).await.unwrap();
+                                id
+                            }
+                            Source::Message {
+                                sender,
+                                valid_sender,
+                            } => {
+                                message(
+                                    &inject_runtime,
+                                    injection.owner.as_deref(),
+                                    sender,
+                                    &key,
+                                    &body,
+                                    valid_sender,
+                                )
+                                .await
+                                .id
+                            }
+                            Source::Result { kind, same_turn } => {
+                                task_result(
+                                    &inject_runtime,
+                                    injection.owner.as_deref(),
+                                    &key,
+                                    &body,
+                                    kind,
+                                    if same_turn {
+                                        &inject_turn_id
+                                    } else {
+                                        "older-parent-turn"
+                                    },
+                                )
+                                .await
+                            }
+                        };
+                        ids.push(id);
+                        next_source_index += 1;
                     }
-                    Source::Message {
-                        sender,
-                        valid_sender,
-                    } => {
-                        Box::pin(message(
-                            &runtime,
-                            injection.owner.as_deref(),
-                            sender,
-                            &key,
-                            &body,
-                            valid_sender,
-                        ))
-                        .await
-                        .id
-                    }
-                    Source::Result { kind, same_turn } => {
-                        Box::pin(task_result(
-                            &runtime,
-                            injection.owner.as_deref(),
-                            &key,
-                            &body,
-                            kind,
-                            if same_turn {
-                                &turn.turn_id
-                            } else {
-                                "older-parent-turn"
-                            },
-                        ))
-                        .await
-                    }
-                };
-                self.sources.lock().await.push(id);
-            }
+                }
+                ids
+            })
+            .await
+            .unwrap();
+            self.sources.lock().await.extend(injected_ids);
         }
         // Delivery while the provider is in flight cannot attach to that request.
         assert_eq!(
             latest_turn(&runtime).live_input_batches.len(),
             batches_before
         );
-        if let Some(snapshots) = self.task_domain_snapshots.lock().await.as_mut() {
-            snapshots.push(ready_task_domain(&runtime).await);
+        if self.task_domain_snapshots.lock().await.is_some() {
+            let snap_runtime = runtime.clone();
+            let snap = tokio::spawn(async move { ready_task_domain(&snap_runtime).await })
+                .await
+                .unwrap();
+            if let Some(snapshots) = self.task_domain_snapshots.lock().await.as_mut() {
+                snapshots.push(snap);
+            }
         }
         let blocks = match step.reply {
             Reply::Final => vec![ModelBlock::Text {
@@ -285,8 +309,12 @@ impl AgentProvider for LiveProvider {
         };
         if let Some(fault) = self.attachment_fault.lock().await.take() {
             let sources = self.sources.lock().await.clone();
-            *self.before_attachment.lock().await =
-                Some(attachment_snapshot(&runtime, &sources).await);
+            let snap_runtime = runtime.clone();
+            let snap =
+                tokio::spawn(async move { attachment_snapshot(&snap_runtime, &sources).await })
+                    .await
+                    .unwrap();
+            *self.before_attachment.lock().await = Some(snap);
             runtime.inject_next_transition_fault(fault);
         }
         Ok(ProviderTurnResponse {
@@ -337,24 +365,31 @@ fn live_context_config() -> ContextConfig {
     }
 }
 
-async fn fixture() -> (TempDir, TempDir, RuntimeHandle, Arc<LiveProvider>) {
-    let data = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let provider = Arc::new(LiveProvider::default());
-    // Keep context pressure separate from the live-input byte-budget assertions.
-    let runtime = RuntimeHandle::new(
-        "default",
-        data.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        provider.clone(),
-        "default".into(),
-        live_context_config(),
-    )
-    .unwrap();
-    isolate_test_user_home(&runtime);
-    *provider.runtime.lock().await = Some(runtime.clone());
-    (data, workspace, runtime, provider)
+#[inline(never)]
+fn fixture() -> std::pin::Pin<
+    Box<
+        impl std::future::Future<Output = (TempDir, TempDir, RuntimeHandle, Arc<LiveProvider>)> + Send,
+    >,
+> {
+    Box::pin(async move {
+        let data = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let provider = Arc::new(LiveProvider::default());
+        // Keep context pressure separate from the live-input byte-budget assertions.
+        let runtime = RuntimeHandle::new(
+            "default",
+            data.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            provider.clone(),
+            "default".into(),
+            live_context_config(),
+        )
+        .unwrap();
+        isolate_test_user_home(&runtime);
+        *provider.runtime.lock().await = Some(runtime.clone());
+        (data, workspace, runtime, provider)
+    })
 }
 
 async fn owner(runtime: &RuntimeHandle, label: &str) -> String {
@@ -408,159 +443,173 @@ fn prepare_message(
     .unwrap()
 }
 
-async fn message(
-    runtime: &RuntimeHandle,
-    owner: Option<&str>,
-    sender: &str,
-    key: &str,
-    body: &str,
+#[inline(never)]
+fn message<'a>(
+    runtime: &'a RuntimeHandle,
+    owner: Option<&'a str>,
+    sender: &'a str,
+    key: &'a str,
+    body: &'a str,
     valid_sender: bool,
-) -> MessageEnvelope {
-    let mut prepared = prepare_message("default", sender, key, body);
-    prepared.message.work_item_id = owner.map(str::to_owned);
-    prepared.message.created_at = runtime.now();
-    if !valid_sender {
-        // This input never had an accepted sender route. Publish it once,
-        // rather than corrupting the evidence of an accepted delivery.
-        prepared.message.routing_context = None;
-        return runtime.enqueue(prepared.message).await.unwrap();
-    }
-    let id = runtime
-        .agent_message_delivery_service()
-        .deliver(&prepared)
-        .await
-        .unwrap()
-        .message_id
-        .unwrap();
-    runtime.storage().read_message_by_id(&id).unwrap().unwrap()
+) -> std::pin::Pin<Box<impl std::future::Future<Output = MessageEnvelope> + Send + 'a>> {
+    Box::pin(async move {
+        let mut prepared = prepare_message("default", sender, key, body);
+        prepared.message.work_item_id = owner.map(str::to_owned);
+        prepared.message.created_at = runtime.now();
+        if !valid_sender {
+            // This input never had an accepted sender route. Publish it once,
+            // rather than corrupting the evidence of an accepted delivery.
+            prepared.message.routing_context = None;
+            return runtime.enqueue(prepared.message).await.unwrap();
+        }
+        let id = runtime
+            .agent_message_delivery_service()
+            .deliver(&prepared)
+            .await
+            .unwrap()
+            .message_id
+            .unwrap();
+        runtime.storage().read_message_by_id(&id).unwrap().unwrap()
+    })
 }
 
-async fn task_result(
-    runtime: &RuntimeHandle,
-    owner: Option<&str>,
-    id: &str,
-    body: &str,
+#[inline(never)]
+fn task_result<'a>(
+    runtime: &'a RuntimeHandle,
+    owner: Option<&'a str>,
+    id: &'a str,
+    body: &'a str,
     kind: TaskKind,
-    parent_turn: &str,
-) -> String {
-    let recovery = if kind == TaskKind::AgentMessageWait {
-        // The outbound receipt and its cursor must precede the real reply.
-        let mut request = prepare_message(
-            "p2-peer",
-            "default",
-            &format!("{id}-request"),
-            "observe p2 reply",
-        );
-        request.record.outcome = crate::types::AgentMessageDeliveryOutcome::Accepted;
-        request.record.state = AgentMessageDeliveryState::Queued;
-        request.record.accepted_at = Some(runtime.now());
-        let boundary = runtime
-            .inner
-            .runtime_db
-            .transaction(|tx| {
-                crate::runtime_db::agent_message_delivery::insert_delivery_tx(tx, &request.record)?;
-                Ok(tx.last_insert_rowid())
+    parent_turn: &'a str,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = String> + Send + 'a>> {
+    Box::pin(async move {
+        let recovery = if kind == TaskKind::AgentMessageWait {
+            // The outbound receipt and its cursor must precede the real reply.
+            let mut request = prepare_message(
+                "p2-peer",
+                "default",
+                &format!("{id}-request"),
+                "observe p2 reply",
+            );
+            request.record.outcome = crate::types::AgentMessageDeliveryOutcome::Accepted;
+            request.record.state = AgentMessageDeliveryState::Queued;
+            request.record.accepted_at = Some(runtime.now());
+            let boundary = runtime
+                .inner
+                .runtime_db
+                .transaction(|tx| {
+                    crate::runtime_db::agent_message_delivery::insert_delivery_tx(
+                        tx,
+                        &request.record,
+                    )?;
+                    Ok(tx.last_insert_rowid())
+                })
+                .unwrap();
+            Some(TaskRecoverySpec::AgentMessageWait {
+                summary: "p2 reply waiter".into(),
+                message: "observe p2 reply".into(),
+                target_agent_id: "p2-peer".into(),
+                authority_class: AuthorityClass::RuntimeInstruction,
+                delivery_id: Some(request.record.delivery_id),
+                after_delivery_rowid: Some(boundary),
+                reply_deadline_at: None,
+                requester_incarnation: None,
             })
-            .unwrap();
-        Some(TaskRecoverySpec::AgentMessageWait {
-            summary: "p2 reply waiter".into(),
-            message: "observe p2 reply".into(),
-            target_agent_id: "p2-peer".into(),
-            authority_class: AuthorityClass::RuntimeInstruction,
-            delivery_id: Some(request.record.delivery_id),
-            after_delivery_rowid: Some(boundary),
-            reply_deadline_at: None,
-            requester_incarnation: None,
-        })
-    } else {
-        None
-    };
-    let mut task = TaskRecord {
-        id: id.into(),
-        agent_id: "default".into(),
-        kind,
-        status: TaskStatus::Running,
-        created_at: runtime.now(),
-        updated_at: runtime.now(),
-        parent_message_id: None,
-        work_item_id: owner.map(str::to_owned),
-        summary: None,
-        detail: Some(serde_json::json!({
-            "rejoin_obligation_id": id,
-            "rejoin_generation": 1,
-            "parent_turn_id": parent_turn,
-            "terminal_reentry": true,
-        })),
-        recovery,
-    };
-    runtime
-        .persist_task_transition(&task, "task_created")
-        .await
-        .unwrap();
-    if kind == TaskKind::AgentMessageWait {
-        let reply = message(runtime, owner, "p2-peer", id, body, true).await;
-        let mut detail = task.detail.clone().unwrap();
-        let Some(TaskRecoverySpec::AgentMessageWait {
-            after_delivery_rowid: Some(boundary),
-            ..
-        }) = task.recovery.as_ref()
-        else {
-            panic!("reply fixture must capture its request cursor");
+        } else {
+            None
         };
-        detail["message_id"] = serde_json::json!(reply.id);
-        detail["message_wait_after_delivery_rowid"] = serde_json::json!(boundary);
-        detail["response_delivery_id"] =
-            reply.metadata.as_ref().unwrap()["agent_message_delivery"]["delivery_id"].clone();
-        Box::pin(runtime.finish_agent_message_wait(
-            &task,
-            TaskStatus::Completed,
-            detail,
-            String::new(),
-        ))
-        .await
-        .unwrap();
-        return runtime
-            .storage()
-            .latest_task_record(id)
-            .unwrap()
-            .unwrap()
-            .parent_message_id
-            .unwrap();
-    }
-    let mut source = MessageEnvelope::new(
-        "default",
-        MessageKind::TaskResult,
-        MessageOrigin::Task { task_id: id.into() },
-        AuthorityClass::RuntimeInstruction,
-        Priority::Normal,
-        MessageBody::Text { text: body.into() },
-    )
-    .with_admission(
-        MessageDeliverySurface::TaskRejoin,
-        AdmissionContext::RuntimeOwned,
-    );
-    source.work_item_id = owner.map(str::to_owned);
-    source.task_id = Some(task.id.clone());
-    source.metadata = Some(serde_json::json!({
-        "task_id": id,
-        "task_kind": kind.as_str(),
-        "task_status": "completed",
-        "task_detail": task.detail,
-        "task_result_id": source.id,
-        "work_item_id": owner,
-    }));
-    task.status = TaskStatus::Completed;
-    task.parent_message_id = Some(source.id.clone());
-    if kind == TaskKind::ChildAgentTask {
-        Box::pin(runtime.commit_terminal_child_task_result(&task, "task_completed", &source, None))
+        let mut task = TaskRecord {
+            id: id.into(),
+            agent_id: "default".into(),
+            kind,
+            status: TaskStatus::Running,
+            created_at: runtime.now(),
+            updated_at: runtime.now(),
+            parent_message_id: None,
+            work_item_id: owner.map(str::to_owned),
+            summary: None,
+            detail: Some(serde_json::json!({
+                "rejoin_obligation_id": id,
+                "rejoin_generation": 1,
+                "parent_turn_id": parent_turn,
+                "terminal_reentry": true,
+            })),
+            recovery,
+        };
+        runtime
+            .persist_task_transition(&task, "task_created")
             .await
             .unwrap();
-    } else {
-        Box::pin(runtime.commit_terminal_task_result(&task, "task_completed", &source))
+        if kind == TaskKind::AgentMessageWait {
+            let reply = message(runtime, owner, "p2-peer", id, body, true).await;
+            let mut detail = task.detail.clone().unwrap();
+            let Some(TaskRecoverySpec::AgentMessageWait {
+                after_delivery_rowid: Some(boundary),
+                ..
+            }) = task.recovery.as_ref()
+            else {
+                panic!("reply fixture must capture its request cursor");
+            };
+            detail["message_id"] = serde_json::json!(reply.id);
+            detail["message_wait_after_delivery_rowid"] = serde_json::json!(boundary);
+            detail["response_delivery_id"] =
+                reply.metadata.as_ref().unwrap()["agent_message_delivery"]["delivery_id"].clone();
+            Box::pin(runtime.finish_agent_message_wait(
+                &task,
+                TaskStatus::Completed,
+                detail,
+                String::new(),
+            ))
             .await
             .unwrap();
-    }
-    source.id
+            return runtime
+                .storage()
+                .latest_task_record(id)
+                .unwrap()
+                .unwrap()
+                .parent_message_id
+                .unwrap();
+        }
+        let mut source = MessageEnvelope::new(
+            "default",
+            MessageKind::TaskResult,
+            MessageOrigin::Task { task_id: id.into() },
+            AuthorityClass::RuntimeInstruction,
+            Priority::Normal,
+            MessageBody::Text { text: body.into() },
+        )
+        .with_admission(
+            MessageDeliverySurface::TaskRejoin,
+            AdmissionContext::RuntimeOwned,
+        );
+        source.work_item_id = owner.map(str::to_owned);
+        source.task_id = Some(task.id.clone());
+        source.metadata = Some(serde_json::json!({
+            "task_id": id,
+            "task_kind": kind.as_str(),
+            "task_status": "completed",
+            "task_detail": task.detail,
+            "task_result_id": source.id,
+            "work_item_id": owner,
+        }));
+        task.status = TaskStatus::Completed;
+        task.parent_message_id = Some(source.id.clone());
+        if kind == TaskKind::ChildAgentTask {
+            Box::pin(runtime.commit_terminal_child_task_result(
+                &task,
+                "task_completed",
+                &source,
+                None,
+            ))
+            .await
+            .unwrap();
+        } else {
+            Box::pin(runtime.commit_terminal_task_result(&task, "task_completed", &source))
+                .await
+                .unwrap();
+        }
+        source.id
+    })
 }
 
 async fn claim(runtime: &RuntimeHandle) -> scheduler_executor::ScheduledMessage {
@@ -889,33 +938,36 @@ fn source_bodies(runtime: &RuntimeHandle, sources: &[String]) -> Vec<String> {
         .collect()
 }
 
-async fn restart_live_runtime(
-    data: &TempDir,
-    workspace: &TempDir,
+#[inline(never)]
+fn restart_live_runtime<'a>(
+    data: &'a TempDir,
+    workspace: &'a TempDir,
     runtime: RuntimeHandle,
-    provider: &Arc<LiveProvider>,
-) -> RuntimeHandle {
-    *provider.runtime.lock().await = None;
-    drop(runtime);
-    let runtime = RuntimeHandle::new(
-        "default",
-        data.path().to_path_buf(),
-        workspace.path().to_path_buf(),
-        "http://127.0.0.1:7878".into(),
-        provider.clone(),
-        "default".into(),
-        live_context_config(),
-    )
-    .unwrap();
-    isolate_test_user_home(&runtime);
-    *provider.runtime.lock().await = Some(runtime.clone());
-    assert_eq!(
-        Box::pin(runtime.recover_scheduler_bootstrap_claims())
-            .await
-            .unwrap(),
-        1,
-    );
-    runtime
+    provider: &'a Arc<LiveProvider>,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = RuntimeHandle> + Send + 'a>> {
+    Box::pin(async move {
+        *provider.runtime.lock().await = None;
+        drop(runtime);
+        let runtime = RuntimeHandle::new(
+            "default",
+            data.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            provider.clone(),
+            "default".into(),
+            live_context_config(),
+        )
+        .unwrap();
+        isolate_test_user_home(&runtime);
+        *provider.runtime.lock().await = Some(runtime.clone());
+        assert_eq!(
+            Box::pin(runtime.recover_scheduler_bootstrap_claims())
+                .await
+                .unwrap(),
+            1,
+        );
+        runtime
+    })
 }
 
 #[tokio::test]
@@ -1377,54 +1429,49 @@ async fn assert_batchless_ancestor_restart(defect: Option<&str>) {
 
 #[tokio::test]
 async fn p2_interrupted_restart_restores_mixed_operator_and_live_inputs() {
-    Box::pin(assert_mixed_operator_live_restart(None, false)).await;
+    let lifecycle_stop = false;
+    Box::pin(assert_mixed_operator_live_restart(None, lifecycle_stop)).await;
 }
 
 #[tokio::test]
 async fn p2_repeated_lifecycle_restart_restores_mixed_operator_and_live_inputs() {
-    Box::pin(assert_mixed_operator_live_restart(None, true)).await;
+    let lifecycle_stop = true;
+    Box::pin(assert_mixed_operator_live_restart(None, lifecycle_stop)).await;
 }
 
-/// Runs on an explicit stack: the admission-evidence recovery chain polls a deep
-/// async state machine whose frame sizes follow codegen layout. Boxing the ACP
-/// session state narrowed it enough for the default 2 MiB libtest stack under a
-/// local default profile, but the CI test profile (`line-tables-only` debug,
-/// `codegen-units=16`, debug assertions) still overflows, so the stack margin
-/// stays expressed here instead of depending on the build profile. The scenario
-/// is still single-flow; only the stack size differs from a plain `#[tokio::test]`.
-#[test]
-fn p2_mixed_operator_recovery_requires_admission_evidence() {
-    let thread = std::thread::Builder::new()
-        .name("p2-admission-evidence".into())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("build p2 admission evidence runtime")
-                .block_on(async {
-                    for defect in [
-                        "missing_transcript",
-                        "foreign_transcript",
-                        "queued",
-                        "wrong_authority",
-                    ] {
-                        Box::pin(assert_mixed_operator_live_restart(Some(defect), false)).await;
-                        if defect != "queued" {
-                            Box::pin(assert_mixed_operator_live_restart_with_evidence(
-                                Some(defect),
-                                false,
-                                true,
-                            ))
-                            .await;
-                        }
-                    }
-                });
-        })
-        .expect("spawn p2 admission evidence thread");
-    if let Err(panic) = thread.join() {
-        std::panic::resume_unwind(panic);
+#[tokio::test]
+async fn p2_mixed_operator_recovery_requires_admission_evidence() {
+    for defect in [
+        "missing_transcript",
+        "foreign_transcript",
+        "queued",
+        "wrong_authority",
+    ] {
+        Box::pin(assert_mixed_operator_live_restart(Some(defect), false)).await;
+        if defect != "queued" {
+            Box::pin(assert_mixed_operator_live_restart_with_evidence(
+                Some(defect),
+                false,
+                true,
+            ))
+            .await;
+        }
     }
+}
+
+struct MixedOperatorPredecessorFixture {
+    data: TempDir,
+    workspace: TempDir,
+    runtime: RuntimeHandle,
+    provider: Arc<LiveProvider>,
+    anchor_id: String,
+    predecessor: TurnRecord,
+    result_id: String,
+    operator_id: String,
+    operator: MessageEnvelope,
+    operator_body: String,
+    original_activation: String,
+    original_settlement: crate::runtime_db::TaskResultSettlementRecord,
 }
 
 async fn assert_mixed_operator_live_restart(defect: Option<&str>, repeated: bool) {
@@ -1434,342 +1481,490 @@ async fn assert_mixed_operator_live_restart(defect: Option<&str>, repeated: bool
     .await;
 }
 
+#[inline(never)]
+fn setup_mixed_operator_predecessor_phase(
+    repeated: bool,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = MixedOperatorPredecessorFixture> + Send>> {
+    Box::pin(async move {
+        let (data, workspace, runtime, provider) = fixture().await;
+        let producer = owner(&runtime, "p2 mixed original task owner").await;
+        // Bound WorkItem claims retain their one-replay poison-message fence.
+        let receiver = if repeated {
+            None
+        } else {
+            Some(owner(&runtime, "p2 mixed interrupted owner").await)
+        };
+        *provider.steps.lock().await = vec![
+            Step {
+                inputs: vec![result(Some(&producer), TaskKind::CommandTask, true, 1)],
+                reply: Reply::PairedTools,
+            },
+            Step {
+                inputs: vec![Injection {
+                    source: Source::Operator,
+                    owner: None,
+                    count: 1,
+                    body_bytes: 6000,
+                }],
+                reply: Reply::PairedTools,
+            },
+            Step {
+                inputs: Vec::new(),
+                reply: Reply::Interrupt,
+            },
+            Step {
+                inputs: vec![ordinary(receiver.as_deref(), "p2-peer", true)],
+                reply: Reply::PairedTools,
+            },
+            Step {
+                inputs: Vec::new(),
+                reply: if repeated {
+                    Reply::Interrupt
+                } else {
+                    Reply::Final
+                },
+            },
+            Step {
+                inputs: Vec::new(),
+                reply: Reply::PairedTools,
+            },
+            Step {
+                inputs: Vec::new(),
+                reply: Reply::Final,
+            },
+        ];
+        if !repeated {
+            provider.steps.lock().await.truncate(5);
+        }
+        let anchor = message(
+            &runtime,
+            receiver.as_deref(),
+            "p2-peer",
+            "mixed-anchor",
+            "p2 mixed anchor",
+            true,
+        )
+        .await;
+        let scheduled = Box::pin(claim(&runtime)).await;
+        let mut processing = Box::pin(runtime.process_message_with_plan_deferred(
+            scheduled.message,
+            scheduled.dispatch_plan,
+            &scheduled.scheduler_decision,
+        ));
+        tokio::select! {
+            _ = &mut processing => panic!("mixed predecessor must remain in flight"),
+            ready = tokio::time::timeout(std::time::Duration::from_secs(10), provider.interrupted.notified()) => ready.unwrap(),
+        }
+        drop(processing);
+        let predecessor = latest_turn(&runtime);
+        let sources = provider.sources.lock().await.clone();
+        let result_id = sources[0].clone();
+        let operator_id = sources[1].clone();
+        let operator = runtime
+            .storage()
+            .read_message_by_id(&operator_id)
+            .unwrap()
+            .unwrap();
+        let operator_body = message_text(&operator.body);
+        assert_eq!(predecessor.live_input_batches.len(), 1);
+        assert!(!live_ids(&predecessor).contains(&operator_id));
+        assert!(predecessor.input_message_ids.contains(&operator_id));
+        assert!(scheduler::is_operator_interjection_message(&operator));
+        let original_activation = predecessor.live_input_batches[0].activation_id.clone();
+        let original_settlement = runtime
+            .inner
+            .runtime_db
+            .task_result_settlements()
+            .latest_for_message(&result_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            original_settlement.state,
+            TaskResultSettlementState::CallerAdmitted
+        );
+        assert_eq!(
+            original_settlement.work_item_id.as_deref(),
+            Some(producer.as_str())
+        );
+        assert_eq!(
+            visible(&provider.requests.lock().await[2])
+                .matches(operator_body.as_str())
+                .count(),
+            1
+        );
+        MixedOperatorPredecessorFixture {
+            data,
+            workspace,
+            runtime,
+            provider,
+            anchor_id: anchor.id,
+            predecessor,
+            result_id,
+            operator_id,
+            operator,
+            operator_body,
+            original_activation,
+            original_settlement,
+        }
+    })
+}
+
+#[inline(never)]
+fn prepare_mixed_operator_recovery_runtime_phase<'a>(
+    data: &'a TempDir,
+    workspace: &'a TempDir,
+    runtime: RuntimeHandle,
+    provider: &'a Arc<LiveProvider>,
+    anchor_id: &'a str,
+    operator_id: &'a str,
+    operator: &'a MessageEnvelope,
+    defect: Option<&'a str>,
+    qualified_tamper: bool,
+) -> std::pin::Pin<
+    Box<
+        impl std::future::Future<
+                Output = (
+                    RuntimeHandle,
+                    Option<TempDir>,
+                    scheduler_executor::ScheduledMessage,
+                ),
+            > + Send
+            + 'a,
+    >,
+> {
+    Box::pin(async move {
+        let runtime = restart_live_runtime(data, workspace, runtime, provider).await;
+        // Claim before corrupting Queue selection; keep the admitted recovery anchor.
+        let scheduled = if qualified_tamper || defect == Some("queued") {
+            Some(Box::pin(claim(&runtime)).await)
+        } else {
+            None
+        };
+        let transcript_id: String = runtime
+            .inner
+            .runtime_db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT evidence_id FROM transcript_entries
+                 WHERE message_id = ?1 AND kind = 'incoming_message'",
+                [operator_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut historical_home = None;
+        if let Some(defect) = defect {
+            let amend = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
+                match defect {
+                    "missing_transcript" => {
+                        tx.execute(
+                            "DELETE FROM transcript_entries WHERE message_id = ?1",
+                            [operator_id],
+                        )?;
+                    }
+                    "foreign_transcript" => {
+                        let payload: String = tx.query_row(
+                            "SELECT payload_json FROM transcript_entries WHERE evidence_id = ?1",
+                            [&transcript_id],
+                            |row| row.get(0),
+                        )?;
+                        let mut entry: crate::types::TranscriptEntry =
+                            serde_json::from_str(&payload)?;
+                        entry.data["turn_id"] = serde_json::json!("unrelated-turn");
+                        let payload = serde_json::to_string(&entry)?;
+                        // Historical evidence must be canonical before migration;
+                        // live tamper intentionally retains its old qualification.
+                        let hash = if qualified_tamper {
+                            tx.query_row(
+                                "SELECT content_hash FROM transcript_entries WHERE evidence_id = ?1",
+                                [&transcript_id],
+                                |row| row.get::<_, String>(0),
+                            )?
+                        } else {
+                            crate::runtime_db::evidence::content_hash(&payload)
+                        };
+                        assert_eq!(
+                            tx.execute(
+                                "UPDATE transcript_entries SET turn_id = ?1, payload_json = ?2,
+                                                               content_hash = ?4
+                                 WHERE evidence_id = ?3",
+                                rusqlite::params!["unrelated-turn", payload, transcript_id, hash,],
+                            )?,
+                            1
+                        );
+                    }
+                    "queued" => {
+                        let mut payload: String = tx.query_row(
+                            "SELECT payload_json FROM queue_entries WHERE message_id = ?1",
+                            [operator_id],
+                            |row| row.get(0),
+                        )?;
+                        if !qualified_tamper {
+                            let mut queue: QueueEntryRecord = serde_json::from_str(&payload)?;
+                            queue.status = QueueEntryStatus::Queued;
+                            payload = serde_json::to_string(&queue)?;
+                        }
+                        assert_eq!(
+                            tx.execute(
+                                "UPDATE queue_entries SET status = 'queued', payload_json = ?2
+                                 WHERE message_id = ?1",
+                                rusqlite::params![operator_id, payload],
+                            )?,
+                            1
+                        );
+                    }
+                    "wrong_authority" => {
+                        let mut invalid = operator.clone();
+                        invalid.authority_class = AuthorityClass::ExternalEvidence;
+                        let payload = serde_json::to_string(&invalid)?;
+                        let hash = if qualified_tamper {
+                            tx.query_row(
+                                "SELECT content_hash FROM messages WHERE message_id = ?1",
+                                [operator_id],
+                                |row| row.get::<_, String>(0),
+                            )?
+                        } else {
+                            crate::runtime_db::evidence::content_hash(&payload)
+                        };
+                        tx.execute(
+                            "UPDATE messages SET payload_json = ?2, content_hash = ?3
+                             WHERE message_id = ?1",
+                            rusqlite::params![operator_id, payload, hash],
+                        )?;
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            };
+            if qualified_tamper {
+                // Deliberately bypass the qualified writer: this negative fixture
+                // tests the captured reader's rejection of unacknowledged drift.
+                let connection = runtime.inner.runtime_db.connection().unwrap();
+                let tx = connection.unchecked_transaction().unwrap();
+                amend(&tx).unwrap();
+                tx.commit().unwrap();
+            } else {
+                historical_home = Some(
+                    super::input_consumption_p1::legacy_recovery_home(
+                        &runtime.inner.runtime_db,
+                        "default-state",
+                        "default-workspace",
+                        amend,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        let runtime = if let Some(home) = historical_home.as_ref() {
+            // Migrate an independent malformed history; never re-ACK live tamper.
+            let in_flight = if scheduled.is_some() {
+                Some(runtime.agent_state().await.unwrap())
+            } else {
+                None
+            };
+            if let Some(binding) = in_flight
+                .as_ref()
+                .and_then(|state| state.current_execution_binding.as_ref())
+            {
+                // The schema-89 copy cannot retain the actual dispatch's D1 table.
+                // Preserve only its original checkpoint, never synthesize a Start
+                // for the recovery claim that has not begun a dispatch.
+                let scope = runtime
+                    .begin_mutation()
+                    .await
+                    .unwrap()
+                    .input_evidence_scope();
+                let mut connection = rusqlite::Connection::open(
+                    home.path()
+                        .join("default-state/.holon/state/runtime.sqlite"),
+                )
+                .unwrap();
+                connection
+                    .execute(
+                        "ATTACH DATABASE ?1 AS original",
+                        [runtime.inner.runtime_db.path().to_str().unwrap()],
+                    )
+                    .unwrap();
+                let tx = connection.transaction().unwrap();
+                assert_eq!(
+                    tx.execute(
+                        "INSERT INTO main.dispatch_memory_checkpoints
+                         SELECT * FROM original.dispatch_memory_checkpoints
+                         WHERE agent_id = ?1 AND identity_incarnation = ?2 AND turn_id = ?3",
+                        rusqlite::params![
+                            scope.agent_id,
+                            scope.identity_incarnation,
+                            binding.turn_id
+                        ],
+                    )
+                    .unwrap(),
+                    1,
+                    "the retained binding must have its original actual-dispatch checkpoint"
+                );
+                tx.commit().unwrap();
+            }
+            *provider.runtime.lock().await = None;
+            drop(runtime);
+            let runtime = RuntimeHandle::new(
+                "default",
+                home.path().join("default-state"),
+                home.path().join("default-workspace"),
+                "http://127.0.0.1:7878".into(),
+                provider.clone(),
+                "default".into(),
+                live_context_config(),
+            )
+            .unwrap();
+            isolate_test_user_home(&runtime);
+            *provider.runtime.lock().await = Some(runtime.clone());
+            if let Some(in_flight) = in_flight {
+                // Bootstrap clears posture, not this already-admitted claim.
+                let mut mutation = runtime.begin_mutation().await.unwrap();
+                assert_eq!(in_flight.status, AgentStatus::AwakeRunning);
+                assert!(in_flight.current_run_id.is_some());
+                assert_eq!(
+                    mutation.state.current_execution_binding,
+                    in_flight.current_execution_binding
+                );
+                assert_eq!(mutation.state.current_turn_id, in_flight.current_turn_id);
+                assert!(mutation.state.current_run_id.is_none());
+                mutation.state.status = in_flight.status;
+                mutation.state.current_run_id = in_flight.current_run_id;
+                mutation.persist_state(runtime.storage()).await.unwrap();
+            }
+            runtime
+        } else {
+            runtime
+        };
+        let scheduled = match scheduled {
+            Some(scheduled) => scheduled,
+            None => Box::pin(claim(&runtime)).await,
+        };
+        assert_eq!(scheduled.message.id, anchor_id);
+        let state = runtime.agent_state().await.unwrap();
+        assert_eq!(state.status, AgentStatus::AwakeRunning);
+        assert!(state.current_run_id.is_some());
+        let execution = runtime
+            .inner
+            .runtime_db
+            .transitions()
+            .load_execution_protocol_state_if_initialized("default")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            execution
+                .attempts
+                .values()
+                .filter(|attempt| {
+                    attempt.state == crate::domain::execution_protocol::ExecutionAttemptState::Open
+                        && attempt.source_message_id.as_deref() == Some(anchor_id)
+                })
+                .count(),
+            1,
+            "the final runtime must own the recovery claim"
+        );
+        (runtime, historical_home, scheduled)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn verify_mixed_operator_recovered_phase<'a>(
+    runtime: &'a RuntimeHandle,
+    provider: &'a Arc<LiveProvider>,
+    predecessor: &'a TurnRecord,
+    result_id: &'a str,
+    operator_id: &'a str,
+    operator: &'a MessageEnvelope,
+    operator_body: &'a str,
+    original_activation: &'a str,
+    original_settlement: &'a crate::runtime_db::TaskResultSettlementRecord,
+    repeated: bool,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        let recovered = latest_turn(runtime);
+        assert_eq!(recovered.effective_owner(), predecessor.effective_owner());
+        assert_eq!(recovered.live_input_batches.len(), 2);
+        assert_eq!(
+            runtime
+                .storage()
+                .read_message_by_id(operator_id)
+                .unwrap()
+                .unwrap(),
+            *operator
+        );
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests.len(), if repeated { 7 } else { 5 });
+        for request in &requests[3..] {
+            let text = visible(request);
+            assert_eq!(
+                text.matches(operator_body).count(),
+                1,
+                "full operator body exactly once"
+            );
+            assert!(text.contains(operator_id));
+            assert!(text.contains("p2-operator"));
+            assert!(text.contains("operator_instruction"));
+            assert!(text.contains("http_control_prompt"));
+            assert!(text.contains("control_authenticated"));
+            assert_request_tool_pairs(request);
+        }
+        let settled = runtime
+            .inner
+            .runtime_db
+            .task_result_settlements()
+            .latest_for_message(result_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.work_item_id, original_settlement.work_item_id);
+        assert_eq!(
+            settled.source.parent_turn_id().unwrap(),
+            predecessor.turn_id
+        );
+        assert_eq!(settled.result_identity, original_settlement.result_identity);
+        assert_eq!(settled.state, TaskResultSettlementState::Settled);
+        assert_eq!(
+            settled.disposition,
+            Some(TaskResultSettlementDisposition::ModelDelivered)
+        );
+        assert_ne!(settled.activation_id.as_deref(), Some(original_activation));
+        assert_live_bounds(&recovered);
+    })
+}
+
 async fn assert_mixed_operator_live_restart_with_evidence(
     defect: Option<&str>,
     repeated: bool,
     qualified_tamper: bool,
 ) {
-    let (data, workspace, runtime, provider) = fixture().await;
-    let producer = owner(&runtime, "p2 mixed original task owner").await;
-    // Bound WorkItem claims retain their one-replay poison-message fence.
-    let receiver = if repeated {
-        None
-    } else {
-        Some(owner(&runtime, "p2 mixed interrupted owner").await)
-    };
-    *provider.steps.lock().await = vec![
-        Step {
-            inputs: vec![result(Some(&producer), TaskKind::CommandTask, true, 1)],
-            reply: Reply::PairedTools,
-        },
-        Step {
-            inputs: vec![Injection {
-                source: Source::Operator,
-                owner: None,
-                count: 1,
-                body_bytes: 6000,
-            }],
-            reply: Reply::PairedTools,
-        },
-        Step {
-            inputs: Vec::new(),
-            reply: Reply::Interrupt,
-        },
-        Step {
-            inputs: vec![ordinary(receiver.as_deref(), "p2-peer", true)],
-            reply: Reply::PairedTools,
-        },
-        Step {
-            inputs: Vec::new(),
-            reply: if repeated {
-                Reply::Interrupt
-            } else {
-                Reply::Final
-            },
-        },
-        Step {
-            inputs: Vec::new(),
-            reply: Reply::PairedTools,
-        },
-        Step {
-            inputs: Vec::new(),
-            reply: Reply::Final,
-        },
-    ];
-    if !repeated {
-        provider.steps.lock().await.truncate(5);
-    }
-    let anchor = message(
-        &runtime,
-        receiver.as_deref(),
-        "p2-peer",
-        "mixed-anchor",
-        "p2 mixed anchor",
-        true,
+    let MixedOperatorPredecessorFixture {
+        data,
+        workspace,
+        runtime,
+        provider,
+        anchor_id,
+        predecessor,
+        result_id,
+        operator_id,
+        operator,
+        operator_body,
+        original_activation,
+        original_settlement,
+    } = setup_mixed_operator_predecessor_phase(repeated).await;
+
+    let (runtime, _historical_home, scheduled) = prepare_mixed_operator_recovery_runtime_phase(
+        &data,
+        &workspace,
+        runtime,
+        &provider,
+        &anchor_id,
+        &operator_id,
+        &operator,
+        defect,
+        qualified_tamper,
     )
     .await;
-    let scheduled = Box::pin(claim(&runtime)).await;
-    let mut processing = Box::pin(runtime.process_message_with_plan_deferred(
-        scheduled.message,
-        scheduled.dispatch_plan,
-        &scheduled.scheduler_decision,
-    ));
-    tokio::select! {
-        _ = &mut processing => panic!("mixed predecessor must remain in flight"),
-        ready = tokio::time::timeout(std::time::Duration::from_secs(10), provider.interrupted.notified()) => ready.unwrap(),
-    }
-    drop(processing);
-    let predecessor = latest_turn(&runtime);
-    let sources = provider.sources.lock().await.clone();
-    let result_id = &sources[0];
-    let operator_id = &sources[1];
-    let operator = runtime
-        .storage()
-        .read_message_by_id(operator_id)
-        .unwrap()
-        .unwrap();
-    let operator_body = message_text(&operator.body);
-    assert_eq!(predecessor.live_input_batches.len(), 1);
-    assert!(!live_ids(&predecessor).contains(operator_id));
-    assert!(predecessor.input_message_ids.contains(operator_id));
-    assert!(scheduler::is_operator_interjection_message(&operator));
-    let original_activation = predecessor.live_input_batches[0].activation_id.clone();
-    let original_settlement = runtime
-        .inner
-        .runtime_db
-        .task_result_settlements()
-        .latest_for_message(result_id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        original_settlement.state,
-        TaskResultSettlementState::CallerAdmitted
-    );
-    assert_eq!(
-        original_settlement.work_item_id.as_deref(),
-        Some(producer.as_str())
-    );
-    assert_eq!(
-        visible(&provider.requests.lock().await[2])
-            .matches(operator_body.as_str())
-            .count(),
-        1
-    );
-    let runtime = restart_live_runtime(&data, &workspace, runtime, &provider).await;
-    // Claim before corrupting Queue selection; keep the admitted recovery anchor.
-    let scheduled = if qualified_tamper || defect == Some("queued") {
-        Some(Box::pin(claim(&runtime)).await)
-    } else {
-        None
-    };
-    let transcript_id: String = runtime
-        .inner
-        .runtime_db
-        .connection()
-        .unwrap()
-        .query_row(
-            "SELECT evidence_id FROM transcript_entries
-             WHERE message_id = ?1 AND kind = 'incoming_message'",
-            [operator_id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let mut historical_home = None;
-    if let Some(defect) = defect {
-        let amend = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
-            match defect {
-                "missing_transcript" => {
-                    tx.execute(
-                        "DELETE FROM transcript_entries WHERE message_id = ?1",
-                        [operator_id],
-                    )?;
-                }
-                "foreign_transcript" => {
-                    let payload: String = tx.query_row(
-                        "SELECT payload_json FROM transcript_entries WHERE evidence_id = ?1",
-                        [&transcript_id],
-                        |row| row.get(0),
-                    )?;
-                    let mut entry: crate::types::TranscriptEntry = serde_json::from_str(&payload)?;
-                    entry.data["turn_id"] = serde_json::json!("unrelated-turn");
-                    let payload = serde_json::to_string(&entry)?;
-                    // Historical evidence must be canonical before migration;
-                    // live tamper intentionally retains its old qualification.
-                    let hash = if qualified_tamper {
-                        tx.query_row(
-                            "SELECT content_hash FROM transcript_entries WHERE evidence_id = ?1",
-                            [&transcript_id],
-                            |row| row.get::<_, String>(0),
-                        )?
-                    } else {
-                        crate::runtime_db::evidence::content_hash(&payload)
-                    };
-                    assert_eq!(
-                        tx.execute(
-                            "UPDATE transcript_entries SET turn_id = ?1, payload_json = ?2,
-                                                           content_hash = ?4
-                             WHERE evidence_id = ?3",
-                            rusqlite::params!["unrelated-turn", payload, transcript_id, hash,],
-                        )?,
-                        1
-                    );
-                }
-                "queued" => {
-                    let mut payload: String = tx.query_row(
-                        "SELECT payload_json FROM queue_entries WHERE message_id = ?1",
-                        [operator_id],
-                        |row| row.get(0),
-                    )?;
-                    if !qualified_tamper {
-                        let mut queue: QueueEntryRecord = serde_json::from_str(&payload)?;
-                        queue.status = QueueEntryStatus::Queued;
-                        payload = serde_json::to_string(&queue)?;
-                    }
-                    assert_eq!(
-                        tx.execute(
-                            "UPDATE queue_entries SET status = 'queued', payload_json = ?2
-                             WHERE message_id = ?1",
-                            rusqlite::params![operator_id, payload],
-                        )?,
-                        1
-                    );
-                }
-                "wrong_authority" => {
-                    let mut invalid = operator.clone();
-                    invalid.authority_class = AuthorityClass::ExternalEvidence;
-                    let payload = serde_json::to_string(&invalid)?;
-                    let hash = if qualified_tamper {
-                        tx.query_row(
-                            "SELECT content_hash FROM messages WHERE message_id = ?1",
-                            [operator_id],
-                            |row| row.get::<_, String>(0),
-                        )?
-                    } else {
-                        crate::runtime_db::evidence::content_hash(&payload)
-                    };
-                    tx.execute(
-                        "UPDATE messages SET payload_json = ?2, content_hash = ?3
-                         WHERE message_id = ?1",
-                        rusqlite::params![operator_id, payload, hash],
-                    )?;
-                }
-                _ => unreachable!(),
-            }
-            Ok(())
-        };
-        if qualified_tamper {
-            // Deliberately bypass the qualified writer: this negative fixture
-            // tests the captured reader's rejection of unacknowledged drift.
-            let connection = runtime.inner.runtime_db.connection().unwrap();
-            let tx = connection.unchecked_transaction().unwrap();
-            amend(&tx).unwrap();
-            tx.commit().unwrap();
-        } else {
-            historical_home = Some(
-                super::input_consumption_p1::legacy_recovery_home(
-                    &runtime.inner.runtime_db,
-                    "default-state",
-                    "default-workspace",
-                    amend,
-                )
-                .unwrap(),
-            );
-        }
-    }
-    let runtime = if let Some(home) = historical_home.as_ref() {
-        // Migrate an independent malformed history; never re-ACK live tamper.
-        let in_flight = if scheduled.is_some() {
-            Some(runtime.agent_state().await.unwrap())
-        } else {
-            None
-        };
-        if let Some(binding) = in_flight
-            .as_ref()
-            .and_then(|state| state.current_execution_binding.as_ref())
-        {
-            // The schema-89 copy cannot retain the actual dispatch's D1 table.
-            // Preserve only its original checkpoint, never synthesize a Start
-            // for the recovery claim that has not begun a dispatch.
-            let scope = runtime
-                .begin_mutation()
-                .await
-                .unwrap()
-                .input_evidence_scope();
-            let mut connection = rusqlite::Connection::open(
-                home.path()
-                    .join("default-state/.holon/state/runtime.sqlite"),
-            )
-            .unwrap();
-            connection
-                .execute(
-                    "ATTACH DATABASE ?1 AS original",
-                    [runtime.inner.runtime_db.path().to_str().unwrap()],
-                )
-                .unwrap();
-            let tx = connection.transaction().unwrap();
-            assert_eq!(
-                tx.execute(
-                    "INSERT INTO main.dispatch_memory_checkpoints
-                     SELECT * FROM original.dispatch_memory_checkpoints
-                     WHERE agent_id = ?1 AND identity_incarnation = ?2 AND turn_id = ?3",
-                    rusqlite::params![scope.agent_id, scope.identity_incarnation, binding.turn_id],
-                )
-                .unwrap(),
-                1,
-                "the retained binding must have its original actual-dispatch checkpoint"
-            );
-            tx.commit().unwrap();
-        }
-        *provider.runtime.lock().await = None;
-        drop(runtime);
-        let runtime = RuntimeHandle::new(
-            "default",
-            home.path().join("default-state"),
-            home.path().join("default-workspace"),
-            "http://127.0.0.1:7878".into(),
-            provider.clone(),
-            "default".into(),
-            live_context_config(),
-        )
-        .unwrap();
-        isolate_test_user_home(&runtime);
-        *provider.runtime.lock().await = Some(runtime.clone());
-        if let Some(in_flight) = in_flight {
-            // Bootstrap clears posture, not this already-admitted claim.
-            let mut mutation = runtime.begin_mutation().await.unwrap();
-            assert_eq!(in_flight.status, AgentStatus::AwakeRunning);
-            assert!(in_flight.current_run_id.is_some());
-            assert_eq!(
-                mutation.state.current_execution_binding,
-                in_flight.current_execution_binding
-            );
-            assert_eq!(mutation.state.current_turn_id, in_flight.current_turn_id);
-            assert!(mutation.state.current_run_id.is_none());
-            mutation.state.status = in_flight.status;
-            mutation.state.current_run_id = in_flight.current_run_id;
-            mutation.persist_state(runtime.storage()).await.unwrap();
-        }
-        runtime
-    } else {
-        runtime
-    };
-    let scheduled = match scheduled {
-        Some(scheduled) => scheduled,
-        None => Box::pin(claim(&runtime)).await,
-    };
-    assert_eq!(scheduled.message.id, anchor.id);
-    let state = runtime.agent_state().await.unwrap();
-    assert_eq!(state.status, AgentStatus::AwakeRunning);
-    assert!(state.current_run_id.is_some());
-    let execution = runtime
-        .inner
-        .runtime_db
-        .transitions()
-        .load_execution_protocol_state_if_initialized("default")
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        execution
-            .attempts
-            .values()
-            .filter(|attempt| {
-                attempt.state == crate::domain::execution_protocol::ExecutionAttemptState::Open
-                    && attempt.source_message_id.as_deref() == Some(anchor.id.as_str())
-            })
-            .count(),
-        1,
-        "the final runtime must own the recovery claim"
-    );
+
     let recovered_source = scheduled.message.clone();
     let mut processing = Box::pin(runtime.process_message_with_plan_deferred(
         scheduled.message,
@@ -1793,13 +1988,13 @@ async fn assert_mixed_operator_live_restart_with_evidence(
             .inner
             .runtime_db
             .task_result_settlements()
-            .latest_for_message(result_id)
+            .latest_for_message(&result_id)
             .unwrap()
             .unwrap();
         assert_eq!(unchanged, original_settlement);
         let failed = latest_turn(&runtime);
         assert!(failed.live_input_batches.is_empty());
-        assert!(!failed.input_message_ids.contains(operator_id));
+        assert!(!failed.input_message_ids.contains(&operator_id));
         assert_eq!(provider.requests.lock().await.len(), 3);
         return;
     }
@@ -1816,7 +2011,7 @@ async fn assert_mixed_operator_live_restart_with_evidence(
             first_recovery.effective_owner(),
             predecessor.effective_owner()
         );
-        assert!(first_recovery.input_message_ids.contains(operator_id));
+        assert!(first_recovery.input_message_ids.contains(&operator_id));
         let runtime = restart_live_runtime(&data, &workspace, runtime, &provider).await;
         let scheduled = Box::pin(claim(&runtime)).await;
         Box::pin(process(&runtime, scheduled)).await;
@@ -1830,56 +2025,19 @@ async fn assert_mixed_operator_live_restart_with_evidence(
         Box::pin(settle(&runtime, recovered_source, &terminal)).await;
         runtime
     };
-    let recovered = latest_turn(&runtime);
-    assert_eq!(recovered.effective_owner(), predecessor.effective_owner());
-    assert_eq!(recovered.live_input_batches.len(), 2);
-    assert_eq!(
-        runtime
-            .storage()
-            .read_message_by_id(operator_id)
-            .unwrap()
-            .unwrap(),
-        operator
-    );
-    let requests = provider.requests.lock().await;
-    assert_eq!(requests.len(), if repeated { 7 } else { 5 });
-    for request in &requests[3..] {
-        let text = visible(request);
-        assert_eq!(
-            text.matches(operator_body.as_str()).count(),
-            1,
-            "full operator body exactly once"
-        );
-        assert!(text.contains(operator_id));
-        assert!(text.contains("p2-operator"));
-        assert!(text.contains("operator_instruction"));
-        assert!(text.contains("http_control_prompt"));
-        assert!(text.contains("control_authenticated"));
-        assert_request_tool_pairs(request);
-    }
-    let settled = runtime
-        .inner
-        .runtime_db
-        .task_result_settlements()
-        .latest_for_message(result_id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(settled.work_item_id, original_settlement.work_item_id);
-    assert_eq!(
-        settled.source.parent_turn_id().unwrap(),
-        predecessor.turn_id
-    );
-    assert_eq!(settled.result_identity, original_settlement.result_identity);
-    assert_eq!(settled.state, TaskResultSettlementState::Settled);
-    assert_eq!(
-        settled.disposition,
-        Some(TaskResultSettlementDisposition::ModelDelivered)
-    );
-    assert_ne!(
-        settled.activation_id.as_deref(),
-        Some(original_activation.as_str())
-    );
-    assert_live_bounds(&recovered);
+    verify_mixed_operator_recovered_phase(
+        &runtime,
+        &provider,
+        &predecessor,
+        &result_id,
+        &operator_id,
+        &operator,
+        &operator_body,
+        &original_activation,
+        &original_settlement,
+        repeated,
+    )
+    .await;
 }
 
 async fn assert_restart_reuses_local_round_two(result_kind: Option<TaskKind>) {

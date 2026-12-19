@@ -7,6 +7,15 @@ use crate::tool::{ApplyPatchSurface, ToolSpec};
 use crate::types::{AgentCapabilityFamily, ExecutionAdmissionProvenance};
 use holon_context::assembly::CurrentInputNotice;
 
+enum PreparedInteractiveTurn {
+    Settled(TurnTerminalTransition),
+    Ready {
+        built: EffectivePrompt,
+        model_selection: TurnModelSelection,
+        context_build_started: std::time::Instant,
+    },
+}
+
 pub(super) fn idle_input_budget(
     built: &EffectivePrompt,
 ) -> input_consumption::projection::InputBudget {
@@ -232,189 +241,24 @@ impl RuntimeHandle {
         trace_context: Option<crate::observability::TraceContext>,
         dispatch: Option<InteractiveDispatchContext<'_>>,
     ) -> Result<TurnTerminalTransition> {
-        if !matches!(
-            execution_admission_provenance.as_ref(),
-            Some(ExecutionAdmissionProvenance::Canonical { .. })
-        ) {
-            return Err(anyhow!(
-                "model turn requires canonical execution admission provenance"
-            ));
-        }
-        let (operator_binding_id, operator_reply_route_id) =
-            Self::operator_transport_from_message(message);
-        let current_input_notice = dispatch.and_then(|dispatch| dispatch.current_input_notice);
-        let acp_binding = self.acp_driver_binding().await?;
-        let prior_acp_recovery_summary = if acp_binding.is_some() {
-            // `begin_*_turn` clears `state.last_turn_terminal` before the ACP
-            // driver runs; capture the previous assistant summary first so a
-            // rotated ACP session still receives its bounded handoff.
-            super::acp::bounded_recovery_summary(&self.agent_state().await?)
-        } else {
-            None
-        };
-        let (dispatch_turn_id, _) = if let Some(dispatch) = dispatch {
-            self.begin_dispatch_turn(
+        let (built, model_selection, context_build_started) = match self
+            .prepare_interactive_message_turn(
                 message,
-                operator_binding_id.as_deref(),
-                operator_reply_route_id.as_deref(),
+                continuation_resolution,
                 execution_admission_provenance,
-                dispatch.prior_closure,
-            )
-            .await?
-        } else {
-            self.begin_interactive_turn_with_provenance(
-                Some(message),
-                operator_binding_id.as_deref(),
-                operator_reply_route_id.as_deref(),
-                execution_admission_provenance,
-            )
-            .await?
-        };
-        if let Some(binding) = acp_binding {
-            return Box::pin(self.settle_acp_interactive_turn(
-                message,
-                &binding,
                 trace_context.as_ref(),
-                current_input_notice,
-                prior_acp_recovery_summary,
-            ))
-            .await;
-        }
-        #[cfg(all(test, holon_lib_test_shard = "d"))]
-        self.check_operator_dispatch_reader_failure(false)?;
-        let mut model_selection = TurnModelSelection::from_message(message)?;
-        let provider_admission = self.active_provider_admission()?;
-        model_selection.admitted_model = provider_admission
-            .as_ref()
-            .map(|admission| admission.model().clone());
-        self.reconfigure_provider_for_turn(model_selection.fallback_model())
-            .await?;
-        let provider_inputs_recovered = if model_selection.recovery.is_some() {
-            self.recover_provider_result_inputs(message).await?
-        } else {
-            false
+                dispatch,
+            )
+            .await?
+        {
+            PreparedInteractiveTurn::Settled(transition) => return Ok(transition),
+            PreparedInteractiveTurn::Ready {
+                built,
+                model_selection,
+                context_build_started,
+            } => (built, model_selection, context_build_started),
         };
-        if let Some(recovery) = model_selection.recovery.as_ref() {
-            let mut mutation = self.begin_mutation().await?;
-            let roots = crate::runtime::provider_recovery::continuity_sources(message)?
-                .map(|(turn, source, _)| {
-                    std::collections::BTreeSet::from([
-                        super::resident_input_evidence::InputEvidenceKey::new(
-                            super::resident_input_evidence::InputEvidenceFamily::Turn,
-                            turn,
-                        ),
-                        super::resident_input_evidence::InputEvidenceKey::new(
-                            super::resident_input_evidence::InputEvidenceFamily::Message,
-                            source,
-                        ),
-                    ])
-                })
-                .unwrap_or_default();
-            mutation
-                .prepare_owner_inputs(roots, Default::default())
-                .await?;
-            let captured = mutation.capture_input_evidence()?;
-            let protocol = captured.protocol_state()?;
-            let source = crate::runtime::provider_recovery::resolve_from_captured(
-                &captured, message, &protocol,
-            )?;
-            let (turn_id, run_id) = (
-                mutation.state.current_turn_id.clone(),
-                mutation.state.current_run_id.clone(),
-            );
-            drop(mutation);
-            self.append_original_audit_event(AuditEvent::legacy(
-                "recovery_turn_started",
-                serde_json::json!({
-                    "agent_id": message.agent_id,
-                    "message_id": message.id,
-                    "turn_id": turn_id,
-                    "run_id": run_id,
-                    "fallback_model_ref": model_selection.fallback_model(),
-                    "requested_fallback_model_ref": recovery.fallback_model_ref,
-                    "admitted_model_ref": model_selection.admitted_model,
-                    "reselection_reason": provider_admission
-                        .as_ref()
-                        .and_then(|admission| admission.recovery_reselection_reason()),
-                    "source_turn_id": recovery.source_turn_id,
-                    "source_message_id": recovery.source_message_id,
-                    "root_message_id": source.root_message.id,
-                    "predecessor_attempt_id": source.predecessor.attempt_id,
-                    "source_binding": source.predecessor.binding,
-                    "source_terminal_kind": recovery.source_terminal_kind,
-                    "source_round": recovery.source_round,
-                }),
-            ))
-            .await?;
-        }
-        self.record_incoming_transcript_entry(message).await?;
-        self.append_original_audit_event(brief::make_acknowledgement_event(message))
-            .await?;
-        let context_build_started = std::time::Instant::now();
-        let _context_preparation =
-            crate::diagnostics::io_probe::context_preparation(&message.agent_id);
-        let context_build_started_at = chrono::Utc::now();
-        let live_recovered = provider_inputs_recovered
-            || Box::pin(self.recover_interrupted_live_inputs(message)).await?;
-        let mut idle_results_checked = live_recovered;
-        let mut idle_batch_checked = live_recovered;
-        let built = loop {
-            // Idle ACKs can replace Work's publication. Re-enter the explicit
-            // preparation barrier before capturing another pure Context view.
-            let built = self
-                .prepare_loaded_context_prompt(
-                    message,
-                    continuation_resolution,
-                    model_selection.fallback_model(),
-                    &dispatch_turn_id,
-                    current_input_notice,
-                )
-                .await?;
-            let available_bytes = idle_input_budget(&built);
-            if !idle_results_checked {
-                idle_results_checked = true;
-                if Box::pin(self.admit_idle_task_results(message, available_bytes)).await? {
-                    continue;
-                }
-            }
-            if !idle_batch_checked {
-                idle_batch_checked = true;
-                if Box::pin(self.attach_idle_sender_inputs(message, available_bytes)).await? {
-                    continue;
-                }
-            }
-            break built;
-        };
-        let context_build_ms = context_build_started.elapsed().as_millis() as u64;
-        let (turn_index, run_id) = {
-            let guard = self.inner.agent.lock().await;
-            (guard.state.turn_index, guard.state.current_run_id.clone())
-        };
-        let mut context_built = AuditEvent::legacy(
-            "turn_context_built",
-            serde_json::json!({
-                "agent_id": message.agent_id.clone(),
-                "message_id": message.id.clone(),
-                "turn_index": turn_index,
-                "run_id": run_id,
-                "duration_ms": context_build_ms,
-                "context_section_count": built.context_sections.len(),
-                "rendered_context_chars": built.rendered_context_attachment.chars().count(),
-                "rendered_system_chars": built.rendered_system_prompt.chars().count(),
-            }),
-        );
-        if message.kind == MessageKind::OperatorPrompt && dispatch.is_some() {
-            context_built.id =
-                crate::runtime_db::dispatch_memory::operator_provider_entry_id(&dispatch_turn_id);
-        }
-        self.append_original_audit_event(context_built).await?;
-        record_operator_span(
-            trace_context.as_ref(),
-            "holon.turn.context_build",
-            context_build_started_at,
-            message,
-        );
-        let mut outcome = self
+        let outcome = self
             .run_agent_loop_deferred(
                 &message.agent_id,
                 message.effective_authority_class(),
@@ -427,149 +271,377 @@ impl RuntimeHandle {
         #[cfg(all(test, holon_lib_test_shard = "d"))]
         self.check_operator_dispatch_reader_failure(true)?;
         crate::diagnostics::record_turn_total(context_build_started.elapsed());
-        let cleanup_started = std::time::Instant::now();
-        let cleanup_started_at = chrono::Utc::now();
+        self.finalize_interactive_message_turn(message, outcome, trace_context.as_ref())
+            .await
+    }
 
-        if outcome.prepared_work_item_completion.is_some() {
-            // The completion report brief, WorkItem transition, tool execution,
-            // Turn terminal, queue claim, and execution outcome are committed
-            // together by the outer canonical terminal settlement.
-        } else if let Some(prepared) = outcome.prepared_wait_for.as_mut() {
-            if prepared.delivery == crate::tool::tools::wait_for::WaitForDeliveryArg::Final
-                && !outcome.final_text.trim().is_empty()
-            {
+    #[inline(never)]
+    fn prepare_interactive_message_turn<'a>(
+        &'a self,
+        message: &'a MessageEnvelope,
+        continuation_resolution: Option<&'a ContinuationResolution>,
+        execution_admission_provenance: Option<ExecutionAdmissionProvenance>,
+        trace_context: Option<&'a crate::observability::TraceContext>,
+        dispatch: Option<InteractiveDispatchContext<'a>>,
+    ) -> std::pin::Pin<
+        Box<impl std::future::Future<Output = Result<PreparedInteractiveTurn>> + Send + 'a>,
+    > {
+        // Keep turn-startup and context-preparation temporaries off the poll
+        // stack while `run_agent_loop_deferred` executes nested provider/tool work.
+        Box::pin(async move {
+            if !matches!(
+                execution_admission_provenance.as_ref(),
+                Some(ExecutionAdmissionProvenance::Canonical { .. })
+            ) {
+                return Err(anyhow!(
+                    "model turn requires canonical execution admission provenance"
+                ));
+            }
+            let (operator_binding_id, operator_reply_route_id) =
+                Self::operator_transport_from_message(message);
+            let current_input_notice = dispatch.and_then(|dispatch| dispatch.current_input_notice);
+            let acp_binding = self.acp_driver_binding().await?;
+            let prior_acp_recovery_summary = if acp_binding.is_some() {
+                // `begin_*_turn` clears `state.last_turn_terminal` before the ACP
+                // driver runs; capture the previous assistant summary first so a
+                // rotated ACP session still receives its bounded handoff.
+                super::acp::bounded_recovery_summary(&self.agent_state().await?)
+            } else {
+                None
+            };
+            let (dispatch_turn_id, _) = if let Some(dispatch) = dispatch {
+                self.begin_dispatch_turn(
+                    message,
+                    operator_binding_id.as_deref(),
+                    operator_reply_route_id.as_deref(),
+                    execution_admission_provenance,
+                    dispatch.prior_closure,
+                )
+                .await?
+            } else {
+                self.begin_interactive_turn_with_provenance(
+                    Some(message),
+                    operator_binding_id.as_deref(),
+                    operator_reply_route_id.as_deref(),
+                    execution_admission_provenance,
+                )
+                .await?
+            };
+            if let Some(binding) = acp_binding {
+                let transition = Box::pin(self.settle_acp_interactive_turn(
+                    message,
+                    &binding,
+                    trace_context,
+                    current_input_notice,
+                    prior_acp_recovery_summary,
+                ))
+                .await?;
+                return Ok(PreparedInteractiveTurn::Settled(transition));
+            }
+            #[cfg(all(test, holon_lib_test_shard = "d"))]
+            self.check_operator_dispatch_reader_failure(false)?;
+            let mut model_selection = TurnModelSelection::from_message(message)?;
+            let provider_admission = self.active_provider_admission()?;
+            model_selection.admitted_model = provider_admission
+                .as_ref()
+                .map(|admission| admission.model().clone());
+            self.reconfigure_provider_for_turn(model_selection.fallback_model())
+                .await?;
+            let provider_inputs_recovered = if model_selection.recovery.is_some() {
+                self.recover_provider_result_inputs(message).await?
+            } else {
+                false
+            };
+            if let Some(recovery) = model_selection.recovery.as_ref() {
+                let mut mutation = self.begin_mutation().await?;
+                let roots = crate::runtime::provider_recovery::continuity_sources(message)?
+                    .map(|(turn, source, _)| {
+                        std::collections::BTreeSet::from([
+                            super::resident_input_evidence::InputEvidenceKey::new(
+                                super::resident_input_evidence::InputEvidenceFamily::Turn,
+                                turn,
+                            ),
+                            super::resident_input_evidence::InputEvidenceKey::new(
+                                super::resident_input_evidence::InputEvidenceFamily::Message,
+                                source,
+                            ),
+                        ])
+                    })
+                    .unwrap_or_default();
+                mutation
+                    .prepare_owner_inputs(roots, Default::default())
+                    .await?;
+                let captured = mutation.capture_input_evidence()?;
+                let protocol = captured.protocol_state()?;
+                let source = crate::runtime::provider_recovery::resolve_from_captured(
+                    &captured, message, &protocol,
+                )?;
+                let (turn_id, run_id) = (
+                    mutation.state.current_turn_id.clone(),
+                    mutation.state.current_run_id.clone(),
+                );
+                drop(mutation);
+                self.append_original_audit_event(AuditEvent::legacy(
+                    "recovery_turn_started",
+                    serde_json::json!({
+                        "agent_id": message.agent_id,
+                        "message_id": message.id,
+                        "turn_id": turn_id,
+                        "run_id": run_id,
+                        "fallback_model_ref": model_selection.fallback_model(),
+                        "requested_fallback_model_ref": recovery.fallback_model_ref,
+                        "admitted_model_ref": model_selection.admitted_model,
+                        "reselection_reason": provider_admission
+                            .as_ref()
+                            .and_then(|admission| admission.recovery_reselection_reason()),
+                        "source_turn_id": recovery.source_turn_id,
+                        "source_message_id": recovery.source_message_id,
+                        "root_message_id": source.root_message.id,
+                        "predecessor_attempt_id": source.predecessor.attempt_id,
+                        "source_binding": source.predecessor.binding,
+                        "source_terminal_kind": recovery.source_terminal_kind,
+                        "source_round": recovery.source_round,
+                    }),
+                ))
+                .await?;
+            }
+            self.record_incoming_transcript_entry(message).await?;
+            self.append_original_audit_event(brief::make_acknowledgement_event(message))
+                .await?;
+            let context_build_started = std::time::Instant::now();
+            let _context_preparation =
+                crate::diagnostics::io_probe::context_preparation(&message.agent_id);
+            let context_build_started_at = chrono::Utc::now();
+            let live_recovered = provider_inputs_recovered
+                || Box::pin(self.recover_interrupted_live_inputs(message)).await?;
+            let mut idle_results_checked = live_recovered;
+            let mut idle_batch_checked = live_recovered;
+            let built = loop {
+                // Idle ACKs can replace Work's publication. Re-enter the explicit
+                // preparation barrier before capturing another pure Context view.
+                let built = self
+                    .prepare_loaded_context_prompt(
+                        message,
+                        continuation_resolution,
+                        model_selection.fallback_model(),
+                        &dispatch_turn_id,
+                        current_input_notice,
+                    )
+                    .await?;
+                let available_bytes = idle_input_budget(&built);
+                if !idle_results_checked {
+                    idle_results_checked = true;
+                    if Box::pin(self.admit_idle_task_results(message, available_bytes)).await? {
+                        continue;
+                    }
+                }
+                if !idle_batch_checked {
+                    idle_batch_checked = true;
+                    if Box::pin(self.attach_idle_sender_inputs(message, available_bytes)).await? {
+                        continue;
+                    }
+                }
+                break built;
+            };
+            let context_build_ms = context_build_started.elapsed().as_millis() as u64;
+            let (turn_index, run_id) = {
+                let guard = self.inner.agent.lock().await;
+                (guard.state.turn_index, guard.state.current_run_id.clone())
+            };
+            let mut context_built = AuditEvent::legacy(
+                "turn_context_built",
+                serde_json::json!({
+                    "agent_id": message.agent_id.clone(),
+                    "message_id": message.id.clone(),
+                    "turn_index": turn_index,
+                    "run_id": run_id,
+                    "duration_ms": context_build_ms,
+                    "context_section_count": built.context_sections.len(),
+                    "rendered_context_chars": built.rendered_context_attachment.chars().count(),
+                    "rendered_system_chars": built.rendered_system_prompt.chars().count(),
+                }),
+            );
+            if message.kind == MessageKind::OperatorPrompt && dispatch.is_some() {
+                context_built.id = crate::runtime_db::dispatch_memory::operator_provider_entry_id(
+                    &dispatch_turn_id,
+                );
+            }
+            self.append_original_audit_event(context_built).await?;
+            record_operator_span(
+                trace_context,
+                "holon.turn.context_build",
+                context_build_started_at,
+                message,
+            );
+            Ok(PreparedInteractiveTurn::Ready {
+                built,
+                model_selection,
+                context_build_started,
+            })
+        })
+    }
+
+    #[inline(never)]
+    fn finalize_interactive_message_turn<'a>(
+        &'a self,
+        message: &'a MessageEnvelope,
+        mut outcome: turn::AgentLoopOutcome,
+        trace_context: Option<&'a crate::observability::TraceContext>,
+    ) -> std::pin::Pin<
+        Box<impl std::future::Future<Output = Result<TurnTerminalTransition>> + Send + 'a>,
+    > {
+        // Keep brief and sleep settlement frames off the stack during active
+        // agent loop polling.
+        Box::pin(async move {
+            let cleanup_started = std::time::Instant::now();
+            let cleanup_started_at = chrono::Utc::now();
+
+            if outcome.prepared_work_item_completion.is_some() {
+                // The completion report brief, WorkItem transition, tool execution,
+                // Turn terminal, queue claim, and execution outcome are committed
+                // together by the outer canonical terminal settlement.
+            } else if let Some(prepared) = outcome.prepared_wait_for.as_mut() {
+                if prepared.delivery == crate::tool::tools::wait_for::WaitForDeliveryArg::Final
+                    && !outcome.final_text.trim().is_empty()
+                {
+                    let mut brief =
+                        brief::make_result(&message.agent_id, message, outcome.final_text.clone());
+                    if !outcome.final_citations.is_empty() {
+                        brief.citations = Some(outcome.final_citations.clone());
+                    }
+                    brief.turn_index = Some(outcome.turn_index);
+                    brief.turn_id = Some(outcome.terminal.turn_id.clone());
+                    {
+                        let guard = self.inner.agent.lock().await;
+                        brief.workspace_id = guard
+                            .state
+                            .active_workspace_entry
+                            .as_ref()
+                            .map(|entry| entry.workspace_id.clone())
+                            .unwrap_or_else(|| {
+                                crate::types::agent_home_workspace_id(&message.agent_id)
+                            });
+                        brief.work_item_id = prepared
+                            .registration
+                            .condition
+                            .work_item_id
+                            .clone()
+                            .or_else(|| guard.state.current_turn_work_item_id.clone());
+                    }
+                    bind_brief_to_assistant_round(
+                        &mut brief,
+                        outcome.final_text_source_assistant_round_id.as_deref(),
+                    );
+                    prepared.brief = Some(brief);
+                    outcome.terminal.no_brief_reason = None;
+                } else if prepared.delivery
+                    == crate::tool::tools::wait_for::WaitForDeliveryArg::Silent
+                {
+                    outcome.terminal.no_brief_reason = Some(TurnNoBriefReason::ToolOnlyWait);
+                }
+            } else if outcome.terminal_kind.is_failure() {
+                let mut brief =
+                    brief::make_failure(&message.agent_id, message, outcome.final_text.clone());
+                if !outcome.final_citations.is_empty() {
+                    brief.citations = Some(outcome.final_citations.clone());
+                }
+                brief.turn_index = Some(outcome.turn_index);
+                bind_brief_to_assistant_round(
+                    &mut brief,
+                    outcome.final_text_source_assistant_round_id.as_deref(),
+                );
+                let delivery_started_at = chrono::Utc::now();
+                self.persist_brief(&brief).await?;
+                record_operator_span(
+                    trace_context,
+                    "holon.delivery",
+                    delivery_started_at,
+                    message,
+                );
+                outcome.terminal.no_brief_reason = None;
+            } else if !outcome.final_text.trim().is_empty() {
+                // Always generate the normal result brief (no longer suppressed for
+                // promoted completion reports). The same turn supports multiple briefs,
+                // and the normal brief and promoted completion reports serve different
+                // purposes — the former records the turn-level operator delivery, the
+                // latter records the work-item-level completion. A tool-only waiting turn
+                // has no operator delivery, so it must not create an empty result brief.
                 let mut brief =
                     brief::make_result(&message.agent_id, message, outcome.final_text.clone());
                 if !outcome.final_citations.is_empty() {
                     brief.citations = Some(outcome.final_citations.clone());
                 }
                 brief.turn_index = Some(outcome.turn_index);
-                brief.turn_id = Some(outcome.terminal.turn_id.clone());
-                {
-                    let guard = self.inner.agent.lock().await;
-                    brief.workspace_id = guard
-                        .state
-                        .active_workspace_entry
-                        .as_ref()
-                        .map(|entry| entry.workspace_id.clone())
-                        .unwrap_or_else(|| {
-                            crate::types::agent_home_workspace_id(&message.agent_id)
-                        });
-                    brief.work_item_id = prepared
-                        .registration
-                        .condition
-                        .work_item_id
-                        .clone()
-                        .or_else(|| guard.state.current_turn_work_item_id.clone());
-                }
                 bind_brief_to_assistant_round(
                     &mut brief,
                     outcome.final_text_source_assistant_round_id.as_deref(),
                 );
-                prepared.brief = Some(brief);
+                let delivery_started_at = chrono::Utc::now();
+                self.persist_brief(&brief).await?;
+                record_operator_span(
+                    trace_context,
+                    "holon.delivery",
+                    delivery_started_at,
+                    message,
+                );
                 outcome.terminal.no_brief_reason = None;
-            } else if prepared.delivery == crate::tool::tools::wait_for::WaitForDeliveryArg::Silent
+            }
+            let mut turn_record = self.build_turn_record(&outcome.terminal).await?;
+            if let Some(prepared) = outcome.prepared_work_item_completion.as_ref() {
+                turn_record.include_brief(&prepared.brief.id)?;
+                turn_record.include_completed_work_item(&prepared.record.id)?;
+                if let Some(tool_execution) = prepared.tool_execution.as_ref() {
+                    turn_record.include_tool_execution(&tool_execution.id)?;
+                }
+            }
+            if let Some(prepared) = outcome.prepared_wait_for.as_mut() {
+                prepared.brief_publication_scope =
+                    Some(crate::runtime::WaitForBriefPublicationScope {
+                        existing_brief_ids: turn_record.clone_brief_ids()?,
+                    });
+                if let Some(brief) = prepared.brief.as_ref() {
+                    turn_record.include_brief(&brief.id)?;
+                }
+                turn_record.include_wait_condition(&prepared.registration.condition.id)?;
+                if let Some(tool_execution) = prepared.tool_execution.as_ref() {
+                    turn_record.include_tool_execution(&tool_execution.id)?;
+                }
+            }
+            self.promote_turn_active_skills().await?;
+
+            if outcome.should_sleep
+                && outcome.prepared_work_item_completion.is_none()
+                && outcome.prepared_wait_for.is_none()
             {
-                outcome.terminal.no_brief_reason = Some(TurnNoBriefReason::ToolOnlyWait);
-            }
-        } else if outcome.terminal_kind.is_failure() {
-            let mut brief =
-                brief::make_failure(&message.agent_id, message, outcome.final_text.clone());
-            if !outcome.final_citations.is_empty() {
-                brief.citations = Some(outcome.final_citations.clone());
-            }
-            brief.turn_index = Some(outcome.turn_index);
-            bind_brief_to_assistant_round(
-                &mut brief,
-                outcome.final_text_source_assistant_round_id.as_deref(),
-            );
-            let delivery_started_at = chrono::Utc::now();
-            self.persist_brief(&brief).await?;
-            record_operator_span(
-                trace_context.as_ref(),
-                "holon.delivery",
-                delivery_started_at,
-                message,
-            );
-            outcome.terminal.no_brief_reason = None;
-        } else if !outcome.final_text.trim().is_empty() {
-            // Always generate the normal result brief (no longer suppressed for
-            // promoted completion reports). The same turn supports multiple briefs,
-            // and the normal brief and promoted completion reports serve different
-            // purposes — the former records the turn-level operator delivery, the
-            // latter records the work-item-level completion. A tool-only waiting turn
-            // has no operator delivery, so it must not create an empty result brief.
-            let mut brief =
-                brief::make_result(&message.agent_id, message, outcome.final_text.clone());
-            if !outcome.final_citations.is_empty() {
-                brief.citations = Some(outcome.final_citations.clone());
-            }
-            brief.turn_index = Some(outcome.turn_index);
-            bind_brief_to_assistant_round(
-                &mut brief,
-                outcome.final_text_source_assistant_round_id.as_deref(),
-            );
-            let delivery_started_at = chrono::Utc::now();
-            self.persist_brief(&brief).await?;
-            record_operator_span(
-                trace_context.as_ref(),
-                "holon.delivery",
-                delivery_started_at,
-                message,
-            );
-            outcome.terminal.no_brief_reason = None;
-        }
-        let mut turn_record = self.build_turn_record(&outcome.terminal).await?;
-        if let Some(prepared) = outcome.prepared_work_item_completion.as_ref() {
-            turn_record.include_brief(&prepared.brief.id)?;
-            turn_record.include_completed_work_item(&prepared.record.id)?;
-            if let Some(tool_execution) = prepared.tool_execution.as_ref() {
-                turn_record.include_tool_execution(&tool_execution.id)?;
-            }
-        }
-        if let Some(prepared) = outcome.prepared_wait_for.as_mut() {
-            prepared.brief_publication_scope = Some(crate::runtime::WaitForBriefPublicationScope {
-                existing_brief_ids: turn_record.clone_brief_ids()?,
-            });
-            if let Some(brief) = prepared.brief.as_ref() {
-                turn_record.include_brief(&brief.id)?;
-            }
-            turn_record.include_wait_condition(&prepared.registration.condition.id)?;
-            if let Some(tool_execution) = prepared.tool_execution.as_ref() {
-                turn_record.include_tool_execution(&tool_execution.id)?;
-            }
-        }
-        self.promote_turn_active_skills().await?;
-
-        if outcome.should_sleep
-            && outcome.prepared_work_item_completion.is_none()
-            && outcome.prepared_wait_for.is_none()
-        {
-            if outcome.allow_sleep_runnable_work_override {
-                self.transition_to_sleep(outcome.sleep_duration_ms).await?;
-            } else {
-                self.transition_to_sleep_with_runnable_override(outcome.sleep_duration_ms, false)
+                if outcome.allow_sleep_runnable_work_override {
+                    self.transition_to_sleep(outcome.sleep_duration_ms).await?;
+                } else {
+                    self.transition_to_sleep_with_runnable_override(
+                        outcome.sleep_duration_ms,
+                        false,
+                    )
                     .await?;
+                }
             }
-        }
 
-        crate::diagnostics::record_turn_cleanup(cleanup_started.elapsed());
-        record_operator_span(
-            trace_context.as_ref(),
-            "holon.turn.cleanup",
-            cleanup_started_at,
-            message,
-        );
-        let mut transition = TurnTerminalTransition {
-            terminal: outcome.terminal,
-            turn_record,
-            prepared_work_item_completion: outcome.prepared_work_item_completion,
-            prepared_wait_for: outcome.prepared_wait_for,
-            provider_recovery_message: outcome.provider_recovery_message,
-            terminal_tool_executions: outcome.terminal_tool_executions,
-        };
-        transition.normalize_brief_settlement()?;
-        Ok(transition)
+            crate::diagnostics::record_turn_cleanup(cleanup_started.elapsed());
+            record_operator_span(
+                trace_context,
+                "holon.turn.cleanup",
+                cleanup_started_at,
+                message,
+            );
+            let mut transition = TurnTerminalTransition {
+                terminal: outcome.terminal,
+                turn_record,
+                prepared_work_item_completion: outcome.prepared_work_item_completion,
+                prepared_wait_for: outcome.prepared_wait_for,
+                provider_recovery_message: outcome.provider_recovery_message,
+                terminal_tool_executions: outcome.terminal_tool_executions,
+            };
+            transition.normalize_brief_settlement()?;
+            Ok(transition)
+        })
     }
 
     /// Run one ACP harness turn and settle it through the normal brief path.

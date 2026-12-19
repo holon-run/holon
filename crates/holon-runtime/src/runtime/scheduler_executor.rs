@@ -374,7 +374,27 @@ enum PrepareMessageOutcome {
 }
 
 impl<'a> SchedulerDecisionExecutor<'a> {
-    async fn select_runtime_queue_message(
+    #[inline(never)]
+    fn select_runtime_queue_message<'b>(
+        &'b self,
+        guard: &'b mut super::state_mutation::RuntimeMutation,
+        waits: &'b std::collections::BTreeSet<String>,
+        parked: &'b std::collections::BTreeSet<String>,
+    ) -> std::pin::Pin<
+        Box<
+            impl std::future::Future<
+                    Output = Result<(
+                        Option<crate::runtime_db::queue_source::PreparedQueueClaimSource>,
+                        bool,
+                    )>,
+                > + Send
+                + 'b,
+        >,
+    > {
+        Box::pin(self.select_runtime_queue_message_inner(guard, waits, parked))
+    }
+
+    async fn select_runtime_queue_message_inner(
         &self,
         guard: &mut super::state_mutation::RuntimeMutation,
         waits: &std::collections::BTreeSet<String>,
@@ -785,7 +805,18 @@ impl<'a> SchedulerDecisionExecutor<'a> {
     /// Validate the active workspace projection before claiming queued work.
     /// Transactional fallback changes the projection, not queue admission.
     /// After planning, retry instead of using a plan made for the old root.
-    async fn reconcile_projection_recovery_gate(
+    #[inline(never)]
+    fn reconcile_projection_recovery_gate<'b>(
+        &'b self,
+        guard: &'b mut super::state_mutation::RuntimeMutation,
+        planned: bool,
+    ) -> std::pin::Pin<
+        Box<impl std::future::Future<Output = Result<Option<RunLoopPoll>>> + Send + 'b>,
+    > {
+        Box::pin(self.reconcile_projection_recovery_gate_inner(guard, planned))
+    }
+
+    async fn reconcile_projection_recovery_gate_inner(
         &self,
         guard: &mut super::state_mutation::RuntimeMutation,
         planned: bool,
@@ -1624,7 +1655,20 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         Ok(RunLoopPoll::Shutdown)
     }
 
-    async fn prepare_message(&self, candidate: QueueCandidate) -> Result<PrepareMessageOutcome> {
+    #[inline(never)]
+    fn prepare_message(
+        &self,
+        candidate: QueueCandidate,
+    ) -> std::pin::Pin<
+        Box<impl std::future::Future<Output = Result<PrepareMessageOutcome>> + Send + '_>,
+    > {
+        Box::pin(self.prepare_message_inner(candidate))
+    }
+
+    async fn prepare_message_inner(
+        &self,
+        candidate: QueueCandidate,
+    ) -> Result<PrepareMessageOutcome> {
         #[cfg(test)]
         let clock_fixture_permit = self
             .runtime
@@ -1666,7 +1710,22 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         Box::pin(self.plan_message_inner(candidate, source))
     }
 
-    async fn prepare_message_source(
+    #[inline(never)]
+    fn prepare_message_source<'b>(
+        &'b self,
+        candidate: &'b QueueCandidate,
+    ) -> std::pin::Pin<
+        Box<
+            impl std::future::Future<
+                    Output = Result<ControlFlow<PrepareMessageOutcome, PreparedMessageSource>>,
+                > + Send
+                + 'b,
+        >,
+    > {
+        Box::pin(self.prepare_message_source_inner(candidate))
+    }
+
+    async fn prepare_message_source_inner(
         &self,
         candidate: &QueueCandidate,
     ) -> Result<ControlFlow<PrepareMessageOutcome, PreparedMessageSource>> {
@@ -1856,16 +1915,18 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         }
         let preparation_roots = self.planner_preparation_roots(&persisted_message)?;
         let planning_now = self.runtime.now();
-        let read = planning_guard
-            .as_mut()
-            .expect("planning reservation")
-            .prepare_scheduler_read(
-                Some(&persisted_message),
-                preparation_roots,
-                std::collections::BTreeSet::from([persisted_message.id.clone()]),
-                planning_now,
-            )
-            .await?;
+        let read = Box::new(
+            planning_guard
+                .as_mut()
+                .expect("planning reservation")
+                .prepare_scheduler_read(
+                    Some(&persisted_message),
+                    preparation_roots,
+                    std::collections::BTreeSet::from([persisted_message.id.clone()]),
+                    planning_now,
+                )
+                .await?,
+        );
         let inputs = &read.inputs;
         if read.state.as_ref() != &candidate.prior_state
             || super::provider_recovery::captured_message(inputs, &candidate.message.id)?.as_ref()
@@ -2404,14 +2465,16 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 Err(error) => return Err(error),
             };
             let mut guard = self.runtime.begin_mutation().await?;
-            let refreshed = guard
-                .prepare_scheduler_read(
-                    Some(&persisted_message),
-                    self.planner_preparation_roots(&persisted_message)?,
-                    std::collections::BTreeSet::from([persisted_message.id.clone()]),
-                    planning_now,
-                )
-                .await?;
+            let refreshed = Box::new(
+                guard
+                    .prepare_scheduler_read(
+                        Some(&persisted_message),
+                        self.planner_preparation_roots(&persisted_message)?,
+                        std::collections::BTreeSet::from([persisted_message.id.clone()]),
+                        planning_now,
+                    )
+                    .await?,
+            );
             let refreshed_inputs = &refreshed.inputs;
             // Preparation can publish a larger cut without changing canonical
             // facts. Compare the original decision and its qualified inputs,
@@ -4291,7 +4354,18 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         ))
     }
 
-    async fn consume_settled_recovery_source(
+    #[inline(never)]
+    fn consume_settled_recovery_source<'b>(
+        &'b self,
+        candidate: &'b QueueCandidate,
+        message: &'b MessageEnvelope,
+    ) -> std::pin::Pin<
+        Box<impl std::future::Future<Output = Result<PrepareMessageOutcome>> + Send + 'b>,
+    > {
+        Box::pin(self.consume_settled_recovery_source_inner(candidate, message))
+    }
+
+    async fn consume_settled_recovery_source_inner(
         &self,
         candidate: &QueueCandidate,
         message: &MessageEnvelope,
@@ -4410,7 +4484,17 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         Ok(roots)
     }
 
-    async fn interrupt_unclaimed_context_preparation(
+    #[inline(never)]
+    fn interrupt_unclaimed_context_preparation<'b>(
+        &'b self,
+        candidate: &'b QueueCandidate,
+        message: &'b MessageEnvelope,
+        error: &'b anyhow::Error,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<bool>> + Send + 'b>> {
+        Box::pin(self.interrupt_unclaimed_context_preparation_inner(candidate, message, error))
+    }
+
+    async fn interrupt_unclaimed_context_preparation_inner(
         &self,
         candidate: &QueueCandidate,
         message: &MessageEnvelope,
@@ -4542,7 +4626,25 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         Ok(applied)
     }
 
-    async fn terminalize_rejected_queue_head(
+    #[inline(never)]
+    fn terminalize_rejected_queue_head<'b>(
+        &'b self,
+        candidate: &'b QueueCandidate,
+        message: &'b MessageEnvelope,
+        scenario_class: crate::domain::scheduler::SchedulerScenarioClass,
+        reason: &'static str,
+        observation: &'b CanonicalClaimObservation,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<bool>> + Send + 'b>> {
+        Box::pin(self.terminalize_rejected_queue_head_inner(
+            candidate,
+            message,
+            scenario_class,
+            reason,
+            observation,
+        ))
+    }
+
+    async fn terminalize_rejected_queue_head_inner(
         &self,
         candidate: &QueueCandidate,
         message: &MessageEnvelope,
@@ -5264,7 +5366,17 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         }
     }
 
-    async fn defer_or_quarantine_queue_head(
+    #[inline(never)]
+    fn defer_or_quarantine_queue_head<'b>(
+        &'b self,
+        candidate: &'b QueueCandidate,
+        cause: QueueHeadNoProgressCause,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<RunLoopPoll>> + Send + 'b>>
+    {
+        Box::pin(self.defer_or_quarantine_queue_head_inner(candidate, cause))
+    }
+
+    async fn defer_or_quarantine_queue_head_inner(
         &self,
         candidate: &QueueCandidate,
         cause: QueueHeadNoProgressCause,
