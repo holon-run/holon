@@ -6,7 +6,7 @@ export async function loadProjectionEvalSuite(filePath) {
   return validateProjectionEvalSuite(JSON.parse(content), { filePath });
 }
 
-function projectionMetrics(manifest) {
+function projectionMetrics(manifest, promptDiagnostics) {
   const source = manifest.metrics ?? manifest;
   const metrics = {};
   for (const key of [
@@ -25,6 +25,18 @@ function projectionMetrics(manifest) {
       metrics[key] = source[key];
     }
   }
+  if (promptDiagnostics) {
+    for (const key of [
+      "stable_prefix_char_ratio",
+      "stable_prefix_byte_ratio",
+      "multibyte_char_ratio",
+      "cjk_char_ratio"
+    ]) {
+      if (!(key in metrics) && typeof promptDiagnostics[key] === "number") {
+        metrics[key] = promptDiagnostics[key];
+      }
+    }
+  }
   return metrics;
 }
 
@@ -35,37 +47,36 @@ function roundRatio(numerator, denominator) {
   return Math.round((numerator / denominator) * 1_000_000) / 1_000_000;
 }
 
-function isCjkCodePoint(codePoint) {
-  return (
-    (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
-    (codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
-    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
-    (codePoint >= 0x20000 && codePoint <= 0x2a6df) ||
-    (codePoint >= 0x2a700 && codePoint <= 0x2b73f) ||
-    (codePoint >= 0x2b740 && codePoint <= 0x2b81f) ||
-    (codePoint >= 0x2b820 && codePoint <= 0x2ceaf)
-  );
-}
-
-function countTextStats(text) {
-  let chars = 0;
-  let multibyteChars = 0;
-  let cjkChars = 0;
-  for (const ch of text) {
-    chars += 1;
-    const cp = ch.codePointAt(0);
-    if (cp > 0x7f) {
-      multibyteChars += 1;
-    }
-    if (isCjkCodePoint(cp)) {
-      cjkChars += 1;
-    }
+function normalizeEmbeddedPromptDiagnostics(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  if (typeof raw.total_rendered_chars !== "number") {
+    return null;
   }
   return {
-    chars,
-    bytes: Buffer.byteLength(text, "utf8"),
-    multibyteChars,
-    cjkChars
+    total_rendered_chars: raw.total_rendered_chars,
+    total_rendered_bytes:
+      typeof raw.total_rendered_bytes === "number" ? raw.total_rendered_bytes : null,
+    stable_prefix_chars: raw.stable_prefix_chars ?? 0,
+    stable_prefix_bytes:
+      typeof raw.stable_prefix_bytes === "number" ? raw.stable_prefix_bytes : null,
+    stable_prefix_char_ratio:
+      typeof raw.stable_prefix_char_ratio === "number"
+        ? raw.stable_prefix_char_ratio
+        : roundRatio(raw.stable_prefix_chars ?? 0, raw.total_rendered_chars),
+    stable_prefix_byte_ratio:
+      typeof raw.stable_prefix_byte_ratio === "number"
+        ? raw.stable_prefix_byte_ratio
+        : typeof raw.total_rendered_bytes === "number" &&
+            typeof raw.stable_prefix_bytes === "number"
+          ? roundRatio(raw.stable_prefix_bytes, raw.total_rendered_bytes)
+          : null,
+    multibyte_chars: typeof raw.multibyte_chars === "number" ? raw.multibyte_chars : null,
+    multibyte_char_ratio:
+      typeof raw.multibyte_char_ratio === "number" ? raw.multibyte_char_ratio : null,
+    cjk_chars: typeof raw.cjk_chars === "number" ? raw.cjk_chars : null,
+    cjk_char_ratio: typeof raw.cjk_char_ratio === "number" ? raw.cjk_char_ratio : null
   };
 }
 
@@ -73,6 +84,19 @@ export function computeManifestPromptDiagnostics(manifest) {
   if (!manifest || typeof manifest !== "object") {
     return null;
   }
+  // Prefer the canonical `PromptRatioDiagnostics` produced by Rust
+  // `manifest_from_input` (`manifest.diagnostics.prompt_diagnostics`) so Rust
+  // and JS scorecards share one exact 10-field schema with zero drift.
+  const embedded = normalizeEmbeddedPromptDiagnostics(
+    manifest.diagnostics?.prompt_diagnostics ?? manifest.prompt_diagnostics
+  );
+  if (embedded) {
+    return embedded;
+  }
+
+  // Fallback for frozen legacy Phase 0/1 manifests that predate
+  // `diagnostics.prompt_diagnostics` and record only per-section `rendered_chars`
+  // and `stability`.
   const sections = [
     ...(Array.isArray(manifest.system_sections) ? manifest.system_sections : []),
     ...(Array.isArray(manifest.context_sections) ? manifest.context_sections : [])
@@ -84,66 +108,25 @@ export function computeManifestPromptDiagnostics(manifest) {
 
   let totalChars = 0;
   let stablePrefixChars = 0;
-  let totalBytes = 0;
-  let stablePrefixBytes = 0;
-  let hasAllBytes = true;
-  let multibyteChars = 0;
-  let cjkChars = 0;
-  let hasContentText = false;
-
   for (const section of sections) {
-    const isStablePrefix = section.stability === "stable" || section.stability === "agent_scoped";
-    let chars = 0;
-    let bytes = null;
-    if (typeof section.content === "string") {
-      hasContentText = true;
-      const stats = countTextStats(section.content);
-      chars = stats.chars;
-      bytes = stats.bytes;
-      multibyteChars += stats.multibyteChars;
-      cjkChars += stats.cjkChars;
-    } else {
-      chars = Number(section.rendered_chars ?? 0);
-      if (typeof section.rendered_bytes === "number") {
-        bytes = section.rendered_bytes;
-      } else {
-        hasAllBytes = false;
-      }
-    }
+    const chars = Number(section.rendered_chars ?? 0);
     totalChars += chars;
-    if (isStablePrefix) {
+    if (section.stability === "stable" || section.stability === "agent_scoped") {
       stablePrefixChars += chars;
-    }
-    if (bytes !== null) {
-      totalBytes += bytes;
-      if (isStablePrefix) {
-        stablePrefixBytes += bytes;
-      }
-    }
-  }
-
-  if (!hasContentText) {
-    const fallbackTexts = [manifest.rendered_system_prompt, manifest.rendered_context_attachment]
-      .filter((value) => typeof value === "string" && value.length > 0);
-    if (fallbackTexts.length > 0) {
-      hasContentText = true;
-      for (const text of fallbackTexts) {
-        const stats = countTextStats(text);
-        multibyteChars += stats.multibyteChars;
-        cjkChars += stats.cjkChars;
-      }
     }
   }
 
   return {
     total_rendered_chars: totalChars,
-    total_rendered_bytes: hasAllBytes ? totalBytes : null,
+    total_rendered_bytes: null,
     stable_prefix_chars: stablePrefixChars,
-    stable_prefix_bytes: hasAllBytes ? stablePrefixBytes : null,
+    stable_prefix_bytes: null,
     stable_prefix_char_ratio: roundRatio(stablePrefixChars, totalChars),
-    stable_prefix_byte_ratio: hasAllBytes ? roundRatio(stablePrefixBytes, totalBytes) : null,
-    multibyte_char_ratio: hasContentText ? roundRatio(multibyteChars, totalChars) : null,
-    cjk_char_ratio: hasContentText ? roundRatio(cjkChars, totalChars) : null
+    stable_prefix_byte_ratio: null,
+    multibyte_chars: null,
+    multibyte_char_ratio: null,
+    cjk_chars: null,
+    cjk_char_ratio: null
   };
 }
 
@@ -275,6 +258,10 @@ export function evaluateProjectionCase({
           total_assertions: totalAssertions
         };
 
+  const baselinePromptDiagnostics = computeManifestPromptDiagnostics(baselineManifest);
+  const candidatePromptDiagnostics =
+    candidateManifest === null ? null : computeManifestPromptDiagnostics(candidateManifest);
+
   return {
     schema_version: 1,
     case_id: caseId,
@@ -282,13 +269,15 @@ export function evaluateProjectionCase({
     baseline,
     candidate,
     metrics: {
-      baseline: projectionMetrics(baselineManifest),
-      candidate: candidateManifest === null ? null : projectionMetrics(candidateManifest)
+      baseline: projectionMetrics(baselineManifest, baselinePromptDiagnostics),
+      candidate:
+        candidateManifest === null
+          ? null
+          : projectionMetrics(candidateManifest, candidatePromptDiagnostics)
     },
     diagnostics: {
-      baseline: computeManifestPromptDiagnostics(baselineManifest),
-      candidate:
-        candidateManifest === null ? null : computeManifestPromptDiagnostics(candidateManifest)
+      baseline: baselinePromptDiagnostics,
+      candidate: candidatePromptDiagnostics
     },
     delta:
       candidateManifest === null

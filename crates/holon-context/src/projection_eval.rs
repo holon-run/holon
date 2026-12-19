@@ -26,6 +26,102 @@ const DIAGNOSTIC_INVARIANTS: [&str; 6] = [
     "section_representation_exclusive",
 ];
 
+/// Agent-wide scheduling, lifecycle, and archived-memory sections legitimately
+/// summarize items owned by other work items or the agent lifecycle. Their
+/// canonical refs still participate in `canonical_evidence_unique`, while
+/// `evidence_owner_consistent` scopes its activation-owner check to
+/// activation-owned sections.
+const AGENT_WIDE_CROSS_OWNER_SECTIONS: [&str; 4] = [
+    "queued_blocked_work_items",
+    "active_tasks",
+    "pending_task_results",
+    "relevant_episode_memory",
+];
+
+/// Self-contained prompt stability and Unicode/CJK ratio diagnostics shared by
+/// production manifests and benchmark scorecards.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptRatioDiagnostics {
+    pub total_rendered_chars: usize,
+    pub total_rendered_bytes: usize,
+    pub stable_prefix_chars: usize,
+    pub stable_prefix_bytes: usize,
+    pub stable_prefix_char_ratio: f64,
+    pub stable_prefix_byte_ratio: f64,
+    pub multibyte_chars: usize,
+    pub multibyte_char_ratio: f64,
+    pub cjk_chars: usize,
+    pub cjk_char_ratio: f64,
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+            | 0x2B740..=0x2B81F
+            | 0x2B820..=0x2CEAF
+            | 0x30000..=0x323AF
+    )
+}
+
+fn round_ratio(numerator: usize, denominator: usize) -> f64 {
+    if denominator == 0 {
+        return 0.0;
+    }
+    ((numerator as f64 / denominator as f64) * 1_000_000.0).round() / 1_000_000.0
+}
+
+pub fn compute_prompt_ratio_diagnostics(
+    system_sections: &[PromptSection],
+    context_sections: &[PromptSection],
+) -> PromptRatioDiagnostics {
+    let mut total_rendered_chars = 0usize;
+    let mut total_rendered_bytes = 0usize;
+    let mut stable_prefix_chars = 0usize;
+    let mut stable_prefix_bytes = 0usize;
+    let mut multibyte_chars = 0usize;
+    let mut cjk_chars = 0usize;
+
+    for section in system_sections.iter().chain(context_sections.iter()) {
+        let chars = section.content.chars().count();
+        let bytes = section.content.len();
+        total_rendered_chars += chars;
+        total_rendered_bytes += bytes;
+        if matches!(
+            section.stability,
+            PromptStability::Stable | PromptStability::AgentScoped
+        ) {
+            stable_prefix_chars += chars;
+            stable_prefix_bytes += bytes;
+        }
+        for ch in section.content.chars() {
+            if ch.len_utf8() > 1 {
+                multibyte_chars += 1;
+            }
+            if is_cjk_char(ch) {
+                cjk_chars += 1;
+            }
+        }
+    }
+
+    PromptRatioDiagnostics {
+        total_rendered_chars,
+        total_rendered_bytes,
+        stable_prefix_chars,
+        stable_prefix_bytes,
+        stable_prefix_char_ratio: round_ratio(stable_prefix_chars, total_rendered_chars),
+        stable_prefix_byte_ratio: round_ratio(stable_prefix_bytes, total_rendered_bytes),
+        multibyte_chars,
+        multibyte_char_ratio: round_ratio(multibyte_chars, total_rendered_chars),
+        cjk_chars,
+        cjk_char_ratio: round_ratio(cjk_chars, total_rendered_chars),
+    }
+}
+
 /// Selects which canonical history candidates are eligible for a request
 /// projection. Selectors are pure request-scoped policy; they do not own
 /// runtime state, scheduling, settlement, or provider calls.
@@ -54,7 +150,7 @@ pub enum ProjectionOutcome {
 }
 
 /// Request-scoped diagnostic metadata shared by all history selectors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectionDiagnostics {
     pub schema_version: u32,
     pub history_selector: HistorySelector,
@@ -79,6 +175,8 @@ pub struct ProjectionDiagnostics {
     pub projection_outcome: Option<ProjectionOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invariant_results: Option<Vec<ProjectionInvariantResult>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_diagnostics: Option<PromptRatioDiagnostics>,
 }
 
 impl ProjectionDiagnostics {
@@ -107,7 +205,13 @@ impl ProjectionDiagnostics {
             history_window_budget_tokens: None,
             projection_outcome: None,
             invariant_results: None,
+            prompt_diagnostics: None,
         }
+    }
+
+    pub fn with_prompt_diagnostics(mut self, diagnostics: PromptRatioDiagnostics) -> Self {
+        self.prompt_diagnostics = Some(diagnostics);
+        self
     }
 
     pub fn with_fallback_reason(mut self, reason: impl Into<String>) -> Self {
@@ -277,7 +381,7 @@ pub struct ProjectionInvariantResult {
     pub details: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectionManifest {
     pub schema_version: u32,
     pub projector: String,
@@ -638,6 +742,10 @@ fn diagnostics_for_prompt(
         input_estimated_tokens,
         input_chars,
     )
+    .with_prompt_diagnostics(compute_prompt_ratio_diagnostics(
+        input.system_sections,
+        input.context_sections,
+    ))
 }
 
 fn selected_section_manifest(
@@ -830,7 +938,11 @@ fn canonical_evidence_is_unique(manifest: &ProjectionManifest) -> ProjectionInva
 fn evidence_owner_is_consistent(manifest: &ProjectionManifest) -> ProjectionInvariantResult {
     let expected = manifest.activation_owner.key();
     let mismatches = manifest
-        .active_evidence()
+        .system_sections
+        .iter()
+        .chain(&manifest.context_sections)
+        .filter(|section| !AGENT_WIDE_CROSS_OWNER_SECTIONS.contains(&section.section_id.as_str()))
+        .flat_map(|section| section.selected_evidence_refs.iter())
         .filter(|evidence| evidence.owner != manifest.activation_owner)
         .map(|evidence| {
             format!(

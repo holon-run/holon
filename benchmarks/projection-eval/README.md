@@ -15,10 +15,15 @@ Fixture layout:
 - `fixtures/inputs/*.json`: per-case inputs consumed by the mock runner
 - `corpus/cases.json`: frozen Phase 0 durable-fact scenario matrix
 - `corpus/rubric.json`: hard assertions, thresholds, and diagnostic-only metrics
-- `baseline/legacy-phase-0-scorecard.json`: frozen legacy projector observation matrix with per-manifest SHA-256 hashes and invariant results
+  (including `stable_prefix_char_ratio`, `stable_prefix_byte_ratio`,
+  `multibyte_char_ratio`, and `cjk_char_ratio`)
+- `baseline/legacy-phase-0-scorecard.json`: frozen legacy projector observation
+  matrix with per-manifest SHA-256 hashes, invariant results, and self-contained
+  `prompt_diagnostics` (`PromptRatioDiagnostics`: stable prefix char/byte ratios
+  plus multibyte/CJK char ratios)
 - `baseline/manifests/*.json`: 36 frozen legacy baseline manifests (12 cases x 3 budgets)
 - `candidate-phase-1/scorecard.json`: owner-identity-only candidate comparison
-  against the Phase 0 baseline
+  against the Phase 0 baseline (with the same `prompt_diagnostics` schema)
 - `candidate-phase-1/manifests/*.json`: 36 Phase 1 manifests with typed
   WorkItem, Conversation, and AgentLifecycle owner metadata
 

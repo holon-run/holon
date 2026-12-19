@@ -12,9 +12,9 @@ use holon_context::{
     effective_prompt::RenderedPrompt,
     planner::{ContextPlanDecision, ContextPlanEvidence, ContextPlanOutcome, ContextPlanReason},
     projection_eval::{
-        compare_history_selectors, HistorySelector, ProjectionBindingSummary,
-        ProjectionEvidenceIndex, ProjectionEvidenceRef, ProjectionEvidenceRole, ProjectionManifest,
-        ProjectionOwner,
+        compare_history_selectors, compute_prompt_ratio_diagnostics, HistorySelector,
+        ProjectionBindingSummary, ProjectionEvidenceIndex, ProjectionEvidenceRef,
+        ProjectionEvidenceRole, ProjectionManifest, ProjectionOwner, PromptRatioDiagnostics,
     },
     PromptCacheIdentity, PromptLayout, PromptSection, PromptStability,
 };
@@ -299,90 +299,6 @@ pub fn manifest_filename(case_id: &str, budget: usize) -> String {
     format!("{case_id}-{budget}.json")
 }
 
-/// Self-contained prompt stability and Unicode/CJK ratio diagnostics for
-/// scorecard reporting (independent of runtime token estimator changes).
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ScorecardPromptDiagnostics {
-    pub total_rendered_chars: usize,
-    pub total_rendered_bytes: usize,
-    pub stable_prefix_chars: usize,
-    pub stable_prefix_bytes: usize,
-    pub stable_prefix_char_ratio: f64,
-    pub stable_prefix_byte_ratio: f64,
-    pub multibyte_chars: usize,
-    pub multibyte_char_ratio: f64,
-    pub cjk_chars: usize,
-    pub cjk_char_ratio: f64,
-}
-
-fn is_cjk_char(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xF900..=0xFAFF
-            | 0x20000..=0x2A6DF
-            | 0x2A700..=0x2B73F
-            | 0x2B740..=0x2B81F
-            | 0x2B820..=0x2CEAF
-    )
-}
-
-fn round_ratio(numerator: usize, denominator: usize) -> f64 {
-    if denominator == 0 {
-        return 0.0;
-    }
-    ((numerator as f64 / denominator as f64) * 1_000_000.0).round() / 1_000_000.0
-}
-
-pub fn compute_prompt_diagnostics(prompt: &RenderedPrompt) -> ScorecardPromptDiagnostics {
-    let mut total_rendered_chars = 0usize;
-    let mut total_rendered_bytes = 0usize;
-    let mut stable_prefix_chars = 0usize;
-    let mut stable_prefix_bytes = 0usize;
-    let mut multibyte_chars = 0usize;
-    let mut cjk_chars = 0usize;
-
-    for section in prompt
-        .system_sections
-        .iter()
-        .chain(&prompt.context_sections)
-    {
-        let chars = section.content.chars().count();
-        let bytes = section.content.len();
-        total_rendered_chars += chars;
-        total_rendered_bytes += bytes;
-        if matches!(
-            section.stability,
-            PromptStability::Stable | PromptStability::AgentScoped
-        ) {
-            stable_prefix_chars += chars;
-            stable_prefix_bytes += bytes;
-        }
-        for ch in section.content.chars() {
-            if ch.len_utf8() > 1 {
-                multibyte_chars += 1;
-            }
-            if is_cjk_char(ch) {
-                cjk_chars += 1;
-            }
-        }
-    }
-
-    ScorecardPromptDiagnostics {
-        total_rendered_chars,
-        total_rendered_bytes,
-        stable_prefix_chars,
-        stable_prefix_bytes,
-        stable_prefix_char_ratio: round_ratio(stable_prefix_chars, total_rendered_chars),
-        stable_prefix_byte_ratio: round_ratio(stable_prefix_bytes, total_rendered_bytes),
-        multibyte_chars,
-        multibyte_char_ratio: round_ratio(multibyte_chars, total_rendered_chars),
-        cjk_chars,
-        cjk_char_ratio: round_ratio(cjk_chars, total_rendered_chars),
-    }
-}
-
 /// Deterministic scorecard entry for one case x budget manifest.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct BaselineScorecardEntry {
@@ -392,7 +308,7 @@ pub struct BaselineScorecardEntry {
     pub sha256: String,
     pub invariants_pass: bool,
     pub failed_invariants: Vec<String>,
-    pub prompt_diagnostics: ScorecardPromptDiagnostics,
+    pub prompt_diagnostics: PromptRatioDiagnostics,
 }
 
 /// Deterministic scorecard for all 36 baseline manifests.
@@ -420,7 +336,7 @@ pub struct Phase1ScorecardEntry {
     pub provider_sections_byte_identical: bool,
     pub invariants_pass: bool,
     pub failed_invariants: Vec<String>,
-    pub prompt_diagnostics: ScorecardPromptDiagnostics,
+    pub prompt_diagnostics: PromptRatioDiagnostics,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -477,7 +393,8 @@ pub fn generate_scorecard() -> BaselineScorecard {
     for spec in &specs {
         for &budget in BASELINE_BUDGETS {
             let prompt = build_baseline_prompt(spec, budget);
-            let prompt_diagnostics = compute_prompt_diagnostics(&prompt);
+            let prompt_diagnostics =
+                compute_prompt_ratio_diagnostics(&prompt.system_sections, &prompt.context_sections);
             let manifest = prompt.projection_manifest();
             let sha = manifest.byte_sha256().unwrap_or_default();
             let failed: Vec<String> = manifest
@@ -521,7 +438,10 @@ pub fn generate_phase_1_scorecard() -> Phase1Scorecard {
         for &budget in BASELINE_BUDGETS {
             let baseline = generate_manifest(baseline_spec, budget);
             let candidate_prompt = build_baseline_prompt(candidate_spec, budget);
-            let prompt_diagnostics = compute_prompt_diagnostics(&candidate_prompt);
+            let prompt_diagnostics = compute_prompt_ratio_diagnostics(
+                &candidate_prompt.system_sections,
+                &candidate_prompt.context_sections,
+            );
             let candidate = candidate_prompt.projection_manifest();
             let provider_sections_byte_identical =
                 provider_sections_byte_identical(&baseline, &candidate);
@@ -786,7 +706,8 @@ mod tests {
             },
         ];
 
-        let diag = compute_prompt_diagnostics(&prompt);
+        let diag =
+            compute_prompt_ratio_diagnostics(&prompt.system_sections, &prompt.context_sections);
         assert_eq!(diag.total_rendered_chars, 10);
         assert_eq!(diag.total_rendered_bytes, 19);
         assert_eq!(diag.stable_prefix_chars, 6);
@@ -797,6 +718,17 @@ mod tests {
         assert_eq!(diag.multibyte_char_ratio, 0.5);
         assert_eq!(diag.cjk_chars, 4);
         assert_eq!(diag.cjk_char_ratio, 0.4);
+
+        // Production selector manifests embed the exact same diagnostics object.
+        let selector_manifest =
+            prompt.projection_manifest_for_selector(HistorySelector::RecentTurns);
+        assert_eq!(
+            selector_manifest
+                .diagnostics
+                .as_ref()
+                .and_then(|d| d.prompt_diagnostics.as_ref()),
+            Some(&diag)
+        );
     }
 
     #[test]

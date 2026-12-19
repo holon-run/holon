@@ -44,10 +44,31 @@ pub const PENDING_TASK_RESULT_PREVIEW_LINES: usize = 11;
 pub struct PendingTaskResultPreview {
     lines: Vec<String>,
     result_identity: String,
+    task_id: String,
+    work_item_id: Option<String>,
     source_id: Option<String>,
     source_lines: std::ops::Range<usize>,
     reply_id: Option<String>,
     reply_lines: std::ops::Range<usize>,
+}
+
+/// Structured canonical evidence emitted directly while rendering
+/// `pending_task_results` (never parsed back from Markdown).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTaskResultEvidence {
+    pub result_identity: String,
+    pub task_id: String,
+    pub work_item_id: Option<String>,
+    pub rendered_source_message_id: Option<String>,
+    pub rendered_reply_message_id: Option<String>,
+}
+
+/// Rendered `pending_task_results` text paired with its structured canonical
+/// evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedPendingTaskResults {
+    pub content: String,
+    pub evidence: Vec<PendingTaskResultEvidence>,
 }
 
 struct PendingTaskResultInline<'a>(&'a str);
@@ -124,6 +145,20 @@ impl<'a> PendingTaskResultPreviewEntry<'a> {
         match self {
             Self::Retained(preview) => &preview.result_identity,
             Self::Projected { record, .. } => record.result_identity,
+        }
+    }
+
+    fn task_id(self) -> &'a str {
+        match self {
+            Self::Retained(preview) => &preview.task_id,
+            Self::Projected { record, .. } => record.task_id,
+        }
+    }
+
+    fn work_item_id(self) -> Option<&'a str> {
+        match self {
+            Self::Retained(preview) => preview.work_item_id.as_deref(),
+            Self::Projected { record, .. } => record.work_item_id,
         }
     }
 
@@ -208,6 +243,8 @@ pub fn pending_task_result_preview(
         return PendingTaskResultPreview {
             lines,
             result_identity: record.result_identity.to_owned(),
+            task_id: record.task_id.to_owned(),
+            work_item_id: record.work_item_id.map(str::to_owned),
             source_id: Some(projection.message_id.clone()),
             source_lines,
             reply_id: reply_projection.map(|reply| reply.message_id.clone()),
@@ -259,6 +296,8 @@ pub fn pending_task_result_preview(
     PendingTaskResultPreview {
         lines,
         result_identity: record.result_identity.to_owned(),
+        task_id: record.task_id.to_owned(),
+        work_item_id: record.work_item_id.map(str::to_owned),
         source_id: message.map(|message| message.id.clone()),
         source_lines,
         reply_id: reply_id.map(str::to_owned),
@@ -272,6 +311,7 @@ fn write_pending_task_result_previews<'a>(
     count: usize,
     current_message: &MessageEnvelope,
     excluded_messages: &BTreeSet<String>,
+    evidence_out: Option<&mut Vec<PendingTaskResultEvidence>>,
 ) -> std::fmt::Result {
     write_pending_task_result_preview_entries(
         writer,
@@ -279,6 +319,7 @@ fn write_pending_task_result_previews<'a>(
         count,
         current_message,
         excluded_messages,
+        evidence_out,
     )
 }
 
@@ -288,6 +329,7 @@ fn write_pending_task_result_preview_entries<'a>(
     count: usize,
     current_message: &MessageEnvelope,
     excluded_messages: &BTreeSet<String>,
+    mut evidence_out: Option<&mut Vec<PendingTaskResultEvidence>>,
 ) -> std::fmt::Result {
     if count == 0 {
         return Ok(());
@@ -325,6 +367,19 @@ fn write_pending_task_result_preview_entries<'a>(
                 && !(show_source && entry.source_id() == Some(id))
         });
         entry.write(writer, show_source, show_reply)?;
+        if let Some(evidence) = evidence_out.as_deref_mut() {
+            evidence.push(PendingTaskResultEvidence {
+                result_identity: entry.result_identity().to_owned(),
+                task_id: entry.task_id().to_owned(),
+                work_item_id: entry.work_item_id().map(str::to_owned),
+                rendered_source_message_id: show_source
+                    .then(|| entry.source_id().map(str::to_owned))
+                    .flatten(),
+                rendered_reply_message_id: show_reply
+                    .then(|| entry.reply_id().map(str::to_owned))
+                    .flatten(),
+            });
+        }
     }
     Ok(())
 }
@@ -341,20 +396,34 @@ pub fn render_pending_task_result_previews_excluding<'a>(
     current_message: &MessageEnvelope,
     excluded_messages: &BTreeSet<String>,
 ) -> Option<String> {
+    render_pending_task_result_previews_with_evidence(pending, current_message, excluded_messages)
+        .map(|rendered| rendered.content)
+}
+
+pub fn render_pending_task_result_previews_with_evidence<'a>(
+    pending: impl ExactSizeIterator<Item = &'a PendingTaskResultPreview> + Clone,
+    current_message: &MessageEnvelope,
+    excluded_messages: &BTreeSet<String>,
+) -> Option<RenderedPendingTaskResults> {
     let count = pending.len();
     if count == 0 {
         return None;
     }
     let mut rendered = String::new();
+    let mut evidence = Vec::new();
     write_pending_task_result_previews(
         &mut rendered,
         pending,
         count,
         current_message,
         excluded_messages,
+        Some(&mut evidence),
     )
     .expect("String formatting cannot fail");
-    Some(rendered)
+    Some(RenderedPendingTaskResults {
+        content: rendered,
+        evidence,
+    })
 }
 
 pub fn pending_task_results_preview_bytes<'a>(
@@ -420,6 +489,7 @@ fn pending_task_result_preview_entries_measure<'a>(
         count,
         current_message,
         &BTreeSet::new(),
+        None,
     ) {
         Ok(()) => (text.0, text.1),
         Err(_) => (usize::MAX, usize::MAX),
@@ -465,51 +535,6 @@ pub fn task_result_header(record: &TaskResultSettlementRecord) -> TaskResultHead
         source: &record.source,
         rejoin_generation: record.rejoin_generation,
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingTaskResultEvidenceEntry {
-    pub result_identity: String,
-    pub task_id: Option<String>,
-    pub work_item_id: Option<String>,
-}
-
-/// Extract canonical identity fields rendered by `write_pending_task_result_header`.
-pub(crate) fn extract_pending_task_result_evidence_entries(
-    rendered: &str,
-) -> Vec<PendingTaskResultEvidenceEntry> {
-    let mut entries: Vec<PendingTaskResultEvidenceEntry> = Vec::new();
-    for line in rendered.lines() {
-        if let Some(identity) = line.strip_prefix("- result_identity: ") {
-            let identity = identity.trim();
-            if !identity.is_empty() {
-                entries.push(PendingTaskResultEvidenceEntry {
-                    result_identity: identity.to_owned(),
-                    task_id: None,
-                    work_item_id: None,
-                });
-            }
-            continue;
-        }
-        let Some(current) = entries.last_mut() else {
-            continue;
-        };
-        if let Some(task_id) = line.strip_prefix("  task_id: ") {
-            let task_id = task_id.trim();
-            if !task_id.is_empty() && current.task_id.is_none() {
-                current.task_id = Some(task_id.to_owned());
-            }
-        } else if let Some(owner) = line.strip_prefix("  owner: ") {
-            let owner = owner.trim();
-            if let Some(work_item_id) = owner.strip_prefix("work_item:") {
-                let work_item_id = work_item_id.trim();
-                if !work_item_id.is_empty() && current.work_item_id.is_none() {
-                    current.work_item_id = Some(work_item_id.to_owned());
-                }
-            }
-        }
-    }
-    entries
 }
 
 #[cfg(test)]

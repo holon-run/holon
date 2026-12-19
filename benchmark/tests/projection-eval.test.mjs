@@ -68,32 +68,101 @@ test("evaluateProjectionCase reports assertion improvements between baseline and
   assert.equal(result.delta.regressed_assertions, 0);
 });
 
-test("evaluateProjectionCase reports stable prefix and multibyte/CJK diagnostic ratios", () => {
-  const result = evaluateProjectionCase({
-    caseId: "cjk-prefix-diagnostics",
-    assertions: { continuity: true },
-    baselineManifest: {
-      results: { continuity: true },
-      system_sections: [
-        { stability: "stable", representation: "full", content: "中文系统" }
-      ],
-      context_sections: [
-        { stability: "agent_scoped", representation: "full", content: "ab" },
-        { stability: "turn_scoped", representation: "full", content: "cdé!" },
-        { stability: "turn_scoped", representation: "omitted", content: "omitted" }
-      ]
-    }
-  });
+test("evaluateProjectionCase matches frozen Rust baseline manifest and preserves embedded prompt_diagnostics", async () => {
+  const baselineManifest = JSON.parse(
+    await fs.readFile(
+      path.join(
+        repoRoot,
+        "benchmarks",
+        "projection-eval",
+        "baseline",
+        "manifests",
+        "issue-2512-short-reference-need-2048.json"
+      ),
+      "utf8"
+    )
+  );
+  const baselineScorecard = JSON.parse(
+    await fs.readFile(
+      path.join(
+        repoRoot,
+        "benchmarks",
+        "projection-eval",
+        "baseline",
+        "legacy-phase-0-scorecard.json"
+      ),
+      "utf8"
+    )
+  );
+  const expectedEntry = baselineScorecard.entries.find(
+    (entry) => entry.case_id === "issue-2512-short-reference-need" && entry.budget === 2048
+  );
 
-  const diag = result.diagnostics.baseline;
-  assert.equal(diag.total_rendered_chars, 10);
-  assert.equal(diag.total_rendered_bytes, 19);
-  assert.equal(diag.stable_prefix_chars, 6);
-  assert.equal(diag.stable_prefix_bytes, 14);
-  assert.equal(diag.stable_prefix_char_ratio, 0.6);
-  assert.equal(diag.stable_prefix_byte_ratio, Math.round((14 / 19) * 1_000_000) / 1_000_000);
-  assert.equal(diag.multibyte_char_ratio, 0.5);
-  assert.equal(diag.cjk_char_ratio, 0.4);
+  // Real frozen Phase 0 manifest (no synthetic `content` field): JS computes
+  // the exact same `stable_prefix_char_ratio` as the Rust scorecard.
+  const frozenResult = evaluateProjectionCase({
+    caseId: "issue-2512-short-reference-need",
+    assertions: { schema_version: 1 },
+    baselineManifest
+  });
+  assert.equal(
+    frozenResult.diagnostics.baseline.total_rendered_chars,
+    expectedEntry.prompt_diagnostics.total_rendered_chars
+  );
+  assert.equal(
+    frozenResult.diagnostics.baseline.stable_prefix_chars,
+    expectedEntry.prompt_diagnostics.stable_prefix_chars
+  );
+  assert.equal(
+    frozenResult.diagnostics.baseline.stable_prefix_char_ratio,
+    expectedEntry.prompt_diagnostics.stable_prefix_char_ratio
+  );
+  assert.equal(
+    frozenResult.metrics.baseline.stable_prefix_char_ratio,
+    expectedEntry.prompt_diagnostics.stable_prefix_char_ratio
+  );
+
+  // Real production `ProjectionManifest` with `diagnostics.prompt_diagnostics`
+  // emitted by Rust `manifest_from_input`: all 10 diagnostic fields and the 4
+  // rubric ratio metrics flow through identically.
+  const productionManifest = {
+    ...baselineManifest,
+    projector: "context_sections_v1",
+    diagnostics: {
+      schema_version: 1,
+      history_selector: "recent_turns",
+      selection_reason: "agent_recent_selector",
+      current_work_item_id: null,
+      input_message_count: 1,
+      input_estimated_tokens: 30,
+      input_chars: expectedEntry.prompt_diagnostics.total_rendered_chars,
+      fallback_reason: null,
+      policy_version: "history_selector_v1",
+      prompt_diagnostics: expectedEntry.prompt_diagnostics
+    }
+  };
+  const prodResult = evaluateProjectionCase({
+    caseId: "issue-2512-short-reference-need",
+    assertions: { schema_version: 1 },
+    baselineManifest: productionManifest
+  });
+  assert.deepEqual(prodResult.diagnostics.baseline, expectedEntry.prompt_diagnostics);
+  assert.equal(
+    prodResult.metrics.baseline.stable_prefix_char_ratio,
+    expectedEntry.prompt_diagnostics.stable_prefix_char_ratio
+  );
+  assert.equal(
+    prodResult.metrics.baseline.stable_prefix_byte_ratio,
+    expectedEntry.prompt_diagnostics.stable_prefix_byte_ratio
+  );
+  assert.equal(
+    prodResult.metrics.baseline.multibyte_char_ratio,
+    expectedEntry.prompt_diagnostics.multibyte_char_ratio
+  );
+  assert.equal(
+    prodResult.metrics.baseline.cjk_char_ratio,
+    expectedEntry.prompt_diagnostics.cjk_char_ratio
+  );
 });
 
 test("projection-eval CLI writes summary, scorecard, and per-case artifacts", async () => {

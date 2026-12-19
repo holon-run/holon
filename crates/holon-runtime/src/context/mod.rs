@@ -208,7 +208,7 @@ fn build_context_inner(
     let completion_report =
         |record| completion_report_for_work_item(&data.completion_reports, record);
     let render_pending_task_results = || {
-        render_pending_task_results_excluding(
+        render_pending_task_results_with_evidence_excluding(
             &data.pending_task_results,
             &data.current_message,
             &data.pending_excluded_messages,
@@ -457,6 +457,15 @@ fn render_pending_task_results_excluding(
     current_message: &MessageEnvelope,
     excluded_messages: &BTreeSet<String>,
 ) -> Option<String> {
+    render_pending_task_results_with_evidence_excluding(pending, current_message, excluded_messages)
+        .map(|rendered| rendered.content)
+}
+
+fn render_pending_task_results_with_evidence_excluding(
+    pending: &[PendingTaskResult],
+    current_message: &MessageEnvelope,
+    excluded_messages: &BTreeSet<String>,
+) -> Option<render::task_results::RenderedPendingTaskResults> {
     if pending.is_empty() {
         return None;
     }
@@ -470,7 +479,7 @@ fn render_pending_task_results_excluding(
             )
         })
         .collect::<Vec<_>>();
-    render::task_results::render_pending_task_result_previews_excluding(
+    render::task_results::render_pending_task_result_previews_with_evidence(
         previews.iter(),
         current_message,
         excluded_messages,

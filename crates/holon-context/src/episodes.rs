@@ -1,4 +1,6 @@
 //! Select archived context episodes and render bounded anchor previews.
+use std::collections::BTreeSet;
+
 use holon_domain::{
     AgentState, ContextConfig, ContextEpisodeRecord, MessageEnvelope, TodoItemState, TurnRecord,
     WorkItemRecord, WorkItemRefStatus,
@@ -8,6 +10,14 @@ use holon_system::utf8::truncate_text;
 use crate::budget::estimate_text_tokens;
 use crate::render::{body_preview, enum_label, turn_section};
 use crate::PromptSection;
+
+#[derive(Debug, Clone)]
+pub(crate) struct RenderedEpisodeBlockEvidence {
+    pub start_byte: usize,
+    pub episode_id: String,
+    pub work_item_id: Option<String>,
+    pub nested_refs: Vec<String>,
+}
 
 #[derive(Debug, Clone)]
 struct EpisodeSelectionAnchor<'a> {
@@ -22,7 +32,7 @@ struct EpisodeSelectionAnchor<'a> {
 
 pub fn build_relevant_episode_memory_section(
     episodes: &[impl std::borrow::Borrow<ContextEpisodeRecord>],
-    agent: &AgentState,
+    _agent: &AgentState,
     current_work_item: Option<&WorkItemRecord>,
     current_message: &MessageEnvelope,
     config: &ContextConfig,
@@ -31,7 +41,7 @@ pub fn build_relevant_episode_memory_section(
 ) -> Option<PromptSection> {
     select_and_render_relevant_episode_memory_section(
         episodes,
-        agent,
+        _agent,
         current_work_item,
         current_message,
         config,
@@ -41,15 +51,15 @@ pub fn build_relevant_episode_memory_section(
     .map(|(section, _)| section)
 }
 
-pub(crate) fn select_and_render_relevant_episode_memory_section<'a, E>(
-    episodes: &'a [E],
+pub(crate) fn select_and_render_relevant_episode_memory_section<E>(
+    episodes: &[E],
     _agent: &AgentState,
     current_work_item: Option<&WorkItemRecord>,
     current_message: &MessageEnvelope,
     config: &ContextConfig,
     budget: usize,
     recent_turn_window_start: Option<u64>,
-) -> Option<(PromptSection, Vec<&'a ContextEpisodeRecord>)>
+) -> Option<(PromptSection, Vec<RenderedEpisodeBlockEvidence>)>
 where
     E: std::borrow::Borrow<ContextEpisodeRecord>,
 {
@@ -132,19 +142,29 @@ where
             .then_with(|| right.1.cmp(&left.1))
     });
 
-    let section_overhead = estimate_text_tokens("Archived episode anchors:");
+    let header = "Archived episode anchors:";
+    let section_overhead = estimate_text_tokens(header);
     let mut remaining = budget.saturating_sub(section_overhead);
     let mut blocks = Vec::new();
-    let mut selected = Vec::new();
+    let mut evidence = Vec::new();
+    let mut cursor_byte = header.len();
     for (_, _, episode) in ranked.into_iter().take(config.max_relevant_episodes) {
-        let block = render_episode_anchor_block(episode);
+        let (block, nested_refs) = render_episode_anchor_block_with_refs(episode);
         let cost = estimate_text_tokens(&block);
         if cost > remaining && !blocks.is_empty() {
             break;
         }
         remaining = remaining.saturating_sub(cost);
+        // Each block is preceded by a single '\n' byte when joined below.
+        let start_byte = cursor_byte + 1;
+        cursor_byte = start_byte + block.len();
+        evidence.push(RenderedEpisodeBlockEvidence {
+            start_byte,
+            episode_id: episode.id.clone(),
+            work_item_id: episode.current_work_item_id.clone(),
+            nested_refs,
+        });
         blocks.push(block);
-        selected.push(episode);
     }
 
     if blocks.is_empty() {
@@ -154,9 +174,9 @@ where
     Some((
         turn_section(
             "relevant_episode_memory",
-            format!("Archived episode anchors:\n{}", blocks.join("\n")),
+            format!("{header}\n{}", blocks.join("\n")),
         ),
-        selected,
+        evidence,
     ))
 }
 
@@ -177,8 +197,10 @@ fn episode_is_before_recent_turn_window(
         .unwrap_or(true)
 }
 
-fn render_episode_anchor_block(episode: &ContextEpisodeRecord) -> String {
+fn render_episode_anchor_block_with_refs(episode: &ContextEpisodeRecord) -> (String, Vec<String>) {
     let mut lines = vec![format!("- episode_ref: episode:{}", episode.id)];
+    let mut nested_refs = Vec::new();
+    let mut seen_nested = BTreeSet::new();
     lines.push(format!(
         "  - turns: {}-{}",
         episode.start_turn_index, episode.end_turn_index
@@ -191,27 +213,35 @@ fn render_episode_anchor_block(episode: &ContextEpisodeRecord) -> String {
         lines.push(format!("  - work_item_ref: work_item:{work_item_id}"));
     }
     if !episode.source_refs.is_empty() {
-        lines.push(format!(
-            "  - retrieval_refs: {}",
-            episode
-                .source_refs
-                .iter()
-                .take(8)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        let rendered_refs = episode
+            .source_refs
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>();
+        for source_ref in &rendered_refs {
+            if seen_nested.insert(source_ref.clone()) {
+                nested_refs.push(source_ref.clone());
+            }
+        }
+        lines.push(format!("  - retrieval_refs: {}", rendered_refs.join(", ")));
     }
     if !episode.source_turn_ids.is_empty() {
+        let rendered_turn_ids = episode
+            .source_turn_ids
+            .iter()
+            .take(8)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        for turn_id in &rendered_turn_ids {
+            let turn_ref = format!("turn:{turn_id}");
+            if seen_nested.insert(turn_ref.clone()) {
+                nested_refs.push(turn_ref);
+            }
+        }
         lines.push(format!(
             "  - provenance_turn_ids: {}",
-            episode
-                .source_turn_ids
-                .iter()
-                .take(8)
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            rendered_turn_ids.join(", ")
         ));
     }
     if let Some(objective) = episode.objective.as_deref() {
@@ -285,7 +315,7 @@ fn render_episode_anchor_block(episode: &ContextEpisodeRecord) -> String {
         "  - retrieval_hint: use MemoryGet with episode_ref or retrieval_refs for exact evidence"
             .to_string(),
     );
-    lines.join("\n")
+    (lines.join("\n"), nested_refs)
 }
 
 fn episode_relevance_score(

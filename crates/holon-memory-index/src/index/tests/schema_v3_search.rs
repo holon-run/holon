@@ -713,7 +713,7 @@ fn query_normalization_and_two_phase_cjk_search_prefer_phase_a_and_hits() -> Res
         .iter()
         .all(|item| item.source_ref != "message:cjk-partial"));
 
-    // Mixed glued CJK + ASCII identifier query ("升级FTS5索引").
+    // Mixed glued CJK + ASCII identifier query ("升级FTS5索引" and "FTS5 索引").
     index.upsert_document(&make_doc(
         "message",
         "message:mixed-fts5",
@@ -721,9 +721,196 @@ fn query_normalization_and_two_phase_cjk_search_prefer_phase_a_and_hits() -> Res
         "今天完成升级FTS5索引并开启平滑迁移。",
         now,
     ))?;
+    let glued_results =
+        index.search("升级FTS5索引", 5, &["default".to_string()], &[], None, true)?;
+    assert_eq!(glued_results.len(), 1);
+    assert_eq!(glued_results[0].source_ref, "message:mixed-fts5");
+
     let mixed_results = index.search("FTS5 索引", 5, &["default".to_string()], &[], None, true)?;
     assert_eq!(mixed_results.len(), 1);
     assert_eq!(mixed_results[0].source_ref, "message:mixed-fts5");
+    Ok(())
+}
+
+#[test]
+fn concurrent_live_writes_during_v3_rebuild_survive_prune_and_stay_searchable() -> Result<()> {
+    let dir = tempdir()?;
+    seed_legacy_v2_database(dir.path())?;
+    let mut index = IndexStore::open_in(dir.path(), WriterMetrics::default())?;
+    let now = Utc::now();
+    let sources = MigrationSources {
+        indexes_dir: dir.path(),
+        documents: vec![
+            make_doc(
+                "message",
+                "message:m1",
+                "中文消息一",
+                "本地索引升级测试一",
+                now,
+            ),
+            make_doc(
+                "message",
+                "message:m2",
+                "中文消息二",
+                "本地索引升级测试二",
+                now,
+            ),
+            make_doc(
+                "message",
+                "message:m3",
+                "中文消息三",
+                "本地索引升级测试三",
+                now,
+            ),
+        ],
+    };
+
+    // Start rebuild and advance one slice so the job is active in `scan`.
+    let mut consumption = OutboxConsumption::default();
+    index.refresh_bounded(&sources, None, 1, &mut consumption)?;
+    assert!(index.rebuild_job(MIGRATION_AGENT)?.is_some());
+
+    // Simulate direct concurrent writes that bypass `refresh_bounded`:
+    // 1. `repair_markdown_sources` (`upsert_document`) writing `agent_memory:self`
+    //    after scan already passed the `agent_memory_markdown` source kind.
+    let live_markdown = make_doc(
+        "agent_memory_markdown",
+        "agent_memory:self",
+        "Agent self memory",
+        "concurrent_live_markdown_sentinel written during active rebuild",
+        now,
+    );
+    index.upsert_document(&live_markdown)?;
+
+    // 2. `apply_outbox_change` (as invoked by `ensure_memory_index_current` /
+    //    `refresh_sources`) writing a new message while rebuild is active.
+    let live_outbox_doc = make_doc(
+        "message",
+        "message:live-outbox-99",
+        "Live outbox message",
+        "concurrent_live_outbox_sentinel arrived during active rebuild",
+        now,
+    );
+    let live_pending = PendingSource {
+        document_key: document_key(&live_outbox_doc),
+        source_ref: live_outbox_doc.source_ref.clone(),
+        source_kind: live_outbox_doc.source_kind.clone(),
+        source_id: "live-outbox-99".into(),
+        operation: "upsert".into(),
+    };
+    index.apply_outbox_change(
+        MIGRATION_RUNTIME_ID,
+        MIGRATION_AGENT,
+        &live_pending,
+        &PreparedPendingSource::Upsert(live_outbox_doc),
+        42,
+    )?;
+
+    // Drive rebuild through prune and finalize.
+    for _ in 0..64 {
+        index.refresh_bounded(&sources, None, 1, &mut consumption)?;
+        if index.rebuild_job(MIGRATION_AGENT)?.is_none() {
+            break;
+        }
+    }
+    assert!(index.rebuild_job(MIGRATION_AGENT)?.is_none());
+
+    // Both concurrent live writes must survive prune and remain searchable,
+    // while retired legacy tool rows are still physically pruned.
+    let md_hits = index.search(
+        "concurrent_live_markdown_sentinel",
+        5,
+        &[MIGRATION_AGENT.to_string()],
+        &[],
+        None,
+        true,
+    )?;
+    assert_eq!(md_hits.len(), 1);
+    assert_eq!(md_hits[0].source_ref, "agent_memory:self");
+
+    let outbox_hits = index.search(
+        "concurrent_live_outbox_sentinel",
+        5,
+        &[MIGRATION_AGENT.to_string()],
+        &[],
+        None,
+        true,
+    )?;
+    assert_eq!(outbox_hits.len(), 1);
+    assert_eq!(outbox_hits[0].source_ref, "message:live-outbox-99");
+    assert_eq!(
+        index.cursor(
+            MIGRATION_RUNTIME_ID,
+            MIGRATION_AGENT,
+            MEMORY_INDEX_OUTBOX_CURSOR
+        )?,
+        42
+    );
+
+    let retired_count: i64 = index.connection.query_row(
+        "SELECT COUNT(*) FROM memory_documents WHERE source_kind IN (?1, ?2)",
+        params![TOOL_COMMAND_RECEIPT_KIND, TOOL_EXECUTION_OUTPUT_KIND],
+        |row| row.get(0),
+    )?;
+    assert_eq!(retired_count, 0);
+    Ok(())
+}
+
+#[test]
+fn future_schema_version_is_rejected_and_literal_sentinel_chars_do_not_corrupt_snippets(
+) -> Result<()> {
+    let dir = tempdir()?;
+    let index = IndexStore::open_in(dir.path(), WriterMetrics::default())?;
+    let now = Utc::now();
+
+    // Literal private-use sentinel characters in body must not trick snippet
+    // detection when the match occurs only in `cjk_grams`.
+    let body_with_sentinel = format!(
+        "{}\u{E000}literal\u{E001} {}",
+        "前导占位中文文本。".repeat(30),
+        "这里包含真正的目标关键词组合用于测试窗口截取。"
+    );
+    index.upsert_document(&make_doc(
+        "message",
+        "message:literal-sentinel",
+        "哨兵字符测试",
+        &body_with_sentinel,
+        now,
+    ))?;
+    let hits = index.search(
+        "目标关键词组合",
+        5,
+        &["default".to_string()],
+        &[],
+        None,
+        true,
+    )?;
+    assert_eq!(hits.len(), 1);
+    assert!(
+        hits[0].snippet.contains("目标关键词组合"),
+        "expected fallback window around real CJK match, got: {}",
+        hits[0].snippet
+    );
+    assert!(!hits[0].snippet.contains("[literal]"));
+
+    // Simulate a database written by a newer schema version (> 3) and verify
+    // reopening fails closed instead of downgrading.
+    index.connection.execute(
+        "INSERT OR REPLACE INTO memory_index_meta (
+            agent_id, schema_version, projection_version, rebuilt_at, updated_at
+         ) VALUES ('default', 99, 1, ?1, ?1)",
+        [now.to_rfc3339()],
+    )?;
+    drop(index);
+
+    let err = match IndexStore::open_in(dir.path(), WriterMetrics::default()) {
+        Ok(_) => anyhow::bail!("future schema version must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("newer than supported version"),
+        "unexpected error: {err:#}"
+    );
     Ok(())
 }
 

@@ -46,6 +46,8 @@ fn retained(
 ) -> PendingTaskResultPreview {
     PendingTaskResultPreview {
         result_identity: identity.into(),
+        task_id: format!("task-{identity}"),
+        work_item_id: None,
         lines: vec![body.into(), source.1.into(), reply.1.into()],
         source_id: Some(source.0.into()),
         source_lines: 1..2,
@@ -70,6 +72,7 @@ fn render_mixed(
         retained.len() + 1,
         current,
         excluded,
+        None,
     )
     .unwrap();
     rendered

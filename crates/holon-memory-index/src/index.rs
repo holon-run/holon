@@ -311,6 +311,12 @@ fn apply_prepared_pending_source_tx(
             );
             if needs_projection_refresh {
                 upsert_document_tx(connection, document)?;
+            } else {
+                mark_document_seen_in_active_rebuild_tx(
+                    connection,
+                    &document.agent_id,
+                    &source.document_key,
+                )?;
             }
             upsert_source_state_tx(connection, document, &source.source_id)
         }
@@ -343,11 +349,30 @@ fn upsert_cursor_tx(
     Ok(())
 }
 
+fn mark_document_seen_in_active_rebuild_tx(
+    connection: &Connection,
+    agent_id: &str,
+    document_key: &str,
+) -> Result<()> {
+    // Record concurrent live writes under any active rebuild generation so the
+    // rebuild's prune phase cannot delete documents written or updated after
+    // scan passed their key.
+    connection.execute(
+        "INSERT OR IGNORE INTO memory_index_rebuild_seen (agent_id, generation, document_key)
+         SELECT agent_id, generation, ?2
+         FROM memory_index_rebuild_jobs
+         WHERE agent_id = ?1",
+        params![agent_id, document_key],
+    )?;
+    Ok(())
+}
+
 fn upsert_document_tx(connection: &Connection, document: &MemoryDocument) -> Result<()> {
     let metadata_json = serde_json::to_string(&document.metadata)?;
     let hash = projection_hash(document)?;
     let document_key = document_key(document);
     let body_clean = bounded_search_text(&document.body);
+    let fts_body_clean = sanitize_snippet_sentinels(&body_clean);
     let cjk_grams = index_cjk_grams(&document.title, &body_clean);
     let source_path = document
         .source_path
@@ -392,7 +417,7 @@ fn upsert_document_tx(connection: &Connection, document: &MemoryDocument) -> Res
     )?;
     connection.execute(
         "INSERT INTO memory_documents_fts(title, body_clean, cjk_grams, document_key) VALUES (?1, ?2, ?3, ?4)",
-        params![document.title, body_clean, cjk_grams, document_key],
+        params![document.title, fts_body_clean, cjk_grams, document_key],
     )?;
     connection.execute(
         "INSERT INTO memory_documents_fts_rows (document_key, fts_rowid)
@@ -400,6 +425,7 @@ fn upsert_document_tx(connection: &Connection, document: &MemoryDocument) -> Res
          ON CONFLICT(document_key) DO UPDATE SET fts_rowid=excluded.fts_rowid",
         params![document_key, connection.last_insert_rowid()],
     )?;
+    mark_document_seen_in_active_rebuild_tx(connection, &document.agent_id, &document_key)?;
     Ok(())
 }
 
@@ -968,6 +994,15 @@ fn compute_final_score(
         * recency_decay_for_timestamp(updated_at, now)
 }
 
+fn sanitize_snippet_sentinels(text: &str) -> String {
+    if !text.contains(SEARCH_SNIPPET_START_SENTINEL) && !text.contains(SEARCH_SNIPPET_END_SENTINEL)
+    {
+        return text.to_owned();
+    }
+    text.replace(SEARCH_SNIPPET_START_SENTINEL, " ")
+        .replace(SEARCH_SNIPPET_END_SENTINEL, " ")
+}
+
 fn resolve_search_snippet(
     fts_snippet: &str,
     body_clean: &str,
@@ -1001,23 +1036,31 @@ fn extract_unicode_match_window(body_clean: &str, terms: &[String]) -> Option<St
     if total_chars == 0 {
         return None;
     }
-    let folded_chars: Vec<char> = char_offsets
-        .iter()
-        .map(|&(_, ch)| ch.to_ascii_lowercase())
-        .collect();
+    // Fold each Unicode scalar via `to_lowercase()` while mapping every folded
+    // char back to its original character index in `body_clean` so non-ASCII
+    // case-insensitive matches stay Unicode-boundary safe.
+    let mut folded_chars = Vec::with_capacity(total_chars);
+    let mut folded_to_orig_char = Vec::with_capacity(total_chars);
+    for (orig_idx, &(_, ch)) in char_offsets.iter().enumerate() {
+        for lower in ch.to_lowercase() {
+            folded_chars.push(lower);
+            folded_to_orig_char.push(orig_idx);
+        }
+    }
     let mut earliest_match: Option<usize> = None;
     for term in terms {
-        let needle: Vec<char> = term.chars().map(|ch| ch.to_ascii_lowercase()).collect();
-        if needle.is_empty() || needle.len() > total_chars {
+        let needle: Vec<char> = term.chars().flat_map(char::to_lowercase).collect();
+        if needle.is_empty() || needle.len() > folded_chars.len() {
             continue;
         }
         if let Some(pos) = folded_chars
             .windows(needle.len())
             .position(|window| window == needle.as_slice())
         {
+            let orig_char_idx = folded_to_orig_char[pos];
             earliest_match = Some(match earliest_match {
-                Some(current) => current.min(pos),
-                None => pos,
+                Some(current) => current.min(orig_char_idx),
+                None => orig_char_idx,
             });
         }
     }
@@ -1078,6 +1121,7 @@ fn is_cjk(ch: char) -> bool {
             | 0x2A700..=0x2B73F
             | 0x2B740..=0x2B81F
             | 0x2B820..=0x2CEAF
+            | 0x30000..=0x323AF
     )
 }
 
@@ -1730,11 +1774,36 @@ impl IndexStore {
                 },
             )?;
         }
+        if self.table_exists("memory_index_meta")? {
+            let max_schema_version: Option<i64> = self
+                .connection
+                .query_row(
+                    "SELECT MAX(schema_version) FROM memory_index_meta",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(version) = max_schema_version {
+                anyhow::ensure!(
+                    version <= MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION,
+                    "memory index schema version {version} is newer than supported version {MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION}"
+                );
+            }
+        }
         if needs_v2_to_v3_migration {
             let migrated_agents = self.run_immediate_transaction_until(
                 "memory_index.ensure_schema.migrate_v2_to_v3",
                 deadline,
                 |transaction| {
+                    // Re-check inside the IMMEDIATE write transaction so two
+                    // processes opening an old v2 database concurrently cannot
+                    // both run migration and wipe FTS/jobs/checkpoints twice.
+                    if table_has_column_tx(transaction, "memory_documents_fts", "body_clean")?
+                        && table_has_column_tx(transaction, "memory_documents_fts", "cjk_grams")?
+                    {
+                        return Ok(None);
+                    }
                     let mut agent_ids = BTreeSet::new();
                     for table in [
                         "memory_documents",
@@ -1800,13 +1869,15 @@ impl IndexStore {
                             ],
                         )?;
                     }
-                    Ok(agent_ids.len())
+                    Ok(Some(agent_ids.len()))
                 },
             )?;
-            tracing::info!(
-                migrated_agents,
-                "migrated memory index FTS schema from v2 to v3 and scheduled background rebuild"
-            );
+            if let Some(migrated_agents) = migrated_agents {
+                tracing::info!(
+                    migrated_agents,
+                    "migrated memory index FTS schema from v2 to v3 and scheduled background rebuild"
+                );
+            }
         }
         if !self.table_exists("memory_documents_fts_rows")? {
             self.run_immediate_transaction_until(
@@ -1843,18 +1914,22 @@ impl IndexStore {
     }
 
     fn table_has_column(&self, table: &str, column: &str) -> Result<bool> {
-        let mut statement = self
-            .connection
-            .prepare(&format!("PRAGMA table_info({table})"))?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
-        for row in rows {
-            if row? == column {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        table_has_column_tx(&self.connection, table, column)
     }
+}
 
+fn table_has_column_tx(connection: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for row in rows {
+        if row? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+impl IndexStore {
     pub fn prune_rebuild_slice(&mut self, job: &RebuildJob, slice_limit: usize) -> Result<usize> {
         self.run_maintenance_write_transaction("memory_index.rebuild_prune", |transaction| {
                 if !rebuild_job_matches_tx(transaction, job)? {
